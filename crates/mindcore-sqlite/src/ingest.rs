@@ -89,10 +89,12 @@ pub struct ProposalRow {
     /// The extractor's [`ValidatedAnchor`](crate::ingest) as the journal holds it.
     pub anchor: Value,
     pub extractor_digest: String,
-    pub reviewer_digest: String,
-    /// `accept`, `reject` or `revise`.
-    pub action: String,
-    pub reviewer_reason: String,
+    /// The reviewer's output digest; `None` exactly when no reviewer output exists.
+    pub reviewer_digest: Option<String>,
+    /// `accept`, `reject` or `revise`; `None` when the reviewer produced no decision.
+    pub action: Option<String>,
+    /// The reviewer's stated reason; `None` when the reviewer produced no decision.
+    pub reviewer_reason: Option<String>,
     /// `committed`, `rejected`, `pending` or `failed`.
     pub outcome: String,
     pub detail: Option<String>,
@@ -574,7 +576,9 @@ pub async fn record_proposal(
           updated_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (space_id, requester, run_id, proposal_id) DO UPDATE SET \
-          outcome = excluded.outcome, detail = excluded.detail, retryable = excluded.retryable, \
+          reviewer_digest = excluded.reviewer_digest, action = excluded.action, \
+          reviewer_reason = excluded.reviewer_reason, outcome = excluded.outcome, \
+          detail = excluded.detail, retryable = excluded.retryable, \
           candidate_id = excluded.candidate_id, \
           capture_receipt_id = excluded.capture_receipt_id, \
           review_receipt_id = excluded.review_receipt_id, \
@@ -590,9 +594,9 @@ pub async fn record_proposal(
     .bind(&proposal.text)
     .bind(&anchor)
     .bind(&proposal.extractor_digest)
-    .bind(&proposal.reviewer_digest)
-    .bind(&proposal.action)
-    .bind(&proposal.reviewer_reason)
+    .bind(proposal.reviewer_digest.as_deref())
+    .bind(proposal.action.as_deref())
+    .bind(proposal.reviewer_reason.as_deref())
     .bind(&proposal.outcome)
     .bind(&proposal.detail)
     .bind(i64::from(proposal.retryable))
@@ -653,9 +657,9 @@ struct ProposalColumns {
     text: String,
     anchor_json: String,
     extractor_digest: String,
-    reviewer_digest: String,
-    action: String,
-    reviewer_reason: String,
+    reviewer_digest: Option<String>,
+    action: Option<String>,
+    reviewer_reason: Option<String>,
     outcome: String,
     detail: Option<String>,
     retryable: i64,

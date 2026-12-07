@@ -221,10 +221,12 @@ pub struct IngestProposalReport {
     pub text: String,
     pub anchor: ValidatedAnchor,
     pub extractor_digest: String,
-    pub reviewer_digest: String,
-    pub action: ReviewAction,
-    /// The reviewer's stated reason.
-    pub reason: String,
+    /// The reviewer's output digest; `None` when no reviewer output exists.
+    pub reviewer_digest: Option<String>,
+    /// The reviewer's decision; `None` when no reviewer output exists.
+    pub action: Option<ReviewAction>,
+    /// The reviewer's stated reason; `None` when no reviewer output exists.
+    pub reason: Option<String>,
     pub outcome: ProposalOutcome,
     /// The policy, duplicate, provider or settlement detail behind the outcome.
     pub detail: Option<String>,
@@ -1997,9 +1999,9 @@ fn proposal_row(
         text: claim.text.clone(),
         anchor: serde_json::to_value(&claim.claim.anchor).unwrap_or(Value::Null),
         extractor_digest: extractor_digest.to_owned(),
-        reviewer_digest: reviewer_digest.to_owned(),
-        action: action_name(claim.action).to_owned(),
-        reviewer_reason: claim.reason.clone(),
+        reviewer_digest: Some(reviewer_digest.to_owned()),
+        action: Some(action_name(claim.action).to_owned()),
+        reviewer_reason: Some(claim.reason.clone()),
         outcome: outcome_name(outcome).to_owned(),
         detail,
         retryable,
@@ -2065,12 +2067,6 @@ async fn record_unreviewed(
     extractor_digest: &str,
     detail: &str,
 ) -> SpokeResult<()> {
-    // The failed row still carries a 64-hex reviewer digest; no reviewer output exists, so the
-    // digest names the failure itself.
-    let reviewer_digest = match jcs_sha256_hex(&json!({ "reviewer_failed": detail })) {
-        SpokeResult::Ok(digest) => digest,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    };
     for claim in claims {
         let proposal_id = match proposal_identity(
             key.space_id,
@@ -2095,11 +2091,11 @@ async fn record_unreviewed(
             text: claim.text.clone(),
             anchor,
             extractor_digest: extractor_digest.to_owned(),
-            reviewer_digest: reviewer_digest.clone(),
-            // The journal's action vocabulary has no "unreviewed" member; the failed outcome and
-            // the detail are what identify the missing review.
-            action: action_name(ReviewAction::Reject).to_owned(),
-            reviewer_reason: detail.to_owned(),
+            // No reviewer output exists, so the journal credits none: the failed outcome and the
+            // detail name the missing review until a retry records the real reply.
+            reviewer_digest: None,
+            action: None,
+            reviewer_reason: None,
             outcome: outcome_name(ProposalOutcome::Failed).to_owned(),
             detail: Some(detail.to_owned()),
             retryable: false,
@@ -2253,9 +2249,12 @@ fn report_of(
     }
     let mut entries = Vec::with_capacity(proposals.len());
     for proposal in proposals {
-        let action = match parse_action(&proposal.action) {
-            SpokeResult::Ok(action) => action,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        let action = match proposal.action.as_deref() {
+            Some(action) => match parse_action(action) {
+                SpokeResult::Ok(action) => Some(action),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+            None => None,
         };
         let outcome = match parse_outcome(&proposal.outcome) {
             SpokeResult::Ok(outcome) => outcome,

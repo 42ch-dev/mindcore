@@ -1452,7 +1452,14 @@ async fn promote_reject_and_revise_settle_through_review_and_are_reported() {
         (0, 11)
     );
     assert_eq!(accepted.extractor_digest.len(), 64);
-    assert_eq!(accepted.reviewer_digest.len(), 64);
+    assert_eq!(
+        accepted
+            .reviewer_digest
+            .as_deref()
+            .expect("a reviewed claim names its reviewer output")
+            .len(),
+        64
+    );
 
     let rejected = &report.proposals[1];
     assert_eq!(rejected.outcome, ProposalOutcome::Rejected);
@@ -1468,7 +1475,7 @@ async fn promote_reject_and_revise_settle_through_review_and_are_reported() {
 
     let revised = &report.proposals[2];
     assert_eq!(revised.outcome, ProposalOutcome::Committed);
-    assert_eq!(revised.action, methodology::ReviewAction::Revise);
+    assert_eq!(revised.action, Some(methodology::ReviewAction::Revise));
     assert_eq!(
         revised.text, "gamma restated",
         "the revision replaced the text"
@@ -1605,6 +1612,12 @@ async fn invalid_role_replies_never_become_records() {
     );
     for proposal in &report.proposals {
         assert_eq!(proposal.outcome, ProposalOutcome::Failed);
+        assert!(
+            proposal.action.is_none()
+                && proposal.reviewer_digest.is_none()
+                && proposal.reason.is_none(),
+            "an unreviewed claim is never credited with a reviewer decision: {proposal:?}"
+        );
         assert!(
             proposal
                 .detail
@@ -1881,6 +1894,13 @@ async fn a_resume_revalidates_completed_checkpoints_and_duplicates_no_record() {
         ProposalOutcome::Failed,
         "an unreviewed claim is reported as a failed proposal"
     );
+    assert!(
+        report.proposals[1].action.is_none()
+            && report.proposals[1].reviewer_digest.is_none()
+            && report.proposals[1].reason.is_none(),
+        "a failed reviewer leaves no fabricated decision behind: {:?}",
+        report.proposals[1]
+    );
     assert_eq!(extractor_calls.load(Ordering::SeqCst), 2);
     assert_eq!(reviewer_calls.load(Ordering::SeqCst), 2);
     let settled = settled_texts(&fixture.store.pool()).await;
@@ -1929,6 +1949,18 @@ async fn a_resume_revalidates_completed_checkpoints_and_duplicates_no_record() {
         .proposals
         .iter()
         .all(|proposal| proposal.outcome == ProposalOutcome::Committed));
+    let retried = &report.proposals[1];
+    assert_eq!(
+        retried.action,
+        Some(methodology::ReviewAction::Accept),
+        "the successful retry's own decision replaces the missing one"
+    );
+    assert_eq!(retried.reason.as_deref(), Some("supported after the retry"));
+    assert_eq!(
+        retried.reviewer_digest.as_deref().map(str::len),
+        Some(64),
+        "the successful retry names its own reviewer output"
+    );
     let record_ids: BTreeSet<&str> = report
         .proposals
         .iter()
@@ -2183,6 +2215,135 @@ async fn retryable_pending_is_retried_while_a_policy_hold_is_not() {
         settled_texts(&fixture.store.pool()).await,
         records,
         "the existing record is reused, not duplicated"
+    );
+}
+
+/// The one review receipt the ingest run staged, with its status.
+async fn review_receipt(fixture: &Fixture) -> (String, String) {
+    sqlx::query_as(
+        "SELECT receipt_id, status FROM memory_receipts \
+         WHERE space_id = ? AND op = 'memory.candidates.review'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .expect("the run staged one review receipt")
+}
+
+/// A review whose staging committed but whose settlement never did recovers on resume: the staged
+/// receipt settles in place under the same identity, with no new policy decision and no new record.
+#[tokio::test]
+async fn an_interrupted_review_settlement_resumes_the_staged_receipt() {
+    let fixture = fixture().await;
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let policy_calls = Arc::new(AtomicUsize::new(0));
+    let handle = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            Arc::new(CountingPolicy {
+                calls: Arc::clone(&policy_calls),
+                decision: PolicyDecision::AutoSettle,
+            }),
+        ),
+    )
+    .await;
+
+    // The fault seam: the review's settlement update aborts after its staging committed, leaving
+    // the receipt pending and its publication already out.
+    sqlx::query(
+        "CREATE TRIGGER interrupt_review_settlement BEFORE UPDATE ON memory_journal \
+         WHEN OLD.op = 'memory.candidates.review' \
+         BEGIN SELECT RAISE(ABORT, 'interrupted review settlement'); END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the settlement fault");
+
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.staged", "staged line\n"))
+        .await);
+    let interrupted = ok(handle
+        .start_ingest(&run_request("run-staged", imported, "Record it."))
+        .await);
+    assert_eq!(interrupted.state, "partial", "{interrupted:?}");
+    assert_eq!(policy_calls.load(Ordering::SeqCst), 1);
+    let report = interrupted.report.as_ref().expect("the report");
+    assert_eq!(report.proposals.len(), 1);
+    let proposal_id = report.proposals[0].proposal_id.clone();
+    assert_eq!(report.proposals[0].outcome, ProposalOutcome::Pending);
+    let (receipt_id, status) = review_receipt(&fixture).await;
+    assert_eq!(
+        status, "pending",
+        "the staged review receipt is durable but unsettled"
+    );
+    assert_eq!(
+        settled_texts(&fixture.store.pool()).await.len(),
+        1,
+        "the staged publication is already out"
+    );
+    sqlx::query("DROP TRIGGER interrupt_review_settlement")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the settlement fault");
+
+    // The resume binds a policy that would reject: the staged receipt is the authority.
+    let resume_calls = Arc::new(AtomicUsize::new(0));
+    let resumed = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            Arc::new(CountingPolicy {
+                calls: Arc::clone(&resume_calls),
+                decision: PolicyDecision::Reject {
+                    reason: "the staged decision must stand".to_owned(),
+                },
+            }),
+        ),
+    )
+    .await;
+    let completed = ok(resumed.resume_ingest("run-staged").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(
+        resume_calls.load(Ordering::SeqCst),
+        0,
+        "a staged review is not decided again"
+    );
+    let report = completed.report.as_ref().expect("the report");
+    assert_eq!(report.proposals.len(), 1);
+    assert_eq!(
+        report.proposals[0].proposal_id, proposal_id,
+        "the same identity resumes"
+    );
+    assert_eq!(report.proposals[0].outcome, ProposalOutcome::Committed);
+    let (settled_receipt_id, status) = review_receipt(&fixture).await;
+    assert_eq!(
+        settled_receipt_id, receipt_id,
+        "the staged receipt settled in place"
+    );
+    assert_eq!(status, "committed");
+    assert_eq!(
+        settled_texts(&fixture.store.pool()).await.len(),
+        1,
+        "no record was duplicated"
     );
 }
 
