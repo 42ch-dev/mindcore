@@ -896,11 +896,18 @@ impl AdmittedFrame<'_> {
             if !mindcore_spi::frame::valid_fact_anchor(fact.source_anchor.as_ref()) {
                 continue;
             }
-            let anchor = fact
-                .source_anchor
-                .as_ref()
-                .and_then(|anchor| anchor.pointer("/extensions/mindcore"))
-                .and_then(SourceAnchorCarrier::from_value);
+            let anchor = fact.source_anchor.as_ref().and_then(|anchor| {
+                let namespace = anchor.pointer("/extensions/mindcore")?;
+                // A capture stored under the legacy `quote_span` nesting names its document one
+                // level down. Without one there it stays unresolved, and the verifier refuses the
+                // Fact by name instead of this gate calling the stored shape malformed.
+                match namespace.get("document_ref") {
+                    Some(_) => SourceAnchorCarrier::from_value(namespace),
+                    None => namespace
+                        .get("quote_span")
+                        .and_then(SourceAnchorCarrier::from_value),
+                }
+            });
             let Some(anchor) = anchor else {
                 continue;
             };

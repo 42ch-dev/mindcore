@@ -412,6 +412,10 @@ pub trait FrameSession: Send + Sync {
 /// `section_id` is a string and is empty only for a whole-document source, a distinction
 /// resolution owns rather than this check.
 ///
+/// The `quote_span` nesting accepted before that namespace existed stays shape-valid, with the
+/// `section_id: null` it allowed: a persisted anchor must not become malformed on upgrade, so
+/// resolution proves it or refuses it by name for want of a document.
+///
 /// This is the complete shape gate and the refusal authority: assembly refuses a malformed anchor
 /// by name before it asks the verifier, so a source resolver must apply the same gate before any
 /// source read — a loosely parsed carrier must never reach storage and replace that refusal with a
@@ -423,6 +427,13 @@ pub fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
     let Some(namespace) = anchor.pointer("/extensions/mindcore") else {
         return false;
     };
+    let (span, legacy) = match namespace.get("document_ref") {
+        Some(_) => (namespace, false),
+        None => match namespace.get("quote_span") {
+            Some(span) => (span, true),
+            None => return false,
+        },
+    };
     let names_document = namespace.get("document_ref").is_some_and(|document| {
         ["collection", "entry_id"].into_iter().all(|member| {
             document
@@ -431,8 +442,8 @@ pub fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
                 .is_some_and(|name| !name.is_empty())
         })
     });
-    let start = namespace.get("byte_start").and_then(Value::as_u64);
-    let end = namespace.get("byte_end").and_then(Value::as_u64);
+    let start = span.get("byte_start").and_then(Value::as_u64);
+    let end = span.get("byte_end").and_then(Value::as_u64);
     anchor
         .get("schema_version")
         .and_then(Value::as_u64)
@@ -441,14 +452,16 @@ pub fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
             .get("source_id")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.trim().is_empty())
-        && names_document
-        && namespace
+        && (legacy || names_document)
+        && span
             .get("version")
             .and_then(Value::as_u64)
             .is_some_and(|version| version > 0)
-        && namespace.get("section_id").is_some_and(Value::is_string)
+        && span
+            .get("section_id")
+            .is_some_and(|section| section.is_string() || (legacy && section.is_null()))
         && start.zip(end).is_some_and(|(start, end)| start < end)
-        && namespace
+        && span
             .get("span_digest")
             .and_then(Value::as_str)
             .is_some_and(|digest| {
@@ -1443,33 +1456,37 @@ mod tests {
         }
     }
 
-    /// The anchor shape is the carrier's: a `quote_span` nesting names no document, so it is an
-    /// invalid anchor before any verifier runs.
+    /// A stored `quote_span` anchor stays shape-valid — including the null section the old gate
+    /// allowed — so the verifier, not the shape gate, refuses it by name when no source proves it.
     #[tokio::test]
-    async fn a_quote_span_anchor_is_not_a_document_anchor() {
-        let mut rules = ruleset(Vec::new(), Vec::new());
-        rules.facts = vec![anchored_fact(
-            "spec.legacy",
-            json!({
-                "schema_version": 1,
-                "source_id": "source",
-                "extensions": {"mindcore": {"quote_span": {
-                    "version": 1,
-                    "section_id": "rule",
-                    "byte_start": 0,
-                    "byte_end": 5,
-                    "span_digest": "0".repeat(32),
-                }}},
-            }),
-        )];
-        match try_assemble(rules, Some(SourceVerifier(true)), 4096).await {
-            Err(SpiError::InvalidInput(message)) => {
-                assert!(
-                    message.contains("invalid source anchor") && message.contains("spec.legacy"),
-                    "{message}"
-                );
+    async fn a_legacy_quote_span_anchor_refuses_through_the_verifier() {
+        for section in [json!("rule"), Value::Null] {
+            let mut rules = ruleset(Vec::new(), Vec::new());
+            rules.facts = vec![anchored_fact(
+                "spec.legacy",
+                json!({
+                    "schema_version": 1,
+                    "source_id": "source",
+                    "extensions": {"mindcore": {"quote_span": {
+                        "version": 1,
+                        "section_id": section,
+                        "byte_start": 0,
+                        "byte_end": 5,
+                        "span_digest": "0".repeat(32),
+                    }}},
+                }),
+            )];
+            match try_assemble(rules, Some(SourceVerifier(false)), 4096).await {
+                Err(SpiError::InvalidInput(message)) => {
+                    assert!(
+                        message.contains("source verification failed")
+                            && message.contains("spec.legacy")
+                            && !message.contains("invalid source anchor"),
+                        "{message}"
+                    );
+                }
+                other => panic!("a legacy quote_span anchor must refuse verification: {other:?}"),
             }
-            other => panic!("a quote_span anchor must refuse: {other:?}"),
         }
     }
 

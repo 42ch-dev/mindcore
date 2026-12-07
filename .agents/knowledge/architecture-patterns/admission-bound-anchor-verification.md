@@ -107,6 +107,9 @@ let outcomes = snapshot.query_all_memory_outcomes();
 release.revalidate_with(snapshot.anchor_verifier(), outcomes)?;
 ```
 
-Known limits remain explicit: external/shared source anchors and legacy minimal Memory
-anchors are not production-verified; pre-overflow soft Memory I/O and duplicate
-pinned-source hydration are tracked performance residuals, not correctness claims.
+Known limits remain explicit: external/shared source anchors are not production-verified,
+and a legacy anchor that names no document — a minimal Memory `{start, end}` span, or a
+Fact stored under the pre-`document_ref` `quote_span` nesting — passes the shape gate but
+resolves to no proof, so the frame refuses it by name rather than trusting it; pre-overflow
+soft Memory I/O and duplicate pinned-source hydration are tracked performance residuals,
+not correctness claims.
