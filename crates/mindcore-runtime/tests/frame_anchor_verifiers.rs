@@ -17,8 +17,8 @@ use mindcore_spi::frame::{FrameAdmission, FrameDeps, FrameRequest, RuleReader, R
 use mindcore_spi::knowledge::memory::MemoryDocumentStore;
 use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
 use mindcore_spi::{
-    Embedder, EmbeddingIdentity, Reasoner, RetrievalChannel, RetrievalInput, RetrievalResponse,
-    RuleHead, RuleVersionFence, SpiError, StructuredReasonRequest, VisibleSet,
+    Embedder, EmbeddingIdentity, MindWorkflows, Reasoner, RetrievalChannel, RetrievalInput,
+    RetrievalResponse, RuleHead, RuleVersionFence, SpiError, StructuredReasonRequest, VisibleSet,
 };
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -62,6 +62,8 @@ struct Fixture {
     pool: sqlx::SqlitePool,
     /// The tenant's bare document repository, for storage-fault induction.
     repo_path: std::path::PathBuf,
+    /// The tenant authority database path, so a test can open a serving side over it.
+    host_db: std::path::PathBuf,
 }
 
 impl Fixture {
@@ -157,6 +159,7 @@ impl Fixture {
         tx.commit().await.expect("commit the disclosure row");
         let pool = store.pool();
         let repo_path = authority.repo_path.clone();
+        let host_db = authority.directory.join("authority.sqlite3");
         Self {
             _dir: dir,
             store,
@@ -164,6 +167,7 @@ impl Fixture {
             collection,
             pool,
             repo_path,
+            host_db,
         }
     }
 
@@ -270,6 +274,76 @@ impl Fixture {
                 "span_digest": digest,
             }}
         })
+    }
+
+    fn request(&self) -> FrameRequest<'_> {
+        FrameRequest {
+            mind_id: MIND,
+            memory: serde_json::from_value(json!({
+                "space_id": MIND,
+                "subject_id": "subj_wren",
+                "selection": { "mode": "subject_all" },
+                "budget": { "max_items": 10 }
+            }))
+            .expect("the recall request"),
+            counterparty_id: "other",
+            scene_ctx: "scene",
+            collection: &self.collection,
+            retrieval: RetrievalInput {
+                text: "frame".into(),
+                query: None,
+                k: 10,
+                per_document_cap: 10,
+                visible: VisibleSet::new(),
+            },
+            budget: 1000,
+            min_reserve: 0,
+            tokenizer: str::len,
+            host_ext: Default::default(),
+            watermark: None,
+        }
+    }
+
+    /// Assemble through the admitted snapshot of `session`, as the production entry does.
+    async fn assemble_with(
+        &self,
+        session: Arc<dyn mindcore_spi::frame::FrameSession>,
+    ) -> Result<mindcore_spi::MindFrame, SpokeReject> {
+        let admission = FrameAdmission::default();
+        let documents = MemoryDocumentStore::default();
+        let deps = FrameDeps {
+            retrieval: &Unreachable,
+            rule_reader: &Unreachable,
+            admission: &admission,
+            freshness: &Unreachable,
+            documents: &documents,
+        };
+        let workflows = mindcore_spi::SpiMindWorkflows::new(
+            mindcore_spoke::MemoryWorkflowBinding::new(self.pool.clone(), false),
+        )
+        .with_frame_session(session);
+        match workflows
+            .assemble_mind_frame(&principal(), &self.request(), &deps, Utc::now(), None)
+            .await
+        {
+            Ok(frame) => Ok(frame),
+            Err(SpiError::Settlement(reject)) => Err(reject),
+            Err(other) => panic!("unexpected assembly error: {other:?}"),
+        }
+    }
+
+    /// The serving side over this fixture's tenant authority and repositories.
+    async fn serve(&self) -> mindcore_runtime::MindcoreServe {
+        let store = MindStore::open(&self.host_db)
+            .await
+            .expect("the fixture's store reopens");
+        mindcore_runtime::MindcoreServe::new(
+            store,
+            self.repos.authorities().clone(),
+            self.repos.clone(),
+            false,
+            |_| Ok(()),
+        )
     }
 
     async fn assemble(&self) -> Result<(mindcore_spi::MindFrame, usize), SpokeReject> {
@@ -813,5 +887,185 @@ async fn an_unprovable_memory_anchor_stays_excluded_and_listed() {
             .execute(&fixture.pool)
             .await
             .expect("the case record is removed");
+    }
+}
+
+/// A snapshot decorator that bumps every recalled record's revision after the production
+/// admission resolved its anchors: the SPI verifier is then asked a key this admission never
+/// recorded — the cache-miss case.
+struct RevisionBump<'a>(Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>);
+
+#[async_trait]
+impl mindcore_spi::frame::FrameSnapshot for RevisionBump<'_> {
+    fn content(&self) -> &mindcore_spi::frame::FrameContent {
+        self.0.content()
+    }
+
+    fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
+        self.0.fact_anchor_verifier()
+    }
+
+    fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
+        self.0.memory_anchor_verifier()
+    }
+
+    async fn read_rules(&self) -> Result<RuleSet, SpiError> {
+        self.0.read_rules().await
+    }
+
+    async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
+        self.0.document_heads().await
+    }
+
+    async fn search(&self, input: &RetrievalInput) -> Result<RetrievalResponse, SpiError> {
+        self.0.search(input).await
+    }
+
+    async fn recall(
+        &self,
+        request: &spoke_schemas::MemoryRecallRequest,
+        query: Option<&mindcore_spi::VectorQuery>,
+    ) -> Result<mindcore_spi::PageVectors, SpiError> {
+        let mut records = self.0.recall(request, query).await?;
+        for row in &mut records {
+            if let spoke_schemas::RetainedRecord::LiveRecord(record) = &mut row.record {
+                record.revision =
+                    std::num::NonZeroU64::new(record.revision.get() + 1).expect("a revision");
+            }
+        }
+        Ok(records)
+    }
+
+    async fn revalidate_release(&self) -> Result<(), SpiError> {
+        self.0.revalidate_release().await
+    }
+}
+
+/// A frame session whose admitted snapshot bumps recalled record revisions.
+struct BumpingSession(Arc<dyn mindcore_spi::frame::FrameSession>);
+
+#[async_trait]
+impl mindcore_spi::frame::FrameSession for BumpingSession {
+    fn principal(&self) -> &Principal {
+        self.0.principal()
+    }
+
+    async fn admit(
+        &self,
+        mind_id: &str,
+    ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+        Ok(Box::new(RevisionBump(self.0.admit(mind_id).await?)))
+    }
+}
+
+/// AC: a Memory key this admission never resolved is a cache miss, never a default allow. A record
+/// whose revision moved after resolution stays excluded and is named in `unanchored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_memory_anchor_cache_miss_stays_excluded_and_listed() {
+    let fixture = Fixture::open().await;
+    let body = fixture.note_body();
+    fixture
+        .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
+        .await;
+
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(Utc::now())),
+        )
+        .await);
+    // Control: the same production admission, unmodified, admits the record.
+    let admitted = fixture
+        .assemble_with(session.clone())
+        .await
+        .expect("the unmodified admission admits the record");
+    assert!(Fixture::memory_item(&admitted, "rec_note"));
+
+    let frame = fixture
+        .assemble_with(Arc::new(BumpingSession(session)))
+        .await
+        .expect("a cache miss excludes the record, it does not refuse the frame");
+    assert!(
+        !Fixture::memory_item(&frame, "rec_note"),
+        "a revision this admission never resolved must not enter the frame"
+    );
+    assert!(
+        frame
+            .completeness_flags
+            .unanchored
+            .contains(&"rec_note".to_owned()),
+        "the cache-missed record is named in unanchored"
+    );
+}
+
+/// AC: a storage fault during Memory anchor resolution propagates as the fixed bodyless storage
+/// error, never as an unanchored exclusion and never with source or Memory body bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_failure_during_memory_resolution_stays_a_storage_error() {
+    let fixture = Fixture::open().await;
+    let body = String::from_utf8(DOCUMENT.to_vec()).expect("the document is UTF-8");
+    fixture
+        .put_memory_record("rec_whole", &body, fixture.memory_whole_anchor())
+        .await;
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(Utc::now())),
+        )
+        .await);
+    // Warm the projection: the catch-up reads the document itself, so with the cursor current the
+    // only reader of these bytes is the Memory anchor's own resolution.
+    let warm = fixture
+        .assemble_with(session.clone())
+        .await
+        .expect("the warm assembly reads the document");
+    assert!(Fixture::memory_item(&warm, "rec_whole"));
+
+    fixture.corrupt_document_tree();
+    // Prove the fault is Memory resolution's: with no Memory record to resolve, the same corrupt
+    // store still assembles (the Fact path reads no rule from this note-only document).
+    sqlx::query("DELETE FROM memory_records WHERE record_id = 'rec_whole'")
+        .execute(&fixture.pool)
+        .await
+        .expect("the Memory record is removed");
+    fixture
+        .assemble_with(session.clone())
+        .await
+        .expect("without a Memory anchor the corrupt document is never read");
+    fixture
+        .put_memory_record("rec_whole", &body, fixture.memory_whole_anchor())
+        .await;
+    match fixture.assemble_with(session).await {
+        Err(refusal) => {
+            assert_eq!(
+                refusal.code,
+                SpokeRejectCode::InternalError,
+                "a storage fault is not an anchor miss: {}",
+                refusal.message
+            );
+            assert_eq!(
+                refusal.message, "knowledge storage is unavailable",
+                "the fixed bodyless storage text"
+            );
+            assert!(
+                !refusal.message.contains(SOURCE_MARKER)
+                    && !refusal.message.contains(MEMORY_MARKER)
+                    && !refusal.message.contains(&body),
+                "the storage refusal carries no source or Memory body byte"
+            );
+            assert!(
+                refusal.details.is_none(),
+                "the storage refusal carries no details: {:?}",
+                refusal.details
+            );
+        }
+        Ok(frame) => panic!(
+            "an unreadable Memory source must refuse the frame; memory={}",
+            frame.m2.len()
+        ),
     }
 }
