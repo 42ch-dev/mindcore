@@ -34,23 +34,24 @@
 //! edge — `gix` is the store's alone, and the purity boundary above is what keeps
 //! that visible.
 //!
-//! ## Why the store is one module tree with private members
+//! ## Why the store is one module tree with a narrow public facade
 //!
 //! The store is split by responsibility — encoding and ref names, objects, attempts and staging,
 //! the batch decision, settlement and recovery, history, lineage — and each module owns one
-//! question. Only `GitDocumentStore` and the types the seam names are public: a consumer needs the
-//! provider and its documented inherent methods, not a writable `Repo`, a ref edit or an object
-//! helper, all of which would let it bypass the fences and state transitions the store maintains.
-//! The crate's own tests reach the internals through `cfg(test)` and through `pub(crate)`
-//! constructors such as `open_raw`, so the boundary is real without costing the tests their
-//! access.
+//! question. Those implementation modules stay private: the `store` module is the public facade over
+//! them and exposes exactly the items its own page documents, with the diagnostics below one
+//! documented part of that surface. A consumer reaches the store through that facade, not by naming
+//! a private module. The crate's own tests reach the same internals through `cfg(test)` and through
+//! `pub(crate)` constructors such as `open_raw`, so the boundary is real without costing the tests
+//! their access.
 //!
 //! ## The diagnostic surface
 //!
-//! Five items report what the instrumented store paths cost, and they are supported read-only API
-//! rather than test-only reach: the process-global [`store::reads`] tally — `(document reads, commit
-//! reads, parent-link reads)` since [`store::reads::reset`], instrumented operation attempts rather
-//! than a physical I/O meter — and four per-`GitDocumentStore` counters,
+//! One documented part of that facade is diagnostic state, and it is supported read-only API rather
+//! than test-only reach. Five items report what the instrumented store paths cost: the process-global
+//! [`store::reads`] tally — `(document reads, commit reads, parent-link reads)` since
+//! [`store::reads::reset`], instrumented operation attempts rather than a physical I/O meter — and
+//! four per-`GitDocumentStore` counters,
 //! [`ancestry_queries`] / [`reset_ancestry_queries`] beside
 //! [`reaches`](store::GitDocumentStore::reaches), and [`blob_reads_for`] / [`reset_blob_reads`]
 //! beside the `DocumentStore::blob` deliveries.
