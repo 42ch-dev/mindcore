@@ -225,13 +225,18 @@ fn restore_source(entry_id: &str, document: &str) -> SpokeResult<String> {
     let Some(encoded) = rest.strip_suffix("\n~~~\n") else {
         return corrupt_envelope();
     };
-    let Ok(length) = length.parse::<usize>() else {
+    let Ok(parsed) = length.parse::<usize>() else {
         return corrupt_envelope();
     };
+    // Canonical decimal is the only spelling the writer emits; `01` and `+1` parse to the same
+    // number, so the token itself has to match the parsed value's rendering.
+    if parsed.to_string() != length {
+        return corrupt_envelope();
+    }
     let Ok(bytes) = BASE64.decode(encoded) else {
         return corrupt_envelope();
     };
-    if bytes.len() != length {
+    if bytes.len() != parsed {
         return corrupt_envelope();
     }
     match String::from_utf8(bytes) {

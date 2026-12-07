@@ -8,12 +8,15 @@ use mindcore_base::boundary::CallerId;
 use mindcore_runtime::ingest::{DocumentImport, SourceDocument};
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::Mind;
-use mindcore_spoke::entry::batch::BatchState;
+use mindcore_spi::knowledge::DocumentRef;
+use mindcore_spoke::entry::batch::{self, BatchIdentity, BatchState, DocumentItem, Family};
+use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_sqlite::{MindStore, TenantAuthorities};
+use mindcore_spoke::MindHistoryReads;
+use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities};
 use serde_json::json;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
-use spoke_schemas::Principal;
+use spoke_schemas::{Principal, Scope};
 use tempfile::TempDir;
 
 const OWNER: &str = "caller_wren";
@@ -329,4 +332,86 @@ async fn a_handle_opened_without_the_authenticated_composition_cannot_import() {
     let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await);
     let refusal = rejected(handle.import_documents(&two_documents()).await);
     assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized);
+}
+
+#[tokio::test]
+async fn a_noncanonical_length_envelope_is_refused_on_read() {
+    let fixture = fixture().await;
+    let entry_id = "spec.envelope";
+    ok(fixture
+        .handle
+        .import_documents(&DocumentImport {
+            batch_id: "source-envelope".to_owned(),
+            correction_round: 0,
+            documents: vec![SourceDocument {
+                entry_id: entry_id.to_owned(),
+                bytes: "a".to_owned(),
+            }],
+        })
+        .await);
+    assert_eq!(
+        ok(fixture.handle.read_document(entry_id, 1).await).bytes,
+        "a",
+        "the one-byte source reads back from the writer's envelope"
+    );
+
+    // The writer's own envelope for that source, read raw, with only its length token respelled:
+    // `01` and `+1` parse to the same number but are not the canonical decimal the writer emits.
+    let mut scope: Scope =
+        serde_json::from_value(json!({ "scope_id": fixture.mind })).expect("the write scope");
+    bind_caller(&mut scope, OWNER, TENANT, "in-process");
+    let reads = MindHistoryReads::new(
+        Arc::clone(fixture.repos.authorities()),
+        Arc::clone(&fixture.repos),
+    );
+    let document = DocumentRef {
+        collection: fixture.handle.row().knowledge.collection.clone(),
+        entry_id: entry_id.to_owned(),
+    };
+    let canonical = String::from_utf8(ok(reads.history_scoped(&scope, &document, 1).await).bytes)
+        .expect("the envelope is UTF-8");
+    let authorities = Arc::clone(fixture.repos.authorities());
+    let split = SplitKnowledgePort::new(
+        Arc::clone(&authorities),
+        Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities))),
+        Arc::clone(&fixture.repos),
+    );
+
+    let mut head = 1;
+    for token in ["01", "+1"] {
+        let tampered = canonical.replace("length=1", &format!("length={token}"));
+        assert_ne!(
+            tampered, canonical,
+            "the envelope names the one-byte length"
+        );
+        let identity = BatchIdentity {
+            batch_id: format!("source-envelope-{token}"),
+            family: Family::Documents,
+            correction_round: 0,
+        };
+        let item = DocumentItem {
+            item_id: entry_id.to_owned(),
+            entry: ok(fixture.handle.knowledge_get(entry_id, None).await),
+            collection: None,
+            base: Some(head),
+            bytes: Some(tampered.into_bytes()),
+        };
+        let receipt = ok(batch::documents(&split, &scope, &identity, &[item], None).await);
+        assert_eq!(
+            receipt.state,
+            BatchState::Committed,
+            "the gate pins the version whose length is {token}"
+        );
+        head += 1;
+        assert_eq!(
+            rejected(fixture.handle.read_document(entry_id, head).await),
+            SpokeReject {
+                code: SpokeRejectCode::InvalidInput,
+                message: "the pinned document version is not a canonical source envelope"
+                    .to_owned(),
+                details: None,
+            },
+            "the version whose length is {token} is refused"
+        );
+    }
 }
