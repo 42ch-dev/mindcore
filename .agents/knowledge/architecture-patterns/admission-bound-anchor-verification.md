@@ -51,21 +51,42 @@ real normal-budget fault or a fault discovered during release revalidation.
    clock through source admission and sample a fresh instant for each authorization
    operation. Ordinary callers may default to system time, but production frame paths
    must not silently switch clocks.
-3. **Validate shape before I/O.** Apply the complete Fact/Memory anchor shape gate
-   before resolving a source. A malformed anchor that names an unreadable source must
-   keep the named malformed-anchor refusal, not become a storage error. Accept the
-   persisted pre-`document_ref` Fact `quote_span` nesting at that gate — including its
-   `section_id: null` — and resolve its document member there when the namespace names
-   none, so an upgrade does not call a stored anchor malformed. Shape validity is not a
-   proof: such an anchor verifies only when the nested document reference, its section
-   and the authorized source proof all resolve, and otherwise fails closed by name.
+3. **Validate Fact shape before I/O; the Memory carrier only checks presence and type.**
+   Every Fact anchor passes `valid_fact_anchor`, the complete shape gate and refusal
+   authority: a positive schema version, a non-empty source id, a named document
+   (`collection`, `entry_id`) or the persisted legacy `quote_span` nesting, a positive
+   span version, a string section id (or the legacy `null`), `byte_start < byte_end`
+   and a 32-character lowercase hex digest. Apply it before resolving a source: a
+   malformed Fact anchor that names an unreadable source keeps the named
+   malformed-anchor refusal and never becomes a storage error. Accept the legacy
+   `quote_span` nesting at that gate and resolve its document member there when the
+   namespace names none, so an upgrade does not call a stored anchor malformed. Memory
+   has no equivalent gate: `MemoryAnchorCarrier::from_quote_span` reuses
+   `SourceAnchorCarrier::from_value`, which requires only present members with the
+   right types — a two-member document reference, a `u64` version, a string section
+   id, `u64` byte bounds and a string digest. A Memory anchor the Fact gate would
+   reject (for example `byte_start >= byte_end`, `version: 0`, a short digest) still
+   reaches storage, so Memory validity is settled at resolution instead: the pinned
+   document must be in the admitted read set, admission must authorize it, a section
+   anchor must hydrate bytes equal to the record body, and a whole-document anchor
+   must cover exactly `[0, blob.len())` under a matching digest. Shape validity is not
+   a proof: an anchor verifies only when its document reference, its section and the
+   authorized source proof all resolve; a Fact otherwise fails closed by name, a
+   Memory record is excluded and listed as unanchored, and an unreadable source
+   surfaces only as the fixed bodyless storage error.
 4. **Prove the whole claimed range.** A whole-document anchor must cover
    `[0, blob.len())` and match the pinned digest. A correct digest for a proper subrange
    is not a whole-document proof.
 5. **Surface every relevant recorded outcome.** Memory assembly must query all
    recorded anchor outcomes, not stop at the first verified anchor. Release
-   revalidation must query the new admission's verifier before comparing metadata so a
-   newly unreadable source cannot release previously selected Memory.
+   revalidation proves the exact `(source_id, quote_span, body, revision)` tuple of each
+   Memory item the frame actually emits — read from the packed items after retrieval
+   modifiers and the M2 budget — against the new admission's verifier, never a freshly
+   recalled record that merely shares the id: a `false` answer, or an answer key this
+   admission never resolved, is a lost proof, not a cache miss to ignore, and refuses the
+   release as a moved frame. An item a modifier dropped or the budget truncated is not
+   emitted and so is not asked; a halted frame carries no soft Memory and asks nothing;
+   only a source fault stays the fixed bodyless storage error.
 6. **Keep hard and soft failure ordering explicit.** Hard-rule overflow returns the
    hard part and diagnostics even when soft Memory verification would fail. Normal
    budget still propagates source faults as the fixed bodyless storage error.
@@ -108,7 +129,7 @@ release.compare_metadata_only(first)?;
 
 ```text
 let snapshot = frame.admitted_snapshot();
-validate_anchor_shape(anchor)?;                   // malformed input never reaches storage
+validate_fact_anchor_shape(fact)?;                // complete gate, Fact only
 snapshot.resolve_anchors(&anchors).await?;        // answers on this admission's cache
 let verifier = snapshot.anchor_verifier();        // answer surface, not authority
 let source = snapshot.authorize_source(anchor)?;  // fresh trusted instant per authorization
@@ -123,7 +144,9 @@ production-verified. A persisted pre-`document_ref` Fact anchor under the legacy
 document reference, a resolvable section and an authorized source proof are all
 present; among anchors that pass that gate, a `section_id: null` or another member
 the typed carrier cannot parse stays shape-valid and is refused through the
-verification failure by name, as is one that names no document. A minimal Memory
-`{start, end}` span likewise resolves to no proof. Pre-overflow soft Memory I/O and
-duplicate pinned-source hydration are tracked performance residuals, not correctness
-claims.
+verification failure by name, as is one that names no document. A Memory anchor gets
+only the presence/type carrier, never that complete gate, so its validity is
+established at resolution and an unreadable malformed Memory source is the bodyless
+storage error. A minimal Memory `{start, end}` span likewise resolves to no proof.
+Pre-overflow soft Memory I/O and duplicate pinned-source hydration are tracked
+performance residuals, not correctness claims.
