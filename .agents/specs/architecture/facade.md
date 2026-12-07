@@ -74,8 +74,8 @@ the composed code's, not a second vocabulary:
   `InvalidInput` when the pinned version is not the canonical source envelope.
 - `start_ingest` answers `InvalidInput` when the run id is outside its 1–128-byte, control-free
   domain, the methodology is unsupported, the concurrency bound is not positive or exceeds the
-  supported maximum, the receipt does not commit exactly the declared ordered sources, a pinned
-  digest mismatches, or a run with work left has no bound collaborators or journal publisher;
+  supported maximum of 64, the receipt does not commit exactly the declared ordered sources, a
+  pinned digest mismatches, or a run with work left has no bound collaborators or journal publisher;
   `IdempotencyConflict` for the same run id under a different manifest; and `NotFound` when a
   pinned committed source cannot be read — the unreadable committed import above. It looks no run
   id up, so an unknown-run `NotFound` belongs to `ingest_status` and `resume_ingest` only.

@@ -3218,7 +3218,7 @@ async fn a_bound_above_the_supported_maximum_is_refused_without_journaling() {
         .handle
         .import_documents(&one_document("spec.bound", "bound line\n"))
         .await);
-    let over = tokio::sync::Semaphore::MAX_PERMITS + 1;
+    let over = 65;
     let refusal = rejected(
         fixture
             .handle
@@ -3286,6 +3286,29 @@ async fn a_bound_above_the_supported_maximum_is_refused_without_journaling() {
     );
     assert_eq!(extractor_calls.load(Ordering::SeqCst), 0);
     assert_eq!(reviewer_calls.load(Ordering::SeqCst), 0);
+}
+
+/// The ceiling is a small explicit constant, not the semaphore's practical maximum: one, two and
+/// the ceiling itself are accepted, and the next bound is refused.
+#[tokio::test]
+async fn the_concurrency_ceiling_serves_one_two_and_the_maximum() {
+    let fixture = fixture().await;
+    for (run_id, entry_id, bound) in [
+        ("run-bound-one", "spec.one", 1),
+        ("run-bound-two", "spec.two", 2),
+        ("run-bound-max", "spec.max", 64),
+    ] {
+        let imported = ok(fixture
+            .handle
+            .import_documents(&one_document(entry_id, "bound line\n"))
+            .await);
+        let started = ok(fixture
+            .handle
+            .start_ingest(&run_request_at(run_id, imported, "Record it.", bound))
+            .await);
+        assert_eq!(started.state, "completed", "{run_id}: {started:?}");
+        assert_eq!(started.manifest.concurrency, bound);
+    }
 }
 
 /// The blocking mock only overlaps on a multi-thread runtime, as a real awaited provider call does.
