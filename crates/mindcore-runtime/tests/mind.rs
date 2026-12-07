@@ -2473,7 +2473,7 @@ mod frame_refusal {
             }
             let digest = blake3::hash(b"hello").to_hex().to_string();
             Ok(anchor["source_id"] == "source"
-                && anchor["extensions"]["mindcore"]["quote_span"]["span_digest"] == digest[..32])
+                && anchor["extensions"]["mindcore"]["span_digest"] == digest[..32])
         }
     }
 
@@ -2496,22 +2496,65 @@ mod frame_refusal {
         }
     }
 
+    /// The admission's snapshot carries this session's verifiers, so an anchor is checked against
+    /// the admission it arrived with rather than the principal-wide session.
+    struct VerifiedSnapshot<'a> {
+        inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
+        verifier: &'a VerifiedSession,
+    }
+
+    #[async_trait]
+    impl mindcore_spi::frame::FrameSnapshot for VerifiedSnapshot<'_> {
+        fn content(&self) -> &mindcore_spi::frame::FrameContent {
+            self.inner.content()
+        }
+
+        fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
+            Some(self.verifier)
+        }
+
+        fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
+            Some(self.verifier)
+        }
+
+        async fn read_rules(&self) -> Result<RuleSet, SpiError> {
+            self.inner.read_rules().await
+        }
+
+        async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
+            self.inner.document_heads().await
+        }
+
+        async fn search(&self, input: &RetrievalInput) -> Result<RetrievalResponse, SpiError> {
+            self.inner.search(input).await
+        }
+
+        async fn recall(
+            &self,
+            request: &spoke_schemas::MemoryRecallRequest,
+            query: Option<&mindcore_spi::VectorQuery>,
+        ) -> Result<mindcore_spi::PageVectors, SpiError> {
+            self.inner.recall(request, query).await
+        }
+
+        async fn revalidate_release(&self) -> Result<(), SpiError> {
+            self.inner.revalidate_release().await
+        }
+    }
+
     #[async_trait]
     impl mindcore_spi::frame::FrameSession for VerifiedSession {
         fn principal(&self) -> &Principal {
             self.0.principal()
         }
-        fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
-            Some(self)
-        }
-        fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
-            Some(self)
-        }
         async fn admit(
             &self,
             mind_id: &str,
         ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
-            self.0.admit(mind_id).await
+            Ok(Box::new(VerifiedSnapshot {
+                inner: self.0.admit(mind_id).await?,
+                verifier: self,
+            }))
         }
     }
 
@@ -2737,9 +2780,6 @@ mod frame_refusal {
     impl mindcore_spi::frame::FrameSession for FillingSession {
         fn principal(&self) -> &Principal {
             self.inner.principal()
-        }
-        fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
-            self.inner.memory_anchor_verifier()
         }
         async fn admit(
             &self,
@@ -3776,38 +3816,43 @@ mod frame_refusal {
             ),
             (
                 "valid-anchor",
-                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {
+                    "document_ref": {"collection": &collection, "entry_id": "frame.doc"},
                     "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
                     "span_digest": &blake3::hash(b"hello").to_hex().to_string()[..32]
-                }}}}),
+                }}}),
             ),
             (
                 "invalid-range",
-                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {
+                    "document_ref": {"collection": &collection, "entry_id": "frame.doc"},
                     "version": 1, "section_id": "section", "byte_start": 5, "byte_end": 5,
                     "span_digest": "0123456789abcdef0123456789abcdef"
-                }}}}),
+                }}}),
             ),
             (
                 "wrong-source",
-                json!({"schema_version": 1, "source_id": "missing-source", "extensions": {"mindcore": {"quote_span": {
+                json!({"schema_version": 1, "source_id": "missing-source", "extensions": {"mindcore": {
+                    "document_ref": {"collection": &collection, "entry_id": "frame.doc"},
                     "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
                     "span_digest": &blake3::hash(b"hello").to_hex().to_string()[..32]
-                }}}}),
+                }}}),
             ),
             (
                 "wrong-digest",
-                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {
+                    "document_ref": {"collection": &collection, "entry_id": "frame.doc"},
                     "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
                     "span_digest": "0123456789abcdef0123456789abcdef"
-                }}}}),
+                }}}),
             ),
             (
                 "unavailable-source",
-                json!({"schema_version": 1, "source_id": "unavailable-source", "extensions": {"mindcore": {"quote_span": {
+                json!({"schema_version": 1, "source_id": "unavailable-source", "extensions": {"mindcore": {
+                    "document_ref": {"collection": &collection, "entry_id": "frame.doc"},
                     "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
                     "span_digest": &blake3::hash(b"hello").to_hex().to_string()[..32]
-                }}}}),
+                }}}),
             ),
         ] {
             let mut payload: Value = serde_json::from_str(&template).unwrap();
