@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -1521,4 +1521,75 @@ async fn source_movement_between_admission_and_release_still_refuses() {
             frame.m1.len()
         ),
     }
+}
+
+/// AC: anchor admission reads the frame's trusted clock. A finite grant that is live at the host
+/// instant but already expired at the wall clock still verifies section- and whole-document Fact
+/// and Memory anchors, because every authorization decision of the frame is taken at that instant.
+/// The facade's `Mind::open` re-reads the grant at the wall clock, so this case drives the
+/// production frame session, which is the composition the facade hands its snapshots to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finite_grant_live_at_host_time_verifies_both_anchor_forms() {
+    let fixture = Fixture::open().await;
+    let (start, end, digest) = fixture.note_handle();
+    let whole_digest = blake3::hash(DOCUMENT).to_hex()[..32].to_owned();
+    fixture
+        .put_fact("spec.fact", fixture.anchor("note", start, end, &digest))
+        .await;
+    fixture
+        .put_fact(
+            "spec.whole",
+            fixture.anchor("", 0, DOCUMENT.len() as u64, &whole_digest),
+        )
+        .await;
+    let body = fixture.note_body();
+    fixture
+        .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
+        .await;
+    let whole = String::from_utf8(DOCUMENT.to_vec()).expect("the document is UTF-8");
+    fixture
+        .put_memory_record("rec_whole", &whole, fixture.memory_whole_anchor())
+        .await;
+
+    let host_now = Utc::now() - Duration::hours(24);
+    let expires_at = host_now + Duration::hours(1);
+    assert!(
+        expires_at < Utc::now(),
+        "the fixture's grant is expired at the wall clock"
+    );
+    sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE space_id = ?")
+        .bind(expires_at.to_rfc3339())
+        .bind(MIND)
+        .execute(&fixture.pool)
+        .await
+        .expect("the finite grant window");
+
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(host_now)),
+        )
+        .await);
+    let frame = fixture
+        .assemble_with(session)
+        .await
+        .expect("the grant is live at the frame's trusted clock");
+    assert!(
+        frame.m1.iter().any(|rule| rule.entry_id == "spec.fact"),
+        "the section-backed Fact verifies at the host instant"
+    );
+    assert!(
+        frame.m1.iter().any(|rule| rule.entry_id == "spec.whole"),
+        "the whole-document Fact verifies at the host instant"
+    );
+    assert!(
+        Fixture::memory_item(&frame, "rec_note"),
+        "the section-backed Memory anchor verifies at the host instant"
+    );
+    assert!(
+        Fixture::memory_item(&frame, "rec_whole"),
+        "the whole-document Memory anchor verifies at the host instant"
+    );
 }

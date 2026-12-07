@@ -843,6 +843,8 @@ impl MindKnowledgePort {
 pub struct SqliteReadAdmission {
     pool: SqlitePool,
     principal: String,
+    /// The trusted host instant a frame bound; `None` reads the grant at the wall clock.
+    authorization_time: Option<chrono::DateTime<Utc>>,
 }
 
 impl SqliteReadAdmission {
@@ -851,7 +853,21 @@ impl SqliteReadAdmission {
         Self {
             pool,
             principal: principal.into(),
+            authorization_time: None,
         }
+    }
+
+    /// The same port bound to a trusted host instant: every grant it reads is evaluated at `now`
+    /// instead of the wall clock. A frame binds the instance it admitted the frame with, so a
+    /// grant live at admission cannot expire between admission and anchor resolution.
+    #[must_use]
+    pub fn at(mut self, now: chrono::DateTime<Utc>) -> Self {
+        self.authorization_time = Some(now);
+        self
+    }
+
+    fn authorization_time(&self) -> chrono::DateTime<Utc> {
+        self.authorization_time.unwrap_or_else(Utc::now)
     }
 
     /// The live grant and every named version's disclosure, read in one transaction: the decision
@@ -864,11 +880,12 @@ impl SqliteReadAdmission {
     /// document.
     async fn verify(&self, mind: &str, versions: &[DocumentVersion]) -> Result<(), KnowledgeError> {
         let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
-        if let SpokeResult::Reject(reject) = authorize_knowledge(
+        if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
             &SpaceId::new(mind),
             &[KNOWLEDGE_READ],
+            self.authorization_time(),
         )
         .await
         {
@@ -1085,7 +1102,7 @@ impl ReadAdmission for SqliteReadAdmission {
     /// is one committed authority state; the ranking boundary re-derives it and refuses a set that
     /// moved.
     async fn candidates(&self, scope: &ReadScope) -> Result<Vec<DocumentVersion>, KnowledgeError> {
-        self.candidates_at(scope, Utc::now()).await
+        self.candidates_at(scope, self.authorization_time()).await
     }
 }
 

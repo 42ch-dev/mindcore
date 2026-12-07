@@ -846,10 +846,13 @@ impl AdmittedFrame<'_> {
         &self,
         facts: &[mindcore_spi::frame::RuleFact],
     ) -> Result<(), mindcore_spi::SpiError> {
+        // The frame's own trusted clock authorizes these source reads, exactly as admission,
+        // the read set and release do; the wall clock would refuse a grant live at host time.
         let admission = SqliteReadAdmission::new(
             self.session.authority.pool.clone(),
             self.session.principal.principal_id.as_str().to_owned(),
-        );
+        )
+        .at(self.session.clock.now());
         let documents: Arc<dyn DocumentStore> = self.session.documents.clone();
         let binding = ProjectionReadBinding::new(self.session.authority.pool.clone(), documents);
         let reader = AdmittedReadBinding {
@@ -933,7 +936,8 @@ impl AdmittedFrame<'_> {
         let admission = SqliteReadAdmission::new(
             self.session.authority.pool.clone(),
             self.session.principal.principal_id.as_str().to_owned(),
-        );
+        )
+        .at(self.session.clock.now());
         let documents: Arc<dyn DocumentStore> = self.session.documents.clone();
         let binding = ProjectionReadBinding::new(self.session.authority.pool.clone(), documents);
         let reader = AdmittedReadBinding {
