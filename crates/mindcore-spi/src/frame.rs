@@ -492,13 +492,54 @@ fn vector_snapshot(records: &[crate::PageVector]) -> Vec<(String, Option<String>
     vectors
 }
 
+/// One Memory proof a frame emits: the exact tuple its `FrameItem::Memory` anchor and body carry,
+/// so release revalidation asks the verifier about what was published rather than about a freshly
+/// recalled record that merely shares the id.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct EmittedMemoryProof {
+    source_id: String,
+    quote_span: Value,
+    body: String,
+    revision: u64,
+}
+
+/// The release proof one packed Memory item carries, or `None` when the item carries no usable
+/// anchor (`verified_memory_anchor` only asks anchors with a typed `quote_span`, so such an item
+/// was never selected). Read from the item itself, never from a later recall.
+fn emitted_memory_proof(item: &FrameItem) -> Option<EmittedMemoryProof> {
+    let FrameItem::Memory {
+        body,
+        version,
+        anchor,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let quote_span = anchor
+        .get("extensions")?
+        .get("mindcore")?
+        .get("quote_span")
+        .filter(|span| span.is_object())?;
+    let source_id = anchor.get("source_id")?.as_str()?;
+    if source_id.is_empty() {
+        return None;
+    }
+    Some(EmittedMemoryProof {
+        source_id: source_id.to_owned(),
+        quote_span: quote_span.clone(),
+        body: body.get("text")?.as_str()?.to_owned(),
+        revision: *version,
+    })
+}
+
 async fn revalidate(
     session: &dyn FrameSession,
     request: &FrameRequest<'_>,
     content: &FrameContent,
     rules: &RuleSet,
     watermark: &Watermark,
-    selected_memory: Option<&[(String, u64)]>,
+    emitted_memory: Option<&[EmittedMemoryProof]>,
 ) -> Result<(), SpiError> {
     let current = session.admit(request.mind_id).await?;
     if current.content() != content || current.read_rules().await? != *rules {
@@ -507,30 +548,25 @@ async fn revalidate(
     let records = current
         .recall(&request.memory, request.retrieval.query.as_ref())
         .await?;
-    // The comparison below reads metadata only, so an unchanged record whose source stopped
-    // proving keeps it identical. Ask this admission's verifier about every record this release
-    // would publish first: `Some` proves it, `None` — a `false` answer or a key this admission
-    // never resolved — means the release can no longer prove what it would publish, so the frame
-    // moved and nothing is released. A source fault stays what it always was: the verifier's `Err`
-    // propagates as the fixed storage error. A record no longer on the page is left to the
-    // comparison below. A halted frame carries no soft Memory, so its release asks nothing
-    // (F-301).
-    if let Some(selected) = selected_memory.filter(|selected| !selected.is_empty()) {
+    // The comparison below reads metadata only, so a record that keeps its id and revision while
+    // its body or provenance changes looks identical to it. Ask this admission's verifier about
+    // each Memory proof the frame actually emits — the exact `(source_id, quote_span, body,
+    // revision)` tuple, not a freshly recalled record that merely shares the id: `true` proves it,
+    // a `false` answer or a key this admission never resolved leaves the emitted proof unproven, so
+    // the frame moved and nothing is released. A source fault stays what it always was: the
+    // verifier's `Err` propagates as the fixed storage error. An item omitted by a modifier or the
+    // budget is not emitted, so it is not asked. A halted frame carries no soft Memory, so its
+    // release asks nothing (F-301).
+    if let Some(emitted) = emitted_memory.filter(|emitted| !emitted.is_empty()) {
         let verifier = current.memory_anchor_verifier().ok_or_else(moved_frame)?;
-        for (record_id, revision) in selected {
-            let record = records.iter().find_map(|row| match &row.record {
-                spoke_schemas::RetainedRecord::LiveRecord(record)
-                    if record.record_id.as_str() == record_id
-                        && record.revision.get() == *revision =>
-                {
-                    Some(record)
-                }
-                _ => None,
-            });
-            if let Some(record) = record {
-                if verified_memory_anchor(verifier, record)?.is_none() {
-                    return Err(moved_frame());
-                }
+        for proof in emitted {
+            if !verifier.verify(
+                &proof.source_id,
+                &proof.quote_span,
+                &proof.body,
+                proof.revision,
+            )? {
+                return Err(moved_frame());
             }
         }
     }
@@ -637,9 +673,9 @@ pub(crate) struct FrameRelease {
     content: FrameContent,
     rules: RuleSet,
     watermark: Watermark,
-    /// The Memory records this frame selected for release, `(record_id, revision)`. Empty for a
-    /// halted frame, which carries no soft Memory and so never asks the Memory verifier.
-    selected_memory: Vec<(String, u64)>,
+    /// The Memory proofs this frame actually emits, in packed order. Empty for a halted frame,
+    /// which carries no soft Memory and so never asks the Memory verifier.
+    emitted_memory: Vec<EmittedMemoryProof>,
 }
 
 impl FrameRelease {
@@ -656,7 +692,7 @@ impl FrameRelease {
             &self.content,
             &self.rules,
             &self.watermark,
-            Some(&self.selected_memory),
+            Some(&self.emitted_memory),
         )
         .await
     }
@@ -868,7 +904,7 @@ pub(crate) async fn assemble_session_releasing(
                 content: content.clone(),
                 rules: original_rules,
                 watermark,
-                selected_memory: Vec::new(),
+                emitted_memory: Vec::new(),
             },
         ));
     }
@@ -955,14 +991,6 @@ pub(crate) async fn assemble_session_releasing(
     }
     unanchored.sort();
     unanchored.dedup();
-    // The verified selection this release must still prove: every record whose anchor answered
-    // here, before the M2 budget decides what is packed. A record without a proof never entered
-    // the selection, so losing one afterwards is not this frame's concern.
-    let mut selected_memory: Vec<(String, u64)> = verified_memory
-        .iter()
-        .map(|(record, _, _)| (record.record_id.as_str().to_owned(), record.revision.get()))
-        .collect();
-    selected_memory.sort();
     let knowledge = admitted.search(input).await?.candidates;
     verified_memory
         .sort_by(|left, right| left.0.record_id.as_str().cmp(right.0.record_id.as_str()));
@@ -1058,13 +1086,15 @@ pub(crate) async fn assemble_session_releasing(
             packed.push(item);
         }
     }
+    let emitted_memory: Vec<EmittedMemoryProof> =
+        packed.iter().filter_map(emitted_memory_proof).collect();
     revalidate(
         session,
         request,
         content,
         &original_rules,
         &watermark,
-        Some(&selected_memory),
+        Some(&emitted_memory),
     )
     .await?;
     let frame = MindFrame {
@@ -1092,7 +1122,7 @@ pub(crate) async fn assemble_session_releasing(
             content: content.clone(),
             rules: original_rules,
             watermark,
-            selected_memory,
+            emitted_memory,
         },
     ))
 }

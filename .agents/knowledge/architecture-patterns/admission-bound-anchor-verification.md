@@ -78,15 +78,15 @@ real normal-budget fault or a fault discovered during release revalidation.
    `[0, blob.len())` and match the pinned digest. A correct digest for a proper subrange
    is not a whole-document proof.
 5. **Surface every relevant recorded outcome.** Memory assembly must query all
-   recorded anchor outcomes, not stop at the first verified anchor, and the release
-   watermark carries the verified selection — the records that actually answered —
-   rather than every recalled record. Release revalidation re-asks the new admission's
-   verifier about each selected record before comparing metadata: a record that
-   answered `false`, or whose answer key (source, span, body, revision) this admission
-   never resolved, is a lost proof, not a cache miss to ignore, and refuses the release
-   as a moved frame. A record no longer on the page is left to the metadata comparison,
-   a halted frame carries no soft Memory and asks nothing, and only a source fault
-   stays the fixed bodyless storage error.
+   recorded anchor outcomes, not stop at the first verified anchor. Release
+   revalidation proves the exact `(source_id, quote_span, body, revision)` tuple of each
+   Memory item the frame actually emits — read from the packed items after retrieval
+   modifiers and the M2 budget — against the new admission's verifier, never a freshly
+   recalled record that merely shares the id: a `false` answer, or an answer key this
+   admission never resolved, is a lost proof, not a cache miss to ignore, and refuses the
+   release as a moved frame. An item a modifier dropped or the budget truncated is not
+   emitted and so is not asked; a halted frame carries no soft Memory and asks nothing;
+   only a source fault stays the fixed bodyless storage error.
 6. **Keep hard and soft failure ordering explicit.** Hard-rule overflow returns the
    hard part and diagnostics even when soft Memory verification would fail. Normal
    budget still propagates source faults as the fixed bodyless storage error.

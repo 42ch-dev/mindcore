@@ -310,10 +310,6 @@ impl Fixture {
         anchor
     }
 
-    fn request(&self) -> FrameRequest<'_> {
-        self.request_for(4000)
-    }
-
     fn request_for(&self, budget: usize) -> FrameRequest<'_> {
         FrameRequest {
             mind_id: MIND,
@@ -347,6 +343,17 @@ impl Fixture {
         &self,
         session: Arc<dyn mindcore_spi::frame::FrameSession>,
     ) -> Result<mindcore_spi::MindFrame, SpokeReject> {
+        self.assemble_releasing(session, None, 4000).await
+    }
+
+    /// The same assembly with an optional retrieval modifier and a chosen M2 budget, so a test can
+    /// observe what the frame emits after both have acted.
+    async fn assemble_releasing(
+        &self,
+        session: Arc<dyn mindcore_spi::frame::FrameSession>,
+        modifier: Option<&dyn mindcore_spi::frame::RetrievalMod>,
+        budget: usize,
+    ) -> Result<mindcore_spi::MindFrame, SpokeReject> {
         let admission = FrameAdmission::default();
         let documents = MemoryDocumentStore::default();
         let deps = FrameDeps {
@@ -361,7 +368,13 @@ impl Fixture {
         )
         .with_frame_session(session);
         match workflows
-            .assemble_mind_frame(&principal(), &self.request(), &deps, Utc::now(), None)
+            .assemble_mind_frame(
+                &principal(),
+                &self.request_for(budget),
+                &deps,
+                Utc::now(),
+                modifier,
+            )
             .await
         {
             Ok(frame) => Ok(frame),
@@ -1607,6 +1620,249 @@ async fn a_proof_lost_between_assembly_and_release_refuses_the_frame() {
             frame.m2.len()
         ),
     }
+}
+
+/// AC: the release proves the exact `(source_id, quote_span, body, revision)` tuple the frame
+/// emits. A record replaced by a different record that keeps the same id and revision — and whose
+/// new body happens to verify against the same section, so a re-asked record-level check would
+/// accept it — must still refuse: the emitted pair's body is no longer what its anchor proves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_same_revision_body_replacement_refuses_the_emitted_proof() {
+    let fixture = Fixture::open().await;
+    let body = fixture.note_body();
+    fixture
+        .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
+        .await;
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(Utc::now())),
+        )
+        .await);
+    let control = fixture
+        .assemble_with(session.clone())
+        .await
+        .expect("the untouched session releases the verified record");
+    assert!(Fixture::memory_item(&control, "rec_note"));
+
+    // Replace the record under the same id and revision: a new body with a new, self-consistent
+    // anchor that proves against the very same document. The recalled record now carries a valid
+    // proof, so only asking about the emitted tuple can refuse the release.
+    let replacement_body = String::from_utf8(DOCUMENT.to_vec()).expect("the document is UTF-8");
+    let replacement_anchor = fixture.memory_whole_anchor();
+    let pool = fixture.pool.clone();
+    let replaced = Arc::new(FaultingRelease {
+        inner: session,
+        fault: Box::new(move || {
+            let pool = pool.clone();
+            let replacement_body = replacement_body.clone();
+            let replacement_anchor = replacement_anchor.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("the fault's runtime")
+                    .block_on(async move {
+                        let provenance = json!({
+                            "source_context_ids": [],
+                            "anchors": [{
+                                "schema_version": 1,
+                                "source_id": format!("docs/{SOURCE}"),
+                                "extensions": { "mindcore": { "quote_span": replacement_anchor } },
+                            }],
+                            "captured_by": OWNER,
+                            "captured_at": "2020-01-01T00:00:00Z",
+                        });
+                        sqlx::query(
+                            "UPDATE memory_records SET content_json = ?, provenance_json = ? \
+                             WHERE record_id = 'rec_note'",
+                        )
+                        .bind(json!({ "text": replacement_body }).to_string())
+                        .bind(provenance.to_string())
+                        .execute(&pool)
+                        .await
+                        .expect("the record is replaced under the same revision");
+                    });
+            })
+            .join()
+            .expect("the fault thread finishes");
+        }),
+        admissions: AtomicUsize::new(0),
+    });
+    match fixture.assemble_with(replaced).await {
+        Err(refusal) => {
+            assert_eq!(
+                refusal.code,
+                SpokeRejectCode::RevisionConflict,
+                "the replaced proof refuses as a moved frame: {}",
+                refusal.message
+            );
+            assert_eq!(refusal.message, "frame snapshot moved; retry assembly");
+            assert!(
+                !refusal.message.contains(MEMORY_MARKER) && !refusal.message.contains(&body),
+                "the refusal carries no Memory body byte"
+            );
+            assert!(refusal.details.is_none(), "{:?}", refusal.details);
+        }
+        Ok(frame) => panic!(
+            "an emitted proof the record no longer carries must not be released; memory={}",
+            frame.m2.len()
+        ),
+    }
+}
+
+/// A retrieval modifier that drops every Memory item, keeping only Knowledge.
+struct DropMemory;
+
+impl mindcore_spi::frame::RetrievalMod for DropMemory {
+    fn id(&self) -> &str {
+        "drop-memory"
+    }
+
+    fn modify(
+        &self,
+        _: &mindcore_spi::frame::RetrievalModContext<'_>,
+        candidates: &[mindcore_spi::frame_binding::FrameItem],
+    ) -> Vec<mindcore_spi::frame_binding::FrameItem> {
+        candidates
+            .iter()
+            .filter(|item| !matches!(item, mindcore_spi::frame_binding::FrameItem::Memory { .. }))
+            .cloned()
+            .collect()
+    }
+}
+
+/// AC: an item a retrieval modifier removes is not emitted, so its lost proof cannot block the
+/// release. The modifier drops the Memory record; its later proof loss is then irrelevant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_modifier_removed_record_never_blocks_the_release() {
+    let fixture = Fixture::open().await;
+    let body = fixture.note_body();
+    fixture
+        .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
+        .await;
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(Utc::now())),
+        )
+        .await);
+    let control = fixture
+        .assemble_releasing(session.clone(), Some(&DropMemory), 4000)
+        .await
+        .expect("a modifier that drops Memory still releases the frame");
+    assert!(!Fixture::memory_item(&control, "rec_note"));
+
+    // The record's proof is lost during the release window; nothing changes, because it is not
+    // emitted and so never asked.
+    let pool = fixture.pool.clone();
+    let dropping = Arc::new(FaultingRelease {
+        inner: session,
+        fault: Box::new(move || {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("the fault's runtime")
+                    .block_on(async move {
+                        sqlx::query(
+                            "UPDATE memory_records SET content_json = ? \
+                             WHERE record_id = 'rec_note'",
+                        )
+                        .bind(
+                            json!({ "text": format!("{MEMORY_MARKER} not the section bytes") })
+                                .to_string(),
+                        )
+                        .execute(&pool)
+                        .await
+                        .expect("the record body moves");
+                    });
+            })
+            .join()
+            .expect("the fault thread finishes");
+        }),
+        admissions: AtomicUsize::new(0),
+    });
+    let frame = fixture
+        .assemble_releasing(dropping, Some(&DropMemory), 4000)
+        .await
+        .expect("a dropped record's lost proof must not refuse the release");
+    assert!(!Fixture::memory_item(&frame, "rec_note"));
+}
+
+/// AC: a record the M2 budget truncates is not emitted, so its lost proof cannot block the
+/// release. The record is proven at assembly, then the budget drops it from `m2`; only after that
+/// does its body move off the pinned section.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_budget_truncated_record_never_blocks_the_release() {
+    let fixture = Fixture::open().await;
+    let body = fixture.note_body();
+    fixture
+        .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
+        .await;
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(Utc::now())),
+        )
+        .await);
+    // The mandatory slots plus this record's own size exceed a small budget, so the record is
+    // truncated out of `m2` and named, while the frame still releases.
+    let control = fixture
+        .assemble_releasing(session.clone(), None, 200)
+        .await
+        .expect("a truncated Memory record still releases the frame");
+    assert!(!Fixture::memory_item(&control, "rec_note"));
+    assert!(
+        control
+            .completeness_flags
+            .truncated
+            .contains(&"rec_note".to_owned()),
+        "the omitted record is named: {:?}",
+        control.completeness_flags.truncated
+    );
+
+    let pool = fixture.pool.clone();
+    let truncating = Arc::new(FaultingRelease {
+        inner: session,
+        fault: Box::new(move || {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("the fault's runtime")
+                    .block_on(async move {
+                        sqlx::query(
+                            "UPDATE memory_records SET content_json = ? \
+                             WHERE record_id = 'rec_note'",
+                        )
+                        .bind(
+                            json!({ "text": format!("{MEMORY_MARKER} not the section bytes") })
+                                .to_string(),
+                        )
+                        .execute(&pool)
+                        .await
+                        .expect("the record body moves");
+                    });
+            })
+            .join()
+            .expect("the fault thread finishes");
+        }),
+        admissions: AtomicUsize::new(0),
+    });
+    let frame = fixture
+        .assemble_releasing(truncating, None, 200)
+        .await
+        .expect("a truncated record's lost proof must not refuse the release");
+    assert!(!Fixture::memory_item(&frame, "rec_note"));
 }
 
 /// AC: both production entry paths — the `Mind` facade and the SPOKE frame tool — receive the
