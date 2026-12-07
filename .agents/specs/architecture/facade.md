@@ -45,18 +45,33 @@ with the binding's and the workflow's own refusals.
 | `knowledge_put(entry, expected)` | `write_entry` — the one cognition validation boundary — on the row's collection | one `BEGIN IMMEDIATE`, committed | space-wide `knowledge_write` |
 | `knowledge_list()` | `list_entries_in` on the row's collection — bounded: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and the facade offers no pagination | one read transaction, rolled back | space-wide `knowledge_read` |
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
-| `import_documents(&DocumentImport)` | `entry::batch::documents` — the existing document gate — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
+| `import_documents(&DocumentImport)` | `entry::batch::documents_with_request_digest` — the existing document gate, which also returns the request digest it bound — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
 | `read_document(entry_id, version)` | `MindHistoryReads::history_scoped` on the row's collection — its admission transaction, then the document store's own `log` and `blob` reads — then the envelope is verified and decoded | an admission transaction, committed; then the store's Git reads, no SQLite transaction | scoped `knowledge_read`, re-admitted per read |
-| `start_ingest(&StartIngest)` | `write_receipt` on the import's request, `read_document` per pinned source with a digest check, then `ingest::start` journaling the run and its chunks | the receipt and each pinned source are read outside it; the run and its chunks are written in one `BEGIN IMMEDIATE` | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
+| `start_ingest(&StartIngest)` | `write_receipt` on the import's request, one ordered comparison against the receipt's complete committed outcome list, `read_document` per pinned source with a digest check, then `ingest::start` journaling the run and its chunks | the receipt and each pinned source are read outside it; the replay read resolves an existing run with no transaction; a new run and all its chunks are written in one `BEGIN IMMEDIATE`, the chunk rows in bounded multi-row inserts | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
 | `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks on one pooled connection | an admission transaction, committed by `batch_context`; then two plain reads on that connection, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
 | `resume_ingest(run_id)` | `ingest_authority`, the same `ingest::status` journal read, then the manifest's `write_receipt` re-read, which authorizes again on its own transaction before it looks the intent up; writes no document, chunk or journal row | an admission transaction, committed; the journal's two reads with no explicit transaction and nothing rolled back; then the receipt call's own admission transaction, committed, before its pooled reads | the port's `batch_context` (`knowledge_write` and `knowledge_read`), re-checked by `write_receipt` |
 | `deliberate(&Deliberation)` | `SpiMindWorkflows::deliberate` with no subject, the row's carrier as holder and the Mind's id as assessment context | the workflow's own | space-wide `recall`, with the space-level withhold |
 
 No operation accepts a collection, an `owner` or a `viewpoint` from the caller. `Capture.subject`
 and `Recall.subject` are the caller's and are never defaulted; `review` reads its subject from the
-candidate's row. No step returns a facade-invented refusal: each is the registry's, the store's or
-the adapter's own code, and a revision below an entry's floor answers the store's
+candidate's row. No step returns a facade-invented refusal: each is the registry's, the store's, the
+adapter's or the gate's own code, and a revision below an entry's floor answers the store's
 `HistoryTruncated` and a moved revision its `StoredRevisionStale`.
+
+The source-import operations answer refusal classes of their own on top of that rule, and they are
+the composed code's, not a second vocabulary:
+
+- `import_documents` answers the gate's own batch refusals (`BATCH_EMPTY`, `BATCH_IDENTITY_INVALID`,
+  `DOCUMENT_LABEL_INVALID`, `REQUEST_DIGEST_MISMATCH`) and `IDEMPOTENCY_CONFLICT` for the same
+  identity under other bytes.
+- `read_document` answers the scoped history admission's `NOT_AUTHORIZED` and `NotFound`, and
+  `InvalidInput` when the pinned version is not the canonical source envelope.
+- `start_ingest` answers `InvalidInput` when the receipt does not commit exactly the declared
+  ordered sources or a pinned digest mismatches, `IdempotencyConflict` for the same run id under a
+  different manifest, and `NotFound` for a run this caller never journaled.
+
+Only the live-grant refusals are blanket: a handle without the authenticated composition, or one
+whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is interpreted.
 
 ### The `review` fold
 
@@ -161,22 +176,50 @@ carrier answers its records here, as `knowledge_get` returns the same carrier ve
 exact UTF-8 source as base64 in one fenced block, so ordinary text, CRLF, lone CR, trailing
 whitespace, fence text and non-ASCII never reach the document grammar. The batch is validated and
 declared before the gate's one decision point, so an invalid batch publishes nothing and the same
-identity and bytes replay from the same receipt. `read_document` re-admits the caller through the
-scoped history face, then verifies the envelope header, its canonical decimal `length`, the base64
-payload and UTF-8; any other stored form answers `InvalidInput`. Both operations refuse a handle
-without the authenticated composition with the fixed `NOT_AUTHORIZED`, and the live grant is read
-before the request is interpreted.
+identity and bytes replay from the same receipt. The batch binds `request_digest` once — it folds
+the item digests it just computed rather than re-encoding any payload — and answers that digest, so
+the result names the operation the receipt was written under.
+
+An import is **create-only**: every item carries `base: None`, so a new batch or `correction_round`
+cannot replace an occupied `entry_id`. `correction_round` changes the request identity, not the
+version fence — the store refuses the create and leaves the existing version alone. Changing a
+source therefore means a new id; replaying one means the original identity and bytes.
+
+`read_document` re-admits the caller through the scoped history face, then verifies the envelope
+header, its canonical decimal `length`, the base64 payload and UTF-8; any other stored form answers
+`InvalidInput`. Both operations refuse a handle without the authenticated composition with the fixed
+`NOT_AUTHORIZED`, and the live grant is read before the request is interpreted.
+
+A committed import can be unreadable. The gate commits its receipt and the Git head, then writes
+each published document's disclosure row outside the publication fence; when that step fails it
+keeps the committed answer, and `read_document` later answers `NotFound` for a source the receipt
+calls committed. Replaying the exact original identity and bytes is the repair the gate already
+owns: its replay path re-runs the metadata step for the same committed answer, republishes nothing,
+and creates no new version. The facade states the state rather than masking it, and `start_ingest`
+answers the same `NotFound` until the replay repairs it.
 
 `start_ingest` journals a run over documents an import already committed, and the journal is never
 evidence. It re-reads the receipt the import named (`request_id` + `request_digest`), requires a
-committed receipt naming every source at its declared version, reads each pinned version back and
-compares its BLAKE3 digest, and only then writes the run and all of its chunks in one immediate
-transaction. The manifest is immutable: the same run id with the same manifest answers the journaled
-run, a different manifest answers `IDEMPOTENCY_CONFLICT` without rewriting anything, and a duplicate
-pinned `(entry_id, version)` or an empty source list refuses before any row is written.
+committed receipt, and binds the run to that receipt's **complete ordered** outcome list: the
+declared sources must match it one for one, in order, at the same versions. A shortened, reordered,
+extended or retargeted projection of the same receipt is a different import and refuses. It then
+reads each pinned version back and compares its BLAKE3 digest, and only then writes the run and all
+of its chunks in one immediate transaction. The comparison is a single ordered pass over both
+lists, so receipt matching stays linear.
+
+A repeated run id is resolved by a plain read before any write transaction opens — the tenant's
+writer slot is not taken for an answer it already holds — and the identity is re-checked inside the
+transaction, which closes the read-to-insert window. The chunk rows of a new run go in bounded
+multi-row inserts inside that same transaction, so a line-dense corpus costs a statement per batch,
+not per chunk, and the run stays all-or-none. The manifest is immutable: the same run id with the
+same manifest answers the journaled run, a different manifest answers `IDEMPOTENCY_CONFLICT` without
+rewriting anything, and a duplicate pinned `(entry_id, version)` or an empty source list refuses
+before any row is written.
 
 `resume_ingest` re-reads the receipt its manifest names instead of inferring success from the run
-state, so a deleted or non-committed receipt refuses while the journal still reads `declared`. Both
+state, so a deleted or non-committed receipt, or a receipt whose committed list no longer matches the
+manifest's ordered sources, refuses while the journal still reads `declared`. It writes no document
+version, run row or chunk row. Both
 `ingest_status` and `resume_ingest` admit through the port's `batch_context` grant read — one
 transaction that commits before any row is read — and then read the run and chunk rows on a pooled
 connection with no explicit transaction and nothing rolled back. `resume_ingest` afterwards calls
@@ -248,10 +291,14 @@ host that needs it embeds the adapter or the served surface directly.
   changes — nothing has committed, so the retry class holds.
 - A candidate with no row defaults to revision 1; `review_candidate` answers its own `NotFound` for
   a candidate that never existed.
-- An ingest run is journaled only from a committed gate receipt that names every source at its
-  declared version; `resume_ingest` re-reads that receipt and never infers success from the journal.
+- An ingest run is journaled only from a committed gate receipt whose complete ordered outcome list
+  is exactly the run's declared sources, each at its pinned version; `resume_ingest` re-reads that
+  receipt and never infers success from the journal.
 - A run and its chunks stay `declared` in this slice: no provider call, no fabricated report, and a
-  resumed run rewrites nothing.
+  resumed run rewrites no document version, run row or chunk row. The receipt resolver it calls may
+  still repair its own receipt row.
+- A committed import whose disclosure row never landed answers `NotFound` on read; the repair is a
+  replay of the exact original import identity and bytes, not a new import.
 
 ## Where it lives
 

@@ -41,6 +41,13 @@ pub struct SourceDocument {
 }
 
 /// One document batch: the caller's identity and the sources it declares.
+///
+/// An import is **create-only**. Every item is written with no expected base, so a batch can only
+/// create a version: an `entry_id` that already exists refuses and keeps its version. A new
+/// `correction_round` changes the request identity, never the version fence — it cannot replace an
+/// occupied id. To replay a source, resend the original [`batch_id`](Self::batch_id),
+/// [`correction_round`](Self::correction_round) and bytes; to change one, choose an id nothing has
+/// occupied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentImport {
     pub batch_id: String,
@@ -182,12 +189,14 @@ impl Mind {
             family: Family::Documents,
             correction_round: import.correction_round,
         };
-        let request_digest = match batch::document_request_digest(&identity, &items, None) {
-            SpokeResult::Ok(digest) => digest,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let receipt = match batch::documents(split, &scope, &identity, &items, None).await {
-            SpokeResult::Ok(receipt) => receipt,
+        // The batch binds the request digest itself, so the payload the gate hashed once is the
+        // digest the result names. Nothing re-encodes the document items here.
+        let (receipt, request_digest) = match batch::documents_with_request_digest(
+            split, &scope, &identity, &items, None,
+        )
+        .await
+        {
+            SpokeResult::Ok(bound) => bound,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let documents = if receipt.state == BatchState::Committed {
@@ -260,11 +269,16 @@ impl Mind {
 
     /// Start one production run over documents an import already committed.
     ///
-    /// The run is journaled only after the existing gate receipt is re-read and every imported
-    /// document's pinned version is read back with a matching digest; a missing, changed,
-    /// incomplete or uncertain receipt refuses before any row is written. Repeating a run id with
+    /// The run is journaled only after the existing gate receipt is re-read, that receipt's
+    /// **complete ordered** committed outcome list matches the import's declared sources one for
+    /// one, and every pinned version is read back with a matching digest. A missing, changed,
+    /// incomplete or uncertain receipt, or a shortened, reordered, extended or retargeted
+    /// projection of the same receipt, refuses before any row is written. Repeating a run id with
     /// the same manifest answers the journaled run; a different manifest answers
     /// `IDEMPOTENCY_CONFLICT` without changing it.
+    ///
+    /// A run is seeded from exactly one wholly committed receipt. A terminal partial import cannot
+    /// seed a run over its published subset, and two imports cannot be merged into one run.
     pub async fn start_ingest(&self, request: &StartIngest) -> SpokeResult<IngestStatus> {
         let (port, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
@@ -328,8 +342,10 @@ impl Mind {
     }
 
     /// Resume one journaled run without executing it: the journal is never evidence, so the
-    /// receipt its manifest names is re-read and must still name every source as committed. The
-    /// run and its chunks come back unchanged and this call writes nothing.
+    /// receipt its manifest names is re-read and must still commit exactly the manifest's ordered
+    /// sources. The run and its chunks come back unchanged; this call writes no document version,
+    /// run row or chunk row. The receipt resolver behind it may still repair its own receipt row
+    /// when only the Git decision or head witness is durable.
     pub async fn resume_ingest(&self, run_id: &str) -> SpokeResult<IngestStatus> {
         let (port, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
@@ -764,19 +780,25 @@ fn receipt_refusal<T>() -> SpokeResult<T> {
     )
 }
 
-/// Refuse unless the receipt committed every named document at the named version.
+/// Refuse unless the receipt committed exactly these documents, at these versions, in this order.
+///
+/// A committed receipt carries the import's complete ordered outcome list, so the run's sources
+/// are that list and nothing else: a shortened, reordered, extended or retargeted projection is a
+/// different import, not another reading of the same receipt. One pass over both lists, so the
+/// check is linear in the receipt rather than one scan per source.
 fn receipt_covers<'a>(
     receipt: &ServedWriteReceipt,
-    documents: impl Iterator<Item = (&'a str, u64)>,
+    documents: impl ExactSizeIterator<Item = (&'a str, u64)>,
 ) -> SpokeResult<()> {
     let Receipt::Committed(outcomes) = &receipt.receipt else {
         return receipt_refusal();
     };
-    for (document_id, version) in documents {
-        let named = outcomes.iter().any(|outcome| {
-            outcome.published && outcome.entry_id == document_id && outcome.version == Some(version)
-        });
-        if !named {
+    if outcomes.len() != documents.len() {
+        return receipt_refusal();
+    }
+    for (outcome, (document_id, version)) in outcomes.iter().zip(documents) {
+        if !outcome.published || outcome.entry_id != document_id || outcome.version != Some(version)
+        {
             return receipt_refusal();
         }
     }

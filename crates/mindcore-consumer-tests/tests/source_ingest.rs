@@ -18,11 +18,10 @@ use mindcore_runtime::ingest::{
 };
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
-    activation, authority_database, CallerId, Mind, MindId, MindStore, Principal,
-    TenantAuthorities, TenantRepos,
+    activation, authority_database, BatchState, CallerId, Mind, MindId, MindStore, Principal,
+    SpokeReject, SpokeRejectCode, SpokeResult, TenantAuthorities, TenantRepos,
 };
 use serde_json::json;
-use spoke_operations::SpokeResult;
 use tempfile::TempDir;
 
 const OWNER: &str = "caller_wren";
@@ -40,7 +39,7 @@ fn ok<T>(result: SpokeResult<T>) -> T {
     }
 }
 
-fn refused<T>(result: SpokeResult<T>) -> spoke_operations::SpokeReject {
+fn refused<T>(result: SpokeResult<T>) -> SpokeReject {
     match result {
         SpokeResult::Reject(reject) => reject,
         SpokeResult::Ok(_) => panic!("expected a refusal"),
@@ -52,6 +51,8 @@ struct Host {
     _dir: TempDir,
     store: MindStore,
     store_path: std::path::PathBuf,
+    /// The authority root every handle was opened under: a cold reopen rebuilds them all from it.
+    root: std::path::PathBuf,
     repos: Arc<TenantRepos>,
     principal: Principal,
     mind: String,
@@ -62,7 +63,8 @@ struct Host {
 /// store, the activation seed the document gate requires, then the store and the handle.
 async fn host() -> Host {
     let dir = TempDir::new().expect("temporary root");
-    let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
+    let root = dir.path().join("root");
+    let authorities = Arc::new(ok(TenantAuthorities::open(root.clone()).await));
     let tenant = ok(authorities.for_tenant(TENANT).await);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant(TENANT).await);
@@ -91,6 +93,7 @@ async fn host() -> Host {
         _dir: dir,
         store,
         store_path,
+        root,
         repos,
         principal,
         mind: created.id.as_str().to_owned(),
@@ -144,6 +147,7 @@ async fn the_public_journey_survives_a_store_reopen() {
         _dir,
         store,
         store_path,
+        root,
         repos,
         principal,
         mind,
@@ -153,8 +157,8 @@ async fn the_public_journey_survives_a_store_reopen() {
 
     let imported = ok(handle.import_documents(&import).await);
     assert_eq!(
-        serde_json::to_value(&imported.receipt).expect("a receipt serializes")["state"],
-        "committed",
+        imported.receipt.state,
+        BatchState::Committed,
         "the gate committed the batch"
     );
     assert_eq!(imported.documents.len(), import.documents.len());
@@ -203,10 +207,21 @@ async fn the_public_journey_survives_a_store_reopen() {
         assert!(chunk.end > chunk.start);
     }
 
-    // The store is closed and reopened, not just the handle: what follows is read from a fresh
-    // connection over the same database file.
+    // The whole host composition is dropped and rebuilt from the same root — the tenant
+    // authorities, the repository cache, the store and the handle — so the reads below cannot be
+    // answered from the cached tenant pool the run was written through.
     drop(handle);
+    drop(repos);
     store.close().await;
+    let authorities = Arc::new(ok(TenantAuthorities::open(root.clone()).await));
+    let tenant = ok(authorities.for_tenant(TENANT).await);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    ok(repos.for_tenant(TENANT).await);
+    assert_eq!(
+        authority_database(&tenant),
+        store_path,
+        "the rebuilt tenant is the one the run was journaled in"
+    );
     let store = MindStore::open(&store_path)
         .await
         .expect("the authority store reopens");
@@ -240,7 +255,7 @@ async fn the_public_journey_survives_a_store_reopen() {
                     .await
             )
             .code,
-            spoke_operations::SpokeRejectCode::NotFound,
+            SpokeRejectCode::NotFound,
             "resume wrote no later version"
         );
     }
@@ -260,12 +275,12 @@ async fn an_unknown_run_is_not_found_and_a_bare_handle_imports_nothing() {
     let unknown = refused(host.handle.ingest_status("run-never-started").await);
     assert_eq!(
         unknown.code,
-        spoke_operations::SpokeRejectCode::NotFound,
+        SpokeRejectCode::NotFound,
         "the journal answers only runs this caller started"
     );
     assert_eq!(
         refused(host.handle.resume_ingest("run-never-started").await).code,
-        spoke_operations::SpokeRejectCode::NotFound
+        SpokeRejectCode::NotFound
     );
 
     // The unaudited handle is the documented unauthenticated open; it confers no write path.
@@ -280,7 +295,7 @@ async fn an_unknown_run_is_not_found_and_a_bare_handle_imports_nothing() {
     .await);
     assert_eq!(
         refused(bare.import_documents(&sources()).await).code,
-        spoke_operations::SpokeRejectCode::NotAuthorized,
+        SpokeRejectCode::NotAuthorized,
         "imports need the authenticated composition"
     );
 }

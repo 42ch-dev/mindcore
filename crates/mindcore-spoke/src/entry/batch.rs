@@ -1194,6 +1194,24 @@ pub async fn documents(
     items: &[DocumentItem<'_>],
     dependencies: Option<&Value>,
 ) -> SpokeResult<BatchReceipt> {
+    match documents_with_request_digest(port, scope, identity, items, dependencies).await {
+        SpokeResult::Ok((receipt, _)) => SpokeResult::Ok(receipt),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// [`documents`], carrying the gate request digest the declaration actually bound.
+///
+/// A caller that must name the operation digest its receipt was written under — the source-import
+/// facade does — reads it from here instead of folding the item payload a second time. Both answer
+/// the same receipt for the same inputs.
+pub async fn documents_with_request_digest(
+    port: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &[DocumentItem<'_>],
+    dependencies: Option<&Value>,
+) -> SpokeResult<(BatchReceipt, String)> {
     if identity.family != Family::Documents {
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
     }
@@ -1255,8 +1273,8 @@ pub async fn documents(
     };
     // The gate's identity covers the declared dependencies too: the same targets under a
     // different fence are a different write and must conflict instead of answering the old
-    // receipt.
-    let request_digest = match document_request_digest(identity, items, dependencies) {
+    // receipt. The item digests above are folded as they are, so no item payload is encoded twice.
+    let request_digest = match declared_request_digest(identity, &declared, dependencies) {
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -1307,15 +1325,18 @@ pub async fn documents(
                     .and_then(Value::as_str)
                     == Some(crate::entry::gate::WRITE_UNSETTLED) =>
         {
-            return BatchReceipt::derive(
-                identity,
-                Mode::Gate,
-                items.len(),
-                list_digest,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                GateAnswer::Unknown,
+            return bound(
+                BatchReceipt::derive(
+                    identity,
+                    Mode::Gate,
+                    items.len(),
+                    list_digest,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    GateAnswer::Unknown,
+                ),
+                &request_digest,
             );
         }
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1324,27 +1345,33 @@ pub async fn documents(
         crate::entry::receipt::Receipt::Committed(outcomes)
         | crate::entry::receipt::Receipt::Incomplete(outcomes) => outcomes,
         crate::entry::receipt::Receipt::InFlight => {
-            return BatchReceipt::derive(
-                identity,
-                Mode::Gate,
-                items.len(),
-                list_digest,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                GateAnswer::InFlight,
+            return bound(
+                BatchReceipt::derive(
+                    identity,
+                    Mode::Gate,
+                    items.len(),
+                    list_digest,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    GateAnswer::InFlight,
+                ),
+                &request_digest,
             )
         }
         crate::entry::receipt::Receipt::Unknown => {
-            return BatchReceipt::derive(
-                identity,
-                Mode::Gate,
-                items.len(),
-                list_digest,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                GateAnswer::Unknown,
+            return bound(
+                BatchReceipt::derive(
+                    identity,
+                    Mode::Gate,
+                    items.len(),
+                    list_digest,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    GateAnswer::Unknown,
+                ),
+                &request_digest,
             )
         }
     };
@@ -1384,23 +1411,39 @@ pub async fn documents(
             });
         }
     }
-    BatchReceipt::derive(
-        identity,
-        Mode::Gate,
-        items.len(),
-        list_digest,
-        committed,
-        incomplete,
-        Vec::new(),
-        GateAnswer::Decided,
+    bound(
+        BatchReceipt::derive(
+            identity,
+            Mode::Gate,
+            items.len(),
+            list_digest,
+            committed,
+            incomplete,
+            Vec::new(),
+            GateAnswer::Decided,
+        ),
+        &request_digest,
     )
+}
+
+/// One derived receipt with the request digest its declaration bound.
+fn bound(
+    receipt: SpokeResult<BatchReceipt>,
+    request_digest: &str,
+) -> SpokeResult<(BatchReceipt, String)> {
+    match receipt {
+        SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, request_digest.to_owned())),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
 }
 
 /// The gate request digest of one document batch: the declared list plus the declared
 /// dependencies, so a changed fence is a different write under the same identity.
 ///
-/// Public because a caller that runs the batch through [`documents`] must name the same operation
-/// digest its receipt was written under; it computes nothing the gate does not already compute.
+/// Public because a caller that must name the digest without running the batch — a producer
+/// declaring its own operation — computes it here. A caller that runs the batch reads the digest
+/// the run bound instead ([`documents_with_request_digest`]), so the payload is never digested
+/// twice for one write.
 pub fn document_request_digest(
     identity: &BatchIdentity,
     items: &[DocumentItem<'_>],
@@ -1412,17 +1455,41 @@ pub fn document_request_digest(
             SpokeResult::Ok(item_digest) => item_digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        declared.push(json!({
-            "position": position,
-            "item_id": item.item_id,
-            "digest": item_digest,
-            "skip": Value::Null,
-        }));
+        declared.push(DeclaredItem {
+            position,
+            item_id: item.item_id.clone(),
+            request_id: String::new(),
+            item_digest,
+            skip: None,
+        });
     }
+    declared_request_digest(identity, &declared, dependencies)
+}
+
+/// The same digest over a list already declared: the item digests the batch computed once are
+/// reused instead of re-encoding every item's payload.
+fn declared_request_digest(
+    identity: &BatchIdentity,
+    declared: &[DeclaredItem],
+    dependencies: Option<&Value>,
+) -> SpokeResult<String> {
+    let items: Vec<Value> = declared
+        .iter()
+        .map(|item| {
+            json!({
+                "position": item.position,
+                "item_id": item.item_id,
+                // The request digest never carries a skip reason: a document batch declares no
+                // skipped item, and the wire form stays `null` either way.
+                "digest": item.item_digest,
+                "skip": Value::Null,
+            })
+        })
+        .collect();
     digest(&json!({
         "family": identity.family,
         "correction_round": identity.correction_round,
-        "items": declared,
+        "items": items,
         "dependencies": dependencies,
     }))
 }

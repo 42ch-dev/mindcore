@@ -186,15 +186,45 @@ answers the pinned `(entry_id, version, commit, digest)` it committed under, and
 returns that version's exact UTF-8 bytes — the stored form is a canonical source envelope, so
 plain text, CRLF, fence text and non-ASCII come back unchanged.
 
-`start_ingest` journals a run only after the gate receipt the import named is re-read and every
-source is confirmed committed at its declared version, read back and digest-checked. The manifest
-it fixes — intent, subject, methodology version, extractor and reviewer binding descriptors,
-settlement policy, concurrency bound, chunk version and the per-source ids, versions and digests —
-is never rewritten: the same run id and manifest answer the journaled run, and a different manifest
-refuses with `IDEMPOTENCY_CONFLICT` without changing it. `ingest_status` and `resume_ingest` read
-one caller's run back with its chunks in ordinal order; `resume_ingest` re-reads the receipt instead
-of inferring success from the journal, and writes nothing. In this slice a run stays `declared`: no
-model is called and no production report exists.
+An import is **create-only**. `correction_round` changes the request identity, not the version
+fence: the facade always writes with `base: None`, so a new batch or round cannot replace an
+occupied `entry_id` — the store refuses the create and leaves the existing version in place. To
+replay a source, resend the *original* `batch_id`, `correction_round` and bytes; to change one,
+choose an id nothing has occupied yet.
+
+The facade can answer a committed import in one of four states, and they need different host
+action:
+
+- **Committed** — every source is readable at its pinned version. Nothing to do.
+- **Terminal incomplete** — the gate settled a receipt naming at least one unpublished target. The
+  published documents stay published, the unpublished ones do not exist, and the receipt stays
+  incomplete for every later read. Same-identity replay republishes nothing.
+- **In-flight or uncertain** — a live attempt can still publish the request, or a decided batch has
+  not settled. Retry later; do not resend under a new identity.
+- **Committed but unreadable** — the gate's receipt and the Git head exist but its disclosure row
+  did not land, so the receipt says committed while `read_document` answers `NotFound`. Replaying
+  the exact original import identity and bytes is the repair: the gate's replay path re-runs its
+  metadata step for the same committed answer, and `read_document` then reads the pinned version.
+  It republishes nothing and creates no new version.
+
+`start_ingest` journals a run only after the gate receipt the import named is re-read and the
+import's complete ordered committed outcome list matches the run's declared sources one for one —
+a shortened, reordered, extended or retargeted projection of the same receipt refuses before any
+row is written. Every source is then read back at its pinned version and digest-checked. The
+manifest it fixes — intent, subject, methodology version, extractor and reviewer binding
+descriptors, settlement policy, concurrency bound, chunk version and the per-source ids, versions
+and digests — is never rewritten: the same run id and manifest answer the journaled run, and a
+different manifest refuses with `IDEMPOTENCY_CONFLICT` without changing it. `ingest_status` and
+`resume_ingest` read one caller's run back with its chunks in ordinal order; `resume_ingest`
+re-reads the receipt instead of inferring success from the journal. In this slice a run stays
+`declared`: no model is called and no production report exists.
+
+Because a run is seeded only from one wholly committed receipt, a **terminal partial** import
+cannot seed a run over its published subset, and two separate imports cannot be merged into one
+run: `start_ingest` takes exactly one receipt's complete ordered outcomes. Continuing a corpus that
+the gate left partial needs a supported batch reconciliation step, which this slice does not
+provide. `resume_ingest` writes no document version, run row or chunk row; the receipt resolver it
+calls may still repair its own receipt row when only the Git decision or head witness is durable.
 
 Chunks are deterministic and lossless. `utf8-lines-v1` ends a chunk at the first newline inside the
 4096-byte window (the newline stays in the chunk) and cuts a longer line at the last code-point

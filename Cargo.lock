@@ -3008,7 +3008,6 @@ version = "0.2.0-alpha.1"
 dependencies = [
  "mindcore-runtime",
  "serde_json",
- "spoke-operations",
  "tempfile",
  "tokio",
 ]

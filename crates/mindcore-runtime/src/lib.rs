@@ -65,7 +65,6 @@ use spoke_connect::remote::{
 use spoke_operations::{
     validate_manifest_tools, AdoptionPort, BaselinePorts, ComputablePort, CurrentViewPolicy,
     ForkTimelineQueryPort, KnowledgeHydrationPort, KnowledgeViewPort, ScopedKnowledgePort,
-    SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::host_capability_manifest::{ExtensionKey, ToolDescriptor};
 use spoke_schemas::{HostCapabilityManifest, Scope};
@@ -85,6 +84,12 @@ pub use mindcore_spoke::Cognition;
 pub use mindcore_sqlite::{MindStore, TenantAuthorities, TenantDb};
 pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
 pub use spoke_schemas::Principal;
+// The result and receipt vocabulary every facade call answers with: a host that links only this
+// crate matches outcomes and refusal codes without naming `spoke-operations`, and reads a batch
+// receipt's typed state instead of decoding its JSON.
+pub use mindcore_spoke::entry::batch::{BatchReceipt, BatchState};
+pub use mindcore_spoke::entry::receipt::Receipt;
+pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 pub use tools::MindProviders;
 use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
 

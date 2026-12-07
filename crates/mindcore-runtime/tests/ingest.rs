@@ -63,6 +63,8 @@ struct Fixture {
     _dir: TempDir,
     store: MindStore,
     store_path: PathBuf,
+    /// The authority root every handle was opened under: a cold reopen rebuilds them all from it.
+    root: PathBuf,
     repos: Arc<TenantRepos>,
     principal: Principal,
     mind: String,
@@ -72,7 +74,8 @@ struct Fixture {
 /// One activated tenant, one Mind owned by the caller, and its authenticated handle.
 async fn fixture() -> Fixture {
     let dir = TempDir::new().expect("temporary root");
-    let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
+    let root = dir.path().join("root");
+    let authorities = Arc::new(ok(TenantAuthorities::open(root.clone()).await));
     let authority = ok(authorities.for_tenant(TENANT).await);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant(TENANT).await);
@@ -101,6 +104,7 @@ async fn fixture() -> Fixture {
         _dir: dir,
         store,
         store_path,
+        root,
         repos,
         principal,
         mind: created.id.as_str().to_owned(),
@@ -686,20 +690,29 @@ async fn status_and_resume_survive_reopen_without_duplicate_documents() {
         .await);
     let published = ok(fixture.handle.knowledge_list().await).len();
 
-    // The store is closed and reopened, not just the Mind handle: the rows below come from a
-    // fresh connection pool over the same authority database.
+    // The whole composition is dropped and rebuilt from the same root: the tenant authorities,
+    // the repository cache, the store and the handle. Otherwise the assertions below would read
+    // through the same cached tenant pool the journal was written on, which proves nothing.
     drop(fixture.handle);
+    drop(fixture.repos);
     fixture.store.close().await;
+    let authorities = Arc::new(ok(TenantAuthorities::open(fixture.root.clone()).await));
+    let tenant = ok(authorities.for_tenant(TENANT).await);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    ok(repos.for_tenant(TENANT).await);
+    assert_eq!(
+        tenant.directory.join("authority.sqlite3"),
+        fixture.store_path,
+        "the rebuilt tenant is the one the run was journaled in"
+    );
     let store = MindStore::open(&fixture.store_path)
         .await
         .expect("the authority store reopens");
-    let reopened = ok(Mind::open_authenticated(
-        &store,
-        fixture.principal.clone(),
-        &fixture.mind,
-        &fixture.repos,
-    )
-    .await);
+    let reopened =
+        ok(
+            Mind::open_authenticated(&store, fixture.principal.clone(), &fixture.mind, &repos)
+                .await,
+        );
 
     assert_eq!(
         ok(reopened.ingest_status("run-reopen").await),
@@ -800,6 +813,56 @@ async fn start_refuses_without_a_receipt_that_names_the_committed_documents() {
     );
     assert_eq!(
         rejected(fixture.handle.ingest_status("run-empty").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // A shortened projection of the same committed import names fewer sources than the receipt
+    // admitted, so the run's manifest would cover only part of the import. §Start binds the
+    // complete ordered outcome list: refuse, and write no run.
+    let mut shortened = run_request("run-shortened", imported.clone(), "Never.");
+    shortened.import.documents.truncate(1);
+    assert!(
+        rejected(fixture.handle.start_ingest(&shortened).await)
+            .message
+            .contains("does not name these documents"),
+        "a partial projection is the receipt refusal"
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-shortened").await).code,
+        SpokeRejectCode::NotFound,
+        "a shortened projection journals no run"
+    );
+
+    // The same two documents in the other order are a different ordered projection: the receipt
+    // did not commit them in that order.
+    let mut reordered = run_request("run-reordered", imported.clone(), "Never.");
+    reordered.import.documents.swap(0, 1);
+    assert_eq!(
+        rejected(fixture.handle.start_ingest(&reordered).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-reordered").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // An extra document the receipt never committed is not the same import either.
+    let mut extended = run_request("run-extended", imported.clone(), "Never.");
+    extended
+        .import
+        .documents
+        .push(mindcore_runtime::ingest::AdmittedDocument {
+            entry_id: "spec.gamma".to_owned(),
+            version: 1,
+            commit: "0".repeat(40),
+            digest: "a".repeat(64),
+        });
+    assert_eq!(
+        rejected(fixture.handle.start_ingest(&extended).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-extended").await).code,
         SpokeRejectCode::NotFound
     );
 

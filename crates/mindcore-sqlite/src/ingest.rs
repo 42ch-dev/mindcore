@@ -12,7 +12,7 @@
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 
@@ -59,12 +59,19 @@ pub enum StartOutcome {
     Conflict,
 }
 
+/// How many chunk rows one `INSERT` statement carries: 13 bound columns per row stays far inside
+/// SQLite's default 32,766-variable limit, so a line-dense source costs one statement per batch
+/// instead of one per chunk.
+const CHUNK_INSERT_BATCH: usize = 500;
+
 /// Journal one run and all of its chunks in one immediate-write transaction.
 ///
 /// A run id this requester already journaled answers [`StartOutcome::Existing`] when the manifest
-/// digest matches and [`StartOutcome::Conflict`] otherwise, and neither path writes. The caller
-/// has already verified the source documents against their gate receipt; this function records
-/// the decision, it does not make it.
+/// digest matches and [`StartOutcome::Conflict`] otherwise, and neither path writes. That replay is
+/// resolved by a plain read before any write transaction opens, so a repeated start never takes the
+/// tenant's writer slot; the identity is re-checked inside the transaction, which closes the window
+/// between the read and the insert. The caller has already verified the source documents against
+/// their gate receipt; this function records the decision, it does not make it.
 pub async fn start(
     pool: &SqlitePool,
     space_id: &str,
@@ -77,10 +84,43 @@ pub async fn start(
     if run_id.is_empty() || run_id.len() > 128 {
         return invalid("the run id must be 1 to 128 bytes");
     }
+    // The replay read: no transaction, so a repeated start answers from the journal without ever
+    // reserving the writer slot the next new run needs.
+    match status(pool, space_id, requester, run_id).await {
+        SpokeResult::Ok(Some(run)) => {
+            return if run.manifest_digest == manifest_digest {
+                SpokeResult::Ok(StartOutcome::Existing(run))
+            } else {
+                SpokeResult::Ok(StartOutcome::Conflict)
+            };
+        }
+        SpokeResult::Ok(None) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    // The span fits are checked once, before the transaction, so the insert loop binds plain
+    // integers and never copies a chunk's strings.
+    let mut spans: Vec<(i64, i64, i64)> = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
+        let (Ok(version), Ok(start), Ok(end)) = (
+            i64::try_from(chunk.version),
+            i64::try_from(chunk.start),
+            i64::try_from(chunk.end),
+        ) else {
+            return invalid("the chunk span does not fit the journal");
+        };
+        spans.push((version, start, end));
+    }
+    let manifest_json = match serde_json::to_string(manifest) {
+        Ok(json) => json,
+        Err(_) => return storage(),
+    };
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
     let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
         Ok(transaction) => transaction,
         Err(_) => return storage(),
     };
+    // The identity is re-read inside the transaction: another writer may have journaled this run
+    // between the replay read above and this write.
     let journaled: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
         "SELECT manifest_digest FROM ingest_runs \
          WHERE space_id = ? AND requester = ? AND run_id = ?",
@@ -110,11 +150,6 @@ pub async fn start(
             None => storage(),
         };
     }
-    let manifest_json = match serde_json::to_string(manifest) {
-        Ok(json) => json,
-        Err(_) => return storage(),
-    };
-    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
     let written = sqlx::query(
         "INSERT INTO ingest_runs \
          (space_id, requester, run_id, manifest_json, manifest_digest, state, report_json, \
@@ -134,36 +169,34 @@ pub async fn start(
     if written.is_err() {
         return storage();
     }
-    for chunk in &chunks {
-        let (Ok(version), Ok(start), Ok(end)) = (
-            i64::try_from(chunk.version),
-            i64::try_from(chunk.start),
-            i64::try_from(chunk.end),
-        ) else {
-            return invalid("the chunk span does not fit the journal");
-        };
-        let written = sqlx::query(
+    for (rows, spans) in chunks
+        .chunks(CHUNK_INSERT_BATCH)
+        .zip(spans.chunks(CHUNK_INSERT_BATCH))
+    {
+        let mut insert: QueryBuilder<Sqlite> = QueryBuilder::new(
             "INSERT INTO ingest_chunks \
              (space_id, requester, run_id, ordinal, document_id, document_version, chunk_id, \
-              byte_start, byte_end, digest, state, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(space_id)
-        .bind(requester)
-        .bind(run_id)
-        .bind(i64::from(chunk.ordinal))
-        .bind(&chunk.document_id)
-        .bind(version)
-        .bind(&chunk.chunk_id)
-        .bind(start)
-        .bind(end)
-        .bind(&chunk.digest)
-        .bind(&chunk.state)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *transaction)
-        .await;
-        if written.is_err() {
+              byte_start, byte_end, digest, state, created_at, updated_at) ",
+        );
+        insert.push_values(
+            rows.iter().zip(spans),
+            |mut row, (chunk, (version, start, end))| {
+                row.push_bind(space_id)
+                    .push_bind(requester)
+                    .push_bind(run_id)
+                    .push_bind(i64::from(chunk.ordinal))
+                    .push_bind(&chunk.document_id)
+                    .push_bind(*version)
+                    .push_bind(&chunk.chunk_id)
+                    .push_bind(*start)
+                    .push_bind(*end)
+                    .push_bind(&chunk.digest)
+                    .push_bind(&chunk.state)
+                    .push_bind(&now)
+                    .push_bind(&now);
+            },
+        );
+        if insert.build().execute(&mut *transaction).await.is_err() {
             return storage();
         }
     }
