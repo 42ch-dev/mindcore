@@ -21,6 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use spoke_operations::{
     jcs_sha256_hex, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
 };
@@ -1194,6 +1195,24 @@ pub async fn documents(
     items: &[DocumentItem<'_>],
     dependencies: Option<&Value>,
 ) -> SpokeResult<BatchReceipt> {
+    match documents_with_request_digest(port, scope, identity, items, dependencies).await {
+        SpokeResult::Ok((receipt, _)) => SpokeResult::Ok(receipt),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// [`documents`], carrying the gate request digest the declaration actually bound.
+///
+/// A caller that must name the operation digest its receipt was written under — the source-import
+/// facade does — reads it from here instead of folding the item payload a second time. Both answer
+/// the same receipt for the same inputs.
+pub async fn documents_with_request_digest(
+    port: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &[DocumentItem<'_>],
+    dependencies: Option<&Value>,
+) -> SpokeResult<(BatchReceipt, String)> {
     if identity.family != Family::Documents {
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
     }
@@ -1255,8 +1274,8 @@ pub async fn documents(
     };
     // The gate's identity covers the declared dependencies too: the same targets under a
     // different fence are a different write and must conflict instead of answering the old
-    // receipt.
-    let request_digest = match document_request_digest(identity, &declared, dependencies) {
+    // receipt. The item digests above are folded as they are, so no item payload is encoded twice.
+    let request_digest = match declared_request_digest(identity, &declared, dependencies) {
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -1307,15 +1326,18 @@ pub async fn documents(
                     .and_then(Value::as_str)
                     == Some(crate::entry::gate::WRITE_UNSETTLED) =>
         {
-            return BatchReceipt::derive(
-                identity,
-                Mode::Gate,
-                items.len(),
-                list_digest,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                GateAnswer::Unknown,
+            return bound(
+                BatchReceipt::derive(
+                    identity,
+                    Mode::Gate,
+                    items.len(),
+                    list_digest,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    GateAnswer::Unknown,
+                ),
+                &request_digest,
             );
         }
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1324,27 +1346,33 @@ pub async fn documents(
         crate::entry::receipt::Receipt::Committed(outcomes)
         | crate::entry::receipt::Receipt::Incomplete(outcomes) => outcomes,
         crate::entry::receipt::Receipt::InFlight => {
-            return BatchReceipt::derive(
-                identity,
-                Mode::Gate,
-                items.len(),
-                list_digest,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                GateAnswer::InFlight,
+            return bound(
+                BatchReceipt::derive(
+                    identity,
+                    Mode::Gate,
+                    items.len(),
+                    list_digest,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    GateAnswer::InFlight,
+                ),
+                &request_digest,
             )
         }
         crate::entry::receipt::Receipt::Unknown => {
-            return BatchReceipt::derive(
-                identity,
-                Mode::Gate,
-                items.len(),
-                list_digest,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                GateAnswer::Unknown,
+            return bound(
+                BatchReceipt::derive(
+                    identity,
+                    Mode::Gate,
+                    items.len(),
+                    list_digest,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    GateAnswer::Unknown,
+                ),
+                &request_digest,
             )
         }
     };
@@ -1384,21 +1412,35 @@ pub async fn documents(
             });
         }
     }
-    BatchReceipt::derive(
-        identity,
-        Mode::Gate,
-        items.len(),
-        list_digest,
-        committed,
-        incomplete,
-        Vec::new(),
-        GateAnswer::Decided,
+    bound(
+        BatchReceipt::derive(
+            identity,
+            Mode::Gate,
+            items.len(),
+            list_digest,
+            committed,
+            incomplete,
+            Vec::new(),
+            GateAnswer::Decided,
+        ),
+        &request_digest,
     )
 }
 
-/// The gate request digest of one document batch: the declared list plus the declared
-/// dependencies, so a changed fence is a different write under the same identity.
-fn document_request_digest(
+/// One derived receipt with the request digest its declaration bound.
+fn bound(
+    receipt: SpokeResult<BatchReceipt>,
+    request_digest: &str,
+) -> SpokeResult<(BatchReceipt, String)> {
+    match receipt {
+        SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, request_digest.to_owned())),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The same digest over a list already declared: the item digests the batch computed once are
+/// reused instead of re-encoding every item's payload.
+fn declared_request_digest(
     identity: &BatchIdentity,
     declared: &[DeclaredItem],
     dependencies: Option<&Value>,
@@ -1409,8 +1451,10 @@ fn document_request_digest(
             json!({
                 "position": item.position,
                 "item_id": item.item_id,
-                "digest": if item.skip.is_some() { None } else { Some(item.item_digest.clone()) },
-                "skip": item.skip,
+                // The request digest never carries a skip reason: a document batch declares no
+                // skipped item, and the wire form stays `null` either way.
+                "digest": item.item_digest,
+                "skip": Value::Null,
             })
         })
         .collect();
@@ -1424,6 +1468,12 @@ fn document_request_digest(
 
 /// One document's operation digest: what the boundary is asked to write, without the caller's
 /// host namespace (`wp1-design.md` §5.2).
+///
+/// The digest is SHA-256 over the same JCS canonical bytes [`jcs_sha256_hex`] would produce for
+/// `{"base":…,"bytes":…,"collection":…,"entry":…}`, written straight into the hasher: the bytes
+/// payload is emitted as decimal numbers one at a time instead of being expanded into a
+/// `serde_json` number per payload byte. JCS orders these keys `base`, `bytes`, `collection`,
+/// `entry`, and each non-payload member is canonicalized from its own small value.
 fn document_digest(item: &DocumentItem<'_>) -> SpokeResult<String> {
     let mut entry = match serde_json::to_value(&item.entry) {
         Ok(entry) => entry,
@@ -1432,12 +1482,67 @@ fn document_digest(item: &DocumentItem<'_>) -> SpokeResult<String> {
     if let Some(extensions) = entry.get_mut("extensions").and_then(Value::as_object_mut) {
         extensions.remove("mindcore");
     }
-    digest(&json!({
-        "collection": item.collection,
-        "entry": entry,
-        "base": item.base,
-        "bytes": item.bytes,
-    }))
+    let mut hasher = Sha256::new();
+    hasher.update(br#"{"base":"#);
+    if let SpokeResult::Reject(reject) = canonical_into(&mut hasher, &json!(item.base)) {
+        return SpokeResult::Reject(reject);
+    }
+    hasher.update(br#","bytes":"#);
+    match item.bytes.as_deref() {
+        None => hasher.update(b"null"),
+        Some(bytes) => {
+            hasher.update(b"[");
+            let mut scratch = [0u8; 3];
+            for (index, byte) in bytes.iter().enumerate() {
+                if index != 0 {
+                    hasher.update(b",");
+                }
+                // Every `u8` is inside JCS's safe integer range, so this is exactly the spelling
+                // `serde_jcs` emits for the same number: decimal, no leading zero, no exponent.
+                let written = decimal_into(*byte, &mut scratch);
+                hasher.update(&scratch[..written]);
+            }
+            hasher.update(b"]");
+        }
+    }
+    hasher.update(br#","collection":"#);
+    if let SpokeResult::Reject(reject) = canonical_into(&mut hasher, &json!(item.collection)) {
+        return SpokeResult::Reject(reject);
+    }
+    hasher.update(br#","entry":"#);
+    if let SpokeResult::Reject(reject) = canonical_into(&mut hasher, &entry) {
+        return SpokeResult::Reject(reject);
+    }
+    hasher.update(b"}");
+    SpokeResult::Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Write `value`'s RFC 8785 canonical bytes into `writer`, the same bytes [`jcs_sha256_hex`]
+/// hashes. Only the small envelope members come through here; the payload does not.
+fn canonical_into<W: std::io::Write>(writer: W, value: &Value) -> SpokeResult<()> {
+    match serde_jcs::to_writer(writer, value) {
+        Ok(()) => SpokeResult::Ok(()),
+        // The old representation answered a canonicalization failure the same way, so a value the
+        // hasher cannot canonicalize is still this caller's invalid input, not an internal error.
+        Err(_) => invalid(BATCH_IDENTITY_INVALID, "the value is not canonicalizable"),
+    }
+}
+
+/// One payload byte as canonical decimal, filled into `scratch`; returns the length written.
+fn decimal_into(byte: u8, scratch: &mut [u8; 3]) -> usize {
+    if byte < 10 {
+        scratch[0] = b'0' + byte;
+        return 1;
+    }
+    if byte < 100 {
+        scratch[0] = b'0' + byte / 10;
+        scratch[1] = b'0' + byte % 10;
+        return 2;
+    }
+    scratch[0] = b'0' + byte / 100;
+    scratch[1] = b'0' + (byte / 10) % 10;
+    scratch[2] = b'0' + byte % 10;
+    3
 }
 
 /// The declared `item_list_digest` of a document batch: the one declared pipeline (`wp1-design.md`
@@ -1623,7 +1728,7 @@ pub async fn documents_fallback(
     };
     // The declaration is bound before the first item: a reused identity under another list or
     // fence is a conflict that writes nothing, never a second batch that happens to overlap.
-    let request_digest = match document_request_digest(identity, &declared, dependencies) {
+    let request_digest = match declared_request_digest(identity, &declared, dependencies) {
         SpokeResult::Ok(request_digest) => request_digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -2787,6 +2892,89 @@ mod tests {
         }
     }
 
+    // The batch folds the item digests it already computed into the request digest. The reference
+    // below is the full JSON object hashed independently, so a field the fold drops or renames
+    // changes the comparison.
+    #[test]
+    fn the_request_digest_fold_matches_the_full_reference_and_covers_the_order() {
+        let batch = docs_identity("unit-request-digest");
+        let items = [
+            docs_item("spec.alpha", "one"),
+            docs_item("spec.beta", "two"),
+        ];
+        let declared: Vec<DeclaredItem> = items
+            .iter()
+            .enumerate()
+            .map(|(position, item)| DeclaredItem {
+                position,
+                item_id: item.item_id.clone(),
+                // The declaration carries the per-item request ids the digest must not read.
+                request_id: ok(batch.request_id(DOCS_MIND, &item.item_id)),
+                item_digest: ok(document_digest(item)),
+                skip: None,
+            })
+            .collect();
+        let reference = |declared: &[DeclaredItem], dependencies: &Value| {
+            ok(jcs_sha256_hex(&json!({
+                "family": batch.family,
+                "correction_round": batch.correction_round,
+                "items": declared
+                    .iter()
+                    .map(|item| json!({
+                        "position": item.position,
+                        "item_id": item.item_id,
+                        "digest": item.item_digest,
+                        "skip": Value::Null,
+                    }))
+                    .collect::<Vec<_>>(),
+                "dependencies": dependencies,
+            })))
+        };
+        assert_eq!(
+            ok(declared_request_digest(&batch, &declared, None)),
+            reference(&declared, &Value::Null),
+            "the single-pass fold reuses the item digests without changing a byte"
+        );
+
+        let reordered: Vec<DeclaredItem> = items
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(position, item)| DeclaredItem {
+                position,
+                item_id: item.item_id.clone(),
+                request_id: String::new(),
+                item_digest: ok(document_digest(item)),
+                skip: None,
+            })
+            .collect();
+        assert_ne!(
+            ok(declared_request_digest(&batch, &reordered, None)),
+            reference(&declared, &Value::Null),
+            "the declared order is part of the request digest"
+        );
+
+        let dependencies = json!({"prerequisite": "batch-0"});
+        assert_ne!(
+            ok(declared_request_digest(
+                &batch,
+                &declared,
+                Some(&dependencies)
+            )),
+            reference(&declared, &Value::Null),
+            "the declared dependencies are part of the request digest"
+        );
+        assert_eq!(
+            ok(declared_request_digest(
+                &batch,
+                &declared,
+                Some(&dependencies)
+            )),
+            reference(&declared, &dependencies),
+            "a dependency fence the fold reads agrees with the reference"
+        );
+    }
+
     async fn docs_revision(fixture: &DocumentsFixture, entry_id: &str) -> Option<i64> {
         sqlx::query_scalar(
             "SELECT revision FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
@@ -3518,5 +3706,127 @@ mod tests {
             SpokeResult::Ok(_) => panic!("the second call was admitted"),
         }
         ok(running.await.expect("the parked call"));
+    }
+
+    /// The streaming digest answers exactly the bytes the old `Value` representation hashed.
+    ///
+    /// The reference is the representation this digest replaced: `{"collection":…,"entry":…,
+    /// "base":…,"bytes":…}` built as a `serde_json::Value` and folded by the shared JCS helper.
+    /// Every shape the envelope admits is covered — an absent collection, an absent base, a
+    /// tombstone, ASCII, non-ASCII, JSON escapes, every byte value and a payload large enough that
+    /// the old form materialized one number per byte.
+    #[test]
+    fn the_document_digest_matches_the_value_representation_byte_for_byte() {
+        fn legacy(item: &DocumentItem<'_>) -> String {
+            let mut entry = serde_json::to_value(&item.entry).expect("the entry");
+            if let Some(extensions) = entry.get_mut("extensions").and_then(Value::as_object_mut) {
+                extensions.remove("mindcore");
+            }
+            match jcs_sha256_hex(&json!({
+                "collection": item.collection,
+                "entry": entry,
+                "base": item.base,
+                "bytes": item.bytes,
+            })) {
+                SpokeResult::Ok(digest) => digest,
+                SpokeResult::Reject(reject) => panic!("the reference digest: {reject:?}"),
+            }
+        }
+
+        fn document(entry_id: &str) -> KnowledgeEntry {
+            let mut entry: KnowledgeEntry = serde_json::from_value(json!({
+                "schema_version": 1,
+                "entry_id": entry_id,
+                "entry_type": "spec",
+                "canonical_name": format!("docs/{entry_id}.md"),
+                "status": "confirmed",
+                "body": {},
+                "extensions": {},
+                "source_anchor": {
+                    "schema_version": 1,
+                    "source_id": format!("docs/{entry_id}"),
+                    "extensions": {"mindcore": {"dependencies": []}},
+                },
+            }))
+            .expect("the document entry");
+            // The host namespace is stripped by the digest, so it must not change the answer.
+            entry.extensions = serde_json::from_value(json!({
+                "mindcore": {"request_id": "b.unused", "document": "host only"},
+            }))
+            .expect("the host extensions");
+            entry
+        }
+
+        let every_byte: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
+        let large: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
+        let cases: Vec<DocumentItem<'_>> = vec![
+            // A plain ASCII create: no collection, no base.
+            DocumentItem {
+                item_id: "alpha".to_owned(),
+                entry: document("spec.alpha"),
+                collection: None,
+                base: None,
+                bytes: Some(b"# Alpha\n\nOne line.\n".to_vec()),
+            },
+            // Non-ASCII source bytes: the envelope only ever sees base64, so the payload is raw.
+            DocumentItem {
+                item_id: "unicode".to_owned(),
+                entry: document("spec.unicode"),
+                collection: Some("spc_shared"),
+                base: Some(7),
+                bytes: Some("Grüße — 日本語 — 🎉\r\n".as_bytes().to_vec()),
+            },
+            // JSON metacharacters and control bytes in the payload's numeric array.
+            DocumentItem {
+                item_id: "escapes".to_owned(),
+                entry: document("spec.escapes"),
+                collection: None,
+                base: Some(0),
+                bytes: Some(b"\"quoted\" \\ \t \x00 \x1f\n".to_vec()),
+            },
+            // A tombstone: absent bytes carry no array at all.
+            DocumentItem {
+                item_id: "gone".to_owned(),
+                entry: document("spec.gone"),
+                collection: Some("spc_archive"),
+                base: Some(3),
+                bytes: None,
+            },
+            // Every byte value, including ones no UTF-8 document could carry.
+            DocumentItem {
+                item_id: "bytes".to_owned(),
+                entry: document("spec.bytes"),
+                collection: None,
+                base: None,
+                bytes: Some(every_byte),
+            },
+            // A payload large enough that the old form expanded one `Value` per byte.
+            DocumentItem {
+                item_id: "large".to_owned(),
+                entry: document("spec.large"),
+                collection: None,
+                base: None,
+                bytes: Some(large),
+            },
+        ];
+
+        for item in &cases {
+            let streamed = match document_digest(item) {
+                SpokeResult::Ok(digest) => digest,
+                SpokeResult::Reject(reject) => panic!("{reject:?}"),
+            };
+            assert_eq!(
+                streamed,
+                legacy(item),
+                "{} keeps the canonical digest bytes",
+                item.item_id
+            );
+            assert_eq!(
+                streamed.len(),
+                64,
+                "{} is lowercase sha256 hex",
+                item.item_id
+            );
+        }
     }
 }

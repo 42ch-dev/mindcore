@@ -282,9 +282,10 @@ never uploaded does not exist to yank. To ship a fix, publish a new version.
 
 ## Not published
 
-`mindcore-daemon`, `mindcore-binding` and `mindcore-reference` are `publish = false`: they are the
-delivery surfaces of this repository — the peer host, the Node addon and the rendering reference —
-not a supported public API, and the workflow has no job for them.
+`mindcore-daemon`, `mindcore-binding`, `mindcore-reference` and `mindcore-consumer-tests` are
+`publish = false`: they are the delivery surfaces of this repository — the peer host, the Node
+addon, the rendering reference — plus the external consumer test crate, not a supported public API,
+and the workflow has no job for them.
 
 ## Documentation
 

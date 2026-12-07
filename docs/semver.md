@@ -11,7 +11,7 @@ do not classify a change for you.
 
 ## Publish scope
 
-Six crates are public and published to crates.io in dependency order; three
+Six crates are public and published to crates.io in dependency order; four
 stay private and `cargo publish` refuses them.
 
 | Crate                | Published to crates.io |
@@ -25,6 +25,7 @@ stay private and `cargo publish` refuses them.
 | `mindcore-daemon`    | no — `publish = false` |
 | `mindcore-binding`   | no — `publish = false` |
 | `mindcore-reference` | no — `publish = false` |
+| `mindcore-consumer-tests` | no — `publish = false` |
 
 The registry order is the table's order: each public crate pins the registry
 version of the crates it actually depends on, so publishing them in topological
@@ -112,7 +113,7 @@ never that the rest of the cohort is absent.
 - `[workspace.package] version` is not valid SemVer.
 
 Every static rule above applies to the six public crates. A private crate
-(`mindcore-daemon`, `mindcore-binding`, `mindcore-reference`) is never packaged,
+(`mindcore-daemon`, `mindcore-binding`, `mindcore-reference`, `mindcore-consumer-tests`) is never packaged,
 so its `publish = false` and a versionless internal `path` dependency are both
 legal there.
 

@@ -16,6 +16,7 @@ It is a guided path, not a complete API reference. The record model is in
 1. Create a Mind and open its handle.
 2. Capture a memory, review it and recall the settled record.
 3. Write the carrier with one cognition record and read the derived `MindState`.
+4. Import source documents, journal a run over them and recover from a partial answer.
 
 ## Prerequisites
 
@@ -314,6 +315,122 @@ let outcome = ok(mind.deliberate(&deliberation).await, "deliberate");
 The providers are the host's, as on the served surface: without a reasoner, `deliberate` answers
 `InternalError` with `details.kind = "reasoner_unavailable"`. It settles only under a space-wide
 live `recall` grant, and an unsettled intent anywhere in the Mind withholds the commit.
+
+## 8. Import sources and journal a run, and recover from a partial answer
+
+Source import and the run journal need the **authenticated composition**, not the bare handle steps
+1–7 opened: a bare handle answers `NOT_AUTHORIZED` before it interprets the request. The host
+activates its tenant, points the store at that tenant's authority database and opens the Mind
+against the tenant's document store — the order below is the one
+[`crates/mindcore-consumer-tests/tests/source_ingest.rs`](../crates/mindcore-consumer-tests/tests/source_ingest.rs)
+runs as a test:
+
+```rust
+use std::sync::Arc;
+use mindcore_runtime::minds::{self, CreateMind};
+use mindcore_runtime::{
+    activation, authority_database, CallerId, Mind, MindStore, Principal, TenantAuthorities,
+    TenantRepos,
+};
+
+// The authority cache, the tenant's document store, the activation seed the document gate
+// requires, then the store and the handle bound to that composition.
+let authorities = Arc::new(ok(TenantAuthorities::open("tenants".into()).await, "authorities"));
+let tenant = ok(authorities.for_tenant("acme").await, "tenant");
+let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+ok(repos.for_tenant("acme").await, "documents");
+ok(activation::activate(&tenant.pool).await, "activate");
+let store = MindStore::open(&authority_database(&tenant))
+    .await
+    .expect("the tenant authority store");
+// Create the Mind in this store: step 1's `mind.db` id and its grant do not exist here, and the
+// registry read behind the authenticated open runs against this authority store.
+let created = ok(
+    minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Wren".to_owned()),
+            owner: CallerId::new("caller_wren"),
+        },
+    )
+    .await,
+    "create",
+);
+let principal: Principal = serde_json::from_value(serde_json::json!({
+    "principal_id": "caller_wren",
+    "extensions": {"mindcore": {"tenant": "acme"}},
+}))
+.expect("the host principal");
+let mind = ok(
+    Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await,
+    "open authenticated",
+);
+```
+
+That handle replaces the step 2 one for this section; give it a journal publisher the same way if
+it also reviews candidates. The import is create-only: a batch writes new ids, and
+`correction_round` changes the request identity rather than overwriting an occupied id.
+
+```rust
+use mindcore_runtime::ingest::{
+    DocumentImport, PolicyDescriptor, RoleBindingDescriptor, SourceDocument, StartIngest,
+};
+
+let import = DocumentImport {
+    batch_id: "source-1".to_owned(),
+    correction_round: 0,
+    documents: vec![SourceDocument {
+        entry_id: "spec.notes".to_owned(),
+        bytes: "# Notes\n\n- one\n- two\n".to_owned(),
+    }],
+};
+let imported = ok(mind.import_documents(&import).await, "import");
+```
+
+Four states need different host action:
+
+- **Committed** — every source reads back at its pinned version. Continue.
+- **Terminal incomplete** — the gate settled a receipt naming an unpublished target. The published
+  documents stay; the rest do not exist. Replaying the same identity republishes nothing.
+- **In-flight or uncertain** — a live attempt may still publish. Retry later under the same
+  identity.
+- **Committed but unreadable** — the receipt and the Git head exist, the disclosure row did not, so
+  `read_document` answers `NotFound`. Replaying the exact original `batch_id`, `correction_round`
+  and bytes is the repair; it republishes nothing. The repair is best-effort: the replay answers
+  the same `Committed` receipt even if the row write fails again, so read the pinned versions back
+  before continuing and stop if they stay unreadable.
+
+`start_ingest` needs one wholly committed receipt and binds the run to that receipt's complete
+ordered committed outcomes:
+
+```rust
+let started = ok(mind.start_ingest(&StartIngest {
+    run_id: "run-1".to_owned(),
+    import: imported.clone(),
+    intent: "Summarize the corpus.".to_owned(),
+    methodology_version: "methodology-1".to_owned(),
+    subject_id: "subject_wren".to_owned(),
+    extractor: RoleBindingDescriptor {
+        binding_id: "extractor".to_owned(),
+        implementation: "reasoner.a".to_owned(),
+    },
+    reviewer: RoleBindingDescriptor {
+        binding_id: "reviewer".to_owned(),
+        implementation: "reasoner.b".to_owned(),
+    },
+    settlement_policy: PolicyDescriptor {
+        policy_id: "policy.default".to_owned(),
+        mode: "auto_settle".to_owned(),
+    },
+    concurrency: std::num::NonZeroUsize::new(2).expect("two workers"),
+}).await, "start the run");
+```
+
+A shortened or reordered projection of the same receipt refuses before any row is written, and so
+does a **terminal partial** import: a run cannot be seeded from a subset of a receipt, and two
+imports cannot be merged into one run. `resume_ingest` re-reads the receipt and writes no document
+version, run row or chunk row; the receipt resolver it calls may still repair its own receipt row.
 
 ## Run the full story
 

@@ -10,6 +10,7 @@ include = ["src/**/*.rs", "src/schemas/*.json", "Cargo.toml", "LICENSE"]
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.23"
 blake3 = "1"
 chrono.workspace = true
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
@@ -26,7 +27,6 @@ sqlx.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
-base64 = "0.23"
 ed25519-dalek = "3"
 serde_jcs = "0.4"
 serde_json = { workspace = true, features = ["raw_value"] }

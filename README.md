@@ -58,10 +58,10 @@ and writes the same SQLite store through `mindcore-sqlite`.
 
 ## Crates
 
-Nine crates, one repository. Six are public: they are the supported API, published to crates.io in
-dependency order under the SemVer policy below. Three are private: `publish = false`, so `cargo
-publish` refuses them and they are built from a checkout — this repository's delivery surfaces, not
-a supported public API. A `crates.io` row takes a plain `"0.1"` requirement; a `git` row means
+Ten crates, one repository. Six are public: they are the supported API, published to crates.io in
+dependency order under the SemVer policy below. Four are private: `publish = false`, so `cargo
+publish` refuses them and they are built from a checkout — this repository's delivery surfaces and
+its own test crate, not a supported public API. A `crates.io` row takes a plain `"0.1"` requirement; a `git` row means
 `{ git = "https://github.com/42ch-dev/mindcore" }` — the family at one revision, so no host holds
 two copies of the same types.
 
@@ -76,6 +76,7 @@ two copies of the same types.
 | `mindcore-daemon` | private | none outside this workspace | git, `publish = false`; the `mindcore-daemon` binary |
 | `mindcore-binding` | private | none outside this workspace | git, `publish = false`; the addon `bindings/node` loads |
 | `mindcore-reference` | private | none outside this workspace | git, `publish = false`; optional host-side rendering and probe |
+| `mindcore-consumer-tests` | private | none outside this workspace | git, `publish = false`; the external consumer journeys over `mindcore-runtime` |
 
 `mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` have their crates.io names claimed by
 minimal `0.0.0` placeholder packages. A placeholder reserves a name; it is not a supported
@@ -173,6 +174,75 @@ cargo run --locked -p mindcore-sqlite --example iteration_01
 ```
 
 The record model, revision rules and provenance are in [docs/concepts.md](docs/concepts.md).
+
+## Source import and production runs
+
+The same handle admits a corpus of source documents and journals a production run over them.
+
+`import_documents` sends each source through the existing document gate: the batch is validated
+and declared before the gate's one decision point, so an invalid batch publishes no document, and
+a replay of the same identity and bytes resolves from the same receipt. Each admitted document
+answers the pinned `(entry_id, version, commit, digest)` it committed under, and `read_document`
+returns that version's exact UTF-8 bytes — the stored form is a canonical source envelope, so
+plain text, CRLF, fence text and non-ASCII come back unchanged.
+
+An import is **create-only**. `correction_round` changes the request identity, not the version
+fence: the facade always writes with `base: None`, so a new batch or round cannot replace an
+occupied `entry_id` — the store refuses the create and leaves the existing version in place. To
+replay a source, resend the *original* `batch_id`, `correction_round` and bytes; to change one,
+choose an id nothing has occupied yet.
+
+The four states below are the possible answers to an import call, and they need different host
+action:
+
+- **Committed** — every source is readable at its pinned version. Nothing to do.
+- **Terminal incomplete** — the gate settled a receipt naming at least one unpublished target. The
+  published documents stay published, the unpublished ones do not exist, and the receipt stays
+  incomplete for every later read. Same-identity replay republishes nothing.
+- **In-flight or uncertain** — a live attempt can still publish the request, or a decided batch has
+  not settled. Retry later; do not resend under a new identity.
+- **Committed but unreadable** — the gate's receipt and the Git head exist but its disclosure row
+  did not land, so the receipt says committed while `read_document` answers `NotFound`. Replaying
+  the exact original import identity and bytes is the repair: the gate's replay path re-runs its
+  metadata step for the same committed answer, and `read_document` then reads the pinned version.
+  It republishes nothing and creates no new version.
+  This repair is **best-effort**. The replay answers the unchanged committed receipt whether or not
+  the row write succeeds, so a repeated import can return `Committed` again while
+  `read_document`/`start_ingest` keep answering `NotFound`. Confirm the same pinned versions read
+  back before continuing; if they stay unreadable, stop and escalate — do not resend under a new
+  identity, and do not treat `Committed` as proof the documents are readable.
+
+`start_ingest` journals a run only after the gate receipt the import named is re-read and the
+import's complete ordered committed outcome list matches the run's declared sources one for one —
+a shortened, reordered, extended or retargeted projection of the same receipt refuses before any
+row is written. Every source is then read back at its pinned version and digest-checked. The
+manifest it fixes — intent, subject, methodology version, extractor and reviewer binding
+descriptors, settlement policy, concurrency bound, chunk version and the per-source ids, versions
+and digests — is never rewritten: the same run id and manifest answer the journaled run, and a
+different manifest refuses with `IDEMPOTENCY_CONFLICT` without changing it. `ingest_status` and
+`resume_ingest` read one caller's run back with its chunks in ordinal order; `resume_ingest`
+re-reads the receipt instead of inferring success from the journal. In this slice a run stays
+`declared`: no model is called and no production report exists.
+
+Because a run is seeded only from one wholly committed receipt, a **terminal partial** import
+cannot seed a run over its published subset, and two separate imports cannot be merged into one
+run: `start_ingest` takes exactly one receipt's complete ordered outcomes. Continuing a corpus that
+the gate left partial needs a supported batch reconciliation step, which this slice does not
+provide. `resume_ingest` writes no document version, run row or chunk row; the receipt resolver it
+calls may still repair its own receipt row when only the Git decision or head witness is durable.
+
+Chunks are deterministic and lossless. `utf8-lines-v1` ends a chunk at the first newline inside the
+4096-byte window (the newline stays in the chunk) and cuts a longer line at the last code-point
+boundary at or before the bound, hashing each span with BLAKE3; the ordered chunk bytes rebuild the
+exact stored source with no gap or overlap, and each `chunk_id` derives from the document, version,
+ordinal, span and digest.
+
+The journey is asserted from outside the library by a crate that depends on `mindcore-runtime` and
+nothing beneath it:
+
+```sh
+cargo test --locked -p mindcore-consumer-tests --test source_ingest
+```
 
 ## Serving a peer
 
