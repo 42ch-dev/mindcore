@@ -6,6 +6,7 @@
 //! the gate's own. There is no sequential fallback and no per-document retry that could turn one
 //! gate decision into several.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -400,6 +401,17 @@ impl Mind {
         if import.documents.is_empty() {
             return invalid("an ingest run needs at least one source document");
         }
+        // One pinned identity is one journaled document: admitting it twice would journal the same
+        // byte spans twice under different ordinals.
+        let mut pinned = BTreeSet::new();
+        for document in &import.documents {
+            if !pinned.insert((document.entry_id.as_str(), document.version)) {
+                return invalid(format!(
+                    "the import names document {} at version {} more than once",
+                    document.entry_id, document.version
+                ));
+            }
+        }
         let receipt = match port
             .write_receipt(scope, &import.request_id, Some(&import.request_digest))
             .await
@@ -691,9 +703,9 @@ fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
 
 /// The half-open byte spans of one source body under [`CHUNK_VERSION`].
 ///
-/// A newline ends a chunk and stays in it; a line longer than the target is cut at the last
-/// code-point boundary at or before it, so no span splits a UTF-8 code point and the spans cover
-/// `0..bytes.len()` with no gap or overlap.
+/// The first newline in the window ends a chunk and stays in it; a line whose newline falls beyond
+/// the target is cut at the last code-point boundary at or before it, so no span splits a UTF-8
+/// code point and the spans cover `0..bytes.len()` with no gap or overlap.
 fn spans(bytes: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut start = 0;
@@ -701,7 +713,7 @@ fn spans(bytes: &str) -> Vec<(usize, usize)> {
         let limit = (start + CHUNK_TARGET).min(bytes.len());
         let end = match bytes.as_bytes()[start..limit]
             .iter()
-            .rposition(|byte| *byte == b'\n')
+            .position(|byte| *byte == b'\n')
         {
             Some(offset) => start + offset + 1,
             None => {

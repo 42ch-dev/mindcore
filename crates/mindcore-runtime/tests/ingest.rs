@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use mindcore_base::boundary::CallerId;
@@ -17,14 +18,14 @@ use mindcore_runtime::ingest::{
 };
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::Mind;
-use mindcore_spi::knowledge::DocumentRef;
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore as _};
 use mindcore_spoke::entry::batch::{self, BatchIdentity, BatchState, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindHistoryReads;
 use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities};
 use serde_json::json;
-use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{Principal, Scope};
 use tempfile::TempDir;
 
@@ -61,6 +62,7 @@ fn reason(reject: &SpokeReject) -> Option<&str> {
 struct Fixture {
     _dir: TempDir,
     store: MindStore,
+    store_path: PathBuf,
     repos: Arc<TenantRepos>,
     principal: Principal,
     mind: String,
@@ -75,7 +77,8 @@ async fn fixture() -> Fixture {
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant(TENANT).await);
     ok(mindcore_spoke::entry::activation::activate(&authority.pool).await);
-    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+    let store_path = authority.directory.join("authority.sqlite3");
+    let store = MindStore::open(&store_path)
         .await
         .expect("the authority store");
     let created = ok(minds::create(
@@ -97,6 +100,7 @@ async fn fixture() -> Fixture {
     Fixture {
         _dir: dir,
         store,
+        store_path,
         repos,
         principal,
         mind: created.id.as_str().to_owned(),
@@ -559,6 +563,85 @@ async fn chunks_cover_the_exact_source_bytes_with_versioned_identity() {
 }
 
 #[tokio::test]
+async fn utf8_lines_v1_cuts_at_newlines_before_hard_splitting() {
+    let fixture = fixture().await;
+    // A 4097-byte line ending in a newline, and a 4095-byte prefix whose 4096th byte lands inside
+    // a two-byte code point.
+    let overlong = format!("{}\n", "x".repeat(4097));
+    let multibyte = format!("{}ä{}", "x".repeat(4095), "y".repeat(10));
+    type Span = (usize, usize);
+    let shapes: Vec<(&str, String, Vec<Span>)> = vec![
+        ("spec.lf", "one\ntwo\n".to_owned(), vec![(0, 4), (4, 8)]),
+        ("spec.tail", "no trailing newline".to_owned(), vec![(0, 19)]),
+        ("spec.crlf", "a\r\nb\r\n".to_owned(), vec![(0, 3), (3, 6)]),
+        ("spec.multibyte", multibyte, vec![(0, 4095), (4095, 4107)]),
+        ("spec.overlong", overlong, vec![(0, 4096), (4096, 4098)]),
+        ("spec.empty", String::new(), vec![]),
+    ];
+    let import = DocumentImport {
+        batch_id: "source-spans".to_owned(),
+        correction_round: 0,
+        documents: shapes
+            .iter()
+            .map(|(entry_id, bytes, _)| SourceDocument {
+                entry_id: (*entry_id).to_owned(),
+                bytes: bytes.clone(),
+            })
+            .collect(),
+    };
+    let imported = ok(fixture.handle.import_documents(&import).await);
+    let status = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-spans", imported, "Summarize the corpus."))
+        .await);
+
+    let mut ordinal = 0usize;
+    for (entry_id, bytes, expected) in &shapes {
+        let exact = ok(fixture.handle.read_document(entry_id, 1).await).bytes;
+        assert_eq!(&exact, bytes, "{entry_id} reads back byte-exactly");
+        let chunks: Vec<_> = status
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.document_id == *entry_id)
+            .collect();
+        let spans: Vec<(usize, usize)> = chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    usize::try_from(chunk.start).expect("a span start"),
+                    usize::try_from(chunk.end).expect("a span end"),
+                )
+            })
+            .collect();
+        assert_eq!(&spans, expected, "{entry_id} is cut at its newlines");
+        for (chunk, (start, end)) in chunks.iter().zip(expected) {
+            assert_eq!(chunk.ordinal as usize, ordinal, "one running ordinal");
+            ordinal += 1;
+            let span = &exact.as_bytes()[*start..*end];
+            let digest = blake3::hash(span).to_hex().to_string();
+            assert_eq!(chunk.digest, digest, "{entry_id} hashes its own span");
+            assert_eq!(
+                chunk.chunk_id,
+                format!(
+                    "chunk_{}",
+                    ok(jcs_sha256_hex(&json!({
+                        "document_id": entry_id,
+                        "version": 1u64,
+                        "ordinal": chunk.ordinal,
+                        "start": start,
+                        "end": end,
+                        "digest": digest,
+                        "chunk_version": CHUNK_VERSION,
+                    })))
+                ),
+                "{entry_id}/{start}..{end} keeps the versioned identity"
+            );
+        }
+    }
+    assert_eq!(ordinal, status.chunks.len(), "every chunk is accounted for");
+}
+
+#[tokio::test]
 async fn a_run_manifest_is_immutable_and_a_different_manifest_conflicts() {
     let fixture = fixture().await;
     let imported = ok(fixture.handle.import_documents(&two_documents()).await);
@@ -603,9 +686,15 @@ async fn status_and_resume_survive_reopen_without_duplicate_documents() {
         .await);
     let published = ok(fixture.handle.knowledge_list().await).len();
 
+    // The store is closed and reopened, not just the Mind handle: the rows below come from a
+    // fresh connection pool over the same authority database.
     drop(fixture.handle);
+    fixture.store.close().await;
+    let store = MindStore::open(&fixture.store_path)
+        .await
+        .expect("the authority store reopens");
     let reopened = ok(Mind::open_authenticated(
-        &fixture.store,
+        &store,
         fixture.principal.clone(),
         &fixture.mind,
         &fixture.repos,
@@ -720,6 +809,127 @@ async fn start_refuses_without_a_receipt_that_names_the_committed_documents() {
         .start_ingest(&run_request("run-good", imported, "Accepted."))
         .await);
     assert_eq!(status.state, "declared");
+}
+
+#[tokio::test]
+async fn a_duplicate_pinned_source_refuses_before_the_run_is_journaled() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let mut request = run_request("run-duplicate", imported, "Never.");
+    request
+        .import
+        .documents
+        .push(request.import.documents[0].clone());
+
+    let refusal = rejected(fixture.handle.start_ingest(&request).await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        refusal.message.contains("spec.alpha") && refusal.message.contains("more than once"),
+        "the refusal names the repeated document: {refusal:?}"
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-duplicate").await).code,
+        SpokeRejectCode::NotFound
+    );
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
+        .fetch_one(&fixture.store.pool())
+        .await
+        .expect("the journal row count");
+    assert_eq!(
+        runs, 0,
+        "a duplicate refuses before any run row is inserted"
+    );
+}
+
+#[tokio::test]
+async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let collection = fixture.handle.row().knowledge.collection.clone();
+    let targets = json!([{"collection": collection, "entry_id": "spec.absent"}]).to_string();
+    let now = "2026-12-08T00:00:00Z";
+
+    // `incomplete`: the gate's repair stored a terminal receipt naming an unpublished target.
+    let outcomes = json!([{
+        "collection": collection,
+        "entry_id": "spec.absent",
+        "published": false,
+        "version": null,
+        "commit": null,
+        "reason": "head_moved",
+    }])
+    .to_string();
+    let incomplete_digest = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO write_intents (collection, principal_id, request_id, session_id, \
+         request_digest, tool, compiler, targets, dependencies, state, attempt, attempt_seq, \
+         lease_expires_at, receipt, outcomes, created_at, updated_at) \
+         VALUES (?, ?, 'req-incomplete', 'session', ?, 'tool', 'compiler', ?, '[]', 'settled', \
+         NULL, 0, ?, 'incomplete', ?, ?, ?)",
+    )
+    .bind(&collection)
+    .bind(OWNER)
+    .bind(&incomplete_digest)
+    .bind(&targets)
+    .bind(now)
+    .bind(&outcomes)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("a stored incomplete receipt");
+
+    let mut request = run_request("run-incomplete", imported.clone(), "Never.");
+    request.import.request_id = "req-incomplete".to_owned();
+    request.import.request_digest = incomplete_digest;
+    let refusal = rejected(fixture.handle.start_ingest(&request).await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-incomplete").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // `in_flight`: a live attempt can still publish, so the gate has no terminal receipt yet.
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
+    let attempt = documents.begin_attempt().await.expect("a live attempt").0;
+    let in_flight_digest = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO write_intents (collection, principal_id, request_id, session_id, \
+         request_digest, tool, compiler, targets, dependencies, state, attempt, attempt_seq, \
+         lease_expires_at, receipt, outcomes, created_at, updated_at) \
+         VALUES (?, ?, 'req-in-flight', 'session', ?, 'tool', 'compiler', ?, '[]', 'staging', \
+         ?, 1, ?, NULL, NULL, ?, ?)",
+    )
+    .bind(&collection)
+    .bind(OWNER)
+    .bind(&in_flight_digest)
+    .bind(&targets)
+    .bind(&attempt)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("a staging intent over a live attempt");
+
+    let mut request = run_request("run-in-flight", imported, "Never.");
+    request.import.request_id = "req-in-flight".to_owned();
+    request.import.request_digest = in_flight_digest;
+    let refusal = rejected(fixture.handle.start_ingest(&request).await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-in-flight").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
+        .fetch_one(&fixture.store.pool())
+        .await
+        .expect("the journal row count");
+    assert_eq!(
+        runs, 0,
+        "a nonterminal receipt refuses before any run row is inserted"
+    );
 }
 
 #[tokio::test]
