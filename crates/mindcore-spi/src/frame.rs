@@ -1086,6 +1086,9 @@ pub(crate) async fn assemble_session_releasing(
             packed.push(item);
         }
     }
+    // The proofs this release must still be able to prove: read from the items actually packed,
+    // after retrieval modifiers and the M2 budget, so an item a modifier dropped or the budget
+    // truncated is never asked — it is not emitted.
     let emitted_memory: Vec<EmittedMemoryProof> =
         packed.iter().filter_map(emitted_memory_proof).collect();
     revalidate(
