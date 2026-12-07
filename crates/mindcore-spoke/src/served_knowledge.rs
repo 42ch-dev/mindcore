@@ -843,8 +843,8 @@ impl MindKnowledgePort {
 pub struct SqliteReadAdmission {
     pool: SqlitePool,
     principal: String,
-    /// The trusted host instant a frame bound; `None` reads the grant at the wall clock.
-    authorization_time: Option<chrono::DateTime<Utc>>,
+    /// The trusted host clock a frame bound; `None` evaluates each grant at the wall clock.
+    clock: Option<Arc<dyn mindcore_spi::frame::FrameClock>>,
 }
 
 impl SqliteReadAdmission {
@@ -853,21 +853,23 @@ impl SqliteReadAdmission {
         Self {
             pool,
             principal: principal.into(),
-            authorization_time: None,
+            clock: None,
         }
     }
 
-    /// The same port bound to a trusted host instant: every grant it reads is evaluated at `now`
-    /// instead of the wall clock. A frame binds the instance it admitted the frame with, so a
-    /// grant live at admission cannot expire between admission and anchor resolution.
+    /// The same port bound to a trusted host clock: every grant it reads is evaluated at a fresh
+    /// instant from `clock`, sampled at each authorization, so one admission cannot carry a stale
+    /// instant across the anchors it resolves. A frame binds the clock it authorizes with.
     #[must_use]
-    pub fn at(mut self, now: chrono::DateTime<Utc>) -> Self {
-        self.authorization_time = Some(now);
+    pub fn with_clock(mut self, clock: Arc<dyn mindcore_spi::frame::FrameClock>) -> Self {
+        self.clock = Some(clock);
         self
     }
 
     fn authorization_time(&self) -> chrono::DateTime<Utc> {
-        self.authorization_time.unwrap_or_else(Utc::now)
+        self.clock
+            .as_ref()
+            .map_or_else(Utc::now, |clock| clock.now())
     }
 
     /// The live grant and every named version's disclosure, read in one transaction: the decision
