@@ -1131,6 +1131,7 @@ mod tests {
         content: FrameContent,
         rules: RuleSet,
         fact_verifier: Option<SourceVerifier>,
+        records: Vec<crate::PageVector>,
     }
 
     impl Clone for Snapshot {
@@ -1148,6 +1149,7 @@ mod tests {
                 },
                 rules: self.rules.clone(),
                 fact_verifier: self.fact_verifier,
+                records: self.records.clone(),
             }
         }
     }
@@ -1197,7 +1199,7 @@ mod tests {
             _: &MemoryRecallRequest,
             _: Option<&crate::VectorQuery>,
         ) -> Result<crate::PageVectors, SpiError> {
-            Ok(Vec::new())
+            Ok(self.records.clone())
         }
 
         /// This fixture carries no served read, so it opts in to the release checkpoint: the
@@ -1343,6 +1345,15 @@ mod tests {
         fact_verifier: Option<SourceVerifier>,
         budget: usize,
     ) -> Result<MindFrame, SpiError> {
+        try_assemble_records(rules, fact_verifier, Vec::new(), budget).await
+    }
+
+    async fn try_assemble_records(
+        rules: RuleSet,
+        fact_verifier: Option<SourceVerifier>,
+        records: Vec<crate::PageVector>,
+        budget: usize,
+    ) -> Result<MindFrame, SpiError> {
         let session = Session {
             principal: serde_json::from_value(json!({
                 "principal_id": "principal",
@@ -1353,6 +1364,7 @@ mod tests {
                 content: content(),
                 rules,
                 fact_verifier,
+                records,
             },
         };
         let request = request(budget);
@@ -1470,17 +1482,60 @@ mod tests {
         }
     }
 
-    /// Both accessors default to none: a snapshot that binds no verifier verifies nothing, so
-    /// assembly refuses a Fact and reports an anchored record unanchored instead of trusting it.
-    #[test]
-    fn the_default_snapshot_verifiers_are_none() {
-        let snapshot = Snapshot {
-            content: content(),
-            rules: ruleset(Vec::new(), Vec::new()),
-            fact_verifier: None,
-        };
-        assert!(snapshot.fact_anchor_verifier().is_none());
-        assert!(snapshot.memory_anchor_verifier().is_none());
+    /// A snapshot that binds no Memory verifier cannot prove an anchored record: assembly omits it
+    /// from the frame and names it in `unanchored` instead of trusting the anchor.
+    #[tokio::test]
+    async fn a_memory_record_without_an_admission_verifier_is_named_and_not_packed() {
+        let rules = ruleset(Vec::new(), Vec::new());
+        let frame = try_assemble_records(rules, None, vec![anchored_record("rec_one")], 4096)
+            .await
+            .expect("an unprovable Memory anchor excludes, it does not refuse");
+        assert!(
+            !frame.m2.iter().any(|item| matches!(
+                item,
+                FrameItem::Memory { record_id, .. } if record_id == "rec_one"
+            )),
+            "an unverified Memory record must not enter the frame"
+        );
+        assert!(
+            frame
+                .completeness_flags
+                .unanchored
+                .contains(&"rec_one".to_owned()),
+            "{:?}",
+            frame.completeness_flags.unanchored
+        );
+    }
+
+    /// One live Memory record carrying a document anchor the fixture's verifier never sees.
+    fn anchored_record(record_id: &str) -> crate::PageVector {
+        crate::PageVector {
+            record: serde_json::from_value(json!({
+                "schema_version": 1,
+                "record_id": record_id,
+                "space_id": "space",
+                "subject_id": "subject",
+                "kind": "fact",
+                "content": { "text": "remembered" },
+                "scope": { "visibility": "shared" },
+                "provenance": {
+                    "source_context_ids": ["ctx"],
+                    "anchors": [{
+                        "schema_version": 1,
+                        "source_id": "source",
+                        "extensions": {"mindcore": {"quote_span": {"start": 0, "end": 10}}},
+                    }],
+                    "captured_by": "principal",
+                    "captured_at": "2026-01-01T00:00:00Z",
+                },
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "revision": 1,
+                "extensions": {},
+            }))
+            .expect("the Memory record"),
+            vector: None,
+        }
     }
 
     /// The release checkpoint's default is a refusal, not an accept: a snapshot that does not
@@ -1503,6 +1558,7 @@ mod tests {
                     unanchored: Vec::new(),
                 },
                 fact_verifier: None,
+                records: Vec::new(),
             },
         };
         let request = request(1000);
@@ -1733,6 +1789,7 @@ mod tests {
                     vec![procedure("first", 10, "Do the first thing.")],
                 ),
                 fact_verifier: None,
+                records: Vec::new(),
             },
         };
         let modifier = RecordingMod {

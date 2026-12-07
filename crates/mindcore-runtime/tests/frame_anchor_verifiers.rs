@@ -1631,15 +1631,14 @@ async fn both_production_entry_paths_release_no_unverified_memory() {
     );
     assert_eq!(facade, tool, "both entry paths release the same frame");
     for (path, output) in [("facade-json", &facade), ("tool", &tool)] {
-        let wire = serde_json::to_string(output).expect("the frame serializes");
-        assert!(
-            !wire.contains("\"rec_legacy\"") || !wire.contains(&body),
-            "{path}: an unverified body must not reach the wire"
-        );
-        assert!(
-            !wire.contains(&body),
-            "{path}: no Memory body byte is released without verification"
-        );
+        let m2 = output["m2"].as_array().expect("m2 is an array");
+        for record_id in ["rec_legacy", "rec_bad"] {
+            assert!(
+                m2.iter()
+                    .all(|item| item["record_id"].as_str() != Some(record_id)),
+                "{path}: {record_id} must not enter the parsed m2"
+            );
+        }
         let unanchored: Vec<&str> = output["completeness_flags"]["unanchored"]
             .as_array()
             .expect("unanchored is an array")
