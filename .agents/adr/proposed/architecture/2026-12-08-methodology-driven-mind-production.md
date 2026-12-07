@@ -55,7 +55,7 @@ The existing batch and long-context records already name the wider direction. Th
 - A reviewer can accept, reject or revise within the supplied chunk; an ungrounded revision or invalid source anchor refuses the item.
 - Automatic settlement uses an explicit policy and the existing Memory write boundaries; the final report accounts for every item as produced, rejected, pending or failed.
 - Interrupting a run and resuming it after reopen does not repeat completed model calls or duplicate committed Memory.
-- The resulting Memory can be recalled and its cognition read after reopen, with the source document remaining resolvable.
+- The resulting Memory can be recalled and read as records after reopen, with the source document remaining resolvable. Cognition read is verified separately against its Knowledge carrier and is not a projection of produced Memory.
 - An independent external consumer crate exercises this journey using public APIs only.
 - No production operation writes Memory, Facts, documents or Cognition directly from the producer journal.
 - The implementation adds no model call to frame assembly and no Mod loader or `mod_state` store.
