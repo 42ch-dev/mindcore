@@ -388,7 +388,9 @@ impl MemoryAdapter {
             principal: principal_id,
             coverage: Coverage::Requirements(requirements),
             issuance: None,
-            subject_gate: Some(subject_id),
+            // An existing subject answers its current state, fenced or not, so the write-content
+            // gate belongs to the creation below and never to this read; the freeze gate stays.
+            subject_gate: None,
             placement_gate: None,
             freeze_gated: true,
         };

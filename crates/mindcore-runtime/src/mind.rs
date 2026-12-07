@@ -1163,15 +1163,32 @@ impl Mind {
                 return SpokeResult::Reject(reject);
             }
         };
+        // A retained receipt was already durable before this call, so every later failure has to
+        // keep answering the uncertain outcome: a retryable or terminal refusal would tell the
+        // caller its unsettled work does not exist.
+        let recovery_fault = |message: String| {
+            if fresh {
+                retryable_internal(message)
+            } else {
+                uncertain(message)
+            }
+        };
         let Some(publisher) = self.publisher.as_ref() else {
             drop(transaction);
-            return reject(
-                SpokeRejectCode::InvalidInput,
-                format!(
-                    "this Mind handle has no journal publisher, so it cannot settle {operation}"
-                ),
-                "terminal",
-            );
+            return if fresh {
+                reject(
+                    SpokeRejectCode::InvalidInput,
+                    format!(
+                        "this Mind handle has no journal publisher, so it cannot settle {operation}"
+                    ),
+                    "terminal",
+                )
+            } else {
+                uncertain(format!(
+                    "this Mind handle has no journal publisher, so it cannot settle the durable \
+                     {operation} receipt {receipt_id}"
+                ))
+            };
         };
 
         let intent = match SqliteMemoryRepository
@@ -1181,13 +1198,11 @@ impl Mind {
             Ok(Some(intent)) => intent,
             Ok(None) => {
                 drop(transaction);
-                return retryable_internal(format!("receipt {receipt_id} has no journaled intent"));
+                return recovery_fault(format!("receipt {receipt_id} has no journaled intent"));
             }
             Err(_) => {
                 drop(transaction);
-                return retryable_internal(format!(
-                    "journal intent {receipt_id} could not be read"
-                ));
+                return recovery_fault(format!("journal intent {receipt_id} could not be read"));
             }
         };
 
@@ -1202,15 +1217,21 @@ impl Mind {
         let (published, back) = match publish.await {
             Ok(pair) => pair,
             Err(error) => {
-                return retryable_internal(format!("the publication task failed to join: {error}"));
+                return recovery_fault(format!("the publication task failed to join: {error}"));
             }
         };
         let transaction = back;
         if let Err(error) = published {
             drop(transaction);
             return match error {
-                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
-                other => retryable_internal(format!("publication failed: {other}")),
+                // A fresh stage has not committed, so the refusal travels as it is; a retained
+                // receipt already has, so the failure answers the uncertain outcome instead.
+                SpiError::Settlement(reject) if fresh => SpokeResult::Reject(reject),
+                SpiError::Settlement(reject) => uncertain(format!(
+                    "publication of receipt {receipt_id} failed after it was staged: {}: {}",
+                    reject.code, reject.message
+                )),
+                other => recovery_fault(format!("publication failed: {other}")),
             };
         }
 

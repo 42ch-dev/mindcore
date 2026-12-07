@@ -4203,6 +4203,49 @@ async fn the_subject_lifecycle_ensures_gets_and_fences_the_named_subject() {
 }
 
 #[tokio::test]
+async fn an_ensure_after_a_fence_returns_the_fenced_subject_and_a_frozen_space_still_refuses() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let first = value_of(&ok(handle.ensure_subject(&subjects_ensure(space)).await));
+    assert_eq!(first["result"]["created"], true);
+
+    let fenced = value_of(&ok(handle
+        .fence_subject(&subjects_fence(space, "fence", 1, "fence-then-ensure"))
+        .await));
+    assert_eq!(fenced["result"]["status"], "fenced");
+    assert_eq!(fenced["result"]["revision"], 2);
+
+    let ensured = value_of(&ok(handle.ensure_subject(&subjects_ensure(space)).await));
+    assert_eq!(
+        ensured["result"]["created"], false,
+        "an ensure after a fence returns the existing subject: {ensured}"
+    );
+    assert_eq!(
+        ensured["result"]["status"], "fenced",
+        "the ensure answers the current status, not a refusal"
+    );
+    assert_eq!(ensured["result"]["revision"], 2, "and the current revision");
+    let read = value_of(&ok(handle.get_subject(&subjects_get(space)).await));
+    assert_eq!(read["subject"]["status"], "fenced");
+    assert_eq!(
+        read["subject"]["revision"], 2,
+        "the ensure reset no fence and no revision"
+    );
+
+    freeze_space(&store, space).await;
+    let frozen = reject_of(handle.ensure_subject(&subjects_ensure(space)).await);
+    assert_eq!(
+        frozen.code,
+        SpokeRejectCode::SpaceFrozen,
+        "the freeze gate still applies to ensure: {frozen:?}"
+    );
+}
+
+#[tokio::test]
 async fn every_lifecycle_method_refuses_a_request_that_names_another_mind() {
     let (dir, store) = fixture().await;
     let owner = CallerId::new(OWNER);
@@ -4383,4 +4426,184 @@ async fn a_dismissal_without_a_publisher_rolls_back_and_leaves_the_candidate_pen
         .await));
     assert_eq!(shell["candidate"]["status"], "pending");
     assert_eq!(shell["candidate"]["revision"], 1);
+}
+
+/// Leave one dismissal's receipt retained and pending, as an interrupted recovery finds it: the
+/// publisher moves the intent out of `pending` once the staging transaction checked out the only
+/// connection, so the settlement that follows refuses and the handle answers `OUTCOME_UNCERTAIN`.
+async fn retain_a_pending_dismissal(
+    store: &MindStore,
+    journal_root: std::path::PathBuf,
+    space: &str,
+    candidate: &str,
+    key: &str,
+) {
+    let owner = CallerId::new(OWNER);
+    let publish = journal_dir(journal_root);
+    let interference_pool = store.pool();
+    let handle = ok(Mind::open(store, &owner, &MindId::new(space)).await).with_journal_publisher(
+        move |targets| {
+            publish(targets)?;
+            let (registered, is_registered) = mpsc::channel::<()>();
+            let pool = interference_pool.clone();
+            tokio::spawn(async move {
+                let acquire = pool.acquire();
+                tokio::pin!(acquire);
+                std::future::poll_fn(|cx| {
+                    let polled = std::future::Future::poll(acquire.as_mut(), cx);
+                    assert!(
+                        polled.is_pending(),
+                        "the one connection is still checked out"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                registered.send(()).expect("signal the registration");
+                let mut connection = acquire.await.expect("the one connection");
+                sqlx::query("UPDATE memory_journal SET state = 'deferred'")
+                    .execute(&mut *connection)
+                    .await
+                    .expect("move the intent out of pending");
+            });
+            is_registered
+                .recv()
+                .expect("the interference task registered its acquisition");
+            Ok(())
+        },
+    );
+    let rejected = reject_of(
+        handle
+            .dismiss_candidate(&candidates_dismiss(space, candidate, 1, key))
+            .await,
+    );
+    assert_eq!(
+        rejected.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "the first attempt leaves a retained receipt: {rejected:?}"
+    );
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["deferred".to_string()],
+        "the staging is durable and unsettled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retained_receipt_without_a_publisher_keeps_the_uncertain_outcome() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let candidate = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(dir.path()));
+        capture_candidate(&handle, "cap-retained", "the gate is shut").await
+    };
+    retain_a_pending_dismissal(
+        &store,
+        dir.path().to_path_buf(),
+        space,
+        &candidate,
+        "dis-retained",
+    )
+    .await;
+
+    let reopened = ok(Mind::open(&store, &owner, &created.id).await);
+    let retained = reject_of(
+        reopened
+            .dismiss_candidate(&candidates_dismiss(space, &candidate, 1, "dis-retained"))
+            .await,
+    );
+    assert_eq!(
+        retained.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "a publisher-less recovery of a durable receipt keeps the uncertain outcome: {retained:?}"
+    );
+    assert_eq!(retry_class(&retained), "uncertain");
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["deferred".to_string()],
+        "the durable staging is left for the next recovery"
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM memory_candidates WHERE candidate_id = ?")
+            .bind(&candidate)
+            .fetch_one(&store.pool())
+            .await
+            .expect("the candidate row");
+    assert_eq!(
+        status, "consumed",
+        "the failed recovery left the staged consumption in place"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retained_receipt_keeps_the_uncertain_outcome_when_publication_fails() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let candidate = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(dir.path()));
+        capture_candidate(&handle, "cap-retained-publish", "the lamp is on").await
+    };
+    retain_a_pending_dismissal(
+        &store,
+        dir.path().to_path_buf(),
+        space,
+        &candidate,
+        "dis-retained-publish",
+    )
+    .await;
+
+    let refusal = SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: "the medium is full".to_string(),
+        details: None,
+    };
+    let settling = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(move |_| Err(SpiError::Settlement(refusal.clone())));
+    let retained = reject_of(
+        settling
+            .dismiss_candidate(&candidates_dismiss(
+                space,
+                &candidate,
+                1,
+                "dis-retained-publish",
+            ))
+            .await,
+    );
+    assert_eq!(
+        retained.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "a retained receipt does not travel the publisher's settlement refusal: {retained:?}"
+    );
+    assert_eq!(retry_class(&retained), "uncertain");
+
+    let io_failing = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(move |_| Err(SpiError::EmbeddingFailed("disk gone".to_string())));
+    let retained = reject_of(
+        io_failing
+            .dismiss_candidate(&candidates_dismiss(
+                space,
+                &candidate,
+                1,
+                "dis-retained-publish",
+            ))
+            .await,
+    );
+    assert_eq!(
+        retained.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "a retained receipt keeps the uncertain outcome on any publication failure: {retained:?}"
+    );
+    assert_eq!(retry_class(&retained), "uncertain");
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["deferred".to_string()],
+        "no failed recovery settled the intent"
+    );
 }
