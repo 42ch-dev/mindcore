@@ -3272,6 +3272,13 @@ mod frame_refusal {
         let session = ok(serve
             .frame_session_for_authenticated_principal_with_clock(owner.clone(), clock.clone())
             .await);
+        // The production admission carries the anchor verifiers, and the frame tool's own
+        // composition is built by this same `for_authenticated_principal_with_clock` call, so
+        // both entry paths bind them to the admitted snapshot rather than to a test wrapper.
+        let snapshot = session.admit(created.id.as_str()).await.unwrap();
+        assert!(snapshot.fact_anchor_verifier().is_some());
+        assert!(snapshot.memory_anchor_verifier().is_some());
+        drop(snapshot);
         assert!(matches!(
             session.admit(foreign.id.as_str()).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized

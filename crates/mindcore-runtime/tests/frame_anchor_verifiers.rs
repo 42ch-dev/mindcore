@@ -296,7 +296,7 @@ impl Fixture {
                 per_document_cap: 10,
                 visible: VisibleSet::new(),
             },
-            budget: 1000,
+            budget: 4000,
             min_reserve: 0,
             tokenizer: str::len,
             host_ext: Default::default(),
@@ -346,10 +346,9 @@ impl Fixture {
         )
     }
 
-    async fn assemble(&self) -> Result<(mindcore_spi::MindFrame, usize), SpokeReject> {
-        let now = Utc::now();
-        let providers = Arc::new(ProviderCounter::default());
-        let handle = ok(Mind::open_authenticated_with_clock(
+    /// The production facade handle over this fixture: the same composition both entry paths read.
+    async fn handle(&self, now: DateTime<Utc>, providers: Arc<ProviderCounter>) -> Mind {
+        ok(Mind::open_authenticated_with_clock(
             &self.store,
             principal(),
             MIND,
@@ -361,7 +360,52 @@ impl Fixture {
             embedder: Some(providers.clone()),
             reasoner: Some(providers.clone()),
             ..MindProviders::default()
-        });
+        })
+    }
+
+    /// The frame tool's complete replay request for this fixture.
+    fn arguments(&self, now: DateTime<Utc>) -> Value {
+        json!({
+            "mind_id": MIND,
+            "memory": {
+                "space_id": MIND,
+                "subject_id": "subj_wren",
+                "selection": { "mode": "subject_all" },
+                "budget": { "max_items": 10 }
+            },
+            "counterparty_id": "other",
+            "scene_ctx": "scene",
+            "collection": self.collection,
+            "retrieval": { "text": "frame", "k": 10, "per_document_cap": 10 },
+            "budget": 4000,
+            "now": now.to_rfc3339(),
+        })
+    }
+
+    /// Assemble through the frame tool over the fixture's own tenant repositories.
+    async fn assemble_tool(&self, now: DateTime<Utc>) -> SpokeResult<Value> {
+        mindcore_runtime::frame_tool::assemble(
+            &principal(),
+            &self.repos,
+            &self.pool,
+            false,
+            self.arguments(now),
+        )
+        .await
+    }
+
+    async fn assemble(&self) -> Result<(mindcore_spi::MindFrame, usize), SpokeReject> {
+        self.assemble_at(Utc::now()).await
+    }
+
+    /// The same assembly at a pinned time, so an entry path's wire answer can be compared byte for
+    /// byte with this one.
+    async fn assemble_at(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(mindcore_spi::MindFrame, usize), SpokeReject> {
+        let providers = Arc::new(ProviderCounter::default());
+        let handle = self.handle(now, providers.clone()).await;
         let admission = FrameAdmission::default();
         let documents = MemoryDocumentStore::default();
         let deps = FrameDeps {
@@ -371,33 +415,10 @@ impl Fixture {
             freshness: &Unreachable,
             documents: &documents,
         };
-        let request = FrameRequest {
-            mind_id: MIND,
-            memory: serde_json::from_value(json!({
-                "space_id": MIND,
-                "subject_id": "subj_wren",
-                "selection": { "mode": "subject_all" },
-                "budget": { "max_items": 10 }
-            }))
-            .expect("the recall request"),
-            counterparty_id: "other",
-            scene_ctx: "scene",
-            collection: &self.collection,
-            retrieval: RetrievalInput {
-                text: "frame".into(),
-                query: None,
-                k: 10,
-                per_document_cap: 10,
-                visible: VisibleSet::new(),
-            },
-            budget: 1000,
-            min_reserve: 0,
-            tokenizer: str::len,
-            host_ext: Default::default(),
-            watermark: None,
-        };
-        let frame = handle.assemble_mind_frame(&request, &deps, now, None).await;
-        match frame {
+        match handle
+            .assemble_mind_frame(&self.request(), &deps, now, None)
+            .await
+        {
             SpokeResult::Ok(frame) => Ok((frame, providers.count())),
             SpokeResult::Reject(reject) => Err(reject),
         }
@@ -1065,6 +1086,362 @@ async fn a_storage_failure_during_memory_resolution_stays_a_storage_error() {
         }
         Ok(frame) => panic!(
             "an unreadable Memory source must refuse the frame; memory={}",
+            frame.m2.len()
+        ),
+    }
+}
+
+/// AC: both production entry paths — the `Mind` facade and the SPOKE frame tool — receive the
+/// admission-bound verifiers, so a valid Fact and a full Memory anchor assemble on each, and
+/// neither calls a provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_production_entry_paths_release_verified_anchors() {
+    let fixture = Fixture::open().await;
+    let (start, end, digest) = fixture.note_handle();
+    fixture
+        .put_fact("spec.fact", fixture.anchor("note", start, end, &digest))
+        .await;
+    let body = fixture.note_body();
+    fixture
+        .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
+        .await;
+
+    // The typed facade entry, at the same pinned time the JSON entries replay.
+    let now = Utc::now();
+    let (frame, providers) = fixture
+        .assemble_at(now)
+        .await
+        .expect("the production facade assembles the verified anchors");
+    assert!(frame.m1.iter().any(|rule| rule.entry_id == "spec.fact"));
+    assert!(Fixture::memory_item(&frame, "rec_note"));
+    assert_eq!(providers, 0, "the assembly calls no provider");
+
+    // The JSON facade entry, over the same composition, and the SPOKE tool entry.
+    let json_providers = Arc::new(ProviderCounter::default());
+    let handle = fixture.handle(now, json_providers.clone()).await;
+    let facade = ok(handle.assemble_frame(fixture.arguments(now)).await);
+    let tool = ok(fixture.assemble_tool(now).await);
+    assert_eq!(
+        json_providers.count(),
+        0,
+        "the JSON entry calls no provider"
+    );
+    assert_eq!(
+        serde_json::to_value(&frame).expect("the typed frame serializes"),
+        facade,
+        "the facade's JSON entry answers the typed frame"
+    );
+    assert_eq!(
+        facade, tool,
+        "the frame tool answers the same verified frame as the facade"
+    );
+    assert!(
+        facade["m1"]
+            .as_array()
+            .expect("m1 is an array")
+            .iter()
+            .any(|rule| rule["entry_id"] == "spec.fact"),
+        "the facade released the verified Fact"
+    );
+    assert!(
+        facade["m2"]
+            .as_array()
+            .expect("m2 is an array")
+            .iter()
+            .any(|item| item["record_id"] == "rec_note"),
+        "the facade released the verified Memory record"
+    );
+}
+
+/// AC: an invalid Fact anchor refuses both production entry paths with the existing named
+/// failure, bodylessly and without reaching a provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_production_entry_paths_refuse_an_invalid_fact_anchor() {
+    let fixture = Fixture::open().await;
+    let (start, end, _digest) = fixture.note_handle();
+    fixture
+        .put_fact(
+            "spec.fact",
+            fixture.anchor("note", start, end, &"0".repeat(32)),
+        )
+        .await;
+
+    match fixture.assemble().await {
+        Err(refusal) => {
+            assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+            assert!(
+                refusal.message.contains("UNANCHORED_HARD_RULE")
+                    && refusal.message.contains("spec.fact"),
+                "the existing named failure: {}",
+                refusal.message
+            );
+            assert_bodyless(&refusal, "facade");
+        }
+        Ok((_, providers)) => {
+            panic!("an invalid Fact must refuse the facade; providers={providers}")
+        }
+    }
+
+    let now = Utc::now();
+    let handle = fixture
+        .handle(now, Arc::new(ProviderCounter::default()))
+        .await;
+    for (path, result) in [
+        (
+            "facade-json",
+            handle.assemble_frame(fixture.arguments(now)).await,
+        ),
+        ("tool", fixture.assemble_tool(now).await),
+    ] {
+        match result {
+            SpokeResult::Reject(refusal) => {
+                assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{path}");
+                assert!(
+                    refusal.message.contains("UNANCHORED_HARD_RULE"),
+                    "{path}: the existing named failure: {}",
+                    refusal.message
+                );
+                assert_bodyless(&refusal, path);
+            }
+            SpokeResult::Ok(_) => panic!("{path}: an invalid Fact must refuse the frame"),
+        }
+    }
+}
+
+/// AC: invalid and legacy Memory anchors release no unverified content on either production entry
+/// path and are named in `unanchored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_production_entry_paths_release_no_unverified_memory() {
+    let fixture = Fixture::open().await;
+    let body = fixture.note_body();
+    let (start, end, _digest) = fixture.note_handle();
+    let mut bad_digest = fixture.memory_section_anchor();
+    bad_digest["span_digest"] = json!("0".repeat(32));
+    fixture
+        .put_memory_record("rec_legacy", &body, json!({ "start": start, "end": end }))
+        .await;
+    fixture
+        .put_memory_record("rec_bad", &body, bad_digest)
+        .await;
+
+    let (frame, providers) = fixture
+        .assemble()
+        .await
+        .expect("an unprovable Memory anchor excludes, it does not refuse");
+    for record_id in ["rec_legacy", "rec_bad"] {
+        assert!(
+            !Fixture::memory_item(&frame, record_id),
+            "{record_id}: unverified Memory must not enter the typed frame"
+        );
+        assert!(
+            frame
+                .completeness_flags
+                .unanchored
+                .contains(&record_id.to_owned()),
+            "{record_id}: the excluded record is named"
+        );
+    }
+    assert_eq!(providers, 0, "the assembly calls no provider");
+
+    let now = Utc::now();
+    let json_providers = Arc::new(ProviderCounter::default());
+    let handle = fixture.handle(now, json_providers.clone()).await;
+    let facade = ok(handle.assemble_frame(fixture.arguments(now)).await);
+    let tool = ok(fixture.assemble_tool(now).await);
+    assert_eq!(
+        json_providers.count(),
+        0,
+        "the JSON entry calls no provider"
+    );
+    assert_eq!(facade, tool, "both entry paths release the same frame");
+    for (path, output) in [("facade-json", &facade), ("tool", &tool)] {
+        let wire = serde_json::to_string(output).expect("the frame serializes");
+        assert!(
+            !wire.contains("\"rec_legacy\"") || !wire.contains(&body),
+            "{path}: an unverified body must not reach the wire"
+        );
+        assert!(
+            !wire.contains(&body),
+            "{path}: no Memory body byte is released without verification"
+        );
+        let unanchored: Vec<&str> = output["completeness_flags"]["unanchored"]
+            .as_array()
+            .expect("unanchored is an array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for record_id in ["rec_legacy", "rec_bad"] {
+            assert!(
+                unanchored.contains(&record_id),
+                "{path}: {record_id} is named in unanchored: {unanchored:?}"
+            );
+        }
+    }
+}
+
+/// A frame session whose admitted snapshot retires the source document's disclosure after every
+/// anchor has resolved: no earlier comparison reads the grant again, so only the served read set
+/// at the release checkpoint can stop the frame.
+struct RetiringSource {
+    inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+    pool: sqlx::SqlitePool,
+    collection: String,
+    entry_id: String,
+    admissions: AtomicUsize,
+}
+
+impl RetiringSource {
+    fn new(
+        inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+        pool: sqlx::SqlitePool,
+        collection: &str,
+        entry_id: &str,
+    ) -> Self {
+        Self {
+            inner,
+            pool,
+            collection: collection.to_owned(),
+            entry_id: entry_id.to_owned(),
+            admissions: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl mindcore_spi::frame::FrameSession for RetiringSource {
+    fn principal(&self) -> &Principal {
+        self.inner.principal()
+    }
+
+    async fn admit(
+        &self,
+        mind_id: &str,
+    ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+        let snapshot = self.inner.admit(mind_id).await?;
+        if self.admissions.fetch_add(1, Ordering::SeqCst) == 1 {
+            return Ok(Box::new(RetiringSourceSnapshot {
+                inner: snapshot,
+                pool: &self.pool,
+                collection: &self.collection,
+                entry_id: &self.entry_id,
+            }));
+        }
+        Ok(snapshot)
+    }
+}
+
+struct RetiringSourceSnapshot<'a> {
+    inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
+    pool: &'a sqlx::SqlitePool,
+    collection: &'a str,
+    entry_id: &'a str,
+}
+
+#[async_trait]
+impl mindcore_spi::frame::FrameSnapshot for RetiringSourceSnapshot<'_> {
+    fn content(&self) -> &mindcore_spi::frame::FrameContent {
+        self.inner.content()
+    }
+
+    fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
+        self.inner.fact_anchor_verifier()
+    }
+
+    fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
+        self.inner.memory_anchor_verifier()
+    }
+
+    async fn read_rules(&self) -> Result<RuleSet, SpiError> {
+        self.inner.read_rules().await
+    }
+
+    async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
+        let heads = self.inner.document_heads().await?;
+        // The release window's last read before its checkpoint: every anchor has resolved and the
+        // content comparison has run, so only the served read set can still stop the frame.
+        sqlx::query(
+            "UPDATE knowledge_entries SET revoked_at = '2020-01-01T00:00:00Z' \
+             WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(self.collection)
+        .bind(self.entry_id)
+        .execute(self.pool)
+        .await
+        .map_err(|_| SpiError::InvalidInput("the disclosure row is unavailable".into()))?;
+        Ok(heads)
+    }
+
+    async fn search(&self, input: &RetrievalInput) -> Result<RetrievalResponse, SpiError> {
+        self.inner.search(input).await
+    }
+
+    async fn recall(
+        &self,
+        request: &spoke_schemas::MemoryRecallRequest,
+        query: Option<&mindcore_spi::VectorQuery>,
+    ) -> Result<mindcore_spi::PageVectors, SpiError> {
+        self.inner.recall(request, query).await
+    }
+
+    async fn revalidate_release(&self) -> Result<(), SpiError> {
+        self.inner.revalidate_release().await
+    }
+}
+
+/// AC: source movement between admission and release still refuses through the existing release
+/// checkpoint, even when the Fact and Memory anchors verified at admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_movement_between_admission_and_release_still_refuses() {
+    let fixture = Fixture::open().await;
+    let (start, end, digest) = fixture.note_handle();
+    fixture
+        .put_fact("spec.fact", fixture.anchor("note", start, end, &digest))
+        .await;
+    let body = fixture.note_body();
+    fixture
+        .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
+        .await;
+
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(Utc::now())),
+        )
+        .await);
+    // Control: the unmodified production admission releases both anchored items.
+    let admitted = fixture
+        .assemble_with(session.clone())
+        .await
+        .expect("the unmodified admission releases the verified anchors");
+    assert!(admitted.m1.iter().any(|rule| rule.entry_id == "spec.fact"));
+    assert!(Fixture::memory_item(&admitted, "rec_note"));
+
+    let retiring = Arc::new(RetiringSource::new(
+        session,
+        fixture.pool.clone(),
+        &fixture.collection,
+        SOURCE,
+    ));
+    match fixture.assemble_with(retiring).await {
+        Err(refusal) => {
+            assert_eq!(
+                refusal.code,
+                SpokeRejectCode::RevisionConflict,
+                "the moved read set refuses: {}",
+                refusal.message
+            );
+            assert_eq!(refusal.message, "frame snapshot moved; retry assembly");
+            assert!(
+                refusal.details.is_none(),
+                "the moved-frame refusal carries no details: {:?}",
+                refusal.details
+            );
+        }
+        Ok(frame) => panic!(
+            "a source retired between admission and release must refuse; rules={} memory={}",
+            frame.m1.len(),
             frame.m2.len()
         ),
     }
