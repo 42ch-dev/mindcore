@@ -34,24 +34,28 @@
 //! edge — `gix` is the store's alone, and the purity boundary above is what keeps
 //! that visible.
 //!
-//! ## Why the store is one module tree with private members
+//! ## Why the store is one module tree with a narrow public facade
 //!
 //! The store is split by responsibility — encoding and ref names, objects, attempts and staging,
 //! the batch decision, settlement and recovery, history, lineage — and each module owns one
-//! question. The implementation modules are private: a consumer needs `GitDocumentStore` and the
-//! types the seam names — plus the documented diagnostics below, the one deliberate exception — not
-//! a writable `Repo`, a ref edit or an object helper, all of which would let it bypass the fences and
-//! state transitions the store maintains. The crate's own tests reach the internals through
-//! `cfg(test)` and through `pub(crate)` constructors such as `open_raw`, so the boundary is real
-//! without costing the tests their access.
+//! question. Those implementation modules are private, and the `store` module is the facade over
+//! them: it re-exports the provider (`GitDocumentStore`), the types the seam names, and the
+//! ref-identity helpers (`operation_id`, `operation_of`, `OperationId`, `AttemptState`,
+//! `SettledRecord`), and it defines the read-only view (`ReadOnlyStore`, with `open_contained` and
+//! `ExportedVersion`) beside `Repo` and its compare-and-swap primitives, which the provider's own
+//! documentation names, so a caller can open a repository without a second convention. What a
+//! consumer does not get is a module to reach into: no writable ref edit, no object helper, nothing
+//! that would let it bypass the fences and state transitions the store maintains. The crate's own
+//! tests reach the internals through `cfg(test)` and through `pub(crate)` constructors such as
+//! `open_raw`, so the boundary is real without costing the tests their access.
 //!
 //! ## The diagnostic surface
 //!
-//! The documented exception to that private-module rule is diagnostic state, and it is supported
-//! read-only API rather than test-only reach. Five items report what the instrumented store paths
-//! cost: the process-global [`store::reads`] tally — `(document reads, commit reads, parent-link
-//! reads)` since [`store::reads::reset`], instrumented operation attempts rather than a physical I/O
-//! meter — and four per-`GitDocumentStore` counters,
+//! One documented part of that facade is diagnostic state, and it is supported read-only API rather
+//! than test-only reach. Five items report what the instrumented store paths cost: the process-global
+//! [`store::reads`] tally — `(document reads, commit reads, parent-link reads)` since
+//! [`store::reads::reset`], instrumented operation attempts rather than a physical I/O meter — and
+//! four per-`GitDocumentStore` counters,
 //! [`ancestry_queries`] / [`reset_ancestry_queries`] beside
 //! [`reaches`](store::GitDocumentStore::reaches), and [`blob_reads_for`] / [`reset_blob_reads`]
 //! beside the `DocumentStore::blob` deliveries.
