@@ -92,16 +92,19 @@ GitHub Release alone.
 ## Anticipated versions and agent prereleases
 
 The released-version authority is crates.io and the `v*` tags, never the workspace number. `0.1.0`
-is the released baseline; `[workspace.package]` already reads `0.2.0` with its `## [0.2.0]`
-changelog section committed, and that is preparation state — a version the tree is ready to ship,
-not a release. The workspace number grants no release authority, and a version already prepared on
-`main` is not re-cut as itself.
+is the released baseline; `[workspace.package]` reads `0.2.0-alpha.1` (a Git-only prerelease),
+while stable `0.2.0` stays prepared but unpublished — its `## [0.2.0]` changelog section is
+committed so the tree is ready to ship it, not a claim that it shipped. The workspace number grants
+no release authority, and a version already prepared on `main` is not re-cut as itself.
 
 Every release is cut by dispatching `new-release.yml`; there is no manual release branch, release
 pull request, tag or GitHub Release path.
 
 An agent-prepared release is the same-core prerelease of that prepared version, dispatched against
-`main`:
+`main`. Its prerequisite is an untagged stable workspace at the target's core; the example below is
+the completed `0.2.0-alpha.1` cut, run while `[workspace.package]` still read `0.2.0`. The current
+workspace already is `0.2.0-alpha.1`, so dispatching that version again fails the same-core guard
+before a release pull request can open:
 
 ```bash
 gh workflow run new-release.yml --ref main -f version=0.2.0-alpha.1 -f prerelease=true
@@ -119,10 +122,11 @@ section already committed for the target version is preserved as reviewed: only 
 does not already carry are added. Review that section on the pull request — what merges is what
 gets tagged — then merge it: `release.yml` tags the merge commit from Git and uploads nothing.
 
-An explicit version without `prerelease=true` follows the forward-only rule: it must be greater than
-the current workspace version — equality is accepted only before any `v*` tag exists, where naming
-the current version is how the first release ships — and a blank dispatch still takes the next patch
-of a stable version (or the core of a prerelease).
+An explicit version dispatched without `prerelease=true` follows the forward-only rule — the default
+for that form, not a description of `--prerelease`: it must be greater than the current workspace
+version — equality is accepted only before any `v*` tag exists, where naming the current version is
+how the first release ships — and a blank dispatch still takes the next patch of a stable version
+(or the core of a prerelease).
 
 **The stable cut is the owner's, through the same dispatch.** After the alpha, a blank dispatch
 resolves `0.2.0-alpha.1` to `0.2.0` — a prerelease's default bump is its core. Cutting that stable
@@ -228,12 +232,14 @@ Every name is already claimed, so no crate is published by hand:
   placeholder packages published separately; that claim is not part of this repository and is not
   repeated here.
 
-The released baseline is `0.1.0` on crates.io. `Cargo.toml` already reads `0.2.0` and the changelog
-already carries its section: that is a prepared, unreleased version, and it grants no release
-authority. An agent-applied release stops at `0.2.0-alpha.1` — a prerelease of that core, cut by the
-New release dispatch and tagged from Git but never uploaded — and the later stable cut of `0.2.0`
-stays the owner's action through the same dispatch. `tooling/release/bump-version.mjs` only moves
-forward, so a `0.1.0`-era local recipe that lowers the version is refused.
+The released baseline is `0.1.0` on crates.io. `Cargo.toml` reads `0.2.0-alpha.1` and the changelog
+carries its `## [0.2.0-alpha.1]` section; stable `0.2.0` stays prepared but unpublished, keeping its
+`## [0.2.0]` section in the tree, and no workspace number grants release authority. The alpha is that
+core's agent-prepared prerelease — cut by the New release dispatch, tagged from Git and never
+uploaded — and the later stable cut of `0.2.0` stays the owner's action through the same dispatch.
+`tooling/release/bump-version.mjs` only moves forward by default, so a `0.1.0`-era local recipe that
+lowers the version is refused. Its `--prerelease` path is the one guarded exception: from an untagged
+stable workspace it allows the same-core move `0.2.0` -> `0.2.0-alpha.1`.
 
 Trusted Publishing comes after the claim: for each of the six crates on crates.io, add this
 repository and `.github/workflows/release.yml` as a trusted publisher. From that point each
