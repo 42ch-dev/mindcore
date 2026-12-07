@@ -327,8 +327,10 @@ runs as a test:
 
 ```rust
 use std::sync::Arc;
+use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
-    activation, authority_database, Mind, MindStore, Principal, TenantAuthorities, TenantRepos,
+    activation, authority_database, CallerId, Mind, MindStore, Principal, TenantAuthorities,
+    TenantRepos,
 };
 
 // The authority cache, the tenant's document store, the activation seed the document gate
@@ -341,6 +343,20 @@ ok(activation::activate(&tenant.pool).await, "activate");
 let store = MindStore::open(&authority_database(&tenant))
     .await
     .expect("the tenant authority store");
+// Create the Mind in this store: step 1's `mind.db` id and its grant do not exist here, and the
+// registry read behind the authenticated open runs against this authority store.
+let created = ok(
+    minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Wren".to_owned()),
+            owner: CallerId::new("caller_wren"),
+        },
+    )
+    .await,
+    "create",
+);
 let principal: Principal = serde_json::from_value(serde_json::json!({
     "principal_id": "caller_wren",
     "extensions": {"mindcore": {"tenant": "acme"}},
