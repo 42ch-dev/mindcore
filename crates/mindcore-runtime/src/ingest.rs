@@ -6,6 +6,7 @@
 //! the gate's own. There is no sequential fallback and no per-document retry that could turn one
 //! gate decision into several.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -17,12 +18,17 @@ use mindcore_spi::knowledge::DocumentRef;
 use mindcore_spoke::entry::batch::{
     self, BatchIdentity, BatchReceipt, BatchState, CommittedIdentity, DocumentItem, Family,
 };
+use mindcore_spoke::entry::receipt::Receipt;
 use mindcore_spoke::entry::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
-use mindcore_spoke::MindHistoryReads;
-use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use spoke_schemas::KnowledgeEntry;
+use mindcore_spoke::{MindHistoryReads, MindKnowledgePort, ServedWriteReceipt};
+use mindcore_sqlite::ingest::{self, IngestRun, StartOutcome, STATE_DECLARED};
+use mindcore_sqlite::TenantDb;
+use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::Mind;
+
+pub use mindcore_sqlite::ingest::IngestChunk;
 
 /// One UTF-8 source document to admit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +73,76 @@ pub struct SourceDocumentBytes {
     pub entry_id: String,
     pub version: u64,
     pub bytes: String,
+}
+
+/// One role's immutable binding: the implementation the run names, under its binding id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleBindingDescriptor {
+    pub binding_id: String,
+    pub implementation: String,
+}
+
+/// The settlement policy the run fixes. s01 stores it and resolves no policy hook.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyDescriptor {
+    pub policy_id: String,
+    pub mode: String,
+}
+
+/// One source document a run's manifest fixes, at the version it reads from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestSource {
+    pub document_id: String,
+    pub version: u64,
+    /// Lowercase BLAKE3 of the pinned version's exact source bytes.
+    pub digest: String,
+}
+
+/// The immutable input one run fixes before any work: its import identity, intent, methodology,
+/// both role bindings, settlement policy, concurrency bound and the exact source versions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestManifest {
+    /// The document gate request the sources came from, and the digest it declared.
+    pub request_id: String,
+    pub request_digest: String,
+    pub intent: String,
+    pub subject_id: String,
+    pub methodology_version: String,
+    pub extractor: RoleBindingDescriptor,
+    pub reviewer: RoleBindingDescriptor,
+    pub settlement_policy: PolicyDescriptor,
+    pub concurrency: usize,
+    /// The chunking scheme the run's spans were produced under.
+    pub chunk_version: String,
+    pub sources: Vec<IngestSource>,
+}
+
+/// One production run to journal over documents an import already committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartIngest {
+    pub run_id: String,
+    pub import: DocumentImportResult,
+    pub intent: String,
+    pub methodology_version: String,
+    pub subject_id: String,
+    pub extractor: RoleBindingDescriptor,
+    pub reviewer: RoleBindingDescriptor,
+    pub settlement_policy: PolicyDescriptor,
+    pub concurrency: NonZeroUsize,
+}
+
+/// The production report a finished run carries. s01 never writes one; s02 defines its shape, so
+/// the journaled JSON is passed through unchanged.
+pub type IngestReport = Value;
+
+/// One run's journaled state: the immutable manifest, its chunks in ordinal order, the run state
+/// and the report a finished run carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestStatus {
+    pub manifest: IngestManifest,
+    pub chunks: Vec<IngestChunk>,
+    pub state: String,
+    pub report: Option<IngestReport>,
 }
 
 impl Mind {
@@ -179,6 +255,188 @@ impl Mind {
             version: revision.version.version,
             bytes,
         })
+    }
+
+    /// Start one production run over documents an import already committed.
+    ///
+    /// The run is journaled only after the existing gate receipt is re-read and every imported
+    /// document's pinned version is read back with a matching digest; a missing, changed,
+    /// incomplete or uncertain receipt refuses before any row is written. Repeating a run id with
+    /// the same manifest answers the journaled run; a different manifest answers
+    /// `IDEMPOTENCY_CONFLICT` without changing it.
+    pub async fn start_ingest(&self, request: &StartIngest) -> SpokeResult<IngestStatus> {
+        let (port, authority, requester, scope) = match self.ingest_authority().await {
+            SpokeResult::Ok(context) => context,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let sources = match self.verified_sources(&port, &scope, &request.import).await {
+            SpokeResult::Ok(sources) => sources,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let manifest = manifest_of(request, &sources);
+        let manifest_value = match serde_json::to_value(&manifest) {
+            Ok(value) => value,
+            Err(_) => return internal("the ingest manifest is not representable"),
+        };
+        let manifest_digest = match jcs_sha256_hex(&manifest_value) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let chunks = match chunk_sources(&sources) {
+            SpokeResult::Ok(chunks) => chunks,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let outcome = ingest::start(
+            &authority.pool,
+            &scope.scope_id,
+            &requester,
+            &request.run_id,
+            &manifest_value,
+            &manifest_digest,
+            chunks,
+        )
+        .await;
+        match outcome {
+            SpokeResult::Ok(StartOutcome::Created(run) | StartOutcome::Existing(run)) => {
+                status_of(run)
+            }
+            SpokeResult::Ok(StartOutcome::Conflict) => spoke_reject(
+                SpokeRejectCode::IdempotencyConflict,
+                format!(
+                    "ingest run {} is journaled under a different manifest",
+                    request.run_id
+                ),
+                None,
+            ),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// One run's journaled state, read only from this caller's rows. Another requester's run id
+    /// answers the same not-found a never-seen id answers.
+    pub async fn ingest_status(&self, run_id: &str) -> SpokeResult<IngestStatus> {
+        let (_, authority, requester, scope) = match self.ingest_authority().await {
+            SpokeResult::Ok(context) => context,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match ingest::status(&authority.pool, &scope.scope_id, &requester, run_id).await {
+            SpokeResult::Ok(Some(run)) => status_of(run),
+            SpokeResult::Ok(None) => run_not_found(run_id),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// Resume one journaled run without executing it: the journal is never evidence, so the
+    /// receipt its manifest names is re-read and must still name every source as committed. The
+    /// run and its chunks come back unchanged and this call writes nothing.
+    pub async fn resume_ingest(&self, run_id: &str) -> SpokeResult<IngestStatus> {
+        let (port, authority, requester, scope) = match self.ingest_authority().await {
+            SpokeResult::Ok(context) => context,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let run = match ingest::status(&authority.pool, &scope.scope_id, &requester, run_id).await {
+            SpokeResult::Ok(Some(run)) => run,
+            SpokeResult::Ok(None) => return run_not_found(run_id),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let manifest = match parse_manifest(run.manifest.clone()) {
+            SpokeResult::Ok(manifest) => manifest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let receipt = match port
+            .write_receipt(&scope, &manifest.request_id, Some(&manifest.request_digest))
+            .await
+        {
+            SpokeResult::Ok(receipt) => receipt,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) = receipt_covers(
+            &receipt,
+            manifest
+                .sources
+                .iter()
+                .map(|source| (source.document_id.as_str(), source.version)),
+        ) {
+            return SpokeResult::Reject(reject);
+        }
+        SpokeResult::Ok(IngestStatus {
+            manifest,
+            chunks: run.chunks,
+            state: run.state,
+            report: run.report,
+        })
+    }
+
+    /// The port, tenant authority, requester and scope every ingest journal operation resolves
+    /// before it reads a row. The live grant is read first, so a revoked caller never learns
+    /// whether a run exists.
+    async fn ingest_authority(
+        &self,
+    ) -> SpokeResult<(Arc<MindKnowledgePort>, Arc<TenantDb>, String, Scope)> {
+        let Some(port) = self.knowledge_port() else {
+            return refuse();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match port.batch_context(&scope).await {
+            SpokeResult::Ok((authority, requester)) => {
+                SpokeResult::Ok((Arc::clone(port), authority, requester, scope))
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The import's committed sources, each one read back at its pinned version with a matching
+    /// digest. The receipt is resolved before any document is read, and no source the receipt does
+    /// not name as committed is admitted.
+    async fn verified_sources(
+        &self,
+        port: &MindKnowledgePort,
+        scope: &Scope,
+        import: &DocumentImportResult,
+    ) -> SpokeResult<Vec<VerifiedSource>> {
+        if import.documents.is_empty() {
+            return invalid("an ingest run needs at least one source document");
+        }
+        let receipt = match port
+            .write_receipt(scope, &import.request_id, Some(&import.request_digest))
+            .await
+        {
+            SpokeResult::Ok(receipt) => receipt,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) = receipt_covers(
+            &receipt,
+            import
+                .documents
+                .iter()
+                .map(|document| (document.entry_id.as_str(), document.version)),
+        ) {
+            return SpokeResult::Reject(reject);
+        }
+        let mut sources = Vec::with_capacity(import.documents.len());
+        for document in &import.documents {
+            let pinned = match self
+                .read_document(&document.entry_id, document.version)
+                .await
+            {
+                SpokeResult::Ok(pinned) => pinned,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let digest = blake3::hash(pinned.bytes.as_bytes()).to_hex().to_string();
+            if digest != document.digest {
+                return receipt_refusal();
+            }
+            sources.push(VerifiedSource {
+                document_id: document.entry_id.clone(),
+                version: document.version,
+                digest,
+                bytes: pinned.bytes,
+            });
+        }
+        SpokeResult::Ok(sources)
     }
 }
 
@@ -355,4 +613,196 @@ fn admitted(
         });
     }
     SpokeResult::Ok(documents)
+}
+
+/// One import source whose receipt and pinned bytes have been verified for this run.
+struct VerifiedSource {
+    document_id: String,
+    version: u64,
+    digest: String,
+    bytes: String,
+}
+
+/// The chunking scheme the run's spans and identities are fixed under.
+pub const CHUNK_VERSION: &str = "utf8-lines-v1";
+
+/// The byte target a chunk is cut at when a line crosses it.
+const CHUNK_TARGET: usize = 4096;
+
+/// The immutable manifest of one run, built only from verified sources.
+fn manifest_of(request: &StartIngest, sources: &[VerifiedSource]) -> IngestManifest {
+    IngestManifest {
+        request_id: request.import.request_id.clone(),
+        request_digest: request.import.request_digest.clone(),
+        intent: request.intent.clone(),
+        subject_id: request.subject_id.clone(),
+        methodology_version: request.methodology_version.clone(),
+        extractor: request.extractor.clone(),
+        reviewer: request.reviewer.clone(),
+        settlement_policy: request.settlement_policy.clone(),
+        concurrency: request.concurrency.get(),
+        chunk_version: CHUNK_VERSION.to_owned(),
+        sources: sources
+            .iter()
+            .map(|source| IngestSource {
+                document_id: source.document_id.clone(),
+                version: source.version,
+                digest: source.digest.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Every source's chunks, in declared document order and one running ordinal.
+fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
+    let mut chunks = Vec::new();
+    for source in sources {
+        let bytes = source.bytes.as_bytes();
+        for (start, end) in spans(&source.bytes) {
+            let Ok(ordinal) = u32::try_from(chunks.len()) else {
+                return invalid("the run needs more chunks than the journal can order");
+            };
+            let digest = blake3::hash(&bytes[start..end]).to_hex().to_string();
+            let chunk_id = match chunk_identity(
+                &source.document_id,
+                source.version,
+                ordinal,
+                start,
+                end,
+                &digest,
+            ) {
+                SpokeResult::Ok(chunk_id) => chunk_id,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            chunks.push(IngestChunk {
+                chunk_id,
+                document_id: source.document_id.clone(),
+                version: source.version,
+                ordinal,
+                start: start as u64,
+                end: end as u64,
+                digest,
+                state: STATE_DECLARED.to_owned(),
+            });
+        }
+    }
+    SpokeResult::Ok(chunks)
+}
+
+/// The half-open byte spans of one source body under [`CHUNK_VERSION`].
+///
+/// A newline ends a chunk and stays in it; a line longer than the target is cut at the last
+/// code-point boundary at or before it, so no span splits a UTF-8 code point and the spans cover
+/// `0..bytes.len()` with no gap or overlap.
+fn spans(bytes: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let limit = (start + CHUNK_TARGET).min(bytes.len());
+        let end = match bytes.as_bytes()[start..limit]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+        {
+            Some(offset) => start + offset + 1,
+            None => {
+                let mut end = limit;
+                // A full window from a code-point boundary always holds another boundary above
+                // `start`, so this walk stops before it.
+                while !bytes.is_char_boundary(end) {
+                    end -= 1;
+                }
+                end
+            }
+        };
+        spans.push((start, end));
+        start = end;
+    }
+    spans
+}
+
+/// The versioned chunk identity: `chunk_` plus the JCS SHA-256 of the span's coordinates.
+fn chunk_identity(
+    document_id: &str,
+    version: u64,
+    ordinal: u32,
+    start: usize,
+    end: usize,
+    digest: &str,
+) -> SpokeResult<String> {
+    match jcs_sha256_hex(&json!({
+        "document_id": document_id,
+        "version": version,
+        "ordinal": ordinal,
+        "start": start,
+        "end": end,
+        "digest": digest,
+        "chunk_version": CHUNK_VERSION,
+    })) {
+        SpokeResult::Ok(digest) => SpokeResult::Ok(format!("chunk_{digest}")),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The fixed refusal of a receipt that does not prove these documents are committed.
+fn receipt_refusal<T>() -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::InvalidInput,
+        "the import receipt does not name these documents as committed",
+        None,
+    )
+}
+
+/// Refuse unless the receipt committed every named document at the named version.
+fn receipt_covers<'a>(
+    receipt: &ServedWriteReceipt,
+    documents: impl Iterator<Item = (&'a str, u64)>,
+) -> SpokeResult<()> {
+    let Receipt::Committed(outcomes) = &receipt.receipt else {
+        return receipt_refusal();
+    };
+    for (document_id, version) in documents {
+        let named = outcomes.iter().any(|outcome| {
+            outcome.published && outcome.entry_id == document_id && outcome.version == Some(version)
+        });
+        if !named {
+            return receipt_refusal();
+        }
+    }
+    SpokeResult::Ok(())
+}
+
+/// One journaled run as the public status surface states it.
+fn status_of(run: IngestRun) -> SpokeResult<IngestStatus> {
+    match parse_manifest(run.manifest) {
+        SpokeResult::Ok(manifest) => SpokeResult::Ok(IngestStatus {
+            manifest,
+            chunks: run.chunks,
+            state: run.state,
+            report: run.report,
+        }),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+fn parse_manifest(value: Value) -> SpokeResult<IngestManifest> {
+    match serde_json::from_value(value) {
+        Ok(manifest) => SpokeResult::Ok(manifest),
+        Err(_) => internal("the journaled ingest manifest is not readable"),
+    }
+}
+
+fn run_not_found<T>(run_id: &str) -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::NotFound,
+        format!("no ingest run {run_id} in the admitted scope"),
+        None,
+    )
+}
+
+fn internal<T>(message: impl Into<String>) -> SpokeResult<T> {
+    spoke_reject(SpokeRejectCode::InternalError, message, None)
+}
+
+fn invalid<T>(message: impl Into<String>) -> SpokeResult<T> {
+    spoke_reject(SpokeRejectCode::InvalidInput, message, None)
 }
