@@ -987,6 +987,12 @@ impl AdmittedFrame<'_> {
             };
             let body = record.content.text.as_str();
             let revision = record.revision.get();
+            // Every anchor this record resolved to: `Some(answer)`, or `None` for a storage
+            // fault. One unreadable source leaves the whole record unproven, so a fault poisons
+            // every anchor of the record: SPI stops at the first verified anchor, so a fault
+            // recorded only against a later anchor would never surface, and the release fence
+            // compares metadata rather than re-asking the verifier.
+            let mut outcomes: Vec<(MemoryAnchorKey, Option<bool>)> = Vec::new();
             for anchor in &record.provenance.anchors {
                 let Some(span) = anchor
                     .extensions
@@ -998,11 +1004,10 @@ impl AdmittedFrame<'_> {
                     continue;
                 };
                 let key = MemoryAnchorKey::new(&anchor.source_id, span, body, revision);
-                let carrier = MemoryAnchorCarrier::from_quote_span(span);
-                let Some(carrier) = carrier else {
+                let Some(carrier) = MemoryAnchorCarrier::from_quote_span(span) else {
                     // A legacy minimal span names no document, version or digest: it stays
                     // unverified rather than promoted to a trusted anchor.
-                    self.memory.record(key, false);
+                    outcomes.push((key, Some(false)));
                     continue;
                 };
                 let handle = carrier.handle();
@@ -1016,48 +1021,49 @@ impl AdmittedFrame<'_> {
                             && *version == handle.version
                     });
                 if !admitted {
-                    self.memory.record(key, false);
+                    outcomes.push((key, Some(false)));
                     continue;
                 }
-                let verified = if handle.section.is_empty() {
+                let outcome = if handle.section.is_empty() {
                     let version = DocumentVersion {
                         document: handle.document.clone(),
                         version: handle.version,
                     };
-                    if let Err(error) = reader
+                    match reader
                         .admission
                         .admit(&scope, ReadTarget::Version(&version))
                         .await
                     {
-                        if storage_failure(&error) {
-                            self.memory.record_fault(key);
-                            continue;
-                        }
-                        self.memory.record(key, false);
-                        continue;
-                    }
-                    match self.session.documents.blob(&version).await {
-                        Ok(bytes) => {
-                            whole_document_span_verifies(&bytes, &carrier.0)
-                                && std::str::from_utf8(&bytes[handle.span.clone()]) == Ok(body)
-                        }
-                        Err(error) if storage_failure(&error) => {
-                            self.memory.record_fault(key);
-                            continue;
-                        }
-                        Err(_) => false,
+                        Err(error) if storage_failure(&error) => None,
+                        Err(_) => Some(false),
+                        Ok(_) => match self.session.documents.blob(&version).await {
+                            Ok(bytes) => Some(
+                                whole_document_span_verifies(&bytes, &carrier.0)
+                                    && std::str::from_utf8(&bytes[handle.span.clone()]) == Ok(body),
+                            ),
+                            Err(error) if storage_failure(&error) => None,
+                            Err(_) => Some(false),
+                        },
                     }
                 } else {
                     match reader.hydrate(Some(&scope), &handle).await {
-                        Ok(hydrated) => String::from_utf8(hydrated.bytes).as_deref() == Ok(body),
-                        Err(error) if storage_failure(&error) => {
-                            self.memory.record_fault(key);
-                            continue;
+                        Ok(hydrated) => {
+                            Some(String::from_utf8(hydrated.bytes).as_deref() == Ok(body))
                         }
-                        Err(_) => false,
+                        Err(error) if storage_failure(&error) => None,
+                        Err(_) => Some(false),
                     }
                 };
-                self.memory.record(key, verified);
+                outcomes.push((key, outcome));
+            }
+            if outcomes.iter().any(|(_, outcome)| outcome.is_none()) {
+                for (key, _) in outcomes {
+                    self.memory.record_fault(key);
+                }
+            } else {
+                for (key, outcome) in outcomes {
+                    self.memory.record(key, outcome == Some(true));
+                }
             }
         }
         Ok(())

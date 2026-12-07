@@ -485,6 +485,7 @@ async fn revalidate(
     content: &FrameContent,
     rules: &RuleSet,
     watermark: &Watermark,
+    verify_memory: bool,
 ) -> Result<(), SpiError> {
     let current = session.admit(request.mind_id).await?;
     if current.content() != content || current.read_rules().await? != *rules {
@@ -493,6 +494,17 @@ async fn revalidate(
     let records = current
         .recall(&request.memory, request.retrieval.query.as_ref())
         .await?;
+    // The comparison below reads metadata only, so it cannot see a source that became unreadable.
+    // Ask this admission's Memory verifier about every recalled record too: a source fault on the
+    // release snapshot refuses the frame here instead of releasing what it could no longer prove.
+    // A halted frame carries no Memory at all, so it never asks (F-301).
+    if let Some(verifier) = current.memory_anchor_verifier().filter(|_| verify_memory) {
+        for row in &records {
+            if let spoke_schemas::RetainedRecord::LiveRecord(record) = &row.record {
+                verified_memory_anchor(verifier, record)?;
+            }
+        }
+    }
     let mut snapshot: Vec<_> = records
         .iter()
         .map(|row| {
@@ -512,6 +524,43 @@ async fn revalidate(
         return Err(moved_frame());
     }
     current.revalidate_release().await
+}
+
+/// The one Memory anchor decision for a record: ask the verifier about **every** candidate anchor,
+/// so a recorded source fault (`Err`) is surfaced even when an earlier anchor verifies. Stopping at
+/// the first verified anchor would hide a later fault and release the record on a partial proof.
+///
+/// Returns the first anchor index that carries a proof, or `None` when none does.
+fn verified_memory_anchor(
+    verifier: &dyn MemoryAnchorVerifier,
+    record: &spoke_schemas::data::retained_record::LiveRecord,
+) -> Result<Option<usize>, SpiError> {
+    let mut proven = None;
+    for (index, anchor) in record.provenance.anchors.iter().enumerate() {
+        let span = anchor
+            .extensions
+            .0
+            .iter()
+            .find(|(namespace, _)| namespace.as_str() == "mindcore")
+            .and_then(|(_, member)| member.get("quote_span"))
+            .filter(|span| span.is_object());
+        let Some(span) = span else {
+            continue;
+        };
+        if anchor.source_id.is_empty() {
+            continue;
+        }
+        if !verifier.verify(
+            &anchor.source_id,
+            span,
+            record.content.text.as_str(),
+            record.revision.get(),
+        )? {
+            continue;
+        }
+        proven.get_or_insert(index);
+    }
+    Ok(proven)
 }
 
 fn moved_frame() -> SpiError {
@@ -559,6 +608,9 @@ pub(crate) struct FrameRelease {
     content: FrameContent,
     rules: RuleSet,
     watermark: Watermark,
+    /// Whether this release's frame carries soft Memory: a halted frame does not, so its release
+    /// never asks the Memory verifier.
+    verify_memory: bool,
 }
 
 impl FrameRelease {
@@ -575,6 +627,7 @@ impl FrameRelease {
             &self.content,
             &self.rules,
             &self.watermark,
+            self.verify_memory,
         )
         .await
     }
@@ -749,7 +802,17 @@ pub(crate) async fn assemble_session_releasing(
     };
     let overflow = hard_tokens > hard_budget;
     if overflow {
-        revalidate(session, request, content, &original_rules, &watermark).await?;
+        // A halted frame carries no soft Memory, so its release never asks the Memory verifier: a
+        // soft-only source fault must not replace the hard-rule overflow result (F-301).
+        revalidate(
+            session,
+            request,
+            content,
+            &original_rules,
+            &watermark,
+            false,
+        )
+        .await?;
         let frame = MindFrame {
             m0: request.mind_id.to_owned(),
             m1,
@@ -784,6 +847,7 @@ pub(crate) async fn assemble_session_releasing(
                 content: content.clone(),
                 rules: original_rules,
                 watermark,
+                verify_memory: false,
             },
         ));
     }
@@ -857,31 +921,10 @@ pub(crate) async fn assemble_session_releasing(
     let mut verified_memory = Vec::new();
     for row in records {
         if let spoke_schemas::RetainedRecord::LiveRecord(record) = row.record {
-            let mut verified = None;
-            if let Some(verifier) = verifier {
-                for (index, anchor) in record.provenance.anchors.iter().enumerate() {
-                    let span = anchor
-                        .extensions
-                        .0
-                        .iter()
-                        .find(|(namespace, _)| namespace.as_str() == "mindcore")
-                        .and_then(|(_, member)| member.get("quote_span"))
-                        .filter(|span| span.is_object());
-                    if let Some(span) = span {
-                        if !anchor.source_id.is_empty()
-                            && verifier.verify(
-                                &anchor.source_id,
-                                span,
-                                record.content.text.as_str(),
-                                record.revision.get(),
-                            )?
-                        {
-                            verified = Some(index);
-                            break;
-                        }
-                    }
-                }
-            }
+            let verified = match verifier {
+                Some(verifier) => verified_memory_anchor(verifier, &record)?,
+                None => None,
+            };
             if let Some(index) = verified {
                 verified_memory.push((record, row.vector, index));
             } else {
@@ -986,7 +1029,7 @@ pub(crate) async fn assemble_session_releasing(
             packed.push(item);
         }
     }
-    revalidate(session, request, content, &original_rules, &watermark).await?;
+    revalidate(session, request, content, &original_rules, &watermark, true).await?;
     let frame = MindFrame {
         m0: request.mind_id.to_owned(),
         m1,
@@ -1012,6 +1055,7 @@ pub(crate) async fn assemble_session_releasing(
             content: content.clone(),
             rules: original_rules,
             watermark,
+            verify_memory: true,
         },
     ))
 }

@@ -119,6 +119,40 @@ async fn disclose(pool: &sqlx::SqlitePool, collection: &str, entry_id: &str) {
     tx.commit().await.expect("commit the disclosure row");
 }
 
+/// Remove one document's tree object, leaving its commit readable. Head listing, attribution and
+/// rule reads still succeed; only the document bytes an anchor names cannot be read, so the storage
+/// fault surfaces exactly in source resolution.
+fn corrupt_document_tree_at(repo_path: &std::path::Path, entry_id: &str) {
+    let git = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(repo_path)
+            .args(arguments)
+            .output()
+            .expect("git is available");
+        assert!(output.status.success(), "git {arguments:?} failed");
+        String::from_utf8(output.stdout).expect("git output is UTF-8")
+    };
+    let listing = git(&["show-ref"]);
+    // The ref name percent-encodes every byte outside `a-z 0-9 - _`.
+    let suffix = format!("/{}/head", entry_id.replace('.', "%2E"));
+    let commit = listing
+        .lines()
+        .find(|line| line.ends_with(&suffix))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .expect("the document's head ref")
+        .to_owned();
+    let commit_body = git(&["cat-file", "-p", &commit]);
+    let tree = commit_body
+        .lines()
+        .find_map(|line| line.strip_prefix("tree "))
+        .expect("the commit names a tree")
+        .trim()
+        .to_owned();
+    let loose = repo_path.join("objects").join(&tree[..2]).join(&tree[2..]);
+    std::fs::remove_file(&loose).expect("the document's tree object is loose");
+}
+
 /// One tenant authority, one Mind and its published source document.
 struct Fixture {
     _dir: TempDir,
@@ -237,42 +271,10 @@ impl Fixture {
         .expect("the Fact row");
     }
 
-    /// Remove one document's tree object, leaving its commit readable. Head listing, attribution
-    /// and rule reads still succeed; only the document bytes the anchor names cannot be read, so
-    /// the storage fault surfaces exactly in source resolution.
+    /// Remove one document's tree object, leaving its commit readable; see
+    /// [`corrupt_document_tree_at`].
     fn corrupt_document_tree(&self, entry_id: &str) {
-        let git = |arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .arg("--git-dir")
-                .arg(&self.repo_path)
-                .args(arguments)
-                .output()
-                .expect("git is available");
-            assert!(output.status.success(), "git {arguments:?} failed");
-            String::from_utf8(output.stdout).expect("git output is UTF-8")
-        };
-        let listing = git(&["show-ref"]);
-        // The ref name percent-encodes every byte outside `a-z 0-9 - _`.
-        let suffix = format!("/{}/head", entry_id.replace('.', "%2E"));
-        let commit = listing
-            .lines()
-            .find(|line| line.ends_with(&suffix))
-            .and_then(|line| line.split_whitespace().nth(1))
-            .expect("the document's head ref")
-            .to_owned();
-        let commit_body = git(&["cat-file", "-p", &commit]);
-        let tree = commit_body
-            .lines()
-            .find_map(|line| line.strip_prefix("tree "))
-            .expect("the commit names a tree")
-            .trim()
-            .to_owned();
-        let loose = self
-            .repo_path
-            .join("objects")
-            .join(&tree[..2])
-            .join(&tree[2..]);
-        std::fs::remove_file(&loose).expect("the document's tree object is loose");
+        corrupt_document_tree_at(&self.repo_path, entry_id);
     }
 
     async fn drop_fact(&self, entry_id: &str) {
@@ -819,14 +821,35 @@ impl Fixture {
 
     /// Insert one live Memory record whose single provenance anchor carries `quote_span`.
     async fn put_memory_record(&self, record_id: &str, body: &str, quote_span: Value) {
+        self.put_memory_record_with_anchors(
+            record_id,
+            body,
+            &[(format!("docs/{SOURCE}"), quote_span)],
+        )
+        .await;
+    }
+
+    /// Insert one live Memory record carrying several provenance anchors, in order.
+    async fn put_memory_record_with_anchors(
+        &self,
+        record_id: &str,
+        body: &str,
+        anchors: &[(String, Value)],
+    ) {
         let content = json!({ "text": body });
+        let anchors: Vec<Value> = anchors
+            .iter()
+            .map(|(source_id, quote_span)| {
+                json!({
+                    "schema_version": 1,
+                    "source_id": source_id,
+                    "extensions": { "mindcore": { "quote_span": quote_span } }
+                })
+            })
+            .collect();
         let provenance = json!({
             "source_context_ids": [],
-            "anchors": [{
-                "schema_version": 1,
-                "source_id": format!("docs/{SOURCE}"),
-                "extensions": { "mindcore": { "quote_span": quote_span } }
-            }],
+            "anchors": anchors,
             "captured_by": OWNER,
             "captured_at": "2020-01-01T00:00:00Z"
         });
@@ -1284,6 +1307,151 @@ async fn a_hard_rule_overflow_survives_a_soft_memory_source_fault() {
         }
         Ok(frame) => panic!(
             "a normal-budget soft source fault must refuse; memory={}",
+            frame.m2.len()
+        ),
+    }
+}
+
+/// AC: a recorded Memory source fault is surfaced even when an earlier anchor of the same record
+/// verifies. SPI stops at the first verified anchor, so a fault recorded only against a later
+/// anchor would never be asked and the record would release on a partial proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_faulting_memory_anchor_refuses_despite_an_earlier_verified_one() {
+    let fixture = Fixture::open().await;
+    publish_document(
+        &fixture.repos,
+        &fixture.collection,
+        NOTES_SOURCE,
+        "docs/notes.only.md",
+        NOTES_DOCUMENT,
+    )
+    .await;
+    disclose(&fixture.pool, &fixture.collection, NOTES_SOURCE).await;
+    let notes_body = String::from_utf8(NOTES_DOCUMENT.to_vec()).expect("the notes are UTF-8");
+    let body = fixture.note_body();
+    // Anchor 1 proves the readable source document; anchor 2 cites the soft-only document whose
+    // bytes go unreadable. The record's body is the proof-bearing section's bytes, so only the
+    // second anchor's answer decides whether the record may release.
+    fixture
+        .put_memory_record_with_anchors(
+            "rec_two",
+            &body,
+            &[
+                (format!("docs/{SOURCE}"), fixture.memory_section_anchor()),
+                (
+                    format!("docs/{NOTES_SOURCE}"),
+                    fixture.memory_whole_anchor_for(NOTES_SOURCE, NOTES_DOCUMENT),
+                ),
+            ],
+        )
+        .await;
+    let (warm, providers) = fixture.assemble_observed(Utc::now()).await;
+    let warm = warm.expect("the warm assembly reads both documents");
+    assert!(Fixture::memory_item(&warm, "rec_two"));
+    assert_eq!(providers, 0, "the warm assembly calls no provider");
+
+    fixture.corrupt_document_tree(NOTES_SOURCE);
+    let (result, providers) = fixture.assemble_observed(Utc::now()).await;
+    match result {
+        Err(refusal) => {
+            assert_eq!(
+                refusal.code,
+                SpokeRejectCode::InternalError,
+                "a recorded later-anchor fault is a storage error: {}",
+                refusal.message
+            );
+            assert_eq!(
+                refusal.message, "knowledge storage is unavailable",
+                "the fixed bodyless storage text"
+            );
+            assert!(
+                !refusal.message.contains(&notes_body)
+                    && !refusal.message.contains("MARKER-NOTES-BODY-DO-NOT-LEAK"),
+                "the refusal carries no source or Memory body byte"
+            );
+            assert_bodyless(&refusal, "later-anchor-fault");
+            assert_eq!(providers, 0, "the refusal calls no provider");
+        }
+        Ok(frame) => panic!(
+            "a faulting anchor must not be hidden by an earlier verified one; memory={}",
+            frame.m2.len()
+        ),
+    }
+}
+
+/// A frame session that makes the Memory source unreadable on its second admission — the release
+/// re-admission. The recalled record and its revision are unchanged, so only a re-asked Memory
+/// verifier can notice that the bytes are gone.
+struct FaultingRelease {
+    inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+    fault: Box<dyn Fn() + Send + Sync>,
+    admissions: AtomicUsize,
+}
+
+#[async_trait]
+impl mindcore_spi::frame::FrameSession for FaultingRelease {
+    fn principal(&self) -> &Principal {
+        self.inner.principal()
+    }
+
+    async fn admit(
+        &self,
+        mind_id: &str,
+    ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+        // The first admission resolves against readable bytes; the release re-admission faults.
+        if self.admissions.fetch_add(1, Ordering::SeqCst) == 1 {
+            (self.fault)();
+        }
+        self.inner.admit(mind_id).await
+    }
+}
+
+/// AC: the release fence refuses when the re-admission's Memory source verification faults, even
+/// though the release comparison reads only record metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_fault_at_release_refuses_the_frame() {
+    let fixture = Fixture::open().await;
+    let body = String::from_utf8(DOCUMENT.to_vec()).expect("the document is UTF-8");
+    fixture
+        .put_memory_record("rec_whole", &body, fixture.memory_whole_anchor())
+        .await;
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(Utc::now())),
+        )
+        .await);
+    // Control: unmodified, the frame assembles and releases the record.
+    let control = fixture
+        .assemble_with(session.clone())
+        .await
+        .expect("the unmodified session releases the verified record");
+    assert!(Fixture::memory_item(&control, "rec_whole"));
+
+    let repo_path = fixture.repo_path.clone();
+    let faulting = Arc::new(FaultingRelease {
+        inner: session,
+        fault: Box::new(move || corrupt_document_tree_at(&repo_path, SOURCE)),
+        admissions: AtomicUsize::new(0),
+    });
+    match fixture.assemble_with(faulting).await {
+        Err(refusal) => {
+            assert_eq!(
+                refusal.code,
+                SpokeRejectCode::InternalError,
+                "the release fault is a storage error: {}",
+                refusal.message
+            );
+            assert_eq!(
+                refusal.message, "knowledge storage is unavailable",
+                "the fixed bodyless storage text"
+            );
+            assert_bodyless(&refusal, "release-fault");
+        }
+        Ok(frame) => panic!(
+            "an unreadable source must refuse the release; memory={}",
             frame.m2.len()
         ),
     }
