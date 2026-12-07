@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -27,7 +29,7 @@ use crate::Mind;
 pub struct SourceDocument {
     /// The gate's reserved document id; must start with `spec.`.
     pub entry_id: String,
-    /// The exact UTF-8 text to publish as the document version.
+    /// The exact UTF-8 source text; `read_document` restores it byte for byte.
     pub bytes: String,
 }
 
@@ -70,10 +72,11 @@ pub struct SourceDocumentBytes {
 impl Mind {
     /// Import UTF-8 source documents into this Mind through the existing document gate.
     ///
-    /// Every item is validated and declared as one batch before the gate's one decision point: an
-    /// invalid batch publishes nothing, and a replay of the same identity and bytes resolves from
-    /// the same receipt. A handle opened without the authenticated composition refuses before any
-    /// write.
+    /// Each source is wrapped in the canonical source envelope described by [`SourceDocument`],
+    /// and the batch is validated and declared before the gate's one decision point: an invalid
+    /// batch publishes nothing, and a replay of the same identity and bytes resolves from the same
+    /// receipt. A handle opened without the authenticated composition, or one whose live grant is
+    /// gone, refuses before any request byte is interpreted.
     pub async fn import_documents(
         &self,
         import: &DocumentImport,
@@ -88,6 +91,11 @@ impl Mind {
             SpokeResult::Ok(scope) => scope,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // The live grant is read before any byte of the request is interpreted, so a revoked
+        // caller gets the one fixed refusal for valid and malformed input alike.
+        if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
+            return SpokeResult::Reject(reject);
+        }
         let items = match document_items(import) {
             SpokeResult::Ok(items) => items,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -101,11 +109,6 @@ impl Mind {
             SpokeResult::Ok(digest) => digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        // The split routes the write; the port's own batch admission is what proves the caller's
-        // live grant before the gate can publish anything.
-        if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
-            return SpokeResult::Reject(reject);
-        }
         let receipt = match batch::documents(split, &scope, &identity, &items, None).await {
             SpokeResult::Ok(receipt) => receipt,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -132,8 +135,9 @@ impl Mind {
 
     /// Read one pinned version of a source document in this Mind's registered collection.
     ///
-    /// The read re-admits the caller through the existing scoped history face and returns the
-    /// version's exact UTF-8 bytes. It accepts no collection, owner or raw store handle.
+    /// The read re-admits the caller through the existing scoped history face and restores the
+    /// exact original bytes from the canonical source envelope. It accepts no collection, owner or
+    /// raw store handle.
     pub async fn read_document(
         &self,
         entry_id: &str,
@@ -162,15 +166,13 @@ impl Mind {
             SpokeResult::Ok(revision) => revision,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let bytes = match String::from_utf8(revision.bytes) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                return spoke_reject(
-                    SpokeRejectCode::InvalidInput,
-                    "the pinned document version is not UTF-8 text",
-                    None,
-                )
-            }
+        let document = match String::from_utf8(revision.bytes) {
+            Ok(document) => document,
+            Err(_) => return corrupt_envelope(),
+        };
+        let bytes = match restore_source(entry_id, &document) {
+            SpokeResult::Ok(bytes) => bytes,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         SpokeResult::Ok(SourceDocumentBytes {
             entry_id: entry_id.to_owned(),
@@ -188,8 +190,71 @@ fn refuse<T>() -> SpokeResult<T> {
     })
 }
 
-/// The batch's declared items: one document per source, with the label rule checked before the
-/// gate's declaration so a half-labelled id refuses without pinning the identity.
+/// The envelope's fixed summary line; it names the stored form, not the source.
+const ENVELOPE_SUMMARY: &str = "canonical source envelope";
+
+/// The canonical source envelope for one id and its exact bytes: a document the unchanged
+/// compiler accepts, holding a base64 copy of the source in one fenced block.
+///
+/// The document grammar admits only canonical Markdown, so ordinary text carries no metadata
+/// block; base64 also keeps fence text, CRLF, lone CR, trailing whitespace and overlong lines out
+/// of the grammar's way. The envelope is deterministic — the same id and bytes always yield the
+/// same document — so a batch replay answers the same request digest.
+fn source_envelope(entry_id: &str, bytes: &[u8]) -> String {
+    format!(
+        "---\ncanonical_path: docs/{entry_id}\nsummary: {ENVELOPE_SUMMARY}\nkind: source\n---\n\n\
+         # Source document\n\n~~~mindcore-source-envelope v1 encoding=base64 length={}\n{}\n~~~\n",
+        bytes.len(),
+        BASE64.encode(bytes),
+    )
+}
+
+/// The exact source bytes `entry_id`'s envelope carries, or a refusal when the version is not the
+/// canonical envelope this id produces.
+fn restore_source(entry_id: &str, document: &str) -> SpokeResult<String> {
+    let header = format!(
+        "---\ncanonical_path: docs/{entry_id}\nsummary: {ENVELOPE_SUMMARY}\nkind: source\n---\n\n\
+         # Source document\n\n~~~mindcore-source-envelope v1 encoding=base64 length="
+    );
+    let Some(rest) = document.strip_prefix(header.as_str()) else {
+        return corrupt_envelope();
+    };
+    let Some((length, rest)) = rest.split_once('\n') else {
+        return corrupt_envelope();
+    };
+    let Some(encoded) = rest.strip_suffix("\n~~~\n") else {
+        return corrupt_envelope();
+    };
+    let Ok(length) = length.parse::<usize>() else {
+        return corrupt_envelope();
+    };
+    let Ok(bytes) = BASE64.decode(encoded) else {
+        return corrupt_envelope();
+    };
+    if bytes.len() != length {
+        return corrupt_envelope();
+    }
+    match String::from_utf8(bytes) {
+        Ok(source) => SpokeResult::Ok(source),
+        Err(_) => spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            "the pinned source envelope is not UTF-8 text",
+            None,
+        ),
+    }
+}
+
+fn corrupt_envelope<T>() -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::InvalidInput,
+        "the pinned document version is not a canonical source envelope",
+        None,
+    )
+}
+
+/// The batch's declared items: one envelope per source, with the label rule checked before the
+/// gate's declaration so a half-labelled id refuses without pinning the identity. The caller's
+/// live grant has already been read, so this parse never runs for a revoked caller.
 fn document_items(import: &DocumentImport) -> SpokeResult<Vec<DocumentItem<'static>>> {
     let mut items = Vec::with_capacity(import.documents.len());
     for source in &import.documents {
@@ -212,7 +277,7 @@ fn document_items(import: &DocumentImport) -> SpokeResult<Vec<DocumentItem<'stat
             entry,
             collection: None,
             base: None,
-            bytes: Some(source.bytes.clone().into_bytes()),
+            bytes: Some(source_envelope(&source.entry_id, source.bytes.as_bytes()).into_bytes()),
         });
     }
     SpokeResult::Ok(items)

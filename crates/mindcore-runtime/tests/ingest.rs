@@ -1,5 +1,6 @@
-//! Public source-document import: two UTF-8 Markdown documents through the existing document
-//! gate, read back at their pinned versions, and an invalid batch that publishes nothing.
+//! Public source-document import: ordinary UTF-8 text and metadata-free Markdown through the
+//! existing document gate, read back byte-exactly, every byte shape surviving the canonical
+//! envelope, and a revoked caller answered with the one fixed refusal.
 
 use std::sync::Arc;
 
@@ -17,12 +18,11 @@ use tempfile::TempDir;
 
 const OWNER: &str = "caller_wren";
 const TENANT: &str = "acme";
-/// Two source documents with different shapes: a heading and non-ASCII bytes, and plain prose. A
-/// gate document carries its own metadata block, so the exact text includes one.
-const FIRST: &str = "---\ncanonical_path: docs/spec.alpha\nsummary: the alpha source\n---\n\n\
-# Alpha\n\nfirst source text — üñï\n";
-const SECOND: &str = "---\ncanonical_path: docs/spec.beta\nsummary: the beta source\n---\n\n\
-# Beta\n\n## beta {#beta kind=policy}\n\nsecond source text\n";
+/// Ordinary prose: no metadata block, no heading, nothing the document grammar asks for.
+const PLAIN: &str = "Hello world\nThis is plain text, not a canonical document.\n";
+/// Markdown the grammar would refuse: no metadata block, and fence text the envelope must survive.
+const MARKDOWN: &str =
+    "# Notes\n\n- one\n- two\n\nSome *emphasis* and a [link](https://example.com).\n";
 
 fn ok<T>(result: SpokeResult<T>) -> T {
     match result {
@@ -99,18 +99,18 @@ fn two_documents() -> DocumentImport {
         documents: vec![
             SourceDocument {
                 entry_id: "spec.alpha".to_owned(),
-                bytes: FIRST.to_owned(),
+                bytes: PLAIN.to_owned(),
             },
             SourceDocument {
                 entry_id: "spec.beta".to_owned(),
-                bytes: SECOND.to_owned(),
+                bytes: MARKDOWN.to_owned(),
             },
         ],
     }
 }
 
 #[tokio::test]
-async fn imports_two_documents_and_reads_their_exact_bytes_after_reopen() {
+async fn imports_plain_text_and_metadata_free_markdown_byte_exactly_after_reopen() {
     let fixture = fixture().await;
     let import = two_documents();
 
@@ -124,14 +124,19 @@ async fn imports_two_documents_and_reads_their_exact_bytes_after_reopen() {
         assert_eq!(
             admitted.digest,
             blake3::hash(source.bytes.as_bytes()).to_hex().to_string(),
-            "the digest is over the exact admitted bytes"
+            "the digest is over the original source bytes"
         );
     }
 
     let first = ok(fixture.handle.read_document("spec.alpha", 1).await);
     assert_eq!(first.entry_id, "spec.alpha");
     assert_eq!(first.version, 1);
-    assert_eq!(first.bytes, FIRST, "the source read is byte-faithful");
+    assert_eq!(first.bytes, PLAIN, "plain text comes back byte for byte");
+    let second = ok(fixture.handle.read_document("spec.beta", 1).await);
+    assert_eq!(
+        second.bytes, MARKDOWN,
+        "metadata-free Markdown comes back too"
+    );
 
     // The same identity and bytes resolve from the same gate receipt, not a second write.
     let replay = ok(fixture.handle.import_documents(&import).await);
@@ -148,8 +153,113 @@ async fn imports_two_documents_and_reads_their_exact_bytes_after_reopen() {
         &fixture.repos,
     )
     .await);
-    let second = ok(reopened.read_document("spec.beta", 1).await);
-    assert_eq!(second.bytes, SECOND);
+    assert_eq!(
+        ok(reopened.read_document("spec.alpha", 1).await).bytes,
+        PLAIN
+    );
+    assert_eq!(
+        ok(reopened.read_document("spec.beta", 1).await).bytes,
+        MARKDOWN
+    );
+}
+
+#[tokio::test]
+async fn every_byte_shape_survives_the_canonical_envelope() {
+    let fixture = fixture().await;
+    let shapes = [
+        ("spec.empty".to_owned(), String::new()),
+        ("spec.crlf".to_owned(), "one\r\ntwo\r\n".to_owned()),
+        ("spec.cr".to_owned(), "one\rtwo\r".to_owned()),
+        (
+            "spec.unicode".to_owned(),
+            "Grüße — 日本語 — 🎉\r\nsecond line\n".to_owned(),
+        ),
+        (
+            "spec.fences".to_owned(),
+            "```rust\nlet x = 1;  \n```\n\n~~~\ntilde fence\n~~~\n".to_owned(),
+        ),
+        ("spec.long".to_owned(), format!("{}\n", "x".repeat(200_000))),
+    ];
+    let import = DocumentImport {
+        batch_id: "source-shapes".to_owned(),
+        correction_round: 0,
+        documents: shapes
+            .iter()
+            .map(|(entry_id, bytes)| SourceDocument {
+                entry_id: entry_id.clone(),
+                bytes: bytes.clone(),
+            })
+            .collect(),
+    };
+
+    let result = ok(fixture.handle.import_documents(&import).await);
+    assert_eq!(result.receipt.state, BatchState::Committed);
+    assert_eq!(result.documents.len(), shapes.len());
+    for ((entry_id, bytes), admitted) in shapes.iter().zip(&result.documents) {
+        assert_eq!(&admitted.entry_id, entry_id);
+        assert_eq!(
+            admitted.digest,
+            blake3::hash(bytes.as_bytes()).to_hex().to_string()
+        );
+        assert_eq!(
+            ok(fixture
+                .handle
+                .read_document(entry_id, admitted.version)
+                .await)
+            .bytes,
+            *bytes,
+            "the envelope restores {entry_id} exactly"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_input() {
+    let fixture = fixture().await;
+    let import = two_documents();
+    ok(fixture.handle.import_documents(&import).await);
+
+    // The Mind's owner grant is the only live grant; revoking it is the host's revocation.
+    let revoked = sqlx::query(
+        "UPDATE memory_grants SET revoked_at = '2026-12-08T00:00:00Z' WHERE space_id = ?",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("revoke the owner grant");
+    assert!(revoked.rows_affected() > 0, "a grant row was revoked");
+
+    let expected = SpokeReject {
+        code: SpokeRejectCode::NotAuthorized,
+        message: "knowledge scope not authorized".to_owned(),
+        details: None,
+    };
+    // A valid request, a malformed label and both reads answer the identical refusal: the live
+    // grant is read before any request byte is interpreted.
+    assert_eq!(
+        rejected(fixture.handle.import_documents(&import).await),
+        expected
+    );
+    let malformed = DocumentImport {
+        batch_id: "source-malformed".to_owned(),
+        correction_round: 0,
+        documents: vec![SourceDocument {
+            entry_id: "doc.alpha".to_owned(),
+            bytes: PLAIN.to_owned(),
+        }],
+    };
+    assert_eq!(
+        rejected(fixture.handle.import_documents(&malformed).await),
+        expected
+    );
+    assert_eq!(
+        rejected(fixture.handle.read_document("spec.alpha", 1).await),
+        expected
+    );
+    assert_eq!(
+        rejected(fixture.handle.read_document("doc.alpha", 1).await),
+        expected
+    );
 }
 
 #[tokio::test]
@@ -161,22 +271,22 @@ async fn an_invalid_batch_publishes_no_document() {
         documents: vec![
             SourceDocument {
                 entry_id: "spec.kept".to_owned(),
-                bytes: FIRST.to_owned(),
+                bytes: PLAIN.to_owned(),
             },
             SourceDocument {
-                entry_id: "spec.empty".to_owned(),
-                bytes: String::new(),
+                entry_id: "spec.kept".to_owned(),
+                bytes: MARKDOWN.to_owned(),
             },
         ],
     };
 
     let refusal = rejected(fixture.handle.import_documents(&invalid).await);
     assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
-    assert_eq!(reason(&refusal), Some("EMPTY_DOCUMENT"));
+    assert_eq!(reason(&refusal), Some("BATCH_IDENTITY_INVALID"));
     assert_eq!(
         rejected(fixture.handle.read_document("spec.kept", 1).await).code,
         SpokeRejectCode::NotFound,
-        "the valid item of a refused batch was not published either"
+        "no item of a refused batch was published"
     );
 }
 
@@ -188,7 +298,7 @@ async fn a_half_labelled_document_is_refused_before_anything_publishes() {
         correction_round: 0,
         documents: vec![SourceDocument {
             entry_id: "doc.alpha".to_owned(),
-            bytes: FIRST.to_owned(),
+            bytes: PLAIN.to_owned(),
         }],
     };
 
