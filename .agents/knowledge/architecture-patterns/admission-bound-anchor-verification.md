@@ -64,8 +64,10 @@ real normal-budget fault or a fault discovered during release revalidation.
    is not a whole-document proof.
 5. **Surface every relevant recorded outcome.** Memory assembly must query all
    recorded anchor outcomes, not stop at the first verified anchor. Release
-   revalidation must query the new admission's verifier before comparing metadata so a
-   newly unreadable source cannot release previously selected Memory.
+   revalidation must re-ask the new admission's verifier about every record the frame
+   selected, before comparing metadata: a record that answered `false` or a key this
+   admission never resolved is a lost proof, not a cache miss to ignore, and refuses the
+   release. Only a source fault stays the fixed bodyless storage error.
 6. **Keep hard and soft failure ordering explicit.** Hard-rule overflow returns the
    hard part and diagnostics even when soft Memory verification would fail. Normal
    budget still propagates source faults as the fixed bodyless storage error.

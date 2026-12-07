@@ -1528,6 +1528,87 @@ async fn a_source_fault_at_release_refuses_the_frame() {
     }
 }
 
+/// AC: a Memory record whose verified proof is lost during the release window — the record body
+/// moves off the pinned section's bytes while its id, revision, anchors, document head and read
+/// set all stay put — refuses the release. Only a re-asked verifier can see it: the watermark
+/// comparison reads id, revision and vectors, so it answers identical. `Ok(false)` / `Ok(None)`
+/// used to be discarded and the frame released Memory it could no longer prove.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proof_lost_between_assembly_and_release_refuses_the_frame() {
+    let fixture = Fixture::open().await;
+    let body = fixture.note_body();
+    fixture
+        .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
+        .await;
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(Utc::now())),
+        )
+        .await);
+    // Control: the untouched state releases the verified record.
+    let control = fixture
+        .assemble_with(session.clone())
+        .await
+        .expect("the untouched session releases the verified record");
+    assert!(Fixture::memory_item(&control, "rec_note"));
+
+    // The record body stops matching its pinned section, at the same revision and with the same
+    // anchors: the source still reads, so this is not a storage fault, only a proof that is gone.
+    // The fault runs from another thread's own runtime, never from inside this test's.
+    let pool = fixture.pool.clone();
+    let unproven = Arc::new(FaultingRelease {
+        inner: session,
+        fault: Box::new(move || {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("the fault's runtime")
+                    .block_on(async move {
+                        sqlx::query(
+                            "UPDATE memory_records SET content_json = ? \
+                             WHERE record_id = 'rec_note'",
+                        )
+                        .bind(
+                            json!({ "text": format!("{MEMORY_MARKER} not the section bytes") })
+                                .to_string(),
+                        )
+                        .execute(&pool)
+                        .await
+                        .expect("the record body moves");
+                    });
+            })
+            .join()
+            .expect("the fault thread finishes");
+        }),
+        admissions: AtomicUsize::new(0),
+    });
+    match fixture.assemble_with(unproven).await {
+        Err(refusal) => {
+            assert_eq!(
+                refusal.code,
+                SpokeRejectCode::RevisionConflict,
+                "the lost proof refuses as a moved frame: {}",
+                refusal.message
+            );
+            assert_eq!(refusal.message, "frame snapshot moved; retry assembly");
+            assert!(
+                !refusal.message.contains(MEMORY_MARKER) && !refusal.message.contains(&body),
+                "the refusal carries no Memory body byte"
+            );
+            assert!(refusal.details.is_none(), "{:?}", refusal.details);
+        }
+        Ok(frame) => panic!(
+            "a record whose proof is lost must not be released; memory={}",
+            frame.m2.len()
+        ),
+    }
+}
+
 /// AC: both production entry paths — the `Mind` facade and the SPOKE frame tool — receive the
 /// admission-bound verifiers, so a valid Fact and a full Memory anchor assemble on each. The
 /// in-process entries' provider counters are observed at zero; the standalone tool composes its

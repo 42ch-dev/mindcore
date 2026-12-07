@@ -498,7 +498,7 @@ async fn revalidate(
     content: &FrameContent,
     rules: &RuleSet,
     watermark: &Watermark,
-    verify_memory: bool,
+    selected_memory: Option<&[(String, u64)]>,
 ) -> Result<(), SpiError> {
     let current = session.admit(request.mind_id).await?;
     if current.content() != content || current.read_rules().await? != *rules {
@@ -507,14 +507,30 @@ async fn revalidate(
     let records = current
         .recall(&request.memory, request.retrieval.query.as_ref())
         .await?;
-    // The comparison below reads metadata only, so it cannot see a source that became unreadable.
-    // Ask this admission's Memory verifier about every recalled record too: a source fault on the
-    // release snapshot refuses the frame here instead of releasing what it could no longer prove.
-    // A halted frame carries no Memory at all, so it never asks (F-301).
-    if let Some(verifier) = current.memory_anchor_verifier().filter(|_| verify_memory) {
-        for row in &records {
-            if let spoke_schemas::RetainedRecord::LiveRecord(record) = &row.record {
-                verified_memory_anchor(verifier, record)?;
+    // The comparison below reads metadata only, so an unchanged record whose source stopped
+    // proving keeps it identical. Ask this admission's verifier about every record this release
+    // would publish first: `Some` proves it, `None` — a `false` answer or a key this admission
+    // never resolved — means the release can no longer prove what it would publish, so the frame
+    // moved and nothing is released. A source fault stays what it always was: the verifier's `Err`
+    // propagates as the fixed storage error. A record no longer on the page is left to the
+    // comparison below. A halted frame carries no soft Memory, so its release asks nothing
+    // (F-301).
+    if let Some(selected) = selected_memory.filter(|selected| !selected.is_empty()) {
+        let verifier = current.memory_anchor_verifier().ok_or_else(moved_frame)?;
+        for (record_id, revision) in selected {
+            let record = records.iter().find_map(|row| match &row.record {
+                spoke_schemas::RetainedRecord::LiveRecord(record)
+                    if record.record_id.as_str() == record_id
+                        && record.revision.get() == *revision =>
+                {
+                    Some(record)
+                }
+                _ => None,
+            });
+            if let Some(record) = record {
+                if verified_memory_anchor(verifier, record)?.is_none() {
+                    return Err(moved_frame());
+                }
             }
         }
     }
@@ -621,9 +637,9 @@ pub(crate) struct FrameRelease {
     content: FrameContent,
     rules: RuleSet,
     watermark: Watermark,
-    /// Whether this release's frame carries soft Memory: a halted frame does not, so its release
-    /// never asks the Memory verifier.
-    verify_memory: bool,
+    /// The Memory records this frame selected for release, `(record_id, revision)`. Empty for a
+    /// halted frame, which carries no soft Memory and so never asks the Memory verifier.
+    selected_memory: Vec<(String, u64)>,
 }
 
 impl FrameRelease {
@@ -640,7 +656,7 @@ impl FrameRelease {
             &self.content,
             &self.rules,
             &self.watermark,
-            self.verify_memory,
+            Some(&self.selected_memory),
         )
         .await
     }
@@ -817,15 +833,7 @@ pub(crate) async fn assemble_session_releasing(
     if overflow {
         // A halted frame carries no soft Memory, so its release never asks the Memory verifier: a
         // soft-only source fault must not replace the hard-rule overflow result (F-301).
-        revalidate(
-            session,
-            request,
-            content,
-            &original_rules,
-            &watermark,
-            false,
-        )
-        .await?;
+        revalidate(session, request, content, &original_rules, &watermark, None).await?;
         let frame = MindFrame {
             m0: request.mind_id.to_owned(),
             m1,
@@ -860,7 +868,7 @@ pub(crate) async fn assemble_session_releasing(
                 content: content.clone(),
                 rules: original_rules,
                 watermark,
-                verify_memory: false,
+                selected_memory: Vec::new(),
             },
         ));
     }
@@ -947,6 +955,14 @@ pub(crate) async fn assemble_session_releasing(
     }
     unanchored.sort();
     unanchored.dedup();
+    // The verified selection this release must still prove: every record whose anchor answered
+    // here, before the M2 budget decides what is packed. A record without a proof never entered
+    // the selection, so losing one afterwards is not this frame's concern.
+    let mut selected_memory: Vec<(String, u64)> = verified_memory
+        .iter()
+        .map(|(record, _, _)| (record.record_id.as_str().to_owned(), record.revision.get()))
+        .collect();
+    selected_memory.sort();
     let knowledge = admitted.search(input).await?.candidates;
     verified_memory
         .sort_by(|left, right| left.0.record_id.as_str().cmp(right.0.record_id.as_str()));
@@ -1042,7 +1058,15 @@ pub(crate) async fn assemble_session_releasing(
             packed.push(item);
         }
     }
-    revalidate(session, request, content, &original_rules, &watermark, true).await?;
+    revalidate(
+        session,
+        request,
+        content,
+        &original_rules,
+        &watermark,
+        Some(&selected_memory),
+    )
+    .await?;
     let frame = MindFrame {
         m0: request.mind_id.to_owned(),
         m1,
@@ -1068,7 +1092,7 @@ pub(crate) async fn assemble_session_releasing(
             content: content.clone(),
             rules: original_rules,
             watermark,
-            verify_memory: true,
+            selected_memory,
         },
     ))
 }
