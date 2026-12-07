@@ -3006,6 +3006,7 @@ dependencies = [
 name = "mindcore-consumer-tests"
 version = "0.2.0-alpha.1"
 dependencies = [
+ "async-trait",
  "mindcore-runtime",
  "serde_json",
  "tempfile",

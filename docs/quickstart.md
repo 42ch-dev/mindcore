@@ -16,7 +16,7 @@ It is a guided path, not a complete API reference. The record model is in
 1. Create a Mind and open its handle.
 2. Capture a memory, review it and recall the settled record.
 3. Write the carrier with one cognition record and read the derived `MindState`.
-4. Import source documents, journal a run over them and recover from a partial answer.
+4. Import source documents, produce a Mind from them and resume an interrupted run.
 
 ## Prerequisites
 
@@ -35,8 +35,10 @@ cargo run --locked -p mindcore-runtime --example mind_facade
 
 It prints the recalled record and the derived `MindState`, and its source
 ([`crates/mindcore-runtime/examples/mind_facade.rs`](../crates/mindcore-runtime/examples/mind_facade.rs))
-is the complete, runnable version of steps 1–6. Step 7 needs a provider the example does not
-construct; the rest of this page walks through every step.
+is a complete, runnable version of the same record story. It opens the bare store with `Mind::open`,
+which is enough for steps 1–6; the authenticated handle in step 2 is what the source import in
+step 8 needs. Step 7 needs a provider the example does not construct; the rest of this page walks
+through every step.
 
 ## Add the dependency
 
@@ -70,8 +72,11 @@ from one source — the git entries above, whose revision `Cargo.lock` records. 
 ## 1. Create a Mind
 
 ```rust
+use std::sync::Arc;
+
 use mindcore_base::boundary::CallerId;
 use mindcore_runtime::minds::{self, CreateMind};
+use mindcore_runtime::{activation, authority_database, TenantAuthorities, TenantRepos};
 use mindcore_sqlite::MindStore;
 use spoke_operations::SpokeResult;
 
@@ -83,9 +88,17 @@ fn ok<T>(result: SpokeResult<T>, step: &str) -> T {
     }
 }
 
-let store = MindStore::open(std::path::Path::new("mind.db"))
+// The host owns one authority root. Its tenants directory, each tenant's authority database and
+// the tenant's repositories are opened beneath it. Source import and production run need the
+// activated tenant, so create the Mind in that tenant's authority database, not a bare file.
+let authorities = Arc::new(ok(TenantAuthorities::open("root".into()).await, "authorities"));
+let tenant = ok(authorities.for_tenant("acme").await, "tenant");
+let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+ok(repos.for_tenant("acme").await, "repositories");
+ok(activation::activate(&tenant.pool).await, "activation");
+let store = MindStore::open(&authority_database(&tenant))
     .await
-    .expect("open the store");
+    .expect("open the tenant authority store");
 let owner = CallerId::new("caller_wren");
 let created = ok(
     minds::create(
@@ -109,7 +122,14 @@ a Mind's id is its space id, so the registry row, the space and the carrier cann
 ## 2. Open the handle and give it a journal publisher
 
 ```rust
-use mindcore_runtime::{journal_dir, Mind};
+use mindcore_runtime::{journal_dir, Mind, Principal};
+
+// The host's authenticated identity in the tenant. Its id is the same caller that created the Mind.
+let principal: Principal = serde_json::from_value(serde_json::json!({
+    "principal_id": "caller_wren",
+    "extensions": {"mindcore": {"tenant": "acme"}},
+}))
+    .expect("the host principal");
 
 // The journal root is the host's: create it and make its creation entry durable before the
 // first publish — the publisher refuses a missing root.
@@ -118,16 +138,22 @@ std::fs::File::open(".")
     .and_then(|parent| parent.sync_all())
     .expect("sync the journal root's creation entry");
 
-let mind = ok(Mind::open(&store, &owner, &created.id).await, "open")
-    .with_journal_publisher(journal_dir("journal"));
+let mind = ok(
+    Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await,
+    "open",
+)
+.with_journal_publisher(journal_dir("journal"));
 ```
 
-`open` is one registry read; a Mind the caller cannot see answers the registry's own `NotFound`.
-The handle caches no grant and confers none: a frozen Mind opens, and every operation re-reads the
-live state on its own transaction. The journal publisher is the host's input — the facade never
-invents one — and `journal_dir` is the one publisher the crate offers. Creating the root writes an
-entry in its parent, and only the host can make that entry durable, so sync the parent exactly as
-above.
+`open_authenticated` resolves the principal's tenant, requires `store` to be that tenant's
+authority database, and binds the tenant's repositories to the handle; the registry read runs
+under the principal's id, so a Mind the caller cannot see answers the registry's own `NotFound`.
+This composition is what `import_documents`, `start_ingest` and `resume_ingest` require: an
+ordinary `Mind::open` handle refuses them before interpreting the request. The handle caches no
+grant and confers none: a frozen Mind opens, and every operation re-reads the live state on its
+own transaction. The journal publisher is the host's input — the facade never invents one — and
+`journal_dir` is the one publisher the crate offers. Creating the root writes an entry in its
+parent, and only the host can make that entry durable, so sync the parent exactly as above.
 
 ## 3. Capture a memory
 
@@ -316,7 +342,7 @@ The providers are the host's, as on the served surface: without a reasoner, `del
 `InternalError` with `details.kind = "reasoner_unavailable"`. It settles only under a space-wide
 live `recall` grant, and an unsettled intent anywhere in the Mind withholds the commit.
 
-## 8. Import sources and journal a run, and recover from a partial answer
+## 8. Import sources, produce a Mind and resume an interrupted run
 
 Source import and the run journal need the **authenticated composition**, not the bare handle steps
 1–7 opened: a bare handle answers `NOT_AUTHORIZED` before it interprets the request. The host
@@ -374,7 +400,8 @@ it also reviews candidates. The import is create-only: a batch writes new ids, a
 
 ```rust
 use mindcore_runtime::ingest::{
-    DocumentImport, PolicyDescriptor, RoleBindingDescriptor, SourceDocument, StartIngest,
+    methodology, DocumentImport, PolicyDescriptor, RoleBindingDescriptor, SourceDocument,
+    StartIngest,
 };
 
 let import = DocumentImport {
@@ -401,6 +428,17 @@ Four states need different host action:
   the same `Committed` receipt even if the row write fails again, so read the pinned versions back
   before continuing and stop if they stay unreadable.
 
+Production runs the built-in `mindcore-source-memory-v1` methodology. Compose the handle with the
+host's collaborators before starting — the extractor and reviewer `Reasoner`s and a `PolicyHook`
+chosen by the `PolicyDescriptor` — and supply them with `with_ingest_providers`:
+
+```rust
+// `providers` is the host's `IngestProviders`; its trait types are re-exported by
+// `mindcore-runtime`. A handle without them refuses a run that still has work before any model
+// call, and leaves the journaled run as it was.
+let mind = mind.with_ingest_providers(providers);
+```
+
 `start_ingest` needs one wholly committed receipt and binds the run to that receipt's complete
 ordered committed outcomes:
 
@@ -409,7 +447,7 @@ let started = ok(mind.start_ingest(&StartIngest {
     run_id: "run-1".to_owned(),
     import: imported.clone(),
     intent: "Summarize the corpus.".to_owned(),
-    methodology_version: "methodology-1".to_owned(),
+    methodology_version: methodology::METHODOLOGY_VERSION.to_owned(),
     subject_id: "subject_wren".to_owned(),
     extractor: RoleBindingDescriptor {
         binding_id: "extractor".to_owned(),
@@ -429,8 +467,19 @@ let started = ok(mind.start_ingest(&StartIngest {
 
 A shortened or reordered projection of the same receipt refuses before any row is written, and so
 does a **terminal partial** import: a run cannot be seeded from a subset of a receipt, and two
-imports cannot be merged into one run. `resume_ingest` re-reads the receipt and writes no document
-version, run row or chunk row; the receipt resolver it calls may still repair its own receipt row.
+imports cannot be merged into one run.
+
+The call extracts and reviews every chunk outside any storage transaction, settles accepted and
+revised claims through the same capture and review boundaries, and answers the journaled run with
+its persisted report. The report accounts for every proposal: committed record ids, the reviewer's
+decision and reason, or the rejected, pending or failed detail. A run is `completed` only when every
+chunk and proposal is terminal; mixed or unresolved work is `partial` or `failed`.
+
+Close and reopen the store, then call `resume_ingest(run_id)` to continue an interrupted run.
+Completed extractor and reviewer checkpoints are revalidated, never called again, and an uncertain
+settlement reuses its receipt identity, so no Memory is duplicated. Read the report with
+`ingest_status(run_id)` and consume the produced records through `recall` and record read.
+`cognition_read` is a separate Knowledge-carrier read: production does not project Memory into it.
 
 ## Run the full story
 

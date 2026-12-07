@@ -221,15 +221,32 @@ descriptors, settlement policy, concurrency bound, chunk version and the per-sou
 and digests — is never rewritten: the same run id and manifest answer the journaled run, and a
 different manifest refuses with `IDEMPOTENCY_CONFLICT` without changing it. `ingest_status` and
 `resume_ingest` read one caller's run back with its chunks in ordinal order; `resume_ingest`
-re-reads the receipt instead of inferring success from the journal. In this slice a run stays
-`declared`: no model is called and no production report exists.
+re-reads the receipt instead of inferring success from the journal.
+
+A run executes under the built-in `mindcore-source-memory-v1` methodology. The host binds an
+extractor reasoner, a reviewer reasoner and a settlement policy with `with_ingest_providers`; the
+trait types they implement are re-exported by `mindcore-runtime`, so a host compiles against that
+crate alone. Every chunk is extracted and reviewed outside any storage transaction, and accepted or
+revised claims settle through the existing capture and review boundaries. The persisted report
+accounts for every proposal — committed record ids, the reviewer's decision and stated reason, or
+the rejected, pending or failed detail. A run is `completed` only when every chunk and proposal is
+terminal; mixed or unresolved work reports `partial` or `failed`. A handle with no bound providers,
+a rebound descriptor or an unsupported methodology refuses before the first model call, leaving the
+journaled run as it was.
+
+After reopen, `resume_ingest` continues the same run: completed extractor and reviewer checkpoints
+are revalidated rather than called again, and an uncertain settlement reuses its stable receipt
+identity, so no Memory is duplicated. The produced records are consumed through `recall` and record
+read. `cognition_read` remains a separate Knowledge-carrier read; production never projects Memory
+into it.
 
 Because a run is seeded only from one wholly committed receipt, a **terminal partial** import
 cannot seed a run over its published subset, and two separate imports cannot be merged into one
 run: `start_ingest` takes exactly one receipt's complete ordered outcomes. Continuing a corpus that
 the gate left partial needs a supported batch reconciliation step, which this slice does not
-provide. `resume_ingest` writes no document version, run row or chunk row; the receipt resolver it
-calls may still repair its own receipt row when only the Git decision or head witness is durable.
+provide. `resume_ingest` writes no document version and produces no duplicate Memory; it updates
+the run and chunk checkpoints, the settlement state and the persisted report. The receipt resolver
+it calls may still repair its own receipt row when only the Git decision or head witness is durable.
 
 Chunks are deterministic and lossless. `utf8-lines-v1` ends a chunk at the first newline inside the
 4096-byte window (the newline stays in the chunk) and cuts a longer line at the last code-point
@@ -237,11 +254,12 @@ boundary at or before the bound, hashing each span with BLAKE3; the ordered chun
 exact stored source with no gap or overlap, and each `chunk_id` derives from the document, version,
 ordinal, span and digest.
 
-The journey is asserted from outside the library by a crate that depends on `mindcore-runtime` and
-nothing beneath it:
+The source journey and the material-to-Mind production journey are asserted from outside the
+library by a crate that depends on `mindcore-runtime` and nothing beneath it:
 
 ```sh
 cargo test --locked -p mindcore-consumer-tests --test source_ingest
+cargo test --locked -p mindcore-consumer-tests --test material_to_mind
 ```
 
 ## Serving a peer

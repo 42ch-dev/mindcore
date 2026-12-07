@@ -79,6 +79,9 @@ pub struct Mind {
     /// The authenticated knowledge port this handle retained at open: its own authority, document
     /// cache and write split. `None` on a handle opened without the host composition.
     port: Option<Arc<MindKnowledgePort>>,
+    /// One run's extractor, reviewer and settlement policy. The handle never invents them; a run
+    /// that still has work refuses before its first model call without them.
+    ingest: Option<crate::ingest::IngestProviders>,
 }
 
 /// The attribution an in-process facade write carries: the form has no connection, so the write
@@ -204,6 +207,7 @@ impl Mind {
                 providers: crate::MindProviders::default(),
                 scoped: None,
                 port: None,
+                ingest: None,
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
@@ -306,6 +310,35 @@ impl Mind {
     pub fn with_providers(mut self, providers: crate::MindProviders) -> Self {
         self.providers = providers;
         self
+    }
+
+    /// One production run's extractor, reviewer and settlement policy. A run whose work is
+    /// unfinished refuses before its first model call when these are absent or name another
+    /// implementation than the journaled manifest did.
+    #[must_use]
+    pub fn with_ingest_providers(mut self, providers: crate::ingest::IngestProviders) -> Self {
+        self.ingest = Some(providers);
+        self
+    }
+
+    /// The role bindings this handle carries, when the host bound them.
+    pub(crate) fn ingest_providers(&self) -> Option<&crate::ingest::IngestProviders> {
+        self.ingest.as_ref()
+    }
+
+    /// The one memory adapter composition every in-process memory operation reuses.
+    pub(crate) fn memory_adapter(&self) -> &MemoryAdapter {
+        &self.adapter
+    }
+
+    /// The authenticated caller as the adapter's wire principal.
+    pub(crate) fn caller_principal(&self) -> Principal {
+        principal(&self.caller)
+    }
+
+    /// Whether this handle can publish a journaled settlement; `review` refuses without one.
+    pub(crate) fn has_journal_publisher(&self) -> bool {
+        self.publisher.is_some()
     }
 
     /// The session's scoped knowledge entry: the host constructs one instance and hands the same

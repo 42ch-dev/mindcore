@@ -13,8 +13,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use mindcore_runtime::ingest::{
-    DocumentImport, IngestSource, PolicyDescriptor, RoleBindingDescriptor, SourceDocument,
-    StartIngest, CHUNK_VERSION,
+    methodology, DocumentImport, IngestSource, PolicyDescriptor, RoleBindingDescriptor,
+    SourceDocument, StartIngest, CHUNK_VERSION,
 };
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
@@ -123,7 +123,7 @@ fn run(run_id: &str, import: mindcore_runtime::ingest::DocumentImportResult) -> 
         run_id: run_id.to_owned(),
         import,
         intent: "Summarize the corpus.".to_owned(),
-        methodology_version: "methodology-1".to_owned(),
+        methodology_version: methodology::METHODOLOGY_VERSION.to_owned(),
         subject_id: "subject_wren".to_owned(),
         extractor: RoleBindingDescriptor {
             binding_id: "extractor".to_owned(),
@@ -175,13 +175,31 @@ async fn the_public_journey_survives_a_store_reopen() {
         assert_eq!(read.bytes, source.bytes, "the exact source bytes come back");
     }
 
-    let started = ok(handle.start_ingest(&run("run-1", imported.clone())).await);
-    assert_eq!(started.state, "declared", "s01 journals, it does not run");
-    assert!(started.report.is_none(), "s01 fabricates no report");
+    // This handle binds no collaborators, so the final start contract journals the run and then
+    // refuses it before any model call. The source journey keeps its declared run and asserts the
+    // refusal rather than pretending production ran here.
+    let refusal = refused(handle.start_ingest(&run("run-1", imported.clone())).await);
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::InvalidInput,
+        "a run with work left refuses without bound collaborators"
+    );
+    let started = ok(handle.ingest_status("run-1").await);
+    assert_eq!(
+        started.state, "declared",
+        "the journal holds the run the refusal left"
+    );
+    assert!(
+        started.report.is_none(),
+        "no production ran, so no report exists"
+    );
     assert_eq!(started.manifest.chunk_version, CHUNK_VERSION);
     assert_eq!(started.manifest.intent, "Summarize the corpus.");
     assert_eq!(started.manifest.subject_id, "subject_wren");
-    assert_eq!(started.manifest.methodology_version, "methodology-1");
+    assert_eq!(
+        started.manifest.methodology_version,
+        methodology::METHODOLOGY_VERSION
+    );
     assert_eq!(started.manifest.extractor.implementation, "reasoner.a");
     assert_eq!(started.manifest.reviewer.implementation, "reasoner.b");
     assert_eq!(started.manifest.settlement_policy.mode, "auto_settle");
@@ -233,9 +251,9 @@ async fn the_public_journey_survives_a_store_reopen() {
         "status is the journaled run, chunk identities included"
     );
     assert_eq!(
-        ok(reopened.resume_ingest("run-1").await),
-        started,
-        "resume preserves the declared run"
+        refused(reopened.resume_ingest("run-1").await).code,
+        SpokeRejectCode::InvalidInput,
+        "unfinished work without bound collaborators refuses before a model call"
     );
 
     // Resume republished nothing: the same pinned versions still read the same bytes, the replay
