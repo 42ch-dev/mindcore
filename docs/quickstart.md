@@ -318,9 +318,43 @@ live `recall` grant, and an unsettled intent anywhere in the Mind withholds the 
 
 ## 8. Import sources and journal a run, and recover from a partial answer
 
-Source import and the run journal are on the same handle. The import is create-only: a batch writes
-new ids, and `correction_round` changes the request identity rather than overwriting an occupied
-id.
+Source import and the run journal need the **authenticated composition**, not the bare handle steps
+1–7 opened: a bare handle answers `NOT_AUTHORIZED` before it interprets the request. The host
+activates its tenant, points the store at that tenant's authority database and opens the Mind
+against the tenant's document store — the order below is the one
+[`crates/mindcore-consumer-tests/tests/source_ingest.rs`](../crates/mindcore-consumer-tests/tests/source_ingest.rs)
+runs as a test:
+
+```rust
+use std::sync::Arc;
+use mindcore_runtime::{
+    activation, authority_database, Mind, MindStore, Principal, TenantAuthorities, TenantRepos,
+};
+
+// The authority cache, the tenant's document store, the activation seed the document gate
+// requires, then the store and the handle bound to that composition.
+let authorities = Arc::new(ok(TenantAuthorities::open("tenants".into()).await, "authorities"));
+let tenant = ok(authorities.for_tenant("acme").await, "tenant");
+let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+ok(repos.for_tenant("acme").await, "documents");
+ok(activation::activate(&tenant.pool).await, "activate");
+let store = MindStore::open(&authority_database(&tenant))
+    .await
+    .expect("the tenant authority store");
+let principal: Principal = serde_json::from_value(serde_json::json!({
+    "principal_id": "caller_wren",
+    "extensions": {"mindcore": {"tenant": "acme"}},
+}))
+.expect("the host principal");
+let mind = ok(
+    Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await,
+    "open authenticated",
+);
+```
+
+That handle replaces the step 2 one for this section; give it a journal publisher the same way if
+it also reviews candidates. The import is create-only: a batch writes new ids, and
+`correction_round` changes the request identity rather than overwriting an occupied id.
 
 ```rust
 use mindcore_runtime::ingest::{

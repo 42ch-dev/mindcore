@@ -68,7 +68,9 @@ the composed code's, not a second vocabulary:
   `InvalidInput` when the pinned version is not the canonical source envelope.
 - `start_ingest` answers `InvalidInput` when the receipt does not commit exactly the declared
   ordered sources or a pinned digest mismatches, `IdempotencyConflict` for the same run id under a
-  different manifest, and `NotFound` for a run this caller never journaled.
+  different manifest, and `NotFound` when a pinned committed source cannot be read — the unreadable
+  committed import above. It looks no run id up, so an unknown-run `NotFound` belongs to
+  `ingest_status` and `resume_ingest` only.
 
 Only the live-grant refusals are blanket: a handle without the authenticated composition, or one
 whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is interpreted.
