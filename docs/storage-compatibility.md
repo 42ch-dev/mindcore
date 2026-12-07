@@ -7,11 +7,13 @@ accepts.
 
 ## Published set
 
-The published set is `tooling/migrations/migrations.lock.json` as it stands at the latest release
-tag: an ordered array of `{ "file", "sha256" }` entries naming every migration file that has shipped
-in a release. The working tree's lock is the same file and may also list files that no release
-tag has published. A file is published when a release tag ships with its entry in the lock,
-and published files are immutable.
+The published set is `tooling/migrations/migrations.lock.json` as it stands at the newest
+`migrations-v*` tag — the tag `release.yml` creates once `mindcore-sqlite` reached the registry —
+falling back to the newest stable `v*` release only for history before that tag existed: an ordered
+array of `{ "file", "sha256" }` entries naming every migration file that has shipped in a release.
+The working tree's lock is the same file and may also list files that no release tag has published.
+A file is published when a release tag ships with its entry in the lock, and published files are
+immutable.
 
 ## What `open` accepts
 
@@ -26,10 +28,10 @@ and published files are immutable.
 | Subset with a gap: the schema is present but a recorded version is not | Refused with SQLx `ExecuteMigration` — the pending file reruns against tables it already created. |
 | Divergent: an applied version is embedded but its SQL changed | Refused with SQLx `VersionMismatch(<version>)` (checksum mismatch). |
 
-For `0.1.0` the embedded set is the single `0001_init.sql`, so `open` runs it and creates a
-database that already has that schema and records `{1}` in `_sqlx_migrations`. It accepts a
-database recorded as exactly `{1}`; any other recorded row set is refused, and with no later
-file there is nothing to append either.
+At the historical `0.1.0` release the embedded set was the single `0001_init.sql`, so `open` ran it
+and created a database that already had that schema and recorded `{1}` in `_sqlx_migrations`. It
+accepted a database recorded as exactly `{1}`; any other recorded row set was refused, and with no
+later file there was nothing to append either.
 
 Later releases only append, so a database recorded at the set of release *N* opens under release
 *N* and under every later release — the appended files are pending there and the migrator applies
@@ -73,9 +75,10 @@ the migrations directory and fails when:
   but this contract requires exactly four digits, so the file is reported, not skipped.
 
 The comparison runs against two locks: the working tree's and the lock shipped at the baseline
-stable `v*` tag. The baseline comparison is what closes the remaining hole — editing a published
-migration and bumping its lock hash in the same change still fails, because the lock that shipped
-under the tag records the shipped bytes.
+`migrations-v*` tag, falling back to the newest stable `v*` release only for history before that tag
+existed. The baseline comparison is what closes the remaining hole — editing a published migration
+and bumping its lock hash in the same change still fails, because the lock that shipped under the
+tag records the shipped bytes.
 
 An unlocked file with a greater prefix is an append and passes; once its lock entry lands, its bytes
 are reviewed; a release tag publishes the file. The script prints the locked set, the present set
@@ -92,10 +95,12 @@ reviewed change rather than a side effect of adding a file, so the release that 
 rests on reviewed bytes. `--write-lock` is only the release-time fold of migrations already merged
 and reviewed, and a second run on an unchanged tree is a no-op.
 
-## Version 0.1.0
+## Version 0.1.0 (historical)
 
-`0.1.0` is the first release, so its published set is exactly the current lock — the single
-`0001_init.sql` — and this page's matrix starts there.
+`0.1.0` is the first release, so its published set was the single `0001_init.sql` at that tag — the
+`v0.1.0` lock — and this page's matrix starts there. That historical statement is not the current
+working lock: `tooling/migrations/migrations.lock.json` has since appended `0002` through `0020`,
+and those files are published only when a release tag ships with their lock entries.
 
 - There is no data-movement path. Nothing reads a database produced by another product, by a
   fork's schema, or by a pre-release checkout of this repository and converts it. A database from a
