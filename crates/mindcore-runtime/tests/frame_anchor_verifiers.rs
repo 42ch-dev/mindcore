@@ -30,8 +30,13 @@ const MIND: &str = "spc_wren";
 const OWNER: &str = "p_wren";
 const SOURCE: &str = "spec.rules";
 
-/// The fixture document: one note section the Fact anchors name.
-const DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Note {#note kind=note}\n\nKeep this.\n";
+/// The fixture document: one note section the Fact anchors name. `SOURCE_MARKER` is body prose a
+/// refusal must never echo.
+const SOURCE_MARKER: &str = "MARKER-SOURCE-BODY-DO-NOT-LEAK";
+/// The Fact payload's own marker, likewise never echoed by a refusal.
+const FACT_MARKER: &str = "MARKER-FACT-PAYLOAD-DO-NOT-LEAK";
+
+const DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Note {#note kind=note}\n\nMARKER-SOURCE-BODY-DO-NOT-LEAK Keep this.\n";
 
 fn principal() -> Principal {
     serde_json::from_value(json!({
@@ -48,18 +53,30 @@ fn ok<T>(result: SpokeResult<T>) -> T {
     }
 }
 
-/// One tenant authority, one Mind and its published, projected source document.
+/// One tenant authority, one Mind and its published source document.
 struct Fixture {
     _dir: TempDir,
     store: MindStore,
     repos: Arc<mindcore_spoke::entry::TenantRepos>,
     collection: String,
     pool: sqlx::SqlitePool,
+    /// The tenant's bare document repository, for storage-fault induction.
+    repo_path: std::path::PathBuf,
 }
 
 impl Fixture {
     async fn open() -> Self {
         let dir = TempDir::new().expect("a temporary root");
+        Self::open_in(dir).await
+    }
+
+    /// The same fixture under a caller-owned root, so a second tenant can share it.
+    async fn open_under(root: &TempDir) -> Self {
+        let dir = TempDir::new_in(root.path()).expect("a fixture root");
+        Self::open_in(dir).await
+    }
+
+    async fn open_in(dir: TempDir) -> Self {
         let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
         let authority = ok(authorities.for_tenant(TENANT).await);
         let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
@@ -139,12 +156,14 @@ impl Fixture {
         .await);
         tx.commit().await.expect("commit the disclosure row");
         let pool = store.pool();
+        let repo_path = authority.repo_path.clone();
         Self {
             _dir: dir,
             store,
             repos,
             collection,
             pool,
+            repo_path,
         }
     }
 
@@ -178,6 +197,7 @@ impl Fixture {
             serde_json::from_str(&template).expect("the carrier payload is JSON");
         payload["entry_id"] = json!(entry_id);
         payload["entry_type"] = json!("rule");
+        payload["body"] = json!({ "summary": FACT_MARKER });
         payload["source_anchor"] = anchor;
         sqlx::query(
             "INSERT INTO knowledge_entries \
@@ -190,6 +210,42 @@ impl Fixture {
         .execute(&self.pool)
         .await
         .expect("the Fact row");
+    }
+
+    /// Remove the document's tree object, leaving its commit readable. Head listing, attribution
+    /// and rule reads still succeed; only the document bytes the Fact anchor names cannot be read,
+    /// so the storage fault surfaces exactly in source resolution.
+    fn corrupt_document_tree(&self) {
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(&self.repo_path)
+                .args(arguments)
+                .output()
+                .expect("git is available");
+            assert!(output.status.success(), "git {arguments:?} failed");
+            String::from_utf8(output.stdout).expect("git output is UTF-8")
+        };
+        let listing = git(&["show-ref"]);
+        let commit = listing
+            .lines()
+            .find(|line| line.ends_with("/head"))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .expect("the document's head ref")
+            .to_owned();
+        let commit_body = git(&["cat-file", "-p", &commit]);
+        let tree = commit_body
+            .lines()
+            .find_map(|line| line.strip_prefix("tree "))
+            .expect("the commit names a tree")
+            .trim()
+            .to_owned();
+        let loose = self
+            .repo_path
+            .join("objects")
+            .join(&tree[..2])
+            .join(&tree[2..]);
+        std::fs::remove_file(&loose).expect("the document's tree object is loose");
     }
 
     async fn drop_fact(&self, entry_id: &str) {
@@ -340,6 +396,75 @@ impl RuleVersionFence for Unreachable {
     }
 }
 
+/// A refusal must carry no source or Fact body byte: neither the document's prose, the Fact's
+/// payload marker, nor structured details that could spell either.
+fn assert_bodyless(refusal: &SpokeReject, case: &str) {
+    assert!(
+        !refusal.message.contains(SOURCE_MARKER),
+        "{case}: the refusal echoed source body bytes: {}",
+        refusal.message
+    );
+    assert!(
+        !refusal.message.contains(FACT_MARKER),
+        "{case}: the refusal echoed Fact body bytes: {}",
+        refusal.message
+    );
+    assert!(
+        refusal.details.is_none(),
+        "{case}: the refusal carried details: {:?}",
+        refusal.details
+    );
+}
+
+/// Open a second tenant with its own authority, repository and Mind, and publish the same document
+/// there. Its collection and digest are real: an anchor naming them is refused by isolation, not by
+/// absence.
+async fn foreign_source(root: &TempDir) -> (String, String) {
+    let authorities = Arc::new(ok(
+        TenantAuthorities::open(root.path().join("foreign")).await
+    ));
+    let authority = ok(authorities.for_tenant("other").await);
+    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+        .await
+        .expect("the foreign tenant's store");
+    let mut tx = store.pool().begin().await.expect("begin the foreign Mind");
+    ok(mindcore_sqlite::minds::create(
+        &mut tx,
+        &mindcore_sqlite::minds::CreateMind {
+            mind_id: Some(mindcore_base::ids::MindId::new("spc_ash")),
+            display_name: None,
+            owner: CallerId::new("p_ash"),
+        },
+    )
+    .await);
+    tx.commit().await.expect("commit the foreign Mind");
+    let repos = mindcore_spoke::entry::TenantRepos::new(Arc::clone(&authorities));
+    let documents = ok(repos.for_tenant("other").await);
+    let collection = mindcore_sqlite::minds::knowledge_collection_of(
+        &mindcore_base::ids::MindId::new("spc_ash"),
+    );
+    let document = DocumentRef {
+        collection: collection.clone(),
+        entry_id: SOURCE.into(),
+    };
+    let attempt = documents.begin_attempt().await.expect("an attempt");
+    let staged = documents
+        .stage(StageRequest {
+            document: &document,
+            path: "docs/spec.rules.md",
+            bytes: DOCUMENT,
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("a staged foreign document");
+    documents
+        .publish(&attempt, &staged)
+        .await
+        .expect("a foreign head");
+    (collection, blake3::hash(DOCUMENT).to_hex()[..32].to_owned())
+}
+
 /// AC: a section-backed Fact anchor whose document and version are in the admitted read set
 /// assembles, and the assembly calls no provider.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -423,11 +548,82 @@ async fn an_unprovable_fact_anchor_refuses_bodylessly() {
                     "{case}: the named failure: {}",
                     refusal.message
                 );
+                assert_bodyless(&refusal, case);
             }
             Ok((_, providers)) => {
                 panic!("{case}: an unprovable anchor must refuse the frame; providers={providers}")
             }
         }
         fixture.drop_fact("spec.fact").await;
+    }
+}
+
+/// AC: a source document of another tenant — a real head with the same bytes and digest — is not in
+/// this frame's admitted read set, so its Fact refuses by isolation with no body bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cross_tenant_fact_anchor_refuses_without_reaching_the_foreign_source() {
+    let root = TempDir::new().expect("the shared root");
+    let fixture = Fixture::open_under(&root).await;
+    let (foreign_collection, foreign_digest) = foreign_source(&root).await;
+    let mut anchor = fixture.anchor("", 0, DOCUMENT.len() as u64, &foreign_digest);
+    anchor["extensions"]["mindcore"]["document_ref"]["collection"] = json!(foreign_collection);
+    fixture.put_fact("spec.fact", anchor).await;
+    match fixture.assemble().await {
+        Err(refusal) => {
+            assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "cross-tenant");
+            assert!(
+                refusal.message.contains("UNANCHORED_HARD_RULE"),
+                "the named failure: {}",
+                refusal.message
+            );
+            assert_bodyless(&refusal, "cross-tenant");
+        }
+        Ok((frame, providers)) => panic!(
+            "a foreign-tenant source must refuse the frame; rules={} providers={providers}",
+            frame.m1.len()
+        ),
+    }
+}
+
+/// AC: a storage fault during whole-document source resolution propagates as the fixed bodyless
+/// storage error, never as an invalid-anchor refusal and never with source or Fact bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_failure_during_whole_document_resolution_stays_a_storage_error() {
+    let fixture = Fixture::open().await;
+    let digest = blake3::hash(DOCUMENT).to_hex()[..32].to_owned();
+    fixture
+        .put_fact(
+            "spec.fact",
+            fixture.anchor("", 0, DOCUMENT.len() as u64, &digest),
+        )
+        .await;
+    // Warm the projection first: a catch-up that still has to project reads the document itself,
+    // and that fault would be the catch-up's, not the Fact's. With the cursor current, the only
+    // reader of the document's bytes is the Fact's own source resolution.
+    fixture
+        .assemble()
+        .await
+        .expect("the warm assembly reads the document");
+    // The document's tree object alone is unreadable: every commit object the head and rule reads
+    // need stays intact, so the failure surfaces where the Fact's source bytes are read.
+    fixture.corrupt_document_tree();
+    match fixture.assemble().await {
+        Err(refusal) => {
+            assert_eq!(
+                refusal.code,
+                SpokeRejectCode::InternalError,
+                "a storage fault is not an invalid anchor: {}",
+                refusal.message
+            );
+            assert_eq!(
+                refusal.message, "knowledge storage is unavailable",
+                "the fixed bodyless storage text"
+            );
+            assert_bodyless(&refusal, "storage-failure");
+        }
+        Ok((frame, providers)) => panic!(
+            "an unreadable source must refuse the frame; rules={} providers={providers}",
+            frame.m1.len()
+        ),
     }
 }

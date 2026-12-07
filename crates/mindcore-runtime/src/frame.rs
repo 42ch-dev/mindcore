@@ -821,24 +821,29 @@ impl AdmittedFrame<'_> {
                     document: anchor.document.clone(),
                     version: anchor.version,
                 };
-                if reader
+                // The live admission check is a storage read: a provider failure is a storage
+                // failure and propagates, while an absent or unauthorized source stays a failed
+                // anchor (fail-closed, bodyless) rather than a storage error.
+                if let Err(error) = reader
                     .admission
                     .admit(&scope, ReadTarget::Version(&version))
                     .await
-                    .is_err()
                 {
-                    false
-                } else {
-                    match self.session.documents.blob(&version).await {
-                        Ok(bytes) => whole_document_span_verifies(&bytes, &anchor),
-                        Err(KnowledgeError::ProviderFailed(_)) => return Err(frame_spi_error()),
-                        Err(_) => false,
+                    if storage_failure(&error) {
+                        return Err(frame_spi_error());
                     }
+                    self.facts.record(&fact.entry_id, false);
+                    continue;
+                }
+                match self.session.documents.blob(&version).await {
+                    Ok(bytes) => whole_document_span_verifies(&bytes, &anchor),
+                    Err(error) if storage_failure(&error) => return Err(frame_spi_error()),
+                    Err(_) => false,
                 }
             } else {
                 match reader.hydrate(Some(&scope), &anchor.handle()).await {
                     Ok(_) => true,
-                    Err(KnowledgeError::ProviderFailed(_)) => return Err(frame_spi_error()),
+                    Err(error) if storage_failure(&error) => return Err(frame_spi_error()),
                     Err(_) => false,
                 }
             };
@@ -846,6 +851,13 @@ impl AdmittedFrame<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether a source-resolution error is a storage failure rather than a failed anchor: only a
+/// provider failure is. `NotFound` (an absent or undisclosed source), `CapabilityUnavailable` (an
+/// uncovered caller) and a stale view stay the fail-closed anchor refusal, never the storage error.
+fn storage_failure(error: &KnowledgeError) -> bool {
+    matches!(error, KnowledgeError::ProviderFailed(_))
 }
 
 /// A whole-document anchor names no section, so its byte range and digest are checked against the
@@ -1742,6 +1754,23 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A source-resolution error is a storage failure only when the provider failed: an absent or
+    /// undisclosed source, an uncovered caller and a stale view all stay the fail-closed anchor
+    /// refusal, which is the same distinction the live admission check makes.
+    #[test]
+    fn only_a_provider_failure_is_a_storage_failure() {
+        assert!(storage_failure(&KnowledgeError::ProviderFailed(
+            "knowledge storage is unavailable".into()
+        )));
+        assert!(!storage_failure(&KnowledgeError::NotFound(
+            "spec.doc".into()
+        )));
+        assert!(!storage_failure(&KnowledgeError::CapabilityUnavailable(
+            "knowledge_read"
+        )));
+        assert!(!storage_failure(&KnowledgeError::ViewStale));
     }
 
     /// A Fact the admission never resolved is a cache miss, not a default allow: the synchronous
