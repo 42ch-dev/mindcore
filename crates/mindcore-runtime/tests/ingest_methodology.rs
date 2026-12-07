@@ -338,6 +338,92 @@ fn an_empty_or_split_span_refuses() {
 }
 
 #[test]
+fn a_claim_on_a_later_chunk_anchors_in_document_absolute_bytes() {
+    // `abcdefghij` sits at 5..15. Offsets counted from the chunk's first byte would also land
+    // inside the chunk's span here, so only the absolute reading of `5..10` yields `abcde`.
+    let document = "00000abcdefghij00000";
+    let later = IngestChunk {
+        chunk_id: CHUNK_ID.to_owned(),
+        document_id: "spec.alpha".to_owned(),
+        version: 1,
+        ordinal: 1,
+        start: 5,
+        end: 15,
+        digest: blake3::hash(&document.as_bytes()[5..15])
+            .to_hex()
+            .to_string(),
+        state: "declared".to_owned(),
+    };
+    let claims = ok(validate_extractor_output(
+        &extractor_reply(vec![claim("requirement", "abcde", CHUNK_ID, 5, 10)]),
+        &later,
+        document,
+    ));
+    assert_eq!(
+        (claims[0].anchor.byte_start, claims[0].anchor.byte_end),
+        (5, 10)
+    );
+    assert_eq!(
+        claims[0].anchor.digest,
+        blake3::hash(b"abcde").to_hex().to_string(),
+        "the anchor resolves document bytes, not the chunk's first five"
+    );
+    assert_ne!(
+        claims[0].anchor.digest,
+        blake3::hash(b"fghij").to_hex().to_string()
+    );
+
+    // Chunk-relative coordinates refuse: 0..5 starts before the chunk's own span.
+    assert_invalid(
+        validate_extractor_output(
+            &extractor_reply(vec![claim("requirement", "abcde", CHUNK_ID, 0, 5)]),
+            &later,
+            document,
+        ),
+        "falls outside the chunk",
+    );
+}
+
+#[test]
+fn a_span_must_fall_on_the_utf8_boundaries_of_a_multibyte_document() {
+    // `日` is 0..3, `本` 3..6, `語` 6..9, the newline 9..10 and `テ` 10..13.
+    let document = "日本語\nテキスト\n";
+    let whole = IngestChunk {
+        chunk_id: CHUNK_ID.to_owned(),
+        document_id: "spec.alpha".to_owned(),
+        version: 1,
+        ordinal: 0,
+        start: 0,
+        end: document.len() as u64,
+        digest: blake3::hash(document.as_bytes()).to_hex().to_string(),
+        state: "declared".to_owned(),
+    };
+    for (start, end) in [(0, 4), (1, 3), (2, 5), (10, 12)] {
+        assert_invalid(
+            validate_extractor_output(
+                &extractor_reply(vec![claim("requirement", "split", CHUNK_ID, start, end)]),
+                &whole,
+                document,
+            ),
+            "UTF-8 boundaries",
+        );
+    }
+    // Adjacent code-point boundaries resolve to exactly those bytes.
+    for (start, end, bytes) in [(0, 3, "日"), (3, 6, "本"), (6, 9, "語"), (10, 13, "テ")] {
+        let claims = ok(validate_extractor_output(
+            &extractor_reply(vec![claim("requirement", bytes, CHUNK_ID, start, end)]),
+            &whole,
+            document,
+        ));
+        assert_eq!(
+            claims[0].anchor.digest,
+            blake3::hash(bytes.as_bytes()).to_hex().to_string(),
+            "the span {start}..{end} resolves {bytes:?}"
+        );
+    }
+}
+
+#[test]
 fn bytes_that_are_not_the_admitted_chunk_refuse() {
     // The chunk digest no longer matches the bytes handed in: a reply is never validated against
     // material the journal does not carry.
@@ -531,6 +617,37 @@ fn a_revise_needs_a_replacement_and_accept_reject_forbid_one() {
             expected,
         );
     }
+}
+
+#[test]
+fn a_review_decision_may_omit_a_replacement_but_never_declare_null() {
+    let claims = two_claims();
+    // Omission is the only shape the closed schema admits: an explicit null on a member it does not
+    // declare for that action (or on a required member) refuses even though it decodes as absent.
+    for decision in [
+        json!({ "index": 0, "action": "accept", "reason": "ok", "content": null }),
+        json!({ "index": 0, "action": "accept", "reason": "ok", "kind": null }),
+        json!({ "index": 0, "action": "reject", "reason": "no", "content": null }),
+        json!({ "index": 0, "action": "reject", "reason": "no", "kind": null }),
+        json!({ "index": 0, "action": "revise", "reason": "truer", "kind": null, "content": { "text": "fine" } }),
+        json!({ "index": 0, "action": "revise", "reason": "truer", "content": null }),
+        json!({ "index": 0, "action": "accept", "reason": null }),
+    ] {
+        assert_invalid(
+            validate_reviewer_output(
+                &reviewer_reply(vec![decision, decide(1, "accept", "fine")]),
+                &claims,
+            ),
+            "does not match the closed schema",
+        );
+    }
+    // An accept that omits both replacement members is still admitted.
+    let accepted = ok(validate_reviewer_output(
+        &reviewer_reply(vec![decide(0, "accept", "ok"), decide(1, "accept", "fine")]),
+        &claims,
+    ));
+    assert_eq!(accepted[0].kind, "requirement");
+    assert_eq!(accepted[0].text, "second line");
 }
 
 /// Two anchored claims of the same chunk, as the extractor already validated them.

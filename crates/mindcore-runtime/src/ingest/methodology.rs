@@ -22,7 +22,8 @@ use super::{IngestChunk, CHUNK_VERSION};
 /// The one built-in methodology this runtime serves.
 pub const METHODOLOGY_VERSION: &str = "mindcore-source-memory-v1";
 
-/// The prompt generation of [`METHODOLOGY_VERSION`]. A changed skeleton or schema bumps it.
+/// The prompt generation of [`METHODOLOGY_VERSION`]. A changed skeleton or schema bumps it once a
+/// run has recorded this generation; no run can have recorded one before the orchestration exists.
 pub const PROMPT_VERSION: u64 = 1;
 
 /// The most claims one chunk may yield in a single extractor reply.
@@ -33,8 +34,9 @@ pub const EXTRACTOR_PROMPT: &str = "Extract the durable claims one source chunk 
      subject. Return one claims array holding only claims the chunk itself states. kind names the \
      claim's sort in two or three words. content.text restates the claim in one self-contained \
      sentence. anchor names where the chunk states it: chunk_id is the supplied chunk id and \
-     byte_start and byte_end are a half-open byte range over the supplied chunk bytes, with \
-     byte_start before byte_end and both inside the chunk. Never widen a span to cover material \
+     byte_start and byte_end are a half-open byte range of the whole document, counted from the \
+     document's first byte and never from the chunk's first byte, with byte_start before byte_end \
+     and both inside the chunk's own span. Never widen a span to cover material \
      the claim does not state, never merge two claims into one span, and return at most \
      thirty-two claims. Ids, spans and requests are fixed outside this reply: never invent a \
      chunk id or a span outside the supplied chunk.";
@@ -95,8 +97,16 @@ pub fn extractor_schema() -> &'static Value {
                                 "type": "object",
                                 "properties": {
                                     "chunk_id": { "type": "string", "minLength": 1 },
-                                    "byte_start": { "type": "integer", "minimum": 0 },
-                                    "byte_end": { "type": "integer", "minimum": 0 },
+                                    "byte_start": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "description": "Document-absolute byte offset of the span's first byte.",
+                                    },
+                                    "byte_end": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "description": "Document-absolute byte offset one past the span's last byte.",
+                                    },
                                 },
                                 "required": ["chunk_id", "byte_start", "byte_end"],
                                 "additionalProperties": false,
@@ -271,19 +281,31 @@ struct ReviewerOutput {
 struct ReviewDecision {
     index: u32,
     action: ReviewAction,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "omitted_not_null")]
     kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "omitted_not_null")]
     content: Option<ClaimContent>,
     reason: String,
 }
 
+/// Decode a member the closed schema may omit but never declare `null`.
+///
+/// Omission still yields `None` through `#[serde(default)]`; an explicit `null` reaches the value's
+/// own decoder and refuses, so a reply cannot smuggle a schema-invalid member past validation.
+fn omitted_not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Validate one extractor reply against the exact admitted chunk it was prompted with.
 ///
-/// Every claim must anchor inside `chunk`, every span must fall on `document`'s UTF-8 boundaries
-/// and the chunk's own digest must still match the bytes handed in, so a reply cannot be validated
-/// against bytes other than the journaled ones. Claims keep their reply order, and each one's index
-/// is that position — the only index a reviewer decision may name.
+/// Every claim must anchor inside `chunk` in document-absolute bytes, every span must fall on
+/// `document`'s UTF-8 boundaries and the chunk's own digest must still match the bytes handed in, so
+/// a reply cannot be validated against bytes other than the journaled ones. Claims keep their reply
+/// order, and each one's index is that position — the only index a reviewer decision may name.
 pub fn validate_extractor_output(
     value: &Value,
     chunk: &IngestChunk,
@@ -439,6 +461,9 @@ fn prove_chunk(chunk: &IngestChunk, document: &str) -> Result<(), SpokeReject> {
 }
 
 /// Resolve one claim's anchor to the exact subrange of the supplied chunk it names.
+///
+/// The anchor's span is document-absolute, the same coordinates `chunk.start`/`chunk.end` use, so a
+/// chunk later in the document can never be read with offsets counted from its own first byte.
 fn resolve_anchor(
     anchor: &ClaimAnchor,
     chunk: &IngestChunk,
