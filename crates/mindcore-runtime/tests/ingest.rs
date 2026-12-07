@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use mindcore_base::boundary::CallerId;
@@ -2438,4 +2438,767 @@ async fn an_interrupted_duplicate_claim_resumes_as_a_duplicate() {
         1,
         "the identical claim never becomes a second record"
     );
+}
+
+#[tokio::test]
+async fn a_denied_start_refuses_before_the_methodology_is_interpreted() {
+    let fixture = fixture().await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.denied", "denied line\n"))
+        .await);
+    let unsupported = {
+        let mut request = run_request("run-denied-unsupported", imported.clone(), "Record it.");
+        request.methodology_version = "methodology-1".to_owned();
+        request
+    };
+
+    // The Mind's owner grant is the only live grant; revoking it is the host's revocation.
+    sqlx::query("UPDATE memory_grants SET revoked_at = '2026-12-08T00:00:00Z' WHERE space_id = ?")
+        .bind(&fixture.mind)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("revoke the owner grant");
+
+    // A supported and an unsupported methodology answer the identical live-grant refusal: the
+    // grant is read before any part of the request is interpreted.
+    let supported_refusal = rejected(
+        fixture
+            .handle
+            .start_ingest(&run_request("run-denied", imported, "Record it."))
+            .await,
+    );
+    let unsupported_refusal = rejected(fixture.handle.start_ingest(&unsupported).await);
+    assert_eq!(supported_refusal, unsupported_refusal);
+    assert_eq!(supported_refusal.code, SpokeRejectCode::NotAuthorized);
+    let journaled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ingest_runs WHERE space_id = ? AND run_id LIKE 'run-denied%'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .expect("the journal count");
+    assert_eq!(journaled, 0, "a denied start journals no run");
+}
+
+#[tokio::test]
+async fn a_persisted_unsupported_methodology_is_refused_before_any_role_call() {
+    let fixture = fixture().await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.legacy", "legacy line\n"))
+        .await);
+    ok(fixture
+        .handle
+        .start_ingest(&run_request("run-legacy", imported, "Record it."))
+        .await);
+
+    // Rewind the journal to the s01 shape: a declared run whose manifest names `methodology-1`
+    // and whose chunks carry no checkpoint.
+    let mut manifest: Value = sqlx::query_scalar(
+        "SELECT manifest_json FROM ingest_runs WHERE space_id = ? AND run_id = 'run-legacy'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .map(|json: String| serde_json::from_str(&json).expect("the manifest"))
+    .expect("the journaled manifest");
+    manifest["methodology_version"] = json!("methodology-1");
+    let digest = ok(jcs_sha256_hex(&manifest));
+    sqlx::query(
+        "UPDATE ingest_runs SET manifest_json = ?, manifest_digest = ?, state = 'declared', \
+         report_json = NULL WHERE space_id = ? AND run_id = 'run-legacy'",
+    )
+    .bind(manifest.to_string())
+    .bind(&digest)
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("rewrite the manifest");
+    sqlx::query(
+        "UPDATE ingest_chunks SET state = 'declared', extractor_output_json = NULL, \
+         extractor_digest = NULL, reviewer_output_json = NULL, reviewer_digest = NULL, \
+         reason = NULL WHERE space_id = ? AND run_id = 'run-legacy'",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("rewind the chunks");
+    let declared = ok(fixture.handle.ingest_status("run-legacy").await);
+
+    let (extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, reviewer_calls) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let handle = reopen_with(
+        &fixture,
+        bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    let refusal = rejected(handle.resume_ingest("run-legacy").await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+    assert!(
+        refusal.message.contains("methodology-1"),
+        "the refusal names the recorded methodology: {refusal:?}"
+    );
+    assert_eq!(extractor_calls.load(Ordering::SeqCst), 0, "no model call");
+    assert_eq!(reviewer_calls.load(Ordering::SeqCst), 0, "no model call");
+    assert_eq!(
+        ok(handle.ingest_status("run-legacy").await),
+        declared,
+        "an unsupported saved run stays exactly as journaled"
+    );
+}
+
+#[tokio::test]
+async fn a_retried_revision_reports_the_reviewed_claim() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_in = Arc::clone(&attempts);
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, reviewer_calls) = scripted(move |request| {
+        if attempts_in.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(SpiError::ReasonerFailed(
+                "the reviewer is unavailable".to_owned(),
+            ));
+        }
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "revise",
+                    "kind": "clarified",
+                    "reason": "restated from the chunk",
+                    "content": { "text": "alpha restated" },
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(
+        Arc::clone(&extractor),
+        Arc::clone(&reviewer),
+        Arc::new(AutoPolicy),
+    ))
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.revised", "alpha line\n"))
+        .await);
+    let partial = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-revised", imported, "Record it."))
+        .await);
+    assert_eq!(
+        partial.state, "failed",
+        "a run whose only chunk failed records nothing: {partial:?}"
+    );
+    let failed = &partial.report.as_ref().expect("the report").proposals[0];
+    assert_eq!(failed.outcome, ProposalOutcome::Failed);
+    assert_eq!(
+        failed.text, "alpha line",
+        "the extractor's claim is journaled"
+    );
+
+    let resumed = reopen_with(
+        &fixture,
+        bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    let completed = ok(resumed.resume_ingest("run-revised").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(reviewer_calls.load(Ordering::SeqCst), 2);
+    let revised = &completed.report.as_ref().expect("the report").proposals[0];
+    assert_eq!(revised.outcome, ProposalOutcome::Committed);
+    assert_eq!(revised.action, Some(methodology::ReviewAction::Revise));
+    assert_eq!(revised.kind, "clarified", "the revision's kind is reported");
+    assert_eq!(
+        revised.text, "alpha restated",
+        "the revision's text is reported"
+    );
+    assert_eq!(
+        settled_texts(&fixture.store.pool()).await,
+        BTreeSet::from(["alpha restated".to_owned()]),
+        "the report and the settled record describe the same claim"
+    );
+}
+
+/// A policy that rejects, counting every evaluation it is asked for.
+fn rejecting_policy(calls: Arc<AtomicUsize>, reason: &'static str) -> Arc<dyn PolicyHook> {
+    Arc::new(CountingPolicy {
+        calls,
+        decision: PolicyDecision::Reject {
+            reason: reason.to_owned(),
+        },
+    })
+}
+
+#[tokio::test]
+async fn a_recovered_policy_drop_keeps_its_reason() {
+    let fixture = fixture().await;
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let policy_calls = Arc::new(AtomicUsize::new(0));
+    let handle = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            rejecting_policy(Arc::clone(&policy_calls), "the owner refuses this claim"),
+        ),
+    )
+    .await;
+
+    // Fault window A: the drop's review receipt is staged, its settlement never commits.
+    sqlx::query(
+        "CREATE TRIGGER interrupt_review_settlement BEFORE UPDATE ON memory_journal \
+         WHEN OLD.op = 'memory.candidates.review' \
+         BEGIN SELECT RAISE(ABORT, 'interrupted review settlement'); END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the settlement fault");
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.stageddrop", "staged drop line\n"))
+        .await);
+    let interrupted = ok(handle
+        .start_ingest(&run_request("run-staged-drop", imported, "Record it."))
+        .await);
+    assert_eq!(interrupted.state, "partial", "{interrupted:?}");
+    assert_eq!(policy_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        interrupted.report.as_ref().expect("the report").proposals[0].outcome,
+        ProposalOutcome::Pending
+    );
+    assert_eq!(review_receipt(&fixture).await.1, "pending");
+    sqlx::query("DROP TRIGGER interrupt_review_settlement")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the settlement fault");
+
+    // The staged drop settles on resume with its recorded policy reason and no new decision.
+    let resume_calls = Arc::new(AtomicUsize::new(0));
+    let resumed = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            rejecting_policy(
+                Arc::clone(&resume_calls),
+                "the resumed policy must not decide",
+            ),
+        ),
+    )
+    .await;
+    let recovered = ok(resumed.resume_ingest("run-staged-drop").await);
+    assert_eq!(recovered.state, "completed", "{recovered:?}");
+    let dropped = &recovered.report.as_ref().expect("the report").proposals[0];
+    assert_eq!(dropped.outcome, ProposalOutcome::Rejected);
+    assert_eq!(
+        dropped.detail.as_deref(),
+        Some("the owner refuses this claim"),
+        "the recorded policy reason explains the recovered drop"
+    );
+    assert_eq!(
+        resume_calls.load(Ordering::SeqCst),
+        0,
+        "the recorded decision is not taken again"
+    );
+    assert_eq!(policy_calls.load(Ordering::SeqCst), 1);
+    assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+
+    // Fault window B: the drop's receipt commits before its proposal row is written.
+    sqlx::query(
+        "CREATE TRIGGER interrupt_drop_proposal BEFORE INSERT ON ingest_proposals \
+         WHEN NEW.outcome IN ('committed', 'rejected', 'failed') \
+         BEGIN SELECT RAISE(ABORT, 'interrupted proposal write'); END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the proposal fault");
+    let committed_calls = Arc::new(AtomicUsize::new(0));
+    let committing = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            rejecting_policy(Arc::clone(&committed_calls), "the owner refuses this claim"),
+        ),
+    )
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.committeddrop", "committed drop line\n"))
+        .await);
+    let refused = rejected(
+        committing
+            .start_ingest(&run_request("run-committed-drop", imported, "Record it."))
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InternalError, "{refused:?}");
+    assert_eq!(committed_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(review_receipt(&fixture).await.1, "committed");
+    sqlx::query("DROP TRIGGER interrupt_drop_proposal")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the proposal fault");
+
+    let recovered_calls = Arc::new(AtomicUsize::new(0));
+    let recovered_handle = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            rejecting_policy(
+                Arc::clone(&recovered_calls),
+                "the resumed policy must not decide",
+            ),
+        ),
+    )
+    .await;
+    let recovered = ok(recovered_handle.resume_ingest("run-committed-drop").await);
+    assert_eq!(recovered.state, "completed", "{recovered:?}");
+    let dropped = &recovered.report.as_ref().expect("the report").proposals[0];
+    assert_eq!(dropped.outcome, ProposalOutcome::Rejected);
+    assert_eq!(
+        dropped.detail.as_deref(),
+        Some("the owner refuses this claim"),
+        "a committed drop keeps its recorded policy reason"
+    );
+    assert_eq!(
+        recovered_calls.load(Ordering::SeqCst),
+        0,
+        "the committed decision is not taken again"
+    );
+    assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_staged_review_rechecks_the_live_review_grant() {
+    let fixture = fixture().await;
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let handle = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            Arc::new(AutoPolicy),
+        ),
+    )
+    .await;
+    sqlx::query(
+        "CREATE TRIGGER interrupt_review_settlement BEFORE UPDATE ON memory_journal \
+         WHEN OLD.op = 'memory.candidates.review' \
+         BEGIN SELECT RAISE(ABORT, 'interrupted review settlement'); END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the settlement fault");
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.revoked", "revoked review line\n"))
+        .await);
+    let interrupted = ok(handle
+        .start_ingest(&run_request("run-revoked", imported, "Record it."))
+        .await);
+    assert_eq!(interrupted.state, "partial", "{interrupted:?}");
+    sqlx::query("DROP TRIGGER interrupt_review_settlement")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the settlement fault");
+    let published = settled_texts(&fixture.store.pool()).await;
+    assert_eq!(published.len(), 1, "the staged publication is already out");
+
+    // Capture and Knowledge stay granted; the candidate review and record write do not. `admin`
+    // would cover every capability, so it is dropped too.
+    sqlx::query(
+        "UPDATE memory_grants SET capabilities_json = \
+         '[\"recall\",\"capture\",\"knowledge_read\",\"knowledge_write\"]' \
+         WHERE space_id = ? AND subject_id IS NULL",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("revoke review and records_write");
+    let refusal = rejected(handle.resume_ingest("run-revoked").await);
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::NotFound,
+        "the live candidate admission refuses exactly as a direct review replay does: {refusal:?}"
+    );
+    assert_eq!(review_receipt(&fixture).await.1, "pending");
+    assert_eq!(
+        settled_texts(&fixture.store.pool()).await,
+        published,
+        "nothing settled behind the revoked grant"
+    );
+    assert!(
+        ok(fixture.handle.read_document("spec.revoked", 1).await)
+            .bytes
+            .contains("revoked review line"),
+        "the Knowledge read the caller still holds keeps working"
+    );
+
+    sqlx::query(
+        "UPDATE memory_grants SET capabilities_json = \
+         '[\"recall\",\"capture\",\"review\",\"records_write\",\"knowledge_read\",\
+           \"knowledge_write\",\"admin\"]' \
+         WHERE space_id = ? AND subject_id IS NULL",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("restore the review grant");
+    let completed = ok(handle.resume_ingest("run-revoked").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(review_receipt(&fixture).await.1, "committed");
+    assert_eq!(
+        settled_texts(&fixture.store.pool()).await.len(),
+        1,
+        "the restored grant settles the staged receipt once"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_terminal_report_is_rebuilt_without_replaying_roles() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_in = Arc::clone(&attempts);
+    let (extractor, _) = scripted(move |request| {
+        if payload(request)["chunk_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("two")
+            && attempts_in.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            return Err(SpiError::ReasonerFailed(
+                "the extractor is unavailable".to_owned(),
+            ));
+        }
+        Ok(json!({ "claims": [whole_chunk_claim(request)] }))
+    });
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(
+        Arc::clone(&extractor),
+        Arc::clone(&reviewer),
+        Arc::new(AutoPolicy),
+    ))
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.stale", "one\ntwo\n"))
+        .await);
+    let partial = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-stale", imported, "Record it."))
+        .await);
+    assert_eq!(partial.state, "partial", "{partial:?}");
+    assert_eq!(
+        partial.report.as_ref().expect("the report").proposals.len(),
+        1,
+        "the failed chunk recorded nothing"
+    );
+
+    // The retry commits the last chunk but stops before the final state/report write.
+    sqlx::query(
+        "CREATE TRIGGER interrupt_terminal_report BEFORE UPDATE ON ingest_runs \
+         WHEN NEW.state IN ('completed', 'failed', 'partial') \
+         BEGIN SELECT RAISE(ABORT, 'interrupted terminal report'); END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the terminal fault");
+    let retried = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            Arc::new(AutoPolicy),
+        ),
+    )
+    .await;
+    let refused = rejected(retried.resume_ingest("run-stale").await);
+    assert_eq!(refused.code, SpokeRejectCode::InternalError, "{refused:?}");
+    sqlx::query("DROP TRIGGER interrupt_terminal_report")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the terminal fault");
+    let stale = ok(fixture.handle.ingest_status("run-stale").await);
+    assert_eq!(
+        stale.state, "extracting",
+        "the pass never marked the run terminal"
+    );
+    assert_eq!(
+        stale
+            .report
+            .as_ref()
+            .expect("the old report")
+            .proposals
+            .len(),
+        1,
+        "the persisted report still describes the previous pass"
+    );
+
+    let (quiet_extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (quiet_reviewer, reviewer_calls) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let handle = reopen_with(
+        &fixture,
+        bindings(quiet_extractor, quiet_reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    let completed = ok(handle.resume_ingest("run-stale").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(
+        completed
+            .report
+            .as_ref()
+            .expect("the report")
+            .proposals
+            .len(),
+        2,
+        "the rebuild accounts for every terminal chunk"
+    );
+    assert_eq!(
+        extractor_calls.load(Ordering::SeqCst),
+        0,
+        "no role is replayed to rebuild the report"
+    );
+    assert_eq!(reviewer_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_bound_above_the_supported_maximum_is_refused_without_journaling() {
+    let fixture = fixture().await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.bound", "bound line\n"))
+        .await);
+    let over = tokio::sync::Semaphore::MAX_PERMITS + 1;
+    let refusal = rejected(
+        fixture
+            .handle
+            .start_ingest(&run_request_at(
+                "run-over",
+                imported.clone(),
+                "Record it.",
+                over,
+            ))
+            .await,
+    );
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+    assert!(
+        refusal.message.contains("exceeds the supported maximum"),
+        "the refusal names the supported bound: {refusal:?}"
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-over").await).code,
+        SpokeRejectCode::NotFound,
+        "an out-of-range bound journals no run"
+    );
+
+    // A bound journaled by another writer is refused on resume, before any role call.
+    let started = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-bound", imported, "Record it."))
+        .await);
+    let mut manifest = serde_json::to_value(&started.manifest).expect("the manifest");
+    manifest["concurrency"] = json!(over);
+    // The JCS digest has no representation for this integer, so the journal carries a placeholder
+    // digest: resume reads the manifest by run id and validates the bound before executing.
+    let digest = "0".repeat(64);
+    sqlx::query(
+        "UPDATE ingest_runs SET manifest_json = ?, manifest_digest = ?, state = 'declared', \
+         report_json = NULL WHERE space_id = ? AND run_id = 'run-bound'",
+    )
+    .bind(manifest.to_string())
+    .bind(&digest)
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("journal an out-of-range bound");
+    sqlx::query(
+        "UPDATE ingest_chunks SET state = 'declared', extractor_output_json = NULL, \
+         extractor_digest = NULL, reviewer_output_json = NULL, reviewer_digest = NULL, \
+         reason = NULL WHERE space_id = ? AND run_id = 'run-bound'",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("rewind the chunk checkpoints");
+    let (extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, reviewer_calls) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let handle = reopen_with(
+        &fixture,
+        bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    let refusal = rejected(handle.resume_ingest("run-bound").await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+    assert!(
+        refusal.message.contains("exceeds the supported maximum"),
+        "the resume refusal names the supported bound: {refusal:?}"
+    );
+    assert_eq!(extractor_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(reviewer_calls.load(Ordering::SeqCst), 0);
+}
+
+/// The blocking mock only overlaps on a multi-thread runtime, as a real awaited provider call does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_second_call_does_not_withhold_the_first_checkpoint() {
+    let release = Arc::new(AtomicBool::new(false));
+    let release_in = Arc::clone(&release);
+    let started = Arc::new(AtomicUsize::new(0));
+    let started_in = Arc::clone(&started);
+    let (extractor, _) = scripted(move |request| {
+        started_in.fetch_add(1, Ordering::SeqCst);
+        if payload(request)["chunk_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("two")
+        {
+            while !release_in.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        Ok(json!({ "claims": [whole_chunk_claim(request)] }))
+    });
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture().await;
+    let running = reopen_with(
+        &fixture,
+        bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.slow", "one\ntwo\n"))
+        .await);
+    // The bound of two starts both calls; the second one never answers.
+    let request = run_request_at("run-slow", imported, "Record it.", 2);
+    let task = tokio::spawn(async move { running.start_ingest(&request).await });
+
+    // The first reply becomes durable while the second call is still in flight.
+    let pool = fixture.store.pool();
+    let mut checkpointed = 0_i64;
+    for _ in 0..500 {
+        checkpointed = sqlx::query_scalar(
+            "SELECT count(*) FROM ingest_chunks \
+             WHERE space_id = ? AND run_id = 'run-slow' AND extractor_output_json IS NOT NULL",
+        )
+        .bind(&fixture.mind)
+        .fetch_one(&pool)
+        .await
+        .expect("the checkpoint count");
+        if checkpointed > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(checkpointed, 1, "the completed call was checkpointed");
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        2,
+        "the second call was still in flight when the first became durable"
+    );
+
+    // Interrupt the pass, then resume: only the unfinished call is repeated.
+    task.abort();
+    release.store(true, Ordering::SeqCst);
+    let _ = task.await;
+    let (quiet_extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (quiet_reviewer, reviewer_calls) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let resumed = reopen_with(
+        &fixture,
+        bindings(quiet_extractor, quiet_reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    let completed = ok(resumed.resume_ingest("run-slow").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(
+        extractor_calls.load(Ordering::SeqCst),
+        1,
+        "only the unfinished call runs again"
+    );
+    assert_eq!(
+        reviewer_calls.load(Ordering::SeqCst),
+        2,
+        "both chunks are reviewed once"
+    );
+    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 2);
 }

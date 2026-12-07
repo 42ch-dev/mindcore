@@ -105,6 +105,9 @@ pub struct ProposalRow {
     pub capture_receipt_id: Option<String>,
     pub review_receipt_id: Option<String>,
     pub record_ids: Vec<String>,
+    /// The settlement decision this proposal was staged under, as the producer recorded it before
+    /// settlement: a resumed pass replays it, and a recovered drop reads its rationale.
+    pub decision: Option<Value>,
 }
 
 /// One journaled run with its chunks, in ordinal order.
@@ -559,11 +562,16 @@ pub async fn record_proposal(
     key: RunKey<'_>,
     proposal: &ProposalRow,
 ) -> SpokeResult<()> {
-    let (anchor, record_ids) = match (
+    let (anchor, record_ids, decision) = match (
         serde_json::to_string(&proposal.anchor),
         serde_json::to_string(&proposal.record_ids),
+        proposal
+            .decision
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose(),
     ) {
-        (Ok(anchor), Ok(record_ids)) => (anchor, record_ids),
+        (Ok(anchor), Ok(record_ids), Ok(decision)) => (anchor, record_ids, decision),
         _ => return storage(),
     };
     let claim_index = i64::from(proposal.claim_index);
@@ -572,17 +580,19 @@ pub async fn record_proposal(
         "INSERT INTO ingest_proposals \
          (space_id, requester, run_id, proposal_id, chunk_id, claim_index, kind, text, anchor_json, \
           extractor_digest, reviewer_digest, action, reviewer_reason, outcome, detail, retryable, \
-          candidate_id, capture_receipt_id, review_receipt_id, record_ids_json, created_at, \
-          updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+          candidate_id, capture_receipt_id, review_receipt_id, record_ids_json, decision_json, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (space_id, requester, run_id, proposal_id) DO UPDATE SET \
+          kind = excluded.kind, text = excluded.text, \
           reviewer_digest = excluded.reviewer_digest, action = excluded.action, \
           reviewer_reason = excluded.reviewer_reason, outcome = excluded.outcome, \
           detail = excluded.detail, retryable = excluded.retryable, \
           candidate_id = excluded.candidate_id, \
           capture_receipt_id = excluded.capture_receipt_id, \
           review_receipt_id = excluded.review_receipt_id, \
-          record_ids_json = excluded.record_ids_json, updated_at = excluded.updated_at",
+          record_ids_json = excluded.record_ids_json, \
+          decision_json = excluded.decision_json, updated_at = excluded.updated_at",
     )
     .bind(key.space_id)
     .bind(key.requester)
@@ -604,6 +614,7 @@ pub async fn record_proposal(
     .bind(&proposal.capture_receipt_id)
     .bind(&proposal.review_receipt_id)
     .bind(&record_ids)
+    .bind(decision.as_deref())
     .bind(&now)
     .bind(&now)
     .execute(pool)
@@ -620,7 +631,7 @@ pub async fn proposals(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<Vec<Pr
         "SELECT p.proposal_id, p.chunk_id, p.claim_index, p.kind, p.text, p.anchor_json, \
                 p.extractor_digest, p.reviewer_digest, p.action, p.reviewer_reason, p.outcome, \
                 p.detail, p.retryable, p.candidate_id, p.capture_receipt_id, \
-                p.review_receipt_id, p.record_ids_json \
+                p.review_receipt_id, p.record_ids_json, p.decision_json \
          FROM ingest_proposals p \
          JOIN ingest_chunks c \
            ON c.space_id = p.space_id AND c.requester = p.requester AND c.run_id = p.run_id \
@@ -667,6 +678,7 @@ struct ProposalColumns {
     capture_receipt_id: Option<String>,
     review_receipt_id: Option<String>,
     record_ids_json: String,
+    decision_json: Option<String>,
 }
 
 fn proposal_of(columns: ProposalColumns) -> Option<ProposalRow> {
@@ -688,6 +700,10 @@ fn proposal_of(columns: ProposalColumns) -> Option<ProposalRow> {
         capture_receipt_id: columns.capture_receipt_id,
         review_receipt_id: columns.review_receipt_id,
         record_ids: serde_json::from_str(&columns.record_ids_json).ok()?,
+        decision: match columns.decision_json {
+            Some(decision) => Some(serde_json::from_str(&decision).ok()?),
+            None => None,
+        },
     })
 }
 

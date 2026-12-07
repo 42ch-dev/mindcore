@@ -46,26 +46,41 @@ half-open byte span, its BLAKE3 digest and a derived `chunk_id` under `utf8-line
 are rebuilt contiguously from the stored versions; a role never reads material the journal does not
 name.
 
-**Automatic settlement is policy-controlled and uses the existing boundaries.** The default path
-binds an automatic policy: an accepted or revised claim is captured through `entry::batch::memory`
-and settled through the existing candidate review boundary under a stable per-proposal identity; a
-reviewer rejection or policy `Reject` never becomes a candidate; `RequireHumanReview` leaves the
-proposal pending with its candidate and is never retried automatically. No model output bypasses
-grants, revision checks, idempotency or receipts, and production adds no second write path.
+**Automatic settlement is policy-controlled and uses the existing boundaries.** The host binds the
+policy hook its `PolicyDescriptor` names; the default path binds an automatic policy that answers
+`AutoSettle`. Accepted and revised claims are captured through `entry::batch::memory` and settled
+through the existing candidate review boundary under a stable per-proposal identity, so a policy
+`Reject` evaluates an **already captured** candidate and drops it through review: the candidate is
+consumed, no record is written, and the drop is reported with the policy's reason. Only a model
+reviewer rejection bypasses capture entirely. `RequireHumanReview` leaves the proposal pending with
+its candidate and is never retried automatically. Settlement itself stages the review decision, the
+candidate consumption and the pending receipt in one transaction, publishes the owed targets before
+that staging commits, and settles the receipt on a second transaction; an interruption between them
+leaves a pending receipt whose publication is already out, and recovery settles that staged receipt
+under its recorded decision after re-checking the caller's live candidate-review and
+records-write admission. No model output bypasses grants, revision checks, idempotency or receipts,
+and production adds no second write path.
 
 **The run is synchronous, bounded and resumable.** One call drives the journaled run: unfinished
-chunks are extracted and reviewed outside any storage transaction under the manifest's positive
-concurrency bound, each validated reply is checkpointed before the next step consumes it, and
-settlement runs one proposal at a time. A handle without the journaled collaborators, a rebound
-descriptor, a missing journal publisher or an unsupported methodology refuses before the first
-model call and leaves the journal as it was.
+chunks are extracted and reviewed outside any storage transaction, keeping at most the manifest's
+concurrency bound of role calls in flight within that supported maximum, and each validated reply is
+checkpointed as soon as it completes so a slow later call never withholds an earlier durable one.
+Settlement runs one proposal at a time. The journaled manifest is re-validated before any advance: a
+handle without the journaled collaborators, a rebound descriptor, a missing journal publisher, an
+unsupported stored methodology or an out-of-range bound refuses before the first model call. A
+refused **fresh** start has already journaled its declared run, so the refusal leaves that run
+declared and unadvanced; a refused resume leaves the existing run exactly as it was.
 
 **The report accounts for every item and is the terminal answer.** It is built only from journal
 rows — chunk recovery states, both role output digests, and every proposal's kind, text, anchor,
 reviewer decision and reason, outcome, detail, candidate and record ids — and is persisted in the
-same statement that marks the run terminal. `completed` requires complete terminal accounting;
-mixed or unresolved work is `partial` or `failed`, and an absent reviewer output is reported as
-absent rather than fabricated. `ingest_status` answers the persisted report after reopen.
+same statement that marks the run terminal. That statement is the pass's own end marker: a run whose
+terminal state does not accompany a report is mid-pass, so nothing may answer its earlier report as
+final. A resume that finds every chunk terminal but no report for the ended pass rebuilds the report
+from the journal and marks the run terminal, without replaying a role call or a settlement.
+`completed` requires complete terminal accounting; mixed or unresolved work is `partial` or `failed`,
+and an absent reviewer output is reported as absent rather than fabricated. `ingest_status` answers
+the persisted report after reopen.
 
 **Restart resumes the same run without repeating or duplicating.** A completed extractor or reviewer
 checkpoint is revalidated and never called again. An uncertain capture or review reuses its original

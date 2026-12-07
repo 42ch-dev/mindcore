@@ -72,15 +72,17 @@ the composed code's, not a second vocabulary:
   identity under other bytes.
 - `read_document` answers the scoped history admission's `NOT_AUTHORIZED` and `NotFound`, and
   `InvalidInput` when the pinned version is not the canonical source envelope.
-- `start_ingest` answers `InvalidInput` when the methodology is unsupported, the receipt does not
-  commit exactly the declared ordered sources, a pinned digest mismatches, or a run with work left
-  has no bound collaborators or journal publisher; `IdempotencyConflict` for the same run id under
-  a different manifest; and `NotFound` for a run this caller never journaled. `resume_ingest` also
-  answers `InvalidInput` when the journal's collaborators are missing or rebound, before any role
-  call.
+- `start_ingest` answers `InvalidInput` when the methodology is unsupported, the concurrency bound
+  is not positive or exceeds the supported maximum, the receipt does not commit exactly the declared
+  ordered sources, a pinned digest mismatches, or a run with work left has no bound collaborators or
+  journal publisher; `IdempotencyConflict` for the same run id under a different manifest; and
+  `NotFound` for a run this caller never journaled. `resume_ingest` also answers `InvalidInput` when
+  the journal's collaborators are missing or rebound, its stored methodology is not one this runtime
+  serves, or its stored concurrency bound is out of range, all before any role call.
 
 Only the live-grant refusals are blanket: a handle without the authenticated composition, or one
-whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is interpreted.
+whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is interpreted. A fresh
+start reads that grant before it interprets the methodology, the import or the bound.
 
 ### The `review` fold
 
@@ -244,20 +246,32 @@ read. Both answer `NotFound` for a run id this caller never journaled.
 methodology. The handle must bind the run's extractor and reviewer reasoners and settlement policy
 (`with_ingest_providers`), and their descriptors must equal the journaled manifest: a missing,
 rebound or unsupported collaborator — or a missing journal publisher — refuses before the first
-role call and leaves the journal unchanged. Each unfinished chunk is extracted and reviewed outside
-any storage transaction under the manifest's positive concurrency bound; every reply is validated
-against the pinned chunk bytes and checkpointed before the next step consumes it. Accepted and
-revised claims settle one at a time through the existing capture, policy and review boundaries, and
-a reviewer rejection or policy hold is reported rather than retried into a record.
+role call. A fresh start journals its declared run first, so such a refusal leaves that run
+`declared` and unadvanced rather than unjournaled; a resume refusal leaves its run exactly as it was.
+The journaled manifest is authoritative on resume: a stored methodology this runtime does not serve,
+or a stored bound outside the supported range, refuses before any advance. Each unfinished chunk is
+extracted and reviewed outside any storage transaction, keeping at most the manifest's concurrency
+bound of role calls in flight; every reply is validated against the pinned chunk bytes and
+checkpointed as it completes, so a slow later call never withholds an earlier durable one. Accepted
+and revised claims settle one at a time through the existing capture, policy and review boundaries.
+A policy rejection evaluates the candidate the capture already committed and drops it through that
+review boundary, so it consumes the candidate and writes no record; only a model reviewer rejection
+bypasses capture. Either refusal is reported with its reason rather than retried into a record.
 
 The report is built only from journal rows and written in the same statement that marks the run
-terminal. `completed` requires complete terminal accounting, including a durable report;
-mixed or unresolved work is `partial` or `failed`, never a success-only projection. `resume_ingest`
-continues from the same checkpoints: a completed extractor or reviewer checkpoint is revalidated
-and not called again, and an uncertain capture or review reuses its stable proposal identity and
-recorded receipt, so no Memory is duplicated. Produced records are consumed through `recall` and
-record read. `cognition_read` remains a separate read of the Knowledge carrier; production writes
-no Cognition and adds no Memory-to-cognition projection.
+terminal; that statement is the pass's own end marker. `completed` requires complete terminal
+accounting, including a durable report; mixed or unresolved work is `partial` or `failed`, never a
+success-only projection. A resume that finds every chunk terminal but no report for the ended pass
+rebuilds the report from the journal and marks the run terminal, without replaying a provider call or
+a settlement. `resume_ingest` continues from the same checkpoints: a completed extractor or reviewer
+checkpoint is revalidated and not called again, and an uncertain capture or review reuses its stable
+proposal identity and recorded receipt, so no Memory is duplicated. A staged review whose settlement
+never committed is finalized by replaying the decision the producer recorded through the existing
+`review` operation, which re-checks the caller's live candidate-review and records-write admission and
+settles the receipt in place; a revoked caller is refused exactly as a direct review replay refuses.
+Produced records are consumed through `recall` and record read. `cognition_read` remains a separate
+read of the Knowledge carrier; production writes no Cognition and adds no Memory-to-cognition
+projection.
 
 Chunking is a pure function of the pinned bytes under `utf8-lines-v1`: a chunk ends at the first
 newline inside the 4096-byte window with the newline kept, and a longer line is cut at the last
