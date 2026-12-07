@@ -627,3 +627,191 @@ async fn a_storage_failure_during_whole_document_resolution_stays_a_storage_erro
         ),
     }
 }
+
+/// The Memory record's body marker: a refusal must never echo it.
+const MEMORY_MARKER: &str = "MARKER-MEMORY-BODY-DO-NOT-LEAK";
+
+impl Fixture {
+    /// The section-backed Memory anchor: the record body is exactly the section's bytes.
+    fn memory_section_anchor(&self) -> Value {
+        let (start, end, digest) = self.note_handle();
+        json!({
+            "document_ref": { "collection": self.collection, "entry_id": SOURCE },
+            "version": 1,
+            "section_id": "note",
+            "byte_start": start,
+            "byte_end": end,
+            "span_digest": digest,
+        })
+    }
+
+    /// The whole-document Memory anchor: `section_id` empty, the digest over the whole file.
+    fn memory_whole_anchor(&self) -> Value {
+        json!({
+            "document_ref": { "collection": self.collection, "entry_id": SOURCE },
+            "version": 1,
+            "section_id": "",
+            "byte_start": 0,
+            "byte_end": DOCUMENT.len() as u64,
+            "span_digest": blake3::hash(DOCUMENT).to_hex()[..32].to_owned(),
+        })
+    }
+
+    /// Insert one live Memory record whose single provenance anchor carries `quote_span`.
+    async fn put_memory_record(&self, record_id: &str, body: &str, quote_span: Value) {
+        let content = json!({ "text": body });
+        let provenance = json!({
+            "source_context_ids": [],
+            "anchors": [{
+                "schema_version": 1,
+                "source_id": format!("docs/{SOURCE}"),
+                "extensions": { "mindcore": { "quote_span": quote_span } }
+            }],
+            "captured_by": OWNER,
+            "captured_at": "2020-01-01T00:00:00Z"
+        });
+        sqlx::query(
+            "INSERT INTO memory_records \
+             (record_id, space_id, subject_id, kind, content_json, scope_visibility, \
+              scope_context_id, provenance_json, import_ref_json, occurred_at, tombstone_json, \
+              revision, created_at, updated_at) \
+             VALUES (?, ?, 'subj_wren', 'fact', ?, 'shared', NULL, ?, NULL, NULL, NULL, 1, \
+                     '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')",
+        )
+        .bind(record_id)
+        .bind(MIND)
+        .bind(content.to_string())
+        .bind(provenance.to_string())
+        .execute(&self.pool)
+        .await
+        .expect("the Memory row");
+    }
+
+    fn memory_item(frame: &mindcore_spi::MindFrame, record_id: &str) -> bool {
+        frame.m2.iter().any(|item| {
+            matches!(item, mindcore_spi::frame_binding::FrameItem::Memory { record_id: id, .. } if id == record_id)
+        })
+    }
+
+    /// The section's exact bytes, as the record body must be.
+    fn note_body(&self) -> String {
+        let compilation = CanonicalCompiler
+            .compile(DOCUMENT)
+            .expect("the fixture compiles");
+        let section = compilation
+            .sections
+            .iter()
+            .find(|section| section.id == "note")
+            .expect("the fixture's note section");
+        String::from_utf8(DOCUMENT[section.span.clone()].to_vec()).expect("the section is UTF-8")
+    }
+}
+
+/// AC: a section-backed Memory anchor whose body equals the pinned section bytes enters the frame,
+/// and the assembly calls no provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_section_backed_memory_anchor_enters_the_frame() {
+    let fixture = Fixture::open().await;
+    let body = fixture.note_body();
+    fixture
+        .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
+        .await;
+    let (frame, providers) = fixture
+        .assemble()
+        .await
+        .expect("the verified Memory record assembles");
+    assert!(
+        Fixture::memory_item(&frame, "rec_note"),
+        "the verified Memory record is in the frame"
+    );
+    assert!(
+        !frame
+            .completeness_flags
+            .unanchored
+            .contains(&"rec_note".to_owned()),
+        "a verified Memory record is not listed unanchored"
+    );
+    assert_eq!(providers, 0, "the assembly calls no provider");
+}
+
+/// AC: a whole-document Memory anchor (empty `section_id`) verifies against the document's own
+/// bytes when the record body equals the document text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_document_memory_anchor_enters_the_frame() {
+    let fixture = Fixture::open().await;
+    let body = String::from_utf8(DOCUMENT.to_vec()).expect("the document is UTF-8");
+    fixture
+        .put_memory_record("rec_whole", &body, fixture.memory_whole_anchor())
+        .await;
+    let (frame, providers) = fixture
+        .assemble()
+        .await
+        .expect("the verified whole-document Memory record assembles");
+    assert!(Fixture::memory_item(&frame, "rec_whole"));
+    assert_eq!(providers, 0, "the assembly calls no provider");
+}
+
+/// AC: every anchor that cannot be proven is excluded from the frame and named in `unanchored`:
+/// legacy minimal, unknown source, wrong revision, span outside the source, bad digest and body
+/// mismatch. No case echoes a source or Memory body byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unprovable_memory_anchor_stays_excluded_and_listed() {
+    let fixture = Fixture::open().await;
+    let body = fixture.note_body();
+    let (start, end, _digest) = fixture.note_handle();
+
+    let mut unknown_source = fixture.memory_section_anchor();
+    unknown_source["document_ref"]["entry_id"] = json!("spec.absent");
+    let mut stale = fixture.memory_section_anchor();
+    stale["version"] = json!(9);
+    let mut bad_span = fixture.memory_section_anchor();
+    bad_span["byte_end"] = json!(1_000_000u64);
+    let mut bad_digest = fixture.memory_section_anchor();
+    bad_digest["span_digest"] = json!("0".repeat(32));
+    let mut cross_collection = fixture.memory_section_anchor();
+    cross_collection["document_ref"]["collection"] = json!("mind:spc_elsewhere");
+    // A structurally complete anchor whose bytes are the real section, but whose record body is
+    // something else, must not verify.
+    let cases = [
+        (
+            "legacy",
+            body.clone(),
+            json!({ "start": start, "end": end }),
+        ),
+        ("unknown-source", body.clone(), unknown_source),
+        ("stale-revision", body.clone(), stale),
+        ("bad-span", body.clone(), bad_span),
+        ("bad-digest", body.clone(), bad_digest),
+        ("cross-collection", body.clone(), cross_collection),
+        (
+            "body-mismatch",
+            format!("{MEMORY_MARKER} not the section bytes"),
+            fixture.memory_section_anchor(),
+        ),
+    ];
+    for (case, record_body, anchor) in cases {
+        fixture
+            .put_memory_record("rec_case", &record_body, anchor)
+            .await;
+        let (frame, providers) = fixture
+            .assemble()
+            .await
+            .unwrap_or_else(|reject| panic!("{case}: assembly refused: {reject:?}"));
+        assert!(
+            !Fixture::memory_item(&frame, "rec_case"),
+            "{case}: an unprovable Memory anchor must not enter the frame"
+        );
+        assert!(
+            frame
+                .completeness_flags
+                .unanchored
+                .contains(&"rec_case".to_owned()),
+            "{case}: the excluded record is named in unanchored"
+        );
+        assert_eq!(providers, 0, "{case}: the assembly calls no provider");
+        sqlx::query("DELETE FROM memory_records WHERE record_id = 'rec_case'")
+            .execute(&fixture.pool)
+            .await
+            .expect("the case record is removed");
+    }
+}

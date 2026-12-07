@@ -135,3 +135,43 @@ fn the_feature_list_names_only_the_served_carriers() {
         "the declared list is exactly the served carriers"
     );
 }
+
+/// AC: the Memory carrier parses the full document quote span into a pinned handle and rejects an
+/// incomplete (legacy `{start, end}`) shape as unverifiable rather than guessing coordinates.
+#[test]
+fn the_memory_carrier_parses_a_full_quote_span_and_rejects_a_legacy_one() {
+    use mindcore_spoke::carrier::MemoryAnchorCarrier;
+
+    let full = json!({
+        "document_ref": { "collection": "mind:spc_wren", "entry_id": "spec.rules" },
+        "version": 3,
+        "section_id": "note",
+        "byte_start": 10,
+        "byte_end": 40,
+        "span_digest": "0123456789abcdef0123456789abcdef",
+    });
+    let carrier = MemoryAnchorCarrier::from_quote_span(&full).expect("the full shape parses");
+    let handle = carrier.handle();
+    assert_eq!(handle.document.collection, "mind:spc_wren");
+    assert_eq!(handle.document.entry_id, "spec.rules");
+    assert_eq!(handle.version, 3);
+    assert_eq!(handle.section, "note");
+    assert_eq!(handle.span, 10..40);
+    assert_eq!(handle.span_digest, "0123456789abcdef0123456789abcdef");
+
+    let legacy = json!({ "start": 0, "end": 1 });
+    assert!(
+        MemoryAnchorCarrier::from_quote_span(&legacy).is_none(),
+        "a legacy minimal span names no document and stays unverifiable"
+    );
+
+    let mut partial = full.clone();
+    partial
+        .as_object_mut()
+        .expect("an object")
+        .remove("span_digest");
+    assert!(
+        MemoryAnchorCarrier::from_quote_span(&partial).is_none(),
+        "an incomplete full shape is not a trusted anchor"
+    );
+}

@@ -5689,3 +5689,105 @@ async fn admitted_mind_answers_one_refusal_and_names_the_registered_collection()
         "the deliberate entry stays the carrier id of the same admission"
     );
 }
+
+/// AC: a full-document capture anchor is preserved whole and its closed wire `span` is derived from
+/// the quote span's byte range, so the stored anchor proves document, version and digest.
+#[tokio::test]
+async fn capture_preserves_a_full_document_quote_span_and_derives_the_wire_span() {
+    let harness = Harness::open().await;
+    harness.seed_grant(PRINCIPAL, &["capture"]).await;
+    let adapter = MemoryAdapter::new(true);
+    let mut tx = harness.begin().await;
+    let quote_span = json!({
+        "document_ref": { "collection": "mind:spc_wren", "entry_id": "spec.rules" },
+        "version": 2,
+        "section_id": "note",
+        "byte_start": 10,
+        "byte_end": 40,
+        "span_digest": "0123456789abcdef0123456789abcdef",
+    });
+    let request = json!({
+        "space_id": SPACE,
+        "subject_id": SUBJECT,
+        "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "docs/spec.rules", "quote_span": quote_span } },
+        "content": { "text": "a full anchor capture body" },
+        "idempotency_key": "cap-full-span"
+    });
+    let body = ready(
+        adapter
+            .capture(&mut tx, &principal(PRINCIPAL), request)
+            .await,
+    );
+    let candidate_id = body["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate id")
+        .to_string();
+    let provenance: String = sqlx::query_scalar(
+        "SELECT provenance_json FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
+    )
+    .bind(SPACE)
+    .bind(&candidate_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("stored candidate");
+    let provenance: Value = serde_json::from_str(&provenance).expect("provenance json");
+    assert_eq!(
+        provenance["anchors"],
+        json!([{
+            "schema_version": 1,
+            "source_id": "docs/spec.rules",
+            "span": { "start": 10, "end": 40 },
+            "extensions": { "mindcore": { "quote_span": quote_span } }
+        }]),
+        "the full quote span is preserved and the wire span derived from its byte range"
+    );
+    tx.rollback().await.expect("rollback");
+}
+
+/// AC: a legacy `{start, end}` capture anchor stays stored unchanged — it keeps the derived
+/// `span` equal to its own quote span and is never rewritten into a trusted full shape.
+#[tokio::test]
+async fn legacy_minimal_capture_anchor_stays_stored_and_unpromoted() {
+    let harness = Harness::open().await;
+    harness.seed_grant(PRINCIPAL, &["capture"]).await;
+    let adapter = MemoryAdapter::new(true);
+    let mut tx = harness.begin().await;
+    let request = json!({
+        "space_id": SPACE,
+        "subject_id": SUBJECT,
+        "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
+        "content": { "text": "a legacy anchor body" },
+        "idempotency_key": "cap-legacy-span"
+    });
+    let body = ready(
+        adapter
+            .capture(&mut tx, &principal(PRINCIPAL), request)
+            .await,
+    );
+    let candidate_id = body["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate id")
+        .to_string();
+    let provenance: String = sqlx::query_scalar(
+        "SELECT provenance_json FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
+    )
+    .bind(SPACE)
+    .bind(&candidate_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("stored candidate");
+    let provenance: Value = serde_json::from_str(&provenance).expect("provenance json");
+    assert_eq!(
+        provenance["anchors"][0]["span"],
+        json!({ "start": 0, "end": 1 }),
+        "a legacy span derives its own wire span"
+    );
+    assert_eq!(
+        provenance["anchors"][0]["extensions"]["mindcore"]["quote_span"],
+        json!({ "start": 0, "end": 1 }),
+        "the legacy quote span is preserved, never promoted to a full document anchor"
+    );
+    tx.rollback().await.expect("rollback");
+}
