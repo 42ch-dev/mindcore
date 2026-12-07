@@ -242,6 +242,23 @@ impl PolicyHook for HoldPolicy {
     }
 }
 
+/// A policy that records each decision it is asked for, so a resume can prove it decided nothing.
+struct CountingPolicy {
+    calls: Arc<AtomicUsize>,
+    decision: PolicyDecision,
+}
+
+#[async_trait::async_trait]
+impl PolicyHook for CountingPolicy {
+    async fn evaluate_settlement(
+        &self,
+        _draft: SettlementDraft<'_>,
+    ) -> Result<PolicyDecision, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.decision.clone())
+    }
+}
+
 fn payload(request: &StructuredReasonRequest<'_>) -> Value {
     serde_json::from_str(request.user_payload).expect("the role payload is JSON")
 }
@@ -1544,8 +1561,13 @@ async fn invalid_role_replies_never_become_records() {
     assert!(settled_texts(&fixture.store.pool()).await.is_empty());
 
     // An unknown member in the reviewer's reply fails the closed schema: the chunk fails and the
-    // claim never settles.
-    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    // claim never settles, but the extracted claim is still reported as a failed proposal.
+    let (extractor, _) = scripted(|request| {
+        let claim = whole_chunk_claim(request);
+        let mut second = claim.clone();
+        second["content"]["text"] = json!("a second claim from the same span");
+        Ok(json!({ "claims": [claim, second] }))
+    });
     let (reviewer, _) = scripted(|request| {
         let payload = payload(request);
         let claims = payload["claims"].as_array().cloned().unwrap_or_default();
@@ -1576,7 +1598,22 @@ async fn invalid_role_replies_never_become_records() {
         .await);
     assert_eq!(refused.state, "failed");
     let report = refused.report.as_ref().expect("the report");
-    assert!(report.proposals.is_empty());
+    assert_eq!(
+        report.proposals.len(),
+        2,
+        "every extracted claim is accounted for, even without a usable review"
+    );
+    for proposal in &report.proposals {
+        assert_eq!(proposal.outcome, ProposalOutcome::Failed);
+        assert!(
+            proposal
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("closed schema"),
+            "{proposal:?}"
+        );
+    }
     assert_eq!(report.chunks[0].state, "failed");
     assert!(
         report.chunks[0]
@@ -1835,10 +1872,15 @@ async fn a_resume_revalidates_completed_checkpoints_and_duplicates_no_record() {
     let report = partial.report.as_ref().expect("the report");
     assert_eq!(
         report.proposals.len(),
-        1,
-        "only the settled chunk was claimed"
+        2,
+        "the settled chunk and the failed reviewer's extracted claim are both accounted for"
     );
     assert_eq!(report.proposals[0].outcome, ProposalOutcome::Committed);
+    assert_eq!(
+        report.proposals[1].outcome,
+        ProposalOutcome::Failed,
+        "an unreviewed claim is reported as a failed proposal"
+    );
     assert_eq!(extractor_calls.load(Ordering::SeqCst), 2);
     assert_eq!(reviewer_calls.load(Ordering::SeqCst), 2);
     let settled = settled_texts(&fixture.store.pool()).await;
@@ -1901,4 +1943,338 @@ async fn a_resume_revalidates_completed_checkpoints_and_duplicates_no_record() {
         "a completed run answers its journal unchanged"
     );
     assert_eq!(resume_reviewer_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_resume_after_a_reviewer_checkpoint_reuses_the_stored_output() {
+    let fixture = fixture().await;
+    let (extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, reviewer_calls) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let policy_calls = Arc::new(AtomicUsize::new(0));
+    let handle = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            Arc::new(CountingPolicy {
+                calls: Arc::clone(&policy_calls),
+                decision: PolicyDecision::AutoSettle,
+            }),
+        ),
+    )
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.reviewed", "reviewed line\n"))
+        .await);
+    let completed = ok(handle
+        .start_ingest(&run_request("run-reviewed", imported, "Record it."))
+        .await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    let settled = completed.report.as_ref().expect("the report");
+    let record_ids = settled.proposals[0].record_ids.clone();
+    assert_eq!(extractor_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reviewer_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(policy_calls.load(Ordering::SeqCst), 1);
+
+    // Stop after the reviewer checkpoint, before the chunk settles.
+    sqlx::query("DELETE FROM ingest_proposals WHERE space_id = ? AND run_id = 'run-reviewed'")
+        .bind(&fixture.mind)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("drop the proposal journal");
+    sqlx::query(
+        "UPDATE ingest_chunks SET state = 'reviewing', reason = NULL \
+         WHERE space_id = ? AND run_id = 'run-reviewed'",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("rewind the chunk");
+
+    // Neither a new role call nor a new policy decision may happen: the checkpoints and the review
+    // receipt are the authority.
+    let (unused_extractor, unused_extractor_calls) = scripted(|_| {
+        Err(SpiError::ReasonerFailed(
+            "the extractor must not run".to_owned(),
+        ))
+    });
+    let (unused_reviewer, unused_reviewer_calls) = scripted(|_| {
+        Err(SpiError::ReasonerFailed(
+            "the reviewer must not run".to_owned(),
+        ))
+    });
+    let resume_policy_calls = Arc::new(AtomicUsize::new(0));
+    let resumed = reopen_with(
+        &fixture,
+        bindings(
+            unused_extractor,
+            unused_reviewer,
+            Arc::new(CountingPolicy {
+                calls: Arc::clone(&resume_policy_calls),
+                decision: PolicyDecision::Reject {
+                    reason: "the recorded decision must stand".to_owned(),
+                },
+            }),
+        ),
+    )
+    .await;
+    let recovered = ok(resumed.resume_ingest("run-reviewed").await);
+    assert_eq!(recovered.state, "completed", "{recovered:?}");
+    assert_eq!(
+        unused_extractor_calls.load(Ordering::SeqCst),
+        0,
+        "the extractor checkpoint is not rerun"
+    );
+    assert_eq!(
+        unused_reviewer_calls.load(Ordering::SeqCst),
+        0,
+        "the reviewer checkpoint is not rerun"
+    );
+    assert_eq!(
+        resume_policy_calls.load(Ordering::SeqCst),
+        0,
+        "a recorded review is not decided again"
+    );
+    let recovered_report = recovered.report.as_ref().expect("the report");
+    assert_eq!(recovered_report.proposals.len(), 1);
+    assert_eq!(
+        recovered_report.proposals[0].outcome,
+        ProposalOutcome::Committed
+    );
+    assert_eq!(
+        recovered_report.proposals[0].record_ids, record_ids,
+        "the stored decision's records are reused"
+    );
+    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 1);
+}
+
+#[tokio::test]
+async fn retryable_pending_is_retried_while_a_policy_hold_is_not() {
+    let fixture = fixture().await;
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let auto_handle = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            Arc::new(AutoPolicy),
+        ),
+    )
+    .await;
+    let hold_handle = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            Arc::new(HoldPolicy),
+        ),
+    )
+    .await;
+
+    // A policy hold is a human decision that no resume retakes.
+    let held = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.hold", "held line\n"))
+        .await);
+    let held_status = ok(hold_handle
+        .start_ingest(&run_request("run-hold", held, "Record it."))
+        .await);
+    assert_eq!(held_status.state, "partial", "{held_status:?}");
+
+    // A settled run re-journaled as an uncertain capture/review: the same proposal identity must be
+    // retried and resolved from the recorded review receipt.
+    let retried = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.retry", "retried line\n"))
+        .await);
+    let settled = ok(auto_handle
+        .start_ingest(&run_request("run-retry", retried, "Record it."))
+        .await);
+    assert_eq!(settled.state, "completed", "{settled:?}");
+    let settled_report = settled.report.as_ref().expect("the report");
+    let proposal_id = settled_report.proposals[0].proposal_id.clone();
+    let records = settled_texts(&fixture.store.pool()).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    sqlx::query(
+        "UPDATE ingest_proposals SET outcome = 'pending', retryable = 1, \
+         record_ids_json = '[]', review_receipt_id = NULL \
+         WHERE space_id = ? AND run_id = 'run-retry'",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("journal an uncertain settlement");
+    sqlx::query(
+        "UPDATE ingest_chunks SET state = 'pending' WHERE space_id = ? AND run_id = 'run-retry'",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("hold the retryable chunk");
+
+    // The resume binds a policy that would drop: neither the hold nor the recorded review may be
+    // decided again.
+    let resume_calls = Arc::new(AtomicUsize::new(0));
+    let resumed = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            Arc::new(CountingPolicy {
+                calls: Arc::clone(&resume_calls),
+                decision: PolicyDecision::Reject {
+                    reason: "the recorded decision must stand".to_owned(),
+                },
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        ok(resumed.resume_ingest("run-hold").await),
+        held_status,
+        "a policy hold is not retried"
+    );
+    let retried_status = ok(resumed.resume_ingest("run-retry").await);
+    assert_eq!(retried_status.state, "completed", "{retried_status:?}");
+    let retried_report = retried_status.report.as_ref().expect("the report");
+    assert_eq!(retried_report.proposals.len(), 1);
+    assert_eq!(retried_report.proposals[0].proposal_id, proposal_id);
+    assert_eq!(
+        retried_report.proposals[0].outcome,
+        ProposalOutcome::Committed
+    );
+    assert_eq!(
+        resume_calls.load(Ordering::SeqCst),
+        0,
+        "no policy decision was re-evaluated"
+    );
+    assert_eq!(
+        settled_texts(&fixture.store.pool()).await,
+        records,
+        "the existing record is reused, not duplicated"
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_duplicate_claim_resumes_as_a_duplicate() {
+    let fixture = fixture().await;
+    let (extractor, _) = scripted(|request| {
+        let claim = whole_chunk_claim(request);
+        Ok(json!({ "claims": [claim.clone(), claim] }))
+    });
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let handle = reopen_with(
+        &fixture,
+        bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.duplicate", "duplicate line\n"))
+        .await);
+    let completed = ok(handle
+        .start_ingest(&run_request("run-duplicate", imported, "Record it."))
+        .await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    let report = completed.report.as_ref().expect("the report");
+    assert_eq!(report.proposals.len(), 2);
+    assert_eq!(report.proposals[0].outcome, ProposalOutcome::Committed);
+    assert_eq!(report.proposals[1].outcome, ProposalOutcome::Rejected);
+    assert!(
+        report.proposals[1]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("duplicate"),
+        "{:?}",
+        report.proposals[1]
+    );
+    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 1);
+
+    // Stop after the first claim was recorded, before the duplicate was.
+    sqlx::query(
+        "DELETE FROM ingest_proposals \
+         WHERE space_id = ? AND run_id = 'run-duplicate' AND claim_index = 1",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("drop the duplicate row");
+    sqlx::query(
+        "UPDATE ingest_chunks SET state = 'reviewing' \
+         WHERE space_id = ? AND run_id = 'run-duplicate'",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("rewind the chunk");
+
+    let recovered = ok(handle.resume_ingest("run-duplicate").await);
+    assert_eq!(recovered.state, "completed", "{recovered:?}");
+    let report = recovered.report.as_ref().expect("the report");
+    assert_eq!(report.proposals.len(), 2, "the duplicate is re-recorded");
+    let duplicate = report
+        .proposals
+        .iter()
+        .find(|proposal| proposal.index == 1)
+        .expect("the duplicate proposal");
+    assert_eq!(duplicate.outcome, ProposalOutcome::Rejected);
+    assert!(
+        duplicate
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("duplicate"),
+        "{duplicate:?}"
+    );
+    assert_eq!(
+        settled_texts(&fixture.store.pool()).await.len(),
+        1,
+        "the identical claim never becomes a second record"
+    );
 }
