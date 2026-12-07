@@ -38,19 +38,20 @@
 //!
 //! The store is split by responsibility — encoding and ref names, objects, attempts and staging,
 //! the batch decision, settlement and recovery, history, lineage — and each module owns one
-//! question. Only `GitDocumentStore` and the types the seam names are public: a consumer needs the
-//! provider and its documented inherent methods, not a writable `Repo`, a ref edit or an object
-//! helper, all of which would let it bypass the fences and state transitions the store maintains.
-//! The crate's own tests reach the internals through `cfg(test)` and through `pub(crate)`
-//! constructors such as `open_raw`, so the boundary is real without costing the tests their
-//! access.
+//! question. The implementation modules are private: a consumer needs `GitDocumentStore` and the
+//! types the seam names — plus the documented diagnostics below, the one deliberate exception — not
+//! a writable `Repo`, a ref edit or an object helper, all of which would let it bypass the fences and
+//! state transitions the store maintains. The crate's own tests reach the internals through
+//! `cfg(test)` and through `pub(crate)` constructors such as `open_raw`, so the boundary is real
+//! without costing the tests their access.
 //!
 //! ## The diagnostic surface
 //!
-//! Five items report what the instrumented store paths cost, and they are supported read-only API
-//! rather than test-only reach: the process-global [`store::reads`] tally — `(document reads, commit
-//! reads, parent-link reads)` since [`store::reads::reset`], instrumented operation attempts rather
-//! than a physical I/O meter — and four per-`GitDocumentStore` counters,
+//! The documented exception to that private-module rule is diagnostic state, and it is supported
+//! read-only API rather than test-only reach. Five items report what the instrumented store paths
+//! cost: the process-global [`store::reads`] tally — `(document reads, commit reads, parent-link
+//! reads)` since [`store::reads::reset`], instrumented operation attempts rather than a physical I/O
+//! meter — and four per-`GitDocumentStore` counters,
 //! [`ancestry_queries`] / [`reset_ancestry_queries`] beside
 //! [`reaches`](store::GitDocumentStore::reaches), and [`blob_reads_for`] / [`reset_blob_reads`]
 //! beside the `DocumentStore::blob` deliveries.
