@@ -244,8 +244,9 @@ Because a run is seeded only from one wholly committed receipt, a **terminal par
 cannot seed a run over its published subset, and two separate imports cannot be merged into one
 run: `start_ingest` takes exactly one receipt's complete ordered outcomes. Continuing a corpus that
 the gate left partial needs a supported batch reconciliation step, which this slice does not
-provide. `resume_ingest` writes no document version, run row or chunk row; the receipt resolver it
-calls may still repair its own receipt row when only the Git decision or head witness is durable.
+provide. `resume_ingest` writes no document version and produces no duplicate Memory; it updates
+the run and chunk checkpoints, the settlement state and the persisted report. The receipt resolver
+it calls may still repair its own receipt row when only the Git decision or head witness is durable.
 
 Chunks are deterministic and lossless. `utf8-lines-v1` ends a chunk at the first newline inside the
 4096-byte window (the newline stays in the chunk) and cuts a longer line at the last code-point

@@ -212,8 +212,9 @@ methodology 都会在第一次模型调用之前拒绝，已记录的运行保�
 
 因为一次运行只由一份完全提交的 receipt 播种，**终态不完整**的导入既不能用其已发布子集播种运行，也不能把两次
 独立导入合并成一次运行：`start_ingest` 只接受一份 receipt 的完整有序结果。要继续 gate 留下的不完整语料，需要
-本切片未提供的批量对账步骤。`resume_ingest` 不写入任何文档版本、运行行或 chunk 行；它调用的 receipt 解析器在
-只有 Git 决策或 head 见证持久化时，仍可能修复它自己的 receipt 行。
+本切片未提供的批量对账步骤。`resume_ingest` 不写入任何文档版本，也不会重复产生 Memory；它会更新运行与 chunk
+的 checkpoint、settlement 状态以及持久化的 report。它调用的 receipt 解析器在只有 Git 决策或 head 见证持久化
+时，仍可能修复它自己的 receipt 行。
 
 chunk 是确定且无损的。`utf8-lines-v1` 在 4096 字节窗口内遇到第一个换行处结束一个 chunk（换行留在该 chunk
 内），更长的行则在上界之前最后一个 code point 边界处切分，每个 span 用 BLAKE3 计算 digest；按序拼接的 chunk

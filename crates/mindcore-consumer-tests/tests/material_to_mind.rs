@@ -33,6 +33,8 @@ const EXTRACTOR_IMPL: &str = "reasoner.extractor";
 const REVIEWER_IMPL: &str = "reasoner.reviewer";
 const ALPHA: &str = "Alpha: the north gate is open.\n";
 const BETA: &str = "Beta: the gate stays closed.\n";
+/// The extractor's Beta claim says what the Beta chunk does not, so its rejection is evidenced.
+const BETA_CLAIM: &str = "Beta: the gate is open.";
 const GAMMA: &str = "Gamma: the gate was repaired.\n";
 
 fn ok<T>(result: SpokeResult<T>) -> T {
@@ -211,12 +213,20 @@ fn payload(request: &StructuredReasonRequest<'_>) -> Value {
 }
 
 /// One extractor claim covering the whole chunk it was prompted with, in document-absolute bytes.
+/// The Beta chunk is claimed as a statement it does not make, so the reviewer has a genuinely
+/// unsupported claim to reject.
 fn whole_chunk_claim(request: &StructuredReasonRequest<'_>) -> Value {
     let payload = payload(request);
     let document = &payload["document"];
+    let chunk_text = payload["chunk_text"].as_str().unwrap_or_default();
+    let text = if chunk_text.contains("Beta") {
+        BETA_CLAIM
+    } else {
+        chunk_text.trim()
+    };
     json!({
         "kind": "note",
-        "content": { "text": payload["chunk_text"].as_str().unwrap_or_default().trim() },
+        "content": { "text": text },
         "anchor": {
             "chunk_id": document["chunk_id"],
             "byte_start": document["byte_start"],
@@ -225,30 +235,28 @@ fn whole_chunk_claim(request: &StructuredReasonRequest<'_>) -> Value {
     })
 }
 
-/// The reviewer accepts every claim except the one whose chunk states Beta.
+/// The reviewer accepts a claim only when its chunk states it; Beta's claim is unsupported.
 fn decisions(request: &StructuredReasonRequest<'_>) -> Value {
     let payload = payload(request);
-    let rejected = payload["chunk_text"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("Beta");
+    let chunk_text = payload["chunk_text"].as_str().unwrap_or_default();
     let decisions: Vec<Value> = payload["claims"]
         .as_array()
         .cloned()
         .unwrap_or_default()
         .iter()
         .map(|claim| {
-            if rejected {
-                json!({
-                    "index": claim["index"],
-                    "action": "reject",
-                    "reason": "the chunk states the gate stays closed, not what the claim restates",
-                })
-            } else {
+            let text = claim["content"]["text"].as_str().unwrap_or_default();
+            if chunk_text.contains(text) {
                 json!({
                     "index": claim["index"],
                     "action": "accept",
                     "reason": "the chunk states the claim",
+                })
+            } else {
+                json!({
+                    "index": claim["index"],
+                    "action": "reject",
+                    "reason": "the chunk states the gate stays closed, not what the claim restates",
                 })
             }
         })
@@ -520,8 +528,8 @@ async fn material_and_intent_survive_an_interruption_and_produce_recalled_memory
             .as_array()
             .expect("records")
             .iter()
-            .all(|record| record["content"]["text"] != claim_text(BETA)),
-        "the rejected claim produced no record"
+            .all(|record| record["content"]["text"] != BETA_CLAIM),
+        "the unsupported claim produced no record"
     );
 
     // A completed run has no work left: a later resume answers the same journal without a call.

@@ -35,8 +35,10 @@ cargo run --locked -p mindcore-runtime --example mind_facade
 
 It prints the recalled record and the derived `MindState`, and its source
 ([`crates/mindcore-runtime/examples/mind_facade.rs`](../crates/mindcore-runtime/examples/mind_facade.rs))
-is the complete, runnable version of steps 1–6. Step 7 needs a provider the example does not
-construct; the rest of this page walks through every step.
+is a complete, runnable version of the same record story. It opens the bare store with `Mind::open`,
+which is enough for steps 1–6; the authenticated handle in step 2 is what the source import in
+step 8 needs. Step 7 needs a provider the example does not construct; the rest of this page walks
+through every step.
 
 ## Add the dependency
 
@@ -70,8 +72,11 @@ from one source — the git entries above, whose revision `Cargo.lock` records. 
 ## 1. Create a Mind
 
 ```rust
+use std::sync::Arc;
+
 use mindcore_base::boundary::CallerId;
 use mindcore_runtime::minds::{self, CreateMind};
+use mindcore_runtime::{activation, authority_database, TenantAuthorities, TenantRepos};
 use mindcore_sqlite::MindStore;
 use spoke_operations::SpokeResult;
 
@@ -83,9 +88,17 @@ fn ok<T>(result: SpokeResult<T>, step: &str) -> T {
     }
 }
 
-let store = MindStore::open(std::path::Path::new("mind.db"))
+// The host owns one authority root. Its tenants directory, each tenant's authority database and
+// the tenant's repositories are opened beneath it. Source import and production run need the
+// activated tenant, so create the Mind in that tenant's authority database, not a bare file.
+let authorities = Arc::new(ok(TenantAuthorities::open("root".into()).await, "authorities"));
+let tenant = ok(authorities.for_tenant("acme").await, "tenant");
+let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+ok(repos.for_tenant("acme").await, "repositories");
+ok(activation::activate(&tenant.pool).await, "activation");
+let store = MindStore::open(&authority_database(&tenant))
     .await
-    .expect("open the store");
+    .expect("open the tenant authority store");
 let owner = CallerId::new("caller_wren");
 let created = ok(
     minds::create(
@@ -109,7 +122,14 @@ a Mind's id is its space id, so the registry row, the space and the carrier cann
 ## 2. Open the handle and give it a journal publisher
 
 ```rust
-use mindcore_runtime::{journal_dir, Mind};
+use mindcore_runtime::{journal_dir, Mind, Principal};
+
+// The host's authenticated identity in the tenant. Its id is the same caller that created the Mind.
+let principal: Principal = serde_json::from_value(serde_json::json!({
+    "principal_id": "caller_wren",
+    "extensions": {"mindcore": {"tenant": "acme"}},
+}))
+    .expect("the host principal");
 
 // The journal root is the host's: create it and make its creation entry durable before the
 // first publish — the publisher refuses a missing root.
@@ -118,16 +138,22 @@ std::fs::File::open(".")
     .and_then(|parent| parent.sync_all())
     .expect("sync the journal root's creation entry");
 
-let mind = ok(Mind::open(&store, &owner, &created.id).await, "open")
-    .with_journal_publisher(journal_dir("journal"));
+let mind = ok(
+    Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await,
+    "open",
+)
+.with_journal_publisher(journal_dir("journal"));
 ```
 
-`open` is one registry read; a Mind the caller cannot see answers the registry's own `NotFound`.
-The handle caches no grant and confers none: a frozen Mind opens, and every operation re-reads the
-live state on its own transaction. The journal publisher is the host's input — the facade never
-invents one — and `journal_dir` is the one publisher the crate offers. Creating the root writes an
-entry in its parent, and only the host can make that entry durable, so sync the parent exactly as
-above.
+`open_authenticated` resolves the principal's tenant, requires `store` to be that tenant's
+authority database, and binds the tenant's repositories to the handle; the registry read runs
+under the principal's id, so a Mind the caller cannot see answers the registry's own `NotFound`.
+This composition is what `import_documents`, `start_ingest` and `resume_ingest` require: an
+ordinary `Mind::open` handle refuses them before interpreting the request. The handle caches no
+grant and confers none: a frozen Mind opens, and every operation re-reads the live state on its
+own transaction. The journal publisher is the host's input — the facade never invents one — and
+`journal_dir` is the one publisher the crate offers. Creating the root writes an entry in its
+parent, and only the host can make that entry durable, so sync the parent exactly as above.
 
 ## 3. Capture a memory
 
@@ -318,9 +344,9 @@ live `recall` grant, and an unsettled intent anywhere in the Mind withholds the 
 
 ## 8. Import sources, produce a Mind and resume an interrupted run
 
-Source import and production run are on the same handle. The import is create-only: a batch writes
-new ids, and `correction_round` changes the request identity rather than overwriting an occupied
-id.
+Source import and production run are on the authenticated handle opened in step 2, whose tenant
+repositories the import gate requires. The import is create-only: a batch writes new ids, and
+`correction_round` changes the request identity rather than overwriting an occupied id.
 
 ```rust
 use mindcore_runtime::ingest::{
