@@ -45,11 +45,11 @@ with the binding's and the workflow's own refusals.
 | `knowledge_put(entry, expected)` | `write_entry` — the one cognition validation boundary — on the row's collection | one `BEGIN IMMEDIATE`, committed | space-wide `knowledge_write` |
 | `knowledge_list()` | `list_entries_in` on the row's collection — bounded: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and the facade offers no pagination | one read transaction, rolled back | space-wide `knowledge_read` |
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
-| `import_documents(&DocumentImport)` | `entry::batch::documents` — the existing document gate — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own | the port's `batch_context` live grant read, before any request byte is interpreted |
-| `read_document(entry_id, version)` | `MindHistoryReads::history_scoped` on the row's collection, then the envelope is verified and decoded | one read transaction, rolled back | scoped `knowledge_read`, re-admitted per read |
-| `start_ingest(&StartIngest)` | `write_receipt` on the import's request, `read_document` per pinned source with a digest check, then `ingest::start` journaling the run and its chunks in one `BEGIN IMMEDIATE` | two: the journal's own immediate transaction after the reads | the port's `batch_context` `knowledge_write` |
-| `ingest_status(run_id)` | `ingest::status` for this requester's run and its chunks | one read, rolled back | the port's `batch_context` |
-| `resume_ingest(run_id)` | `ingest::status`, then the manifest's `write_receipt` re-read; writes nothing | one read, rolled back | the port's `batch_context` |
+| `import_documents(&DocumentImport)` | `entry::batch::documents` — the existing document gate — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
+| `read_document(entry_id, version)` | `MindHistoryReads::history_scoped` on the row's collection — its admission transaction, then the document store's own `log` and `blob` reads — then the envelope is verified and decoded | an admission transaction, committed; then the store's Git reads, no SQLite transaction | scoped `knowledge_read`, re-admitted per read |
+| `start_ingest(&StartIngest)` | `write_receipt` on the import's request, `read_document` per pinned source with a digest check, then `ingest::start` journaling the run and its chunks | the receipt and each pinned source are read outside it; the run and its chunks are written in one `BEGIN IMMEDIATE` | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
+| `ingest_status(run_id)` | `ingest::status` — `read_run` selecting this requester's run row, then its chunks, on one pooled connection | no explicit transaction and nothing rolled back: two plain reads on that connection | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
+| `resume_ingest(run_id)` | `ingest::status`, then the manifest's `write_receipt` re-read; writes nothing | no explicit transaction and nothing rolled back: the journal's rows and then the receipt are separate reads | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
 | `deliberate(&Deliberation)` | `SpiMindWorkflows::deliberate` with no subject, the row's carrier as holder and the Mind's id as assessment context | the workflow's own | space-wide `recall`, with the space-level withhold |
 
 No operation accepts a collection, an `owner` or a `viewpoint` from the caller. `Capture.subject`
@@ -177,7 +177,9 @@ pinned `(entry_id, version)` or an empty source list refuses before any row is w
 
 `resume_ingest` re-reads the receipt its manifest names instead of inferring success from the run
 state, so a deleted or non-committed receipt refuses while the journal still reads `declared`. Both
-`ingest_status` and `resume_ingest` answer `NotFound` for a run id this caller never journaled.
+`ingest_status` and `resume_ingest` read the run and chunk rows on a pooled connection with no
+explicit transaction and nothing rolled back, and `resume_ingest` then reads the receipt separately
+on its own call. Both answer `NotFound` for a run id this caller never journaled.
 In this slice a run and its chunks are journaled `declared` only: no provider is called, no
 production state exists beyond `declared`, and `IngestStatus.report` is always `None`.
 
@@ -228,8 +230,9 @@ host that needs it embeds the adapter or the served surface directly.
 
 - `open` is the registry's read and nothing more: the handle caches no grant and acts on no status
   from the row.
-- Every operation opens its own transaction and admits the caller under its live grants on it
-  before reading or writing.
+- Every operation reads the caller's live grants on its own transaction before reading or writing:
+  the store and workflow operations admit on that transaction, and the source-ingest operations
+  admit through the port's `batch_context` grant read, which commits before any row is read.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
   durable staging answers `OUTCOME_UNCERTAIN`.
 - No facade operation accepts or derives a caller-supplied collection, owner or viewpoint.
