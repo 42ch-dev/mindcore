@@ -192,7 +192,7 @@ occupied `entry_id` — the store refuses the create and leaves the existing ver
 replay a source, resend the *original* `batch_id`, `correction_round` and bytes; to change one,
 choose an id nothing has occupied yet.
 
-The facade can answer a committed import in one of four states, and they need different host
+The four states below are the possible answers to an import call, and they need different host
 action:
 
 - **Committed** — every source is readable at its pinned version. Nothing to do.

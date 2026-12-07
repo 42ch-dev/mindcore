@@ -280,6 +280,9 @@ impl Mind {
     /// A run is seeded from exactly one wholly committed receipt. A terminal partial import cannot
     /// seed a run over its published subset, and two imports cannot be merged into one run.
     pub async fn start_ingest(&self, request: &StartIngest) -> SpokeResult<IngestStatus> {
+        if let SpokeResult::Reject(reject) = validate_run_id(&request.run_id) {
+            return SpokeResult::Reject(reject);
+        }
         let (port, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -330,6 +333,9 @@ impl Mind {
     /// One run's journaled state, read only from this caller's rows. Another requester's run id
     /// answers the same not-found a never-seen id answers.
     pub async fn ingest_status(&self, run_id: &str) -> SpokeResult<IngestStatus> {
+        if let SpokeResult::Reject(reject) = validate_run_id(run_id) {
+            return SpokeResult::Reject(reject);
+        }
         let (_, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -347,6 +353,9 @@ impl Mind {
     /// run row or chunk row. The receipt resolver behind it may still repair its own receipt row
     /// when only the Git decision or head witness is durable.
     pub async fn resume_ingest(&self, run_id: &str) -> SpokeResult<IngestStatus> {
+        if let SpokeResult::Reject(reject) = validate_run_id(run_id) {
+            return SpokeResult::Reject(reject);
+        }
         let (port, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -823,6 +832,15 @@ fn parse_manifest(value: Value) -> SpokeResult<IngestManifest> {
         Ok(manifest) => SpokeResult::Ok(manifest),
         Err(_) => internal("the journaled ingest manifest is not readable"),
     }
+}
+
+/// A caller-chosen run handle: 1 to 128 bytes and no control characters. Checked before the
+/// authority is read, a receipt is resolved or the id is echoed in a refusal.
+fn validate_run_id(run_id: &str) -> SpokeResult<()> {
+    if run_id.is_empty() || run_id.len() > 128 || run_id.chars().any(char::is_control) {
+        return invalid("run_id must be 1 to 128 bytes with no control characters");
+    }
+    SpokeResult::Ok(())
 }
 
 fn run_not_found<T>(run_id: &str) -> SpokeResult<T> {
