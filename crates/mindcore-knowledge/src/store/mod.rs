@@ -49,10 +49,11 @@ mod stage;
 /// [`reset`](reads::reset), which zeroes all three. The three units are instrumented operation
 /// attempts, not physical I/O: one document read per instrumented document-body load — the leaf blob
 /// and the trees above it, or empty bytes for a tombstone, whose empty tree loads no leaf blob; one
-/// commit read per commit object loaded for trailers or attribution, including the combined
-/// metadata-and-first-parent load; and one parent-link read per separate first-parent lookup, which
-/// is the only path that increments that counter. An object read the instrumented paths do not route
-/// through is not counted.
+/// commit read per instrumented commit-object load — the trailer and attribution readers, and the
+/// combined metadata-and-first-parent load — with a commit read outside those paths, such as the
+/// read-only export view's `head`, leaving the counter untouched; and one parent-link read per
+/// separate first-parent lookup, which is the only path that increments that counter. An object read
+/// the instrumented paths do not route through is not counted.
 ///
 /// The counters are process-global because the cost claim is asserted from an integration test binary,
 /// which links this crate as an ordinary dependency, so `cfg(test)` cannot hide them from the test

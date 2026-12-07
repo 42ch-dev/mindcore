@@ -47,19 +47,21 @@
 //!
 //! ## The diagnostic surface
 //!
-//! Five items report what a store operation cost, and they are supported read-only API rather than
-//! test-only reach: the process-global [`store::reads`] tally — `(document reads, commit reads,
-//! parent-link reads)` since [`store::reads::reset`], instrumented operation attempts rather than a
-//! physical I/O meter — and four per-`GitDocumentStore` counters,
+//! Five items report what the instrumented store paths cost, and they are supported read-only API
+//! rather than test-only reach: the process-global [`store::reads`] tally — `(document reads, commit
+//! reads, parent-link reads)` since [`store::reads::reset`], instrumented operation attempts rather
+//! than a physical I/O meter — and four per-`GitDocumentStore` counters,
 //! [`ancestry_queries`] / [`reset_ancestry_queries`] beside
 //! [`reaches`](store::GitDocumentStore::reaches), and [`blob_reads_for`] / [`reset_blob_reads`]
 //! beside the `DocumentStore::blob` deliveries.
 //!
 //! They are public because the read-cost and receipt contracts are asserted from integration test
 //! binaries, which link this crate as an ordinary dependency, so `cfg(test)` cannot hide them. Each
-//! is a diagnostic only: none performs an authorization check, none is a synchronization primitive
-//! or an input to a decision, and none returns document bytes, tenant identity or caller identity —
-//! only the defined counts since its last reset, under the relaxed-counter caveat it documents.
+//! is a diagnostic only: only the instrumented paths are metered — a read performed by another
+//! route, such as the read-only export view's `head`, leaves these counts untouched — none performs
+//! an authorization check, none is a synchronization primitive or an input to a decision, and none
+//! returns document bytes, tenant identity or caller identity — only the defined counts since its
+//! last reset, under the relaxed-counter caveat it documents.
 //!
 //! [`ancestry_queries`]: store::GitDocumentStore::ancestry_queries
 //! [`reset_ancestry_queries`]: store::GitDocumentStore::reset_ancestry_queries
