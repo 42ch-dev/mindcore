@@ -54,9 +54,11 @@ real normal-budget fault or a fault discovered during release revalidation.
 3. **Validate shape before I/O.** Apply the complete Fact/Memory anchor shape gate
    before resolving a source. A malformed anchor that names an unreadable source must
    keep the named malformed-anchor refusal, not become a storage error. Accept the
-   persisted pre-`document_ref` Fact `quote_span` nesting, including its
-   `section_id: null`, and resolve its document member there when the namespace names
-   none, so an upgrade does not call an already-valid stored anchor malformed.
+   persisted pre-`document_ref` Fact `quote_span` nesting at that gate — including its
+   `section_id: null` — and resolve its document member there when the namespace names
+   none, so an upgrade does not call a stored anchor malformed. Shape validity is not a
+   proof: such an anchor verifies only when the nested document reference, its section
+   and the authorized source proof all resolve, and otherwise fails closed by name.
 4. **Prove the whole claimed range.** A whole-document anchor must cover
    `[0, blob.len())` and match the pinned digest. A correct digest for a proper subrange
    is not a whole-document proof.
@@ -117,9 +119,10 @@ release.revalidate_with(verifier, outcomes)?;
 
 Known limits remain explicit: external/shared source anchors are not
 production-verified. A persisted pre-`document_ref` Fact anchor under the legacy
-`quote_span` nesting is shape-valid and still verifies when it names its document
-there; an anchor that names no document — such a legacy Fact, or a minimal Memory
-`{start, end}` span — resolves to no proof, so the frame refuses it through the
-verification failure by name rather than trusting it. Pre-overflow soft Memory I/O and
-duplicate pinned-source hydration are tracked performance residuals, not correctness
-claims.
+`quote_span` nesting is accepted by the shape gate, but it proves only when the nested
+document reference, a resolvable section and an authorized source proof are all
+present; a `section_id: null` or any other member the typed carrier cannot parse
+leaves it shape-valid and refuses it through the verification failure by name, as does
+an anchor that names no document. A minimal Memory `{start, end}` span likewise
+resolves to no proof. Pre-overflow soft Memory I/O and duplicate pinned-source
+hydration are tracked performance residuals, not correctness claims.
