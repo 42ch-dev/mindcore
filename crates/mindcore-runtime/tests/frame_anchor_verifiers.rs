@@ -1051,21 +1051,12 @@ async fn a_storage_failure_during_memory_resolution_stays_a_storage_error() {
     fixture
         .put_memory_record("rec_whole", &body, fixture.memory_whole_anchor())
         .await;
-    let session = ok(fixture
-        .serve()
-        .await
-        .frame_session_for_authenticated_principal_with_clock(
-            principal(),
-            Arc::new(FixedClock(Utc::now())),
-        )
-        .await);
     // Warm the projection: the catch-up reads the document itself, so with the cursor current the
     // only reader of these bytes is the Memory anchor's own resolution.
-    let warm = fixture
-        .assemble_with(session.clone())
-        .await
-        .expect("the warm assembly reads the document");
+    let (warm, providers) = fixture.assemble_observed(Utc::now()).await;
+    let warm = warm.expect("the warm assembly reads the document");
     assert!(Fixture::memory_item(&warm, "rec_whole"));
+    assert_eq!(providers, 0, "the warm assembly calls no provider");
 
     fixture.corrupt_document_tree();
     // Prove the fault is Memory resolution's: with no Memory record to resolve, the same corrupt
@@ -1074,14 +1065,14 @@ async fn a_storage_failure_during_memory_resolution_stays_a_storage_error() {
         .execute(&fixture.pool)
         .await
         .expect("the Memory record is removed");
-    fixture
-        .assemble_with(session.clone())
-        .await
-        .expect("without a Memory anchor the corrupt document is never read");
+    let (without, providers) = fixture.assemble_observed(Utc::now()).await;
+    without.expect("without a Memory anchor the corrupt document is never read");
+    assert_eq!(providers, 0, "the control assembly calls no provider");
     fixture
         .put_memory_record("rec_whole", &body, fixture.memory_whole_anchor())
         .await;
-    match fixture.assemble_with(session).await {
+    let (result, providers) = fixture.assemble_observed(Utc::now()).await;
+    match result {
         Err(refusal) => {
             assert_eq!(
                 refusal.code,
@@ -1104,6 +1095,7 @@ async fn a_storage_failure_during_memory_resolution_stays_a_storage_error() {
                 "the storage refusal carries no details: {:?}",
                 refusal.details
             );
+            assert_eq!(providers, 0, "the refusal calls no provider");
         }
         Ok(frame) => panic!(
             "an unreadable Memory source must refuse the frame; memory={}",
@@ -1513,7 +1505,7 @@ async fn source_movement_between_admission_and_release_still_refuses() {
         ),
     }
     // The moved version really is the live head: the next assembly resolves anchors against it.
-    let (after, _) = fixture.assemble_observed(Utc::now()).await;
+    let (after, providers) = fixture.assemble_observed(Utc::now()).await;
     match after {
         Err(refusal) => {
             assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
@@ -1522,6 +1514,7 @@ async fn source_movement_between_admission_and_release_still_refuses() {
                 "the anchor now names the previous version: {}",
                 refusal.message
             );
+            assert_eq!(providers, 0, "the post-movement refusal calls no provider");
         }
         Ok(frame) => panic!(
             "a moved source must not verify the version-1 anchor; rules={}",
