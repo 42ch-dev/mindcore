@@ -1131,6 +1131,7 @@ mod tests {
         content: FrameContent,
         rules: RuleSet,
         fact_verifier: Option<SourceVerifier>,
+        memory_verifier: Option<MemoryVerifier>,
         records: Vec<crate::PageVector>,
     }
 
@@ -1149,6 +1150,7 @@ mod tests {
                 },
                 rules: self.rules.clone(),
                 fact_verifier: self.fact_verifier,
+                memory_verifier: self.memory_verifier,
                 records: self.records.clone(),
             }
         }
@@ -1164,6 +1166,12 @@ mod tests {
             self.fact_verifier
                 .as_ref()
                 .map(|verifier| verifier as &dyn FactAnchorVerifier)
+        }
+
+        fn memory_anchor_verifier(&self) -> Option<&dyn MemoryAnchorVerifier> {
+            self.memory_verifier
+                .as_ref()
+                .map(|verifier| verifier as &dyn MemoryAnchorVerifier)
         }
 
         async fn read_rules(&self) -> Result<RuleSet, SpiError> {
@@ -1345,12 +1353,21 @@ mod tests {
         fact_verifier: Option<SourceVerifier>,
         budget: usize,
     ) -> Result<MindFrame, SpiError> {
-        try_assemble_records(rules, fact_verifier, Vec::new(), budget).await
+        try_assemble_records(rules, fact_verifier, None, Vec::new(), budget).await
+    }
+
+    async fn try_assemble_verified_memory(
+        rules: RuleSet,
+        records: Vec<crate::PageVector>,
+        budget: usize,
+    ) -> Result<MindFrame, SpiError> {
+        try_assemble_records(rules, None, Some(MemoryVerifier(true)), records, budget).await
     }
 
     async fn try_assemble_records(
         rules: RuleSet,
         fact_verifier: Option<SourceVerifier>,
+        memory_verifier: Option<MemoryVerifier>,
         records: Vec<crate::PageVector>,
         budget: usize,
     ) -> Result<MindFrame, SpiError> {
@@ -1364,6 +1381,7 @@ mod tests {
                 content: content(),
                 rules,
                 fact_verifier,
+                memory_verifier,
                 records,
             },
         };
@@ -1482,12 +1500,23 @@ mod tests {
         }
     }
 
+    /// A trusted host Memory verifier whose answer is the test's control over verification.
+    #[derive(Clone, Copy)]
+    struct MemoryVerifier(bool);
+
+    impl MemoryAnchorVerifier for MemoryVerifier {
+        fn verify(&self, _: &str, _: &Value, _: &str, _: u64) -> Result<bool, SpiError> {
+            Ok(self.0)
+        }
+    }
+
     /// A snapshot that binds no Memory verifier cannot prove an anchored record: assembly omits it
-    /// from the frame and names it in `unanchored` instead of trusting the anchor.
+    /// from the frame and names it in `unanchored` instead of trusting the anchor. The same record
+    /// packs under a verifier that accepts, so only the absent verifier excludes it.
     #[tokio::test]
     async fn a_memory_record_without_an_admission_verifier_is_named_and_not_packed() {
         let rules = ruleset(Vec::new(), Vec::new());
-        let frame = try_assemble_records(rules, None, vec![anchored_record("rec_one")], 4096)
+        let frame = try_assemble_records(rules, None, None, vec![anchored_record("rec_one")], 4096)
             .await
             .expect("an unprovable Memory anchor excludes, it does not refuse");
         assert!(
@@ -1505,9 +1534,30 @@ mod tests {
             "{:?}",
             frame.completeness_flags.unanchored
         );
+
+        let rules = ruleset(Vec::new(), Vec::new());
+        let frame = try_assemble_verified_memory(rules, vec![anchored_record("rec_one")], 4096)
+            .await
+            .expect("a verifiable Memory anchor assembles");
+        assert!(
+            frame.m2.iter().any(|item| matches!(
+                item,
+                FrameItem::Memory { record_id, .. } if record_id == "rec_one"
+            )),
+            "the same record packs when the admission supplies an accepting verifier"
+        );
+        assert!(
+            !frame
+                .completeness_flags
+                .unanchored
+                .contains(&"rec_one".to_owned()),
+            "{:?}",
+            frame.completeness_flags.unanchored
+        );
     }
 
-    /// One live Memory record carrying a document anchor the fixture's verifier never sees.
+    /// One live Memory record carrying a valid document-backed anchor (the full
+    /// `document_ref`/version/range/digest carrier), so only the absent verifier can exclude it.
     fn anchored_record(record_id: &str) -> crate::PageVector {
         crate::PageVector {
             record: serde_json::from_value(json!({
@@ -1523,7 +1573,14 @@ mod tests {
                     "anchors": [{
                         "schema_version": 1,
                         "source_id": "source",
-                        "extensions": {"mindcore": {"quote_span": {"start": 0, "end": 10}}},
+                        "extensions": {"mindcore": {"quote_span": {
+                            "document_ref": {"collection": "collection", "entry_id": "spec.doc"},
+                            "version": 1,
+                            "section_id": "note",
+                            "byte_start": 0,
+                            "byte_end": 10,
+                            "span_digest": "0".repeat(32),
+                        }}},
                     }],
                     "captured_by": "principal",
                     "captured_at": "2026-01-01T00:00:00Z",
@@ -1558,6 +1615,7 @@ mod tests {
                     unanchored: Vec::new(),
                 },
                 fact_verifier: None,
+                memory_verifier: None,
                 records: Vec::new(),
             },
         };
@@ -1789,6 +1847,7 @@ mod tests {
                     vec![procedure("first", 10, "Do the first thing.")],
                 ),
                 fact_verifier: None,
+                memory_verifier: None,
                 records: Vec::new(),
             },
         };
