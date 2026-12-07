@@ -484,8 +484,8 @@ impl Mind {
     /// version is read back with a matching digest. Then the run continues the work its checkpoints
     /// have not finished; a completed role checkpoint is revalidated, never called again.
     ///
-    /// A run with nothing left to do — every chunk settled, held for a human, or rejected, and no
-    /// uncertain settlement — answers its journal unchanged without binding a provider.
+    /// A run with nothing left to do — every chunk settled, terminally failed, held for a human or
+    /// rejected, and no retryable work — answers its journal unchanged without binding a provider.
     pub async fn resume_ingest(&self, run_id: &str) -> SpokeResult<IngestStatus> {
         let (port, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
@@ -782,8 +782,8 @@ impl Mind {
         if let SpokeResult::Reject(reject) = ingest::begin(pool, key).await {
             return SpokeResult::Reject(reject);
         }
-        // Chunk selection needs the journaled proposal outcomes: a pending chunk is finished only
-        // when none of its held proposals is a retryable uncertain settlement.
+        // Chunk selection needs the journaled proposal outcomes: a pending or failed chunk is
+        // finished only when none of its proposals is retryable.
         let proposals = match ingest::proposals(pool, key).await {
             SpokeResult::Ok(proposals) => proposals,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -806,7 +806,7 @@ impl Mind {
         let mut pending = Vec::new();
         let retryable = retryable_chunks(&proposals);
         for chunk in &run.chunks {
-            if done(&chunk.state, &retryable, &chunk.chunk_id) {
+            if done(chunk, &retryable) {
                 continue;
             }
             let Some(checkpoint) = by_id.get(chunk.chunk_id.as_str()) else {
@@ -863,11 +863,13 @@ impl Mind {
                     }
                 }
                 Err(error) => {
+                    // A provider error is transient, so the chunk is left un-failed: the journal
+                    // keeps the reason, and a resume re-runs the extractor for it.
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
                         pool,
                         key,
                         &chunk.chunk_id,
-                        STATE_FAILED,
+                        STATE_DECLARED,
                         Some(format!("the extractor failed: {error}").as_str()),
                     )
                     .await
@@ -909,7 +911,7 @@ impl Mind {
             .collect();
         let mut pending = Vec::new();
         for chunk in &run.chunks {
-            if done(&chunk.state, &retryable, &chunk.chunk_id) {
+            if done(chunk, &retryable) {
                 continue;
             }
             let Some(checkpoint) = by_id.get(chunk.chunk_id.as_str()) else {
@@ -998,6 +1000,7 @@ impl Mind {
                             claims,
                             extractor_digest,
                             reject.message.as_str(),
+                            false,
                         )
                         .await
                         {
@@ -1020,7 +1023,8 @@ impl Mind {
                 Err(error) => {
                     let detail = format!("the reviewer failed: {error}");
                     if let SpokeResult::Reject(reject) =
-                        record_unreviewed(pool, key, chunk, claims, extractor_digest, &detail).await
+                        record_unreviewed(pool, key, chunk, claims, extractor_digest, &detail, true)
+                            .await
                     {
                         return SpokeResult::Reject(reject);
                     }
@@ -1097,7 +1101,7 @@ impl Mind {
             .collect();
         let retryable = retryable_chunks(&proposals);
         for chunk in &run.chunks {
-            if done(&chunk.state, &retryable, &chunk.chunk_id) {
+            if done(chunk, &retryable) {
                 continue;
             }
             let Some(checkpoint) = by_id.get(chunk.chunk_id.as_str()) else {
@@ -1475,6 +1479,30 @@ impl Mind {
                     SpokeResult::Ok(response) => response,
                     SpokeResult::Reject(reject) if admission_refusal(&reject) => {
                         return SpokeResult::Reject(reject)
+                    }
+                    // A missing candidate and a live admission that hides one answer the same
+                    // `NotFound`; only a row that is gone reports the proposal as failed.
+                    SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::NotFound => {
+                        let recorded = match candidate_recorded(
+                            &authority.pool,
+                            space_id,
+                            &candidate_id,
+                        )
+                        .await
+                        {
+                            SpokeResult::Ok(recorded) => recorded,
+                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                        };
+                        if recorded {
+                            return SpokeResult::Reject(reject);
+                        }
+                        return SpokeResult::Ok(row(
+                            ProposalOutcome::Failed,
+                            Some(format!("the candidate was reclaimed: {}", reject.message)),
+                            false,
+                            Some(candidate_id),
+                            Vec::new(),
+                        ));
                     }
                     SpokeResult::Reject(reject)
                         if reject.code == SpokeRejectCode::OutcomeUncertain =>
@@ -1868,43 +1896,42 @@ fn parse_outcome(outcome: &str) -> SpokeResult<ProposalOutcome> {
     }
 }
 
-/// Whether a chunk has no work left to this pass: settled, or held by a decision a resume may not
-/// retake. A pending chunk whose proposals include a retryable uncertain settlement is still work.
-fn done(state: &str, retryable_chunks: &BTreeSet<&str>, chunk_id: &str) -> bool {
-    match state {
+/// Whether a chunk has no work left to this pass: settled, or ended in a way a resume may not
+/// retake. A pending chunk whose proposals include a retryable uncertain settlement is still work,
+/// and so is a failed chunk whose failure was transient.
+fn done(chunk: &IngestChunk, retryable_chunks: &BTreeSet<&str>) -> bool {
+    match chunk.state.as_str() {
         STATE_COMMITTED | STATE_REJECTED => true,
-        STATE_PENDING => !retryable_chunks.contains(chunk_id),
+        STATE_PENDING | STATE_FAILED => !retryable_chunks.contains(chunk.chunk_id.as_str()),
         _ => false,
     }
 }
 
-/// The chunks holding a retryable uncertain settlement, collected once per pass so a held corpus
-/// costs one pass over the proposals instead of one scan per chunk.
+/// The chunks holding retryable work, collected once per pass so a held corpus costs one pass over
+/// the proposals instead of one scan per chunk: an uncertain settlement and a transient failure
+/// are retried, a human's hold and a deterministic refusal are not.
 fn retryable_chunks(proposals: &[ProposalRow]) -> BTreeSet<&str> {
     proposals
         .iter()
-        .filter(|proposal| proposal.outcome == OUTCOME_PENDING && proposal.retryable)
+        .filter(|proposal| proposal.retryable)
         .map(|proposal| proposal.chunk_id.as_str())
         .collect()
 }
 
-/// Whether a run still has work: any chunk that is not settled or held, or any uncertain
+/// Whether a run still has work: any chunk that is not settled or held, or any retryable
 /// settlement that a resume retries under its original identity.
 fn unfinished(chunks: &[IngestChunk], proposals: &[ProposalRow]) -> bool {
     let retryable = retryable_chunks(proposals);
-    chunks
-        .iter()
-        .any(|chunk| !done(&chunk.state, &retryable, &chunk.chunk_id))
-        || !retryable.is_empty()
+    chunks.iter().any(|chunk| !done(chunk, &retryable)) || !retryable.is_empty()
 }
 
-/// Whether a resumed settlement retries one proposal. A committed or rejected proposal is done and
-/// a policy deferral is a human's decision; an uncertain settlement is retried under its identity.
+/// Whether a resumed settlement retries one proposal. A committed, rejected or deterministic
+/// failure is done, and a policy deferral is a human's decision; an uncertain settlement and a
+/// transient failure are retried under their identity.
 fn retry(proposal: &ProposalRow) -> bool {
     match proposal.outcome.as_str() {
         OUTCOME_COMMITTED | OUTCOME_REJECTED => false,
-        OUTCOME_PENDING => proposal.retryable,
-        _ => true,
+        _ => proposal.retryable,
     }
 }
 
@@ -2174,17 +2201,37 @@ fn recorded_rationale(prior: Option<&ProposalRow>) -> Option<String> {
     }
 }
 
-/// Whether a rejection is the live admission's answer: a revoked or missing grant must refuse the
-/// operation, not be reported as a settlement failure of this proposal.
+/// Whether a rejection is the live admission's own answer: a revoked or missing grant must refuse
+/// the operation, not be reported as a settlement failure of this proposal. A `NotFound` is told
+/// apart by [`candidate_recorded`], because the admission hides a candidate the same way a
+/// reclaimed one answers.
 fn admission_refusal(reject: &SpokeReject) -> bool {
-    matches!(
-        reject.code,
-        SpokeRejectCode::NotAuthorized | SpokeRejectCode::NotFound
+    matches!(reject.code, SpokeRejectCode::NotAuthorized)
+}
+
+/// Whether the candidate row still exists. Only classification depends on it: the review receipt
+/// stays the write authority, and a row that is gone is the reclaimed candidate a resume reports.
+async fn candidate_recorded(
+    pool: &sqlx::SqlitePool,
+    space_id: &str,
+    candidate_id: &str,
+) -> SpokeResult<bool> {
+    let recorded: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT 1 FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
     )
+    .bind(space_id)
+    .bind(candidate_id)
+    .fetch_optional(pool)
+    .await;
+    match recorded {
+        Ok(recorded) => SpokeResult::Ok(recorded.is_some()),
+        Err(_) => internal("the candidate row could not be read"),
+    }
 }
 
 /// Persist one failed proposal per extracted claim when the reviewer produced no usable decision,
-/// so the report accounts for every claim the extractor checkpointed.
+/// so the report accounts for every claim the extractor checkpointed. A provider error is
+/// transient and stays retryable; a refusal of the reply itself is deterministic and terminal.
 async fn record_unreviewed(
     pool: &sqlx::SqlitePool,
     key: RunKey<'_>,
@@ -2192,6 +2239,7 @@ async fn record_unreviewed(
     claims: &[ValidatedClaim],
     extractor_digest: &str,
     detail: &str,
+    retryable: bool,
 ) -> SpokeResult<()> {
     for claim in claims {
         let proposal_id = match proposal_identity(
@@ -2224,7 +2272,7 @@ async fn record_unreviewed(
             reviewer_reason: None,
             outcome: outcome_name(ProposalOutcome::Failed).to_owned(),
             detail: Some(detail.to_owned()),
-            retryable: false,
+            retryable,
             candidate_id: None,
             capture_receipt_id: None,
             review_receipt_id: None,

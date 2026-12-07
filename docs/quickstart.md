@@ -36,9 +36,10 @@ cargo run --locked -p mindcore-runtime --example mind_facade
 It prints the recalled record and the derived `MindState`, and its source
 ([`crates/mindcore-runtime/examples/mind_facade.rs`](../crates/mindcore-runtime/examples/mind_facade.rs))
 is a complete, runnable version of the same record story. It opens the bare store with `Mind::open`,
-which is enough for steps 1–6; the authenticated handle in step 2 is what the source import in
-step 8 needs. Step 7 needs a provider the example does not construct; the rest of this page walks
-through every step.
+which is enough for the story it tells; the page's steps 1–2 build the tenant authority store and
+the authenticated, repositories-bound handle that every later step — the source import and
+production runs in step 8 included — reuses. Step 7 needs a provider the example does not
+construct; the rest of this page walks through every step.
 
 ## Add the dependency
 
@@ -344,59 +345,16 @@ live `recall` grant, and an unsettled intent anywhere in the Mind withholds the 
 
 ## 8. Import sources, produce a Mind and resume an interrupted run
 
-Source import and the run journal need the **authenticated composition**, not the bare handle steps
-1–7 opened: a bare handle answers `NOT_AUTHORIZED` before it interprets the request. The host
-activates its tenant, points the store at that tenant's authority database and opens the Mind
-against the tenant's document store — the order below is the one
-[`crates/mindcore-consumer-tests/tests/source_ingest.rs`](../crates/mindcore-consumer-tests/tests/source_ingest.rs)
-runs as a test:
+Source import and the run journal need the **authenticated composition** steps 1–2 opened, not a
+bare `Mind::open` handle: a bare handle answers `NOT_AUTHORIZED` before it interprets the request.
+That handle already points at the tenant's authority database and binds the tenant's document
+store, so this step reuses it — give it a journal publisher if step 2 has not, and add the host's
+role collaborators below. The consumer test
+([`crates/mindcore-consumer-tests/tests/source_ingest.rs`](../crates/mindcore-consumer-tests/tests/source_ingest.rs))
+runs the same composition end to end.
 
-```rust
-use std::sync::Arc;
-use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{
-    activation, authority_database, CallerId, Mind, MindStore, Principal, TenantAuthorities,
-    TenantRepos,
-};
-
-// The authority cache, the tenant's document store, the activation seed the document gate
-// requires, then the store and the handle bound to that composition.
-let authorities = Arc::new(ok(TenantAuthorities::open("tenants".into()).await, "authorities"));
-let tenant = ok(authorities.for_tenant("acme").await, "tenant");
-let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
-ok(repos.for_tenant("acme").await, "documents");
-ok(activation::activate(&tenant.pool).await, "activate");
-let store = MindStore::open(&authority_database(&tenant))
-    .await
-    .expect("the tenant authority store");
-// Create the Mind in this store: step 1's `mind.db` id and its grant do not exist here, and the
-// registry read behind the authenticated open runs against this authority store.
-let created = ok(
-    minds::create(
-        &store,
-        &CreateMind {
-            mind_id: None,
-            display_name: Some("Wren".to_owned()),
-            owner: CallerId::new("caller_wren"),
-        },
-    )
-    .await,
-    "create",
-);
-let principal: Principal = serde_json::from_value(serde_json::json!({
-    "principal_id": "caller_wren",
-    "extensions": {"mindcore": {"tenant": "acme"}},
-}))
-.expect("the host principal");
-let mind = ok(
-    Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await,
-    "open authenticated",
-);
-```
-
-That handle replaces the step 2 one for this section; give it a journal publisher the same way if
-it also reviews candidates. The import is create-only: a batch writes new ids, and
-`correction_round` changes the request identity rather than overwriting an occupied id.
+The import is create-only: a batch writes new ids, and `correction_round` changes the request
+identity rather than overwriting an occupied id.
 
 ```rust
 use mindcore_runtime::ingest::{
@@ -435,7 +393,8 @@ chosen by the `PolicyDescriptor` — and supply them with `with_ingest_providers
 ```rust
 // `providers` is the host's `IngestProviders`; its trait types are re-exported by
 // `mindcore-runtime`. A handle without them refuses a run that still has work before any model
-// call, and leaves the journaled run as it was.
+// call: a fresh start leaves the run it just journaled `declared` and unadvanced, and a resume
+// leaves the run exactly as it was.
 let mind = mind.with_ingest_providers(providers);
 ```
 

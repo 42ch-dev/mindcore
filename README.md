@@ -231,8 +231,9 @@ revised claims settle through the existing capture and review boundaries. The pe
 accounts for every proposal — committed record ids, the reviewer's decision and stated reason, or
 the rejected, pending or failed detail. A run is `completed` only when every chunk and proposal is
 terminal; mixed or unresolved work reports `partial` or `failed`. A handle with no bound providers,
-a rebound descriptor or an unsupported methodology refuses before the first model call, leaving the
-journaled run as it was.
+a rebound descriptor or an unsupported methodology refuses before the first model call: a fresh
+start leaves the run it just journaled `declared` and unadvanced, and a resume leaves its run
+exactly as it was.
 
 After reopen, `resume_ingest` continues the same run: completed extractor and reviewer checkpoints
 are revalidated rather than called again, and an uncertain settlement reuses its stable receipt
