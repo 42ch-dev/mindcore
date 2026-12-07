@@ -26,6 +26,7 @@ mod frame;
 pub mod frame_tool;
 mod history_dedup;
 
+pub mod ingest;
 pub mod journal;
 pub mod mind;
 pub mod minds;
@@ -386,16 +387,20 @@ fn knowledge_port(
     routed: &Arc<RoutedKnowledgeStore>,
 ) -> Arc<MindKnowledgePort> {
     let routed_store: Arc<dyn ScopedKnowledgeBoundary> = routed.clone();
-    Arc::new(MindKnowledgePort::new(
+    let split = Arc::new(SplitKnowledgePort::new(
         Arc::clone(tenants),
+        routed_store,
         Arc::clone(repos),
-        Arc::new(SplitKnowledgePort::new(
+    ));
+    Arc::new(
+        MindKnowledgePort::new(
             Arc::clone(tenants),
-            routed_store,
             Arc::clone(repos),
-        )),
-        routed.clone(),
-    ))
+            split.clone(),
+            routed.clone(),
+        )
+        .with_split(split),
+    )
 }
 
 fn scoped_knowledge(

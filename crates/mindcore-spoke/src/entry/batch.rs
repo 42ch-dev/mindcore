@@ -1256,7 +1256,7 @@ pub async fn documents(
     // The gate's identity covers the declared dependencies too: the same targets under a
     // different fence are a different write and must conflict instead of answering the old
     // receipt.
-    let request_digest = match document_request_digest(identity, &declared, dependencies) {
+    let request_digest = match document_request_digest(identity, items, dependencies) {
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -1398,26 +1398,31 @@ pub async fn documents(
 
 /// The gate request digest of one document batch: the declared list plus the declared
 /// dependencies, so a changed fence is a different write under the same identity.
-fn document_request_digest(
+///
+/// Public because a caller that runs the batch through [`documents`] must name the same operation
+/// digest its receipt was written under; it computes nothing the gate does not already compute.
+pub fn document_request_digest(
     identity: &BatchIdentity,
-    declared: &[DeclaredItem],
+    items: &[DocumentItem<'_>],
     dependencies: Option<&Value>,
 ) -> SpokeResult<String> {
-    let items: Vec<Value> = declared
-        .iter()
-        .map(|item| {
-            json!({
-                "position": item.position,
-                "item_id": item.item_id,
-                "digest": if item.skip.is_some() { None } else { Some(item.item_digest.clone()) },
-                "skip": item.skip,
-            })
-        })
-        .collect();
+    let mut declared = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        let item_digest = match document_digest(item) {
+            SpokeResult::Ok(item_digest) => item_digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        declared.push(json!({
+            "position": position,
+            "item_id": item.item_id,
+            "digest": item_digest,
+            "skip": Value::Null,
+        }));
+    }
     digest(&json!({
         "family": identity.family,
         "correction_round": identity.correction_round,
-        "items": items,
+        "items": declared,
         "dependencies": dependencies,
     }))
 }
@@ -1623,7 +1628,7 @@ pub async fn documents_fallback(
     };
     // The declaration is bound before the first item: a reused identity under another list or
     // fence is a conflict that writes nothing, never a second batch that happens to overlap.
-    let request_digest = match document_request_digest(identity, &declared, dependencies) {
+    let request_digest = match document_request_digest(identity, items, dependencies) {
         SpokeResult::Ok(request_digest) => request_digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
