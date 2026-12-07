@@ -6,12 +6,19 @@ use std::sync::Arc;
 use mindcore_base::ids::SpaceId;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet, SectionKey};
+use mindcore_spi::knowledge::{
+    AdmittedReadBinding, DocumentVersion, KnowledgeError, ReadScope, ReadTarget,
+};
 use mindcore_spi::retrieval::{is_reserved_kind, HARD_RULE_KINDS};
 use mindcore_spi::DocumentStore;
 use mindcore_spi::{Suppression, VisibleSet};
+use mindcore_spoke::carrier::SourceAnchorCarrier;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
-use mindcore_spoke::{admitted_mind_at, authorize_knowledge_at, MindKnowledgePort};
+use mindcore_spoke::{
+    admitted_mind_at, authorize_knowledge_at, MindKnowledgePort, ProjectionReadBinding,
+    SqliteReadAdmission,
+};
 use mindcore_sqlite::{principal_tenant, retrieval::SqliteRetrieval, TenantDb};
 use spoke_operations::{
     filter_knowledge_entries_by_scope, SpokeReject, SpokeRejectCode, SpokeResult,
@@ -406,6 +413,45 @@ struct AdmittedFrame<'a> {
     decision: FrameAdmissionDecision,
     content: mindcore_spi::frame::FrameContent,
     mind: String,
+    facts: AdmittedFactVerifier,
+}
+
+/// The per-admission Fact verification results the synchronous verifier reads. The cache is
+/// filled by this admission's own [`AdmittedFrame::read_rules`], never by the shared
+/// `FrameComposition`; a Fact this admission did not resolve is a cache miss and refuses.
+struct AdmittedFactVerifier {
+    collection: String,
+    resolved: std::sync::Mutex<BTreeMap<String, bool>>,
+}
+
+impl AdmittedFactVerifier {
+    fn new(collection: String) -> Self {
+        Self {
+            collection,
+            resolved: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn record(&self, entry_id: &str, verified: bool) {
+        let mut resolved = self
+            .resolved
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        resolved.insert(entry_id.to_owned(), verified);
+    }
+}
+
+impl mindcore_spi::frame::FactAnchorVerifier for AdmittedFactVerifier {
+    fn verify(&self, fact: &mindcore_spi::frame::RuleFact) -> Result<bool, mindcore_spi::SpiError> {
+        if fact.collection != self.collection {
+            return Ok(false);
+        }
+        let resolved = self
+            .resolved
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Ok(resolved.get(&fact.entry_id).copied().unwrap_or(false))
+    }
 }
 
 #[async_trait::async_trait]
@@ -565,11 +611,13 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             unanchored: decision.unanchored_facts.clone(),
             read_set,
         };
+        let facts = AdmittedFactVerifier::new(content.collection.clone());
         Ok(Box::new(AdmittedFrame {
             session: self,
             decision,
             content,
             mind: mind_id.to_owned(),
+            facts,
         }))
     }
 }
@@ -578,6 +626,10 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
 impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
     fn content(&self) -> &mindcore_spi::frame::FrameContent {
         &self.content
+    }
+
+    fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
+        Some(&self.facts)
     }
 
     async fn document_heads(&self) -> Result<Vec<(String, String)>, mindcore_spi::SpiError> {
@@ -601,7 +653,7 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
     }
 
     async fn read_rules(&self) -> Result<RuleSet, mindcore_spi::SpiError> {
-        match RuleReader::read_rules(
+        let rules = match RuleReader::read_rules(
             self.session,
             self.session.documents(),
             &self.decision.collection,
@@ -610,9 +662,11 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         )
         .await
         {
-            SpokeResult::Ok(rules) => Ok(rules),
-            SpokeResult::Reject(reject) => Err(mindcore_spi::SpiError::Settlement(reject)),
-        }
+            SpokeResult::Ok(rules) => rules,
+            SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
+        };
+        self.resolve_fact_anchors(&rules.facts).await?;
+        Ok(rules)
     }
 
     async fn search(
@@ -714,6 +768,102 @@ fn moved_frame() -> mindcore_spi::SpiError {
     })
 }
 
+impl AdmittedFrame<'_> {
+    /// Resolve every shape-valid Fact anchor of this admission against its source bytes, recording
+    /// each result on the per-admission cache the synchronous verifier reads. A source outside the
+    /// admitted read set, a stale version, a missing section, a span outside the source or a digest
+    /// mismatch records `false`, so assembly refuses with the named failure; a storage failure
+    /// propagates as the fixed text and never carries a source or Fact byte.
+    async fn resolve_fact_anchors(
+        &self,
+        facts: &[mindcore_spi::frame::RuleFact],
+    ) -> Result<(), mindcore_spi::SpiError> {
+        let admission = SqliteReadAdmission::new(
+            self.session.authority.pool.clone(),
+            self.session.principal.principal_id.as_str().to_owned(),
+        );
+        let documents: Arc<dyn DocumentStore> = self.session.documents.clone();
+        let binding = ProjectionReadBinding::new(self.session.authority.pool.clone(), documents);
+        let reader = AdmittedReadBinding {
+            binding: &binding,
+            admission: &admission,
+        };
+        let scope = ReadScope {
+            mind: self.mind.clone(),
+            collection: self.content.collection.clone(),
+        };
+        for fact in facts {
+            let anchor = fact
+                .source_anchor
+                .as_ref()
+                .and_then(|anchor| anchor.pointer("/extensions/mindcore"))
+                .and_then(SourceAnchorCarrier::from_value);
+            let Some(anchor) = anchor else {
+                // A shape-invalid anchor is refused by the SPI's own shape check before the
+                // verifier is asked; nothing is cached for it.
+                continue;
+            };
+            let admitted = self
+                .content
+                .read_set
+                .iter()
+                .any(|(collection, entry, version)| {
+                    *collection == anchor.document.collection
+                        && *entry == anchor.document.entry_id
+                        && *version == anchor.version
+                });
+            if !admitted {
+                self.facts.record(&fact.entry_id, false);
+                continue;
+            }
+            let verified = if anchor.section_id.is_empty() {
+                let version = DocumentVersion {
+                    document: anchor.document.clone(),
+                    version: anchor.version,
+                };
+                if reader
+                    .admission
+                    .admit(&scope, ReadTarget::Version(&version))
+                    .await
+                    .is_err()
+                {
+                    false
+                } else {
+                    match self.session.documents.blob(&version).await {
+                        Ok(bytes) => whole_document_span_verifies(&bytes, &anchor),
+                        Err(KnowledgeError::ProviderFailed(_)) => return Err(frame_spi_error()),
+                        Err(_) => false,
+                    }
+                }
+            } else {
+                match reader.hydrate(Some(&scope), &anchor.handle()).await {
+                    Ok(_) => true,
+                    Err(KnowledgeError::ProviderFailed(_)) => return Err(frame_spi_error()),
+                    Err(_) => false,
+                }
+            };
+            self.facts.record(&fact.entry_id, verified);
+        }
+        Ok(())
+    }
+}
+
+/// A whole-document anchor names no section, so its byte range and digest are checked against the
+/// document's own bytes at the pinned version: the range must exist, and its bytes must hash to
+/// the first 32 lowercase hex characters of the anchor's `span_digest`.
+fn whole_document_span_verifies(bytes: &[u8], anchor: &SourceAnchorCarrier) -> bool {
+    let (Ok(start), Ok(end)) = (
+        usize::try_from(anchor.byte_start),
+        usize::try_from(anchor.byte_end),
+    ) else {
+        return false;
+    };
+    let Some(span) = bytes.get(start..end) else {
+        return false;
+    };
+    blake3::hash(span).to_hex()[..32] == anchor.span_digest
+}
+
 /// The admitted layered read set of one frame collection, from the served admission port: the
 /// disclosed documents at their projected heads, ordered by `(collection, entry_id)`. Admission
 /// derives it, and the release checkpoint derives it again.
@@ -785,6 +935,7 @@ fn admission_probe() -> Option<AdmissionProbe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mindcore_spi::frame::FactAnchorVerifier;
     use mindcore_spi::knowledge::{DocumentRef, StageRequest};
     use mindcore_spi::{RetrievalChannel, RetrievalInput, VisibleSet};
     use mindcore_sqlite::projection::{
@@ -1591,5 +1742,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A Fact the admission never resolved is a cache miss, not a default allow: the synchronous
+    /// verifier refuses it, and a Fact from another collection refuses even when cached.
+    #[test]
+    fn a_fact_outside_the_resolved_cache_refuses() {
+        let verifier = AdmittedFactVerifier::new("mind:spc_wren".into());
+        let fact = mindcore_spi::frame::RuleFact {
+            collection: "mind:spc_wren".into(),
+            entry_id: "spec.fact".into(),
+            source_anchor: None,
+            payload: serde_json::json!({ "entry_type": "rule" }),
+        };
+        assert!(
+            !verifier.verify(&fact).unwrap(),
+            "an unresolved Fact refuses"
+        );
+        verifier.record("spec.fact", true);
+        assert!(verifier.verify(&fact).unwrap());
+        let mut foreign = fact.clone();
+        foreign.collection = "mind:spc_ash".into();
+        assert!(
+            !verifier.verify(&foreign).unwrap(),
+            "another collection's Fact never answers true"
+        );
     }
 }

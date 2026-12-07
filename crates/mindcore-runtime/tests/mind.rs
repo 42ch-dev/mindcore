@@ -3867,10 +3867,12 @@ mod frame_refusal {
                     .await
                     .unwrap();
                 assert!(verified.m1.iter().any(|rule| rule.entry_id == id));
+                // The production snapshot now binds its own verifier, so a Fact this test's
+                // synthetic session cannot prove refuses by name instead of by a missing port.
                 assert!(matches!(
                     absent.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
-                    Err(SpiError::Settlement(reject)) if reject.code == spoke_operations::SpokeRejectCode::CapabilityPortMissing
-                        && reject.message.contains("UNANCHORED_HARD_RULE")
+                    Err(SpiError::InvalidInput(message)) if message.contains("UNANCHORED_HARD_RULE")
+                        && message.contains(id)
                 ));
             } else if id == "unavailable-source" {
                 assert!(matches!(

@@ -1,0 +1,433 @@
+//! Production Fact verification in the admitted frame: a Fact whose anchor names bytes of an
+//! admitted document assembles, and every anchor that cannot be proven against the admitted read
+//! set refuses the frame with the existing named failure. The assembly path calls no provider.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+use mindcore_base::boundary::CallerId;
+use mindcore_knowledge::CanonicalCompiler;
+use mindcore_runtime::{Mind, MindProviders};
+use mindcore_spi::frame::{FrameAdmission, FrameDeps, FrameRequest, RuleReader, RuleSet};
+use mindcore_spi::knowledge::memory::MemoryDocumentStore;
+use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
+use mindcore_spi::{
+    Embedder, EmbeddingIdentity, Reasoner, RetrievalChannel, RetrievalInput, RetrievalResponse,
+    RuleHead, RuleVersionFence, SpiError, StructuredReasonRequest, VisibleSet,
+};
+use mindcore_sqlite::{MindStore, TenantAuthorities};
+use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+use spoke_schemas::{KnowledgeEntry, Principal};
+
+const TENANT: &str = "acme";
+const MIND: &str = "spc_wren";
+const OWNER: &str = "p_wren";
+const SOURCE: &str = "spec.rules";
+
+/// The fixture document: one note section the Fact anchors name.
+const DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Note {#note kind=note}\n\nKeep this.\n";
+
+fn principal() -> Principal {
+    serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": { "mindcore": { "tenant": TENANT } }
+    }))
+    .expect("the test principal")
+}
+
+fn ok<T>(result: SpokeResult<T>) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
+    }
+}
+
+/// One tenant authority, one Mind and its published, projected source document.
+struct Fixture {
+    _dir: TempDir,
+    store: MindStore,
+    repos: Arc<mindcore_spoke::entry::TenantRepos>,
+    collection: String,
+    pool: sqlx::SqlitePool,
+}
+
+impl Fixture {
+    async fn open() -> Self {
+        let dir = TempDir::new().expect("a temporary root");
+        let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
+        let authority = ok(authorities.for_tenant(TENANT).await);
+        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+            .await
+            .expect("the tenant's migrated store");
+        let mut tx = store.pool().begin().await.expect("begin the Mind");
+        ok(mindcore_sqlite::minds::create(
+            &mut tx,
+            &mindcore_sqlite::minds::CreateMind {
+                mind_id: Some(mindcore_base::ids::MindId::new(MIND)),
+                display_name: None,
+                owner: CallerId::new(OWNER),
+            },
+        )
+        .await);
+        tx.commit().await.expect("commit the Mind");
+        let mut tx = store.pool().begin().await.expect("begin the subject");
+        ok(mindcore_spoke::MemoryAdapter::new(false)
+            .ensure_subject(
+                &mut tx,
+                &principal(),
+                json!({ "space_id": MIND, "subject_id": "subj_wren" }),
+            )
+            .await);
+        tx.commit().await.expect("commit the subject");
+        let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
+            &authorities,
+        )));
+        let documents = ok(repos.for_tenant(TENANT).await);
+        let collection =
+            mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(MIND));
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: SOURCE.into(),
+        };
+        let attempt = documents.begin_attempt().await.expect("an attempt");
+        let staged = documents
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.rules.md",
+                bytes: DOCUMENT,
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged document");
+        documents.publish(&attempt, &staged).await.expect("a head");
+        // The document's own disclosure record: the frame's layered read set names it.
+        let mut tx = store
+            .pool()
+            .begin()
+            .await
+            .expect("begin the disclosure row");
+        ok(mindcore_sqlite::write_entry(
+            &mut tx,
+            &collection,
+            KnowledgeEntry {
+                adoption_anchor: None,
+                body: KnowledgeEntryBody::default(),
+                canonical_name: KnowledgeEntryCanonicalName::try_from(SOURCE.to_owned())
+                    .expect("a canonical name"),
+                created_at: None,
+                disclosure: None,
+                entry_id: SOURCE.to_owned(),
+                entry_type: "spec".to_owned(),
+                extensions: Default::default(),
+                modules: Default::default(),
+                owner: None,
+                revision: None,
+                schema_version: std::num::NonZeroU64::new(1).expect("a non-zero schema"),
+                source_anchor: None,
+                status: "confirmed".to_owned(),
+                updated_at: None,
+            },
+            None,
+        )
+        .await);
+        tx.commit().await.expect("commit the disclosure row");
+        let pool = store.pool();
+        Self {
+            _dir: dir,
+            store,
+            repos,
+            collection,
+            pool,
+        }
+    }
+
+    /// The `note` section's pinned span and digest, as the compiler the projection uses reads them.
+    fn note_handle(&self) -> (u64, u64, String) {
+        let compilation = CanonicalCompiler
+            .compile(DOCUMENT)
+            .expect("the fixture compiles");
+        let section = compilation
+            .sections
+            .iter()
+            .find(|section| section.id == "note")
+            .expect("the fixture's note section");
+        (
+            section.span.start as u64,
+            section.span.end as u64,
+            section.span_digest.clone(),
+        )
+    }
+
+    /// Insert one live rule Fact carrying `anchor`, built on the Mind's own carrier payload.
+    async fn put_fact(&self, entry_id: &str, anchor: Value) {
+        let template: String = sqlx::query_scalar(
+            "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = 'ke_carrier'",
+        )
+        .bind(&self.collection)
+        .fetch_one(&self.pool)
+        .await
+        .expect("the carrier payload");
+        let mut payload: Value =
+            serde_json::from_str(&template).expect("the carrier payload is JSON");
+        payload["entry_id"] = json!(entry_id);
+        payload["entry_type"] = json!("rule");
+        payload["source_anchor"] = anchor;
+        sqlx::query(
+            "INSERT INTO knowledge_entries \
+             (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES (?, ?, 1, ?, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')",
+        )
+        .bind(&self.collection)
+        .bind(entry_id)
+        .bind(payload.to_string())
+        .execute(&self.pool)
+        .await
+        .expect("the Fact row");
+    }
+
+    async fn drop_fact(&self, entry_id: &str) {
+        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
+            .bind(&self.collection)
+            .bind(entry_id)
+            .execute(&self.pool)
+            .await
+            .expect("the Fact row is removed");
+    }
+
+    fn anchor(&self, section: &str, start: u64, end: u64, digest: &str) -> Value {
+        json!({
+            "schema_version": 1,
+            "source_id": format!("docs/{SOURCE}"),
+            "extensions": { "mindcore": {
+                "document_ref": { "collection": self.collection, "entry_id": SOURCE },
+                "version": 1,
+                "section_id": section,
+                "byte_start": start,
+                "byte_end": end,
+                "span_digest": digest,
+            }}
+        })
+    }
+
+    async fn assemble(&self) -> Result<(mindcore_spi::MindFrame, usize), SpokeReject> {
+        let now = Utc::now();
+        let providers = Arc::new(ProviderCounter::default());
+        let handle = ok(Mind::open_authenticated_with_clock(
+            &self.store,
+            principal(),
+            MIND,
+            &self.repos,
+            Arc::new(FixedClock(now)),
+        )
+        .await)
+        .with_providers(MindProviders {
+            embedder: Some(providers.clone()),
+            reasoner: Some(providers.clone()),
+            ..MindProviders::default()
+        });
+        let admission = FrameAdmission::default();
+        let documents = MemoryDocumentStore::default();
+        let deps = FrameDeps {
+            retrieval: &Unreachable,
+            rule_reader: &Unreachable,
+            admission: &admission,
+            freshness: &Unreachable,
+            documents: &documents,
+        };
+        let request = FrameRequest {
+            mind_id: MIND,
+            memory: serde_json::from_value(json!({
+                "space_id": MIND,
+                "subject_id": "subj_wren",
+                "selection": { "mode": "subject_all" },
+                "budget": { "max_items": 10 }
+            }))
+            .expect("the recall request"),
+            counterparty_id: "other",
+            scene_ctx: "scene",
+            collection: &self.collection,
+            retrieval: RetrievalInput {
+                text: "frame".into(),
+                query: None,
+                k: 10,
+                per_document_cap: 10,
+                visible: VisibleSet::new(),
+            },
+            budget: 1000,
+            min_reserve: 0,
+            tokenizer: str::len,
+            host_ext: Default::default(),
+            watermark: None,
+        };
+        let frame = handle.assemble_mind_frame(&request, &deps, now, None).await;
+        match frame {
+            SpokeResult::Ok(frame) => Ok((frame, providers.count())),
+            SpokeResult::Reject(reject) => Err(reject),
+        }
+    }
+}
+
+struct FixedClock(DateTime<Utc>);
+
+impl mindcore_spi::frame::FrameClock for FixedClock {
+    fn now(&self) -> DateTime<Utc> {
+        self.0
+    }
+}
+
+#[derive(Default)]
+struct ProviderCounter(AtomicUsize);
+
+impl ProviderCounter {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Embedder for ProviderCounter {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        None
+    }
+    async fn embed_batch(&self, _: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(SpiError::EmbeddingsUnavailable)
+    }
+}
+
+#[async_trait]
+impl Reasoner for ProviderCounter {
+    async fn reason_structured(&self, _: StructuredReasonRequest<'_>) -> Result<Value, SpiError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(SpiError::ReasonerUnavailable)
+    }
+}
+
+/// The assembly never reaches a session-less dependency: the production snapshot answers first.
+struct Unreachable;
+
+#[async_trait]
+impl RetrievalChannel for Unreachable {
+    async fn search(&self, _: &str, _: &RetrievalInput) -> SpokeResult<RetrievalResponse> {
+        panic!("a frame assembly reads its admitted snapshot only")
+    }
+}
+
+#[async_trait]
+impl RuleReader for Unreachable {
+    async fn read_rules(
+        &self,
+        _: &dyn DocumentStore,
+        _: &str,
+        _: &FrameAdmission,
+        _: &dyn RuleVersionFence,
+    ) -> SpokeResult<RuleSet> {
+        panic!("a frame assembly reads its admitted snapshot only")
+    }
+}
+
+#[async_trait]
+impl RuleVersionFence for Unreachable {
+    async fn head(&self, _: &str, _: &str) -> SpokeResult<Option<RuleHead>> {
+        panic!("a frame assembly reads its admitted snapshot only")
+    }
+}
+
+/// AC: a section-backed Fact anchor whose document and version are in the admitted read set
+/// assembles, and the assembly calls no provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_section_backed_fact_anchored_to_its_source_assembles() {
+    let fixture = Fixture::open().await;
+    let (start, end, digest) = fixture.note_handle();
+    fixture
+        .put_fact("spec.fact", fixture.anchor("note", start, end, &digest))
+        .await;
+    let (frame, providers) = fixture
+        .assemble()
+        .await
+        .expect("the anchored Fact assembles");
+    assert!(
+        frame.m1.iter().any(|rule| rule.entry_id == "spec.fact"),
+        "the verified Fact is in the hard part"
+    );
+    assert_eq!(providers, 0, "the assembly calls no provider");
+}
+
+/// AC: a whole-document anchor (empty `section_id`) verifies against the document's own bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_document_fact_anchor_assembles() {
+    let fixture = Fixture::open().await;
+    let digest = blake3::hash(DOCUMENT).to_hex()[..32].to_owned();
+    fixture
+        .put_fact(
+            "spec.fact",
+            fixture.anchor("", 0, DOCUMENT.len() as u64, &digest),
+        )
+        .await;
+    let (frame, providers) = fixture
+        .assemble()
+        .await
+        .expect("the anchored Fact assembles");
+    assert!(frame.m1.iter().any(|rule| rule.entry_id == "spec.fact"));
+    assert_eq!(providers, 0, "the assembly calls no provider");
+}
+
+/// AC: every anchor that cannot be proven against the admitted read set refuses the frame with the
+/// existing named failure, and never with a source byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unprovable_fact_anchor_refuses_bodylessly() {
+    let fixture = Fixture::open().await;
+    let (start, end, digest) = fixture.note_handle();
+    let whole = blake3::hash(DOCUMENT).to_hex()[..32].to_owned();
+    let mut cross_collection = fixture.anchor("note", start, end, &digest);
+    cross_collection["extensions"]["mindcore"]["document_ref"]["collection"] =
+        json!("mind:spc_elsewhere");
+    let mut stale = fixture.anchor("note", start, end, &digest);
+    stale["extensions"]["mindcore"]["version"] = json!(9);
+    let mut unknown_source = fixture.anchor("note", start, end, &digest);
+    unknown_source["extensions"]["mindcore"]["document_ref"]["entry_id"] = json!("spec.absent");
+    let cases = [
+        ("cross-collection", cross_collection),
+        ("stale-revision", stale),
+        ("unknown-source", unknown_source),
+        (
+            "wrong-section",
+            fixture.anchor("absent", start, end, &digest),
+        ),
+        ("bad-span", fixture.anchor("note", 0, 1_000_000, &digest)),
+        (
+            "bad-digest",
+            fixture.anchor("note", start, end, &"0".repeat(32)),
+        ),
+        (
+            "whole-bad-digest",
+            fixture.anchor("", 0, DOCUMENT.len() as u64, &"0".repeat(32)),
+        ),
+        ("whole-bad-span", fixture.anchor("", 0, 1_000_000, &whole)),
+    ];
+    for (case, anchor) in cases {
+        fixture.put_fact("spec.fact", anchor).await;
+        match fixture.assemble().await {
+            Err(refusal) => {
+                assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{case}");
+                assert!(
+                    refusal.message.contains("UNANCHORED_HARD_RULE")
+                        && refusal.message.contains("spec.fact"),
+                    "{case}: the named failure: {}",
+                    refusal.message
+                );
+            }
+            Ok((_, providers)) => {
+                panic!("{case}: an unprovable anchor must refuse the frame; providers={providers}")
+            }
+        }
+        fixture.drop_fact("spec.fact").await;
+    }
+}
