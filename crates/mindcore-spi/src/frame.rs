@@ -369,8 +369,7 @@ impl FrameClock for SystemFrameClock {
 
 /// The storage-independent capabilities bound to one authenticated principal.
 ///
-/// A session holder cannot obtain a document store, its write operations, a source verifier or a
-/// shared provider handle:
+/// A session holder cannot obtain a document store or its write operations:
 ///
 /// ```compile_fail
 /// use mindcore_spi::frame::FrameSession;
@@ -399,14 +398,6 @@ impl FrameClock for SystemFrameClock {
 /// ```compile_fail
 /// use mindcore_spi::frame::FrameSession;
 /// fn access(session: &dyn FrameSession) { session.freshness(); }
-/// ```
-/// ```compile_fail
-/// use mindcore_spi::frame::FrameSession;
-/// fn access(session: &dyn FrameSession) { session.fact_anchor_verifier(); }
-/// ```
-/// ```compile_fail
-/// use mindcore_spi::frame::FrameSession;
-/// fn access(session: &dyn FrameSession) { session.memory_anchor_verifier(); }
 /// ```
 #[async_trait]
 pub trait FrameSession: Send + Sync {
