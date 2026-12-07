@@ -121,8 +121,9 @@ Known limits remain explicit: external/shared source anchors are not
 production-verified. A persisted pre-`document_ref` Fact anchor under the legacy
 `quote_span` nesting is accepted by the shape gate, but it proves only when the nested
 document reference, a resolvable section and an authorized source proof are all
-present; a `section_id: null` or any other member the typed carrier cannot parse
-leaves it shape-valid and refuses it through the verification failure by name, as does
-an anchor that names no document. A minimal Memory `{start, end}` span likewise
-resolves to no proof. Pre-overflow soft Memory I/O and duplicate pinned-source
-hydration are tracked performance residuals, not correctness claims.
+present; among anchors that pass that gate, a `section_id: null` or another member
+the typed carrier cannot parse stays shape-valid and is refused through the
+verification failure by name, as is one that names no document. A minimal Memory
+`{start, end}` span likewise resolves to no proof. Pre-overflow soft Memory I/O and
+duplicate pinned-source hydration are tracked performance residuals, not correctness
+claims.
