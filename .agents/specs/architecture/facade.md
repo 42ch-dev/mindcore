@@ -48,8 +48,8 @@ with the binding's and the workflow's own refusals.
 | `import_documents(&DocumentImport)` | `entry::batch::documents` — the existing document gate — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
 | `read_document(entry_id, version)` | `MindHistoryReads::history_scoped` on the row's collection — its admission transaction, then the document store's own `log` and `blob` reads — then the envelope is verified and decoded | an admission transaction, committed; then the store's Git reads, no SQLite transaction | scoped `knowledge_read`, re-admitted per read |
 | `start_ingest(&StartIngest)` | `write_receipt` on the import's request, `read_document` per pinned source with a digest check, then `ingest::start` journaling the run and its chunks | the receipt and each pinned source are read outside it; the run and its chunks are written in one `BEGIN IMMEDIATE` | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
-| `ingest_status(run_id)` | `ingest::status` — `read_run` selecting this requester's run row, then its chunks, on one pooled connection | no explicit transaction and nothing rolled back: two plain reads on that connection | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
-| `resume_ingest(run_id)` | `ingest::status`, then the manifest's `write_receipt` re-read; writes nothing | no explicit transaction and nothing rolled back: the journal's rows and then the receipt are separate reads | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
+| `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks on one pooled connection | an admission transaction, committed by `batch_context`; then two plain reads on that connection, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
+| `resume_ingest(run_id)` | `ingest_authority`, the same `ingest::status` journal read, then the manifest's `write_receipt` re-read, which authorizes again on its own transaction before it looks the intent up; writes no document, chunk or journal row | an admission transaction, committed; the journal's two reads with no explicit transaction and nothing rolled back; then the receipt call's own admission transaction, committed, before its pooled reads | the port's `batch_context` (`knowledge_write` and `knowledge_read`), re-checked by `write_receipt` |
 | `deliberate(&Deliberation)` | `SpiMindWorkflows::deliberate` with no subject, the row's carrier as holder and the Mind's id as assessment context | the workflow's own | space-wide `recall`, with the space-level withhold |
 
 No operation accepts a collection, an `owner` or a `viewpoint` from the caller. `Capture.subject`
@@ -177,9 +177,12 @@ pinned `(entry_id, version)` or an empty source list refuses before any row is w
 
 `resume_ingest` re-reads the receipt its manifest names instead of inferring success from the run
 state, so a deleted or non-committed receipt refuses while the journal still reads `declared`. Both
-`ingest_status` and `resume_ingest` read the run and chunk rows on a pooled connection with no
-explicit transaction and nothing rolled back, and `resume_ingest` then reads the receipt separately
-on its own call. Both answer `NotFound` for a run id this caller never journaled.
+`ingest_status` and `resume_ingest` admit through the port's `batch_context` grant read — one
+transaction that commits before any row is read — and then read the run and chunk rows on a pooled
+connection with no explicit transaction and nothing rolled back. `resume_ingest` afterwards calls
+`write_receipt`, which authorizes again on its own transaction and commits it before its pooled
+intent lookup, so the receipt read is a separate authorization and read, not part of the journal
+read. Both answer `NotFound` for a run id this caller never journaled.
 In this slice a run and its chunks are journaled `declared` only: no provider is called, no
 production state exists beyond `declared`, and `IngestStatus.report` is always `None`.
 
