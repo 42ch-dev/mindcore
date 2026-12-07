@@ -1187,7 +1187,7 @@ impl Mind {
                     }
                 }
                 let prior = known.get(&proposal_id);
-                let row = if duplicate {
+                let mut row = if duplicate {
                     proposal_row(
                         &proposal_id,
                         &chunk.chunk_id,
@@ -1224,6 +1224,12 @@ impl Mind {
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     }
                 };
+                // A row this pass did not stage keeps the decision an earlier pass recorded: the
+                // journal must never overwrite a staged decision with nothing, or a receipt that
+                // stays pending could not be replayed and its drop reason would be lost.
+                if row.decision.is_none() {
+                    row.decision = prior.and_then(|existing| existing.decision.clone());
+                }
                 if let SpokeResult::Reject(reject) = ingest::record_proposal(pool, key, &row).await
                 {
                     return SpokeResult::Reject(reject);

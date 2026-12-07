@@ -2750,12 +2750,9 @@ async fn a_recovered_policy_drop_keeps_its_reason() {
         ProposalOutcome::Pending
     );
     assert_eq!(review_receipt(&fixture).await.1, "pending");
-    sqlx::query("DROP TRIGGER interrupt_review_settlement")
-        .execute(&fixture.store.pool())
-        .await
-        .expect("remove the settlement fault");
 
-    // The staged drop settles on resume with its recorded policy reason and no new decision.
+    // The first resume still meets the fault: the settlement stays uncertain and the staged
+    // decision must survive the row it rewrites, or the next resume could never replay it.
     let resume_calls = Arc::new(AtomicUsize::new(0));
     let resumed = reopen_with(
         &fixture,
@@ -2769,6 +2766,23 @@ async fn a_recovered_policy_drop_keeps_its_reason() {
         ),
     )
     .await;
+    let uncertain = ok(resumed.resume_ingest("run-staged-drop").await);
+    assert_eq!(uncertain.state, "partial", "{uncertain:?}");
+    let still_pending = &uncertain.report.as_ref().expect("the report").proposals[0];
+    assert_eq!(still_pending.outcome, ProposalOutcome::Pending);
+    assert_eq!(review_receipt(&fixture).await.1, "pending");
+    assert_eq!(
+        resume_calls.load(Ordering::SeqCst),
+        0,
+        "an uncertain resume does not decide again"
+    );
+    sqlx::query("DROP TRIGGER interrupt_review_settlement")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the settlement fault");
+
+    // The staged drop settles on the next resume with its recorded policy reason and no new
+    // decision.
     let recovered = ok(resumed.resume_ingest("run-staged-drop").await);
     assert_eq!(recovered.state, "completed", "{recovered:?}");
     let dropped = &recovered.report.as_ref().expect("the report").proposals[0];
@@ -3155,7 +3169,18 @@ async fn a_bound_above_the_supported_maximum_is_refused_without_journaling() {
 /// The blocking mock only overlaps on a multi-thread runtime, as a real awaited provider call does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_blocked_second_call_does_not_withhold_the_first_checkpoint() {
+    /// Releases the blocked mock call however the test ends, so a failed assertion can never leave
+    /// a worker spinning and hang the suite.
+    struct Release(Arc<AtomicBool>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     let release = Arc::new(AtomicBool::new(false));
+    let _release_guard = Release(Arc::clone(&release));
     let release_in = Arc::clone(&release);
     let started = Arc::new(AtomicUsize::new(0));
     let started_in = Arc::clone(&started);
@@ -3225,7 +3250,8 @@ async fn a_blocked_second_call_does_not_withhold_the_first_checkpoint() {
         "the second call was still in flight when the first became durable"
     );
 
-    // Interrupt the pass, then resume: only the unfinished call is repeated.
+    // Interrupt the pass, then resume: only the unfinished call is repeated. The guard repeats this
+    // signal on any earlier exit.
     task.abort();
     release.store(true, Ordering::SeqCst);
     let _ = task.await;
