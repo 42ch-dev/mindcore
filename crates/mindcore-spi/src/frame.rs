@@ -299,6 +299,20 @@ pub struct FrameContent {
 #[async_trait]
 pub trait FrameSnapshot: Send + Sync {
     fn content(&self) -> &FrameContent;
+
+    /// Trusted host verification of this admission's Fact anchors; the default has none, so a
+    /// Fact refuses instead of passing unverified. Bound per admission, a verifier here knows the
+    /// admitted collection.
+    fn fact_anchor_verifier(&self) -> Option<&dyn FactAnchorVerifier> {
+        None
+    }
+
+    /// Trusted host verification of this admission's Memory anchors; the default has none, so an
+    /// anchored record is reported unanchored instead of packed.
+    fn memory_anchor_verifier(&self) -> Option<&dyn MemoryAnchorVerifier> {
+        None
+    }
+
     async fn read_rules(&self) -> Result<RuleSet, SpiError>;
     async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError>;
     async fn search(&self, input: &RetrievalInput) -> Result<crate::RetrievalResponse, SpiError>;
@@ -388,26 +402,37 @@ impl FrameClock for SystemFrameClock {
 #[async_trait]
 pub trait FrameSession: Send + Sync {
     fn principal(&self) -> &Principal;
-    fn fact_anchor_verifier(&self) -> Option<&dyn FactAnchorVerifier> {
-        None
-    }
-    fn memory_anchor_verifier(&self) -> Option<&dyn MemoryAnchorVerifier> {
-        None
-    }
     /// Admit at a fresh trusted-host clock instant; caller assembly time cannot authorize.
     /// Release revalidation must repeat admission with a fresh instant.
     async fn admit(&self, mind_id: &str) -> Result<Box<dyn FrameSnapshot + '_>, SpiError>;
 }
 
-fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
+/// Shape-only validation of the Fact document carrier the provenance ADR pins at
+/// `source_anchor.extensions.mindcore`; `SourceAnchorCarrier` stays the single typed parser.
+/// `section_id` is a string and is empty only for a whole-document source, a distinction
+/// resolution owns rather than this check.
+///
+/// This is the complete shape gate and the refusal authority: assembly refuses a malformed anchor
+/// by name before it asks the verifier, so a source resolver must apply the same gate before any
+/// source read — a loosely parsed carrier must never reach storage and replace that refusal with a
+/// storage error.
+pub fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
     let Some(anchor) = anchor else {
         return false;
     };
-    let Some(span) = anchor.pointer("/extensions/mindcore/quote_span") else {
+    let Some(namespace) = anchor.pointer("/extensions/mindcore") else {
         return false;
     };
-    let start = span.get("byte_start").and_then(Value::as_u64);
-    let end = span.get("byte_end").and_then(Value::as_u64);
+    let names_document = namespace.get("document_ref").is_some_and(|document| {
+        ["collection", "entry_id"].into_iter().all(|member| {
+            document
+                .get(member)
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty())
+        })
+    });
+    let start = namespace.get("byte_start").and_then(Value::as_u64);
+    let end = namespace.get("byte_end").and_then(Value::as_u64);
     anchor
         .get("schema_version")
         .and_then(Value::as_u64)
@@ -416,15 +441,14 @@ fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
             .get("source_id")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.trim().is_empty())
-        && span
+        && names_document
+        && namespace
             .get("version")
             .and_then(Value::as_u64)
             .is_some_and(|version| version > 0)
-        && span
-            .get("section_id")
-            .is_some_and(|section| section.is_null() || section.is_string())
+        && namespace.get("section_id").is_some_and(Value::is_string)
         && start.zip(end).is_some_and(|(start, end)| start < end)
-        && span
+        && namespace
             .get("span_digest")
             .and_then(Value::as_str)
             .is_some_and(|digest| {
@@ -461,6 +485,7 @@ async fn revalidate(
     content: &FrameContent,
     rules: &RuleSet,
     watermark: &Watermark,
+    verify_memory: bool,
 ) -> Result<(), SpiError> {
     let current = session.admit(request.mind_id).await?;
     if current.content() != content || current.read_rules().await? != *rules {
@@ -469,6 +494,17 @@ async fn revalidate(
     let records = current
         .recall(&request.memory, request.retrieval.query.as_ref())
         .await?;
+    // The comparison below reads metadata only, so it cannot see a source that became unreadable.
+    // Ask this admission's Memory verifier about every recalled record too: a source fault on the
+    // release snapshot refuses the frame here instead of releasing what it could no longer prove.
+    // A halted frame carries no Memory at all, so it never asks (F-301).
+    if let Some(verifier) = current.memory_anchor_verifier().filter(|_| verify_memory) {
+        for row in &records {
+            if let spoke_schemas::RetainedRecord::LiveRecord(record) = &row.record {
+                verified_memory_anchor(verifier, record)?;
+            }
+        }
+    }
     let mut snapshot: Vec<_> = records
         .iter()
         .map(|row| {
@@ -488,6 +524,43 @@ async fn revalidate(
         return Err(moved_frame());
     }
     current.revalidate_release().await
+}
+
+/// The one Memory anchor decision for a record: ask the verifier about **every** candidate anchor,
+/// so a recorded source fault (`Err`) is surfaced even when an earlier anchor verifies. Stopping at
+/// the first verified anchor would hide a later fault and release the record on a partial proof.
+///
+/// Returns the first anchor index that carries a proof, or `None` when none does.
+fn verified_memory_anchor(
+    verifier: &dyn MemoryAnchorVerifier,
+    record: &spoke_schemas::data::retained_record::LiveRecord,
+) -> Result<Option<usize>, SpiError> {
+    let mut proven = None;
+    for (index, anchor) in record.provenance.anchors.iter().enumerate() {
+        let span = anchor
+            .extensions
+            .0
+            .iter()
+            .find(|(namespace, _)| namespace.as_str() == "mindcore")
+            .and_then(|(_, member)| member.get("quote_span"))
+            .filter(|span| span.is_object());
+        let Some(span) = span else {
+            continue;
+        };
+        if anchor.source_id.is_empty() {
+            continue;
+        }
+        if !verifier.verify(
+            &anchor.source_id,
+            span,
+            record.content.text.as_str(),
+            record.revision.get(),
+        )? {
+            continue;
+        }
+        proven.get_or_insert(index);
+    }
+    Ok(proven)
 }
 
 fn moved_frame() -> SpiError {
@@ -535,6 +608,9 @@ pub(crate) struct FrameRelease {
     content: FrameContent,
     rules: RuleSet,
     watermark: Watermark,
+    /// Whether this release's frame carries soft Memory: a halted frame does not, so its release
+    /// never asks the Memory verifier.
+    verify_memory: bool,
 }
 
 impl FrameRelease {
@@ -551,6 +627,7 @@ impl FrameRelease {
             &self.content,
             &self.rules,
             &self.watermark,
+            self.verify_memory,
         )
         .await
     }
@@ -619,7 +696,7 @@ pub(crate) async fn assemble_session_releasing(
                 fact.entry_id
             )));
         }
-        let verifier = session.fact_anchor_verifier().ok_or_else(|| {
+        let verifier = admitted.fact_anchor_verifier().ok_or_else(|| {
             SpiError::Settlement(SpokeReject {
                 code: SpokeRejectCode::CapabilityPortMissing,
                 message: "UNANCHORED_HARD_RULE: source verifier unavailable".into(),
@@ -725,7 +802,17 @@ pub(crate) async fn assemble_session_releasing(
     };
     let overflow = hard_tokens > hard_budget;
     if overflow {
-        revalidate(session, request, content, &original_rules, &watermark).await?;
+        // A halted frame carries no soft Memory, so its release never asks the Memory verifier: a
+        // soft-only source fault must not replace the hard-rule overflow result (F-301).
+        revalidate(
+            session,
+            request,
+            content,
+            &original_rules,
+            &watermark,
+            false,
+        )
+        .await?;
         let frame = MindFrame {
             m0: request.mind_id.to_owned(),
             m1,
@@ -760,6 +847,7 @@ pub(crate) async fn assemble_session_releasing(
                 content: content.clone(),
                 rules: original_rules,
                 watermark,
+                verify_memory: false,
             },
         ));
     }
@@ -829,35 +917,14 @@ pub(crate) async fn assemble_session_releasing(
         }
     }
     meter.m1_proc = allowance - remaining_proc;
-    let verifier = session.memory_anchor_verifier();
+    let verifier = admitted.memory_anchor_verifier();
     let mut verified_memory = Vec::new();
     for row in records {
         if let spoke_schemas::RetainedRecord::LiveRecord(record) = row.record {
-            let mut verified = None;
-            if let Some(verifier) = verifier {
-                for (index, anchor) in record.provenance.anchors.iter().enumerate() {
-                    let span = anchor
-                        .extensions
-                        .0
-                        .iter()
-                        .find(|(namespace, _)| namespace.as_str() == "mindcore")
-                        .and_then(|(_, member)| member.get("quote_span"))
-                        .filter(|span| span.is_object());
-                    if let Some(span) = span {
-                        if !anchor.source_id.is_empty()
-                            && verifier.verify(
-                                &anchor.source_id,
-                                span,
-                                record.content.text.as_str(),
-                                record.revision.get(),
-                            )?
-                        {
-                            verified = Some(index);
-                            break;
-                        }
-                    }
-                }
-            }
+            let verified = match verifier {
+                Some(verifier) => verified_memory_anchor(verifier, &record)?,
+                None => None,
+            };
             if let Some(index) = verified {
                 verified_memory.push((record, row.vector, index));
             } else {
@@ -962,7 +1029,7 @@ pub(crate) async fn assemble_session_releasing(
             packed.push(item);
         }
     }
-    revalidate(session, request, content, &original_rules, &watermark).await?;
+    revalidate(session, request, content, &original_rules, &watermark, true).await?;
     let frame = MindFrame {
         m0: request.mind_id.to_owned(),
         m1,
@@ -988,6 +1055,7 @@ pub(crate) async fn assemble_session_releasing(
             content: content.clone(),
             rules: original_rules,
             watermark,
+            verify_memory: true,
         },
     ))
 }
@@ -1049,9 +1117,22 @@ mod tests {
         }
     }
 
+    /// A trusted host verifier whose answer is the test's control over verification.
+    #[derive(Clone, Copy)]
+    struct SourceVerifier(bool);
+
+    impl FactAnchorVerifier for SourceVerifier {
+        fn verify(&self, _: &RuleFact) -> Result<bool, SpiError> {
+            Ok(self.0)
+        }
+    }
+
     struct Snapshot {
         content: FrameContent,
         rules: RuleSet,
+        fact_verifier: Option<SourceVerifier>,
+        memory_verifier: Option<MemoryVerifier>,
+        records: Vec<crate::PageVector>,
     }
 
     impl Clone for Snapshot {
@@ -1068,6 +1149,9 @@ mod tests {
                     read_set: self.content.read_set.clone(),
                 },
                 rules: self.rules.clone(),
+                fact_verifier: self.fact_verifier,
+                memory_verifier: self.memory_verifier,
+                records: self.records.clone(),
             }
         }
     }
@@ -1076,6 +1160,18 @@ mod tests {
     impl FrameSnapshot for Snapshot {
         fn content(&self) -> &FrameContent {
             &self.content
+        }
+
+        fn fact_anchor_verifier(&self) -> Option<&dyn FactAnchorVerifier> {
+            self.fact_verifier
+                .as_ref()
+                .map(|verifier| verifier as &dyn FactAnchorVerifier)
+        }
+
+        fn memory_anchor_verifier(&self) -> Option<&dyn MemoryAnchorVerifier> {
+            self.memory_verifier
+                .as_ref()
+                .map(|verifier| verifier as &dyn MemoryAnchorVerifier)
         }
 
         async fn read_rules(&self) -> Result<RuleSet, SpiError> {
@@ -1111,7 +1207,7 @@ mod tests {
             _: &MemoryRecallRequest,
             _: Option<&crate::VectorQuery>,
         ) -> Result<crate::PageVectors, SpiError> {
-            Ok(Vec::new())
+            Ok(self.records.clone())
         }
 
         /// This fixture carries no served read, so it opts in to the release checkpoint: the
@@ -1220,6 +1316,61 @@ mod tests {
     }
 
     async fn assemble_with(rules: RuleSet, budget: usize) -> MindFrame {
+        try_assemble(rules, None, budget)
+            .await
+            .expect("the frame assembles")
+    }
+
+    fn anchored_fact(entry_id: &str, anchor: Value) -> RuleFact {
+        RuleFact {
+            collection: "collection".into(),
+            entry_id: entry_id.into(),
+            source_anchor: Some(anchor),
+            payload: json!({"text": "fact"}),
+        }
+    }
+
+    fn fact(entry_id: &str, section_id: &str) -> RuleFact {
+        anchored_fact(
+            entry_id,
+            json!({
+                "schema_version": 1,
+                "source_id": "source",
+                "extensions": {"mindcore": {
+                    "document_ref": {"collection": "collection", "entry_id": "spec.doc"},
+                    "version": 1,
+                    "section_id": section_id,
+                    "byte_start": 0,
+                    "byte_end": 5,
+                    "span_digest": "0".repeat(32),
+                }},
+            }),
+        )
+    }
+
+    async fn try_assemble(
+        rules: RuleSet,
+        fact_verifier: Option<SourceVerifier>,
+        budget: usize,
+    ) -> Result<MindFrame, SpiError> {
+        try_assemble_records(rules, fact_verifier, None, Vec::new(), budget).await
+    }
+
+    async fn try_assemble_verified_memory(
+        rules: RuleSet,
+        records: Vec<crate::PageVector>,
+        budget: usize,
+    ) -> Result<MindFrame, SpiError> {
+        try_assemble_records(rules, None, Some(MemoryVerifier(true)), records, budget).await
+    }
+
+    async fn try_assemble_records(
+        rules: RuleSet,
+        fact_verifier: Option<SourceVerifier>,
+        memory_verifier: Option<MemoryVerifier>,
+        records: Vec<crate::PageVector>,
+        budget: usize,
+    ) -> Result<MindFrame, SpiError> {
         let session = Session {
             principal: serde_json::from_value(json!({
                 "principal_id": "principal",
@@ -1229,13 +1380,219 @@ mod tests {
             snapshot: Snapshot {
                 content: content(),
                 rules,
+                fact_verifier,
+                memory_verifier,
+                records,
             },
         };
         let request = request(budget);
         let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
-        assemble_session(&session, &request, now, None)
+        assemble_session(&session, &request, now, None).await
+    }
+
+    /// The verifier belongs to the admission: a snapshot that supplies one verifies its Fact and
+    /// packs it, for a section and for a whole-document anchor alike.
+    #[tokio::test]
+    async fn a_snapshot_supplied_verifier_packs_a_document_anchored_fact() {
+        let mut rules = ruleset(Vec::new(), Vec::new());
+        rules.facts = vec![fact("spec.fact", "rule"), fact("spec.whole", "")];
+        let frame = try_assemble(rules, Some(SourceVerifier(true)), 4096)
             .await
-            .expect("the frame assembles")
+            .expect("the frame assembles");
+        assert_eq!(
+            frame
+                .m1
+                .iter()
+                .map(|rule| rule.entry_id.as_str())
+                .collect::<Vec<_>>(),
+            ["spec.fact", "spec.whole"]
+        );
+        assert!(frame.m1.iter().all(|rule| rule.section_id.is_none()));
+        assert_eq!(frame.m1[0].body, json!({"text": "fact"}));
+    }
+
+    /// Without an admission verifier nothing proves the Fact's bytes, so the frame refuses with
+    /// the existing named failure rather than packing an unverified rule.
+    #[tokio::test]
+    async fn a_fact_without_an_admission_verifier_refuses() {
+        let mut rules = ruleset(Vec::new(), Vec::new());
+        rules.facts = vec![fact("spec.fact", "rule")];
+        match try_assemble(rules, None, 4096).await {
+            Err(SpiError::Settlement(refusal)) => {
+                assert_eq!(refusal.code, SpokeRejectCode::CapabilityPortMissing);
+                assert!(refusal.message.contains("UNANCHORED_HARD_RULE"));
+                assert!(refusal.details.is_none(), "the refusal is bodyless");
+            }
+            other => panic!("an unverifiable Fact must refuse: {other:?}"),
+        }
+    }
+
+    /// A verifier that rejects the anchor refuses the frame, naming the Fact.
+    #[tokio::test]
+    async fn a_verifier_that_rejects_the_anchor_refuses_the_frame() {
+        let mut rules = ruleset(Vec::new(), Vec::new());
+        rules.facts = vec![fact("spec.fact", "rule")];
+        match try_assemble(rules, Some(SourceVerifier(false)), 4096).await {
+            Err(SpiError::InvalidInput(message)) => {
+                assert!(
+                    message.contains("UNANCHORED_HARD_RULE") && message.contains("spec.fact"),
+                    "{message}"
+                );
+            }
+            other => panic!("a rejected anchor must refuse: {other:?}"),
+        }
+    }
+
+    /// The anchor shape is the carrier's: a `quote_span` nesting names no document, so it is an
+    /// invalid anchor before any verifier runs.
+    #[tokio::test]
+    async fn a_quote_span_anchor_is_not_a_document_anchor() {
+        let mut rules = ruleset(Vec::new(), Vec::new());
+        rules.facts = vec![anchored_fact(
+            "spec.legacy",
+            json!({
+                "schema_version": 1,
+                "source_id": "source",
+                "extensions": {"mindcore": {"quote_span": {
+                    "version": 1,
+                    "section_id": "rule",
+                    "byte_start": 0,
+                    "byte_end": 5,
+                    "span_digest": "0".repeat(32),
+                }}},
+            }),
+        )];
+        match try_assemble(rules, Some(SourceVerifier(true)), 4096).await {
+            Err(SpiError::InvalidInput(message)) => {
+                assert!(
+                    message.contains("invalid source anchor") && message.contains("spec.legacy"),
+                    "{message}"
+                );
+            }
+            other => panic!("a quote_span anchor must refuse: {other:?}"),
+        }
+    }
+
+    /// `section_id` is a string on the carrier; a null section names no section and refuses.
+    #[tokio::test]
+    async fn a_fact_anchor_with_a_null_section_refuses() {
+        let mut rules = ruleset(Vec::new(), Vec::new());
+        rules.facts = vec![anchored_fact(
+            "spec.fact",
+            json!({
+                "schema_version": 1,
+                "source_id": "source",
+                "extensions": {"mindcore": {
+                    "document_ref": {"collection": "collection", "entry_id": "spec.doc"},
+                    "version": 1,
+                    "section_id": Value::Null,
+                    "byte_start": 0,
+                    "byte_end": 5,
+                    "span_digest": "0".repeat(32),
+                }},
+            }),
+        )];
+        match try_assemble(rules, Some(SourceVerifier(true)), 4096).await {
+            Err(SpiError::InvalidInput(message)) => {
+                assert!(message.contains("invalid source anchor"), "{message}");
+            }
+            other => panic!("a null section must refuse: {other:?}"),
+        }
+    }
+
+    /// A trusted host Memory verifier whose answer is the test's control over verification.
+    #[derive(Clone, Copy)]
+    struct MemoryVerifier(bool);
+
+    impl MemoryAnchorVerifier for MemoryVerifier {
+        fn verify(&self, _: &str, _: &Value, _: &str, _: u64) -> Result<bool, SpiError> {
+            Ok(self.0)
+        }
+    }
+
+    /// A snapshot that binds no Memory verifier cannot prove an anchored record: assembly omits it
+    /// from the frame and names it in `unanchored` instead of trusting the anchor. The same record
+    /// packs under a verifier that accepts, so only the absent verifier excludes it.
+    #[tokio::test]
+    async fn a_memory_record_without_an_admission_verifier_is_named_and_not_packed() {
+        let rules = ruleset(Vec::new(), Vec::new());
+        let frame = try_assemble_records(rules, None, None, vec![anchored_record("rec_one")], 4096)
+            .await
+            .expect("an unprovable Memory anchor excludes, it does not refuse");
+        assert!(
+            !frame.m2.iter().any(|item| matches!(
+                item,
+                FrameItem::Memory { record_id, .. } if record_id == "rec_one"
+            )),
+            "an unverified Memory record must not enter the frame"
+        );
+        assert!(
+            frame
+                .completeness_flags
+                .unanchored
+                .contains(&"rec_one".to_owned()),
+            "{:?}",
+            frame.completeness_flags.unanchored
+        );
+
+        let rules = ruleset(Vec::new(), Vec::new());
+        let frame = try_assemble_verified_memory(rules, vec![anchored_record("rec_one")], 4096)
+            .await
+            .expect("a verifiable Memory anchor assembles");
+        assert!(
+            frame.m2.iter().any(|item| matches!(
+                item,
+                FrameItem::Memory { record_id, .. } if record_id == "rec_one"
+            )),
+            "the same record packs when the admission supplies an accepting verifier"
+        );
+        assert!(
+            !frame
+                .completeness_flags
+                .unanchored
+                .contains(&"rec_one".to_owned()),
+            "{:?}",
+            frame.completeness_flags.unanchored
+        );
+    }
+
+    /// One live Memory record carrying a valid document-backed anchor (the full
+    /// `document_ref`/version/range/digest carrier), so only the absent verifier can exclude it.
+    fn anchored_record(record_id: &str) -> crate::PageVector {
+        crate::PageVector {
+            record: serde_json::from_value(json!({
+                "schema_version": 1,
+                "record_id": record_id,
+                "space_id": "space",
+                "subject_id": "subject",
+                "kind": "fact",
+                "content": { "text": "remembered" },
+                "scope": { "visibility": "shared" },
+                "provenance": {
+                    "source_context_ids": ["ctx"],
+                    "anchors": [{
+                        "schema_version": 1,
+                        "source_id": "source",
+                        "extensions": {"mindcore": {"quote_span": {
+                            "document_ref": {"collection": "collection", "entry_id": "spec.doc"},
+                            "version": 1,
+                            "section_id": "note",
+                            "byte_start": 0,
+                            "byte_end": 10,
+                            "span_digest": "0".repeat(32),
+                        }}},
+                    }],
+                    "captured_by": "principal",
+                    "captured_at": "2026-01-01T00:00:00Z",
+                },
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "revision": 1,
+                "extensions": {},
+            }))
+            .expect("the Memory record"),
+            vector: None,
+        }
     }
 
     /// The release checkpoint's default is a refusal, not an accept: a snapshot that does not
@@ -1257,6 +1614,9 @@ mod tests {
                     conflicts: Vec::new(),
                     unanchored: Vec::new(),
                 },
+                fact_verifier: None,
+                memory_verifier: None,
+                records: Vec::new(),
             },
         };
         let request = request(1000);
@@ -1486,6 +1846,9 @@ mod tests {
                     Vec::new(),
                     vec![procedure("first", 10, "Do the first thing.")],
                 ),
+                fact_verifier: None,
+                memory_verifier: None,
+                records: Vec::new(),
             },
         };
         let modifier = RecordingMod {

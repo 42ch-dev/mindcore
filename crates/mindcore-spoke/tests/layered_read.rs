@@ -610,6 +610,107 @@ async fn the_release_primitive_refuses_a_revocation_that_landed_after_the_read()
     }
 }
 
+/// A trusted clock that is one second later on every read, counted from a fixed instant: an
+/// admission that sampled it once would keep authorizing at the instant of its first operation.
+/// Both instants come from the caller, never from the wall clock, so the case cannot race it.
+struct AdvancingClock {
+    base: chrono::DateTime<Utc>,
+    step: std::sync::atomic::AtomicI64,
+}
+
+impl mindcore_spi::frame::FrameClock for AdvancingClock {
+    fn now(&self) -> chrono::DateTime<Utc> {
+        let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.base + chrono::Duration::seconds(step)
+    }
+}
+
+/// A trusted clock pinned to one instant.
+struct PinnedClock(chrono::DateTime<Utc>);
+
+impl mindcore_spi::frame::FrameClock for PinnedClock {
+    fn now(&self) -> chrono::DateTime<Utc> {
+        self.0
+    }
+}
+
+/// AC: every source authorization samples the trusted clock afresh, so a grant that expires
+/// mid-frame is honoured at each read instead of being carried by one stale instant. Two admitted
+/// sources are hydrated through one admission: with a pinned clock both are live and both read;
+/// with a clock that advances per read the first is live and still reads, and the second sees the
+/// expiry and is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_trusted_clock_is_read_per_authorization_not_once_per_admission() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    harness.publish(&collection, "spec.rules", &["alpha"]).await;
+    harness.publish(&collection, "spec.notes", &["alpha"]).await;
+    harness.project(&collection).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+
+    // Every instant below is derived from this fixed base, so no wall-clock sample can move the
+    // grant's window: the first read is at `base`, the second at `expires_at`, which is expired.
+    let base = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+        .expect("a fixed base instant")
+        .with_timezone(&Utc);
+    let expires_at = base + chrono::Duration::seconds(1);
+    sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE principal_id = ? AND space_id = ?")
+        .bind(expires_at.to_rfc3339())
+        .bind(READER)
+        .bind(MIND)
+        .execute(&harness.pool)
+        .await
+        .expect("the finite grant window");
+
+    let binding = ProjectionReadBinding::new(
+        harness.pool.clone(),
+        harness.store.clone() as Arc<dyn DocumentStore>,
+    );
+    let scope = mindcore_spi::knowledge::ReadScope {
+        mind: MIND.to_owned(),
+        collection: collection.clone(),
+    };
+    let rules = handle_of(&collection, "spec.rules", 1, "alpha");
+    let notes = handle_of(&collection, "spec.notes", 1, "alpha");
+
+    // Control: pinned at the base, one instant admits both reads.
+    let pinned = SqliteReadAdmission::new(harness.pool.clone(), READER)
+        .with_clock(Arc::new(PinnedClock(base)));
+    let pinned_reader = AdmittedReadBinding {
+        binding: &binding,
+        admission: &pinned,
+    };
+    expect_read_ok(
+        pinned_reader.hydrate(Some(&scope), &rules).await,
+        "the pinned live instant admits the first source",
+    );
+    expect_read_ok(
+        pinned_reader.hydrate(Some(&scope), &notes).await,
+        "the pinned live instant admits the second source",
+    );
+
+    // The same admission over a clock that advances per read: the first source is live and reads,
+    // the second crosses the expiry and is refused — a single sampled instant cannot do both.
+    let advancing = SqliteReadAdmission::new(harness.pool.clone(), READER).with_clock(Arc::new(
+        AdvancingClock {
+            base,
+            step: Default::default(),
+        },
+    ));
+    let reader = AdmittedReadBinding {
+        binding: &binding,
+        admission: &advancing,
+    };
+    expect_read_ok(
+        reader.hydrate(Some(&scope), &rules).await,
+        "the first authorization is before expiry",
+    );
+    match reader.hydrate(Some(&scope), &notes).await {
+        Err(KnowledgeError::CapabilityUnavailable("knowledge_read")) => {}
+        other => panic!("the later authorization must read the expired instant: {other:?}"),
+    }
+}
+
 /// AC #2's served leg: the frame release checkpoint re-derives the Mind's read set on live
 /// authority, so a grant revoked after admission refuses the frame and a collection that left the
 /// set is absent-like. The frame assembly reaches this port from
