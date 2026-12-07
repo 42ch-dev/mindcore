@@ -89,8 +89,16 @@ pub use spoke_schemas::Principal;
 pub use spoke_schemas::{
     MemoryCandidatesDismissRequest, MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest,
     MemoryCandidatesGetResponse, MemoryCandidatesListRequest, MemoryCandidatesListResponse,
-    MemorySubjectsEnsureRequest, MemorySubjectsEnsureResponse, MemorySubjectsFenceRequest,
-    MemorySubjectsFenceResponse, MemorySubjectsGetRequest, MemorySubjectsGetResponse,
+    MemoryGrantsGrantRequest, MemoryGrantsGrantResponse, MemoryGrantsListRequest,
+    MemoryGrantsListResponse, MemoryGrantsRevokeRequest, MemoryGrantsRevokeResponse,
+    MemoryRecordsCreateRequest, MemoryRecordsCreateResponse, MemoryRecordsDeleteRequest,
+    MemoryRecordsDeleteResponse, MemoryRecordsGetRequest, MemoryRecordsGetResponse,
+    MemoryRecordsListRequest, MemoryRecordsListResponse, MemoryRecordsPromoteRequest,
+    MemoryRecordsPromoteResponse, MemoryRecordsUpdateRequest, MemoryRecordsUpdateResponse,
+    MemorySpacesFreezeRequest, MemorySpacesFreezeResponse, MemorySpacesUnfreezeRequest,
+    MemorySpacesUnfreezeResponse, MemorySubjectsEnsureRequest, MemorySubjectsEnsureResponse,
+    MemorySubjectsFenceRequest, MemorySubjectsFenceResponse, MemorySubjectsGetRequest,
+    MemorySubjectsGetResponse,
 };
 // The result and receipt vocabulary every facade call answers with: a host that links only this
 // crate matches outcomes and refusal codes without naming `spoke-operations`, and reads a batch

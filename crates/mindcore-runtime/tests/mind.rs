@@ -13,8 +13,12 @@ use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
     Capture, Deliberation, MemoryCandidatesDismissRequest, MemoryCandidatesGetRequest,
-    MemoryCandidatesListRequest, MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest,
-    MemorySubjectsGetRequest, Mind, MindProviders, Recall,
+    MemoryCandidatesListRequest, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
+    MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest,
+    MemoryRecordsGetRequest, MemoryRecordsListRequest, MemoryRecordsPromoteRequest,
+    MemoryRecordsUpdateRequest, MemorySpacesFreezeRequest, MemorySpacesUnfreezeRequest,
+    MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest, MemorySubjectsGetRequest, Mind,
+    MindProviders, Recall,
 };
 use mindcore_spi::SpiError;
 use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
@@ -4280,6 +4284,66 @@ async fn every_lifecycle_method_refuses_a_request_that_names_another_mind() {
                 ))
                 .await,
         ),
+        reject_code(
+            handle
+                .create_record(&record_create(foreign, "rec-foreign", "a foreign record"))
+                .await,
+        ),
+        reject_code(handle.get_record(&record_get(foreign, "rec_foreign")).await),
+        reject_code(handle.list_records(&records_list(foreign, false)).await),
+        reject_code(
+            handle
+                .update_record(&record_update(
+                    foreign,
+                    "rec_foreign",
+                    1,
+                    "changed",
+                    "up-foreign",
+                ))
+                .await,
+        ),
+        reject_code(
+            handle
+                .promote_record(&record_promote(
+                    foreign,
+                    "rec_foreign",
+                    1,
+                    "ctx_foreign",
+                    "pr-foreign",
+                ))
+                .await,
+        ),
+        reject_code(
+            handle
+                .delete_record(&record_delete(foreign, "rec_foreign", 1, "del-foreign"))
+                .await,
+        ),
+        reject_code(
+            handle
+                .issue_grant(&grant_request(
+                    foreign,
+                    "caller_foreign",
+                    &["capture"],
+                    "g-foreign",
+                ))
+                .await,
+        ),
+        reject_code(handle.list_grants(&grants_list(foreign)).await),
+        reject_code(
+            handle
+                .revoke_grant(&grant_revoke(foreign, "grt_foreign", 1, "rev-foreign"))
+                .await,
+        ),
+        reject_code(
+            handle
+                .freeze(&freeze_request(foreign, 1, "fz-foreign"))
+                .await,
+        ),
+        reject_code(
+            handle
+                .unfreeze(&unfreeze_request(foreign, 1, "uf-foreign"))
+                .await,
+        ),
     ];
     for code in refused {
         assert_eq!(code, SpokeRejectCode::InvalidInput);
@@ -4606,4 +4670,476 @@ async fn a_retained_receipt_keeps_the_uncertain_outcome_when_publication_fails()
         vec!["deferred".to_string()],
         "no failed recovery settled the intent"
     );
+}
+
+// ---- Records, grants and freeze over the existing SPOKE DTOs -------------------------------
+
+fn record_create(space_id: &str, key: &str, text: &str) -> MemoryRecordsCreateRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": text },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": key,
+    }))
+    .expect("a record creation request")
+}
+
+fn record_get(space_id: &str, record_id: &str) -> MemoryRecordsGetRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "record_id": record_id }))
+        .expect("a record read request")
+}
+
+fn records_list(space_id: &str, include_tombstoned: bool) -> MemoryRecordsListRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT,
+        "selection": { "mode": "subject_all" },
+        "include_tombstoned": include_tombstoned,
+    }))
+    .expect("a record list request")
+}
+
+fn record_update(
+    space_id: &str,
+    record_id: &str,
+    expected_revision: u64,
+    text: &str,
+    key: &str,
+) -> MemoryRecordsUpdateRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "record_id": record_id,
+        "content": { "text": text },
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a record update request")
+}
+
+fn record_promote(
+    space_id: &str,
+    record_id: &str,
+    expected_revision: u64,
+    context_id: &str,
+    key: &str,
+) -> MemoryRecordsPromoteRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "record_id": record_id,
+        "expected_revision": expected_revision,
+        "target_scope": { "visibility": "context", "context_id": context_id },
+        "idempotency_key": key,
+    }))
+    .expect("a record promotion request")
+}
+
+fn record_delete(
+    space_id: &str,
+    record_id: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemoryRecordsDeleteRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "record_id": record_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a record deletion request")
+}
+
+fn grant_request(
+    space_id: &str,
+    grantee: &str,
+    capabilities: &[&str],
+    key: &str,
+) -> MemoryGrantsGrantRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "principal_id": grantee,
+        "capabilities": capabilities,
+        "context_ids": [],
+        "shared_access": false,
+        "idempotency_key": key,
+    }))
+    .expect("a grant issuance request")
+}
+
+fn grants_list(space_id: &str) -> MemoryGrantsListRequest {
+    serde_json::from_value(json!({ "space_id": space_id })).expect("a grant list request")
+}
+
+fn grant_revoke(
+    space_id: &str,
+    grant_id: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemoryGrantsRevokeRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "grant_id": grant_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a grant revocation request")
+}
+
+fn freeze_request(space_id: &str, expected_revision: u64, key: &str) -> MemorySpacesFreezeRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a freeze request")
+}
+
+fn unfreeze_request(
+    space_id: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemorySpacesUnfreezeRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("an unfreeze request")
+}
+
+#[tokio::test]
+async fn the_record_lifecycle_creates_reads_updates_promotes_and_tombstones() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    ok(handle.ensure_subject(&subjects_ensure(space)).await);
+
+    let created_record = value_of(&ok(handle
+        .create_record(&record_create(space, "rec-create", "the first text"))
+        .await));
+    assert_eq!(
+        created_record["status"], "committed",
+        "a record creation settles its receipt"
+    );
+    assert_eq!(created_record["result"]["revision"], 1);
+    let record_id = created_record["result"]["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_string();
+
+    let read = value_of(&ok(handle.get_record(&record_get(space, &record_id)).await));
+    assert_eq!(read["record"]["content"]["text"], "the first text");
+    assert_eq!(read["record"]["revision"], 1);
+
+    let listed = value_of(&ok(handle.list_records(&records_list(space, false)).await));
+    assert_eq!(
+        listed["records"].as_array().expect("a record page").len(),
+        1
+    );
+    assert_eq!(listed["total_authorized"], 1);
+
+    let updated = value_of(&ok(handle
+        .update_record(&record_update(
+            space,
+            &record_id,
+            1,
+            "the corrected text",
+            "rec-update",
+        ))
+        .await));
+    assert_eq!(updated["result"]["revision"], 2);
+    let replayed = value_of(&ok(handle
+        .update_record(&record_update(
+            space,
+            &record_id,
+            1,
+            "the corrected text",
+            "rec-update",
+        ))
+        .await));
+    assert_eq!(
+        replayed["receipt_id"], updated["receipt_id"],
+        "the same key replays the update"
+    );
+    assert_eq!(
+        reject_code(
+            handle
+                .update_record(&record_update(
+                    space,
+                    &record_id,
+                    1,
+                    "stale text",
+                    "rec-stale"
+                ))
+                .await
+        ),
+        SpokeRejectCode::RevisionConflict,
+        "a stale revision refuses"
+    );
+
+    let promoted = value_of(&ok(handle
+        .promote_record(&record_promote(
+            space,
+            &record_id,
+            2,
+            "ctx_room",
+            "rec-promote",
+        ))
+        .await));
+    assert_eq!(promoted["result"]["revision"], 3);
+    assert_eq!(
+        promoted["result"]["scope"],
+        json!({ "visibility": "context", "context_id": "ctx_room" })
+    );
+
+    // A promotion to the record's own scope is the adapter's no-op: the answer is a fresh Ready
+    // whose receipt must still be durable, so a repeat replays that same receipt.
+    let noop = value_of(&ok(handle
+        .promote_record(&record_promote(
+            space,
+            &record_id,
+            3,
+            "ctx_room",
+            "rec-promote-noop",
+        ))
+        .await));
+    assert_eq!(noop["result"]["revision"], 3);
+    let noop_replay = value_of(&ok(handle
+        .promote_record(&record_promote(
+            space,
+            &record_id,
+            3,
+            "ctx_room",
+            "rec-promote-noop",
+        ))
+        .await));
+    assert_eq!(
+        noop_replay["receipt_id"], noop["receipt_id"],
+        "the no-op promotion's receipt is durable"
+    );
+
+    let deleted = value_of(&ok(handle
+        .delete_record(&record_delete(space, &record_id, 3, "rec-delete"))
+        .await));
+    assert_eq!(deleted["result"]["tombstoned"], true);
+    assert_eq!(deleted["result"]["record_id"], record_id.as_str());
+    let deleted_replay = value_of(&ok(handle
+        .delete_record(&record_delete(space, &record_id, 3, "rec-delete"))
+        .await));
+    assert_eq!(
+        deleted_replay["receipt_id"], deleted["receipt_id"],
+        "the same key replays the deletion"
+    );
+    assert_eq!(
+        reject_code(
+            handle
+                .delete_record(&record_delete(space, &record_id, 4, "rec-delete-again"))
+                .await
+        ),
+        SpokeRejectCode::InvalidStatusTransition,
+        "a tombstoned record refuses a second deletion"
+    );
+
+    let tombstone = value_of(&ok(handle.get_record(&record_get(space, &record_id)).await));
+    assert_eq!(
+        tombstone["record"]["content"]["text"], "",
+        "the tombstone empties the content"
+    );
+    assert!(tombstone["record"]["tombstone"].is_object());
+    assert_eq!(tombstone["record"]["revision"], 4);
+
+    let live = value_of(&ok(handle.list_records(&records_list(space, false)).await));
+    assert_eq!(
+        live["records"].as_array().expect("a record page").len(),
+        0,
+        "a tombstoned record is not a live selection"
+    );
+    let with_tombstones = value_of(&ok(handle.list_records(&records_list(space, true)).await));
+    assert_eq!(
+        with_tombstones["records"]
+            .as_array()
+            .expect("a record page")
+            .len(),
+        1,
+        "admin tombstone inclusion keeps the record"
+    );
+
+    let states = intent_states(&store.pool()).await;
+    assert_eq!(states.len(), 4, "create, update, promote and delete staged");
+    assert!(states.iter().all(|state| state == "applied"));
+}
+
+#[tokio::test]
+async fn a_revoked_grant_is_refused_by_the_next_operation_on_the_open_handle() {
+    const MIRA: &str = "caller_mira";
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    ok(handle.ensure_subject(&subjects_ensure(space)).await);
+    let record = value_of(&ok(handle
+        .create_record(&record_create(space, "rec-granted", "a readable record"))
+        .await));
+    let record_id = record["result"]["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_string();
+
+    let issued = value_of(&ok(handle
+        .issue_grant(&grant_request(
+            space,
+            MIRA,
+            &["capture", "review", "records_write", "recall"],
+            "g-issue",
+        ))
+        .await));
+    assert_eq!(issued["status"], "committed");
+    assert_eq!(issued["result"]["revision"], 1);
+    let grant_id = issued["result"]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_string();
+
+    let grants = value_of(&ok(handle.list_grants(&grants_list(space)).await));
+    let listed = grants["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .find(|grant| grant["grant_id"] == grant_id.as_str())
+        .expect("the issued grant is listed");
+    assert_eq!(listed["principal_id"], MIRA);
+    assert_eq!(listed["revision"], 1);
+
+    let mira = ok(Mind::open(&store, &CallerId::new(MIRA), &created.id).await);
+    let admitted = value_of(&ok(mira.get_subject(&subjects_get(space)).await));
+    assert_eq!(
+        admitted["subject"]["subject_id"], SUBJECT,
+        "the grant admits the handle while it is live"
+    );
+
+    let revoked = value_of(&ok(handle
+        .revoke_grant(&grant_revoke(space, &grant_id, 1, "g-revoke"))
+        .await));
+    assert_eq!(revoked["result"]["revoked"], true);
+    assert_eq!(revoked["result"]["revision"], 2);
+
+    // The same handle, no reopen: every operation re-reads the caller's live grants.
+    assert_eq!(
+        reject_code(mira.get_subject(&subjects_get(space)).await),
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(
+        reject_code(mira.ensure_subject(&subjects_ensure(space)).await),
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(
+        reject_code(mira.list_candidates(&candidates_list(space)).await),
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(
+        reject_code(mira.get_record(&record_get(space, &record_id)).await),
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(
+        reject_code(
+            mira.create_record(&record_create(space, "rec-after-revoke", "no"))
+                .await
+        ),
+        SpokeRejectCode::NotAuthorized
+    );
+
+    let replayed = value_of(&ok(handle
+        .revoke_grant(&grant_revoke(space, &grant_id, 1, "g-revoke"))
+        .await));
+    assert_eq!(
+        replayed["receipt_id"], revoked["receipt_id"],
+        "the same key replays the revocation"
+    );
+    let grants = value_of(&ok(handle.list_grants(&grants_list(space)).await));
+    let listed = grants["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .find(|grant| grant["grant_id"] == grant_id.as_str())
+        .expect("the revoked grant stays listed");
+    assert_eq!(listed["revision"], 2);
+    assert!(listed["revoked_at"].is_string(), "the grant is revoked");
+}
+
+#[tokio::test]
+async fn a_freeze_is_refused_by_the_next_mutation_without_reopening_the_handle() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    ok(handle.ensure_subject(&subjects_ensure(space)).await);
+
+    let frozen = value_of(&ok(handle
+        .freeze(&freeze_request(space, 1, "fz-freeze"))
+        .await));
+    assert_eq!(frozen["result"]["status"], "frozen");
+    assert_eq!(frozen["result"]["revision"], 2);
+
+    // The same handle, no reopen: the next mutation re-reads the live space status.
+    assert_eq!(
+        reject_code(
+            handle
+                .create_record(&record_create(space, "rec-frozen", "no"))
+                .await
+        ),
+        SpokeRejectCode::SpaceFrozen
+    );
+    assert_eq!(
+        reject_code(handle.ensure_subject(&subjects_ensure(space)).await),
+        SpokeRejectCode::SpaceFrozen
+    );
+    assert_eq!(
+        reject_code(
+            handle
+                .issue_grant(&grant_request(
+                    space,
+                    "caller_else",
+                    &["capture"],
+                    "g-frozen"
+                ))
+                .await
+        ),
+        SpokeRejectCode::SpaceFrozen
+    );
+    let read = value_of(&ok(handle.get_subject(&subjects_get(space)).await));
+    assert_eq!(
+        read["subject"]["status"], "active",
+        "the adapter's read path is not freeze-gated"
+    );
+
+    let frozen_replay = value_of(&ok(handle
+        .freeze(&freeze_request(space, 1, "fz-freeze"))
+        .await));
+    assert_eq!(
+        frozen_replay["receipt_id"], frozen["receipt_id"],
+        "the same key replays the freeze"
+    );
+
+    let unfrozen = value_of(&ok(handle
+        .unfreeze(&unfreeze_request(space, 2, "fz-unfreeze"))
+        .await));
+    assert_eq!(unfrozen["result"]["status"], "active");
+    assert_eq!(unfrozen["result"]["revision"], 3);
+
+    let created_record = value_of(&ok(handle
+        .create_record(&record_create(space, "rec-thawed", "after the thaw"))
+        .await));
+    assert_eq!(
+        created_record["status"], "committed",
+        "an open handle resumes after the unfreeze"
+    );
+    assert_eq!(created_record["result"]["revision"], 1);
 }
