@@ -172,6 +172,12 @@ pub enum CognitiveTaskKind {
     /// Selecting which authorized memory items the main model is shown for the
     /// current turn: hints only, decided by the frozen routing contract.
     Route,
+    /// Extracting anchored claims from one admitted source chunk under the
+    /// run's methodology.
+    IngestExtract,
+    /// Deciding each extracted claim of one chunk: accept, reject or revise
+    /// within that chunk.
+    IngestReview,
 }
 
 /// One structured reasoning request. All content is already authorized —

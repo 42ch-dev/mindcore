@@ -1,0 +1,505 @@
+//! The built-in `mindcore-source-memory-v1` methodology: its fixed prompts, closed output schemas
+//! and the source-bound validation both production roles answer to.
+//!
+//! The module owns no storage and makes no provider call: it turns one role reply into typed
+//! claims or decisions whose every anchor resolves to an exact subrange of one admitted chunk. A
+//! reply that names another chunk, a span outside it, a span the pinned bytes do not carry, a
+//! member the schema does not declare or a replacement anchor is refused here, before any proposal
+//! exists. Structural bounding is not semantic truth: whether the bytes support a claim stays the
+//! reviewer's judgement.
+
+use std::sync::LazyLock;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use mindcore_spi::{CognitiveTaskKind, StructuredReasonRequest};
+use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+
+use super::{IngestChunk, CHUNK_VERSION};
+
+/// The one built-in methodology this runtime serves.
+pub const METHODOLOGY_VERSION: &str = "mindcore-source-memory-v1";
+
+/// The prompt generation of [`METHODOLOGY_VERSION`]. A changed skeleton or schema bumps it.
+pub const PROMPT_VERSION: u64 = 1;
+
+/// The most claims one chunk may yield in a single extractor reply.
+pub const MAX_CLAIMS_PER_CHUNK: usize = 32;
+
+/// Fixed skeleton of the extractor leg; the run's bound extractor reasoner receives it verbatim.
+pub const EXTRACTOR_PROMPT: &str = "Extract the durable claims one source chunk makes for its \
+     subject. Return one claims array holding only claims the chunk itself states. kind names the \
+     claim's sort in two or three words. content.text restates the claim in one self-contained \
+     sentence. anchor names where the chunk states it: chunk_id is the supplied chunk id and \
+     byte_start and byte_end are a half-open byte range over the supplied chunk bytes, with \
+     byte_start before byte_end and both inside the chunk. Never widen a span to cover material \
+     the claim does not state, never merge two claims into one span, and return at most \
+     thirty-two claims. Ids, spans and requests are fixed outside this reply: never invent a \
+     chunk id or a span outside the supplied chunk.";
+
+/// Fixed skeleton of the reviewer leg.
+pub const REVIEWER_PROMPT: &str = "Review the claims one extracted source chunk yielded for its \
+     subject. Return exactly one decision for every claim index, zero through the last index, each \
+     index once. accept keeps the claim as extracted. reject refuses it: reason says why the \
+     chunk's bytes do not support it. revise replaces the claim's kind, its text, or both when the \
+     chunk supports a truer statement: content.text is the replacement and must be non-empty. \
+     accept and reject carry no replacement. Every decision carries a reason. The anchor belongs \
+     to the extractor: never supply, widen or move one, and never decide a claim from another \
+     chunk.";
+
+/// The methodology every run records in its manifest and report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Methodology {
+    pub methodology_version: String,
+    pub prompt_version: u64,
+    pub chunk_version: String,
+}
+
+/// The built-in methodology descriptor a run records.
+pub fn methodology() -> Methodology {
+    Methodology {
+        methodology_version: METHODOLOGY_VERSION.to_owned(),
+        prompt_version: PROMPT_VERSION,
+        chunk_version: CHUNK_VERSION.to_owned(),
+    }
+}
+
+/// Whether `version` names the methodology this runtime serves.
+pub fn is_supported(version: &str) -> bool {
+    version == METHODOLOGY_VERSION
+}
+
+/// Output schema handed to the extractor reasoner. The workflow validates the reply and every
+/// anchor itself; the schema only describes the closed shape.
+pub fn extractor_schema() -> &'static Value {
+    static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
+        json!({
+            "type": "object",
+            "properties": {
+                "claims": {
+                    "type": "array",
+                    "maxItems": MAX_CLAIMS_PER_CHUNK,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "minLength": 1 },
+                            "content": {
+                                "type": "object",
+                                "properties": { "text": { "type": "string", "minLength": 1 } },
+                                "required": ["text"],
+                                "additionalProperties": false,
+                            },
+                            "anchor": {
+                                "type": "object",
+                                "properties": {
+                                    "chunk_id": { "type": "string", "minLength": 1 },
+                                    "byte_start": { "type": "integer", "minimum": 0 },
+                                    "byte_end": { "type": "integer", "minimum": 0 },
+                                },
+                                "required": ["chunk_id", "byte_start", "byte_end"],
+                                "additionalProperties": false,
+                            },
+                        },
+                        "required": ["kind", "content", "anchor"],
+                        "additionalProperties": false,
+                    },
+                },
+            },
+            "required": ["claims"],
+            "additionalProperties": false,
+        })
+    });
+    &SCHEMA
+}
+
+/// Output schema handed to the reviewer reasoner: one decision per claim, and no anchor member
+/// anywhere, so the reviewer cannot supply or move the source of a claim.
+pub fn reviewer_schema() -> &'static Value {
+    static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
+        let index = json!({ "type": "integer", "minimum": 0 });
+        let reason = json!({ "type": "string", "minLength": 1 });
+        let replacement = json!({
+            "type": "object",
+            "properties": { "text": { "type": "string", "minLength": 1 } },
+            "required": ["text"],
+            "additionalProperties": false,
+        });
+        let decide = |action: &str, extra: Value, required: Value| {
+            let mut properties = serde_json::Map::new();
+            properties.insert("index".to_owned(), index.clone());
+            properties.insert("action".to_owned(), json!({ "const": action }));
+            properties.insert("reason".to_owned(), reason.clone());
+            if let Value::Object(members) = extra {
+                properties.extend(members);
+            }
+            json!({
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            })
+        };
+        json!({
+            "type": "object",
+            "properties": {
+                "decisions": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            decide("accept", json!({}), json!(["index", "action", "reason"])),
+                            decide("reject", json!({}), json!(["index", "action", "reason"])),
+                            decide(
+                                "revise",
+                                json!({ "kind": { "type": "string", "minLength": 1 }, "content": replacement }),
+                                json!(["index", "action", "reason", "content"]),
+                            ),
+                        ],
+                    },
+                },
+            },
+            "required": ["decisions"],
+            "additionalProperties": false,
+        })
+    });
+    &SCHEMA
+}
+
+/// The extractor's one request shape over an already-authorized chunk payload.
+pub fn extract_request(payload: &str) -> StructuredReasonRequest<'_> {
+    StructuredReasonRequest {
+        task_kind: CognitiveTaskKind::IngestExtract,
+        system_prompt: EXTRACTOR_PROMPT,
+        user_payload: payload,
+        output_schema: extractor_schema(),
+    }
+}
+
+/// The reviewer's one request shape over an already-authorized chunk payload.
+pub fn review_request(payload: &str) -> StructuredReasonRequest<'_> {
+    StructuredReasonRequest {
+        task_kind: CognitiveTaskKind::IngestReview,
+        system_prompt: REVIEWER_PROMPT,
+        user_payload: payload,
+        output_schema: reviewer_schema(),
+    }
+}
+
+/// The source an anchor resolved to: the admitted chunk, the anchor's absolute byte span in the
+/// pinned version and the BLAKE3 of exactly those bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatedAnchor {
+    pub document_id: String,
+    pub version: u64,
+    pub chunk_id: String,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    /// Lowercase BLAKE3 of the anchor's exact bytes.
+    pub digest: String,
+}
+
+/// One extractor claim whose anchor resolved inside the supplied chunk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatedClaim {
+    /// The claim's position in the reply: the index a reviewer decision names.
+    pub index: u32,
+    pub kind: String,
+    pub text: String,
+    pub anchor: ValidatedAnchor,
+}
+
+/// What the reviewer decided about one claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewAction {
+    Accept,
+    Reject,
+    Revise,
+}
+
+/// One reviewed claim: the extractor's claim and anchor, unchanged, plus the decision's outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewedClaim {
+    pub claim: ValidatedClaim,
+    pub action: ReviewAction,
+    /// The replacement kind for a revise; the extractor's kind otherwise.
+    pub kind: String,
+    /// The replacement text for a revise; the extractor's text otherwise.
+    pub text: String,
+    pub reason: String,
+}
+
+/// The extractor reply, before any anchor is resolved.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtractorOutput {
+    claims: Vec<Claim>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    kind: String,
+    content: ClaimContent,
+    anchor: ClaimAnchor,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimContent {
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimAnchor {
+    chunk_id: String,
+    byte_start: u64,
+    byte_end: u64,
+}
+
+/// The reviewer reply, before it is matched against the chunk's claims.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewerOutput {
+    decisions: Vec<ReviewDecision>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDecision {
+    index: u32,
+    action: ReviewAction,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    content: Option<ClaimContent>,
+    reason: String,
+}
+
+/// Validate one extractor reply against the exact admitted chunk it was prompted with.
+///
+/// Every claim must anchor inside `chunk`, every span must fall on `document`'s UTF-8 boundaries
+/// and the chunk's own digest must still match the bytes handed in, so a reply cannot be validated
+/// against bytes other than the journaled ones. Claims keep their reply order, and each one's index
+/// is that position — the only index a reviewer decision may name.
+pub fn validate_extractor_output(
+    value: &Value,
+    chunk: &IngestChunk,
+    document: &str,
+) -> SpokeResult<Vec<ValidatedClaim>> {
+    finish(extracted(value, chunk, document))
+}
+
+fn extracted(
+    value: &Value,
+    chunk: &IngestChunk,
+    document: &str,
+) -> Result<Vec<ValidatedClaim>, SpokeReject> {
+    let ExtractorOutput { claims } = decode(value, "extractor")?;
+    if claims.len() > MAX_CLAIMS_PER_CHUNK {
+        return Err(refused(format!(
+            "the extractor returned {} claims for one chunk, more than the {MAX_CLAIMS_PER_CHUNK} the methodology admits",
+            claims.len()
+        )));
+    }
+    prove_chunk(chunk, document)?;
+    let mut validated = Vec::with_capacity(claims.len());
+    for (position, claim) in claims.into_iter().enumerate() {
+        let index = position as u32;
+        if claim.kind.trim().is_empty() {
+            return Err(refused(format!("claim {index} carries no kind")));
+        }
+        if claim.content.text.trim().is_empty() {
+            return Err(refused(format!("claim {index} carries no text")));
+        }
+        let anchor = resolve_anchor(&claim.anchor, chunk, document)?;
+        validated.push(ValidatedClaim {
+            index,
+            kind: claim.kind,
+            text: claim.content.text,
+            anchor,
+        });
+    }
+    Ok(validated)
+}
+
+/// Validate one reviewer reply against the exact claims the extractor produced for its chunk.
+///
+/// The reply must decide every claim index exactly once. Each reviewed claim carries the
+/// extractor's claim and anchor unchanged, so no decision can move a claim to another chunk or
+/// another span; a revise may replace only the kind and the text.
+pub fn validate_reviewer_output(
+    value: &Value,
+    claims: &[ValidatedClaim],
+) -> SpokeResult<Vec<ReviewedClaim>> {
+    finish(reviewed(value, claims))
+}
+
+fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClaim>, SpokeReject> {
+    let ReviewerOutput { decisions } = decode(value, "reviewer")?;
+    if decisions.len() != claims.len() {
+        return Err(refused(format!(
+            "the reviewer returned {} decisions for {} claims",
+            decisions.len(),
+            claims.len()
+        )));
+    }
+    let mut decided: Vec<Option<ReviewedClaim>> = vec![None; claims.len()];
+    for decision in decisions {
+        let Some(slot) = decided.get_mut(decision.index as usize) else {
+            return Err(refused(format!(
+                "the reviewer decided claim {} which this chunk did not yield",
+                decision.index
+            )));
+        };
+        if slot.is_some() {
+            return Err(refused(format!(
+                "the reviewer decided claim {} more than once",
+                decision.index
+            )));
+        }
+        if decision.reason.trim().is_empty() {
+            return Err(refused(format!(
+                "decision {} carries no reason",
+                decision.index
+            )));
+        }
+        let claim = &claims[decision.index as usize];
+        let (kind, text) = match decision.action {
+            ReviewAction::Accept | ReviewAction::Reject => {
+                if decision.kind.is_some() || decision.content.is_some() {
+                    return Err(refused(format!(
+                        "decision {} replaces a claim it does not revise",
+                        decision.index
+                    )));
+                }
+                (claim.kind.clone(), claim.text.clone())
+            }
+            ReviewAction::Revise => {
+                let Some(content) = decision.content else {
+                    return Err(refused(format!(
+                        "the revise of claim {} carries no replacement text",
+                        decision.index
+                    )));
+                };
+                if content.text.trim().is_empty() {
+                    return Err(refused(format!(
+                        "the revise of claim {} carries empty replacement text",
+                        decision.index
+                    )));
+                }
+                let kind = decision.kind.unwrap_or_else(|| claim.kind.clone());
+                if kind.trim().is_empty() {
+                    return Err(refused(format!(
+                        "the revise of claim {} carries no kind",
+                        decision.index
+                    )));
+                }
+                (kind, content.text)
+            }
+        };
+        *slot = Some(ReviewedClaim {
+            claim: claim.clone(),
+            action: decision.action,
+            kind,
+            text,
+            reason: decision.reason,
+        });
+    }
+    let mut reviewed = Vec::with_capacity(claims.len());
+    for (position, slot) in decided.into_iter().enumerate() {
+        let Some(claim) = slot else {
+            return Err(refused(format!(
+                "the reviewer decided no claim at index {position}"
+            )));
+        };
+        reviewed.push(claim);
+    }
+    Ok(reviewed)
+}
+
+/// Prove the bytes being validated are the journaled chunk's own.
+fn prove_chunk(chunk: &IngestChunk, document: &str) -> Result<(), SpokeReject> {
+    let (Ok(start), Ok(end)) = (usize::try_from(chunk.start), usize::try_from(chunk.end)) else {
+        return Err(refused("the chunk span does not fit this machine"));
+    };
+    let Some(body) = document.get(start..end) else {
+        return Err(refused(
+            "the pinned document does not carry the chunk's byte span",
+        ));
+    };
+    if blake3::hash(body.as_bytes()).to_hex().as_str() != chunk.digest {
+        return Err(refused(
+            "the chunk digest does not match the bytes being validated",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve one claim's anchor to the exact subrange of the supplied chunk it names.
+fn resolve_anchor(
+    anchor: &ClaimAnchor,
+    chunk: &IngestChunk,
+    document: &str,
+) -> Result<ValidatedAnchor, SpokeReject> {
+    if anchor.chunk_id != chunk.chunk_id {
+        return Err(refused(format!(
+            "the claim anchors to chunk {} instead of the supplied chunk {}",
+            anchor.chunk_id, chunk.chunk_id
+        )));
+    }
+    if anchor.byte_start >= anchor.byte_end {
+        return Err(refused("the claim's span is empty or runs backwards"));
+    }
+    if anchor.byte_start < chunk.start || anchor.byte_end > chunk.end {
+        return Err(refused(format!(
+            "the claim's span {}..{} falls outside the chunk's {}..{}",
+            anchor.byte_start, anchor.byte_end, chunk.start, chunk.end
+        )));
+    }
+    let (Ok(start), Ok(end)) = (
+        usize::try_from(anchor.byte_start),
+        usize::try_from(anchor.byte_end),
+    ) else {
+        return Err(refused("the claim's span does not fit this machine"));
+    };
+    let Some(bytes) = document.get(start..end) else {
+        return Err(refused(
+            "the claim's span does not fall on the document's UTF-8 boundaries",
+        ));
+    };
+    Ok(ValidatedAnchor {
+        document_id: chunk.document_id.clone(),
+        version: chunk.version,
+        chunk_id: chunk.chunk_id.clone(),
+        byte_start: anchor.byte_start,
+        byte_end: anchor.byte_end,
+        digest: blake3::hash(bytes.as_bytes()).to_hex().to_string(),
+    })
+}
+
+/// Decode one role reply under its closed schema; an undeclared member refuses here.
+fn decode<T: DeserializeOwned>(value: &Value, role: &str) -> Result<T, SpokeReject> {
+    T::deserialize(value).map_err(|error| {
+        refused(format!(
+            "the {role} reply does not match the closed schema: {error}"
+        ))
+    })
+}
+
+fn refused(message: impl Into<String>) -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: message.into(),
+        details: None,
+    }
+}
+
+fn finish<T>(outcome: Result<T, SpokeReject>) -> SpokeResult<T> {
+    match outcome {
+        Ok(value) => SpokeResult::Ok(value),
+        Err(reject) => SpokeResult::Reject(reject),
+    }
+}
