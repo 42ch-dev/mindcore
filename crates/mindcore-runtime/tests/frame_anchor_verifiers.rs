@@ -38,6 +38,10 @@ const FACT_MARKER: &str = "MARKER-FACT-PAYLOAD-DO-NOT-LEAK";
 
 const DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Note {#note kind=note}\n\nMARKER-SOURCE-BODY-DO-NOT-LEAK Keep this.\n";
 
+/// The source document published while a frame is in release: the same canonical path and section
+/// id, different body prose, so the head and its digest both move.
+const MOVED_DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Note {#note kind=note}\n\nMARKER-SOURCE-BODY-DO-NOT-LEAK Keep this, revised.\n";
+
 fn principal() -> Principal {
     serde_json::from_value(json!({
         "principal_id": OWNER,
@@ -404,6 +408,18 @@ impl Fixture {
         &self,
         now: DateTime<Utc>,
     ) -> Result<(mindcore_spi::MindFrame, usize), SpokeReject> {
+        match self.assemble_observed(now).await {
+            (Ok(frame), providers) => Ok((frame, providers)),
+            (Err(reject), _) => Err(reject),
+        }
+    }
+
+    /// The same assembly at a pinned time, keeping the provider count whether the frame assembles
+    /// or refuses: a refused assembly must still be observed to call no provider.
+    async fn assemble_observed(
+        &self,
+        now: DateTime<Utc>,
+    ) -> (Result<mindcore_spi::MindFrame, SpokeReject>, usize) {
         let providers = Arc::new(ProviderCounter::default());
         let handle = self.handle(now, providers.clone()).await;
         let admission = FrameAdmission::default();
@@ -415,13 +431,14 @@ impl Fixture {
             freshness: &Unreachable,
             documents: &documents,
         };
-        match handle
+        let result = match handle
             .assemble_mind_frame(&self.request(), &deps, now, None)
             .await
         {
-            SpokeResult::Ok(frame) => Ok((frame, providers.count())),
+            SpokeResult::Ok(frame) => Ok(frame),
             SpokeResult::Reject(reject) => Err(reject),
-        }
+        };
+        (result, providers.count())
     }
 }
 
@@ -634,7 +651,8 @@ async fn an_unprovable_fact_anchor_refuses_bodylessly() {
     ];
     for (case, anchor) in cases {
         fixture.put_fact("spec.fact", anchor).await;
-        match fixture.assemble().await {
+        let (result, providers) = fixture.assemble_observed(Utc::now()).await;
+        match result {
             Err(refusal) => {
                 assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{case}");
                 assert!(
@@ -644,10 +662,9 @@ async fn an_unprovable_fact_anchor_refuses_bodylessly() {
                     refusal.message
                 );
                 assert_bodyless(&refusal, case);
+                assert_eq!(providers, 0, "{case}: the refusal calls no provider");
             }
-            Ok((_, providers)) => {
-                panic!("{case}: an unprovable anchor must refuse the frame; providers={providers}")
-            }
+            Ok(_) => panic!("{case}: an unprovable anchor must refuse the frame"),
         }
         fixture.drop_fact("spec.fact").await;
     }
@@ -663,7 +680,8 @@ async fn a_cross_tenant_fact_anchor_refuses_without_reaching_the_foreign_source(
     let mut anchor = fixture.anchor("", 0, DOCUMENT.len() as u64, &foreign_digest);
     anchor["extensions"]["mindcore"]["document_ref"]["collection"] = json!(foreign_collection);
     fixture.put_fact("spec.fact", anchor).await;
-    match fixture.assemble().await {
+    let (result, providers) = fixture.assemble_observed(Utc::now()).await;
+    match result {
         Err(refusal) => {
             assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "cross-tenant");
             assert!(
@@ -672,9 +690,10 @@ async fn a_cross_tenant_fact_anchor_refuses_without_reaching_the_foreign_source(
                 refusal.message
             );
             assert_bodyless(&refusal, "cross-tenant");
+            assert_eq!(providers, 0, "the refusal calls no provider");
         }
-        Ok((frame, providers)) => panic!(
-            "a foreign-tenant source must refuse the frame; rules={} providers={providers}",
+        Ok(frame) => panic!(
+            "a foreign-tenant source must refuse the frame; rules={}",
             frame.m1.len()
         ),
     }
@@ -702,7 +721,8 @@ async fn a_storage_failure_during_whole_document_resolution_stays_a_storage_erro
     // The document's tree object alone is unreadable: every commit object the head and rule reads
     // need stays intact, so the failure surfaces where the Fact's source bytes are read.
     fixture.corrupt_document_tree();
-    match fixture.assemble().await {
+    let (result, providers) = fixture.assemble_observed(Utc::now()).await;
+    match result {
         Err(refusal) => {
             assert_eq!(
                 refusal.code,
@@ -715,9 +735,10 @@ async fn a_storage_failure_during_whole_document_resolution_stays_a_storage_erro
                 "the fixed bodyless storage text"
             );
             assert_bodyless(&refusal, "storage-failure");
+            assert_eq!(providers, 0, "the refusal calls no provider");
         }
-        Ok((frame, providers)) => panic!(
-            "an unreadable source must refuse the frame; rules={} providers={providers}",
+        Ok(frame) => panic!(
+            "an unreadable source must refuse the frame; rules={}",
             frame.m1.len()
         ),
     }
@@ -1092,8 +1113,10 @@ async fn a_storage_failure_during_memory_resolution_stays_a_storage_error() {
 }
 
 /// AC: both production entry paths — the `Mind` facade and the SPOKE frame tool — receive the
-/// admission-bound verifiers, so a valid Fact and a full Memory anchor assemble on each, and
-/// neither calls a provider.
+/// admission-bound verifiers, so a valid Fact and a full Memory anchor assemble on each. The
+/// in-process entries' provider counters are observed at zero; the standalone tool composes its
+/// own session with no provider injection seam, so its zero-call claim rests on the shared
+/// assembly path rather than on an observed counter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_production_entry_paths_release_verified_anchors() {
     let fixture = Fixture::open().await;
@@ -1166,7 +1189,8 @@ async fn both_production_entry_paths_refuse_an_invalid_fact_anchor() {
         )
         .await;
 
-    match fixture.assemble().await {
+    let (result, providers) = fixture.assemble_observed(Utc::now()).await;
+    match result {
         Err(refusal) => {
             assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
             assert!(
@@ -1176,35 +1200,42 @@ async fn both_production_entry_paths_refuse_an_invalid_fact_anchor() {
                 refusal.message
             );
             assert_bodyless(&refusal, "facade");
+            assert_eq!(providers, 0, "the refusal calls no provider");
         }
-        Ok((_, providers)) => {
-            panic!("an invalid Fact must refuse the facade; providers={providers}")
-        }
+        Ok(_) => panic!("an invalid Fact must refuse the facade"),
     }
 
     let now = Utc::now();
-    let handle = fixture
-        .handle(now, Arc::new(ProviderCounter::default()))
-        .await;
-    for (path, result) in [
-        (
-            "facade-json",
-            handle.assemble_frame(fixture.arguments(now)).await,
-        ),
-        ("tool", fixture.assemble_tool(now).await),
-    ] {
-        match result {
-            SpokeResult::Reject(refusal) => {
-                assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{path}");
-                assert!(
-                    refusal.message.contains("UNANCHORED_HARD_RULE"),
-                    "{path}: the existing named failure: {}",
-                    refusal.message
-                );
-                assert_bodyless(&refusal, path);
-            }
-            SpokeResult::Ok(_) => panic!("{path}: an invalid Fact must refuse the frame"),
+    let json_providers = Arc::new(ProviderCounter::default());
+    let handle = fixture.handle(now, json_providers.clone()).await;
+    match handle.assemble_frame(fixture.arguments(now)).await {
+        SpokeResult::Reject(refusal) => {
+            assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "facade-json");
+            assert!(
+                refusal.message.contains("UNANCHORED_HARD_RULE"),
+                "facade-json: the existing named failure: {}",
+                refusal.message
+            );
+            assert_bodyless(&refusal, "facade-json");
+            assert_eq!(json_providers.count(), 0, "the refusal calls no provider");
         }
+        SpokeResult::Ok(_) => panic!("facade-json: an invalid Fact must refuse the frame"),
+    }
+
+    // The standalone tool composes its own `FrameComposition` with no provider injection seam, so
+    // its provider count cannot be observed here. It is asserted only for the same named refusal;
+    // the zero-provider claim for this case rests on the two in-process entries above.
+    match fixture.assemble_tool(now).await {
+        SpokeResult::Reject(refusal) => {
+            assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "tool");
+            assert!(
+                refusal.message.contains("UNANCHORED_HARD_RULE"),
+                "tool: the existing named failure: {}",
+                refusal.message
+            );
+            assert_bodyless(&refusal, "tool");
+        }
+        SpokeResult::Ok(_) => panic!("tool: an invalid Fact must refuse the frame"),
     }
 }
 
@@ -1279,36 +1310,36 @@ async fn both_production_entry_paths_release_no_unverified_memory() {
     }
 }
 
-/// A frame session whose admitted snapshot retires the source document's disclosure after every
-/// anchor has resolved: no earlier comparison reads the grant again, so only the served read set
-/// at the release checkpoint can stop the frame.
-struct RetiringSource {
+/// A frame session whose admitted snapshot publishes a new version of the source document on the
+/// release window's last read: every anchor has resolved against the admitted version and the
+/// content comparison has run, so only the served read set can still stop the frame.
+struct MovingSource {
     inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+    repositories: Arc<mindcore_spoke::entry::TenantRepos>,
     pool: sqlx::SqlitePool,
     collection: String,
-    entry_id: String,
     admissions: AtomicUsize,
 }
 
-impl RetiringSource {
+impl MovingSource {
     fn new(
         inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+        repositories: Arc<mindcore_spoke::entry::TenantRepos>,
         pool: sqlx::SqlitePool,
         collection: &str,
-        entry_id: &str,
     ) -> Self {
         Self {
             inner,
+            repositories,
             pool,
             collection: collection.to_owned(),
-            entry_id: entry_id.to_owned(),
             admissions: AtomicUsize::new(0),
         }
     }
 }
 
 #[async_trait]
-impl mindcore_spi::frame::FrameSession for RetiringSource {
+impl mindcore_spi::frame::FrameSession for MovingSource {
     fn principal(&self) -> &Principal {
         self.inner.principal()
     }
@@ -1319,26 +1350,26 @@ impl mindcore_spi::frame::FrameSession for RetiringSource {
     ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
         let snapshot = self.inner.admit(mind_id).await?;
         if self.admissions.fetch_add(1, Ordering::SeqCst) == 1 {
-            return Ok(Box::new(RetiringSourceSnapshot {
+            return Ok(Box::new(MovingSourceSnapshot {
                 inner: snapshot,
+                repositories: &self.repositories,
                 pool: &self.pool,
                 collection: &self.collection,
-                entry_id: &self.entry_id,
             }));
         }
         Ok(snapshot)
     }
 }
 
-struct RetiringSourceSnapshot<'a> {
+struct MovingSourceSnapshot<'a> {
     inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
+    repositories: &'a Arc<mindcore_spoke::entry::TenantRepos>,
     pool: &'a sqlx::SqlitePool,
     collection: &'a str,
-    entry_id: &'a str,
 }
 
 #[async_trait]
-impl mindcore_spi::frame::FrameSnapshot for RetiringSourceSnapshot<'_> {
+impl mindcore_spi::frame::FrameSnapshot for MovingSourceSnapshot<'_> {
     fn content(&self) -> &mindcore_spi::frame::FrameContent {
         self.inner.content()
     }
@@ -1356,19 +1387,7 @@ impl mindcore_spi::frame::FrameSnapshot for RetiringSourceSnapshot<'_> {
     }
 
     async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
-        let heads = self.inner.document_heads().await?;
-        // The release window's last read before its checkpoint: every anchor has resolved and the
-        // content comparison has run, so only the served read set can still stop the frame.
-        sqlx::query(
-            "UPDATE knowledge_entries SET revoked_at = '2020-01-01T00:00:00Z' \
-             WHERE collection = ? AND entry_id = ?",
-        )
-        .bind(self.collection)
-        .bind(self.entry_id)
-        .execute(self.pool)
-        .await
-        .map_err(|_| SpiError::InvalidInput("the disclosure row is unavailable".into()))?;
-        Ok(heads)
+        self.inner.document_heads().await
     }
 
     async fn search(&self, input: &RetrievalInput) -> Result<RetrievalResponse, SpiError> {
@@ -1384,12 +1403,58 @@ impl mindcore_spi::frame::FrameSnapshot for RetiringSourceSnapshot<'_> {
     }
 
     async fn revalidate_release(&self) -> Result<(), SpiError> {
+        // The release checkpoint's own first read is the live admitted read set: publish and
+        // project a new source version here, so only that re-derivation can see the movement.
+        self.move_source().await?;
         self.inner.revalidate_release().await
     }
 }
 
+impl MovingSourceSnapshot<'_> {
+    /// Publish a new version of the source document and project it into the live read set.
+    async fn move_source(&self) -> Result<(), SpiError> {
+        let documents = match self.repositories.for_tenant(TENANT).await {
+            SpokeResult::Ok(documents) => documents,
+            SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+        };
+        let document = DocumentRef {
+            collection: self.collection.to_owned(),
+            entry_id: SOURCE.into(),
+        };
+        let attempt = documents
+            .begin_attempt()
+            .await
+            .map_err(|_| SpiError::InvalidInput("the source attempt is unavailable".into()))?;
+        let staged = documents
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.rules.md",
+                bytes: MOVED_DOCUMENT,
+                expected_base: Some(1),
+                attempt: &attempt,
+            })
+            .await
+            .map_err(|_| SpiError::InvalidInput("the source revision is unavailable".into()))?;
+        documents
+            .publish(&attempt, &staged)
+            .await
+            .map_err(|_| SpiError::InvalidInput("the source head is unavailable".into()))?;
+        match mindcore_spoke::MindKnowledgePort::ensure_collection(
+            self.pool,
+            documents.as_ref(),
+            self.collection,
+        )
+        .await
+        {
+            SpokeResult::Ok(()) => Ok(()),
+            SpokeResult::Reject(reject) => Err(SpiError::Settlement(reject)),
+        }
+    }
+}
+
 /// AC: source movement between admission and release still refuses through the existing release
-/// checkpoint, even when the Fact and Memory anchors verified at admission.
+/// checkpoint. The source document gains a new version after the Fact and Memory anchors verified
+/// against version 1, so the admitted read set no longer matches the live one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_movement_between_admission_and_release_still_refuses() {
     let fixture = Fixture::open().await;
@@ -1418,13 +1483,15 @@ async fn source_movement_between_admission_and_release_still_refuses() {
     assert!(admitted.m1.iter().any(|rule| rule.entry_id == "spec.fact"));
     assert!(Fixture::memory_item(&admitted, "rec_note"));
 
-    let retiring = Arc::new(RetiringSource::new(
+    let moving = Arc::new(MovingSource::new(
         session,
+        fixture.repos.clone(),
         fixture.pool.clone(),
         &fixture.collection,
-        SOURCE,
     ));
-    match fixture.assemble_with(retiring).await {
+    // This path drives `SpiMindWorkflows` over the session directly, so it has no provider port
+    // to observe; the facade's own counters are observed in the cases above.
+    match fixture.assemble_with(moving).await {
         Err(refusal) => {
             assert_eq!(
                 refusal.code,
@@ -1440,9 +1507,25 @@ async fn source_movement_between_admission_and_release_still_refuses() {
             );
         }
         Ok(frame) => panic!(
-            "a source retired between admission and release must refuse; rules={} memory={}",
+            "a source that moved between admission and release must refuse; rules={} memory={}",
             frame.m1.len(),
             frame.m2.len()
+        ),
+    }
+    // The moved version really is the live head: the next assembly resolves anchors against it.
+    let (after, _) = fixture.assemble_observed(Utc::now()).await;
+    match after {
+        Err(refusal) => {
+            assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+            assert!(
+                refusal.message.contains("UNANCHORED_HARD_RULE"),
+                "the anchor now names the previous version: {}",
+                refusal.message
+            );
+        }
+        Ok(frame) => panic!(
+            "a moved source must not verify the version-1 anchor; rules={}",
+            frame.m1.len()
         ),
     }
 }
