@@ -16,8 +16,24 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 
-/// The one state a run and its chunks are journaled in: nothing in this plan executes them.
+/// The state a run and its chunks are journaled in before any role runs.
 pub const STATE_DECLARED: &str = "declared";
+/// The extractor leg is running or its checkpoint is durable.
+pub const STATE_EXTRACTING: &str = "extracting";
+/// The reviewer leg is running or its checkpoint is durable.
+pub const STATE_REVIEWING: &str = "reviewing";
+/// Every claim of the chunk settled into a record.
+pub const STATE_COMMITTED: &str = "committed";
+/// The chunk yielded nothing to record.
+pub const STATE_REJECTED: &str = "rejected";
+/// A settlement is held for a human decision.
+pub const STATE_PENDING: &str = "pending";
+/// The chunk's role or settlement work ended in an error.
+pub const STATE_FAILED: &str = "failed";
+/// Every chunk and every proposal of the run reached a terminal outcome.
+pub const STATE_COMPLETED: &str = "completed";
+/// The run ended with work that is still open or uncertain.
+pub const STATE_PARTIAL: &str = "partial";
 
 /// One deterministic source chunk: a byte span of one pinned document version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +49,60 @@ pub struct IngestChunk {
     pub end: u64,
     /// Lowercase BLAKE3 of the span's bytes.
     pub digest: String,
-    /// The checkpoint state; s01 emits only [`STATE_DECLARED`].
+    /// The chunk's checkpoint state.
     pub state: String,
+    /// Lowercase JCS SHA-256 of the checkpointed extractor reply, when one is durable.
+    #[serde(default)]
+    pub extractor_digest: Option<String>,
+    /// Lowercase JCS SHA-256 of the checkpointed reviewer reply, when one is durable.
+    #[serde(default)]
+    pub reviewer_digest: Option<String>,
+    /// Why this chunk ended without a record, when it did.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// One run's scope: every key of this journal is the Mind, the requester and the run.
+#[derive(Clone, Copy, Debug)]
+pub struct RunKey<'a> {
+    pub space_id: &'a str,
+    pub requester: &'a str,
+    pub run_id: &'a str,
+}
+
+/// Both role replies one chunk carries, as the providers answered them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChunkCheckpoint {
+    pub chunk_id: String,
+    pub extractor_output: Option<String>,
+    pub reviewer_output: Option<String>,
+}
+
+/// One settled proposal: the extractor's claim, the reviewer's decision and the outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalRow {
+    pub proposal_id: String,
+    pub chunk_id: String,
+    pub claim_index: u32,
+    pub kind: String,
+    pub text: String,
+    /// The extractor's [`ValidatedAnchor`](crate::ingest) as the journal holds it.
+    pub anchor: Value,
+    pub extractor_digest: String,
+    pub reviewer_digest: String,
+    /// `accept`, `reject` or `revise`.
+    pub action: String,
+    pub reviewer_reason: String,
+    /// `committed`, `rejected`, `pending` or `failed`.
+    pub outcome: String,
+    pub detail: Option<String>,
+    /// Whether a resumed pass retries this proposal: an uncertain settlement does, a policy
+    /// deferral does not.
+    pub retryable: bool,
+    pub candidate_id: Option<String>,
+    pub capture_receipt_id: Option<String>,
+    pub review_receipt_id: Option<String>,
+    pub record_ids: Vec<String>,
 }
 
 /// One journaled run with its chunks, in ordinal order.
@@ -234,7 +302,19 @@ pub async fn status(
 type RunRow = (String, String, String, Option<String>);
 
 /// The chunk columns `read_run` selects, in ordinal order.
-type ChunkRow = (String, String, i64, i64, i64, i64, String, String);
+type ChunkRow = (
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 /// The run row and its chunks, read on one connection.
 async fn read_run(
@@ -271,7 +351,7 @@ async fn read_run(
     };
     let rows: Result<Vec<ChunkRow>, sqlx::Error> = sqlx::query_as(
         "SELECT chunk_id, document_id, document_version, ordinal, byte_start, byte_end, \
-             digest, state \
+             digest, state, extractor_digest, reviewer_digest, reason \
              FROM ingest_chunks WHERE space_id = ? AND requester = ? AND run_id = ? \
              ORDER BY ordinal",
     )
@@ -285,7 +365,20 @@ async fn read_run(
         Err(_) => return storage(),
     };
     let mut chunks = Vec::with_capacity(rows.len());
-    for (chunk_id, document_id, version, ordinal, start, end, digest, state) in rows {
+    for (
+        chunk_id,
+        document_id,
+        version,
+        ordinal,
+        start,
+        end,
+        digest,
+        state,
+        extractor_digest,
+        reviewer_digest,
+        reason,
+    ) in rows
+    {
         let (Ok(version), Ok(ordinal), Ok(start), Ok(end)) = (
             u64::try_from(version),
             u32::try_from(ordinal),
@@ -303,6 +396,9 @@ async fn read_run(
             end,
             digest,
             state,
+            extractor_digest,
+            reviewer_digest,
+            reason,
         });
     }
     SpokeResult::Ok(Some(IngestRun {
@@ -313,6 +409,311 @@ async fn read_run(
         report,
         chunks,
     }))
+}
+
+/// Move a run out of `declared`: the caller has already passed every preflight check, so this is
+/// the first row the executor writes.
+pub async fn begin(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<()> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "UPDATE ingest_runs SET state = ?, updated_at = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ?",
+    )
+    .bind(STATE_EXTRACTING)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .execute(pool)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        _ => storage(),
+    }
+}
+
+/// Journal one chunk's validated extractor reply before its review starts.
+pub async fn checkpoint_extractor(
+    pool: &SqlitePool,
+    key: RunKey<'_>,
+    chunk_id: &str,
+    output_json: &str,
+    digest: &str,
+) -> SpokeResult<()> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "UPDATE ingest_chunks SET extractor_output_json = ?, extractor_digest = ?, \
+         state = ?, reason = NULL, updated_at = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+    )
+    .bind(output_json)
+    .bind(digest)
+    .bind(STATE_EXTRACTING)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(chunk_id)
+    .execute(pool)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        _ => storage(),
+    }
+}
+
+/// Journal one chunk's validated reviewer reply before settlement starts.
+pub async fn checkpoint_reviewer(
+    pool: &SqlitePool,
+    key: RunKey<'_>,
+    chunk_id: &str,
+    output_json: &str,
+    digest: &str,
+) -> SpokeResult<()> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "UPDATE ingest_chunks SET reviewer_output_json = ?, reviewer_digest = ?, \
+         state = ?, reason = NULL, updated_at = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+    )
+    .bind(output_json)
+    .bind(digest)
+    .bind(STATE_REVIEWING)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(chunk_id)
+    .execute(pool)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        _ => storage(),
+    }
+}
+
+/// Record a chunk's terminal (or held) state and, when it has one, the error that ended its work.
+pub async fn set_chunk_state(
+    pool: &SqlitePool,
+    key: RunKey<'_>,
+    chunk_id: &str,
+    state: &str,
+    reason: Option<&str>,
+) -> SpokeResult<()> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "UPDATE ingest_chunks SET state = ?, reason = ?, updated_at = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+    )
+    .bind(state)
+    .bind(reason)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(chunk_id)
+    .execute(pool)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        _ => storage(),
+    }
+}
+
+/// The checkpoint columns `checkpoints` selects, in ordinal order.
+type CheckpointRow = (String, Option<String>, Option<String>);
+
+/// Both role replies of every chunk in the run, in ordinal order.
+pub async fn checkpoints(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<Vec<ChunkCheckpoint>> {
+    let rows: Result<Vec<CheckpointRow>, sqlx::Error> = sqlx::query_as(
+        "SELECT chunk_id, extractor_output_json, reviewer_output_json FROM ingest_chunks \
+         WHERE space_id = ? AND requester = ? AND run_id = ? ORDER BY ordinal",
+    )
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .fetch_all(pool)
+    .await;
+    match rows {
+        Ok(rows) => SpokeResult::Ok(
+            rows.into_iter()
+                .map(
+                    |(chunk_id, extractor_output, reviewer_output)| ChunkCheckpoint {
+                        chunk_id,
+                        extractor_output,
+                        reviewer_output,
+                    },
+                )
+                .collect(),
+        ),
+        Err(_) => storage(),
+    }
+}
+
+/// Write one proposal's outcome under its stable identity, replacing this pass's earlier reading
+/// of the same proposal and leaving ``created_at`` as first written.
+pub async fn record_proposal(
+    pool: &SqlitePool,
+    key: RunKey<'_>,
+    proposal: &ProposalRow,
+) -> SpokeResult<()> {
+    let (anchor, record_ids) = match (
+        serde_json::to_string(&proposal.anchor),
+        serde_json::to_string(&proposal.record_ids),
+    ) {
+        (Ok(anchor), Ok(record_ids)) => (anchor, record_ids),
+        _ => return storage(),
+    };
+    let claim_index = i64::from(proposal.claim_index);
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "INSERT INTO ingest_proposals \
+         (space_id, requester, run_id, proposal_id, chunk_id, claim_index, kind, text, anchor_json, \
+          extractor_digest, reviewer_digest, action, reviewer_reason, outcome, detail, retryable, \
+          candidate_id, capture_receipt_id, review_receipt_id, record_ids_json, created_at, \
+          updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (space_id, requester, run_id, proposal_id) DO UPDATE SET \
+          outcome = excluded.outcome, detail = excluded.detail, retryable = excluded.retryable, \
+          candidate_id = excluded.candidate_id, \
+          capture_receipt_id = excluded.capture_receipt_id, \
+          review_receipt_id = excluded.review_receipt_id, \
+          record_ids_json = excluded.record_ids_json, updated_at = excluded.updated_at",
+    )
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(&proposal.proposal_id)
+    .bind(&proposal.chunk_id)
+    .bind(claim_index)
+    .bind(&proposal.kind)
+    .bind(&proposal.text)
+    .bind(&anchor)
+    .bind(&proposal.extractor_digest)
+    .bind(&proposal.reviewer_digest)
+    .bind(&proposal.action)
+    .bind(&proposal.reviewer_reason)
+    .bind(&proposal.outcome)
+    .bind(&proposal.detail)
+    .bind(i64::from(proposal.retryable))
+    .bind(&proposal.candidate_id)
+    .bind(&proposal.capture_receipt_id)
+    .bind(&proposal.review_receipt_id)
+    .bind(&record_ids)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        _ => storage(),
+    }
+}
+
+/// Every settled proposal of the run, in chunk ordinal then claim index order.
+pub async fn proposals(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<Vec<ProposalRow>> {
+    let rows: Result<Vec<ProposalColumns>, sqlx::Error> = sqlx::query_as(
+        "SELECT p.proposal_id, p.chunk_id, p.claim_index, p.kind, p.text, p.anchor_json, \
+                p.extractor_digest, p.reviewer_digest, p.action, p.reviewer_reason, p.outcome, \
+                p.detail, p.retryable, p.candidate_id, p.capture_receipt_id, \
+                p.review_receipt_id, p.record_ids_json \
+         FROM ingest_proposals p \
+         JOIN ingest_chunks c \
+           ON c.space_id = p.space_id AND c.requester = p.requester AND c.run_id = p.run_id \
+          AND c.chunk_id = p.chunk_id \
+         WHERE p.space_id = ? AND p.requester = ? AND p.run_id = ? \
+         ORDER BY c.ordinal, p.claim_index",
+    )
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return storage(),
+    };
+    match rows
+        .into_iter()
+        .map(proposal_of)
+        .collect::<Option<Vec<_>>>()
+    {
+        Some(proposals) => SpokeResult::Ok(proposals),
+        None => storage(),
+    }
+}
+
+/// The proposal columns `proposals` selects, before the JSON members are decoded.
+#[derive(sqlx::FromRow)]
+struct ProposalColumns {
+    proposal_id: String,
+    chunk_id: String,
+    claim_index: i64,
+    kind: String,
+    text: String,
+    anchor_json: String,
+    extractor_digest: String,
+    reviewer_digest: String,
+    action: String,
+    reviewer_reason: String,
+    outcome: String,
+    detail: Option<String>,
+    retryable: i64,
+    candidate_id: Option<String>,
+    capture_receipt_id: Option<String>,
+    review_receipt_id: Option<String>,
+    record_ids_json: String,
+}
+
+fn proposal_of(columns: ProposalColumns) -> Option<ProposalRow> {
+    Some(ProposalRow {
+        proposal_id: columns.proposal_id,
+        chunk_id: columns.chunk_id,
+        claim_index: u32::try_from(columns.claim_index).ok()?,
+        kind: columns.kind,
+        text: columns.text,
+        anchor: serde_json::from_str(&columns.anchor_json).ok()?,
+        extractor_digest: columns.extractor_digest,
+        reviewer_digest: columns.reviewer_digest,
+        action: columns.action,
+        reviewer_reason: columns.reviewer_reason,
+        outcome: columns.outcome,
+        detail: columns.detail,
+        retryable: columns.retryable != 0,
+        candidate_id: columns.candidate_id,
+        capture_receipt_id: columns.capture_receipt_id,
+        review_receipt_id: columns.review_receipt_id,
+        record_ids: serde_json::from_str(&columns.record_ids_json).ok()?,
+    })
+}
+
+/// Persist the complete report in the same statement that marks the run terminal.
+pub async fn finish(
+    pool: &SqlitePool,
+    key: RunKey<'_>,
+    state: &str,
+    report: &Value,
+) -> SpokeResult<()> {
+    let Ok(report_json) = serde_json::to_string(report) else {
+        return storage();
+    };
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "UPDATE ingest_runs SET state = ?, report_json = ?, updated_at = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ?",
+    )
+    .bind(state)
+    .bind(&report_json)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .execute(pool)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        _ => storage(),
+    }
 }
 
 fn storage<T>() -> SpokeResult<T> {

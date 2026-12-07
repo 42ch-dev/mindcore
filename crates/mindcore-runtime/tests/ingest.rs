@@ -5,26 +5,36 @@
 //! The ingest journal: deterministic lossless `utf8-lines-v1` chunks, an immutable manifest, the
 //! same-id/different-manifest conflict, restart-safe status and a resume that re-reads the receipt
 //! instead of naming a new document.
+//!
+//! The production run: extractor and reviewer checkpoints beside the journal, settlement through
+//! the existing capture and review boundaries, one stable proposal identity per claim, and a
+//! persisted report that accounts for every chunk and proposal.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_runtime::ingest::{
-    DocumentImport, DocumentImportResult, IngestSource, PolicyDescriptor, RoleBindingDescriptor,
+    methodology, DocumentImport, DocumentImportResult, IngestProviders, IngestSource,
+    PolicyBinding, PolicyDescriptor, ProposalOutcome, ProviderBinding, RoleBindingDescriptor,
     SourceDocument, StartIngest, CHUNK_VERSION,
 };
+use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::Mind;
+use mindcore_runtime::{Mind, Recall};
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore as _};
+use mindcore_spi::{
+    PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
+};
 use mindcore_spoke::entry::batch::{self, BatchIdentity, BatchState, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindHistoryReads;
 use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities};
-use serde_json::json;
+use serde_json::{json, Value};
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{Principal, Scope};
 use tempfile::TempDir;
@@ -65,6 +75,8 @@ struct Fixture {
     store_path: PathBuf,
     /// The authority root every handle was opened under: a cold reopen rebuilds them all from it.
     root: PathBuf,
+    /// The journal medium every handle publishes settlements into.
+    journal: PathBuf,
     repos: Arc<TenantRepos>,
     principal: Principal,
     mind: String,
@@ -73,6 +85,11 @@ struct Fixture {
 
 /// One activated tenant, one Mind owned by the caller, and its authenticated handle.
 async fn fixture() -> Fixture {
+    fixture_with(default_providers()).await
+}
+
+/// The same fixture with the collaborators one test binds, so the run executes against them.
+async fn fixture_with(providers: IngestProviders) -> Fixture {
     let dir = TempDir::new().expect("temporary root");
     let root = dir.path().join("root");
     let authorities = Arc::new(ok(TenantAuthorities::open(root.clone()).await));
@@ -98,18 +115,150 @@ async fn fixture() -> Fixture {
         "extensions": {"mindcore": {"tenant": TENANT}},
     }))
     .expect("the host principal");
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).expect("the journal medium");
     let handle =
-        ok(Mind::open_authenticated(&store, principal.clone(), created.id.as_str(), &repos).await);
+        ok(Mind::open_authenticated(&store, principal.clone(), created.id.as_str(), &repos).await)
+            .with_journal_publisher(journal_dir(journal.clone()))
+            .with_ingest_providers(providers);
     Fixture {
         _dir: dir,
         store,
         store_path,
         root,
+        journal,
         repos,
         principal,
         mind: created.id.as_str().to_owned(),
         handle,
     }
+}
+
+/// A second handle over the same tenant, bound to `providers`: the caller a reopen answers, without
+/// rebuilding the database.
+async fn reopen_with(fixture: &Fixture, providers: IngestProviders) -> Mind {
+    let handle = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    handle
+        .with_journal_publisher(journal_dir(fixture.journal.clone()))
+        .with_ingest_providers(providers)
+}
+
+/// One scripted role implementation with its own call counter.
+type Handler = dyn Fn(&StructuredReasonRequest<'_>) -> Result<Value, SpiError> + Send + Sync;
+
+struct MockReasoner {
+    handler: Arc<Handler>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Reasoner for MockReasoner {
+    async fn reason_structured(
+        &self,
+        request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        (self.handler)(&request)
+    }
+}
+
+fn scripted(
+    handler: impl Fn(&StructuredReasonRequest<'_>) -> Result<Value, SpiError> + Send + Sync + 'static,
+) -> (Arc<dyn Reasoner>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reasoner: Arc<dyn Reasoner> = Arc::new(MockReasoner {
+        handler: Arc::new(handler),
+        calls: Arc::clone(&calls),
+    });
+    (reasoner, calls)
+}
+
+/// The extractor every test starts from: it claims nothing, so a run over it records nothing.
+fn default_providers() -> IngestProviders {
+    let (extractor, _) = scripted(|_| Ok(json!({ "claims": [] })));
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    bindings(extractor, reviewer, Arc::new(AutoPolicy))
+}
+
+fn bindings(
+    extractor: Arc<dyn Reasoner>,
+    reviewer: Arc<dyn Reasoner>,
+    policy: Arc<dyn PolicyHook>,
+) -> IngestProviders {
+    IngestProviders {
+        extractor: ProviderBinding {
+            descriptor: RoleBindingDescriptor {
+                binding_id: "extractor".to_owned(),
+                implementation: "reasoner.a".to_owned(),
+            },
+            reasoner: extractor,
+        },
+        reviewer: ProviderBinding {
+            descriptor: RoleBindingDescriptor {
+                binding_id: "reviewer".to_owned(),
+                implementation: "reasoner.b".to_owned(),
+            },
+            reasoner: reviewer,
+        },
+        policy: PolicyBinding {
+            descriptor: PolicyDescriptor {
+                policy_id: "policy.default".to_owned(),
+                mode: "auto_settle".to_owned(),
+            },
+            hook: policy,
+        },
+    }
+}
+
+struct AutoPolicy;
+
+#[async_trait::async_trait]
+impl PolicyHook for AutoPolicy {
+    async fn evaluate_settlement(
+        &self,
+        _draft: SettlementDraft<'_>,
+    ) -> Result<PolicyDecision, SpiError> {
+        Ok(PolicyDecision::AutoSettle)
+    }
+}
+
+struct HoldPolicy;
+
+#[async_trait::async_trait]
+impl PolicyHook for HoldPolicy {
+    async fn evaluate_settlement(
+        &self,
+        _draft: SettlementDraft<'_>,
+    ) -> Result<PolicyDecision, SpiError> {
+        Ok(PolicyDecision::RequireHumanReview {
+            reason: "the owner reviews production by hand".to_owned(),
+        })
+    }
+}
+
+fn payload(request: &StructuredReasonRequest<'_>) -> Value {
+    serde_json::from_str(request.user_payload).expect("the role payload is JSON")
+}
+
+/// One extractor claim covering the whole chunk it was prompted with, in document-absolute bytes.
+fn whole_chunk_claim(request: &StructuredReasonRequest<'_>) -> Value {
+    let payload = payload(request);
+    let document = &payload["document"];
+    json!({
+        "kind": "note",
+        "content": { "text": payload["chunk_text"].as_str().unwrap_or_default().trim() },
+        "anchor": {
+            "chunk_id": document["chunk_id"],
+            "byte_start": document["byte_start"],
+            "byte_end": document["byte_end"],
+        },
+    })
 }
 
 fn two_documents() -> DocumentImport {
@@ -438,7 +587,7 @@ fn run_request(run_id: &str, import: DocumentImportResult, intent: &str) -> Star
         run_id: run_id.to_owned(),
         import,
         intent: intent.to_owned(),
-        methodology_version: "methodology-1".to_owned(),
+        methodology_version: methodology::METHODOLOGY_VERSION.to_owned(),
         subject_id: "subject_wren".to_owned(),
         extractor: RoleBindingDescriptor {
             binding_id: "extractor".to_owned(),
@@ -489,10 +638,10 @@ async fn chunks_cover_the_exact_source_bytes_with_versioned_identity() {
         ))
         .await);
 
-    assert_eq!(status.state, "declared");
+    assert_eq!(status.state, "completed");
     assert!(
-        status.report.is_none(),
-        "s01 fabricates no production report"
+        status.report.is_some(),
+        "an executed run carries its persisted report"
     );
     assert_eq!(status.manifest.chunk_version, CHUNK_VERSION);
     assert_eq!(
@@ -521,7 +670,10 @@ async fn chunks_cover_the_exact_source_bytes_with_versioned_identity() {
         {
             assert_eq!(chunk.version, 1);
             assert_eq!(chunk.ordinal, ordinals, "one running ordinal per run");
-            assert_eq!(chunk.state, "declared");
+            assert_eq!(
+                chunk.state, "rejected",
+                "a chunk with no claim records nothing"
+            );
             ordinals += 1;
             assert!(ids.insert(chunk.chunk_id.clone()), "chunk ids are unique");
             assert!(chunk.chunk_id.starts_with("chunk_"));
@@ -654,7 +806,10 @@ async fn a_run_manifest_is_immutable_and_a_different_manifest_conflicts() {
 
     assert_eq!(first.manifest.intent, "Keep the design notes.");
     assert_eq!(first.manifest.subject_id, "subject_wren");
-    assert_eq!(first.manifest.methodology_version, "methodology-1");
+    assert_eq!(
+        first.manifest.methodology_version,
+        methodology::METHODOLOGY_VERSION
+    );
     assert_eq!(first.manifest.extractor.binding_id, "extractor");
     assert_eq!(first.manifest.extractor.implementation, "reasoner.a");
     assert_eq!(first.manifest.reviewer.implementation, "reasoner.b");
@@ -871,7 +1026,7 @@ async fn start_refuses_without_a_receipt_that_names_the_committed_documents() {
         .handle
         .start_ingest(&run_request("run-good", imported, "Accepted."))
         .await);
-    assert_eq!(status.state, "declared");
+    assert_eq!(status.state, "completed");
 }
 
 #[tokio::test]
@@ -1149,8 +1304,601 @@ async fn a_committed_but_unreadable_import_is_repaired_by_replaying_the_same_ide
             "After the repair.",
         ))
         .await);
-    assert_eq!(started.state, "declared");
+    assert_eq!(started.state, "completed");
     assert_eq!(started.manifest.request_id, replay.request_id);
     assert_eq!(started.manifest.request_digest, replay.request_digest);
     assert_eq!(started.manifest.sources.len(), replay.documents.len());
+}
+
+fn one_document(entry_id: &str, bytes: &str) -> DocumentImport {
+    DocumentImport {
+        batch_id: format!("source-{entry_id}"),
+        correction_round: 0,
+        documents: vec![SourceDocument {
+            entry_id: entry_id.to_owned(),
+            bytes: bytes.to_owned(),
+        }],
+    }
+}
+
+fn run_request_at(
+    run_id: &str,
+    import: DocumentImportResult,
+    intent: &str,
+    concurrency: usize,
+) -> StartIngest {
+    let mut request = run_request(run_id, import, intent);
+    request.concurrency = NonZeroUsize::new(concurrency).expect("a positive bound");
+    request
+}
+
+async fn settled_texts(pool: &sqlx::SqlitePool) -> BTreeSet<String> {
+    let rows: Vec<String> = sqlx::query_scalar("SELECT content_json FROM memory_records")
+        .fetch_all(pool)
+        .await
+        .expect("the settled records");
+    rows.into_iter()
+        .map(|content| {
+            serde_json::from_str::<Value>(&content)
+                .ok()
+                .and_then(|content| {
+                    content
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+const TRIO: &str = "alpha note\nbeta note\ngamma note\n";
+
+#[tokio::test]
+async fn promote_reject_and_revise_settle_through_review_and_are_reported() {
+    let (extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, reviewer_calls) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                let text = claim["content"]["text"].as_str().unwrap_or_default();
+                if text.contains("beta") {
+                    json!({
+                        "index": claim["index"],
+                        "action": "reject",
+                        "reason": "the chunk does not support beta",
+                    })
+                } else if text.contains("gamma") {
+                    json!({
+                        "index": claim["index"],
+                        "action": "revise",
+                        "reason": "restated from the chunk",
+                        "content": { "text": "gamma restated" },
+                    })
+                } else {
+                    json!({
+                        "index": claim["index"],
+                        "action": "accept",
+                        "reason": "supported by the chunk",
+                    })
+                }
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.trio", TRIO))
+        .await);
+    let status = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-trio", imported, "Record the notes."))
+        .await);
+
+    assert_eq!(status.state, "completed", "{:#?}", status.report);
+    let report = status.report.as_ref().expect("the persisted report");
+    assert_eq!(
+        report.methodology.methodology_version,
+        methodology::METHODOLOGY_VERSION
+    );
+    assert_eq!(
+        report.methodology.prompt_version,
+        methodology::PROMPT_VERSION
+    );
+    assert_eq!(report.concurrency, 1);
+    assert_eq!(report.extractor.binding_id, "extractor");
+    assert_eq!(report.reviewer.binding_id, "reviewer");
+    assert_ne!(
+        report.extractor.implementation,
+        report.reviewer.implementation
+    );
+    assert_eq!(report.proposals.len(), 3, "{report:?}");
+    assert_eq!(extractor_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(reviewer_calls.load(Ordering::SeqCst), 3);
+
+    let accepted = &report.proposals[0];
+    assert_eq!(accepted.outcome, ProposalOutcome::Committed);
+    assert!(
+        !accepted.record_ids.is_empty(),
+        "a settled promotion names its records"
+    );
+    assert!(
+        accepted.candidate_id.is_some(),
+        "the capture receipt is named"
+    );
+    assert_eq!(
+        (accepted.anchor.byte_start, accepted.anchor.byte_end),
+        (0, 11)
+    );
+    assert_eq!(accepted.extractor_digest.len(), 64);
+    assert_eq!(accepted.reviewer_digest.len(), 64);
+
+    let rejected = &report.proposals[1];
+    assert_eq!(rejected.outcome, ProposalOutcome::Rejected);
+    assert!(rejected.record_ids.is_empty());
+    assert!(
+        rejected
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("does not support beta"),
+        "{rejected:?}"
+    );
+
+    let revised = &report.proposals[2];
+    assert_eq!(revised.outcome, ProposalOutcome::Committed);
+    assert_eq!(revised.action, methodology::ReviewAction::Revise);
+    assert_eq!(
+        revised.text, "gamma restated",
+        "the revision replaced the text"
+    );
+    assert!(!revised.record_ids.is_empty());
+
+    // The produced Memory is consumable through the existing read surface after the run.
+    let persisted = settled_texts(&fixture.store.pool()).await;
+    assert!(persisted.contains("alpha note"), "{persisted:?}");
+    assert!(persisted.contains("gamma restated"), "{persisted:?}");
+    assert!(
+        !persisted.contains("beta note"),
+        "a rejected claim records nothing"
+    );
+    let selection = json!({ "mode": "subject_all" });
+    let page = ok(fixture
+        .handle
+        .recall(&Recall {
+            subject: "subject_wren",
+            selection: &selection,
+            max_items: 10,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        })
+        .await);
+    let page = serde_json::to_value(&page).expect("the recall page");
+    let recalled: Vec<&str> = page["records"]
+        .as_array()
+        .map(|records| {
+            records
+                .iter()
+                .filter_map(|record| record["record_id"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    for record_id in accepted.record_ids.iter().chain(revised.record_ids.iter()) {
+        assert!(recalled.contains(&record_id.as_str()), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn invalid_role_replies_never_become_records() {
+    let fixture = fixture().await;
+
+    // An anchor outside the supplied chunk refuses the whole reply: the chunk fails, nothing
+    // settles, and the run reports the failure instead of a success.
+    let (extractor, _) = scripted(|request| {
+        let payload = payload(request);
+        let document = &payload["document"];
+        let end = document["byte_end"].as_u64().unwrap_or(0) + 1;
+        Ok(json!({
+            "claims": [{
+                "kind": "note",
+                "content": { "text": "out of bounds" },
+                "anchor": {
+                    "chunk_id": document["chunk_id"],
+                    "byte_start": document["byte_start"],
+                    "byte_end": end,
+                },
+            }],
+        }))
+    });
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let handle = reopen_with(
+        &fixture,
+        bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.bounds", "one line\n"))
+        .await);
+    let refused = ok(handle
+        .start_ingest(&run_request("run-bounds", imported, "Record it."))
+        .await);
+    assert_eq!(refused.state, "failed");
+    let report = refused.report.as_ref().expect("the report");
+    assert!(report.proposals.is_empty(), "no proposal was claimed");
+    assert_eq!(report.chunks[0].state, "failed");
+    assert!(
+        report.chunks[0]
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("falls outside the chunk"),
+        "{:?}",
+        report.chunks[0]
+    );
+    assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+
+    // An unknown member in the reviewer's reply fails the closed schema: the chunk fails and the
+    // claim never settles.
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                    "confidence": 1,
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let handle = reopen_with(
+        &fixture,
+        bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.schema", "schema line\n"))
+        .await);
+    let refused = ok(handle
+        .start_ingest(&run_request("run-schema", imported, "Record it."))
+        .await);
+    assert_eq!(refused.state, "failed");
+    let report = refused.report.as_ref().expect("the report");
+    assert!(report.proposals.is_empty());
+    assert_eq!(report.chunks[0].state, "failed");
+    assert!(
+        report.chunks[0]
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("closed schema"),
+        "{:?}",
+        report.chunks[0]
+    );
+    assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_held_settlement_stays_pending_and_is_not_retried_on_resume() {
+    let (extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, reviewer_calls) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(HoldPolicy))).await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.held", "held line\n"))
+        .await);
+    let status = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-held", imported, "Record it."))
+        .await);
+
+    assert_eq!(status.state, "partial", "{status:?}");
+    let report = status.report.as_ref().expect("the report");
+    assert_eq!(report.chunks[0].state, "pending");
+    let proposal = &report.proposals[0];
+    assert_eq!(proposal.outcome, ProposalOutcome::Pending);
+    assert!(
+        proposal.candidate_id.is_some(),
+        "the capture staged a candidate"
+    );
+    assert!(
+        proposal
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("reviews production by hand"),
+        "{proposal:?}"
+    );
+    assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+
+    // A resume binds no collaborator at all: the hold is a human decision, not unfinished work.
+    let bare = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    assert_eq!(
+        ok(bare.resume_ingest("run-held").await),
+        status,
+        "a resume of a held run answers the journal unchanged"
+    );
+    assert_eq!(extractor_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reviewer_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_missing_or_rebound_collaborator_refuses_before_any_model_call() {
+    let fixture = fixture().await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.preflight", "preflight line\n"))
+        .await);
+
+    // A handle with a publisher but no bound extractor/reviewer/policy.
+    let bare = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()));
+    let refusal = rejected(
+        bare.start_ingest(&run_request("run-bare", imported.clone(), "Record it."))
+            .await,
+    );
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+    assert!(
+        refusal.message.contains("binds no extractor"),
+        "the refusal names the missing binding: {refusal:?}"
+    );
+    let journaled = ok(bare.ingest_status("run-bare").await);
+    assert_eq!(journaled.state, "declared", "the run did not advance");
+    assert!(journaled.report.is_none(), "no report was fabricated");
+
+    // A provider bound under another implementation than the run recorded.
+    let (extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let mut providers = bindings(extractor, reviewer, Arc::new(AutoPolicy));
+    providers.extractor.descriptor.implementation = "reasoner.other".to_owned();
+    let rebound = reopen_with(&fixture, providers).await;
+    let refusal = rejected(
+        rebound
+            .start_ingest(&run_request("run-bare", imported, "Record it."))
+            .await,
+    );
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+    assert!(
+        refusal.message.contains("bound extractor"),
+        "the refusal names the rebound role: {refusal:?}"
+    );
+    assert_eq!(extractor_calls.load(Ordering::SeqCst), 0, "no model call");
+    assert_eq!(ok(bare.ingest_status("run-bare").await), journaled);
+}
+
+/// The blocking mock only overlaps on a multi-thread runtime, as a real awaited provider call does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_role_calls_never_exceed_the_bound_and_zero_is_refused() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&in_flight);
+    let high = Arc::clone(&peak);
+    let (extractor, _) = scripted(move |request| {
+        let now = observed.fetch_add(1, Ordering::SeqCst) + 1;
+        high.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        observed.fetch_sub(1, Ordering::SeqCst);
+        Ok(json!({ "claims": [whole_chunk_claim(request)] }))
+    });
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.five", "one\ntwo\nthree\nfour\nfive\n"))
+        .await);
+    let status = ok(fixture
+        .handle
+        .start_ingest(&run_request_at("run-five", imported, "Record it.", 2))
+        .await);
+    assert_eq!(status.state, "completed", "{status:?}");
+    assert_eq!(
+        status.report.as_ref().expect("the report").proposals.len(),
+        5
+    );
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        2,
+        "the bound is reached but never exceeded"
+    );
+
+    // A journaled bound that is not positive refuses before any role call.
+    let mut manifest = serde_json::to_value(&status.manifest).expect("the manifest");
+    manifest["concurrency"] = json!(0);
+    let digest = ok(jcs_sha256_hex(&manifest));
+    sqlx::query(
+        "UPDATE ingest_runs SET manifest_json = ?, manifest_digest = ?, state = 'declared', \
+         report_json = NULL WHERE space_id = ? AND run_id = 'run-five'",
+    )
+    .bind(manifest.to_string())
+    .bind(&digest)
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("journal a non-positive bound");
+    sqlx::query(
+        "UPDATE ingest_chunks SET state = 'declared', extractor_output_json = NULL, \
+         extractor_digest = NULL, reviewer_output_json = NULL, reviewer_digest = NULL, \
+         reason = NULL WHERE space_id = ? AND run_id = 'run-five'",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("reset the chunk checkpoints");
+    let refusal = rejected(fixture.handle.resume_ingest("run-five").await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+    assert!(
+        refusal.message.contains("not positive"),
+        "the refusal names the bound: {refusal:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_resume_revalidates_completed_checkpoints_and_duplicates_no_record() {
+    let fixture = fixture().await;
+    let (extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, reviewer_calls) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        if payload["chunk_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("beta")
+        {
+            return Err(SpiError::ReasonerFailed(
+                "the reviewer is unavailable".to_owned(),
+            ));
+        }
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let first = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            Arc::new(AutoPolicy),
+        ),
+    )
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.partial", "alpha line\nbeta line\n"))
+        .await);
+    let partial = ok(first
+        .start_ingest(&run_request("run-partial", imported, "Record it."))
+        .await);
+    assert_eq!(partial.state, "partial", "{partial:?}");
+    let report = partial.report.as_ref().expect("the report");
+    assert_eq!(
+        report.proposals.len(),
+        1,
+        "only the settled chunk was claimed"
+    );
+    assert_eq!(report.proposals[0].outcome, ProposalOutcome::Committed);
+    assert_eq!(extractor_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(reviewer_calls.load(Ordering::SeqCst), 2);
+    let settled = settled_texts(&fixture.store.pool()).await;
+    assert_eq!(settled.len(), 1, "{settled:?}");
+
+    // A reopened handle with a working reviewer finishes the failed chunk alone.
+    let (resume_reviewer, resume_reviewer_calls) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported after the retry",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let second = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&resume_reviewer),
+            Arc::new(AutoPolicy),
+        ),
+    )
+    .await;
+    let completed = ok(second.resume_ingest("run-partial").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(
+        extractor_calls.load(Ordering::SeqCst),
+        2,
+        "the durable extractor checkpoints are not called again"
+    );
+    assert_eq!(
+        resume_reviewer_calls.load(Ordering::SeqCst),
+        1,
+        "only the failed chunk is reviewed"
+    );
+    let report = completed.report.as_ref().expect("the report");
+    assert_eq!(report.proposals.len(), 2);
+    assert!(report
+        .proposals
+        .iter()
+        .all(|proposal| proposal.outcome == ProposalOutcome::Committed));
+    let record_ids: BTreeSet<&str> = report
+        .proposals
+        .iter()
+        .flat_map(|proposal| proposal.record_ids.iter().map(String::as_str))
+        .collect();
+    assert_eq!(record_ids.len(), 2, "each proposal settled its own record");
+    let settled = settled_texts(&fixture.store.pool()).await;
+    assert_eq!(settled.len(), 2, "no record was duplicated: {settled:?}");
+    assert_eq!(
+        ok(second.resume_ingest("run-partial").await),
+        completed,
+        "a completed run answers its journal unchanged"
+    );
+    assert_eq!(resume_reviewer_calls.load(Ordering::SeqCst), 1);
 }

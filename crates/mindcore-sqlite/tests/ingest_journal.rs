@@ -83,6 +83,9 @@ fn chunks(count: usize) -> Vec<IngestChunk> {
                 end: start + 10,
                 digest: "a".repeat(64),
                 state: STATE_DECLARED.to_owned(),
+                extractor_digest: None,
+                reviewer_digest: None,
+                reason: None,
             }
         })
         .collect()

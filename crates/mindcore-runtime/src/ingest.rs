@@ -6,28 +6,40 @@
 //! the gate's own. There is no sequential fallback and no per-document retry that could turn one
 //! gate decision into several.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use mindcore_spi::knowledge::DocumentRef;
+use mindcore_spi::{PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
 use mindcore_spoke::entry::batch::{
-    self, BatchIdentity, BatchReceipt, BatchState, CommittedIdentity, DocumentItem, Family,
+    self, BatchIdentity, BatchReceipt, BatchState, CommittedIdentity, CommittedItem, DocumentItem,
+    Family, MemoryItem,
 };
 use mindcore_spoke::entry::receipt::Receipt;
 use mindcore_spoke::entry::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
-use mindcore_spoke::{MindHistoryReads, MindKnowledgePort, ServedWriteReceipt};
-use mindcore_sqlite::ingest::{self, IngestRun, StartOutcome, STATE_DECLARED};
+use mindcore_spoke::{MemoryStage, MindHistoryReads, MindKnowledgePort, ServedWriteReceipt};
+use mindcore_sqlite::ingest::{
+    self, ChunkCheckpoint, IngestRun, ProposalRow, RunKey, StartOutcome, STATE_COMMITTED,
+    STATE_COMPLETED, STATE_DECLARED, STATE_FAILED, STATE_PARTIAL, STATE_PENDING, STATE_REJECTED,
+};
 use mindcore_sqlite::TenantDb;
 use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use spoke_schemas::{KnowledgeEntry, Scope};
+use spoke_schemas::memory_candidates_review_request::Decision;
+use spoke_schemas::{KnowledgeEntry, MemoryCandidate, Scope};
 
 use crate::Mind;
+
+use self::methodology::{
+    Methodology, ReviewAction, ReviewedClaim, ValidatedAnchor, ValidatedClaim,
+};
 
 pub use mindcore_sqlite::ingest::IngestChunk;
 
@@ -141,9 +153,105 @@ pub struct StartIngest {
     pub concurrency: NonZeroUsize,
 }
 
-/// The production report a finished run carries. s01 never writes one; s02 defines its shape, so
-/// the journaled JSON is passed through unchanged.
-pub type IngestReport = Value;
+/// The production report a finished run carries. s01 never wrote one; every field here is read
+/// back from the journal that produced it, never from a provider's answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestReport {
+    pub run_id: String,
+    /// The built-in methodology and prompt generation every role reply was validated under.
+    pub methodology: Methodology,
+    /// The Mind's collection the settled records belong to.
+    pub collection: String,
+    pub extractor: RoleBindingDescriptor,
+    pub reviewer: RoleBindingDescriptor,
+    pub settlement_policy: PolicyDescriptor,
+    pub concurrency: usize,
+    /// The exact source versions the run read.
+    pub sources: Vec<IngestSource>,
+    /// Every chunk's recovery state.
+    pub chunks: Vec<IngestChunkReport>,
+    /// Every proposal's outcome, in chunk ordinal then claim index order.
+    pub proposals: Vec<IngestProposalReport>,
+}
+
+/// One chunk's recovery state and the digests of its durable role replies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestChunkReport {
+    pub chunk_id: String,
+    pub document_id: String,
+    pub version: u64,
+    pub ordinal: u32,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    /// Lowercase BLAKE3 of the chunk's own bytes.
+    pub digest: String,
+    pub state: String,
+    pub extractor_digest: Option<String>,
+    pub reviewer_digest: Option<String>,
+    /// Why this chunk ended without a record, when it did.
+    pub reason: Option<String>,
+}
+
+/// What became of one proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalOutcome {
+    /// A record was committed.
+    Committed,
+    /// Nothing was recorded: the reviewer, the policy or a duplicate check refused it.
+    Rejected,
+    /// A human decision or an uncertain settlement holds it.
+    Pending,
+    /// Role, validation or settlement work failed.
+    Failed,
+}
+
+/// One proposal's complete account: its source anchor, both role digests, the reviewer's decision
+/// and the outcome settlement reached, or why it reached none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestProposalReport {
+    pub proposal_id: String,
+    pub chunk_id: String,
+    /// The claim's position in the extractor reply.
+    pub index: u32,
+    pub kind: String,
+    pub text: String,
+    pub anchor: ValidatedAnchor,
+    pub extractor_digest: String,
+    pub reviewer_digest: String,
+    pub action: ReviewAction,
+    /// The reviewer's stated reason.
+    pub reason: String,
+    pub outcome: ProposalOutcome,
+    /// The policy, duplicate, provider or settlement detail behind the outcome.
+    pub detail: Option<String>,
+    /// The candidate a capture staged, when one exists.
+    pub candidate_id: Option<String>,
+    /// The records a settled review committed.
+    pub record_ids: Vec<String>,
+}
+
+/// One role's bound implementation, paired with the descriptor the run must have recorded.
+#[derive(Clone)]
+pub struct ProviderBinding {
+    pub descriptor: RoleBindingDescriptor,
+    pub reasoner: Arc<dyn Reasoner>,
+}
+
+/// The settlement policy a run fixes, paired with the hook that evaluates it.
+#[derive(Clone)]
+pub struct PolicyBinding {
+    pub descriptor: PolicyDescriptor,
+    pub hook: Arc<dyn PolicyHook>,
+}
+
+/// One run's collaborators: the extractor and reviewer reasoners and the settlement policy.
+#[derive(Clone)]
+pub struct IngestProviders {
+    pub extractor: ProviderBinding,
+    pub reviewer: ProviderBinding,
+    pub policy: PolicyBinding,
+}
 
 /// One run's journaled state: the immutable manifest, its chunks in ordinal order, the run state
 /// and the report a finished run carries.
@@ -281,7 +389,19 @@ impl Mind {
     ///
     /// A run is seeded from exactly one wholly committed receipt. A terminal partial import cannot
     /// seed a run over its published subset, and two imports cannot be merged into one run.
+    ///
+    /// Once journaled, the run executes: every chunk without a durable role checkpoint is
+    /// extracted and reviewed outside any storage transaction, then its accepted and revised
+    /// claims settle one at a time through the existing capture and review boundaries. The answer
+    /// is the returned run with its persisted report, which accounts for every chunk and proposal
+    /// whether it committed, was rejected, was held or failed.
     pub async fn start_ingest(&self, request: &StartIngest) -> SpokeResult<IngestStatus> {
+        if !methodology::is_supported(&request.methodology_version) {
+            return invalid(format!(
+                "methodology {} is not served by this runtime",
+                request.methodology_version
+            ));
+        }
         let (port, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -315,7 +435,7 @@ impl Mind {
         .await;
         match outcome {
             SpokeResult::Ok(StartOutcome::Created(run) | StartOutcome::Existing(run)) => {
-                status_of(run)
+                self.advance(&authority, &scope, &requester, run).await
             }
             SpokeResult::Ok(StartOutcome::Conflict) => spoke_reject(
                 SpokeRejectCode::IdempotencyConflict,
@@ -343,11 +463,13 @@ impl Mind {
         }
     }
 
-    /// Resume one journaled run without executing it: the journal is never evidence, so the
-    /// receipt its manifest names is re-read and must still commit exactly the manifest's ordered
-    /// sources. The run and its chunks come back unchanged; this call writes no document version,
-    /// run row or chunk row. The receipt resolver behind it may still repair its own receipt row
-    /// when only the Git decision or head witness is durable.
+    /// Resume one journaled run: the journal is never evidence, so the receipt its manifest names
+    /// is re-read and must still commit exactly the manifest's ordered sources, and every pinned
+    /// version is read back with a matching digest. Then the run continues the work its checkpoints
+    /// have not finished; a completed role checkpoint is revalidated, never called again.
+    ///
+    /// A run with nothing left to do — every chunk settled, held for a human, or rejected, and no
+    /// uncertain settlement — answers its journal unchanged without binding a provider.
     pub async fn resume_ingest(&self, run_id: &str) -> SpokeResult<IngestStatus> {
         let (port, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
@@ -378,12 +500,7 @@ impl Mind {
         ) {
             return SpokeResult::Reject(reject);
         }
-        SpokeResult::Ok(IngestStatus {
-            manifest,
-            chunks: run.chunks,
-            state: run.state,
-            report: run.report,
-        })
+        self.advance(&authority, &scope, &requester, run).await
     }
 
     /// The port, tenant authority, requester and scope every ingest journal operation resolves
@@ -470,11 +587,1385 @@ impl Mind {
     }
 }
 
+/// The two legs one chunk runs through, each under its own fixed prompt and schema.
+#[derive(Clone, Copy)]
+enum Role {
+    Extractor,
+    Reviewer,
+}
+
+/// The in-process execution guard: one run of one authority and Mind executes at a time.
+///
+/// A tenant's pool is one connection and the daemon holds a single-instance lock, so one process is
+/// the supported writer per authority. A crashed process leaves no guard behind, and the next call
+/// resumes through the durable checkpoints. Cross-process executor leases are Durable Jobs scope.
+static IN_FLIGHT: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+struct IngestGuard(Option<String>);
+
+impl IngestGuard {
+    fn take(authority: &TenantDb, space_id: &str, run_id: &str) -> SpokeResult<Self> {
+        let key = format!(
+            "{}\u{0}{space_id}\u{0}{run_id}",
+            authority.directory.display()
+        );
+        let mut in_flight = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !in_flight.insert(key.clone()) {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                format!("ingest run {run_id} is already executing in this process"),
+                Some(Map::from_iter([(
+                    "retry_class".to_owned(),
+                    Value::String("retryable".to_owned()),
+                )])),
+            );
+        }
+        SpokeResult::Ok(Self(Some(key)))
+    }
+}
+
+impl Drop for IngestGuard {
+    fn drop(&mut self) {
+        let Some(key) = self.0.take() else {
+            return;
+        };
+        let mut in_flight = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        in_flight.remove(&key);
+    }
+}
+
+impl Mind {
+    /// Drive one journaled run as far as its checkpoints allow, then answer its persisted report.
+    ///
+    /// Everything a model could answer for is decided before this call writes: the run's manifest
+    /// methodology and role/policy descriptors must match the bound providers and the handle must
+    /// carry a journal publisher, so a missing or rebound collaborator refuses without a role call
+    /// or a run-state advance. A run with no work left answers its journal as it stands.
+    async fn advance(
+        &self,
+        authority: &TenantDb,
+        scope: &Scope,
+        requester: &str,
+        run: IngestRun,
+    ) -> SpokeResult<IngestStatus> {
+        let space_id = scope.scope_id.as_str();
+        let key = RunKey {
+            space_id,
+            requester,
+            run_id: run.run_id.as_str(),
+        };
+        let proposals = match ingest::proposals(&authority.pool, key).await {
+            SpokeResult::Ok(proposals) => proposals,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // A run whose every chunk is settled (or held) and whose report is durable has nothing
+        // left; one that never wrote its report still has to, because the report is what makes the
+        // run terminal.
+        if run.report.is_some() && !unfinished(&run.chunks, &proposals) {
+            return status_of(run);
+        }
+        let manifest = match parse_manifest(run.manifest.clone()) {
+            SpokeResult::Ok(manifest) => manifest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let Some(providers) = self.ingest_providers() else {
+            return unavailable(format!(
+                "ingest run {} has work left and this handle binds no extractor, reviewer or \
+                 settlement policy",
+                run.run_id
+            ));
+        };
+        if let SpokeResult::Reject(reject) = bindings_match(&manifest, providers) {
+            return SpokeResult::Reject(reject);
+        }
+        if !self.has_journal_publisher() {
+            return unavailable(format!(
+                "ingest run {} settles through review and this handle has no journal publisher",
+                run.run_id
+            ));
+        }
+        let _guard = match IngestGuard::take(authority, space_id, run.run_id.as_str()) {
+            SpokeResult::Ok(guard) => guard,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) = self
+            .ensure_ingest_subject(authority, space_id, &manifest.subject_id)
+            .await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        if let SpokeResult::Reject(reject) = self
+            .execute(authority, scope, requester, &run, &manifest, providers)
+            .await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        match ingest::status(&authority.pool, space_id, requester, run.run_id.as_str()).await {
+            SpokeResult::Ok(Some(run)) => status_of(run),
+            _ => internal("the executed ingest run is no longer journaled"),
+        }
+    }
+
+    /// Execute one pass: extract, review, then settle, each chunk under the manifest's concurrency
+    /// bound, every provider call outside a storage transaction, and every accepted reply durable
+    /// before the step that consumes it.
+    async fn execute(
+        &self,
+        authority: &TenantDb,
+        scope: &Scope,
+        requester: &str,
+        run: &IngestRun,
+        manifest: &IngestManifest,
+        providers: &IngestProviders,
+    ) -> SpokeResult<()> {
+        let space_id = scope.scope_id.as_str();
+        let run_id = run.run_id.as_str();
+        let key = RunKey {
+            space_id,
+            requester,
+            run_id,
+        };
+        let pool = &authority.pool;
+        let concurrency = match NonZeroUsize::new(manifest.concurrency) {
+            Some(concurrency) => concurrency,
+            None => return invalid("the run's concurrency bound is not positive"),
+        };
+        // The pinned bytes once, verified against the manifest's own digests: a role never reads
+        // material the journal does not name.
+        let mut documents: BTreeMap<&str, Arc<String>> = BTreeMap::new();
+        for source in &manifest.sources {
+            let pinned = match self
+                .read_document(&source.document_id, source.version)
+                .await
+            {
+                SpokeResult::Ok(pinned) => pinned,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            if blake3::hash(pinned.bytes.as_bytes()).to_hex().to_string() != source.digest {
+                return receipt_refusal();
+            }
+            documents.insert(source.document_id.as_str(), Arc::new(pinned.bytes));
+        }
+        if let SpokeResult::Reject(reject) = ingest::begin(pool, key).await {
+            return SpokeResult::Reject(reject);
+        }
+
+        // Extract: every unfinished chunk without a durable extractor checkpoint.
+        let checkpoints = match ingest::checkpoints(pool, key).await {
+            SpokeResult::Ok(checkpoints) => checkpoints,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let by_id: BTreeMap<&str, &ChunkCheckpoint> = checkpoints
+            .iter()
+            .map(|checkpoint| (checkpoint.chunk_id.as_str(), checkpoint))
+            .collect();
+        let by_ordinal: BTreeMap<u32, &IngestChunk> = run
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.ordinal, chunk))
+            .collect();
+        let mut calls = Vec::new();
+        for chunk in &run.chunks {
+            if skip(&chunk.state) {
+                continue;
+            }
+            let Some(checkpoint) = by_id.get(chunk.chunk_id.as_str()) else {
+                return internal("a journaled chunk carries no checkpoint row");
+            };
+            if checkpoint.extractor_output.is_some() {
+                continue;
+            }
+            let Some(document) = documents.get(chunk.document_id.as_str()) else {
+                return internal("a chunk names a document the manifest does not");
+            };
+            calls.push((
+                chunk.ordinal,
+                extractor_payload(manifest, run_id, chunk, document),
+            ));
+        }
+        let results = call_roles(
+            concurrency,
+            Role::Extractor,
+            Arc::clone(&providers.extractor.reasoner),
+            calls,
+        )
+        .await;
+        let results = match results {
+            SpokeResult::Ok(results) => results,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        for (ordinal, outcome) in results {
+            let Some(chunk) = by_ordinal.get(&ordinal) else {
+                return internal("the extractor answered a chunk this run does not journal");
+            };
+            let Some(document) = documents.get(chunk.document_id.as_str()) else {
+                return internal("a chunk names a document the manifest does not");
+            };
+            let (output, digest) = match outcome {
+                Ok(value) => {
+                    match methodology::validate_extractor_output(&value, chunk, document) {
+                        SpokeResult::Ok(_) => match jcs_sha256_hex(&value) {
+                            SpokeResult::Ok(digest) => (value, digest),
+                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                        },
+                        SpokeResult::Reject(reject) => {
+                            if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
+                                pool,
+                                key,
+                                &chunk.chunk_id,
+                                STATE_FAILED,
+                                Some(reject.message.as_str()),
+                            )
+                            .await
+                            {
+                                return SpokeResult::Reject(reject);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => {
+                    if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
+                        pool,
+                        key,
+                        &chunk.chunk_id,
+                        STATE_FAILED,
+                        Some(format!("the extractor failed: {error}").as_str()),
+                    )
+                    .await
+                    {
+                        return SpokeResult::Reject(reject);
+                    }
+                    continue;
+                }
+            };
+            let output_json = match serde_json::to_string(&output) {
+                Ok(output_json) => output_json,
+                Err(_) => return internal("the extractor reply is not representable"),
+            };
+            if let SpokeResult::Reject(reject) =
+                ingest::checkpoint_extractor(pool, key, &chunk.chunk_id, &output_json, &digest)
+                    .await
+            {
+                return SpokeResult::Reject(reject);
+            }
+        }
+
+        // Review: every unfinished chunk whose extractor checkpoint is durable.
+        let run = match reload_run(pool, key).await {
+            SpokeResult::Ok(run) => run,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let checkpoints = match ingest::checkpoints(pool, key).await {
+            SpokeResult::Ok(checkpoints) => checkpoints,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let by_id: BTreeMap<&str, &ChunkCheckpoint> = checkpoints
+            .iter()
+            .map(|checkpoint| (checkpoint.chunk_id.as_str(), checkpoint))
+            .collect();
+        let by_ordinal: BTreeMap<u32, &IngestChunk> = run
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.ordinal, chunk))
+            .collect();
+        let mut calls = Vec::new();
+        let mut claims_by_chunk: BTreeMap<&str, Vec<ValidatedClaim>> = BTreeMap::new();
+        for chunk in &run.chunks {
+            if skip(&chunk.state) {
+                continue;
+            }
+            let Some(checkpoint) = by_id.get(chunk.chunk_id.as_str()) else {
+                continue;
+            };
+            let Some(extractor_output) = checkpoint.extractor_output.as_ref() else {
+                continue;
+            };
+            let Some(document) = documents.get(chunk.document_id.as_str()) else {
+                return internal("a chunk names a document the manifest does not");
+            };
+            let claims = match stored_claims(extractor_output, chunk, document) {
+                SpokeResult::Ok(claims) => claims,
+                SpokeResult::Reject(reject) => {
+                    if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
+                        pool,
+                        key,
+                        &chunk.chunk_id,
+                        STATE_FAILED,
+                        Some(reject.message.as_str()),
+                    )
+                    .await
+                    {
+                        return SpokeResult::Reject(reject);
+                    }
+                    continue;
+                }
+            };
+            if claims.is_empty() {
+                // Nothing to review: the reviewer would have to answer zero decisions, so the
+                // chunk is settled on its own evidence.
+                if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
+                    pool,
+                    key,
+                    &chunk.chunk_id,
+                    STATE_REJECTED,
+                    Some("the extractor yielded no claims for this chunk"),
+                )
+                .await
+                {
+                    return SpokeResult::Reject(reject);
+                }
+                continue;
+            }
+            calls.push((
+                chunk.ordinal,
+                reviewer_payload(manifest, run_id, chunk, &claims, document),
+            ));
+            claims_by_chunk.insert(chunk.chunk_id.as_str(), claims);
+        }
+        let results = call_roles(
+            concurrency,
+            Role::Reviewer,
+            Arc::clone(&providers.reviewer.reasoner),
+            calls,
+        )
+        .await;
+        let results = match results {
+            SpokeResult::Ok(results) => results,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        for (ordinal, outcome) in results {
+            let Some(chunk) = by_ordinal.get(&ordinal) else {
+                return internal("the reviewer answered a chunk this run does not journal");
+            };
+            let Some(claims) = claims_by_chunk.get(chunk.chunk_id.as_str()) else {
+                return internal("the reviewer answered a chunk that yielded no claims");
+            };
+            let (output, digest) = match outcome {
+                Ok(value) => match methodology::validate_reviewer_output(&value, claims) {
+                    SpokeResult::Ok(_) => match jcs_sha256_hex(&value) {
+                        SpokeResult::Ok(digest) => (value, digest),
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    },
+                    SpokeResult::Reject(reject) => {
+                        if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
+                            pool,
+                            key,
+                            &chunk.chunk_id,
+                            STATE_FAILED,
+                            Some(reject.message.as_str()),
+                        )
+                        .await
+                        {
+                            return SpokeResult::Reject(reject);
+                        }
+                        continue;
+                    }
+                },
+                Err(error) => {
+                    if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
+                        pool,
+                        key,
+                        &chunk.chunk_id,
+                        STATE_FAILED,
+                        Some(format!("the reviewer failed: {error}").as_str()),
+                    )
+                    .await
+                    {
+                        return SpokeResult::Reject(reject);
+                    }
+                    continue;
+                }
+            };
+            let output_json = match serde_json::to_string(&output) {
+                Ok(output_json) => output_json,
+                Err(_) => return internal("the reviewer reply is not representable"),
+            };
+            if let SpokeResult::Reject(reject) =
+                ingest::checkpoint_reviewer(pool, key, &chunk.chunk_id, &output_json, &digest).await
+            {
+                return SpokeResult::Reject(reject);
+            }
+        }
+
+        self.settle_chunks(
+            authority, scope, requester, run_id, manifest, providers, &documents,
+        )
+        .await
+    }
+
+    /// Settle every reviewed chunk one proposal at a time, then persist the report that accounts
+    /// for all of them in the same statement that marks the run terminal.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_chunks(
+        &self,
+        authority: &TenantDb,
+        scope: &Scope,
+        requester: &str,
+        run_id: &str,
+        manifest: &IngestManifest,
+        providers: &IngestProviders,
+        documents: &BTreeMap<&str, Arc<String>>,
+    ) -> SpokeResult<()> {
+        let space_id = scope.scope_id.as_str();
+        let key = RunKey {
+            space_id,
+            requester,
+            run_id,
+        };
+        let pool = &authority.pool;
+        let run = match reload_run(pool, key).await {
+            SpokeResult::Ok(run) => run,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let checkpoints = match ingest::checkpoints(pool, key).await {
+            SpokeResult::Ok(checkpoints) => checkpoints,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let by_id: BTreeMap<&str, &ChunkCheckpoint> = checkpoints
+            .iter()
+            .map(|checkpoint| (checkpoint.chunk_id.as_str(), checkpoint))
+            .collect();
+        let known = match ingest::proposals(pool, key).await {
+            SpokeResult::Ok(known) => known,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut known: BTreeMap<String, ProposalRow> = known
+            .into_iter()
+            .map(|proposal| (proposal.proposal_id.clone(), proposal))
+            .collect();
+        for chunk in &run.chunks {
+            if skip(&chunk.state) {
+                continue;
+            }
+            let Some(checkpoint) = by_id.get(chunk.chunk_id.as_str()) else {
+                continue;
+            };
+            let (Some(extractor_output), Some(reviewer_output)) = (
+                checkpoint.extractor_output.as_ref(),
+                checkpoint.reviewer_output.as_ref(),
+            ) else {
+                // The role leg never finished; its chunk already carries that reason.
+                continue;
+            };
+            let Some(document) = documents.get(chunk.document_id.as_str()) else {
+                return internal("a chunk names a document the manifest does not");
+            };
+            let claims = match stored_claims(extractor_output, chunk, document) {
+                SpokeResult::Ok(claims) => claims,
+                SpokeResult::Reject(reject) => {
+                    if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
+                        pool,
+                        key,
+                        &chunk.chunk_id,
+                        STATE_FAILED,
+                        Some(reject.message.as_str()),
+                    )
+                    .await
+                    {
+                        return SpokeResult::Reject(reject);
+                    }
+                    continue;
+                }
+            };
+            let reviewed = match stored_review(reviewer_output, &claims) {
+                SpokeResult::Ok(reviewed) => reviewed,
+                SpokeResult::Reject(reject) => {
+                    if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
+                        pool,
+                        key,
+                        &chunk.chunk_id,
+                        STATE_FAILED,
+                        Some(reject.message.as_str()),
+                    )
+                    .await
+                    {
+                        return SpokeResult::Reject(reject);
+                    }
+                    continue;
+                }
+            };
+            let (Some(extractor_digest), Some(reviewer_digest)) = (
+                chunk.extractor_digest.clone(),
+                chunk.reviewer_digest.clone(),
+            ) else {
+                return internal("a reviewed chunk carries no role digest");
+            };
+            let mut outcomes = Vec::with_capacity(reviewed.len());
+            // Identical (kind, text, anchor) claims inside one chunk are one proposal: the first
+            // settles and the rest are reported as duplicates.
+            let mut recorded: BTreeSet<(String, String, u64, u64)> = BTreeSet::new();
+            for claim in &reviewed {
+                let proposal_id = match proposal_identity(
+                    space_id,
+                    requester,
+                    run_id,
+                    &chunk.chunk_id,
+                    &extractor_digest,
+                    claim.claim.index,
+                ) {
+                    SpokeResult::Ok(proposal_id) => proposal_id,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                if let Some(existing) = known.get(&proposal_id) {
+                    if !retry(existing) {
+                        outcomes.push(existing.clone());
+                        continue;
+                    }
+                }
+                let duplicate = claim.action != ReviewAction::Reject
+                    && !recorded.insert((
+                        claim.kind.clone(),
+                        claim.text.clone(),
+                        claim.claim.anchor.byte_start,
+                        claim.claim.anchor.byte_end,
+                    ));
+                let row = if duplicate {
+                    proposal_row(
+                        &proposal_id,
+                        &chunk.chunk_id,
+                        claim,
+                        &extractor_digest,
+                        &reviewer_digest,
+                        ProposalOutcome::Rejected,
+                        Some(format!(
+                            "duplicate of an earlier claim in chunk {}",
+                            chunk.chunk_id
+                        )),
+                        false,
+                        None,
+                        Vec::new(),
+                    )
+                } else {
+                    match self
+                        .settle_proposal(
+                            authority,
+                            space_id,
+                            requester,
+                            run_id,
+                            manifest,
+                            providers,
+                            claim,
+                            &proposal_id,
+                            &extractor_digest,
+                            &reviewer_digest,
+                        )
+                        .await
+                    {
+                        SpokeResult::Ok(row) => row,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    }
+                };
+                if let SpokeResult::Reject(reject) = ingest::record_proposal(pool, key, &row).await
+                {
+                    return SpokeResult::Reject(reject);
+                }
+                known.insert(proposal_id, row.clone());
+                outcomes.push(row);
+            }
+            let state = chunk_state(&outcomes);
+            let reason = if state == STATE_FAILED {
+                outcomes
+                    .iter()
+                    .find(|proposal| proposal.outcome == OUTCOME_FAILED)
+                    .and_then(|proposal| proposal.detail.clone())
+            } else {
+                None
+            };
+            if let SpokeResult::Reject(reject) =
+                ingest::set_chunk_state(pool, key, &chunk.chunk_id, state, reason.as_deref()).await
+            {
+                return SpokeResult::Reject(reject);
+            }
+        }
+
+        // The complete report is durable before the run is reported terminal.
+        let run = match reload_run(pool, key).await {
+            SpokeResult::Ok(run) => run,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let proposals = match ingest::proposals(pool, key).await {
+            SpokeResult::Ok(proposals) => proposals,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let report = match report_of(
+            &run,
+            manifest,
+            self.row().knowledge.collection.as_str(),
+            &proposals,
+        ) {
+            SpokeResult::Ok(report) => report,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let state = run_state(&run.chunks, &proposals);
+        let report_value = match serde_json::to_value(&report) {
+            Ok(report) => report,
+            Err(_) => return internal("the ingest report is not representable"),
+        };
+        ingest::finish(pool, key, state, &report_value).await
+    }
+
+    /// Settle one accepted or revised claim: capture it under the run's stable batch identity,
+    /// read the candidate, evaluate the policy outside any transaction, then settle through the
+    /// existing review boundary under its stable review key.
+    ///
+    /// Every failure becomes a reported row rather than a refusal: a capture refusal, a policy
+    /// error or an uncertain settlement is visible in the report instead of looking like success.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_proposal(
+        &self,
+        authority: &TenantDb,
+        space_id: &str,
+        requester: &str,
+        run_id: &str,
+        manifest: &IngestManifest,
+        providers: &IngestProviders,
+        claim: &ReviewedClaim,
+        proposal_id: &str,
+        extractor_digest: &str,
+        reviewer_digest: &str,
+    ) -> SpokeResult<ProposalRow> {
+        let row = |outcome: ProposalOutcome,
+                   detail: Option<String>,
+                   retryable: bool,
+                   candidate_id: Option<String>,
+                   record_ids: Vec<String>| {
+            proposal_row(
+                proposal_id,
+                claim.claim.anchor.chunk_id.as_str(),
+                claim,
+                extractor_digest,
+                reviewer_digest,
+                outcome,
+                detail,
+                retryable,
+                candidate_id,
+                record_ids,
+            )
+        };
+        if claim.action == ReviewAction::Reject {
+            return SpokeResult::Ok(row(
+                ProposalOutcome::Rejected,
+                Some(claim.reason.clone()),
+                false,
+                None,
+                Vec::new(),
+            ));
+        }
+        let batch_id = match jcs_sha256_hex(&json!({
+            "space_id": space_id,
+            "requester": requester,
+            "run_id": run_id,
+            "proposal_id": proposal_id,
+        })) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let identity = BatchIdentity {
+            batch_id: format!("ingest-{batch_id}"),
+            family: Family::Memory,
+            correction_round: 0,
+        };
+        let coordinates = match serde_json::to_value(&claim.claim.anchor) {
+            Ok(coordinates) => coordinates,
+            Err(_) => return internal("the claim's source anchor is not representable"),
+        };
+        let source_id = match jcs_sha256_hex(&coordinates) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let item = MemoryItem {
+            item_id: proposal_id.to_owned(),
+            content: json!({ "text": claim.text }),
+            kind_hint: Some(Value::String(claim.kind.clone())),
+            occurred_at: None,
+            source_id: format!("ingest-source:{source_id}"),
+            quote_span: json!({
+                "start": claim.claim.anchor.byte_start,
+                "end": claim.claim.anchor.byte_end,
+            }),
+        };
+        let capture_key = match identity.request_id(space_id, "") {
+            SpokeResult::Ok(capture_key) => capture_key,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The capture runs on its own immediate-write transaction; the batch's receipt, not this
+        // journal, is what a later proposal resolves its staging from.
+        let mut transaction = match authority.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Pending,
+                    Some(format!("the capture transaction could not begin: {error}")),
+                    true,
+                    None,
+                    Vec::new(),
+                ))
+            }
+        };
+        let captured = batch::memory(
+            self.memory_adapter(),
+            &mut transaction,
+            &self.caller_principal(),
+            &identity,
+            space_id,
+            &manifest.subject_id,
+            &json!({ "visibility": "shared" }),
+            std::slice::from_ref(&item),
+        )
+        .await;
+        let receipt = match captured {
+            SpokeResult::Ok(receipt) => receipt,
+            SpokeResult::Reject(reject) => {
+                drop(transaction);
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Failed,
+                    Some(format!("the capture refused: {}", reject.message)),
+                    false,
+                    None,
+                    Vec::new(),
+                ));
+            }
+        };
+        if let Err(error) = transaction.commit().await {
+            return SpokeResult::Ok(row(
+                ProposalOutcome::Pending,
+                Some(format!("the capture committed an unknown outcome: {error}")),
+                true,
+                None,
+                Vec::new(),
+            ));
+        }
+        let candidate_id = match receipt.committed.first() {
+            Some(CommittedItem {
+                identity: CommittedIdentity::Candidate { candidate_id },
+                ..
+            }) => candidate_id.clone(),
+            _ => {
+                let detail = match (receipt.incomplete.first(), receipt.skipped.first()) {
+                    (Some(item), _) => {
+                        format!("the capture refused {}: {}", item.item_id, item.reason)
+                    }
+                    (_, Some(item)) => {
+                        format!("the capture skipped {}: {}", item.item_id, item.reason)
+                    }
+                    _ => format!("the capture receipt is {:?}", receipt.state),
+                };
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Failed,
+                    Some(detail),
+                    false,
+                    None,
+                    Vec::new(),
+                ));
+            }
+        };
+        let candidate = match self
+            .read_candidate(authority, space_id, &candidate_id)
+            .await
+        {
+            SpokeResult::Ok(candidate) => candidate,
+            SpokeResult::Reject(reject) => {
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Failed,
+                    Some(format!(
+                        "the candidate could not be read: {}",
+                        reject.message
+                    )),
+                    false,
+                    Some(candidate_id),
+                    Vec::new(),
+                ))
+            }
+        };
+        // The policy runs with no transaction open.
+        let proposed = Decision::Promote {
+            content_override: None,
+            kind: None,
+        };
+        let verdict = providers
+            .policy
+            .hook
+            .evaluate_settlement(SettlementDraft::CandidateReview {
+                candidate: &candidate,
+                proposed: &proposed,
+            })
+            .await;
+        let (decision, settled_outcome, detail) = match verdict {
+            Ok(PolicyDecision::AutoSettle) => (proposed, ProposalOutcome::Committed, None),
+            Ok(PolicyDecision::RequireHumanReview { reason }) => {
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Pending,
+                    Some(reason),
+                    false,
+                    Some(candidate_id),
+                    Vec::new(),
+                ))
+            }
+            Ok(PolicyDecision::Reject { reason }) => (
+                Decision::Drop {
+                    rationale: Some(reason.clone()),
+                },
+                ProposalOutcome::Rejected,
+                Some(reason),
+            ),
+            Err(error) => {
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Failed,
+                    Some(format!("the settlement policy failed: {error}")),
+                    false,
+                    Some(candidate_id),
+                    Vec::new(),
+                ))
+            }
+        };
+        let review_key = match identity.request_id(space_id, proposal_id) {
+            SpokeResult::Ok(review_key) => review_key,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let settled = self.review(&candidate_id, &decision, &review_key).await;
+        let response = match settled {
+            SpokeResult::Ok(response) => response,
+            SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::OutcomeUncertain => {
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Pending,
+                    Some(format!("the settlement is uncertain: {}", reject.message)),
+                    true,
+                    Some(candidate_id),
+                    Vec::new(),
+                ))
+            }
+            SpokeResult::Reject(reject) => {
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Failed,
+                    Some(format!("the settlement failed: {}", reject.message)),
+                    false,
+                    Some(candidate_id),
+                    Vec::new(),
+                ))
+            }
+        };
+        let body = match serde_json::to_value(&response) {
+            Ok(body) => body,
+            Err(_) => return internal("the settled review receipt is not representable"),
+        };
+        let record_ids = body
+            .get("result")
+            .and_then(|result| result.get("record_ids"))
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut settled = row(
+            settled_outcome,
+            detail,
+            false,
+            Some(candidate_id),
+            record_ids,
+        );
+        settled.capture_receipt_id = Some(capture_key);
+        if let Some(receipt_id) = body.get("receipt_id").and_then(Value::as_str) {
+            settled.review_receipt_id = Some(receipt_id.to_owned());
+        }
+        SpokeResult::Ok(settled)
+    }
+
+    /// Read one captured candidate as the existing typed DTO, on a read this call rolls back.
+    async fn read_candidate(
+        &self,
+        authority: &TenantDb,
+        space_id: &str,
+        candidate_id: &str,
+    ) -> SpokeResult<MemoryCandidate> {
+        let mut transaction = match authority.pool.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => return internal(format!("the candidate read could not begin: {error}")),
+        };
+        let stage = self
+            .memory_adapter()
+            .get_candidate(
+                &mut transaction,
+                &self.caller_principal(),
+                json!({ "space_id": space_id, "candidate_id": candidate_id }),
+            )
+            .await;
+        drop(transaction);
+        match stage {
+            SpokeResult::Ok(MemoryStage::Ready(body)) => {
+                match serde_json::from_value(body.get("candidate").cloned().unwrap_or(Value::Null))
+                {
+                    Ok(candidate) => SpokeResult::Ok(candidate),
+                    Err(error) => {
+                        internal(format!("the candidate body is not a candidate: {error}"))
+                    }
+                }
+            }
+            SpokeResult::Ok(stage) => internal(format!(
+                "the candidate read answered an unexpected stage: {stage:?}"
+            )),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// Register the run's subject through the existing operation, before any role call.
+    async fn ensure_ingest_subject(
+        &self,
+        authority: &TenantDb,
+        space_id: &str,
+        subject_id: &str,
+    ) -> SpokeResult<()> {
+        let mut transaction = match authority.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => return internal(format!("the subject write could not begin: {error}")),
+        };
+        let stage = self
+            .memory_adapter()
+            .ensure_subject(
+                &mut transaction,
+                &self.caller_principal(),
+                json!({ "space_id": space_id, "subject_id": subject_id }),
+            )
+            .await;
+        match stage {
+            SpokeResult::Ok(_) => match transaction.commit().await {
+                Ok(()) => SpokeResult::Ok(()),
+                Err(error) => spoke_reject(
+                    SpokeRejectCode::OutcomeUncertain,
+                    format!("the subject write committed an unknown outcome: {error}"),
+                    None,
+                ),
+            },
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+}
+
 fn refuse<T>() -> SpokeResult<T> {
     SpokeResult::Reject(SpokeReject {
         code: SpokeRejectCode::NotAuthorized,
         message: "knowledge scope not authorized".to_owned(),
         details: None,
+    })
+}
+
+/// The four proposal outcomes, as the journal stores them.
+const OUTCOME_COMMITTED: &str = "committed";
+const OUTCOME_REJECTED: &str = "rejected";
+const OUTCOME_PENDING: &str = "pending";
+const OUTCOME_FAILED: &str = "failed";
+
+fn outcome_name(outcome: ProposalOutcome) -> &'static str {
+    match outcome {
+        ProposalOutcome::Committed => OUTCOME_COMMITTED,
+        ProposalOutcome::Rejected => OUTCOME_REJECTED,
+        ProposalOutcome::Pending => OUTCOME_PENDING,
+        ProposalOutcome::Failed => OUTCOME_FAILED,
+    }
+}
+
+fn action_name(action: ReviewAction) -> &'static str {
+    match action {
+        ReviewAction::Accept => "accept",
+        ReviewAction::Reject => "reject",
+        ReviewAction::Revise => "revise",
+    }
+}
+
+fn parse_action(action: &str) -> SpokeResult<ReviewAction> {
+    match action {
+        "accept" => SpokeResult::Ok(ReviewAction::Accept),
+        "reject" => SpokeResult::Ok(ReviewAction::Reject),
+        "revise" => SpokeResult::Ok(ReviewAction::Revise),
+        _ => internal("the journaled proposal carries an unknown action"),
+    }
+}
+
+fn parse_outcome(outcome: &str) -> SpokeResult<ProposalOutcome> {
+    match outcome {
+        OUTCOME_COMMITTED => SpokeResult::Ok(ProposalOutcome::Committed),
+        OUTCOME_REJECTED => SpokeResult::Ok(ProposalOutcome::Rejected),
+        OUTCOME_PENDING => SpokeResult::Ok(ProposalOutcome::Pending),
+        OUTCOME_FAILED => SpokeResult::Ok(ProposalOutcome::Failed),
+        _ => internal("the journaled proposal carries an unknown outcome"),
+    }
+}
+
+/// Whether a chunk's state leaves no work to this pass: settled, or held for a human.
+fn skip(state: &str) -> bool {
+    matches!(state, STATE_COMMITTED | STATE_REJECTED | STATE_PENDING)
+}
+
+/// Whether a run still has work: any chunk that is not settled or held, or any uncertain
+/// settlement that a resume retries under its original identity.
+fn unfinished(chunks: &[IngestChunk], proposals: &[ProposalRow]) -> bool {
+    chunks.iter().any(|chunk| !skip(&chunk.state))
+        || proposals
+            .iter()
+            .any(|proposal| proposal.outcome == OUTCOME_PENDING && proposal.retryable)
+}
+
+/// Whether a resumed settlement retries one proposal. A committed or rejected proposal is done and
+/// a policy deferral is a human's decision; an uncertain settlement is retried under its identity.
+fn retry(proposal: &ProposalRow) -> bool {
+    match proposal.outcome.as_str() {
+        OUTCOME_COMMITTED | OUTCOME_REJECTED => false,
+        OUTCOME_PENDING => proposal.retryable,
+        _ => true,
+    }
+}
+
+/// The state one settled chunk reports: a failure or a hold outranks a record, and a chunk whose
+/// every proposal was rejected recorded nothing.
+fn chunk_state(outcomes: &[ProposalRow]) -> &'static str {
+    if outcomes
+        .iter()
+        .any(|proposal| proposal.outcome == OUTCOME_FAILED)
+    {
+        STATE_FAILED
+    } else if outcomes
+        .iter()
+        .any(|proposal| proposal.outcome == OUTCOME_PENDING)
+    {
+        STATE_PENDING
+    } else if outcomes
+        .iter()
+        .all(|proposal| proposal.outcome == OUTCOME_REJECTED)
+    {
+        STATE_REJECTED
+    } else {
+        STATE_COMMITTED
+    }
+}
+
+/// The run state one pass reports. `completed` needs complete terminal accounting; `failed` needs
+/// no record, nothing held and at least one failure; every other ended state is `partial`.
+fn run_state(chunks: &[IngestChunk], proposals: &[ProposalRow]) -> &'static str {
+    let terminal = |outcome: &str| matches!(outcome, OUTCOME_COMMITTED | OUTCOME_REJECTED);
+    // A run over an empty source has no chunk to fail and no proposal to settle, so it accounts
+    // completely: every chunk is settled and every proposal is terminal, vacuously.
+    if chunks
+        .iter()
+        .all(|chunk| matches!(chunk.state.as_str(), STATE_COMMITTED | STATE_REJECTED))
+        && proposals.iter().all(|proposal| terminal(&proposal.outcome))
+    {
+        return STATE_COMPLETED;
+    }
+    let committed = proposals
+        .iter()
+        .any(|proposal| proposal.outcome == OUTCOME_COMMITTED);
+    let pending = proposals
+        .iter()
+        .any(|proposal| proposal.outcome == OUTCOME_PENDING);
+    let failed = chunks.iter().any(|chunk| chunk.state == STATE_FAILED)
+        || proposals
+            .iter()
+            .any(|proposal| proposal.outcome == OUTCOME_FAILED);
+    if failed && !committed && !pending {
+        STATE_FAILED
+    } else {
+        STATE_PARTIAL
+    }
+}
+
+/// Refuse unless the bound collaborators are the ones the run recorded, before any model call.
+fn bindings_match(manifest: &IngestManifest, providers: &IngestProviders) -> SpokeResult<()> {
+    if providers.extractor.descriptor != manifest.extractor {
+        return invalid(format!(
+            "the bound extractor {} is not the run's {}",
+            providers.extractor.descriptor.binding_id, manifest.extractor.binding_id
+        ));
+    }
+    if providers.reviewer.descriptor != manifest.reviewer {
+        return invalid(format!(
+            "the bound reviewer {} is not the run's {}",
+            providers.reviewer.descriptor.binding_id, manifest.reviewer.binding_id
+        ));
+    }
+    if providers.policy.descriptor != manifest.settlement_policy {
+        return invalid(format!(
+            "the bound policy {} is not the run's {}",
+            providers.policy.descriptor.policy_id, manifest.settlement_policy.policy_id
+        ));
+    }
+    SpokeResult::Ok(())
+}
+
+fn unavailable<T>(message: impl Into<String>) -> SpokeResult<T> {
+    invalid(message.into())
+}
+
+/// One run row as this pass left it.
+async fn reload_run(pool: &sqlx::SqlitePool, key: RunKey<'_>) -> SpokeResult<IngestRun> {
+    match ingest::status(pool, key.space_id, key.requester, key.run_id).await {
+        SpokeResult::Ok(Some(run)) => SpokeResult::Ok(run),
+        SpokeResult::Ok(None) => internal("the journaled ingest run is no longer readable"),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Revalidate one chunk's durable extractor reply against the same bytes it was prompted with.
+fn stored_claims(
+    output: &str,
+    chunk: &IngestChunk,
+    document: &str,
+) -> SpokeResult<Vec<ValidatedClaim>> {
+    match serde_json::from_str::<Value>(output) {
+        Ok(value) => methodology::validate_extractor_output(&value, chunk, document),
+        Err(_) => internal("the checkpointed extractor reply is not JSON"),
+    }
+}
+
+/// Revalidate one chunk's durable reviewer reply against the claims it decided.
+fn stored_review(output: &str, claims: &[ValidatedClaim]) -> SpokeResult<Vec<ReviewedClaim>> {
+    match serde_json::from_str::<Value>(output) {
+        Ok(value) => methodology::validate_reviewer_output(&value, claims),
+        Err(_) => internal("the checkpointed reviewer reply is not JSON"),
+    }
+}
+
+/// `prop_` plus the JCS SHA-256 of the claim's stable proposal coordinates.
+fn proposal_identity(
+    space_id: &str,
+    requester: &str,
+    run_id: &str,
+    chunk_id: &str,
+    extractor_digest: &str,
+    index: u32,
+) -> SpokeResult<String> {
+    match jcs_sha256_hex(&json!({
+        "space_id": space_id,
+        "requester": requester,
+        "run_id": run_id,
+        "chunk_id": chunk_id,
+        "extractor_output_digest": extractor_digest,
+        "index": index,
+    })) {
+        SpokeResult::Ok(digest) => SpokeResult::Ok(format!("prop_{digest}")),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// One proposal row: the extractor's claim, the reviewer's decision and the outcome so far.
+#[allow(clippy::too_many_arguments)]
+fn proposal_row(
+    proposal_id: &str,
+    chunk_id: &str,
+    claim: &ReviewedClaim,
+    extractor_digest: &str,
+    reviewer_digest: &str,
+    outcome: ProposalOutcome,
+    detail: Option<String>,
+    retryable: bool,
+    candidate_id: Option<String>,
+    record_ids: Vec<String>,
+) -> ProposalRow {
+    ProposalRow {
+        proposal_id: proposal_id.to_owned(),
+        chunk_id: chunk_id.to_owned(),
+        claim_index: claim.claim.index,
+        kind: claim.kind.clone(),
+        text: claim.text.clone(),
+        anchor: serde_json::to_value(&claim.claim.anchor).unwrap_or(Value::Null),
+        extractor_digest: extractor_digest.to_owned(),
+        reviewer_digest: reviewer_digest.to_owned(),
+        action: action_name(claim.action).to_owned(),
+        reviewer_reason: claim.reason.clone(),
+        outcome: outcome_name(outcome).to_owned(),
+        detail,
+        retryable,
+        candidate_id,
+        capture_receipt_id: None,
+        review_receipt_id: None,
+        record_ids,
+    }
+}
+
+/// The chunk's own coordinates, shared by both role payloads.
+fn chunk_payload(chunk: &IngestChunk) -> Value {
+    json!({
+        "document_id": chunk.document_id,
+        "version": chunk.version,
+        "chunk_id": chunk.chunk_id,
+        "byte_start": chunk.start,
+        "byte_end": chunk.end,
+        "digest": chunk.digest,
+        "chunk_version": CHUNK_VERSION,
+    })
+}
+
+/// The chunk's exact text, which is the only material a role is asked about.
+fn span_text<'a>(chunk: &IngestChunk, document: &'a str) -> &'a str {
+    let (Ok(start), Ok(end)) = (usize::try_from(chunk.start), usize::try_from(chunk.end)) else {
+        return "";
+    };
+    document.get(start..end).unwrap_or_default()
+}
+
+fn extractor_payload(
+    manifest: &IngestManifest,
+    run_id: &str,
+    chunk: &IngestChunk,
+    document: &str,
+) -> String {
+    json!({
+        "run_id": run_id,
+        "intent": manifest.intent,
+        "subject_id": manifest.subject_id,
+        "methodology_version": manifest.methodology_version,
+        "document": chunk_payload(chunk),
+        "chunk_text": span_text(chunk, document),
+    })
+    .to_string()
+}
+
+fn reviewer_payload(
+    manifest: &IngestManifest,
+    run_id: &str,
+    chunk: &IngestChunk,
+    claims: &[ValidatedClaim],
+    document: &str,
+) -> String {
+    let claims: Vec<Value> = claims
+        .iter()
+        .map(|claim| {
+            json!({
+                "index": claim.index,
+                "kind": claim.kind,
+                "content": { "text": claim.text },
+                "anchor": {
+                    "chunk_id": claim.anchor.chunk_id,
+                    "byte_start": claim.anchor.byte_start,
+                    "byte_end": claim.anchor.byte_end,
+                },
+            })
+        })
+        .collect();
+    json!({
+        "run_id": run_id,
+        "intent": manifest.intent,
+        "subject_id": manifest.subject_id,
+        "methodology_version": manifest.methodology_version,
+        "document": chunk_payload(chunk),
+        "chunk_text": span_text(chunk, document),
+        "claims": claims,
+    })
+    .to_string()
+}
+
+/// Run every prepared role call under `bound` concurrent calls, each outside any transaction, and
+/// answer them in ordinal order.
+async fn call_roles(
+    bound: NonZeroUsize,
+    role: Role,
+    reasoner: Arc<dyn Reasoner>,
+    calls: Vec<(u32, String)>,
+) -> SpokeResult<Vec<(u32, Result<Value, SpiError>)>> {
+    if calls.is_empty() {
+        return SpokeResult::Ok(Vec::new());
+    }
+    let semaphore = Arc::new(Semaphore::new(bound.get()));
+    let mut set = JoinSet::new();
+    for (ordinal, payload) in calls {
+        // The permit is taken before the call is spawned, so in-flight calls never exceed the
+        // manifest's bound even while the caller prepares the next one.
+        let permit = match Arc::clone(&semaphore).acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return internal("the role concurrency bound closed"),
+        };
+        let reasoner = Arc::clone(&reasoner);
+        set.spawn(async move {
+            let _permit = permit;
+            let request = match role {
+                Role::Extractor => methodology::extract_request(&payload),
+                Role::Reviewer => methodology::review_request(&payload),
+            };
+            (ordinal, reasoner.reason_structured(request).await)
+        });
+    }
+    let mut results = Vec::with_capacity(set.len());
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(result) => results.push(result),
+            Err(error) => return internal(format!("a role call failed to join: {error}")),
+        }
+    }
+    results.sort_by_key(|(ordinal, _)| *ordinal);
+    SpokeResult::Ok(results)
+}
+
+/// The complete report of one run, read only from what the journal holds.
+fn report_of(
+    run: &IngestRun,
+    manifest: &IngestManifest,
+    collection: &str,
+    proposals: &[ProposalRow],
+) -> SpokeResult<IngestReport> {
+    let mut chunks = Vec::with_capacity(run.chunks.len());
+    for chunk in &run.chunks {
+        chunks.push(IngestChunkReport {
+            chunk_id: chunk.chunk_id.clone(),
+            document_id: chunk.document_id.clone(),
+            version: chunk.version,
+            ordinal: chunk.ordinal,
+            byte_start: chunk.start,
+            byte_end: chunk.end,
+            digest: chunk.digest.clone(),
+            state: chunk.state.clone(),
+            extractor_digest: chunk.extractor_digest.clone(),
+            reviewer_digest: chunk.reviewer_digest.clone(),
+            reason: chunk.reason.clone(),
+        });
+    }
+    let mut entries = Vec::with_capacity(proposals.len());
+    for proposal in proposals {
+        let action = match parse_action(&proposal.action) {
+            SpokeResult::Ok(action) => action,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let outcome = match parse_outcome(&proposal.outcome) {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let anchor: ValidatedAnchor = match serde_json::from_value(proposal.anchor.clone()) {
+            Ok(anchor) => anchor,
+            Err(_) => return internal("the journaled proposal anchor is not readable"),
+        };
+        entries.push(IngestProposalReport {
+            proposal_id: proposal.proposal_id.clone(),
+            chunk_id: proposal.chunk_id.clone(),
+            index: proposal.claim_index,
+            kind: proposal.kind.clone(),
+            text: proposal.text.clone(),
+            anchor,
+            extractor_digest: proposal.extractor_digest.clone(),
+            reviewer_digest: proposal.reviewer_digest.clone(),
+            action,
+            reason: proposal.reviewer_reason.clone(),
+            outcome,
+            detail: proposal.detail.clone(),
+            candidate_id: proposal.candidate_id.clone(),
+            record_ids: proposal.record_ids.clone(),
+        });
+    }
+    SpokeResult::Ok(IngestReport {
+        run_id: run.run_id.clone(),
+        methodology: methodology::methodology(),
+        collection: collection.to_owned(),
+        extractor: manifest.extractor.clone(),
+        reviewer: manifest.reviewer.clone(),
+        settlement_policy: manifest.settlement_policy.clone(),
+        concurrency: manifest.concurrency,
+        sources: manifest.sources.clone(),
+        chunks,
+        proposals: entries,
     })
 }
 
@@ -713,6 +2204,9 @@ fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
                 end: end as u64,
                 digest,
                 state: STATE_DECLARED.to_owned(),
+                extractor_digest: None,
+                reviewer_digest: None,
+                reason: None,
             });
         }
     }
@@ -809,12 +2303,19 @@ fn receipt_covers<'a>(
 
 /// One journaled run as the public status surface states it.
 fn status_of(run: IngestRun) -> SpokeResult<IngestStatus> {
+    let report = match run.report {
+        Some(report) => match serde_json::from_value(report) {
+            Ok(report) => Some(report),
+            Err(_) => return internal("the journaled ingest report is not readable"),
+        },
+        None => None,
+    };
     match parse_manifest(run.manifest) {
         SpokeResult::Ok(manifest) => SpokeResult::Ok(IngestStatus {
             manifest,
             chunks: run.chunks,
             state: run.state,
-            report: run.report,
+            report,
         }),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }

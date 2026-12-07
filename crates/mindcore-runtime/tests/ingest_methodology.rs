@@ -56,6 +56,9 @@ fn chunk() -> IngestChunk {
         end: DOCUMENT.len() as u64,
         digest: blake3::hash(DOCUMENT.as_bytes()).to_hex().to_string(),
         state: "declared".to_owned(),
+        extractor_digest: None,
+        reviewer_digest: None,
+        reason: None,
     }
 }
 
@@ -353,6 +356,9 @@ fn a_claim_on_a_later_chunk_anchors_in_document_absolute_bytes() {
             .to_hex()
             .to_string(),
         state: "declared".to_owned(),
+        extractor_digest: None,
+        reviewer_digest: None,
+        reason: None,
     };
     let claims = ok(validate_extractor_output(
         &extractor_reply(vec![claim("requirement", "abcde", CHUNK_ID, 5, 10)]),
@@ -397,6 +403,9 @@ fn a_span_must_fall_on_the_utf8_boundaries_of_a_multibyte_document() {
         end: document.len() as u64,
         digest: blake3::hash(document.as_bytes()).to_hex().to_string(),
         state: "declared".to_owned(),
+        extractor_digest: None,
+        reviewer_digest: None,
+        reason: None,
     };
     for (start, end) in [(0, 4), (1, 3), (2, 5), (10, 12)] {
         assert_invalid(
