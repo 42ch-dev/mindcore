@@ -40,7 +40,7 @@ use serde_json::Value;
 
 use mindcore_base::cognition::LastCommitted;
 use mindcore_base::ids::SpaceId;
-use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
+use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiMindWorkflows};
 use mindcore_spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort,
     is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
@@ -89,6 +89,11 @@ pub use spoke_schemas::Principal;
 // receipt's typed state instead of decoding its JSON.
 pub use mindcore_spoke::entry::batch::{BatchReceipt, BatchState};
 pub use mindcore_spoke::entry::receipt::Receipt;
+// The collaborator seam `IngestProviders` binds: a host that links only this crate implements
+// its extractor, reviewer and settlement policy without naming `mindcore-spi`.
+pub use mindcore_spi::{
+    PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
+};
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 pub use tools::MindProviders;
 use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};

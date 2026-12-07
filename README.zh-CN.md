@@ -196,8 +196,19 @@ facade 对一次已提交的导入可能给出四种状态，主机应分别处�
 extractor 与 reviewer 的 binding 描述符、settlement policy、并发上限、chunk 版本以及每个源文档的 id、版本与
 digest——不会被重写：同一个 run id 与同一份 manifest 回答已记录的运行，不同的 manifest 以
 `IDEMPOTENCY_CONFLICT` 拒绝且不做任何改动。`ingest_status` 与 `resume_ingest` 按 ordinal 顺序读回某个调用者
-的一次运行及其 chunks；`resume_ingest` 重新读取 receipt，而不是从 journal 状态推断成功。本切片中运行始终停在
-`declared`：不调用任何模型，也不存在生产报告。
+的一次运行及其 chunks；`resume_ingest` 重新读取 receipt，而不是从 journal 状态推断成功。
+
+运行在内置的 `mindcore-source-memory-v1` methodology 下执行。宿主通过 `with_ingest_providers` 绑定 extractor
+与 reviewer 两个 reasoner 以及 settlement policy；它们实现的 trait 类型由 `mindcore-runtime` 重新导出，因此
+宿主只依赖这一个 crate 即可编译。每个 chunk 的提取与审查都在任何存储事务之外进行，被接受或修订的 claim 走既有
+的 capture 与 review 边界落定。持久化的 report 为每个 proposal 记账——已提交的 record id、reviewer 的决策与
+理由，或 rejected、pending、failed 的具体原因。只有当每个 chunk 与 proposal 都是终态时运行才是 `completed`；
+混合或未决的工作报告为 `partial` 或 `failed`。未绑定 provider 的 handle、被重新绑定的描述符或不支持的
+methodology 都会在第一次模型调用之前拒绝，已记录的运行保持不变。
+
+重新打开之后，`resume_ingest` 继续同一次运行：已完成的 extractor 与 reviewer checkpoint 会被重新校验而不是
+再次调用，不确定的 settlement 复用其稳定的 receipt 身份，因此不会重复产生 Memory。产出的 record 通过 `recall`
+与 record read 消费。`cognition_read` 仍是独立的 Knowledge carrier 读取；生产不会把 Memory 投影进它。
 
 因为一次运行只由一份完全提交的 receipt 播种，**终态不完整**的导入既不能用其已发布子集播种运行，也不能把两次
 独立导入合并成一次运行：`start_ingest` 只接受一份 receipt 的完整有序结果。要继续 gate 留下的不完整语料，需要
@@ -208,10 +219,12 @@ chunk 是确定且无损的。`utf8-lines-v1` 在 4096 字节窗口内遇到第�
 内），更长的行则在上界之前最后一个 code point 边界处切分，每个 span 用 BLAKE3 计算 digest；按序拼接的 chunk
 字节可以无缝隙、无重叠地重建精确的已存源字节，每个 `chunk_id` 由文档、版本、ordinal、span 与 digest 推导。
 
-这条旅程由库外的 crate 断言，它只依赖 `mindcore-runtime`，不接触其下任何一层：
+源文档旅程与 material-to-Mind 生产旅程都由库外的 crate 断言，它只依赖 `mindcore-runtime`，不接触其下任何
+一层：
 
 ```sh
 cargo test --locked -p mindcore-consumer-tests --test source_ingest
+cargo test --locked -p mindcore-consumer-tests --test material_to_mind
 ```
 
 ## 服务对端

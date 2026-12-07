@@ -34,6 +34,12 @@ the one publisher the crate offers), and the providers `deliberate` reasons with
 `with_providers`. `review` without a publisher and `deliberate` without a reasoner are refused
 with the binding's and the workflow's own refusals.
 
+A third is the production run's collaborator set, supplied with `with_ingest_providers`: the
+extractor and reviewer `Reasoner`s and the settlement `PolicyHook`. Their trait and request types
+are re-exported by this crate, so a host implements the collaborators without naming the SPI
+beneath it. An ingest run with work left refuses without them, a rebound descriptor or a
+publisher, before the first model call.
+
 ### The operations
 
 | Operation | Composes | Transaction | Grants re-checked |
@@ -47,9 +53,9 @@ with the binding's and the workflow's own refusals.
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
 | `import_documents(&DocumentImport)` | `entry::batch::documents_with_request_digest` — the existing document gate, which also returns the request digest it bound — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
 | `read_document(entry_id, version)` | `MindHistoryReads::history_scoped` on the row's collection — its admission transaction, then the document store's own `log` and `blob` reads — then the envelope is verified and decoded | an admission transaction, committed; then the store's Git reads, no SQLite transaction | scoped `knowledge_read`, re-admitted per read |
-| `start_ingest(&StartIngest)` | `write_receipt` on the import's request, one ordered comparison against the receipt's complete committed outcome list, `read_document` per pinned source with a digest check, then `ingest::start` journaling the run and its chunks | the receipt and each pinned source are read outside it; the replay read resolves an existing run with no transaction; a new run and all its chunks are written in one `BEGIN IMMEDIATE`, the chunk rows in bounded multi-row inserts | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
-| `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks on one pooled connection | an admission transaction, committed by `batch_context`; then two plain reads on that connection, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
-| `resume_ingest(run_id)` | `ingest_authority`, the same `ingest::status` journal read, then the manifest's `write_receipt` re-read, which authorizes again on its own transaction before it looks the intent up; writes no document, chunk or journal row | an admission transaction, committed; the journal's two reads with no explicit transaction and nothing rolled back; then the receipt call's own admission transaction, committed, before its pooled reads | the port's `batch_context` (`knowledge_write` and `knowledge_read`), re-checked by `write_receipt` |
+| `start_ingest(&StartIngest)` | `write_receipt` on the import's request, one ordered comparison against the receipt's complete committed outcome list, `read_document` per pinned source with a digest check, `ingest::start` journaling the run and its chunks, then one executed pass: extract and review each unfinished chunk, settle accepted and revised claims through capture and review, and persist the report in the statement that marks the run terminal | the receipt and each pinned source are read outside it; the replay read resolves an existing run with no transaction; a new run and all its chunks are written in one `BEGIN IMMEDIATE`; role calls run outside any transaction, and settlement uses the capture/review boundaries' own transactions; the report is written in the terminal statement | the port's `batch_context` (`knowledge_write` and `knowledge_read`), then each settlement's own capture/review admission |
+| `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks and persisted report on one pooled connection | an admission transaction, committed by `batch_context`; then two plain reads on that connection, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
+| `resume_ingest(run_id)` | `ingest_authority`, the same `ingest::status` journal read, the manifest's `write_receipt` re-read, which authorizes again on its own transaction before it looks the intent up, then the same executed pass from its durable checkpoints: a completed role checkpoint is revalidated, never called again | an admission transaction, committed; the journal's two reads with no explicit transaction and nothing rolled back; then the receipt call's own admission transaction, committed, before its pooled reads; role calls outside any transaction and settlement on the boundaries' own | the port's `batch_context` (`knowledge_write` and `knowledge_read`), re-checked by `write_receipt`, then each settlement's own admission |
 | `deliberate(&Deliberation)` | `SpiMindWorkflows::deliberate` with no subject, the row's carrier as holder and the Mind's id as assessment context | the workflow's own | space-wide `recall`, with the space-level withhold |
 
 No operation accepts a collection, an `owner` or a `viewpoint` from the caller. `Capture.subject`
@@ -66,9 +72,12 @@ the composed code's, not a second vocabulary:
   identity under other bytes.
 - `read_document` answers the scoped history admission's `NOT_AUTHORIZED` and `NotFound`, and
   `InvalidInput` when the pinned version is not the canonical source envelope.
-- `start_ingest` answers `InvalidInput` when the receipt does not commit exactly the declared
-  ordered sources or a pinned digest mismatches, `IdempotencyConflict` for the same run id under a
-  different manifest, and `NotFound` for a run this caller never journaled.
+- `start_ingest` answers `InvalidInput` when the methodology is unsupported, the receipt does not
+  commit exactly the declared ordered sources, a pinned digest mismatches, or a run with work left
+  has no bound collaborators or journal publisher; `IdempotencyConflict` for the same run id under
+  a different manifest; and `NotFound` for a run this caller never journaled. `resume_ingest` also
+  answers `InvalidInput` when the journal's collaborators are missing or rebound, before any role
+  call.
 
 Only the live-grant refusals are blanket: a handle without the authenticated composition, or one
 whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is interpreted.
@@ -222,16 +231,33 @@ before any row is written.
 
 `resume_ingest` re-reads the receipt its manifest names instead of inferring success from the run
 state, so a deleted or non-committed receipt, or a receipt whose committed list no longer matches the
-manifest's ordered sources, refuses while the journal still reads `declared`. It writes no document
-version, run row or chunk row. Both
+manifest's ordered sources, refuses while the journal keeps its prior state. It writes no document
+version and rewrites no run or chunk identity; only the checkpoints and settlement state it already
+owns move. Both
 `ingest_status` and `resume_ingest` admit through the port's `batch_context` grant read — one
 transaction that commits before any row is read — and then read the run and chunk rows on a pooled
 connection with no explicit transaction and nothing rolled back. `resume_ingest` afterwards calls
 `write_receipt`, which authorizes again on its own transaction and commits it before its pooled
 intent lookup, so the receipt read is a separate authorization and read, not part of the journal
 read. Both answer `NotFound` for a run id this caller never journaled.
-In this slice a run and its chunks are journaled `declared` only: no provider is called, no
-production state exists beyond `declared`, and `IngestStatus.report` is always `None`.
+`start_ingest` then executes the journaled run under the built-in `mindcore-source-memory-v1`
+methodology. The handle must bind the run's extractor and reviewer reasoners and settlement policy
+(`with_ingest_providers`), and their descriptors must equal the journaled manifest: a missing,
+rebound or unsupported collaborator — or a missing journal publisher — refuses before the first
+role call and leaves the journal unchanged. Each unfinished chunk is extracted and reviewed outside
+any storage transaction under the manifest's positive concurrency bound; every reply is validated
+against the pinned chunk bytes and checkpointed before the next step consumes it. Accepted and
+revised claims settle one at a time through the existing capture, policy and review boundaries, and
+a reviewer rejection or policy hold is reported rather than retried into a record.
+
+The report is built only from journal rows and written in the same statement that marks the run
+terminal. `completed` requires complete terminal accounting, including a durable report;
+mixed or unresolved work is `partial` or `failed`, never a success-only projection. `resume_ingest`
+continues from the same checkpoints: a completed extractor or reviewer checkpoint is revalidated
+and not called again, and an uncertain capture or review reuses its stable proposal identity and
+recorded receipt, so no Memory is duplicated. Produced records are consumed through `recall` and
+record read. `cognition_read` remains a separate read of the Knowledge carrier; production writes
+no Cognition and adds no Memory-to-cognition projection.
 
 Chunking is a pure function of the pinned bytes under `utf8-lines-v1`: a chunk ends at the first
 newline inside the 4096-byte window with the newline kept, and a longer line is cut at the last
@@ -295,12 +321,18 @@ host that needs it embeds the adapter or the served surface directly.
   changes — nothing has committed, so the retry class holds.
 - A candidate with no row defaults to revision 1; `review_candidate` answers its own `NotFound` for
   a candidate that never existed.
-- An ingest run is journaled only from a committed gate receipt whose complete ordered outcome list
-  is exactly the run's declared sources, each at its pinned version; `resume_ingest` re-reads that
-  receipt and never infers success from the journal.
-- A run and its chunks stay `declared` in this slice: no provider call, no fabricated report, and a
-  resumed run rewrites no document version, run row or chunk row. The receipt resolver it calls may
-  still repair its own receipt row.
+- A run executes only from a committed gate receipt whose complete ordered outcome list is exactly
+  the run's declared sources, each at its pinned version; `resume_ingest` re-reads that receipt,
+  revalidates the pinned bytes and never infers success from the journal.
+- `start_ingest` and `resume_ingest` refuse an unsupported methodology, a missing or rebound
+  collaborator or a missing publisher before the first model call. A completed role checkpoint is
+  never called again, and an uncertain settlement reuses its stable identity.
+- The persisted report accounts for every chunk and every proposal; a run is `completed` only with
+  complete terminal accounting. A producer journal row is never evidence of a committed asset.
+- A resumed run rewrites no document version, run row or chunk row beyond its own checkpoints and
+  settlement state. The receipt resolver it calls may still repair its own receipt row.
+- Produced Memory is read through `recall` and record read; production writes no Cognition and does
+  not project Memory into the cognition carrier.
 - A committed import whose disclosure row never landed answers `NotFound` on read; the repair is a
   replay of the exact original import identity and bytes, not a new import.
 
@@ -309,8 +341,11 @@ host that needs it embeds the adapter or the served surface directly.
 - `crates/mindcore-runtime/src/mind.rs` — the handle, its operations and the `review` fold.
 - `crates/mindcore-runtime/src/journal.rs` — `journal_dir`, the crate's one journal publisher.
 - `crates/mindcore-runtime/src/ingest.rs` — source import/read and the run/status/resume surface.
-- `crates/mindcore-consumer-tests/tests/source_ingest.rs` — the same journey from outside the
+- `crates/mindcore-consumer-tests/tests/source_ingest.rs` — the source journey from outside the
   library, over the public API only: `cargo test --locked -p mindcore-consumer-tests --test source_ingest`.
+- `crates/mindcore-consumer-tests/tests/material_to_mind.rs` — the material-to-Mind production
+  journey from outside the library, mock reasoners included:
+  `cargo test --locked -p mindcore-consumer-tests --test material_to_mind`.
 - `crates/mindcore-runtime/examples/mind_facade.rs` — the documented end-to-end example:
 
   `cargo run --locked -p mindcore-runtime --example mind_facade`.
@@ -328,6 +363,7 @@ host that needs it embeds the adapter or the served surface directly.
 - Changing `deliberate` subject handling or `cognition_read` derivation updates their own
   sections in the same change.
 - Changing source import, the run/status/resume surface or the chunk scheme updates § `Source
-  import and production runs`, the operations table rows and the consumer journey in the same change.
+  import and production runs`, the operations table rows, the invariants and both consumer journeys
+  in the same change.
 - Moving a listed path or command updates `Where it lives` in the same change; weakening or
   strengthening any invariant updates `Invariants` in the same change.

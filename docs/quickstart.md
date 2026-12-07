@@ -16,7 +16,7 @@ It is a guided path, not a complete API reference. The record model is in
 1. Create a Mind and open its handle.
 2. Capture a memory, review it and recall the settled record.
 3. Write the carrier with one cognition record and read the derived `MindState`.
-4. Import source documents, journal a run over them and recover from a partial answer.
+4. Import source documents, produce a Mind from them and resume an interrupted run.
 
 ## Prerequisites
 
@@ -316,15 +316,16 @@ The providers are the host's, as on the served surface: without a reasoner, `del
 `InternalError` with `details.kind = "reasoner_unavailable"`. It settles only under a space-wide
 live `recall` grant, and an unsettled intent anywhere in the Mind withholds the commit.
 
-## 8. Import sources and journal a run, and recover from a partial answer
+## 8. Import sources, produce a Mind and resume an interrupted run
 
-Source import and the run journal are on the same handle. The import is create-only: a batch writes
+Source import and production run are on the same handle. The import is create-only: a batch writes
 new ids, and `correction_round` changes the request identity rather than overwriting an occupied
 id.
 
 ```rust
 use mindcore_runtime::ingest::{
-    DocumentImport, PolicyDescriptor, RoleBindingDescriptor, SourceDocument, StartIngest,
+    methodology, DocumentImport, PolicyDescriptor, RoleBindingDescriptor, SourceDocument,
+    StartIngest,
 };
 
 let import = DocumentImport {
@@ -351,6 +352,17 @@ Four states need different host action:
   the same `Committed` receipt even if the row write fails again, so read the pinned versions back
   before continuing and stop if they stay unreadable.
 
+Production runs the built-in `mindcore-source-memory-v1` methodology. Compose the handle with the
+host's collaborators before starting — the extractor and reviewer `Reasoner`s and a `PolicyHook`
+chosen by the `PolicyDescriptor` — and supply them with `with_ingest_providers`:
+
+```rust
+// `providers` is the host's `IngestProviders`; its trait types are re-exported by
+// `mindcore-runtime`. A handle without them refuses a run that still has work before any model
+// call, and leaves the journaled run as it was.
+let mind = mind.with_ingest_providers(providers);
+```
+
 `start_ingest` needs one wholly committed receipt and binds the run to that receipt's complete
 ordered committed outcomes:
 
@@ -359,7 +371,7 @@ let started = ok(mind.start_ingest(&StartIngest {
     run_id: "run-1".to_owned(),
     import: imported.clone(),
     intent: "Summarize the corpus.".to_owned(),
-    methodology_version: "methodology-1".to_owned(),
+    methodology_version: methodology::METHODOLOGY_VERSION.to_owned(),
     subject_id: "subject_wren".to_owned(),
     extractor: RoleBindingDescriptor {
         binding_id: "extractor".to_owned(),
@@ -379,8 +391,19 @@ let started = ok(mind.start_ingest(&StartIngest {
 
 A shortened or reordered projection of the same receipt refuses before any row is written, and so
 does a **terminal partial** import: a run cannot be seeded from a subset of a receipt, and two
-imports cannot be merged into one run. `resume_ingest` re-reads the receipt and writes no document
-version, run row or chunk row; the receipt resolver it calls may still repair its own receipt row.
+imports cannot be merged into one run.
+
+The call extracts and reviews every chunk outside any storage transaction, settles accepted and
+revised claims through the same capture and review boundaries, and answers the journaled run with
+its persisted report. The report accounts for every proposal: committed record ids, the reviewer's
+decision and reason, or the rejected, pending or failed detail. A run is `completed` only when every
+chunk and proposal is terminal; mixed or unresolved work is `partial` or `failed`.
+
+Close and reopen the store, then call `resume_ingest(run_id)` to continue an interrupted run.
+Completed extractor and reviewer checkpoints are revalidated, never called again, and an uncertain
+settlement reuses its receipt identity, so no Memory is duplicated. Read the report with
+`ingest_status(run_id)` and consume the produced records through `recall` and record read.
+`cognition_read` is a separate Knowledge-carrier read: production does not project Memory into it.
 
 ## Run the full story
 
