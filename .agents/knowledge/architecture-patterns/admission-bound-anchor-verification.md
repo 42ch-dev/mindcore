@@ -44,9 +44,13 @@ real normal-budget fault or a fault discovered during release revalidation.
 1. **Bind resolution to the admitted snapshot; let the verifier be its answer cache.**
    Resolve Fact and Memory anchors from the snapshot that carries the admitted tenant,
    collection, read set and trusted clock, and record each answer on a cache owned by
-   that admission. The verifier answers only what this admission resolved: an unknown
-   anchor is a cache miss that refuses. Do not fill one collection's cache on a
-   composition shared by multiple Minds.
+   that admission. The verifier answers only what this admission resolved, and a miss
+   is decided by where it is asked: a Fact miss at assembly refuses by name
+   (`UNANCHORED_HARD_RULE`), a Memory miss at assembly excludes the record and lists it
+   in `unanchored`, and a miss at release revalidation — Fact or Memory — refuses as a
+   moved frame. A verifier `Err` is a source fault, never a miss: it surfaces as the
+   fixed bodyless storage error. Do not fill one collection's cache on a composition
+   shared by multiple Minds.
 2. **Use the frame clock for every source authorization.** Thread the existing trusted
    clock through source admission and sample a fresh instant for each authorization
    operation. Ordinary callers may default to system time, but production frame paths
@@ -71,22 +75,25 @@ real normal-budget fault or a fault discovered during release revalidation.
    anchor must hydrate bytes equal to the record body, and a whole-document anchor
    must cover exactly `[0, blob.len())` under a matching digest. Shape validity is not
    a proof: an anchor verifies only when its document reference, its section and the
-   authorized source proof all resolve; a Fact otherwise fails closed by name, a
-   Memory record is excluded and listed as unanchored, and an unreadable source
-   surfaces only as the fixed bodyless storage error.
+   authorized source proof all resolve; a Fact otherwise fails closed by name at
+   assembly, a Memory record at assembly is excluded and listed as unanchored, and an
+   unreadable source surfaces only as the fixed bodyless storage error.
 4. **Prove the whole claimed range.** A whole-document anchor must cover
    `[0, blob.len())` and match the pinned digest. A correct digest for a proper subrange
    is not a whole-document proof.
 5. **Surface every relevant recorded outcome.** Memory assembly must query all
    recorded anchor outcomes, not stop at the first verified anchor. Release
-   revalidation proves the exact `(source_id, quote_span, body, revision)` tuple of each
-   Memory item the frame actually emits — read from the packed items after retrieval
-   modifiers and the M2 budget — against the new admission's verifier, never a freshly
-   recalled record that merely shares the id: a `false` answer, or an answer key this
-   admission never resolved, is a lost proof, not a cache miss to ignore, and refuses the
-   release as a moved frame. An item a modifier dropped or the budget truncated is not
-   emitted and so is not asked; a halted frame carries no soft Memory and asks nothing;
-   only a source fault stays the fixed bodyless storage error.
+   revalidation re-asks the new admission's Fact verifier about every Fact its own
+   `read_rules` resolved — the `RuleSet` comparison reads stored anchors, never the
+   source's answer — and refuses as a moved frame when one no longer proves. It proves
+   the exact `(source_id, quote_span, body, revision)` tuple of each Memory item the
+   frame actually emits — read from the packed items after retrieval modifiers and the
+   M2 budget — against the new admission's verifier, never a freshly recalled record
+   that merely shares the id: a `false` answer, or an answer key this admission never
+   resolved, is a lost proof, not a cache miss to ignore, and refuses the release as a
+   moved frame. An item a modifier dropped or the budget truncated is not emitted and
+   so is not asked; a halted frame carries no soft Memory and asks nothing; only a
+   source fault stays the fixed bodyless storage error.
 6. **Keep hard and soft failure ordering explicit.** Hard-rule overflow returns the
    hard part and diagnostics even when soft Memory verification would fail. Normal
    budget still propagates source faults as the fixed bodyless storage error.
@@ -144,7 +151,8 @@ production-verified. A persisted pre-`document_ref` Fact anchor under the legacy
 document reference, a resolvable section and an authorized source proof are all
 present; among anchors that pass that gate, a `section_id: null` or another member
 the typed carrier cannot parse stays shape-valid and is refused through the
-verification failure by name, as is one that names no document. A Memory anchor gets
+verification failure by name at assembly, as is one that names no document; the same
+lost proof at release revalidation instead refuses as a moved frame. A Memory anchor gets
 only the presence/type carrier, never that complete gate, so its validity is
 established at resolution and an unreadable malformed Memory source is the bodyless
 storage error. A minimal Memory `{start, end}` span likewise resolves to no proof.

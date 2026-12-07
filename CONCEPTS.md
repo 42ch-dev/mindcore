@@ -41,5 +41,9 @@ expected result for every other form. It compares full success values or refusal
 The per-admission answer cache for Fact and Memory anchors, filled by that admission's
 own resolution from the admitted frame snapshot: tenant, collection, read set and
 trusted clock all come from the admission, not from the verifier. It is never shared
-across Minds or answered on a separate system-clock authorization path, and an anchor
-this admission did not resolve is a cache miss that refuses.
+across Minds or answered on a separate system-clock authorization path. A miss is
+decided by where it is asked: a Fact miss at assembly refuses by name
+(`UNANCHORED_HARD_RULE`), a Memory miss at assembly excludes the record and lists it
+in `unanchored`, and a miss at release revalidation — Fact or Memory — refuses as a
+moved frame. A verifier `Err` is a source fault, never a miss: it surfaces as the fixed
+bodyless storage error.
