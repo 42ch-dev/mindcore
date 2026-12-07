@@ -347,7 +347,9 @@ Four states need different host action:
   identity.
 - **Committed but unreadable** — the receipt and the Git head exist, the disclosure row did not, so
   `read_document` answers `NotFound`. Replaying the exact original `batch_id`, `correction_round`
-  and bytes is the repair; it republishes nothing.
+  and bytes is the repair; it republishes nothing. The repair is best-effort: the replay answers
+  the same `Committed` receipt even if the row write fails again, so read the pinned versions back
+  before continuing and stop if they stay unreadable.
 
 `start_ingest` needs one wholly committed receipt and binds the run to that receipt's complete
 ordered committed outcomes:

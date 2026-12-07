@@ -195,8 +195,12 @@ each published document's disclosure row outside the publication fence; when tha
 keeps the committed answer, and `read_document` later answers `NotFound` for a source the receipt
 calls committed. Replaying the exact original identity and bytes is the repair the gate already
 owns: its replay path re-runs the metadata step for the same committed answer, republishes nothing,
-and creates no new version. The facade states the state rather than masking it, and `start_ingest`
-answers the same `NotFound` until the replay repairs it.
+and creates no new version. The repair is **best-effort** by construction — the replay answers the
+unchanged committed receipt whether or not the row write lands, so a repeated exact import can
+answer `Committed` again while the pinned read still refuses. The host therefore confirms the same
+pinned versions are readable before continuing, and stops and escalates when they stay unreadable
+rather than resending under a new identity. The facade states the state rather than masking it, and
+`start_ingest` answers the same `NotFound` until a replay actually repairs it.
 
 `start_ingest` journals a run over documents an import already committed, and the journal is never
 evidence. It re-reads the receipt the import named (`request_id` + `request_digest`), requires a

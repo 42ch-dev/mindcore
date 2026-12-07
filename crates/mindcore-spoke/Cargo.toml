@@ -20,6 +20,9 @@ async-trait.workspace = true
 # rendered at that width, so a key never changes spelling between layers.
 blake3 = "1"
 sha2 = "0.10"
+# RFC 8785 canonical bytes, pinned to the version `spoke-operations` itself digests with: the
+# document digest writes those same bytes into SHA-256 instead of a `Value` per payload byte.
+serde_jcs = "0.3"
 base64 = "0.23"
 spoke-connect = { workspace = true, features = ["remote-adapter"] }
 spoke-schemas.workspace = true

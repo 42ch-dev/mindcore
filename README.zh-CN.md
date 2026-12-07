@@ -186,6 +186,9 @@ facade 对一次已提交的导入可能给出四种状态，主机应分别处�
 - **已提交但不可读**——gate receipt 与 Git head 都在，但它的 disclosure 行没写进去，于是 receipt 说已提交而
   `read_document` 回答 `NotFound`。用完全相同的原始导入身份与字节重放就是修复路径：gate 的重放会在同一个已
   提交答案上重跑它的 metadata 步骤，随后 `read_document` 即可读回该固定版本。它不会重新发布，也不会新增版本。
+  该修复是**尽力而为**的：无论该行是否写成功，重放都回答同一份已提交 receipt，因此再次重放仍可能返回
+  `Committed`，而 `read_document`/`start_ingest` 依旧回答 `NotFound`。继续之前必须先确认同一批固定版本确实能
+  读回；若仍不可读，停止并上报——不要换新身份重发，也不要把 `Committed` 当作文档可读的证明。
 
 `start_ingest` 只在导入所命名的 gate receipt 被重新读出、且该导入**完整有序**的已提交结果列表与运行声明的源
 文档一一对应、每个源文档都在其声明版本上被读回并校验 digest 之后才记录运行——同一 receipt 的缩短、乱序、

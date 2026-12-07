@@ -1044,3 +1044,113 @@ async fn another_requesters_run_is_not_found() {
         "the lookup is keyed by the requester"
     );
 }
+
+/// The one recovery path the guidance names: a committed import whose metadata row never landed,
+/// repaired by replaying the exact original identity and bytes.
+///
+/// The state is reached the way the gate reaches it — the receipt and the Git head exist, the
+/// disclosure row does not — so `read_document` and `start_ingest` answer `NotFound`. Replaying the
+/// same import returns the unchanged committed receipt and re-runs the gate's metadata step, after
+/// which the same pinned version is readable, `start_ingest` journals, and no new version exists.
+#[tokio::test]
+async fn a_committed_but_unreadable_import_is_repaired_by_replaying_the_same_identity() {
+    let fixture = fixture().await;
+    let import = two_documents();
+    let imported = ok(fixture.handle.import_documents(&import).await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    let collection = fixture.handle.row().knowledge.collection.clone();
+
+    // The step-8 row the gate writes after its fence: the review face admits a document by this
+    // record, so its absence is exactly "committed in the chain, unreadable through the facade".
+    for document in &imported.documents {
+        let removed =
+            sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
+                .bind(&collection)
+                .bind(&document.entry_id)
+                .execute(&fixture.store.pool())
+                .await
+                .expect("drop the disclosure row");
+        assert_eq!(
+            removed.rows_affected(),
+            1,
+            "the row existed before it was lost"
+        );
+    }
+    for document in &imported.documents {
+        assert_eq!(
+            rejected(
+                fixture
+                    .handle
+                    .read_document(&document.entry_id, document.version)
+                    .await
+            )
+            .code,
+            SpokeRejectCode::NotFound,
+            "the receipt calls it committed, the read cannot see it"
+        );
+    }
+    let refused = rejected(
+        fixture
+            .handle
+            .start_ingest(&run_request(
+                "run-repair",
+                imported.clone(),
+                "Before the repair.",
+            ))
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-repair").await).code,
+        SpokeRejectCode::NotFound,
+        "a refused start journals nothing"
+    );
+
+    // The repair: the exact original batch identity and bytes, nothing else.
+    let replay = ok(fixture.handle.import_documents(&import).await);
+    assert_eq!(replay.receipt.state, BatchState::Committed);
+    assert_eq!(replay.request_id, imported.request_id);
+    assert_eq!(replay.request_digest, imported.request_digest);
+    assert_eq!(
+        replay.documents, imported.documents,
+        "the replay answers the same pinned versions, not new ones"
+    );
+
+    for (admitted, source) in replay.documents.iter().zip(&import.documents) {
+        assert_eq!(admitted.version, 1, "the repair creates no new version");
+        assert_eq!(
+            ok(fixture
+                .handle
+                .read_document(&admitted.entry_id, admitted.version)
+                .await)
+            .bytes,
+            source.bytes,
+            "the republished metadata admits the same version again"
+        );
+        assert_eq!(
+            rejected(
+                fixture
+                    .handle
+                    .read_document(&admitted.entry_id, admitted.version + 1)
+                    .await
+            )
+            .code,
+            SpokeRejectCode::NotFound,
+            "the replay published no later version"
+        );
+    }
+
+    // Only a readable set starts a run: the same import now journals the same sources.
+    let started = ok(fixture
+        .handle
+        .start_ingest(&run_request(
+            "run-repair",
+            replay.clone(),
+            "After the repair.",
+        ))
+        .await);
+    assert_eq!(started.state, "declared");
+    assert_eq!(started.manifest.request_id, replay.request_id);
+    assert_eq!(started.manifest.request_digest, replay.request_digest);
+    assert_eq!(started.manifest.sources.len(), replay.documents.len());
+}

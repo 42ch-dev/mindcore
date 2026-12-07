@@ -206,6 +206,11 @@ action:
   the exact original import identity and bytes is the repair: the gate's replay path re-runs its
   metadata step for the same committed answer, and `read_document` then reads the pinned version.
   It republishes nothing and creates no new version.
+  This repair is **best-effort**. The replay answers the unchanged committed receipt whether or not
+  the row write succeeds, so a repeated import can return `Committed` again while
+  `read_document`/`start_ingest` keep answering `NotFound`. Confirm the same pinned versions read
+  back before continuing; if they stay unreadable, stop and escalate — do not resend under a new
+  identity, and do not treat `Committed` as proof the documents are readable.
 
 `start_ingest` journals a run only after the gate receipt the import named is re-read and the
 import's complete ordered committed outcome list matches the run's declared sources one for one —
