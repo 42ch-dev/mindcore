@@ -38,14 +38,10 @@
 //!
 //! The store is split by responsibility — encoding and ref names, objects, attempts and staging,
 //! the batch decision, settlement and recovery, history, lineage — and each module owns one
-//! question. Those implementation modules stay private; the `store` module is the facade over them
-//! and exposes exactly what it documents: the provider (`GitDocumentStore`) with its inherent
-//! methods, the types the seam names, the ref-identity helpers (`operation_id`, `operation_of`,
-//! `OperationId`, `AttemptState`, `SettledRecord`), the object-attribution readers
-//! (`read_attribution`, `Attribution`, `Dependency`), the read-only view (`ReadOnlyStore`, with
-//! `open_contained` and `ExportedVersion`), `Repo` with its compare-and-swap primitives, and the
-//! diagnostics below. A consumer reaches the store through that documented surface, not by naming a
-//! private module. The crate's own tests reach the same internals through `cfg(test)` and through
+//! question. Those implementation modules stay private: the `store` module is the public facade over
+//! them and exposes exactly the items its own page documents, with the diagnostics below one
+//! documented part of that surface. A consumer reaches the store through that facade, not by naming
+//! a private module. The crate's own tests reach the same internals through `cfg(test)` and through
 //! `pub(crate)` constructors such as `open_raw`, so the boundary is real without costing the tests
 //! their access.
 //!
