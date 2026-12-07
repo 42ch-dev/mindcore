@@ -204,7 +204,8 @@ digest——不会被重写：同一个 run id 与同一份 manifest 回答已�
 的 capture 与 review 边界落定。持久化的 report 为每个 proposal 记账——已提交的 record id、reviewer 的决策与
 理由，或 rejected、pending、failed 的具体原因。只有当每个 chunk 与 proposal 都是终态时运行才是 `completed`；
 混合或未决的工作报告为 `partial` 或 `failed`。未绑定 provider 的 handle、被重新绑定的描述符或不支持的
-methodology 都会在第一次模型调用之前拒绝，已记录的运行保持不变。
+methodology 都会在第一次模型调用之前拒绝：全新启动会把它刚记录的运行留在 `declared` 且未推进，恢复则让运行
+保持原样。
 
 重新打开之后，`resume_ingest` 继续同一次运行：已完成的 extractor 与 reviewer checkpoint 会被重新校验而不是
 再次调用，不确定的 settlement 复用其稳定的 receipt 身份，因此不会重复产生 Memory。产出的 record 通过 `recall`

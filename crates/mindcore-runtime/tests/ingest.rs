@@ -1630,6 +1630,21 @@ async fn invalid_role_replies_never_become_records() {
     );
     assert!(settled_texts(&fixture.store.pool()).await.is_empty());
 
+    // The refusal is deterministic, so no resume re-prompts the extractor: a handle that binds no
+    // collaborator still answers the ended run unchanged.
+    let bare = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    assert_eq!(
+        ok(bare.resume_ingest("run-bounds").await),
+        refused,
+        "a deterministic extractor refusal is terminal"
+    );
+
     // An unknown member in the reviewer's reply fails the closed schema: the chunk fails and the
     // claim never settles, but the extracted claim is still reported as a failed proposal.
     let (extractor, _) = scripted(|request| {
@@ -1701,6 +1716,12 @@ async fn invalid_role_replies_never_become_records() {
         report.chunks[0]
     );
     assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+    // A deterministic reviewer refusal is not re-prompted either.
+    assert_eq!(
+        ok(bare.resume_ingest("run-schema").await),
+        refused,
+        "a deterministic reviewer refusal is terminal"
+    );
 }
 
 #[tokio::test]
@@ -2407,6 +2428,107 @@ async fn an_interrupted_review_settlement_resumes_the_staged_receipt() {
         settled_texts(&fixture.store.pool()).await.len(),
         1,
         "no record was duplicated"
+    );
+}
+
+/// A replay whose candidate is gone answers a failed proposal and a terminal report, not a
+/// whole-run refusal: the missing candidate is the settlement's own answer, not the admission's.
+#[tokio::test]
+async fn a_replayed_settlement_with_a_missing_candidate_reports_a_failed_proposal() {
+    let fixture = fixture().await;
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let handle = reopen_with(
+        &fixture,
+        bindings(
+            Arc::clone(&extractor),
+            Arc::clone(&reviewer),
+            Arc::new(AutoPolicy),
+        ),
+    )
+    .await;
+    sqlx::query(
+        "CREATE TRIGGER interrupt_review_settlement BEFORE UPDATE ON memory_journal \
+         WHEN OLD.op = 'memory.candidates.review' \
+         BEGIN SELECT RAISE(ABORT, 'interrupted review settlement'); END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the settlement fault");
+
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.evicted", "evicted line\n"))
+        .await);
+    let interrupted = ok(handle
+        .start_ingest(&run_request("run-evicted", imported, "Record it."))
+        .await);
+    assert_eq!(interrupted.state, "partial", "{interrupted:?}");
+    let report = interrupted.report.as_ref().expect("the report");
+    assert_eq!(report.proposals[0].outcome, ProposalOutcome::Pending);
+    let candidate_id = report.proposals[0]
+        .candidate_id
+        .clone()
+        .expect("the capture staged a candidate");
+    sqlx::query("DROP TRIGGER interrupt_review_settlement")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the settlement fault");
+    // The candidate is drained before the resume replays the staged settlement.
+    sqlx::query("DELETE FROM memory_candidates WHERE candidate_id = ?")
+        .bind(&candidate_id)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("evict the candidate");
+
+    let resumed = reopen_with(
+        &fixture,
+        bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    let finished = ok(resumed.resume_ingest("run-evicted").await);
+    assert_eq!(
+        finished.state, "failed",
+        "the run accounts for the missing candidate: {finished:?}"
+    );
+    let report = finished.report.as_ref().expect("the report");
+    assert_eq!(report.proposals.len(), 1);
+    assert_eq!(report.proposals[0].outcome, ProposalOutcome::Failed);
+    assert!(
+        report.proposals[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("candidate"),
+        "{:?}",
+        report.proposals[0]
+    );
+    // The failed proposal is terminal: a bare handle answers the ended run unchanged.
+    let bare = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    assert_eq!(
+        ok(bare.resume_ingest("run-evicted").await),
+        finished,
+        "the missing candidate is not retried forever"
     );
 }
 
