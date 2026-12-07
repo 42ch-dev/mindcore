@@ -119,9 +119,12 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
     );
     // 1,000 chunks cost a handful of statements: the replay read, the identity recheck, the run
     // row and one batched insert per 500 chunk rows. A per-chunk insert would need at least 1,000.
+    // Both bounds are asserted: an upper bound alone would also pass if the counter observed
+    // nothing, so a live counter must report at least the four statements above.
     assert!(
-        statements < 20,
-        "1,000 chunks were journaled in {statements} statements; the writer is per-chunk again"
+        (4..20).contains(&statements),
+        "1,000 chunks were journaled in {statements} statements; the writer is per-chunk again or \
+         the statement counter is observing nothing"
     );
 
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_chunks")
@@ -149,8 +152,9 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
         "the replay answers the journaled run"
     );
     assert!(
-        replay_statements <= 3,
-        "the replay read {replay_statements} statements; it must not open the write transaction"
+        (1..=3).contains(&replay_statements),
+        "the replay read {replay_statements} statements; it must answer from the read path \
+         through a live counter, never the write transaction"
     );
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_chunks")
         .fetch_one(&pool)
@@ -173,8 +177,9 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
     let conflict_statements = STATEMENTS.load(Ordering::Relaxed) - before;
     assert!(matches!(conflicted, StartOutcome::Conflict));
     assert!(
-        conflict_statements <= 3,
-        "a conflict also answers from the read path, not the writer"
+        (1..=3).contains(&conflict_statements),
+        "a conflict answered in {conflict_statements} statements; it also answers from the read \
+         path through a live counter, not the writer"
     );
 
     // All-or-none: a run whose span does not fit the journal leaves no run and no chunk row.

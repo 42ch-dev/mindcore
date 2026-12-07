@@ -1412,18 +1412,15 @@ mod documents {
         assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 2);
     }
 
-    /// The request digest the batch binds is the one the standalone helper computes, byte for
-    /// byte: the single-pass fold reuses the item digests without changing the representation.
+    /// One declaration reports one request digest: the same list answers the same digest on a
+    /// replay, and a different declared order is a different operation under the same identity.
     #[tokio::test]
-    async fn the_batch_binds_the_documented_request_digest() {
-        use mindcore_spoke::entry::batch::{
-            document_request_digest, documents_with_request_digest,
-        };
+    async fn the_batch_reports_one_request_digest_per_declaration() {
+        use mindcore_spoke::entry::batch::documents_with_request_digest;
 
         let fixture = open().await;
         let items = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
         let batch = identity("docs-digest");
-        let helper = document_request_digest(&batch, &items, None).unwrap_ok("the helper digest");
         let (receipt, bound) =
             match documents_with_request_digest(&fixture.split, &scope(), &batch, &items, None)
                 .await
@@ -1432,18 +1429,40 @@ mod documents {
                 SpokeResult::Reject(reject) => panic!("the batch: {reject:?}"),
             };
         assert_eq!(receipt.state, BatchState::Committed);
-        assert_eq!(bound, helper, "the batch binds the helper's digest");
+        assert_eq!(bound.len(), 64, "a request digest is 64 hex characters");
+
+        let (replayed, replayed_digest) =
+            match documents_with_request_digest(&fixture.split, &scope(), &batch, &items, None)
+                .await
+            {
+                SpokeResult::Ok(bound) => bound,
+                SpokeResult::Reject(reject) => panic!("the replay: {reject:?}"),
+            };
+        assert_eq!(
+            replayed.state,
+            BatchState::Committed,
+            "the replay answers the journaled receipt"
+        );
+        assert_eq!(
+            replayed_digest, bound,
+            "a replay reports the digest the declaration bound"
+        );
 
         // Reordering the same items is a different operation digest, so the declared order is part
-        // of the identity a receipt is written under. Compared on the pure helper: the items are
-        // already committed here, and this assertion is about the digest, not a second write.
+        // of the identity a receipt is written under: the declaration refuses it and writes nothing.
         let reordered = vec![item("spec.beta", "two"), item("spec.alpha", "one")];
-        let reordered_digest =
-            document_request_digest(&batch, &reordered, None).unwrap_ok("the reordered digest");
-        assert_ne!(
-            reordered_digest, bound,
-            "a different declared order is a different request digest"
+        let reject =
+            match documents_with_request_digest(&fixture.split, &scope(), &batch, &reordered, None)
+                .await
+            {
+                SpokeResult::Reject(reject) => reject,
+                SpokeResult::Ok(_) => panic!("the reordered batch answered the old receipt"),
+            };
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
         );
+        assert_eq!(reason(&reject), Some("REQUEST_DIGEST_MISMATCH"));
     }
 
     #[tokio::test]
