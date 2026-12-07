@@ -542,8 +542,26 @@ async fn revalidate(
     emitted_memory: Option<&[EmittedMemoryProof]>,
 ) -> Result<(), SpiError> {
     let current = session.admit(request.mind_id).await?;
-    if current.content() != content || current.read_rules().await? != *rules {
+    if current.content() != content {
         return Err(moved_frame());
+    }
+    let reread = current.read_rules().await?;
+    if reread != *rules {
+        return Err(moved_frame());
+    }
+    // The RuleSet comparison reads each stored anchor, never the answer a source gave for it, and
+    // `read_rules` only resolves this admission's Fact anchors. Ask this admission's verifier about
+    // the rules it just resolved, exactly as assembly asks the admission it packs: a Fact whose
+    // proof is gone at release refuses as a moved frame instead of releasing an unproven hard rule.
+    // A source fault stays what it always was: the verifier's `Err` propagates as the fixed
+    // storage error.
+    if !reread.facts.is_empty() {
+        let verifier = current.fact_anchor_verifier().ok_or_else(moved_frame)?;
+        for fact in &reread.facts {
+            if !verifier.verify(fact)? {
+                return Err(moved_frame());
+            }
+        }
     }
     let records = current
         .recall(&request.memory, request.retrieval.query.as_ref())

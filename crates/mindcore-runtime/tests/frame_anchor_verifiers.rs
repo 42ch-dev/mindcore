@@ -1541,6 +1541,186 @@ async fn a_source_fault_at_release_refuses_the_frame() {
     }
 }
 
+/// A Fact verifier that proves nothing: the release re-admission's answer for a Fact the very same
+/// admission did resolve, as a source that stopped proving its bytes would give.
+struct DeniedFacts;
+
+impl mindcore_spi::frame::FactAnchorVerifier for DeniedFacts {
+    fn verify(&self, _: &mindcore_spi::frame::RuleFact) -> Result<bool, SpiError> {
+        Ok(false)
+    }
+}
+
+static DENIED_FACTS: DeniedFacts = DeniedFacts;
+
+/// The release re-admission's snapshot: identical content and rules, but its Fact verifier no
+/// longer proves what `read_rules` resolved.
+struct UnprovingFacts<'a>(Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>);
+
+#[async_trait]
+impl mindcore_spi::frame::FrameSnapshot for UnprovingFacts<'_> {
+    fn content(&self) -> &mindcore_spi::frame::FrameContent {
+        self.0.content()
+    }
+
+    fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
+        Some(&DENIED_FACTS)
+    }
+
+    fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
+        self.0.memory_anchor_verifier()
+    }
+
+    async fn read_rules(&self) -> Result<RuleSet, SpiError> {
+        self.0.read_rules().await
+    }
+
+    async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
+        self.0.document_heads().await
+    }
+
+    async fn search(&self, input: &RetrievalInput) -> Result<RetrievalResponse, SpiError> {
+        self.0.search(input).await
+    }
+
+    async fn recall(
+        &self,
+        request: &spoke_schemas::MemoryRecallRequest,
+        query: Option<&mindcore_spi::VectorQuery>,
+    ) -> Result<mindcore_spi::PageVectors, SpiError> {
+        self.0.recall(request, query).await
+    }
+
+    async fn revalidate_release(&self) -> Result<(), SpiError> {
+        self.0.revalidate_release().await
+    }
+}
+
+/// A frame session whose second admission — the release re-admission — hands back a snapshot whose
+/// Fact verifier denies.
+struct UnprovingRelease {
+    inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+    admissions: AtomicUsize,
+}
+
+#[async_trait]
+impl mindcore_spi::frame::FrameSession for UnprovingRelease {
+    fn principal(&self) -> &Principal {
+        self.inner.principal()
+    }
+
+    async fn admit(
+        &self,
+        mind_id: &str,
+    ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+        let snapshot = self.inner.admit(mind_id).await?;
+        if self.admissions.fetch_add(1, Ordering::SeqCst) == 1 {
+            return Ok(Box::new(UnprovingFacts(snapshot)));
+        }
+        Ok(snapshot)
+    }
+}
+
+/// AC: a Fact proof valid at assembly but no longer proven at release refuses the frame. Content
+/// and the loaded `RuleSet` are identical between the two admissions, so the metadata comparison
+/// cannot see it: only re-asking the release admission's Fact verifier can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fact_proof_lost_at_release_refuses_the_frame() {
+    let fixture = Fixture::open().await;
+    let (start, end, digest) = fixture.note_handle();
+    fixture
+        .put_fact("spec.fact", fixture.anchor("note", start, end, &digest))
+        .await;
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(Utc::now())),
+        )
+        .await);
+    // Control: the unmodified admission proves the Fact at assembly and at release.
+    let control = fixture
+        .assemble_with(session.clone())
+        .await
+        .expect("the unmodified admission releases the verified Fact");
+    assert!(control.m1.iter().any(|rule| rule.entry_id == "spec.fact"));
+
+    let unproving = Arc::new(UnprovingRelease {
+        inner: session,
+        admissions: AtomicUsize::new(0),
+    });
+    match fixture.assemble_with(unproving).await {
+        Err(refusal) => {
+            assert_eq!(
+                refusal.code,
+                SpokeRejectCode::RevisionConflict,
+                "the lost Fact proof refuses as a moved frame: {}",
+                refusal.message
+            );
+            assert_eq!(refusal.message, "frame snapshot moved; retry assembly");
+            assert_bodyless(&refusal, "fact-release-proof");
+        }
+        Ok(frame) => panic!(
+            "a Fact the release admission no longer proves must not be released; rules={}",
+            frame.m1.len()
+        ),
+    }
+}
+
+/// AC: a storage fault while the release admission resolves a Fact's source keeps its own fixed
+/// bodyless answer, never the moved-frame refusal the new proof check would give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fact_source_fault_at_release_stays_a_storage_error() {
+    let fixture = Fixture::open().await;
+    let whole = blake3::hash(DOCUMENT).to_hex()[..32].to_owned();
+    fixture
+        .put_fact(
+            "spec.fact",
+            fixture.anchor("", 0, DOCUMENT.len() as u64, &whole),
+        )
+        .await;
+    let session = ok(fixture
+        .serve()
+        .await
+        .frame_session_for_authenticated_principal_with_clock(
+            principal(),
+            Arc::new(FixedClock(Utc::now())),
+        )
+        .await);
+    let control = fixture
+        .assemble_with(session.clone())
+        .await
+        .expect("the unmodified admission releases the verified Fact");
+    assert!(control.m1.iter().any(|rule| rule.entry_id == "spec.fact"));
+
+    let repo_path = fixture.repo_path.clone();
+    let faulting = Arc::new(FaultingRelease {
+        inner: session,
+        fault: Box::new(move || corrupt_document_tree_at(&repo_path, SOURCE)),
+        admissions: AtomicUsize::new(0),
+    });
+    match fixture.assemble_with(faulting).await {
+        Err(refusal) => {
+            assert_eq!(
+                refusal.code,
+                SpokeRejectCode::InternalError,
+                "the release fault is a storage error: {}",
+                refusal.message
+            );
+            assert_eq!(
+                refusal.message, "knowledge storage is unavailable",
+                "the fixed bodyless storage text"
+            );
+            assert_bodyless(&refusal, "fact-release-fault");
+        }
+        Ok(frame) => panic!(
+            "an unreadable Fact source must refuse the release; rules={}",
+            frame.m1.len()
+        ),
+    }
+}
+
 /// AC: a Memory record whose verified proof is lost during the release window — the record body
 /// moves off the pinned section's bytes while its id, revision, anchors, document head and read
 /// set all stay put — refuses the release. Only a re-asked verifier can see it: the watermark
