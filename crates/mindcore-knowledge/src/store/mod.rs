@@ -43,12 +43,21 @@ mod recovery;
 mod refs;
 mod stage;
 
-/// The object-read tally the cost proof uses.
+/// The process-global object-read tally: a supported, read-only diagnostic.
 ///
-/// Public because the measurement lives in an integration test binary, which links this crate as
-/// an ordinary dependency, so `cfg(test)` cannot hide it from the test that needs it. Nothing in a
-/// running store reads it; see `objects::reads` for what the three counters do and do not observe
-/// (QC3-06).
+/// [`tally`](reads::tally) answers `(document reads, commit reads, parent-link reads)` since the last
+/// [`reset`](reads::reset), which zeroes all three; a document read is a leaf blob and the trees
+/// above it, a commit read is one commit object loaded for trailers or attribution, and a
+/// parent-link read is one first-parent lookup. The counters are process-global because the cost
+/// claim is asserted from an integration test binary, which links this crate as an ordinary
+/// dependency, so `cfg(test)` cannot hide them from the test that needs them — every store handle in
+/// the process adds to the same three statics. Nothing in a running store reads them (QC3-06).
+///
+/// Diagnostic only: the counters are not an authorization check, a synchronization primitive, or an
+/// input to any decision, and [`tally`](reads::tally) reports counts — never document bytes, tenant
+/// identity or caller identity. Increments are relaxed while [`reset`](reads::reset) and
+/// [`tally`](reads::tally) are sequential, so the tuple is exact for a single-threaded reset →
+/// operate → read sequence and may include or exclude concurrent reads otherwise.
 pub use objects::reads;
 
 #[cfg(test)]
@@ -646,29 +655,46 @@ impl GitDocumentStore {
         history::version_of(self.repo(), hex_commit(commit)?)
     }
 
-    /// The ancestry queries this store has run, so an in-flight poll can be proved cheap without
-    /// measuring wall time.
+    /// The reachability walks this store handle has run: a supported, read-only diagnostic.
     ///
-    /// `#[doc(hidden)]`: the tally is diagnostic state for integration tests (which compile this
-    /// crate without `cfg(test)`), not a consumer-facing operation.
-    #[doc(hidden)]
+    /// One count per [`reaches`](Self::reaches) call since the last
+    /// [`reset_ancestry_queries`](Self::reset_ancestry_queries), so an in-flight poll can be proved
+    /// cheap without measuring wall time. The tally belongs to this handle — another store's walks
+    /// never appear here — and dies with it.
+    ///
+    /// Diagnostic only: it is not an authorization check, a synchronization primitive, or an input
+    /// to any decision, and it reports a count — never document bytes, tenant identity or caller
+    /// identity. The increment and the reset are relaxed statics, so the number is exact for a
+    /// single-threaded reset → operate → read sequence and may include or exclude a concurrent walk
+    /// otherwise.
     pub fn ancestry_queries(&self) -> usize {
         self.ancestry_queries
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Reset the tally (diagnostic, `#[doc(hidden)]` for the same reason).
-    #[doc(hidden)]
+    /// Zero [`ancestry_queries`](Self::ancestry_queries): a measurement starting point, not a
+    /// happens-before edge.
+    ///
+    /// The store is deliberately relaxed, so it neither waits for an in-flight walk nor orders any
+    /// other operation, and no caller may use it as a decision input or as an authorization check.
     pub fn reset_ancestry_queries(&self) {
         self.ancestry_queries
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Document blobs this store has handed out for `document`, so a test can prove a path never
-    /// compiled that document.
+    /// The document blobs this store handle has handed out for `document`: a supported, read-only
+    /// diagnostic.
     ///
-    /// `#[doc(hidden)]`: diagnostic state for tests, not a consumer-facing operation.
-    #[doc(hidden)]
+    /// Counts [`blob`](DocumentStore::blob) deliveries per document — `(collection, entry_id)` — since
+    /// the last [`reset_blob_reads`](Self::reset_blob_reads), so a caller can prove a path compiled or
+    /// re-read nothing for that document. Only deliveries through this handle's
+    /// [`blob`](DocumentStore::blob) are tallied; the tally dies with the handle.
+    ///
+    /// Diagnostic only: it is not an authorization check, a synchronization primitive, or an input
+    /// to any decision, and it reports a count per document key — never the bytes themselves, tenant
+    /// identity or caller identity. The map is lock-protected but a delivery tallies after its bytes
+    /// are read, so the count is exact for a single-threaded reset → operate → read sequence and may
+    /// include or exclude an in-flight delivery otherwise.
     pub fn blob_reads_for(&self, document: &DocumentRef) -> usize {
         self.blob_reads
             .lock()
@@ -678,8 +704,12 @@ impl GitDocumentStore {
             .unwrap_or(0)
     }
 
-    /// Clear the blob tally (diagnostic, `#[doc(hidden)]` for the same reason).
-    #[doc(hidden)]
+    /// Clear the blob tally: every document's count returns to zero, a measurement starting point
+    /// rather than an ordering edge.
+    ///
+    /// A delivery already in flight may tally after the clear, which is why the count is only
+    /// exact for a single-threaded reset → operate → read sequence. Like the counts it clears, the
+    /// reset is a diagnostic and never an authorization check or decision input.
     pub fn reset_blob_reads(&self) {
         self.blob_reads.lock().expect("the blob tally").clear();
     }
