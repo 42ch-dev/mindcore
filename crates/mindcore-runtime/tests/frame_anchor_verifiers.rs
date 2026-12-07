@@ -301,6 +301,15 @@ impl Fixture {
         })
     }
 
+    /// The same anchor under the `quote_span` nesting a capture stored before the document
+    /// namespace existed; the document member stays where resolution finds it.
+    fn legacy_anchor(&self, section: &str, start: u64, end: u64, digest: &str) -> Value {
+        let mut anchor = self.anchor(section, start, end, digest);
+        let namespace = anchor["extensions"]["mindcore"].take();
+        anchor["extensions"]["mindcore"] = json!({ "quote_span": namespace });
+        anchor
+    }
+
     fn request(&self) -> FrameRequest<'_> {
         self.request_for(4000)
     }
@@ -1221,6 +1230,68 @@ async fn a_malformed_fact_anchor_refuses_by_name_before_reading_its_source() {
         }
         Ok(frame) => panic!(
             "a malformed Fact anchor must refuse by name; rules={}",
+            frame.m1.len()
+        ),
+    }
+}
+
+/// A stored Fact anchor under the legacy `quote_span` nesting that still names its document is
+/// proved like the namespace shape and releases, so an upgrade does not refuse a frame whose
+/// persisted anchor was already valid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_legacy_quote_span_fact_anchor_still_verifies() {
+    let fixture = Fixture::open().await;
+    let (start, end, digest) = fixture.note_handle();
+    fixture
+        .put_fact(
+            "spec.fact",
+            fixture.legacy_anchor("note", start, end, &digest),
+        )
+        .await;
+    let (frame, providers) = fixture
+        .assemble()
+        .await
+        .expect("a legacy anchor that names its document assembles");
+    assert!(
+        frame.m1.iter().any(|rule| rule.entry_id == "spec.fact"),
+        "the verified Fact is in the hard part"
+    );
+    assert_eq!(providers, 0, "the assembly calls no provider");
+}
+
+/// A stored Fact anchor under the legacy `quote_span` nesting that names no document is not
+/// malformed: the frame refuses it through the existing verification failure, bodylessly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_legacy_fact_anchor_naming_no_document_refuses_by_name() {
+    let fixture = Fixture::open().await;
+    let (start, end, digest) = fixture.note_handle();
+    let mut anchor = fixture.legacy_anchor("note", start, end, &digest);
+    anchor["extensions"]["mindcore"]["quote_span"]
+        .as_object_mut()
+        .expect("the legacy span is an object")
+        .remove("document_ref");
+    fixture.put_fact("spec.fact", anchor).await;
+    let (result, providers) = fixture.assemble_observed(Utc::now()).await;
+    match result {
+        Err(refusal) => {
+            assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+            assert!(
+                refusal.message.contains("UNANCHORED_HARD_RULE")
+                    && refusal.message.contains("source verification failed")
+                    && refusal.message.contains("spec.fact"),
+                "the existing verification failure: {}",
+                refusal.message
+            );
+            assert!(
+                !refusal.message.contains("invalid source anchor"),
+                "a legacy shape is not malformed: {}",
+                refusal.message
+            );
+            assert_bodyless(&refusal, "legacy-no-document");
+            assert_eq!(providers, 0, "the refusal calls no provider");
+        }
+        Ok(frame) => panic!(
+            "an unprovable legacy Fact anchor must refuse; rules={}",
             frame.m1.len()
         ),
     }

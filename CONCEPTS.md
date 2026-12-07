@@ -38,6 +38,8 @@ expected result for every other form. It compares full success values or refusal
 
 ### Admission-bound verifier
 
-A Fact or Memory verifier resolved from the admitted frame snapshot, carrying the
-same tenant, collection, read set and trusted clock as the frame. It is never shared
-across Minds or switched to a separate system-clock authorization path.
+The per-admission answer cache for Fact and Memory anchors, filled by that admission's
+own resolution from the admitted frame snapshot: tenant, collection, read set and
+trusted clock all come from the admission, not from the verifier. It is never shared
+across Minds or answered on a separate system-clock authorization path, and an anchor
+this admission did not resolve is a cache miss that refuses.
