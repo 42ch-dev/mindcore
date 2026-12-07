@@ -103,8 +103,8 @@ pull request, tag or GitHub Release path.
 An agent-prepared release is the same-core prerelease of that prepared version, dispatched against
 `main`. Its prerequisite is an untagged stable workspace at the target's core; the example below is
 the completed `0.2.0-alpha.1` cut, run while `[workspace.package]` still read `0.2.0`. The current
-workspace already is `0.2.0-alpha.1`, so dispatching that version again fails the same-core guard
-before a release pull request can open:
+workspace already is `0.2.0-alpha.1`, so it no longer meets the stable-workspace prerequisite and
+dispatching that version again fails before a release pull request can open:
 
 ```bash
 gh workflow run new-release.yml --ref main -f version=0.2.0-alpha.1 -f prerelease=true
