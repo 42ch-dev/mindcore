@@ -1757,7 +1757,7 @@ pub async fn documents_fallback(
     };
     // The declaration is bound before the first item: a reused identity under another list or
     // fence is a conflict that writes nothing, never a second batch that happens to overlap.
-    let request_digest = match document_request_digest(identity, items, dependencies) {
+    let request_digest = match declared_request_digest(identity, &declared, dependencies) {
         SpokeResult::Ok(request_digest) => request_digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
