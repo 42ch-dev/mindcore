@@ -42,6 +42,11 @@ const DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n
 /// id, different body prose, so the head and its digest both move.
 const MOVED_DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Note {#note kind=note}\n\nMARKER-SOURCE-BODY-DO-NOT-LEAK Keep this, revised.\n";
 
+/// A second disclosed document cited only by a recalled Memory record, so a storage fault on its
+/// bytes is a soft-only source fault: it can never be the hard-rule part's.
+const NOTES_SOURCE: &str = "notes.only";
+const NOTES_DOCUMENT: &[u8] = b"---\ncanonical_path: docs/notes.only\nsummary: Notes\n---\n\n# Notes\n\n## Body {#body kind=note}\n\nMARKER-NOTES-BODY-DO-NOT-LEAK Remember this.\n";
+
 fn principal() -> Principal {
     serde_json::from_value(json!({
         "principal_id": OWNER,
@@ -55,6 +60,63 @@ fn ok<T>(result: SpokeResult<T>) -> T {
         SpokeResult::Ok(value) => value,
         SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
     }
+}
+
+/// Publish one document body at `entry_id` in `collection`, over the tenant's own repositories.
+async fn publish_document(
+    repos: &mindcore_spoke::entry::TenantRepos,
+    collection: &str,
+    entry_id: &str,
+    path: &str,
+    bytes: &[u8],
+) {
+    let documents = ok(repos.for_tenant(TENANT).await);
+    let document = DocumentRef {
+        collection: collection.to_owned(),
+        entry_id: entry_id.to_owned(),
+    };
+    let attempt = documents.begin_attempt().await.expect("an attempt");
+    let staged = documents
+        .stage(StageRequest {
+            document: &document,
+            path,
+            bytes,
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("a staged document");
+    documents.publish(&attempt, &staged).await.expect("a head");
+}
+
+/// Insert one document's own disclosure record, so the frame's layered read set names it.
+async fn disclose(pool: &sqlx::SqlitePool, collection: &str, entry_id: &str) {
+    let mut tx = pool.begin().await.expect("begin the disclosure row");
+    ok(mindcore_sqlite::write_entry(
+        &mut tx,
+        collection,
+        KnowledgeEntry {
+            adoption_anchor: None,
+            body: KnowledgeEntryBody::default(),
+            canonical_name: KnowledgeEntryCanonicalName::try_from(entry_id.to_owned())
+                .expect("a canonical name"),
+            created_at: None,
+            disclosure: None,
+            entry_id: entry_id.to_owned(),
+            entry_type: "spec".to_owned(),
+            extensions: Default::default(),
+            modules: Default::default(),
+            owner: None,
+            revision: None,
+            schema_version: std::num::NonZeroU64::new(1).expect("a non-zero schema"),
+            source_anchor: None,
+            status: "confirmed".to_owned(),
+            updated_at: None,
+        },
+        None,
+    )
+    .await);
+    tx.commit().await.expect("commit the disclosure row");
 }
 
 /// One tenant authority, one Mind and its published source document.
@@ -111,56 +173,11 @@ impl Fixture {
         let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
             &authorities,
         )));
-        let documents = ok(repos.for_tenant(TENANT).await);
         let collection =
             mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(MIND));
-        let document = DocumentRef {
-            collection: collection.clone(),
-            entry_id: SOURCE.into(),
-        };
-        let attempt = documents.begin_attempt().await.expect("an attempt");
-        let staged = documents
-            .stage(StageRequest {
-                document: &document,
-                path: "docs/spec.rules.md",
-                bytes: DOCUMENT,
-                expected_base: None,
-                attempt: &attempt,
-            })
-            .await
-            .expect("a staged document");
-        documents.publish(&attempt, &staged).await.expect("a head");
+        publish_document(&repos, &collection, SOURCE, "docs/spec.rules.md", DOCUMENT).await;
         // The document's own disclosure record: the frame's layered read set names it.
-        let mut tx = store
-            .pool()
-            .begin()
-            .await
-            .expect("begin the disclosure row");
-        ok(mindcore_sqlite::write_entry(
-            &mut tx,
-            &collection,
-            KnowledgeEntry {
-                adoption_anchor: None,
-                body: KnowledgeEntryBody::default(),
-                canonical_name: KnowledgeEntryCanonicalName::try_from(SOURCE.to_owned())
-                    .expect("a canonical name"),
-                created_at: None,
-                disclosure: None,
-                entry_id: SOURCE.to_owned(),
-                entry_type: "spec".to_owned(),
-                extensions: Default::default(),
-                modules: Default::default(),
-                owner: None,
-                revision: None,
-                schema_version: std::num::NonZeroU64::new(1).expect("a non-zero schema"),
-                source_anchor: None,
-                status: "confirmed".to_owned(),
-                updated_at: None,
-            },
-            None,
-        )
-        .await);
-        tx.commit().await.expect("commit the disclosure row");
+        disclose(&store.pool(), &collection, SOURCE).await;
         let pool = store.pool();
         let repo_path = authority.repo_path.clone();
         let host_db = authority.directory.join("authority.sqlite3");
@@ -220,10 +237,10 @@ impl Fixture {
         .expect("the Fact row");
     }
 
-    /// Remove the document's tree object, leaving its commit readable. Head listing, attribution
-    /// and rule reads still succeed; only the document bytes the Fact anchor names cannot be read,
-    /// so the storage fault surfaces exactly in source resolution.
-    fn corrupt_document_tree(&self) {
+    /// Remove one document's tree object, leaving its commit readable. Head listing, attribution
+    /// and rule reads still succeed; only the document bytes the anchor names cannot be read, so
+    /// the storage fault surfaces exactly in source resolution.
+    fn corrupt_document_tree(&self, entry_id: &str) {
         let git = |arguments: &[&str]| {
             let output = std::process::Command::new("git")
                 .arg("--git-dir")
@@ -235,9 +252,11 @@ impl Fixture {
             String::from_utf8(output.stdout).expect("git output is UTF-8")
         };
         let listing = git(&["show-ref"]);
+        // The ref name percent-encodes every byte outside `a-z 0-9 - _`.
+        let suffix = format!("/{}/head", entry_id.replace('.', "%2E"));
         let commit = listing
             .lines()
-            .find(|line| line.ends_with("/head"))
+            .find(|line| line.ends_with(&suffix))
             .and_then(|line| line.split_whitespace().nth(1))
             .expect("the document's head ref")
             .to_owned();
@@ -281,6 +300,10 @@ impl Fixture {
     }
 
     fn request(&self) -> FrameRequest<'_> {
+        self.request_for(4000)
+    }
+
+    fn request_for(&self, budget: usize) -> FrameRequest<'_> {
         FrameRequest {
             mind_id: MIND,
             memory: serde_json::from_value(json!({
@@ -300,7 +323,7 @@ impl Fixture {
                 per_document_cap: 10,
                 visible: VisibleSet::new(),
             },
-            budget: 4000,
+            budget,
             min_reserve: 0,
             tokenizer: str::len,
             host_ext: Default::default(),
@@ -420,6 +443,16 @@ impl Fixture {
         &self,
         now: DateTime<Utc>,
     ) -> (Result<mindcore_spi::MindFrame, SpokeReject>, usize) {
+        self.assemble_observed_with(now, 4000).await
+    }
+
+    /// The same as [`Fixture::assemble_observed`] at a chosen budget, so the overflow path can be
+    /// driven below the hard part's own size.
+    async fn assemble_observed_with(
+        &self,
+        now: DateTime<Utc>,
+        budget: usize,
+    ) -> (Result<mindcore_spi::MindFrame, SpokeReject>, usize) {
         let providers = Arc::new(ProviderCounter::default());
         let handle = self.handle(now, providers.clone()).await;
         let admission = FrameAdmission::default();
@@ -432,7 +465,7 @@ impl Fixture {
             documents: &documents,
         };
         let result = match handle
-            .assemble_mind_frame(&self.request(), &deps, now, None)
+            .assemble_mind_frame(&self.request_for(budget), &deps, now, None)
             .await
         {
             SpokeResult::Ok(frame) => Ok(frame),
@@ -648,6 +681,12 @@ async fn an_unprovable_fact_anchor_refuses_bodylessly() {
             fixture.anchor("", 0, DOCUMENT.len() as u64, &"0".repeat(32)),
         ),
         ("whole-bad-span", fixture.anchor("", 0, 1_000_000, &whole)),
+        // A digest that is correct for a proper subrange proves only that subrange: a
+        // whole-document anchor must prove the whole pinned artefact.
+        (
+            "whole-proper-subrange",
+            fixture.anchor("", start, end, &digest),
+        ),
     ];
     for (case, anchor) in cases {
         fixture.put_fact("spec.fact", anchor).await;
@@ -720,7 +759,7 @@ async fn a_storage_failure_during_whole_document_resolution_stays_a_storage_erro
         .expect("the warm assembly reads the document");
     // The document's tree object alone is unreadable: every commit object the head and rule reads
     // need stays intact, so the failure surfaces where the Fact's source bytes are read.
-    fixture.corrupt_document_tree();
+    fixture.corrupt_document_tree(SOURCE);
     let (result, providers) = fixture.assemble_observed(Utc::now()).await;
     match result {
         Err(refusal) => {
@@ -763,13 +802,18 @@ impl Fixture {
 
     /// The whole-document Memory anchor: `section_id` empty, the digest over the whole file.
     fn memory_whole_anchor(&self) -> Value {
+        self.memory_whole_anchor_for(SOURCE, DOCUMENT)
+    }
+
+    /// A whole-document Memory anchor over any disclosed document body.
+    fn memory_whole_anchor_for(&self, entry_id: &str, bytes: &[u8]) -> Value {
         json!({
-            "document_ref": { "collection": self.collection, "entry_id": SOURCE },
+            "document_ref": { "collection": self.collection, "entry_id": entry_id },
             "version": 1,
             "section_id": "",
             "byte_start": 0,
-            "byte_end": DOCUMENT.len() as u64,
-            "span_digest": blake3::hash(DOCUMENT).to_hex()[..32].to_owned(),
+            "byte_end": bytes.len() as u64,
+            "span_digest": blake3::hash(bytes).to_hex()[..32].to_owned(),
         })
     }
 
@@ -886,6 +930,7 @@ async fn an_unprovable_memory_anchor_stays_excluded_and_listed() {
     bad_digest["span_digest"] = json!("0".repeat(32));
     let mut cross_collection = fixture.memory_section_anchor();
     cross_collection["document_ref"]["collection"] = json!("mind:spc_elsewhere");
+    let note_digest = fixture.note_handle().2;
     // A structurally complete anchor whose bytes are the real section, but whose record body is
     // something else, must not verify.
     let cases = [
@@ -899,6 +944,21 @@ async fn an_unprovable_memory_anchor_stays_excluded_and_listed() {
         ("bad-span", body.clone(), bad_span),
         ("bad-digest", body.clone(), bad_digest),
         ("cross-collection", body.clone(), cross_collection),
+        // A whole-document anchor whose range and digest cover only a correct proper subrange
+        // proves that subrange, not the document. The body equals that subrange's bytes, so only
+        // the complete-range requirement can refuse it.
+        (
+            "whole-proper-subrange",
+            body.clone(),
+            json!({
+                "document_ref": { "collection": fixture.collection, "entry_id": SOURCE },
+                "version": 1,
+                "section_id": "",
+                "byte_start": start,
+                "byte_end": end,
+                "span_digest": note_digest,
+            }),
+        ),
         (
             "body-mismatch",
             format!("{MEMORY_MARKER} not the section bytes"),
@@ -1058,7 +1118,7 @@ async fn a_storage_failure_during_memory_resolution_stays_a_storage_error() {
     assert!(Fixture::memory_item(&warm, "rec_whole"));
     assert_eq!(providers, 0, "the warm assembly calls no provider");
 
-    fixture.corrupt_document_tree();
+    fixture.corrupt_document_tree(SOURCE);
     // Prove the fault is Memory resolution's: with no Memory record to resolve, the same corrupt
     // store still assembles (the Fact path reads no rule from this note-only document).
     sqlx::query("DELETE FROM memory_records WHERE record_id = 'rec_whole'")
@@ -1099,6 +1159,131 @@ async fn a_storage_failure_during_memory_resolution_stays_a_storage_error() {
         }
         Ok(frame) => panic!(
             "an unreadable Memory source must refuse the frame; memory={}",
+            frame.m2.len()
+        ),
+    }
+}
+
+/// AC: the Fact shape gate runs before source I/O. A carrier that parses but fails the SPI shape
+/// gate names an unreadable disclosed source: the frame must keep the named malformed-anchor
+/// refusal, never become the fixed storage error the read would give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_fact_anchor_refuses_by_name_before_reading_its_source() {
+    let fixture = Fixture::open().await;
+    let (start, end, digest) = fixture.note_handle();
+    // Warm the projection so only the anchor's own request could read the document; then make the
+    // document's bytes unreadable, so an early source read would answer the storage error.
+    fixture
+        .assemble()
+        .await
+        .expect("the warm assembly reads the document");
+    fixture.corrupt_document_tree(SOURCE);
+    // Shape-valid to the loose carrier, invalid to the SPI gate: the digest is upper-case hex.
+    let mut malformed = fixture.anchor("note", start, end, &digest);
+    malformed["extensions"]["mindcore"]["span_digest"] = json!(digest.to_uppercase());
+    fixture.put_fact("spec.fact", malformed).await;
+    let (result, providers) = fixture.assemble_observed(Utc::now()).await;
+    match result {
+        Err(refusal) => {
+            assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+            assert!(
+                refusal.message.contains("UNANCHORED_HARD_RULE")
+                    && refusal.message.contains("invalid source anchor")
+                    && refusal.message.contains("spec.fact"),
+                "the named malformed-anchor refusal: {}",
+                refusal.message
+            );
+            assert_bodyless(&refusal, "malformed-before-io");
+            assert_eq!(providers, 0, "the refusal calls no provider");
+        }
+        Ok(frame) => panic!(
+            "a malformed Fact anchor must refuse by name; rules={}",
+            frame.m1.len()
+        ),
+    }
+}
+
+/// AC: hard-rule overflow returns the hard part and its diagnostics even when a soft-only Memory
+/// source is unreadable, and a normal budget still answers the fixed bodyless storage error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hard_rule_overflow_survives_a_soft_memory_source_fault() {
+    let fixture = Fixture::open().await;
+    // A second disclosed document cited only by a Memory record: a fault on it can never replace
+    // the hard part, which reads the first document only.
+    publish_document(
+        &fixture.repos,
+        &fixture.collection,
+        NOTES_SOURCE,
+        "docs/notes.only.md",
+        NOTES_DOCUMENT,
+    )
+    .await;
+    disclose(&fixture.pool, &fixture.collection, NOTES_SOURCE).await;
+    let notes_body = String::from_utf8(NOTES_DOCUMENT.to_vec()).expect("the notes are UTF-8");
+    fixture
+        .put_memory_record(
+            "rec_notes",
+            &notes_body,
+            fixture.memory_whole_anchor_for(NOTES_SOURCE, NOTES_DOCUMENT),
+        )
+        .await;
+    let (start, end, digest) = fixture.note_handle();
+    fixture
+        .put_fact("spec.fact", fixture.anchor("note", start, end, &digest))
+        .await;
+    // Warm both documents so the catch-up leaves the cursor current: the only later reader of the
+    // notes bytes is the Memory anchor's own resolution.
+    let (warm, providers) = fixture.assemble_observed(Utc::now()).await;
+    let warm = warm.expect("the warm assembly reads both documents");
+    assert!(Fixture::memory_item(&warm, "rec_notes"));
+    assert_eq!(providers, 0, "the warm assembly calls no provider");
+
+    fixture.corrupt_document_tree(NOTES_SOURCE);
+
+    // A budget below the hard part overflows: the hard part and its diagnostics return, and the
+    // soft Memory source is never asked, so its fault cannot replace the halt.
+    let (overflow, providers) = fixture.assemble_observed_with(Utc::now(), 1).await;
+    let overflow = overflow.expect("a soft Memory source fault must not refuse a halted frame");
+    assert!(
+        overflow.completeness_flags.rule_overflow && overflow.completeness_flags.overflow_halt,
+        "the frame halts on the hard-rule overflow"
+    );
+    assert!(
+        overflow.m1.iter().any(|rule| rule.entry_id == "spec.fact"),
+        "the halted frame carries the hard part"
+    );
+    assert!(
+        overflow.completeness_flags.overflow_needed_tokens
+            > overflow.completeness_flags.overflow_budget,
+        "the halted frame carries its budget gap: {:?}",
+        overflow.completeness_flags
+    );
+    assert!(overflow.m2.is_empty(), "a halted frame carries no M2");
+    assert_eq!(providers, 0, "the halted frame calls no provider");
+
+    // The control: at a normal budget the same fault is a storage error, bodyless as before.
+    let (result, providers) = fixture.assemble_observed(Utc::now()).await;
+    match result {
+        Err(refusal) => {
+            assert_eq!(
+                refusal.code,
+                SpokeRejectCode::InternalError,
+                "a storage fault is not an anchor miss: {}",
+                refusal.message
+            );
+            assert_eq!(
+                refusal.message, "knowledge storage is unavailable",
+                "the fixed bodyless storage text"
+            );
+            assert!(
+                !refusal.message.contains("MARKER-NOTES-BODY-DO-NOT-LEAK"),
+                "the storage refusal carries no source or Memory body byte"
+            );
+            assert!(refusal.details.is_none(), "{:?}", refusal.details);
+            assert_eq!(providers, 0, "the refusal calls no provider");
+        }
+        Ok(frame) => panic!(
+            "a normal-budget soft source fault must refuse; memory={}",
             frame.m2.len()
         ),
     }

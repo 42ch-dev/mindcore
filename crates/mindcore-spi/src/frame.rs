@@ -411,7 +411,12 @@ pub trait FrameSession: Send + Sync {
 /// `source_anchor.extensions.mindcore`; `SourceAnchorCarrier` stays the single typed parser.
 /// `section_id` is a string and is empty only for a whole-document source, a distinction
 /// resolution owns rather than this check.
-fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
+///
+/// This is the complete shape gate and the refusal authority: assembly refuses a malformed anchor
+/// by name before it asks the verifier, so a source resolver must apply the same gate before any
+/// source read — a loosely parsed carrier must never reach storage and replace that refusal with a
+/// storage error.
+pub fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
     let Some(anchor) = anchor else {
         return false;
     };

@@ -477,10 +477,22 @@ impl MemoryAnchorKey {
     }
 }
 
+/// What one Memory anchor resolved to: the verification answer, or the storage fault that kept one
+/// from being answered.
+#[derive(Clone, Copy)]
+enum MemoryAnchorOutcome {
+    Verified(bool),
+    StorageFault,
+}
+
 /// The per-admission Memory verification results the synchronous verifier reads. Filled by this
 /// admission's own [`AdmittedFrame::recall`]; a key this admission did not resolve is a miss.
+///
+/// A storage fault is recorded per key rather than raised at hydration: soft Memory is not in a
+/// halted frame's payload, so a fault must not replace the hard-rule overflow result. The fault is
+/// answered when the verifier is asked, which only a frame that would release the Memory does.
 struct AdmittedMemoryVerifier {
-    resolved: std::sync::Mutex<BTreeMap<MemoryAnchorKey, bool>>,
+    resolved: std::sync::Mutex<BTreeMap<MemoryAnchorKey, MemoryAnchorOutcome>>,
 }
 
 impl AdmittedMemoryVerifier {
@@ -491,11 +503,19 @@ impl AdmittedMemoryVerifier {
     }
 
     fn record(&self, key: MemoryAnchorKey, verified: bool) {
+        self.insert(key, MemoryAnchorOutcome::Verified(verified));
+    }
+
+    fn record_fault(&self, key: MemoryAnchorKey) {
+        self.insert(key, MemoryAnchorOutcome::StorageFault);
+    }
+
+    fn insert(&self, key: MemoryAnchorKey, outcome: MemoryAnchorOutcome) {
         let mut resolved = self
             .resolved
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        resolved.insert(key, verified);
+        resolved.insert(key, outcome);
     }
 }
 
@@ -512,7 +532,12 @@ impl mindcore_spi::frame::MemoryAnchorVerifier for AdmittedMemoryVerifier {
             .resolved
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        Ok(resolved.get(&key).copied().unwrap_or(false))
+        match resolved.get(&key) {
+            Some(MemoryAnchorOutcome::Verified(verified)) => Ok(*verified),
+            Some(MemoryAnchorOutcome::StorageFault) => Err(frame_spi_error()),
+            // A key this admission never resolved is a miss: refuse, never default-allow.
+            None => Ok(false),
+        }
     }
 }
 
@@ -865,14 +890,18 @@ impl AdmittedFrame<'_> {
             collection: self.content.collection.clone(),
         };
         for fact in facts {
+            // The SPI's complete shape gate runs before any source read: a Fact it will refuse by
+            // name must never reach storage, or an unreadable source would replace the named
+            // refusal with the fixed storage error. Nothing is cached for it.
+            if !mindcore_spi::frame::valid_fact_anchor(fact.source_anchor.as_ref()) {
+                continue;
+            }
             let anchor = fact
                 .source_anchor
                 .as_ref()
                 .and_then(|anchor| anchor.pointer("/extensions/mindcore"))
                 .and_then(SourceAnchorCarrier::from_value);
             let Some(anchor) = anchor else {
-                // A shape-invalid anchor is refused by the SPI's own shape check before the
-                // verifier is asked; nothing is cached for it.
                 continue;
             };
             let admitted = self
@@ -929,7 +958,10 @@ impl AdmittedFrame<'_> {
     /// reads. A legacy `{start, end}` span parses to no anchor and stays unverified; a source
     /// outside the admitted read set, a stale version, a span outside the source or a digest
     /// mismatch records `false`, so assembly excludes and names the record. The hydrated bytes must
-    /// equal the record body. A storage failure propagates as the fixed text, never a body byte.
+    /// equal the record body. A storage fault is recorded against the key and answered only when
+    /// the verifier is asked (`frame_spi_error`): a halted frame carries no soft Memory, so the
+    /// hard-rule overflow result must survive a soft-only source fault. The fault is still
+    /// bodyless and never carries a source or Memory byte.
     async fn resolve_memory_anchors(
         &self,
         records: &[spoke_schemas::RetainedRecord],
@@ -998,7 +1030,8 @@ impl AdmittedFrame<'_> {
                         .await
                     {
                         if storage_failure(&error) {
-                            return Err(frame_spi_error());
+                            self.memory.record_fault(key);
+                            continue;
                         }
                         self.memory.record(key, false);
                         continue;
@@ -1008,13 +1041,19 @@ impl AdmittedFrame<'_> {
                             whole_document_span_verifies(&bytes, &carrier.0)
                                 && std::str::from_utf8(&bytes[handle.span.clone()]) == Ok(body)
                         }
-                        Err(error) if storage_failure(&error) => return Err(frame_spi_error()),
+                        Err(error) if storage_failure(&error) => {
+                            self.memory.record_fault(key);
+                            continue;
+                        }
                         Err(_) => false,
                     }
                 } else {
                     match reader.hydrate(Some(&scope), &handle).await {
                         Ok(hydrated) => String::from_utf8(hydrated.bytes).as_deref() == Ok(body),
-                        Err(error) if storage_failure(&error) => return Err(frame_spi_error()),
+                        Err(error) if storage_failure(&error) => {
+                            self.memory.record_fault(key);
+                            continue;
+                        }
                         Err(_) => false,
                     }
                 };
@@ -1030,20 +1069,15 @@ fn storage_failure(error: &KnowledgeError) -> bool {
     matches!(error, KnowledgeError::ProviderFailed(_))
 }
 
-/// A whole-document anchor names no section, so its byte range and digest are checked against the
-/// document's own bytes at the pinned version: the range must exist, and its bytes must hash to
-/// the first 32 lowercase hex characters of the anchor's `span_digest`.
+/// A whole-document anchor names no section, so it proves the whole pinned artefact: the range
+/// must be exactly `[0, len)` and the whole blob must hash to the first 32 lowercase hex
+/// characters of the anchor's `span_digest`. A digest over a proper subrange proves only that
+/// subrange, so it is not a whole-document proof and refuses.
 fn whole_document_span_verifies(bytes: &[u8], anchor: &SourceAnchorCarrier) -> bool {
-    let (Ok(start), Ok(end)) = (
-        usize::try_from(anchor.byte_start),
-        usize::try_from(anchor.byte_end),
-    ) else {
+    if anchor.byte_start != 0 || usize::try_from(anchor.byte_end) != Ok(bytes.len()) {
         return false;
-    };
-    let Some(span) = bytes.get(start..end) else {
-        return false;
-    };
-    blake3::hash(span).to_hex()[..32] == anchor.span_digest
+    }
+    blake3::hash(bytes).to_hex()[..32] == anchor.span_digest
 }
 
 /// The admitted layered read set of one frame collection, from the served admission port: the
