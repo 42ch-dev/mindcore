@@ -149,6 +149,15 @@ where
         .filter(|span| span.is_object());
     match (source_id, quote_span) {
         (Some(source_id), Some(quote_span)) => {
+            // The closed wire `span` is `{start, end}`. A full document quote span names its byte
+            // range as `byte_start`/`byte_end`; a legacy minimal span already is `{start, end}`.
+            let span = match (
+                quote_span.get("byte_start").and_then(Value::as_u64),
+                quote_span.get("byte_end").and_then(Value::as_u64),
+            ) {
+                (Some(start), Some(end)) => json!({ "start": start, "end": end }),
+                _ => quote_span.clone(),
+            };
             let mut extensions = Map::new();
             extensions.insert(
                 ANCHOR_NAMESPACE.to_string(),
@@ -157,7 +166,7 @@ where
             Ok(json!({
                 "schema_version": 1,
                 "source_id": source_id,
-                "span": quote_span,
+                "span": span,
                 "extensions": extensions,
             }))
         }

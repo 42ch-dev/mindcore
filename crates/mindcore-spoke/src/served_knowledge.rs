@@ -843,6 +843,8 @@ impl MindKnowledgePort {
 pub struct SqliteReadAdmission {
     pool: SqlitePool,
     principal: String,
+    /// The trusted host clock a frame bound; `None` evaluates each grant at the wall clock.
+    clock: Option<Arc<dyn mindcore_spi::frame::FrameClock>>,
 }
 
 impl SqliteReadAdmission {
@@ -851,7 +853,23 @@ impl SqliteReadAdmission {
         Self {
             pool,
             principal: principal.into(),
+            clock: None,
         }
+    }
+
+    /// The same port bound to a trusted host clock: every grant it reads is evaluated at a fresh
+    /// instant from `clock`, sampled at each authorization, so one admission cannot carry a stale
+    /// instant across the anchors it resolves. A frame binds the clock it authorizes with.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn mindcore_spi::frame::FrameClock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn authorization_time(&self) -> chrono::DateTime<Utc> {
+        self.clock
+            .as_ref()
+            .map_or_else(Utc::now, |clock| clock.now())
     }
 
     /// The live grant and every named version's disclosure, read in one transaction: the decision
@@ -864,11 +882,12 @@ impl SqliteReadAdmission {
     /// document.
     async fn verify(&self, mind: &str, versions: &[DocumentVersion]) -> Result<(), KnowledgeError> {
         let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
-        if let SpokeResult::Reject(reject) = authorize_knowledge(
+        if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
             &SpaceId::new(mind),
             &[KNOWLEDGE_READ],
+            self.authorization_time(),
         )
         .await
         {
@@ -1085,7 +1104,7 @@ impl ReadAdmission for SqliteReadAdmission {
     /// is one committed authority state; the ranking boundary re-derives it and refuses a set that
     /// moved.
     async fn candidates(&self, scope: &ReadScope) -> Result<Vec<DocumentVersion>, KnowledgeError> {
-        self.candidates_at(scope, Utc::now()).await
+        self.candidates_at(scope, self.authorization_time()).await
     }
 }
 

@@ -6,12 +6,19 @@ use std::sync::Arc;
 use mindcore_base::ids::SpaceId;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet, SectionKey};
+use mindcore_spi::knowledge::{
+    AdmittedReadBinding, DocumentVersion, KnowledgeError, ReadScope, ReadTarget,
+};
 use mindcore_spi::retrieval::{is_reserved_kind, HARD_RULE_KINDS};
 use mindcore_spi::DocumentStore;
 use mindcore_spi::{Suppression, VisibleSet};
+use mindcore_spoke::carrier::{MemoryAnchorCarrier, SourceAnchorCarrier};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
-use mindcore_spoke::{admitted_mind_at, authorize_knowledge_at, MindKnowledgePort};
+use mindcore_spoke::{
+    admitted_mind_at, authorize_knowledge_at, MindKnowledgePort, ProjectionReadBinding,
+    SqliteReadAdmission,
+};
 use mindcore_sqlite::{principal_tenant, retrieval::SqliteRetrieval, TenantDb};
 use spoke_operations::{
     filter_knowledge_entries_by_scope, SpokeReject, SpokeRejectCode, SpokeResult,
@@ -406,6 +413,132 @@ struct AdmittedFrame<'a> {
     decision: FrameAdmissionDecision,
     content: mindcore_spi::frame::FrameContent,
     mind: String,
+    facts: AdmittedFactVerifier,
+    memory: AdmittedMemoryVerifier,
+}
+
+/// The per-admission Fact verification results the synchronous verifier reads. The cache is
+/// filled by this admission's own [`AdmittedFrame::read_rules`], never by the shared
+/// `FrameComposition`; a Fact this admission did not resolve is a cache miss and refuses.
+struct AdmittedFactVerifier {
+    collection: String,
+    resolved: std::sync::Mutex<BTreeMap<String, bool>>,
+}
+
+impl AdmittedFactVerifier {
+    fn new(collection: String) -> Self {
+        Self {
+            collection,
+            resolved: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn record(&self, entry_id: &str, verified: bool) {
+        let mut resolved = self
+            .resolved
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        resolved.insert(entry_id.to_owned(), verified);
+    }
+}
+
+impl mindcore_spi::frame::FactAnchorVerifier for AdmittedFactVerifier {
+    fn verify(&self, fact: &mindcore_spi::frame::RuleFact) -> Result<bool, mindcore_spi::SpiError> {
+        if fact.collection != self.collection {
+            return Ok(false);
+        }
+        let resolved = self
+            .resolved
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Ok(resolved.get(&fact.entry_id).copied().unwrap_or(false))
+    }
+}
+
+/// One Memory verification cache key: the anchor's source id and typed quote span, the record
+/// body's digest and the record revision. The SPI verifier rebuilds it from its own arguments, so
+/// a key this admission did not resolve is a cache miss.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct MemoryAnchorKey {
+    source_id: String,
+    quote_span: String,
+    body_digest: String,
+    revision: u64,
+}
+
+impl MemoryAnchorKey {
+    fn new(source_id: &str, quote_span: &serde_json::Value, body: &str, revision: u64) -> Self {
+        Self {
+            source_id: source_id.to_owned(),
+            quote_span: quote_span.to_string(),
+            body_digest: blake3::hash(body.as_bytes()).to_hex().to_string(),
+            revision,
+        }
+    }
+}
+
+/// What one Memory anchor resolved to: the verification answer, or the storage fault that kept one
+/// from being answered.
+#[derive(Clone, Copy)]
+enum MemoryAnchorOutcome {
+    Verified(bool),
+    StorageFault,
+}
+
+/// The per-admission Memory verification results the synchronous verifier reads. Filled by this
+/// admission's own [`AdmittedFrame::recall`]; a key this admission did not resolve is a miss.
+///
+/// A storage fault is recorded per key rather than raised at hydration: soft Memory is not in a
+/// halted frame's payload, so a fault must not replace the hard-rule overflow result. The fault is
+/// answered when the verifier is asked, which only a frame that would release the Memory does.
+struct AdmittedMemoryVerifier {
+    resolved: std::sync::Mutex<BTreeMap<MemoryAnchorKey, MemoryAnchorOutcome>>,
+}
+
+impl AdmittedMemoryVerifier {
+    fn new() -> Self {
+        Self {
+            resolved: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn record(&self, key: MemoryAnchorKey, verified: bool) {
+        self.insert(key, MemoryAnchorOutcome::Verified(verified));
+    }
+
+    fn record_fault(&self, key: MemoryAnchorKey) {
+        self.insert(key, MemoryAnchorOutcome::StorageFault);
+    }
+
+    fn insert(&self, key: MemoryAnchorKey, outcome: MemoryAnchorOutcome) {
+        let mut resolved = self
+            .resolved
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        resolved.insert(key, outcome);
+    }
+}
+
+impl mindcore_spi::frame::MemoryAnchorVerifier for AdmittedMemoryVerifier {
+    fn verify(
+        &self,
+        source_id: &str,
+        quote_span: &serde_json::Value,
+        body: &str,
+        revision: u64,
+    ) -> Result<bool, mindcore_spi::SpiError> {
+        let key = MemoryAnchorKey::new(source_id, quote_span, body, revision);
+        let resolved = self
+            .resolved
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match resolved.get(&key) {
+            Some(MemoryAnchorOutcome::Verified(verified)) => Ok(*verified),
+            Some(MemoryAnchorOutcome::StorageFault) => Err(frame_spi_error()),
+            // A key this admission never resolved is a miss: refuse, never default-allow.
+            None => Ok(false),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -565,11 +698,14 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             unanchored: decision.unanchored_facts.clone(),
             read_set,
         };
+        let facts = AdmittedFactVerifier::new(content.collection.clone());
         Ok(Box::new(AdmittedFrame {
             session: self,
             decision,
             content,
             mind: mind_id.to_owned(),
+            facts,
+            memory: AdmittedMemoryVerifier::new(),
         }))
     }
 }
@@ -578,6 +714,14 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
 impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
     fn content(&self) -> &mindcore_spi::frame::FrameContent {
         &self.content
+    }
+
+    fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
+        Some(&self.facts)
+    }
+
+    fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
+        Some(&self.memory)
     }
 
     async fn document_heads(&self) -> Result<Vec<(String, String)>, mindcore_spi::SpiError> {
@@ -601,7 +745,7 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
     }
 
     async fn read_rules(&self) -> Result<RuleSet, mindcore_spi::SpiError> {
-        match RuleReader::read_rules(
+        let rules = match RuleReader::read_rules(
             self.session,
             self.session.documents(),
             &self.decision.collection,
@@ -610,9 +754,11 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         )
         .await
         {
-            SpokeResult::Ok(rules) => Ok(rules),
-            SpokeResult::Reject(reject) => Err(mindcore_spi::SpiError::Settlement(reject)),
-        }
+            SpokeResult::Ok(rules) => rules,
+            SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
+        };
+        self.resolve_fact_anchors(&rules.facts).await?;
+        Ok(rules)
     }
 
     async fn search(
@@ -644,6 +790,7 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         let records = binding
             .frame_memory_page(&self.session.principal, request)
             .await?;
+        self.resolve_memory_anchors(&records).await?;
         if let Some(query) = query {
             let expected = mindcore_spi::page_fact(&records);
             let binding = mindcore_spoke::MemoryWorkflowBinding::new(
@@ -712,6 +859,238 @@ fn moved_frame() -> mindcore_spi::SpiError {
         message: "frame snapshot moved; retry assembly".into(),
         details: None,
     })
+}
+
+impl AdmittedFrame<'_> {
+    /// Resolve every shape-valid Fact anchor of this admission against its source bytes, recording
+    /// each result on the per-admission cache the synchronous verifier reads. A source outside the
+    /// admitted read set, a stale version, a missing section, a span outside the source or a digest
+    /// mismatch records `false`, so assembly refuses with the named failure; a storage failure
+    /// propagates as the fixed text and never carries a source or Fact byte.
+    async fn resolve_fact_anchors(
+        &self,
+        facts: &[mindcore_spi::frame::RuleFact],
+    ) -> Result<(), mindcore_spi::SpiError> {
+        // The frame's own trusted clock authorizes these source reads, exactly as admission,
+        // the read set and release do; the wall clock would refuse a grant live at host time.
+        // The port samples the clock per authorization, so no anchor reuses another's instant.
+        let admission = SqliteReadAdmission::new(
+            self.session.authority.pool.clone(),
+            self.session.principal.principal_id.as_str().to_owned(),
+        )
+        .with_clock(Arc::clone(&self.session.clock));
+        let documents: Arc<dyn DocumentStore> = self.session.documents.clone();
+        let binding = ProjectionReadBinding::new(self.session.authority.pool.clone(), documents);
+        let reader = AdmittedReadBinding {
+            binding: &binding,
+            admission: &admission,
+        };
+        let scope = ReadScope {
+            mind: self.mind.clone(),
+            collection: self.content.collection.clone(),
+        };
+        for fact in facts {
+            // The SPI's complete shape gate runs before any source read: a Fact it will refuse by
+            // name must never reach storage, or an unreadable source would replace the named
+            // refusal with the fixed storage error. Nothing is cached for it.
+            if !mindcore_spi::frame::valid_fact_anchor(fact.source_anchor.as_ref()) {
+                continue;
+            }
+            let anchor = fact.source_anchor.as_ref().and_then(|anchor| {
+                let namespace = anchor.pointer("/extensions/mindcore")?;
+                // A capture stored under the legacy `quote_span` nesting names its document one
+                // level down. Without one there it stays unresolved, and the verifier refuses the
+                // Fact by name instead of this gate calling the stored shape malformed.
+                match namespace.get("document_ref") {
+                    Some(_) => SourceAnchorCarrier::from_value(namespace),
+                    None => namespace
+                        .get("quote_span")
+                        .and_then(SourceAnchorCarrier::from_value),
+                }
+            });
+            let Some(anchor) = anchor else {
+                continue;
+            };
+            let admitted = self
+                .content
+                .read_set
+                .iter()
+                .any(|(collection, entry, version)| {
+                    *collection == anchor.document.collection
+                        && *entry == anchor.document.entry_id
+                        && *version == anchor.version
+                });
+            if !admitted {
+                self.facts.record(&fact.entry_id, false);
+                continue;
+            }
+            let verified = if anchor.section_id.is_empty() {
+                let version = DocumentVersion {
+                    document: anchor.document.clone(),
+                    version: anchor.version,
+                };
+                // The live admission check is a storage read: a provider failure is a storage
+                // failure and propagates, while an absent or unauthorized source stays a failed
+                // anchor (fail-closed, bodyless) rather than a storage error.
+                if let Err(error) = reader
+                    .admission
+                    .admit(&scope, ReadTarget::Version(&version))
+                    .await
+                {
+                    if storage_failure(&error) {
+                        return Err(frame_spi_error());
+                    }
+                    self.facts.record(&fact.entry_id, false);
+                    continue;
+                }
+                match self.session.documents.blob(&version).await {
+                    Ok(bytes) => whole_document_span_verifies(&bytes, &anchor),
+                    Err(error) if storage_failure(&error) => return Err(frame_spi_error()),
+                    Err(_) => false,
+                }
+            } else {
+                match reader.hydrate(Some(&scope), &anchor.handle()).await {
+                    Ok(_) => true,
+                    Err(error) if storage_failure(&error) => return Err(frame_spi_error()),
+                    Err(_) => false,
+                }
+            };
+            self.facts.record(&fact.entry_id, verified);
+        }
+        Ok(())
+    }
+
+    /// Resolve every full-document Memory anchor of this admission's recalled records against its
+    /// source bytes, recording each result on the per-admission cache the synchronous verifier
+    /// reads. A legacy `{start, end}` span parses to no anchor and stays unverified; a source
+    /// outside the admitted read set, a stale version, a span outside the source or a digest
+    /// mismatch records `false`, so assembly excludes and names the record. The hydrated bytes must
+    /// equal the record body. A storage fault is recorded against the key and answered only when
+    /// the verifier is asked (`frame_spi_error`): a halted frame carries no soft Memory, so the
+    /// hard-rule overflow result must survive a soft-only source fault. The fault is still
+    /// bodyless and never carries a source or Memory byte.
+    async fn resolve_memory_anchors(
+        &self,
+        records: &[spoke_schemas::RetainedRecord],
+    ) -> Result<(), mindcore_spi::SpiError> {
+        let admission = SqliteReadAdmission::new(
+            self.session.authority.pool.clone(),
+            self.session.principal.principal_id.as_str().to_owned(),
+        )
+        .with_clock(Arc::clone(&self.session.clock));
+        let documents: Arc<dyn DocumentStore> = self.session.documents.clone();
+        let binding = ProjectionReadBinding::new(self.session.authority.pool.clone(), documents);
+        let reader = AdmittedReadBinding {
+            binding: &binding,
+            admission: &admission,
+        };
+        let scope = ReadScope {
+            mind: self.mind.clone(),
+            collection: self.content.collection.clone(),
+        };
+        for row in records {
+            let spoke_schemas::RetainedRecord::LiveRecord(record) = row else {
+                continue;
+            };
+            let body = record.content.text.as_str();
+            let revision = record.revision.get();
+            // Every anchor this record resolved to: `Some(answer)`, or `None` for a storage
+            // fault. One unreadable source leaves the whole record unproven, so a fault poisons
+            // every anchor of the record: SPI stops at the first verified anchor, so a fault
+            // recorded only against a later anchor would never surface, and the release fence
+            // compares metadata rather than re-asking the verifier.
+            let mut outcomes: Vec<(MemoryAnchorKey, Option<bool>)> = Vec::new();
+            for anchor in &record.provenance.anchors {
+                let Some(span) = anchor
+                    .extensions
+                    .0
+                    .iter()
+                    .find(|(namespace, _)| namespace.as_str() == "mindcore")
+                    .and_then(|(_, member)| member.get("quote_span"))
+                else {
+                    continue;
+                };
+                let key = MemoryAnchorKey::new(&anchor.source_id, span, body, revision);
+                let Some(carrier) = MemoryAnchorCarrier::from_quote_span(span) else {
+                    // A legacy minimal span names no document, version or digest: it stays
+                    // unverified rather than promoted to a trusted anchor.
+                    outcomes.push((key, Some(false)));
+                    continue;
+                };
+                let handle = carrier.handle();
+                let admitted = self
+                    .content
+                    .read_set
+                    .iter()
+                    .any(|(collection, entry, version)| {
+                        *collection == handle.document.collection
+                            && *entry == handle.document.entry_id
+                            && *version == handle.version
+                    });
+                if !admitted {
+                    outcomes.push((key, Some(false)));
+                    continue;
+                }
+                let outcome = if handle.section.is_empty() {
+                    let version = DocumentVersion {
+                        document: handle.document.clone(),
+                        version: handle.version,
+                    };
+                    match reader
+                        .admission
+                        .admit(&scope, ReadTarget::Version(&version))
+                        .await
+                    {
+                        Err(error) if storage_failure(&error) => None,
+                        Err(_) => Some(false),
+                        Ok(_) => match self.session.documents.blob(&version).await {
+                            Ok(bytes) => Some(
+                                whole_document_span_verifies(&bytes, &carrier.0)
+                                    && std::str::from_utf8(&bytes[handle.span.clone()]) == Ok(body),
+                            ),
+                            Err(error) if storage_failure(&error) => None,
+                            Err(_) => Some(false),
+                        },
+                    }
+                } else {
+                    match reader.hydrate(Some(&scope), &handle).await {
+                        Ok(hydrated) => {
+                            Some(String::from_utf8(hydrated.bytes).as_deref() == Ok(body))
+                        }
+                        Err(error) if storage_failure(&error) => None,
+                        Err(_) => Some(false),
+                    }
+                };
+                outcomes.push((key, outcome));
+            }
+            if outcomes.iter().any(|(_, outcome)| outcome.is_none()) {
+                for (key, _) in outcomes {
+                    self.memory.record_fault(key);
+                }
+            } else {
+                for (key, outcome) in outcomes {
+                    self.memory.record(key, outcome == Some(true));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a source-resolution error is a storage failure rather than a failed anchor: only a
+fn storage_failure(error: &KnowledgeError) -> bool {
+    matches!(error, KnowledgeError::ProviderFailed(_))
+}
+
+/// A whole-document anchor names no section, so it proves the whole pinned artefact: the range
+/// must be exactly `[0, len)` and the whole blob must hash to the first 32 lowercase hex
+/// characters of the anchor's `span_digest`. A digest over a proper subrange proves only that
+/// subrange, so it is not a whole-document proof and refuses.
+fn whole_document_span_verifies(bytes: &[u8], anchor: &SourceAnchorCarrier) -> bool {
+    if anchor.byte_start != 0 || usize::try_from(anchor.byte_end) != Ok(bytes.len()) {
+        return false;
+    }
+    blake3::hash(bytes).to_hex()[..32] == anchor.span_digest
 }
 
 /// The admitted layered read set of one frame collection, from the served admission port: the
@@ -785,6 +1164,7 @@ fn admission_probe() -> Option<AdmissionProbe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mindcore_spi::frame::FactAnchorVerifier;
     use mindcore_spi::knowledge::{DocumentRef, StageRequest};
     use mindcore_spi::{RetrievalChannel, RetrievalInput, VisibleSet};
     use mindcore_sqlite::projection::{
@@ -1591,5 +1971,47 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A source-resolution error is a storage failure only when the provider failed: an absent or
+    /// undisclosed source, an uncovered caller and a stale view all stay the fail-closed anchor
+    /// refusal, which is the same distinction the live admission check makes.
+    #[test]
+    fn only_a_provider_failure_is_a_storage_failure() {
+        assert!(storage_failure(&KnowledgeError::ProviderFailed(
+            "knowledge storage is unavailable".into()
+        )));
+        assert!(!storage_failure(&KnowledgeError::NotFound(
+            "spec.doc".into()
+        )));
+        assert!(!storage_failure(&KnowledgeError::CapabilityUnavailable(
+            "knowledge_read"
+        )));
+        assert!(!storage_failure(&KnowledgeError::ViewStale));
+    }
+
+    /// A Fact the admission never resolved is a cache miss, not a default allow: the synchronous
+    /// verifier refuses it, and a Fact from another collection refuses even when cached.
+    #[test]
+    fn a_fact_outside_the_resolved_cache_refuses() {
+        let verifier = AdmittedFactVerifier::new("mind:spc_wren".into());
+        let fact = mindcore_spi::frame::RuleFact {
+            collection: "mind:spc_wren".into(),
+            entry_id: "spec.fact".into(),
+            source_anchor: None,
+            payload: serde_json::json!({ "entry_type": "rule" }),
+        };
+        assert!(
+            !verifier.verify(&fact).unwrap(),
+            "an unresolved Fact refuses"
+        );
+        verifier.record("spec.fact", true);
+        assert!(verifier.verify(&fact).unwrap());
+        let mut foreign = fact.clone();
+        foreign.collection = "mind:spc_ash".into();
+        assert!(
+            !verifier.verify(&foreign).unwrap(),
+            "another collection's Fact never answers true"
+        );
     }
 }

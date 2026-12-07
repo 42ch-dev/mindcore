@@ -374,6 +374,24 @@ impl SourceAnchorCarrier {
     }
 }
 
+/// A Memory provenance anchor as `source_anchor.extensions.mindcore.quote_span` carries it: the
+/// same pinned document shape as the Fact anchor, under the Memory key. A legacy `{start, end}`
+/// span names no document, version or digest, so it parses to `None` and stays unverifiable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryAnchorCarrier(pub SourceAnchorCarrier);
+
+impl MemoryAnchorCarrier {
+    /// The full document quote span, or `None` when the shape is incomplete.
+    pub fn from_quote_span(value: &Value) -> Option<Self> {
+        SourceAnchorCarrier::from_value(value).map(Self)
+    }
+
+    /// The pinned handle this anchor names, for a hydration that must answer those bytes or none.
+    pub fn handle(&self) -> SectionHandle {
+        self.0.handle()
+    }
+}
+
 /// Serve `read_container_view` for one admitted scope: the bounded L0 card and/or the bounded L1
 /// child navigation of one container path, never a child body and never a fabricated container
 /// version.
