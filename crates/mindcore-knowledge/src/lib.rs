@@ -50,8 +50,8 @@
 //! One documented part of that facade is diagnostic state, and it is supported read-only API rather
 //! than test-only reach. Five items report what the instrumented store paths cost: the process-global
 //! [`store::reads`] tally — `(document reads, commit reads, parent-link reads)` since
-//! [`store::reads::reset`], instrumented operation attempts rather than a physical I/O meter — and
-//! four per-`GitDocumentStore` counters,
+//! [`store::reads::reset`], counted per instrumented call site rather than per physical I/O or
+//! record kind — and four per-`GitDocumentStore` counters,
 //! [`ancestry_queries`] / [`reset_ancestry_queries`] beside
 //! [`reaches`](store::GitDocumentStore::reaches), and [`blob_reads_for`] / [`reset_blob_reads`]
 //! beside the `DocumentStore::blob` deliveries.
