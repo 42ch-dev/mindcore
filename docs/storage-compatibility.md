@@ -64,12 +64,13 @@ are not migration mismatches.
    database and must be written to apply on top of the published schema, not to recreate it.
 4. A lock entry is what a change adds; it makes the file's bytes part of that change's review. An
    ordinary change may add the entry by hand in the same change, otherwise `--write-lock` adds every
-   migration present when the release branch is cut; a migration that lands later fails the
-   merge-time gate. A file is published when a release uploads `mindcore-sqlite` with the entry in
-   its lock — the `migrations-v*` marker records the upload, and the historical stable `v*` fallback
-   covers history before any marker — and rule 1's immutability and the baseline comparison apply to
-   that published baseline: before a file is part of it, a change to the file and its hash is
-   visible to review, not to the script. A published file's lock entry is never rewritten afterwards.
+   migration present when the release branch is cut; a migration that lands later must already carry
+   its lock entry, or the merge-time gate fails when completing the lock would change it. A file is
+   published when a release uploads `mindcore-sqlite` with the entry in its lock — the
+   `migrations-v*` marker records the upload, and the historical stable `v*` fallback covers history
+   before any marker — and rule 1's immutability and the baseline comparison apply to that published
+   baseline: before a file is part of it, a change to the file and its hash is visible to review,
+   not to the script. A published file's lock entry is never rewritten afterwards.
 
 ## Enforcement
 
@@ -97,7 +98,8 @@ appended-but-unlocked files, reports every violation it found, and exits non-zer
 The release dispatch runs `node tooling/migrations/check.mjs --write-lock` when it cuts the release
 branch: it performs every check above first, and rewrites the lock to every present migration only if
 all of them pass. A migration merged after the branch is cut is not in that lock, so the merge-time
-gate fails instead of tagging it. A failed check never rewrites the lock — the run exits non-zero and
+gate fails when the merge commit still lacks its lock entry — completing the lock would change it —
+instead of tagging it. A failed check never rewrites the lock — the run exits non-zero and
 `migrations.lock.json` keeps its previous contents.
 
 Appending to the lock by hand is deliberate for ordinary changes: it makes a migration's lock entry a

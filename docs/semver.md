@@ -89,7 +89,8 @@ via `sqlx::migrate!`.
 consumers — and falls back to the newest stable `v*` release for history before that tag existed.
 The release dispatch runs it with `--write-lock` when it cuts the release branch;
 `release.yml`'s `semver-gate` runs the same command on the merge commit before the tag and fails if
-the lock changes, which catches a migration merged after the branch was cut. That gate runs after
+completing the lock would change it, which catches a migration merged after the branch was cut whose
+lock entry the merge commit still lacks. That gate runs after
 `prepare`'s intent reconciliation and before the first upload; binding the version (`bind`) follows
 the gate and precedes every upload, so a rejected gate leaves neither a `release-v<version>` intent
 nor a stable tag — though the reconciliation may already have backfilled an older
