@@ -610,14 +610,18 @@ async fn the_release_primitive_refuses_a_revocation_that_landed_after_the_read()
     }
 }
 
-/// A trusted clock that is one second later on every read: an admission that sampled it once
-/// would keep authorizing at the instant of its first operation.
-struct AdvancingClock(std::sync::atomic::AtomicI64);
+/// A trusted clock that is one second later on every read, counted from a fixed instant: an
+/// admission that sampled it once would keep authorizing at the instant of its first operation.
+/// Both instants come from the caller, never from the wall clock, so the case cannot race it.
+struct AdvancingClock {
+    base: chrono::DateTime<Utc>,
+    step: std::sync::atomic::AtomicI64,
+}
 
 impl mindcore_spi::frame::FrameClock for AdvancingClock {
     fn now(&self) -> chrono::DateTime<Utc> {
-        let step = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Utc::now() + chrono::Duration::seconds(step)
+        let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.base + chrono::Duration::seconds(step)
     }
 }
 
@@ -644,8 +648,12 @@ async fn the_trusted_clock_is_read_per_authorization_not_once_per_admission() {
     harness.project(&collection).await;
     harness.grant(MIND, READER, &["knowledge_read"]).await;
 
-    // The grant dies one second into the frame's own clock.
-    let expires_at = Utc::now() + chrono::Duration::seconds(1);
+    // Every instant below is derived from this fixed base, so no wall-clock sample can move the
+    // grant's window: the first read is at `base`, the second at `expires_at`, which is expired.
+    let base = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+        .expect("a fixed base instant")
+        .with_timezone(&Utc);
+    let expires_at = base + chrono::Duration::seconds(1);
     sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE principal_id = ? AND space_id = ?")
         .bind(expires_at.to_rfc3339())
         .bind(READER)
@@ -665,10 +673,9 @@ async fn the_trusted_clock_is_read_per_authorization_not_once_per_admission() {
     let rules = handle_of(&collection, "spec.rules", 1, "alpha");
     let notes = handle_of(&collection, "spec.notes", 1, "alpha");
 
-    // Control: pinned before the expiry, one instant admits both reads.
-    let pinned = SqliteReadAdmission::new(harness.pool.clone(), READER).with_clock(Arc::new(
-        PinnedClock(expires_at - chrono::Duration::seconds(1)),
-    ));
+    // Control: pinned at the base, one instant admits both reads.
+    let pinned = SqliteReadAdmission::new(harness.pool.clone(), READER)
+        .with_clock(Arc::new(PinnedClock(base)));
     let pinned_reader = AdmittedReadBinding {
         binding: &binding,
         admission: &pinned,
@@ -684,8 +691,12 @@ async fn the_trusted_clock_is_read_per_authorization_not_once_per_admission() {
 
     // The same admission over a clock that advances per read: the first source is live and reads,
     // the second crosses the expiry and is refused — a single sampled instant cannot do both.
-    let advancing = SqliteReadAdmission::new(harness.pool.clone(), READER)
-        .with_clock(Arc::new(AdvancingClock(Default::default())));
+    let advancing = SqliteReadAdmission::new(harness.pool.clone(), READER).with_clock(Arc::new(
+        AdvancingClock {
+            base,
+            step: Default::default(),
+        },
+    ));
     let reader = AdmittedReadBinding {
         binding: &binding,
         admission: &advancing,
