@@ -10,6 +10,7 @@ members = [
     "crates/mindcore-daemon",
     "crates/mindcore-binding",
     "crates/mindcore-reference",
+    "crates/mindcore-consumer-tests",
 ]
 # Knowledge, binding and reference crates build explicitly with `-p`; `mindcore-knowledge` is a
 # hard dependency of the shipped runtime/spoke crates. A plain `cargo build` stays on default-members.

@@ -42,14 +42,13 @@ use mindcore_base::cognition::LastCommitted;
 use mindcore_base::ids::SpaceId;
 use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
 use mindcore_spoke::{
-    admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort, entry::TenantRepos,
+    admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort,
     is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
     MindHistoryPort, MindKnowledgePort, ScopedKnowledgeBoundary, ServedMemory,
     StandardKnowledgeSource, TRANSFER_OPERATIONS,
 };
 use mindcore_sqlite::{
-    bind_caller, principal_tenant, validate_admission_scope, vectors, MindStore,
-    RoutedKnowledgeStore, TenantAuthorities, TenantDb,
+    bind_caller, principal_tenant, validate_admission_scope, vectors, RoutedKnowledgeStore,
 };
 use spoke_connect::core::{
     CAPABILITY_SPOKE_HISTORY, CAPABILITY_SPOKE_JUDGMENT, CAPABILITY_SPOKE_KNOWLEDGE,
@@ -69,17 +68,32 @@ use spoke_operations::{
     SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::host_capability_manifest::{ExtensionKey, ToolDescriptor};
-use spoke_schemas::{HostCapabilityManifest, Principal, Scope};
+use spoke_schemas::{HostCapabilityManifest, Scope};
 use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 
 pub use adoption::AdoptionRoute;
 pub use journal::journal_dir;
 pub use mind::{Capture, Deliberation, Mind, Recall};
+pub use mindcore_base::boundary::CallerId;
+pub use mindcore_base::ids::MindId;
+// The host-setup surface `Mind::open_authenticated` already takes: a host that links only this
+// crate builds its tenant, store and repository cache without naming the crates underneath.
+pub use mindcore_spoke::entry::activation;
+pub use mindcore_spoke::entry::TenantRepos;
 pub use mindcore_spoke::Cognition;
+pub use mindcore_sqlite::{MindStore, TenantAuthorities, TenantDb};
 pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
+pub use spoke_schemas::Principal;
 pub use tools::MindProviders;
 use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
+
+/// The tenant authority database file `MindStore::open` must open so that
+/// `Mind::open_authenticated` accepts the pair: `<tenant>/authority.sqlite3`, the layout the
+/// tenant cache already writes.
+pub fn authority_database(tenant: &TenantDb) -> std::path::PathBuf {
+    tenant.directory.join("authority.sqlite3")
+}
 
 /// The `tools.*` namespace this runtime owns.
 const TOOLS_NAMESPACE: &str = "mindcore";

@@ -3003,6 +3003,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mindcore-consumer-tests"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "mindcore-runtime",
+ "serde_json",
+ "spoke-operations",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mindcore-daemon"
 version = "0.2.0-alpha.1"
 dependencies = [

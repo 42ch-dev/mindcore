@@ -45,6 +45,11 @@ with the binding's and the workflow's own refusals.
 | `knowledge_put(entry, expected)` | `write_entry` — the one cognition validation boundary — on the row's collection | one `BEGIN IMMEDIATE`, committed | space-wide `knowledge_write` |
 | `knowledge_list()` | `list_entries_in` on the row's collection — bounded: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and the facade offers no pagination | one read transaction, rolled back | space-wide `knowledge_read` |
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
+| `import_documents(&DocumentImport)` | `entry::batch::documents` — the existing document gate — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own | the port's `batch_context` live grant read, before any request byte is interpreted |
+| `read_document(entry_id, version)` | `MindHistoryReads::history_scoped` on the row's collection, then the envelope is verified and decoded | one read transaction, rolled back | scoped `knowledge_read`, re-admitted per read |
+| `start_ingest(&StartIngest)` | `write_receipt` on the import's request, `read_document` per pinned source with a digest check, then `ingest::start` journaling the run and its chunks in one `BEGIN IMMEDIATE` | two: the journal's own immediate transaction after the reads | the port's `batch_context` `knowledge_write` |
+| `ingest_status(run_id)` | `ingest::status` for this requester's run and its chunks | one read, rolled back | the port's `batch_context` |
+| `resume_ingest(run_id)` | `ingest::status`, then the manifest's `write_receipt` re-read; writes nothing | one read, rolled back | the port's `batch_context` |
 | `deliberate(&Deliberation)` | `SpiMindWorkflows::deliberate` with no subject, the row's carrier as holder and the Mind's id as assessment context | the workflow's own | space-wide `recall`, with the space-level withhold |
 
 No operation accepts a collection, an `owner` or a `viewpoint` from the caller. `Capture.subject`
@@ -149,6 +154,40 @@ current-view records and the derived `MindState` named by the Mind's id. The rea
 disclosure predicate — see "The facade is convenience, not a sandbox" below: an `owner`-private
 carrier answers its records here, as `knowledge_get` returns the same carrier verbatim.
 
+### Source import and production runs
+
+`import_documents` is composition over the gate, not a second write path. Each source becomes a
+`DocumentItem` whose bytes are a canonical source envelope: a deterministic document carrying the
+exact UTF-8 source as base64 in one fenced block, so ordinary text, CRLF, lone CR, trailing
+whitespace, fence text and non-ASCII never reach the document grammar. The batch is validated and
+declared before the gate's one decision point, so an invalid batch publishes nothing and the same
+identity and bytes replay from the same receipt. `read_document` re-admits the caller through the
+scoped history face, then verifies the envelope header, its canonical decimal `length`, the base64
+payload and UTF-8; any other stored form answers `InvalidInput`. Both operations refuse a handle
+without the authenticated composition with the fixed `NOT_AUTHORIZED`, and the live grant is read
+before the request is interpreted.
+
+`start_ingest` journals a run over documents an import already committed, and the journal is never
+evidence. It re-reads the receipt the import named (`request_id` + `request_digest`), requires a
+committed receipt naming every source at its declared version, reads each pinned version back and
+compares its BLAKE3 digest, and only then writes the run and all of its chunks in one immediate
+transaction. The manifest is immutable: the same run id with the same manifest answers the journaled
+run, a different manifest answers `IDEMPOTENCY_CONFLICT` without rewriting anything, and a duplicate
+pinned `(entry_id, version)` or an empty source list refuses before any row is written.
+
+`resume_ingest` re-reads the receipt its manifest names instead of inferring success from the run
+state, so a deleted or non-committed receipt refuses while the journal still reads `declared`. Both
+`ingest_status` and `resume_ingest` answer `NotFound` for a run id this caller never journaled.
+In this slice a run and its chunks are journaled `declared` only: no provider is called, no
+production state exists beyond `declared`, and `IngestStatus.report` is always `None`.
+
+Chunking is a pure function of the pinned bytes under `utf8-lines-v1`: a chunk ends at the first
+newline inside the 4096-byte window with the newline kept, and a longer line is cut at the last
+code-point boundary at or before the bound. Spans are contiguous half-open ranges with no gap or
+overlap, each carries its own BLAKE3 digest, and `chunk_id` is `chunk_` plus the JCS SHA-256 of the
+document, version, ordinal, span, digest and chunk version — so reseeding the same source under a
+second run reproduces the same chunk identities.
+
 ## Non-goals
 
 - The served surface and its many-Mind routing; the wire contract is unchanged — no operation is
@@ -203,11 +242,18 @@ host that needs it embeds the adapter or the served surface directly.
   changes — nothing has committed, so the retry class holds.
 - A candidate with no row defaults to revision 1; `review_candidate` answers its own `NotFound` for
   a candidate that never existed.
+- An ingest run is journaled only from a committed gate receipt that names every source at its
+  declared version; `resume_ingest` re-reads that receipt and never infers success from the journal.
+- A run and its chunks stay `declared` in this slice: no provider call, no fabricated report, and a
+  resumed run rewrites nothing.
 
 ## Where it lives
 
 - `crates/mindcore-runtime/src/mind.rs` — the handle, its operations and the `review` fold.
 - `crates/mindcore-runtime/src/journal.rs` — `journal_dir`, the crate's one journal publisher.
+- `crates/mindcore-runtime/src/ingest.rs` — source import/read and the run/status/resume surface.
+- `crates/mindcore-consumer-tests/tests/source_ingest.rs` — the same journey from outside the
+  library, over the public API only: `cargo test --locked -p mindcore-consumer-tests --test source_ingest`.
 - `crates/mindcore-runtime/examples/mind_facade.rs` — the documented end-to-end example:
 
   `cargo run --locked -p mindcore-runtime --example mind_facade`.
@@ -224,5 +270,7 @@ host that needs it embeds the adapter or the served surface directly.
   paragraphs in the same change; changing what `open` caches or refuses updates § `The handle`.
 - Changing `deliberate` subject handling or `cognition_read` derivation updates their own
   sections in the same change.
+- Changing source import, the run/status/resume surface or the chunk scheme updates § `Source
+  import and production runs`, the operations table rows and the consumer journey in the same change.
 - Moving a listed path or command updates `Where it lives` in the same change; weakening or
   strengthening any invariant updates `Invariants` in the same change.

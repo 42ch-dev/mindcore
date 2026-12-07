@@ -1,0 +1,18 @@
+[package]
+name = "mindcore-consumer-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "External consumer journeys over the public mindcore-runtime API"
+publish = false
+
+[dev-dependencies]
+# The whole point of this crate: a host links `mindcore-runtime` and nothing beneath it.
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-alpha.1" }
+serde_json.workspace = true
+# The public result type every facade call answers with, as the README's host setup declares it.
+spoke-operations.workspace = true
+tempfile = "3.27.0"
+tokio.workspace = true

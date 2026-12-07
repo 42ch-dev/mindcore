@@ -58,10 +58,10 @@ and writes the same SQLite store through `mindcore-sqlite`.
 
 ## Crates
 
-Nine crates, one repository. Six are public: they are the supported API, published to crates.io in
-dependency order under the SemVer policy below. Three are private: `publish = false`, so `cargo
-publish` refuses them and they are built from a checkout — this repository's delivery surfaces, not
-a supported public API. A `crates.io` row takes a plain `"0.1"` requirement; a `git` row means
+Ten crates, one repository. Six are public: they are the supported API, published to crates.io in
+dependency order under the SemVer policy below. Four are private: `publish = false`, so `cargo
+publish` refuses them and they are built from a checkout — this repository's delivery surfaces and
+its own test crate, not a supported public API. A `crates.io` row takes a plain `"0.1"` requirement; a `git` row means
 `{ git = "https://github.com/42ch-dev/mindcore" }` — the family at one revision, so no host holds
 two copies of the same types.
 
@@ -76,6 +76,7 @@ two copies of the same types.
 | `mindcore-daemon` | private | none outside this workspace | git, `publish = false`; the `mindcore-daemon` binary |
 | `mindcore-binding` | private | none outside this workspace | git, `publish = false`; the addon `bindings/node` loads |
 | `mindcore-reference` | private | none outside this workspace | git, `publish = false`; optional host-side rendering and probe |
+| `mindcore-consumer-tests` | private | none outside this workspace | git, `publish = false`; the external consumer journeys over `mindcore-runtime` |
 
 `mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` have their crates.io names claimed by
 minimal `0.0.0` placeholder packages. A placeholder reserves a name; it is not a supported
@@ -173,6 +174,40 @@ cargo run --locked -p mindcore-sqlite --example iteration_01
 ```
 
 The record model, revision rules and provenance are in [docs/concepts.md](docs/concepts.md).
+
+## Source import and production runs
+
+The same handle admits a corpus of source documents and journals a production run over them.
+
+`import_documents` sends each source through the existing document gate: the batch is validated
+and declared before the gate's one decision point, so an invalid batch publishes no document, and
+a replay of the same identity and bytes resolves from the same receipt. Each admitted document
+answers the pinned `(entry_id, version, commit, digest)` it committed under, and `read_document`
+returns that version's exact UTF-8 bytes — the stored form is a canonical source envelope, so
+plain text, CRLF, fence text and non-ASCII come back unchanged.
+
+`start_ingest` journals a run only after the gate receipt the import named is re-read and every
+source is confirmed committed at its declared version, read back and digest-checked. The manifest
+it fixes — intent, subject, methodology version, extractor and reviewer binding descriptors,
+settlement policy, concurrency bound, chunk version and the per-source ids, versions and digests —
+is never rewritten: the same run id and manifest answer the journaled run, and a different manifest
+refuses with `IDEMPOTENCY_CONFLICT` without changing it. `ingest_status` and `resume_ingest` read
+one caller's run back with its chunks in ordinal order; `resume_ingest` re-reads the receipt instead
+of inferring success from the journal, and writes nothing. In this slice a run stays `declared`: no
+model is called and no production report exists.
+
+Chunks are deterministic and lossless. `utf8-lines-v1` ends a chunk at the first newline inside the
+4096-byte window (the newline stays in the chunk) and cuts a longer line at the last code-point
+boundary at or before the bound, hashing each span with BLAKE3; the ordered chunk bytes rebuild the
+exact stored source with no gap or overlap, and each `chunk_id` derives from the document, version,
+ordinal, span and digest.
+
+The journey is asserted from outside the library by a crate that depends on `mindcore-runtime` and
+nothing beneath it:
+
+```sh
+cargo test --locked -p mindcore-consumer-tests --test source_ingest
+```
 
 ## Serving a peer
 
