@@ -43,7 +43,9 @@ the file without taking it is outside this promise. There is no other compatibil
 
 Classification precedence is dirty, unknown/newer, checksum mismatch, gap. `MindStore::open` returns
 `StoreError::Schema(SchemaRefusal { kind, applied, embedded, version })` for every refusal, and
-`StoreError::Sqlx` for a connection or storage failure. `SchemaRefusalKind::as_str` is the stable
+`StoreError::Sqlx` for a connection or storage failure. `UnrecognizedSchema` carries an empty
+`applied` set and `version: None`, because no migration table was read; every other kind carries the
+observed applied versions and the first offending one. `SchemaRefusalKind::as_str` is the stable
 name: `schema_newer`, `schema_divergent`, `schema_unrecognized`, `schema_dirty`. A host that
 surfaces the addon's refusal envelope uses `SchemaRefusal::into_spoke_reject`: code
 `INVALID_STATUS`, message `"the database schema is not compatible with this build"`, and details
@@ -103,7 +105,7 @@ A schema refusal is never recovered in place, and recreating the database is nev
 | --- | --- | --- |
 | `NewerSchema` | an applied version this build does not embed | keep it; a build that embeds every applied version opens it |
 | `DivergentSchema`, changed checksum | an applied version whose file differs from the recorded checksum | keep it; only a build whose embedded file for that version has exactly the recorded checksum opens it — the build that applied those bytes, not an arbitrary older or newer one |
-| `DivergentSchema`, gap | a recorded version missing before a later applied version | keep it; no build opens it by switching versions: the missing version has no recorded checksum to match, so every build that expects it refuses the gap, the producing build included. Recover from a known-good copy or a build repaired for that history |
+| `DivergentSchema`, gap | a recorded version missing before a later applied version | keep it; every build whose embedded set expects the missing version refuses it, the build that recorded the later ones included. A build whose embedded set is exactly the observed applied versions, with matching checksums — a repaired build — accepts it; so does a known-good copy |
 | `UnrecognizedSchema` | user tables and no migration table — not a file this product wrote | keep it; only a build that knows that schema can open it |
 | `DirtySchema` | a recorded unfinished migration | keep it; recover from a known-good copy or a diagnosed repair |
 
@@ -112,11 +114,11 @@ To keep a refused store — or to copy any store — preserve the database toget
 the main file can miss committed rows.
 
 No build switch is a general recovery. A different build opens a refused store only when its embedded
-set matches the applied rows — it embeds every applied version, and for each of them its file's
+set accepts the applied rows: it embeds every applied version, and for each of them its file's
 checksum equals the recorded checksum. That covers the `NewerSchema` case (a build embedding the extra
-version) and a changed checksum (the build that applied exactly those bytes). A gap is resolved by no
-build, because there is no recorded checksum for the missing version to match, and a downgrade
-resolves none of these.
+version), a changed checksum (the build that applied exactly those bytes), and a gap only when the
+build's embedded set is exactly the observed applied versions with their checksums — a repaired build,
+not a downgrade, because every build that still expects the missing version refuses it.
 
 A busy, locked, unreadable or permission-denied database is retried after the cause is fixed; it is
 not a migration mismatch.

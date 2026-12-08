@@ -509,11 +509,14 @@ pub(crate) fn open_reason(reject: &SpokeReject) -> String {
             })
             .unwrap_or_default()
     };
+    let version = match details.get("version").and_then(|value| value.as_i64()) {
+        Some(version) => format!("version {version}"),
+        None => "version none".to_string(),
+    };
     format!(
-        "{}: {} ({kind}, version {:?}, applied {:?}, embedded {:?})",
+        "{}: {} ({kind}, {version}, applied {:?}, embedded {:?})",
         reject.code,
         reject.message,
-        details.get("version").and_then(|value| value.as_i64()),
         versions("applied"),
         versions("embedded"),
     )
@@ -1789,6 +1792,44 @@ mod tests {
                 .is_some(),
             "the face is served"
         );
+    }
+
+    /// The operator-facing reason names the facts, never Rust's `Some`/`None` wrappers.
+    #[test]
+    fn a_schema_refusal_reason_prints_its_version_without_debug_wrappers() {
+        let reject = SpokeReject {
+            code: SpokeRejectCode::InvalidStatus,
+            message: "the database schema is not compatible with this build".to_string(),
+            details: serde_json::json!({
+                "kind": "schema_unrecognized",
+                "applied": [],
+                "embedded": [1, 2],
+                "version": null,
+            })
+            .as_object()
+            .cloned(),
+        };
+        let reason = super::open_reason(&reject);
+        assert!(reason.contains("version none"), "{reason}");
+        assert!(
+            !reason.contains("Some(") && !reason.contains("None"),
+            "no Debug wrapper reaches the operator: {reason}"
+        );
+
+        let newer = SpokeReject {
+            code: SpokeRejectCode::InvalidStatus,
+            message: "the database schema is not compatible with this build".to_string(),
+            details: serde_json::json!({
+                "kind": "schema_newer",
+                "applied": [1, 2, 9999],
+                "embedded": [1, 2],
+                "version": 9999,
+            })
+            .as_object()
+            .cloned(),
+        };
+        let reason = super::open_reason(&newer);
+        assert!(reason.contains("version 9999"), "{reason}");
     }
 
     /// The fixture's store root outlives the served surface: the served pool attaches the database's
