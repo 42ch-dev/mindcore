@@ -1314,7 +1314,12 @@ pub async fn documents_with_request_digest(
 /// [`documents_with_request_digest`] over a declaration already computed by
 /// [`declare_document_batch`]: the same gate and the same receipt, with the items encoded and
 /// hashed once.
-pub async fn documents_with_declared_batch(
+///
+/// Crate-private on purpose: it accepts the items and their declaration as separate arguments, so
+/// a caller outside this crate could pair a declaration with items it did not describe. External
+/// callers take [`documents_with_request_digest`], which derives the declaration from the items it
+/// runs.
+pub(crate) async fn documents_with_declared_batch(
     port: &crate::entry::split::SplitKnowledgePort,
     scope: &Scope,
     identity: &BatchIdentity,
@@ -1839,22 +1844,7 @@ pub async fn documents_fallback(
             });
             continue;
         }
-        let wire = match wire_put_entry(item, &declared.request_id, dependencies) {
-            SpokeResult::Ok(wire) => wire,
-            SpokeResult::Reject(reject) => {
-                incomplete.push(RefusedItem {
-                    position,
-                    item_id: item.item_id.clone(),
-                    code: Some(reject.code.as_str().to_owned()),
-                    reason: reject.message,
-                    retry: Retry::Alone,
-                });
-                continue;
-            }
-        };
-        let answered = match split
-            .put_scoped_knowledge_entry(scope, wire, item.base)
-            .await
+        let answered = match document(split, scope, item, &declared.request_id, dependencies).await
         {
             SpokeResult::Ok(answered) => answered,
             SpokeResult::Reject(reject) => {
