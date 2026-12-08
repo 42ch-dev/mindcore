@@ -5792,6 +5792,91 @@ async fn adopt_refuses_another_source_or_destination_before_any_read() {
     );
 }
 
+/// Every row of `collection` as `(entry_id, revision)`, so a refused call can be shown to have read
+/// and written nothing.
+async fn collection_rows(store: &MindStore, collection: &str) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT entry_id, revision FROM knowledge_entries WHERE collection = ? ORDER BY entry_id",
+    )
+    .bind(collection)
+    .fetch_all(&store.pool())
+    .await
+    .expect("read the collection")
+}
+
+#[tokio::test]
+async fn a_revoked_knowledge_grant_refuses_before_the_source_revision_is_read() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let destination =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let source_before = collection_rows(&fixture.store, SOURCE_COLLECTION).await;
+    let destination_before = collection_rows(&fixture.store, &destination).await;
+
+    // The owner's one grant covers knowledge_read/write until it is revoked through the handle.
+    let listed = value_of(&ok(handle.list_grants(&grants_list(&fixture.mind)).await));
+    let grant_id = listed["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .find(|grant| grant["principal_id"] == OWNER)
+        .and_then(|grant| grant["grant_id"].as_str())
+        .expect("the owner's grant")
+        .to_owned();
+    let revoked = value_of(&ok(handle
+        .revoke_grant(&grant_revoke(&fixture.mind, &grant_id, 1, "g-revoke"))
+        .await));
+    assert_eq!(revoked["result"]["revoked"], true);
+
+    // A request naming the bound source and destination with no revision is refused exactly as one
+    // with a live revision: the grant is decided before the request is interpreted.
+    let mut zero = adopt_request("ke_shared", 0);
+    zero.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    let mut positive = adopt_request("ke_shared", 1);
+    positive.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    let refused_zero = reject_of(handle.adopt(&zero).await);
+    let refused_positive = reject_of(handle.adopt(&positive).await);
+    assert_eq!(refused_positive.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(
+        refused_zero, refused_positive,
+        "a revoked caller must not read its answer from the revision it sent"
+    );
+    assert!(refused_zero.details.is_none(), "{refused_zero:?}");
+
+    assert_eq!(
+        collection_rows(&fixture.store, SOURCE_COLLECTION).await,
+        source_before,
+        "a refused adoption reads no source row"
+    );
+    assert_eq!(
+        collection_rows(&fixture.store, &destination).await,
+        destination_before,
+        "a refused adoption writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn an_admitted_caller_still_learns_a_zero_source_revision_is_invalid() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let source_before = collection_rows(&fixture.store, SOURCE_COLLECTION).await;
+
+    let mut zero = adopt_request("ke_shared", 0);
+    zero.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    let refused = reject_of(handle.adopt(&zero).await);
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InvalidInput,
+        "an admitted caller's bad revision is still reported as its own input error"
+    );
+    assert!(refused.details.is_none(), "{refused:?}");
+    assert_eq!(
+        collection_rows(&fixture.store, SOURCE_COLLECTION).await,
+        source_before,
+        "an invalid revision reads no source row"
+    );
+}
+
 #[tokio::test]
 async fn adopt_resolves_a_retired_source_to_its_live_terminal() {
     let fixture = knowledge_fixture().await;

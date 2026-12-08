@@ -129,6 +129,9 @@ then runs the one transaction that admits the caller, resolves the registered de
 the retirement chain to its live terminal, applies the create-only occupancy rules and writes the
 anchored copy. Source identity, the anchor triple and the repeat answer (`already_present`) are the
 port's own. A retired source copies from its terminal under that terminal's id and revision.
+A zero `source_revision` is refused as `INVALID_INPUT` only after that transaction's live grant
+check, so a handle whose grant was revoked answers the one fixed `NOT_AUTHORIZED` for a bad
+revision exactly as for a good one, before any source or destination row is read.
 
 `write_document` is the same gate an import reaches, for one source instead of a batch. The source
 becomes one `DocumentItem` by the same constructor the import uses — the reserved `spec.` label is
