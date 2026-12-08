@@ -2755,11 +2755,6 @@ fn restore_source(entry_id: &str, document: &str) -> SpokeResult<String> {
     let Some((encoded, tail)) = rest.split_once("\n~~~\n") else {
         return corrupt_envelope();
     };
-    // Version 1 wrote the fence and nothing after it; version 2 appends the prose section, whose
-    // bytes are never read back.
-    if version == "1" && !tail.is_empty() {
-        return corrupt_envelope();
-    }
     let Ok(parsed) = length.parse::<usize>() else {
         return corrupt_envelope();
     };
@@ -2772,6 +2767,17 @@ fn restore_source(entry_id: &str, document: &str) -> SpokeResult<String> {
         return corrupt_envelope();
     };
     if bytes.len() != parsed {
+        return corrupt_envelope();
+    }
+    // The reader accepts exactly what the deterministic writer emits. Version 1 ends at its
+    // fence. Version 2's tail is the fixed section heading over the projection of these same
+    // bytes, so any other tail — an appended section, a rewritten projection, trailing text — is
+    // not that envelope, even though the fenced bytes would still decode.
+    if version == "1" {
+        if !tail.is_empty() {
+            return corrupt_envelope();
+        }
+    } else if tail != format!("\n{ENVELOPE_SECTION}\n\n{}", envelope_prose(&bytes)) {
         return corrupt_envelope();
     }
     match String::from_utf8(bytes) {
@@ -3333,6 +3339,41 @@ mod envelope_tests {
             1,
             "the envelope owns exactly one section"
         );
+    }
+
+    /// The reader accepts exactly what the deterministic writer emits: a version-2 tail that is
+    /// not the projection of the fenced bytes is the one fixed refusal, though the fence still
+    /// decodes.
+    #[test]
+    fn a_version_two_tail_must_be_the_writers_own_projection() {
+        let source = "Page one
+Page two
+";
+        let envelope = source_envelope_versioned(ENVELOPE_VERSION, "spec.notes", source.as_bytes());
+        assert_eq!(restored("spec.notes", &envelope), source);
+
+        for (label, altered) in [
+            ("appended text", format!("{envelope}smuggled\n")),
+            (
+                "a rewritten projection",
+                envelope.replace("Page one", "Other one"),
+            ),
+            (
+                "a dropped projection",
+                envelope.replace(&format!("\n{ENVELOPE_SECTION}\n\n{source}"), "\n"),
+            ),
+        ] {
+            assert!(
+                altered != envelope,
+                "{label}: the fixture changed the envelope"
+            );
+            match restore_source("spec.notes", &altered) {
+                SpokeResult::Reject(reject) => {
+                    assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{label}")
+                }
+                SpokeResult::Ok(_) => panic!("{label} is not the writer's envelope"),
+            }
+        }
     }
 
     /// Version 1 wrote the fence and nothing after it. A document stored by that build still

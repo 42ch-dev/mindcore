@@ -5176,15 +5176,18 @@ fn internal_error_string<T>(error: &sqlx::Error) -> SpokeResult<T> {
 /// One bounded keyset page of `collection`'s live non-document rows under `query.scope`, plus the
 /// snapshot digest the next cursor carries.
 ///
-/// The walk is one read transaction. It streams the collection's whole `(entry_id, revision)`
-/// sequence in `entry_id ASC` order — the same live/non-`spec` predicate `knowledge_list` uses —
-/// and only rows the caller's admitted disclosure set covers feed the BLAKE3 digest, so two pages
-/// agree on the collection only when they read the same admitted rows; the covering grant
-/// revisions and the predicate digest join that state. The rows a page returns are the first
-/// `limit` admitted ids after the cursor, kept as decoded entries, so the walk retains the limit
-/// and not the collection. List and page therefore enumerate one set: an entry withheld from the
-/// caller — another principal's `owner-private` row, any row with a disclosure other than
-/// `owner-private`, or a row outside the scope's own refinements — is absent from both.
+/// The walk is one read transaction. It scans the collection's whole live non-`spec` sequence in
+/// `entry_id ASC` order — the same predicate `knowledge_list` uses — and decodes each row's
+/// payload to apply the caller's admitted disclosure set, because the disclosure record lives only
+/// in that payload. Only admitted rows feed the BLAKE3 digest, so two pages agree on the collection
+/// only when they read the same admitted rows; the covering grant revisions and the predicate
+/// digest join that state. The rows a page returns are the first `limit` admitted ids after the
+/// cursor, kept as decoded entries. The cost is therefore a whole-collection snapshot scan and one
+/// payload decode per live row on every page — the design price of a digest that covers the whole
+/// admitted set with no second visibility rule — while retained memory follows the limit. List and
+/// page enumerate one set: an entry withheld from the caller — another principal's `owner-private`
+/// row, any row with a disclosure other than `owner-private`, or a row outside the scope's own
+/// refinements — is absent from both.
 ///
 /// A cursor whose binding or snapshot digest differs answers `CursorInvalid`: it never restarts
 /// at the beginning and never skips to the next row of a changed collection.
@@ -5225,9 +5228,9 @@ pub async fn knowledge_entry_page(
     hasher.update(predicate.as_bytes());
     hasher.update(&[0]);
     // The cursor's row, then the admitted entries of the page that follows it. Both are decided in
-    // the one streaming pass: the whole admitted sequence feeds the digest, but only the page's
-    // entries are retained, so a page over a 513+ collection costs the limit and not the
-    // collection.
+    // the one streaming pass: every live non-document row is decoded for admission and the admitted
+    // sequence feeds the digest, while only the page's entries are retained. A page is thus an
+    // O(collection) snapshot scan; its retained memory is the limit.
     let mut after_seen = after.is_none();
     let mut has_more = false;
     let mut last_id: Option<String> = None;

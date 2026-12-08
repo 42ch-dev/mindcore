@@ -396,11 +396,13 @@ impl Mind {
     /// Adopt one shared knowledge entry into this Mind through the existing adoption port.
     ///
     /// Composition over [`crate::adoption::AdoptionService`], not a second copy path: the call's
-    /// request must name the handle's configured route as its source and this Mind as its
-    /// destination, and the service then runs the one immediate-write transaction that covers the
-    /// grant check, destination resolution, retirement-chain resolution, destination read and
-    /// create-only write. Source identity, the adoption anchor, the retirement terminal and the
-    /// occupancy rules are the port's own; nothing here re-derives them.
+    /// request's `source_scope_id` is compared for equality with the handle's configured route and
+    /// its `destination_scope_id` with this Mind; a mismatch is the fixed `NOT_AUTHORIZED` below
+    /// and the request is never rewritten. The service then runs the one immediate-write
+    /// transaction that covers the grant check, destination resolution, retirement-chain
+    /// resolution, destination read and create-only write. Source identity, the adoption anchor,
+    /// the retirement terminal and the occupancy rules are the port's own; nothing here re-derives
+    /// them.
     ///
     /// A handle without the authenticated composition or without a bound route answers the one
     /// fixed `NOT_AUTHORIZED`. A request naming another source or another destination is answered
