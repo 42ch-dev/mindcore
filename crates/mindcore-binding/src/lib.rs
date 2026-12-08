@@ -1449,15 +1449,25 @@ fn take_injected_sync_failure(parent: &Path) -> bool {
     }
 }
 
-/// A test seam: the next `Mind::open` fails, and every attempt is counted. A post-commit open
-/// failure is the one window no facade path can enter from a test — the registry row is already
-/// durable by the time the handle is read back.
+/// A test seam: the next `Mind::open` of one named Mind fails. Keying the injection to the
+/// identity keeps parallel tests from consuming each other's failure: a create that names its
+/// Mind only fails its own read-back. A post-commit open failure is the one window no facade path
+/// can enter from a test — the registry row is already durable by the time the handle is read
+/// back.
 #[cfg(test)]
-static OPEN_FAILURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OPEN_FAILURE: std::sync::Mutex<Option<MindId>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
-fn take_injected_open_failure(_mind_id: &MindId) -> bool {
-    OPEN_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst)
+fn take_injected_open_failure(mind_id: &MindId) -> bool {
+    let mut pending = OPEN_FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pending.as_ref().is_some_and(|target| target == mind_id) {
+        *pending = None;
+        true
+    } else {
+        false
+    }
 }
 
 /// A test seam: the next create of this exact level lands as another process's. `true` plants a
@@ -1883,10 +1893,23 @@ mod tests {
                 journal_root: None,
                 authenticated: None,
             };
-            OPEN_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
-            let answered = client_create_mind(&client, None).await;
+            let target = MindId::new("mind_open_failure");
+            *OPEN_FAILURE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(target.clone());
+            let answered = client_create_mind(
+                &client,
+                Some(CreateMindOptions {
+                    id: Some(target.as_str().to_owned()),
+                    display_name: None,
+                }),
+            )
+            .await;
             assert!(
-                !OPEN_FAILURE.load(std::sync::atomic::Ordering::SeqCst),
+                OPEN_FAILURE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_none(),
                 "the seam fired: the failure is the post-commit read-back"
             );
             let listed = match mindcore_runtime::minds::list(&client.store, &client.caller).await {

@@ -322,15 +322,15 @@ impl Mind {
             family: Family::Documents,
             correction_round: import.correction_round,
         };
-        // The batch is validated, encoded and hashed once here, and the gate reuses this
-        // declaration instead of re-encoding the items. The recorded-digest probe always runs;
-        // only the legacy re-encoding is conditional. A declaration recorded before this build
-        // wrote version 2 binds the version 1 envelope, and its digest covers those bytes: when
-        // the identity is already bound and the current encoding does not reproduce its digest,
-        // re-encode the same sources in the legacy envelope and replay only if that encoding is
-        // exactly the recorded digest. Unchanged bytes then reach the retained receipt, while
-        // changed bytes still conflict instead of redefining the identity.
-        let mut declared = match batch::declare_document_batch(&scope, &identity, &items, None) {
+        // The current encoding is declared once here so its digest can be compared with the
+        // recorded one. The recorded-digest probe always runs; only the legacy re-encoding is
+        // conditional. A declaration recorded before this build wrote version 2 binds the version
+        // 1 envelope, and its digest covers those bytes: when the identity is already bound and
+        // the current encoding does not reproduce its digest, re-encode the same sources in the
+        // legacy envelope and replay only if that encoding is exactly the recorded digest.
+        // Unchanged bytes then reach the retained receipt, while changed bytes still conflict
+        // instead of redefining the identity.
+        let declared = match batch::declare_document_batch(&scope, &identity, &items, None) {
             SpokeResult::Ok(declared) => declared,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -351,14 +351,14 @@ impl Mind {
                     };
                 if legacy_declared.request_digest() == recorded.as_str() {
                     items = legacy;
-                    declared = legacy_declared;
                 }
             }
         }
-        // The batch binds the request digest itself, so the payload the gate hashed once is the
-        // digest the result names. Nothing re-encodes the document items here.
-        let (receipt, request_digest) = match batch::documents_with_declared_batch(
-            split, &scope, &identity, &items, None, declared,
+        // The chosen encoding runs through the facade that derives its declaration from these
+        // items, so the gate always binds a declaration the items actually describe. The returned
+        // digest is the operation digest the receipt was written under.
+        let (receipt, request_digest) = match batch::documents_with_request_digest(
+            split, &scope, &identity, &items, None,
         )
         .await
         {
