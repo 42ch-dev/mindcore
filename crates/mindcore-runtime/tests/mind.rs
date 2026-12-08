@@ -5650,6 +5650,17 @@ struct KnowledgeFixture {
 }
 
 async fn knowledge_fixture() -> KnowledgeFixture {
+    knowledge_fixture_activated(true).await
+}
+
+/// The same fixture with the tenant's document gate left unseeded: a test that publishes a
+/// canonical document into the store itself writes its own disclosure row, which the activated
+/// tenant's reserved-prefix rule does not admit.
+async fn knowledge_search_fixture() -> KnowledgeFixture {
+    knowledge_fixture_activated(false).await
+}
+
+async fn knowledge_fixture_activated(activated: bool) -> KnowledgeFixture {
     let dir = TempDir::new().expect("temporary root");
     let authorities = Arc::new(ok(mindcore_runtime::TenantAuthorities::open(
         dir.path().join("authority"),
@@ -5659,7 +5670,9 @@ async fn knowledge_fixture() -> KnowledgeFixture {
         &authorities,
     )));
     let authority = ok(authorities.for_tenant(TENANT).await);
-    ok(mindcore_spoke::entry::activation::activate(&authority.pool).await);
+    if activated {
+        ok(mindcore_spoke::entry::activation::activate(&authority.pool).await);
+    }
     ok(repos.for_tenant(TENANT).await);
     let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
         .await
@@ -5998,6 +6011,243 @@ async fn write_document_refuses_a_handle_without_the_authenticated_composition()
     );
     assert_eq!(
         reject_code(handle.adopt(&adopt_request("ke_shared", 1)).await),
+        SpokeRejectCode::NotAuthorized
+    );
+}
+
+// ---- Admitted search and keyset pagination through the facade ----
+
+fn limit(value: u32) -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(value).expect("a positive page limit")
+}
+
+/// `rows` live non-document entries in the Mind's own collection, written in one transaction so
+/// the fixture costs one commit rather than one per row.
+async fn seed_mind_rows(fixture: &KnowledgeFixture, rows: u32) -> String {
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let mut tx = fixture.store.pool().begin().await.expect("begin the seed");
+    for index in 0..rows {
+        ok(mindcore_sqlite::write_entry(
+            &mut tx,
+            &collection,
+            entry(&format!("ke_{index:04}"), "page row"),
+            None,
+        )
+        .await);
+    }
+    tx.commit().await.expect("commit the seed");
+    collection
+}
+
+/// Every live non-document row id of `collection`, in the order the store lists them.
+async fn listed_ids(store: &MindStore, collection: &str) -> Vec<String> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT entry_id FROM knowledge_entries \
+         WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+           AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
+         ORDER BY entry_id",
+    )
+    .bind(collection)
+    .fetch_all(&store.pool())
+    .await
+    .expect("list the collection");
+    rows
+}
+
+/// S04-AC3 through the public handle: a 513+ row collection is navigated exactly once in
+/// `entry_id` order, while `knowledge_list` keeps its bounded refusal.
+#[tokio::test]
+async fn knowledge_list_page_walks_a_513_row_mind_exactly_once() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 513).await;
+    let handle = fixture.handle().await;
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = ok(handle
+            .knowledge_list_page(limit(200), cursor.as_deref())
+            .await);
+        seen.extend(page.entries.iter().map(|entry| entry.entry_id.clone()));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(
+        seen,
+        listed_ids(&fixture.store, &collection).await,
+        "every row exactly once, in the list's own order"
+    );
+    assert!(seen.len() >= 513, "the collection is past the list bound");
+    assert_eq!(
+        reject_code(handle.knowledge_list().await),
+        SpokeRejectCode::InternalError,
+        "the bounded list keeps its refusal"
+    );
+}
+
+/// S04-AC4 through the public handle: another Mind's page and a moved snapshot both refuse the
+/// cursor, and a limit past the bound is the caller's own input error.
+#[tokio::test]
+async fn knowledge_list_page_refuses_a_foreign_or_stale_cursor() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 6).await;
+    let handle = fixture.handle().await;
+    let first = ok(handle.knowledge_list_page(limit(2), None).await);
+    let cursor = first.next_cursor.clone().expect("the read continues");
+
+    // The owner's second Mind: another space and another collection.
+    let second = ok(minds::create(&fixture.store, &request(OWNER)).await);
+    let elsewhere = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        second.id.as_str(),
+        &fixture.repos,
+    )
+    .await);
+    assert_eq!(
+        reject_code(elsewhere.knowledge_list_page(limit(2), Some(&cursor)).await),
+        SpokeRejectCode::CursorInvalid,
+        "a cursor is bound to the Mind that minted it"
+    );
+
+    assert_eq!(
+        reject_code(handle.knowledge_list_page(limit(513), None).await),
+        SpokeRejectCode::InvalidInput,
+        "a page is at most 512 rows"
+    );
+
+    // One row arrives between the pages.
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let mut tx = fixture
+        .store
+        .pool()
+        .begin()
+        .await
+        .expect("begin the insert");
+    ok(mindcore_sqlite::write_entry(
+        &mut tx,
+        &collection,
+        entry("ke_late", "a row that arrives between pages"),
+        None,
+    )
+    .await);
+    tx.commit().await.expect("commit the insert");
+    assert_eq!(
+        reject_code(handle.knowledge_list_page(limit(2), Some(&cursor)).await),
+        SpokeRejectCode::CursorInvalid,
+        "a changed snapshot refuses the cursor instead of restarting or skipping"
+    );
+}
+
+/// S04-AC2: search ranks only the documents this caller is admitted to. The admitted set is the
+/// live one every other read uses, so withholding a document's disclosure record drops it from
+/// the answer and revoking the grant refuses the read outright.
+#[tokio::test]
+async fn search_ranks_only_the_admitted_documents_and_refuses_a_revoked_grant() {
+    use mindcore_runtime::DocumentRef;
+    use mindcore_spi::knowledge::{DocumentStore, StageRequest};
+
+    let fixture = knowledge_search_fixture().await;
+    let handle = fixture.handle().await;
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+
+    // One canonical document published to the tenant's store with its disclosure record, then
+    // projected: the state `Mind::search` ranks.
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
+    let document = DocumentRef {
+        collection: collection.clone(),
+        entry_id: "spec.notes".to_owned(),
+    };
+    let attempt = documents.begin_attempt().await.expect("an attempt");
+    let staged = documents
+        .stage(StageRequest {
+            document: &document,
+            path: "docs/spec.notes.md",
+            bytes: b"---\ncanonical_path: docs/spec.notes.md\nsummary: alpha notes\n---\n\n\
+                     # Notes\n\n## body {#body kind=text}\n\nalpha bark under snow.\n",
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("a staged document");
+    documents
+        .publish(&attempt, &staged)
+        .await
+        .expect("a published head");
+    let mut tx = fixture.store.pool().begin().await.expect("begin");
+    let mut disclosure = entry("spec.notes", "docs/spec.notes.md");
+    disclosure.entry_type = "spec".to_owned();
+    disclosure.revision = None;
+    disclosure.source_anchor = None;
+    ok(mindcore_sqlite::write_entry(&mut tx, &collection, disclosure, None).await);
+    tx.commit().await.expect("commit the disclosure row");
+    ok(mindcore_spoke::entry::catchup::catch_up_collection(
+        &fixture.store.pool(),
+        documents.as_ref(),
+        &collection,
+    )
+    .await);
+
+    let hits = ok(handle.search("alpha", 10).await);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.notes"
+                && hit.handle.document.collection == collection),
+        "the admitted document ranks: {hits:?}"
+    );
+    assert!(
+        hits.iter()
+            .all(|hit| hit.handle.document.collection == collection),
+        "search never answers outside the Mind's registered collection"
+    );
+
+    assert_eq!(
+        reject_code(handle.search("alpha", 0).await),
+        SpokeRejectCode::InvalidInput,
+        "a search needs a positive limit"
+    );
+
+    // Withholding the document's disclosure record takes it out of the admitted set: the same
+    // search answers nothing rather than an error or a stale hit.
+    sqlx::query(
+        "UPDATE knowledge_entries SET revoked_at = '2026-01-01T00:00:00Z' \
+         WHERE collection = ? AND entry_id = 'spec.notes'",
+    )
+    .bind(&collection)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("withhold the document");
+    assert!(
+        ok(handle.search("alpha", 10).await).is_empty(),
+        "a withheld document is not admitted"
+    );
+
+    // Revoke the owner's one grant and re-read both knowledge paths.
+    let listed = value_of(&ok(handle.list_grants(&grants_list(&fixture.mind)).await));
+    let grant_id = listed["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .find(|grant| grant["principal_id"] == OWNER)
+        .and_then(|grant| grant["grant_id"].as_str())
+        .expect("the owner's grant")
+        .to_owned();
+    ok(handle
+        .revoke_grant(&grant_revoke(&fixture.mind, &grant_id, 1, "g-revoke"))
+        .await);
+
+    let refused = reject_of(handle.search("alpha", 10).await);
+    assert_eq!(refused.code, SpokeRejectCode::NotAuthorized);
+    assert!(refused.details.is_none(), "{refused:?}");
+    assert_eq!(
+        reject_code(handle.knowledge_list_page(limit(2), None).await),
         SpokeRejectCode::NotAuthorized
     );
 }

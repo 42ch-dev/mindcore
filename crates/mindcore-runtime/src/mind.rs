@@ -27,7 +27,7 @@ use mindcore_base::knowledge::{
     adoption_anchor_introduced, adoption_anchor_reserved, fact_put_needs_anchor,
     source_anchor_required,
 };
-use mindcore_spi::knowledge::DocumentRef;
+use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
     DeliberateOutcome, DeliberateRequest, MindWorkflows, SpiError, SpiMindWorkflows,
 };
@@ -38,8 +38,9 @@ use mindcore_spoke::{
 };
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::{
-    bind_caller, list_entries_in, principal_tenant, read_entry, read_entry_at_revision,
-    validate_admission_scope, write_entry, MindStore, RoutedKnowledgeStore, SqliteMemoryRepository,
+    bind_caller, knowledge_entry_page, list_entries_in, principal_tenant, read_entry,
+    read_entry_at_revision, validate_admission_scope, write_entry, KnowledgeEntryPage,
+    KnowledgePageQuery, MindStore, RoutedKnowledgeStore, SqliteMemoryRepository,
 };
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -1254,6 +1255,113 @@ impl Mind {
         let entries = list_entries_in(&mut transaction, &self.row.knowledge.collection).await;
         drop(transaction);
         entries
+    }
+
+    /// One keyset page of this Mind's live non-document knowledge rows, in `entry_id ASC` order:
+    /// `knowledge_read` admitted on one read transaction, then the store's page helper on it,
+    /// rolled back after the read.
+    ///
+    /// The page visits the same rows [`Self::knowledge_list`] lists, under the scope this handle
+    /// binds for every read. A cursor names the Mind, its collection, the caller and the predicate
+    /// it was issued under together with the collection's snapshot digest, so continuing another
+    /// Mind's or another caller's page, or continuing after the collection, the grants or the
+    /// predicate moved, answers `CURSOR_INVALID` — never a silent restart or skip. The bounded
+    /// list keeps its own 512-row contract and refusal; pagination is the separate path for a
+    /// collection past it.
+    pub async fn knowledge_list_page(
+        &self,
+        limit: std::num::NonZeroU32,
+        cursor: Option<&str>,
+    ) -> SpokeResult<KnowledgeEntryPage> {
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge list transaction could not begin: {error}"
+                ))
+            }
+        };
+        if let Err(error) = self
+            .adapter
+            .require_space_grants(
+                &mut transaction,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                &["knowledge_read"],
+            )
+            .await
+        {
+            drop(transaction);
+            return match error {
+                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                other => retryable_internal(format!("knowledge admission failed: {other}")),
+            };
+        }
+        let page = knowledge_entry_page(
+            &mut transaction,
+            &KnowledgePageQuery {
+                collection: &self.row.knowledge.collection,
+                principal_id: self.caller.as_str(),
+                space_id: self.row.id.as_str(),
+                scope: &scope,
+                limit: limit.get() as usize,
+                after: cursor,
+            },
+        )
+        .await;
+        drop(transaction);
+        page
+    }
+
+    /// Rank the documents this caller is currently admitted to and return the highest-scoring
+    /// sections.
+    ///
+    /// The handle resolves its registered collection and delegates to the served layered read's
+    /// own admitted search: discovery and every hit are re-authorized on live authority, the
+    /// candidate set is pinned before ranking and re-derived at the ranking boundary, and only
+    /// admitted sections are ranked. The facade adds no lexical or vector implementation. A
+    /// revoked grant, an unregistered Mind, a moved projection and a lagging document keep the
+    /// underlying read refusals.
+    pub async fn search(&self, query: &str, limit: usize) -> SpokeResult<Vec<SearchHit>> {
+        if limit == 0 {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                "search needs a positive limit",
+                "terminal",
+            );
+        }
+        let Some(port) = self.knowledge_port() else {
+            return not_authorized();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let layered = match port.layered_read(&scope).await {
+            SpokeResult::Ok(layered) => layered,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let collection = match layered.registered_collection().await {
+            Ok(collection) => collection,
+            Err(error) => return mindcore_spoke::layer_refusal(error, &scope.scope_id),
+        };
+        // The search discipline: adopt published heads and ensure every lagging document before
+        // anything ranks it.
+        if let SpokeResult::Reject(reject) = port.ensure(&scope, &collection).await {
+            return SpokeResult::Reject(reject);
+        }
+        match layered
+            .reader()
+            .search(Some(&layered.scope(&collection)), query, limit)
+            .await
+        {
+            Ok(hits) => SpokeResult::Ok(hits),
+            Err(error) => mindcore_spoke::layer_refusal(error, &collection),
+        }
     }
 
     /// The standard view of one primary-collection entry named by its opaque v1 id. The Mind is

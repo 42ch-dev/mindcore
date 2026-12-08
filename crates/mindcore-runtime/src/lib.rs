@@ -84,7 +84,7 @@ pub use mindcore_base::knowledge::KnowledgeScope;
 pub use mindcore_spoke::entry::activation;
 pub use mindcore_spoke::entry::TenantRepos;
 pub use mindcore_spoke::Cognition;
-pub use mindcore_sqlite::{MindStore, TenantAuthorities, TenantDb};
+pub use mindcore_sqlite::{KnowledgeEntryPage, MindStore, TenantAuthorities, TenantDb};
 pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
 pub use spoke_schemas::Principal;
 // The Memory lifecycle DTOs the facade methods take and answer with: a host that links only this
@@ -108,13 +108,15 @@ pub use spoke_schemas::{
 // receipt's typed state instead of decoding its JSON.
 pub use mindcore_spoke::entry::batch::{BatchReceipt, BatchState};
 pub use mindcore_spoke::entry::receipt::Receipt;
-// The adoption and document-write DTOs the two knowledge entry points take and answer with, so a
-// host that links only this crate names the existing SPOKE types instead of reaching beneath it.
+// The adoption, document-write, search and pagination DTOs the knowledge entry points take and
+// answer with, so a host that links only this crate names the existing types instead of reaching
+// beneath them.
 pub use spoke_schemas::{KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry};
 // The collaborator seam `IngestProviders` binds: a host that links only this crate implements
 // its extractor, reviewer and settlement policy without naming `mindcore-spi`.
 pub use mindcore_spi::{
-    PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
+    DocumentRef, PolicyDecision, PolicyHook, Reasoner, SearchHit, SectionHandle, SettlementDraft,
+    SpiError, StructuredReasonRequest,
 };
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 pub use tools::MindProviders;
