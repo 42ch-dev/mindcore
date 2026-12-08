@@ -20,6 +20,28 @@ pub mod sweep;
 
 pub use authority::TenantRepos;
 
+/// Run one synchronous Git job for `store` on the host's worker.
+///
+/// The job owns the ids it reads — a caller clones them into the closure — and it owns the store
+/// handle it runs on, so the worker mutates the repository while the awaiting task keeps its own.
+/// The answer is the job's own result; a worker that did not finish is the frozen retryable
+/// internal refusal, never a store error.
+pub(crate) async fn git_job<T: Send + 'static>(
+    store: &mindcore_knowledge::store::GitDocumentStore,
+    job: impl FnOnce(&mindcore_knowledge::store::GitDocumentStore) -> T + Send + 'static,
+) -> Result<T, spoke_operations::SpokeReject> {
+    let owned = store.clone();
+    match mindcore_spi::off_caller(store.services(), move || job(&owned)).await {
+        Ok(value) => Ok(value),
+        Err(mindcore_spi::SpiError::Settlement(reject)) => Err(reject),
+        Err(error) => Err(spoke_operations::SpokeReject {
+            code: spoke_operations::SpokeRejectCode::InternalError,
+            message: format!("the host blocking service failed: {error}"),
+            details: None,
+        }),
+    }
+}
+
 /// The host seams a test composes when it must observe where work runs.
 #[cfg(test)]
 pub(crate) mod host_fixture {
@@ -68,6 +90,115 @@ pub(crate) mod host_fixture {
                 }
             }))
         }
+    }
+
+    /// A worker whose jobs wait for the test: the submission is observable, and the job
+    /// finishes only when the test releases it.
+    #[derive(Clone)]
+    pub(crate) struct Gate {
+        started: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+        released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        starts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Gate {
+        /// Wait up to `timeout` for one submitted job to start.
+        pub(crate) fn wait_started(&self, timeout: Duration) -> bool {
+            self.started
+                .lock()
+                .expect("gate")
+                .recv_timeout(timeout)
+                .is_ok()
+        }
+
+        /// How many jobs the worker has started.
+        pub(crate) fn starts(&self) -> usize {
+            self.starts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Let every waiting job run.
+        pub(crate) fn release(&self) {
+            let (lock, wake) = &*self.released;
+            *lock.lock().expect("gate") = true;
+            wake.notify_all();
+        }
+    }
+
+    struct GatedWorker {
+        started: std::sync::mpsc::Sender<()>,
+        released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        starts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Blocking for GatedWorker {
+        fn call(
+            &self,
+            job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            let started = self.started.clone();
+            let released = Arc::clone(&self.released);
+            let starts = Arc::clone(&self.starts);
+            let (send, recv) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = started.send(());
+                {
+                    let (lock, wake) = &*released;
+                    let mut done = lock.lock().expect("gate");
+                    while !*done {
+                        done = wake.wait(done).expect("gate");
+                    }
+                }
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .map_err(BlockingJoin::new);
+                let _ = send.send(outcome);
+            });
+            BlockingOutcome::new(Box::pin(async move {
+                match recv.await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(BlockingJoin::new(Box::new(()))),
+                }
+            }))
+        }
+    }
+
+    /// A worker whose every job fails to finish: the seam's join failure.
+    struct FailingWorker;
+
+    impl Blocking for FailingWorker {
+        fn call(
+            &self,
+            _job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            BlockingOutcome::new(Box::pin(std::future::ready(Err(BlockingJoin::new(
+                Box::new(()),
+            )))))
+        }
+    }
+
+    /// The composed value whose every job answers a join failure.
+    pub(crate) fn failing() -> HostServices {
+        HostServices::new(Arc::new(NeverTimer), Arc::new(FailingWorker))
+    }
+
+    /// A composed value whose jobs hold until [`Gate::release`], and the gate itself.
+    pub(crate) fn gated() -> (HostServices, Gate) {
+        let (started, receiver) = std::sync::mpsc::channel();
+        let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker = GatedWorker {
+            started,
+            released: Arc::clone(&released),
+            starts: Arc::clone(&starts),
+        };
+        (
+            HostServices::new(Arc::new(NeverTimer), Arc::new(worker)),
+            Gate {
+                started: Arc::new(Mutex::new(receiver)),
+                released,
+                starts,
+            },
+        )
     }
 
     /// The composed value and the threads its jobs ran on, in submission order.

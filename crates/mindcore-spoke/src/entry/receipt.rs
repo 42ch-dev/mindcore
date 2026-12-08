@@ -160,13 +160,21 @@ pub(crate) async fn receipt_of(
     //    closing `attempt_seq` comparison.
     #[cfg(test)]
     gate::park_armed(&format!("receipt-batch:{}", scoped.key()));
-    let operation = ok!(decided_operation(store, scoped, legacy, &intent.collection));
-    let decided = ok!(document(store.has_batch(&operation)));
+    let operation = ok!(decided_operation(store, scoped, legacy, &intent.collection).await);
+    let decided = ok!(document_job(store, {
+        let operation = operation.clone();
+        move |store| store.has_batch(&operation)
+    })
+    .await);
 
     let live = match intent.attempt.as_deref() {
         Some(attempt) => {
             matches!(
-                ok!(document(store.attempt_state(attempt))),
+                ok!(document_job(store, {
+                    let attempt = attempt.to_owned();
+                    move |store| store.attempt_state(&attempt)
+                })
+                .await),
                 Some(AttemptState::Live)
             )
         }
@@ -182,7 +190,11 @@ pub(crate) async fn receipt_of(
 
     #[cfg(test)]
     gate::park_armed(&format!("receipt-settled:{}", operation.key()));
-    let settled = ok!(document(store.settled_outcome(&operation)));
+    let settled = ok!(document_job(store, {
+        let operation = operation.clone();
+        move |store| store.settled_outcome(&operation)
+    })
+    .await);
     #[cfg(test)]
     gate::park_armed(&format!("receipt-closing:{}", operation.key()));
 
@@ -377,7 +389,11 @@ async fn head_evidence(
         // publication whether or not any witness row survives. Reading the witness first would let
         // a failed witness read refuse the whole call before a head that proves the target by
         // itself is ever examined.
-        let Some(head) = ok!(document(store.head_attribution(&document_ref))) else {
+        let Some(head) = ok!(document_job(store, {
+            let document_ref = document_ref.clone();
+            move |store| store.head_attribution(&document_ref)
+        })
+        .await) else {
             return SpokeResult::Ok(None);
         };
         let head_self = head.attribution.as_ref().is_some_and(|attribution| {
@@ -414,9 +430,19 @@ async fn head_evidence(
                 publication = Some((head.head.version, row.commit.clone()));
                 break;
             }
-            if ok!(document(store.reaches(&row.commit, &head.commit))) {
+            if ok!(document_job(store, {
+                let candidate = row.commit.clone();
+                let head = head.commit.clone();
+                move |store| store.reaches(&candidate, &head)
+            })
+            .await)
+            {
                 publication = Some((
-                    ok!(document(store.witness_version(&row.commit))),
+                    ok!(document_job(store, {
+                        let commit = row.commit.clone();
+                        move |store| store.witness_version(&commit)
+                    })
+                    .await),
                     row.commit.clone(),
                 ));
                 break;
@@ -432,13 +458,24 @@ async fn head_evidence(
         // HISTORY_DEPTH commits per poll.
         let publication = match publication {
             Some(found) => Some(found),
-            None if witness.is_empty() => ok!(document(store.attributed_ancestor(
-                &document_ref,
-                &intent.request_id,
-                &intent.principal_id,
-                ok!(created_at_seconds(intent)),
-                HISTORY_DEPTH,
-            ))),
+            None if witness.is_empty() => {
+                let since = ok!(created_at_seconds(intent));
+                ok!(document_job(store, {
+                    let document_ref = document_ref.clone();
+                    let request_id = intent.request_id.clone();
+                    let principal_id = intent.principal_id.clone();
+                    move |store| {
+                        store.attributed_ancestor(
+                            &document_ref,
+                            &request_id,
+                            &principal_id,
+                            since,
+                            HISTORY_DEPTH,
+                        )
+                    }
+                })
+                .await)
+            }
             None => None,
         };
         let Some((version, commit)) = publication else {
@@ -473,19 +510,29 @@ fn created_at_seconds(intent: &WriteIntent) -> SpokeResult<i64> {
 /// The durable decision ref a batch lives under: the Mind-scoped id for a batch decided since the
 /// upgrade, the legacy principal-wide id for one decided before it. Reads fall back to the legacy
 /// id, so an already-decided batch is still recognized (and never decided a second time).
-pub(crate) fn decided_operation(
+pub(crate) async fn decided_operation(
     store: &GitDocumentStore,
     scoped: OperationId,
     legacy: OperationId,
     collection: &str,
 ) -> SpokeResult<OperationId> {
-    match document(store.has_batch(&scoped)) {
+    match document_job(store, {
+        let scoped = scoped.clone();
+        move |store| store.has_batch(&scoped)
+    })
+    .await
+    {
         SpokeResult::Ok(true) => SpokeResult::Ok(scoped),
         SpokeResult::Ok(false) => {
             // The legacy id is principal-wide: another Mind may have decided a batch under the
             // same caller id before the key moved. Follow it only when its own record names this
             // Mind's collection.
-            match document(store.batch_collections(&legacy)) {
+            match document_job(store, {
+                let legacy = legacy.clone();
+                move |store| store.batch_collections(&legacy)
+            })
+            .await
+            {
                 SpokeResult::Ok(Some(collections)) if collections == [collection] => {
                     SpokeResult::Ok(legacy)
                 }
@@ -494,7 +541,12 @@ pub(crate) fn decided_operation(
                     // Settlement moves the decision into its durable record and deletes the
                     // decision ref; the legacy record is still this operation's proof when it
                     // names this Mind.
-                    match document(store.settled_outcome(&legacy)) {
+                    match document_job(store, {
+                        let legacy = legacy.clone();
+                        move |store| store.settled_outcome(&legacy)
+                    })
+                    .await
+                    {
                         SpokeResult::Ok(Some(record))
                             if record
                                 .outcomes
@@ -613,6 +665,18 @@ fn claim_targets(outcomes: &[Outcome], published: bool) -> Vec<ClaimTarget<'_>> 
 }
 
 /// A document-store refusal is an internal failure of the receipt read, not a caller refusal.
+/// One synchronous Git read for the receipt, run on the host's worker.
+async fn document_job<T: Send + 'static>(
+    store: &GitDocumentStore,
+    job: impl FnOnce(&GitDocumentStore) -> Result<T, KnowledgeError> + Send + 'static,
+) -> SpokeResult<T> {
+    match super::git_job(store, job).await {
+        Ok(Ok(value)) => SpokeResult::Ok(value),
+        Ok(Err(error)) => document(Err(error)),
+        Err(reject) => SpokeResult::Reject(reject),
+    }
+}
+
 fn document<T>(result: Result<T, KnowledgeError>) -> SpokeResult<T> {
     match result {
         Ok(value) => SpokeResult::Ok(value),
@@ -1000,7 +1064,7 @@ mod tests {
         .expect("the other scoped id");
         assert_eq!(
             expect_ok(
-                decided_operation(&fixture.store, scoped_own, legacy.clone(), COLLECTION),
+                decided_operation(&fixture.store, scoped_own, legacy.clone(), COLLECTION).await,
                 "the owning Mind",
             ),
             legacy,
@@ -1008,7 +1072,7 @@ mod tests {
         );
         assert_eq!(
             expect_ok(
-                decided_operation(&fixture.store, scoped_other, legacy, "mind:other"),
+                decided_operation(&fixture.store, scoped_other, legacy, "mind:other").await,
                 "another Mind",
             ),
             operation_id(

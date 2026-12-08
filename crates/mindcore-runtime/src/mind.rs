@@ -1997,8 +1997,11 @@ impl Mind {
         };
         let (published, back) = match publish {
             Ok(pair) => pair,
-            // The job did not finish, so the transaction it owned is gone with it: the same answer
-            // a failed blocking task had, now carrying the host seam's typed refusal.
+            // The job did not finish, so the transaction it owned is gone with it. A fresh stage
+            // has nothing durable to protect, so the host seam's own refusal travels unchanged —
+            // code, fixed message and `blocking_join_failed`/`retryable` details included. A
+            // retained receipt was durable before this call, so the caller resolves that outcome.
+            Err(SpiError::Settlement(reject)) if fresh => return SpokeResult::Reject(reject),
             Err(error) => {
                 return recovery_fault(format!("the publication task failed to join: {error}"));
             }

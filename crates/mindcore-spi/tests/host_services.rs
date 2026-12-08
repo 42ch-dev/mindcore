@@ -15,7 +15,9 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer};
+use mindcore_spi::{
+    off_caller, Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+};
 
 /// A bare poll loop: poll, and while still pending wait a millisecond and poll
 /// again. No executor, no waker delivery, so a timer that only reads a clock is
@@ -235,6 +237,33 @@ fn a_cloned_handle_keeps_the_composed_seams() {
             .downcast::<thread::ThreadId>()
             .expect("a thread id"),
         caller
+    );
+}
+
+/// A worker that answers another type than its job returned is a host contract violation, not a
+/// workflow refusal: the seam fails loudly instead of telling the caller to retry a broken host.
+#[test]
+fn a_worker_answering_another_type_is_a_contract_violation() {
+    struct WrongType;
+
+    impl Blocking for WrongType {
+        fn call(
+            &self,
+            _job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            BlockingOutcome::new(Box::pin(std::future::ready(Ok(
+                Box::new("not a number") as Box<dyn Any + Send>
+            ))))
+        }
+    }
+
+    let services = HostServices::new(Arc::new(PendingTimer), Arc::new(WrongType));
+    let violation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drive(off_caller::<u32>(&services, || 7))
+    }));
+    assert!(
+        violation.is_err(),
+        "a downcast mismatch must not become a retryable join failure"
     );
 }
 

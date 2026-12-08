@@ -142,8 +142,10 @@ impl HostServices {
 /// Run one finite blocking job on the host's worker seam and answer its value unchanged.
 ///
 /// The job owns everything it reads: it cannot borrow the caller's stack. A join
-/// failure — or a worker that handed back another type — answers the fixed retryable
-/// internal refusal; the panic payload never reaches a caller.
+/// failure answers the fixed retryable internal refusal, and the panic payload never
+/// reaches a caller. A worker that hands back another type is a host contract
+/// violation, not a refusal: it panics with a fixed diagnostic rather than telling
+/// the caller to retry a broken host.
 pub async fn off_caller<T: Send + 'static>(
     services: &HostServices,
     job: impl FnOnce() -> T + Send + 'static,
@@ -153,12 +155,149 @@ pub async fn off_caller<T: Send + 'static>(
         .call(Box::new(move || Box::new(job()) as Box<dyn Any + Send>))
         .into_future()
         .await;
+    into_result(outcome)
+}
+
+/// Run one finite blocking job while `guard` protects it, and answer both.
+///
+/// The guard is released on the awaiting thread only after the worker actually
+/// finished: a fence transaction, attempt credential or claim reservation travels
+/// with the job, so dropping the awaiting future waits for the job instead of
+/// unwinding past a lock the worker is still using. The caller gets the guard back
+/// and performs its own commit or release; a dropped future waits, then releases.
+pub async fn off_caller_guarded<G, T>(
+    services: &HostServices,
+    guard: G,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> (G, Result<T, SpiError>)
+where
+    T: Send + 'static,
+    G: Send,
+{
+    let (done, finished) = JobDone::pair();
+    let future = services
+        .blocking()
+        .call(Box::new(move || {
+            let _finished = finished;
+            Box::new(job()) as Box<dyn Any + Send>
+        }))
+        .into_future();
+    let (guard, outcome) = Guarded {
+        future,
+        done,
+        guard: Some(Box::new(guard)),
+    }
+    .await;
+    (guard, into_result(outcome))
+}
+
+/// The downcast back to the job's own type.
+fn into_result<T: 'static>(
+    outcome: Result<Box<dyn Any + Send>, BlockingJoin>,
+) -> Result<T, SpiError> {
     match outcome {
-        Ok(value) => value
-            .downcast::<T>()
-            .map(|value| *value)
-            .map_err(|_| join_failed()),
+        Ok(value) => match value.downcast::<T>() {
+            Ok(value) => Ok(*value),
+            Err(_) => {
+                panic!("the host blocking service answered another type than its job returned")
+            }
+        },
         Err(_) => Err(join_failed()),
+    }
+}
+
+/// One submitted job's erased answer.
+type ErasedOutcome = Result<Box<dyn Any + Send>, BlockingJoin>;
+
+/// One submitted job's future, as the worker seam hands it out.
+type ErasedFuture = Pin<Box<dyn Future<Output = ErasedOutcome> + Send>>;
+
+/// One submitted job and the guard that must outlive it.
+struct Guarded<G> {
+    future: ErasedFuture,
+    done: JobDone,
+    guard: Option<Box<G>>,
+}
+
+impl<G> Future for Guarded<G> {
+    type Output = (G, Result<Box<dyn Any + Send>, BlockingJoin>);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match this.future.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(outcome) => {
+                this.done.wait();
+                let guard = this.guard.take().expect("the guard is taken once");
+                Poll::Ready((*guard, outcome))
+            }
+        }
+    }
+}
+
+impl<G> Drop for Guarded<G> {
+    fn drop(&mut self) {
+        // A dropped future is a cancellation, not a reason to release the fence the
+        // worker is still holding: wait for it, then let the guard go.
+        self.done.wait();
+        self.guard.take();
+    }
+}
+
+/// Whether one submitted job finished, and the wait a protecting guard uses.
+#[derive(Clone)]
+struct JobDone(Arc<JobDoneState>);
+
+struct JobDoneState {
+    done: std::sync::Mutex<bool>,
+    signal: std::sync::Condvar,
+}
+
+impl JobDone {
+    /// The waiting side and the marker the job drops when it ends.
+    fn pair() -> (Self, JobFinished) {
+        let state = Arc::new(JobDoneState {
+            done: std::sync::Mutex::new(false),
+            signal: std::sync::Condvar::new(),
+        });
+        (Self(Arc::clone(&state)), JobFinished { state })
+    }
+
+    /// Block until the job ended: normally, by panicking, or by being abandoned.
+    fn wait(&self) {
+        let mut done = self
+            .0
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*done {
+            done = self
+                .0
+                .signal
+                .wait(done)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn complete(&self) {
+        let mut done = self
+            .0
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done = true;
+        self.0.signal.notify_all();
+    }
+}
+
+/// The job's own completion marker: it drops when the job ends, panic included.
+struct JobFinished {
+    state: Arc<JobDoneState>,
+}
+
+impl Drop for JobFinished {
+    fn drop(&mut self) {
+        JobDone(Arc::clone(&self.state)).complete();
     }
 }
 

@@ -55,8 +55,8 @@ use mindcore_knowledge::store::{
 use mindcore_knowledge::store::{GitDocumentStore, SettledRecord};
 use mindcore_knowledge::validator;
 use mindcore_spi::knowledge::{
-    AttemptCredential, BatchOutcome, Compilation, DocumentRef, DocumentStore, DocumentVersion,
-    KnowledgeError, PublishOutcome, StageRequest, UnpublishedReason, Violation,
+    AttemptCredential, BatchOutcome, Compilation, DocumentRef, DocumentVersion, KnowledgeError,
+    PublishOutcome, StageRequest, UnpublishedReason, Violation,
 };
 use mindcore_spi::HostServices;
 use mindcore_sqlite::entry::{
@@ -194,8 +194,9 @@ struct Fenced {
 /// What one publication call answered, held while the fence is up so the two shapes share one
 /// release point: the caller decides what a refusal means only after the connection is its own.
 enum Published {
-    Single(Result<DocumentVersion, KnowledgeError>),
-    Batch(Result<BatchOutcome, KnowledgeError>),
+    /// The job's own answer, or the host refusal that ended it.
+    Single(Result<Result<DocumentVersion, KnowledgeError>, SpokeReject>),
+    Batch(Result<Result<BatchOutcome, KnowledgeError>, SpokeReject>),
 }
 
 /// One target resolved through the fence and the validator.
@@ -417,11 +418,15 @@ async fn steps(
     }
 
     // Step 4a: the attempt. Every refusal from here releases through R1/R2/R3.
-    let attempt = match store.begin_attempt().await {
-        Ok(attempt) => attempt,
-        Err(error) => {
+    let attempt = match super::git_job(store, |store| store.begin_attempt_sync()).await {
+        Ok(Ok(attempt)) => attempt,
+        Ok(Err(error)) => {
             ok!(unwind(pool, store, &observed).await);
             return SpokeResult::Reject(store_refusal(error, "the attempt"));
+        }
+        Err(reject) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(reject);
         }
     };
 
@@ -448,7 +453,11 @@ async fn steps(
     {
         SpokeResult::Ok(sequence) => sequence,
         SpokeResult::Reject(reject) => {
-            let _ = store.discard(&attempt).await;
+            let _ = super::git_job(store, {
+                let attempt = attempt.clone();
+                move |store| store.discard_sync(&attempt)
+            })
+            .await;
             return SpokeResult::Reject(reject);
         }
     };
@@ -464,7 +473,11 @@ async fn steps(
         installed
     };
     let Some(sequence) = installed else {
-        let _ = store.discard(&attempt).await;
+        let _ = super::git_job(store, {
+            let attempt = attempt.clone();
+            move |store| store.discard_sync(&attempt)
+        })
+        .await;
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
         // so its receipt is the answer. `unknown` says no durable record proves this request
         // published — the put boundary refuses it rather than echo the submitted entry.
@@ -480,23 +493,36 @@ async fn steps(
     let mut candidates = Vec::with_capacity(resolved.len());
     let mut witness = Vec::with_capacity(resolved.len());
     for target in &resolved {
-        let staged = match store
-            .stage_attributed(
-                StageRequest {
-                    document: &target.document,
-                    path: &target.path,
-                    bytes: &request.targets[target.index].bytes,
-                    expected_base: target.base,
-                    attempt: &attempt,
-                },
-                &attribution,
-            )
-            .await
+        let document = target.document.clone();
+        let path = target.path.clone();
+        let bytes = request.targets[target.index].bytes.clone();
+        let expected_base = target.base;
+        let staged = match super::git_job(store, {
+            let attribution = attribution.clone();
+            let attempt = attempt.clone();
+            move |store| {
+                store.stage_attributed_sync(
+                    StageRequest {
+                        document: &document,
+                        path: &path,
+                        bytes: &bytes,
+                        expected_base,
+                        attempt: &attempt,
+                    },
+                    &attribution,
+                )
+            }
+        })
+        .await
         {
-            Ok(candidate) => candidate,
-            Err(error) => {
+            Ok(Ok(candidate)) => candidate,
+            Ok(Err(error)) => {
                 ok!(unwind(pool, store, &observed).await);
                 return SpokeResult::Reject(stage_refusal(error));
+            }
+            Err(reject) => {
+                ok!(unwind(pool, store, &observed).await);
+                return SpokeResult::Reject(reject);
             }
         };
         witness.push(StagedCommit {
@@ -553,14 +579,14 @@ async fn steps(
             return SpokeResult::Reject(store_refusal(error, "the legacy operation id"));
         }
     };
-    let operation = match receipt::decided_operation(store, operation, legacy_operation, collection)
-    {
-        SpokeResult::Ok(operation) => operation,
-        SpokeResult::Reject(reject) => {
-            ok!(unwind(pool, store, &observed).await);
-            return SpokeResult::Reject(reject);
-        }
-    };
+    let operation =
+        match receipt::decided_operation(store, operation, legacy_operation, collection).await {
+            SpokeResult::Ok(operation) => operation,
+            SpokeResult::Reject(reject) => {
+                ok!(unwind(pool, store, &observed).await);
+                return SpokeResult::Reject(reject);
+            }
+        };
     // The fence covers the Git head move only: every refusal below needs the pool (its release,
     // its receipt), and the tenant owns one connection — this transaction is using it — so the
     // fence is dropped before any of them runs.
@@ -573,32 +599,42 @@ async fn steps(
             }
         };
         let published = if let [candidate] = &candidates[..] {
-            Published::Single(store.publish(&attempt, candidate).await)
+            let attempt = attempt.clone();
+            let candidate = candidate.clone();
+            Published::Single(
+                super::git_job(store, move |store| store.publish_sync(&attempt, &candidate)).await,
+            )
         } else {
+            let operation = operation.clone();
+            let attempt = attempt.clone();
+            let candidates = candidates.clone();
             Published::Batch(
-                store
-                    .publish_batch_typed(&operation, &attempt, &candidates, None, false)
-                    .await,
+                super::git_job(store, move |store| {
+                    store.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
+                })
+                .await,
             )
         };
         drop(fence);
         published
     };
     let outcomes = match published {
-        Published::Single(Err(error)) => {
+        Published::Single(Err(reject)) => return SpokeResult::Reject(reject),
+        Published::Batch(Err(reject)) => return SpokeResult::Reject(reject),
+        Published::Single(Ok(Err(error))) => {
             ok!(unwind(pool, store, &observed).await);
             return SpokeResult::Reject(store_refusal(error, "the publication"));
         }
         // A decision already exists for this operation id: the request is a replay of a decided
         // write, and an unsettled batch is completed before the receipt answers.
-        Published::Batch(Err(KnowledgeError::AlreadyExists(_))) => {
+        Published::Batch(Ok(Err(KnowledgeError::AlreadyExists(_)))) => {
             return settle_receipt(pool, store, request, services).await
         }
-        Published::Batch(Err(error)) => {
+        Published::Batch(Ok(Err(error))) => {
             ok!(unwind(pool, store, &observed).await);
             return SpokeResult::Reject(store_refusal(error, "the publication"));
         }
-        Published::Batch(Ok(batch)) => {
+        Published::Batch(Ok(Ok(batch))) => {
             #[cfg(test)]
             receipt::gate::park_armed(&format!(
                 "gate-settle:{}/{}",
@@ -610,20 +646,32 @@ async fn steps(
             // reported busy, and carrying the stale candidate outcome into I2 would record
             // `incomplete` for a document that has a head — and delete its claim.
             ok!(settle_own_batch(pool, store, &operation, services).await);
-            match store.has_batch(&operation) {
-                Ok(false) => {}
-                Ok(true) => return SpokeResult::Ok(Receipt::InFlight),
-                Err(error) => return SpokeResult::Reject(store_refusal(error, "the decision")),
+            match super::git_job(store, {
+                let operation = operation.clone();
+                move |store| store.has_batch(&operation)
+            })
+            .await
+            {
+                Ok(Ok(false)) => {}
+                Ok(Ok(true)) => return SpokeResult::Ok(Receipt::InFlight),
+                Ok(Err(error)) => return SpokeResult::Reject(store_refusal(error, "the decision")),
+                Err(reject) => return SpokeResult::Reject(reject),
             }
-            match store.settled_outcome(&operation) {
-                Ok(Some(record)) => ok!(settled_outcomes(&resolved, &record)),
-                Ok(None) => batch.outcomes.iter().map(published_outcome).collect(),
-                Err(error) => {
+            match super::git_job(store, {
+                let operation = operation.clone();
+                move |store| store.settled_outcome(&operation)
+            })
+            .await
+            {
+                Ok(Ok(Some(record))) => ok!(settled_outcomes(&resolved, &record)),
+                Ok(Ok(None)) => batch.outcomes.iter().map(published_outcome).collect(),
+                Ok(Err(error)) => {
                     return SpokeResult::Reject(store_refusal(error, "the settled record"))
                 }
+                Err(reject) => return SpokeResult::Reject(reject),
             }
         }
-        Published::Single(Ok(version)) => vec![Outcome {
+        Published::Single(Ok(Ok(version))) => vec![Outcome {
             collection: candidates[0].document.collection.clone(),
             entry_id: candidates[0].document.entry_id.clone(),
             published: true,
@@ -647,7 +695,11 @@ async fn steps(
     // path has a real caller; nothing here retries or masks the failure.
     ok!(terminal(pool, request, state, &outcomes, &moves).await);
     if candidates.len() == 1 {
-        let _ = store.discard(&attempt).await;
+        let _ = super::git_job(store, {
+            let attempt = attempt.clone();
+            move |store| store.discard_sync(&attempt)
+        })
+        .await;
     }
     // Step 8: the published documents' metadata rows. The review face admits a document by its
     // disclosure record, and this publish is what gave the document its identity, so the publish
@@ -727,9 +779,14 @@ pub(crate) async fn reconcile_document_metadata(
             }
         }
     };
-    let head = match store.head(&document).await {
-        Ok(head) => head,
-        Err(_) => return Reconciled::Failed,
+    let head = match super::git_job(store, {
+        let document = document.clone();
+        move |store| store.head_sync(&document)
+    })
+    .await
+    {
+        Ok(Ok(head)) => head,
+        Ok(Err(_)) | Err(_) => return Reconciled::Failed,
     };
     // The key is the caller's own synchronization identity — a write's request id, the pass's
     // tenant root — so a test's park is never met by another test's call.
@@ -857,9 +914,15 @@ async fn fence(store: &GitDocumentStore, target: &Target) -> SpokeResult<Fenced>
         entry_id: target.entry_id.clone(),
     };
     let label = format!("{}/{}", document.collection, document.entry_id);
-    let head = match store.head_attribution(&document) {
-        Ok(head) => head,
-        Err(error) => return SpokeResult::Reject(store_refusal(error, "the head")),
+    let head = match super::git_job(store, {
+        let document = document.clone();
+        move |store| store.head_attribution(&document)
+    })
+    .await
+    {
+        Ok(Ok(head)) => head,
+        Ok(Err(error)) => return SpokeResult::Reject(store_refusal(error, "the head")),
+        Err(reject) => return SpokeResult::Reject(reject),
     };
     match (target.base, &head) {
         // A create names no version, so an existing head — a tombstone included — occupies the id.
@@ -917,9 +980,15 @@ async fn validate(
                 document: document.clone(),
                 version: base,
             };
-            let bytes = match store.blob(&version).await {
-                Ok(bytes) => bytes,
-                Err(error) => return SpokeResult::Reject(store_refusal(error, "the parent")),
+            let bytes = match super::git_job(store, {
+                let version = version.clone();
+                move |store| store.blob_sync(&version)
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(error)) => return SpokeResult::Reject(store_refusal(error, "the parent")),
+                Err(reject) => return SpokeResult::Reject(reject),
             };
             Some(ParentCompilation {
                 version,
@@ -991,11 +1060,17 @@ async fn validate(
 /// with the same compiler. The cost is linear in the chain, which is the input the rule needs; a
 /// cache would have to be invalidated on every head advance.
 async fn carried_ids(store: &GitDocumentStore, document: &DocumentRef) -> SpokeResult<Vec<String>> {
-    let changes = match store.changes(document).await {
-        Ok(changes) => changes,
+    let changes = match super::git_job(store, {
+        let document = document.clone();
+        move |store| store.changes_sync(&document)
+    })
+    .await
+    {
+        Ok(Ok(changes)) => changes,
         // A create has no history at all.
-        Err(KnowledgeError::NotFound(_)) => return SpokeResult::Ok(Vec::new()),
-        Err(error) => return SpokeResult::Reject(store_refusal(error, "the history")),
+        Ok(Err(KnowledgeError::NotFound(_))) => return SpokeResult::Ok(Vec::new()),
+        Ok(Err(error)) => return SpokeResult::Reject(store_refusal(error, "the history")),
+        Err(reject) => return SpokeResult::Reject(reject),
     };
     let mut carried = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -1004,9 +1079,15 @@ async fn carried_ids(store: &GitDocumentStore, document: &DocumentRef) -> SpokeR
             document: document.clone(),
             version: change.version,
         };
-        let bytes = match store.blob(&version).await {
-            Ok(bytes) => bytes,
-            Err(error) => return SpokeResult::Reject(store_refusal(error, "the history")),
+        let bytes = match super::git_job(store, {
+            let version = version.clone();
+            move |store| store.blob_sync(&version)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => return SpokeResult::Reject(store_refusal(error, "the history")),
+            Err(reject) => return SpokeResult::Reject(reject),
         };
         for section in compiler::compile(&bytes).sections {
             if seen.insert(section.id.clone()) {
@@ -1169,16 +1250,18 @@ async fn settle_receipt(
         // this replay owns it only when its record names this Mind, and it must be the operation
         // this pass settles so the replay answers terminal instead of waiting for a sweep.
         let operation = match operation_id(request.principal_id, request.request_id) {
-            Ok(legacy) => match receipt::decided_operation(store, operation, legacy, collection) {
-                SpokeResult::Ok(operation) => operation,
-                SpokeResult::Reject(_) => {
-                    return SpokeResult::Reject(SpokeReject {
-                        code: SpokeRejectCode::InternalError,
-                        message: "the replay's operation id could not be resolved".into(),
-                        details: None,
-                    })
+            Ok(legacy) => {
+                match receipt::decided_operation(store, operation, legacy, collection).await {
+                    SpokeResult::Ok(operation) => operation,
+                    SpokeResult::Reject(_) => {
+                        return SpokeResult::Reject(SpokeReject {
+                            code: SpokeRejectCode::InternalError,
+                            message: "the replay's operation id could not be resolved".into(),
+                            details: None,
+                        })
+                    }
                 }
-            },
+            }
             Err(_) => operation,
         };
         ok!(settle_own_batch(pool, store, &operation, services).await);
@@ -1219,7 +1302,12 @@ async fn settle_own_batch(
     operation: &OperationId,
     services: &HostServices,
 ) -> SpokeResult<()> {
-    if !matches!(store.has_batch(operation), Ok(true)) {
+    let has_decision = super::git_job(store, {
+        let operation = operation.clone();
+        move |store| store.has_batch(&operation)
+    })
+    .await;
+    if !matches!(has_decision, Ok(Ok(true))) {
         return SpokeResult::Ok(());
     }
     // A settlement failure is this call's answer: the decision's I2 row did not stand, so a
@@ -1585,6 +1673,7 @@ fn internal<T>(message: impl Into<String>) -> SpokeResult<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mindcore_spi::knowledge::DocumentStore;
     use mindcore_sqlite::entry::reserve_claim_row;
     use mindcore_sqlite::{TenantAuthorities, TenantDb};
     use std::path::{Path, PathBuf};
@@ -1624,6 +1713,28 @@ mod tests {
         }
     }
 
+    /// The fixture over a cache composed with `services`: every store it opens inherits them.
+    async fn fixture_with_services(services: HostServices) -> Fixture {
+        let temp = TempDir::new().expect("temporary root");
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open(temp.path().join("root")).await,
+            "the authority root",
+        ));
+        let db = expect_ok(authorities.for_tenant("acme").await, "acme");
+        let repos = Arc::new(
+            crate::entry::TenantRepos::new(Arc::clone(&authorities)).with_host_services(services),
+        );
+        let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
+        expect_ok(activation::activate(&db.pool).await, "activation");
+        Fixture {
+            _temp: temp,
+            authorities,
+            repos,
+            db,
+            store,
+        }
+    }
+
     fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
         match result {
             SpokeResult::Ok(value) => value,
@@ -1636,6 +1747,48 @@ mod tests {
             SpokeResult::Ok(_) => panic!("{context}: expected a refusal"),
             SpokeResult::Reject(reject) => reject,
         }
+    }
+
+    /// Q01-AC2: a normal labelled write stages, publishes and reads on the host's worker — the
+    /// hand-off is not reserved for the replay and settlement paths.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_labelled_write_runs_its_git_jobs_on_the_host_worker() {
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let awaiting = std::thread::current().id();
+        let bytes = document("spec.a", "first", "the gate is shut");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-worker-write",
+            request_digest: &digest(7),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &bytes)],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+
+        let receipt =
+            match super::write(&fixture.db.pool, &fixture.store, &request, &services).await {
+                SpokeResult::Ok(receipt) => receipt,
+                SpokeResult::Reject(reject) => panic!("the write: {reject:?}"),
+            };
+        assert!(matches!(receipt, Receipt::Committed(_)), "{receipt:?}");
+        assert!(head(&fixture, "spec.a").await.is_some(), "the head moved");
+
+        let ran = ran_on.lock().expect("worker record");
+        assert!(
+            !ran.is_empty(),
+            "the write ran its Git jobs on the host's worker"
+        );
+        assert!(
+            ran.iter().all(|id| *id != awaiting),
+            "every Git job ran off the awaiting task: {ran:?}"
+        );
+        assert!(
+            ran.len() >= 5,
+            "a create stages, publishes and reads the head, the attempt and the decision: {ran:?}"
+        );
     }
 
     /// A distinct 64-hex digest per request, so two requests are two payloads.

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_spi::{off_caller, HostServices, SpiError};
+use mindcore_spi::{off_caller_guarded, HostServices, SpiError};
 use mindcore_sqlite::{directory_leaf, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use tokio::sync::Mutex;
@@ -118,7 +118,7 @@ impl TenantRepos {
     /// The cache lock is held across the open, so two concurrent callers cannot build two stores
     /// for one tenant — and two recovery passes cannot race on one repository.
     pub async fn for_tenant(&self, tenant: &str) -> SpokeResult<Arc<GitDocumentStore>> {
-        let mut opened = self.opened.lock().await;
+        let opened = self.opened.lock().await;
         if let Some(store) = opened.get(tenant) {
             return SpokeResult::Ok(Arc::clone(store));
         }
@@ -146,12 +146,19 @@ impl TenantRepos {
         #[cfg(test)]
         note_claim_at_init(&self.authorities, &path);
         // Init runs recovery, which is filesystem and object work: the host's worker owns it, so a
-        // served write's first labelled call does not block the worker that awaits this open.
-        let initialized = off_caller(&self.services, move || GitDocumentStore::init(&path)).await;
+        // served write's first labelled call does not block the worker that awaits this open. The
+        // claim and the cache lock travel with the job: a cancelled open waits for `init` instead
+        // of releasing the identity — or letting a second open start a second recovery — while
+        // recovery is still moving refs.
+        let (guard, initialized) = off_caller_guarded(&self.services, (opened, claim), move || {
+            GitDocumentStore::init(&path)
+        })
+        .await;
+        let (mut opened, claim) = guard;
         let store = match initialized {
             Ok(Ok(store)) => {
                 claim.commit();
-                Arc::new(store)
+                Arc::new(store.with_host_services(self.services.clone()))
             }
             Ok(Err(error)) => {
                 let reason =
@@ -262,6 +269,95 @@ mod tests {
         assert!(
             ran.iter().all(|id| *id != awaiting),
             "every blocking job ran off the awaiting task: {ran:?}"
+        );
+    }
+
+    /// Q01-AC2, cancellation: a cancelled open keeps its identity claim and the cache lock until
+    /// `init` actually ends, so a second open cannot start a second recovery on the same leaf.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_open_keeps_the_claim_until_initialization_ends() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let (services, gate) = crate::entry::host_fixture::gated();
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities)).with_host_services(services.clone()),
+        );
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        let worker_gate = gate.clone();
+        let worker_repos = Arc::clone(&repos);
+        let cancelling = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                let mut future = Box::pin(worker_repos.for_tenant("acme"));
+                loop {
+                    if std::future::Future::poll(future.as_mut(), &mut cx).is_ready() {
+                        return false;
+                    }
+                    if worker_gate.wait_started(std::time::Duration::from_millis(10)) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                cancelled_tx.send(()).expect("the test is waiting");
+                // Cancelled: the guard waits for `init` before releasing claim and cache lock.
+                drop(future);
+                true
+            })
+        });
+
+        cancelled_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the open was cancelled while `init` ran");
+        // The cache lock and the claim still stand: a second open waits instead of starting a
+        // second recovery on the same leaf.
+        let retry = {
+            let repos = Arc::clone(&repos);
+            tokio::spawn(async move { repos.for_tenant("acme").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            gate.starts(),
+            1,
+            "a cancelled open let a second open submit a second recovery"
+        );
+        assert!(
+            !retry.is_finished(),
+            "the retried open waited for the cancelled one"
+        );
+
+        gate.release();
+        assert!(
+            cancelling.join().expect("the open thread"),
+            "the open future was cancelled, not completed"
+        );
+        // With `init` finished, the identity and the cache are free again.
+        match retry.await.expect("the retried open") {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the retried open: {reject:?}"),
+        }
+        assert_eq!(
+            gate.starts(),
+            2,
+            "the retried open ran its own initialization"
+        );
+        assert!(
+            acme.repo_path.join("HEAD").is_file(),
+            "the retried open initialized the repository"
         );
     }
 

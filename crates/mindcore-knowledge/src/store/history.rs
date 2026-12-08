@@ -242,10 +242,7 @@ pub fn version_of(repo: &Repo, commit: gix::hash::ObjectId) -> Result<u64, Knowl
 
 /// `head`: the version and deleted flag of the head commit, from one ref read
 /// and one commit read.
-pub async fn head(
-    repo: &Repo,
-    document: &DocumentRef,
-) -> Result<Option<DocumentHead>, KnowledgeError> {
+pub fn head(repo: &Repo, document: &DocumentRef) -> Result<Option<DocumentHead>, KnowledgeError> {
     let name = refs::document_head(document)?;
     let Some(commit) = repo.read_ref(&name)? else {
         return Ok(None);
@@ -263,16 +260,13 @@ pub async fn head(
 /// `NotFound` from here means exactly one thing: the version is not on the document's chain. A
 /// chain that names a commit whose object is missing is a storage fault, raised by the walk in
 /// [`version_at`] — so a caller may read this answer as "that citation never existed".
-pub async fn blob(repo: &Repo, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
+pub fn blob(repo: &Repo, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
     let record = version_at(repo, &version.document, version.version)?;
     objects::read_document(&repo.local(), record.commit)
 }
 
 /// Every version of `document`, oldest first.
-pub async fn changes(
-    repo: &Repo,
-    document: &DocumentRef,
-) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+pub fn changes(repo: &Repo, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
     let versions = chain(repo, document)?.ok_or_else(|| {
         KnowledgeError::NotFound(format!("{}/{}", document.collection, document.entry_id))
     })?;
