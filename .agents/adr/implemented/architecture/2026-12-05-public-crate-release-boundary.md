@@ -118,6 +118,7 @@ tag, bumps the manifests, sets `bindings/node/package.json`, renders the changel
 - **A wider SemVer promise.** Spoke and the runtime become public API: an exported item can leave
   only on a minor bump while pre-1.0. Mitigation: that is the same pre-1.0 rule the three published
   crates already follow, and the API diff now covers all six.
+- **A proposed record would add a seventh public crate.** `2026-12-08-mind-access-as-an-nshm.md` proposes `mindcore-nshm` as the TypeScript-host form and the removal of `mindcore-binding`; this record's six-crate boundary stands until that one is implemented.
 - **Three placeholder claims.** `mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are
   already claimed on crates.io by minimal `0.0.0` placeholder packages. A placeholder reserves a
   name; it is not a supported implementation, and nothing should depend on it. The first supported

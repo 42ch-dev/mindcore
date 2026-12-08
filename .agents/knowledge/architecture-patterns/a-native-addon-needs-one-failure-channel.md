@@ -1,5 +1,7 @@
 # A native addon needs one failure channel and declarations written against the wire
 
+**Proposed.** `2026-12-08-mind-access-as-an-nshm.md` would retire the addon this pattern describes; the pattern stands while the addon does.
+
 **Problem.** Two things decide whether a JavaScript caller can use a Rust addon: how failures cross
 the boundary, and whether the `.d.ts` describes the objects that actually arrive. Both are easy to
 get subtly wrong in ways no Rust test sees.

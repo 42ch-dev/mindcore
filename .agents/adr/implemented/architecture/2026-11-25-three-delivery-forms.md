@@ -3,7 +3,7 @@
 Status: implemented — the first release serves three delivery forms and no HTTP API, as the owner settled on 2026-11-25. Two shipped after this record was written: the TypeScript native binding (`crates/mindcore-binding`, napi-rs, hand-written `.d.ts`, a `process.dlopen` loader) and the sidecar daemon (`crates/mindcore-daemon`, `docs/serving.md` is its reference-host page). The embedding form is `crates/mindcore-runtime`'s facade.
 Date: 2026-11-25
 Class: architecture
-Related: `2026-11-21-spoke-017-serving-cohort.md`, `2026-11-24-release-pipeline.md`, `2026-11-20-embedded-sqlite-storage.md`, `2026-11-25-mind-is-one-memory-space.md`, `docs/serving.md`
+Related: `2026-11-21-spoke-017-serving-cohort.md`, `2026-11-24-release-pipeline.md`, `2026-11-20-embedded-sqlite-storage.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-12-08-mind-access-as-an-nshm.md`, `docs/serving.md`
 
 ## Problem
 
@@ -61,4 +61,5 @@ The three forms reach one kernel, so one authorization rule — live admission o
 - **Decided while implementing: napi-rs builds the binding.** `napi` 3 with `serde-json` and `tokio_rt`, a hand-written `.d.ts` because emitting one needs the napi-rs CLI, and a `process.dlopen` loader over the cargo artifact. Packaging for npm stays open: the crate is `publish = false` and the package is `private`.
 - **The daemon's boundary is fixed here only in position and transport.** Its crate layout, config file format and admission model are not written down.
 - **The daemon is one more artifact to release and to operate,** and it takes in configuration what an embedding host writes for itself: identity, admission, a journal publisher and workflow providers.
+- **A proposed record would replace form 2.** `2026-12-08-mind-access-as-an-nshm.md` proposes the TypeScript-host form as an nshm and the retirement of the addon; this record's decision stands until that one is implemented.
 - **No release before SPOKE 0.19.0.** Changes merge to `main`; the first Mind-centric release follows SPOKE 0.19.0 and ships the served surface's two stages as one minor (owner, 2026-11-25).
