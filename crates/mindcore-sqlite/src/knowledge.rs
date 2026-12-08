@@ -4783,6 +4783,36 @@ mod tests {
     #[tokio::test]
     async fn knowledge_list_page_refuses_another_reads_cursor() {
         let (_temp, store) = page_fixture(5, "character").await;
+        // The other collection carries the same ids and revisions as `wren`, so the cursor's row
+        // still exists there and only the bound collection changes between the two reads.
+        {
+            let mut tx = store.pool().begin().await.expect("begin");
+            for index in 0..5u32 {
+                expect_ok(
+                    write_entry(
+                        &mut tx,
+                        "other",
+                        plain_carrier(&format!("ke_{index:04}")),
+                        None,
+                    )
+                    .await,
+                    "seed the other collection",
+                );
+            }
+            tx.commit().await.expect("commit");
+        }
+        let other_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT entry_id FROM knowledge_entries WHERE collection = 'other' \
+             ORDER BY entry_id",
+        )
+        .fetch_all(&store.pool())
+        .await
+        .expect("list the other collection");
+        assert_eq!(
+            other_ids,
+            ["ke_0000", "ke_0001", "ke_0002", "ke_0003", "ke_0004"],
+            "the other collection is populated with the same ids"
+        );
         let scope = scope_of("spc_wren");
         let first = expect_ok(
             page(&store, &scope, "p_wren", "spc_wren", "wren", 2, None).await,

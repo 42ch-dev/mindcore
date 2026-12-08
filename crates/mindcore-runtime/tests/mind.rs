@@ -6272,6 +6272,119 @@ async fn a_written_document_reads_back_its_exact_bytes() {
     }
 }
 
+/// Markdown that only becomes structure under indentation or a blockquote is still prose: the
+/// document writes, reads back byte for byte, and every construct's words rank. An indented,
+/// blockquoted or setext heading would otherwise make the compiler refuse the envelope.
+#[tokio::test]
+async fn a_written_document_with_container_headings_stays_prose() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let text = "  ## Notes\n   ### Deep\n> ## Quote\n>>   ### Nested\n  > ## Indented\n\
+                >\t## Tabbed\nSetext title\n============\n---\n~~~\nfenced text\n~~~\n\
+                ```\ncode text\n```\nplain ## inline\n";
+
+    let written = ok(handle
+        .write_document(&source("spec.notes", text), None, "req-1")
+        .await);
+    assert_eq!(written.revision, Some(1));
+    let read = ok(handle.read_document("spec.notes", 1).await);
+    assert_eq!(read.bytes, text, "the exact bytes come back");
+
+    for word in [
+        "notes", "deep", "quote", "nested", "indented", "tabbed", "setext", "fenced", "code",
+        "inline",
+    ] {
+        assert!(
+            ok(handle.search(word, 10).await)
+                .iter()
+                .any(|hit| hit.handle.document.entry_id == "spec.notes"),
+            "{word} is searchable prose"
+        );
+    }
+}
+
+/// A document written through the public handle is still ranked after the Mind is reopened from
+/// disk: the tenant authorities, repository cache, store and handle are rebuilt from the same
+/// root, so the answer is persisted projection state rather than this process's memory.
+#[tokio::test]
+async fn a_written_document_is_still_searchable_after_the_mind_reopens() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    ok(handle
+        .write_document(
+            &source(
+                "spec.notes",
+                "Silver birch bark under snow\n银桦树的树皮在雪下\n",
+            ),
+            None,
+            "req-1",
+        )
+        .await);
+    assert!(
+        !ok(handle.search("birch", 10).await).is_empty(),
+        "the writer ranks its own document"
+    );
+    drop(handle);
+
+    let authorities = Arc::new(ok(mindcore_runtime::TenantAuthorities::open(
+        fixture._dir.path().join("authority"),
+    )
+    .await));
+    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
+        &authorities,
+    )));
+    let tenant = ok(authorities.for_tenant(TENANT).await);
+    ok(repos.for_tenant(TENANT).await);
+    let store = MindStore::open(&mindcore_runtime::authority_database(&tenant))
+        .await
+        .expect("the authority store reopens");
+    let reopened =
+        ok(
+            Mind::open_authenticated(&store, fixture.principal.clone(), &fixture.mind, &repos)
+                .await,
+        );
+
+    for query in ["birch", "银桦树的树皮在雪下"] {
+        assert!(
+            ok(reopened.search(query, 10).await)
+                .iter()
+                .any(|hit| hit.handle.document.entry_id == "spec.notes"),
+            "the reopened Mind still ranks the document: {query}"
+        );
+    }
+}
+
+/// S04-AC4 through the public handle: a grant's revision moves while the grant stays valid, so a
+/// fresh request is still admitted but the cursor minted before the move is refused — the cursor
+/// binds the authority state it was issued under, not only the authorization outcome.
+#[tokio::test]
+async fn knowledge_list_page_refuses_a_cursor_after_the_grant_revision_moved() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 6).await;
+    let handle = fixture.handle().await;
+    let first = ok(handle.knowledge_list_page(limit(2), None).await);
+    let cursor = first.next_cursor.clone().expect("the read continues");
+
+    let moved = sqlx::query(
+        "UPDATE memory_grants SET revision = revision + 1 \
+         WHERE space_id = ? AND principal_id = ?",
+    )
+    .bind(&fixture.mind)
+    .bind(OWNER)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("move the grant revision");
+    assert_eq!(moved.rows_affected(), 1, "the owner's live grant moved");
+
+    let fresh = ok(handle.knowledge_list_page(limit(2), None).await);
+    assert_eq!(fresh.entries.len(), 2, "a valid grant still pages");
+    assert_eq!(
+        reject_code(handle.knowledge_list_page(limit(2), Some(&cursor)).await),
+        SpokeRejectCode::CursorInvalid,
+        "a moved grant revision refuses the cursor while the grant stays valid"
+    );
+}
+
 /// A version-1 envelope stored by an earlier build still reads back through the same facade: the
 /// reader accepts both formats and the base64 copy stays the only authority for bytes.
 #[tokio::test]

@@ -2571,10 +2571,10 @@ fn source_envelope(entry_id: &str, bytes: &[u8]) -> String {
 /// ranks, never the bytes a reader restores.
 ///
 /// Line breaks are normalised (`\r\n` and a lone `\r` both end a line), a trailing space or tab
-/// is dropped, `<` is escaped so no stored text is inline HTML, and a line whose first character
-/// could open a heading, a fence or a setext underline is escaped, so no source text can inject
-/// structure into the envelope. Ordinary prose keeps its words, which is what makes the encrypted
-/// copy searchable at all.
+/// is dropped, `<` is escaped so no stored text is inline HTML, and a line whose container
+/// content could open a heading, a fence or a setext underline is escaped, so no source text can
+/// inject structure into the envelope. Ordinary prose keeps its words, which is what makes the
+/// encrypted copy searchable at all.
 fn envelope_prose(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut prose = String::with_capacity(text.len());
@@ -2588,21 +2588,11 @@ fn envelope_prose(bytes: &[u8]) -> String {
             prose.push('\n');
         }
         let line = line.trim_end_matches([' ', '\t']);
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        // A line that is only `-`/`=` is a setext underline or a rule; a leading `#`, `~` or
-        // backtick opens a heading or a fence. One backslash keeps each of them literal text.
-        let structural = line
-            .chars()
-            .next()
-            .is_some_and(|first| matches!(first, '#' | '~' | '`'))
-            || (!trimmed.is_empty()
-                && trimmed
-                    .chars()
-                    .all(|character| matches!(character, '-' | '=')));
-        if structural {
-            prose.push('\\');
-        }
-        for character in line.chars() {
+        let marker = structural_marker(line);
+        for (index, character) in line.char_indices() {
+            if Some(index) == marker {
+                prose.push('\\');
+            }
             match character {
                 '<' => prose.push_str("&lt;"),
                 // Control characters are not text the grammar or the tokenizer read.
@@ -2612,6 +2602,35 @@ fn envelope_prose(bytes: &[u8]) -> String {
         }
     }
     prose
+}
+
+/// The byte offset where `line` could open a Markdown block, after the up to three spaces and
+/// `>` markers a container may carry: a `#`, `~` or backtick marker, or a `-`/`=` line that is a
+/// setext underline or a rule. One backslash at that offset keeps the marker literal text; a
+/// marker inside a blockquote is escaped where it sits.
+fn structural_marker(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut offset = 0;
+    loop {
+        let mut spaces = 0;
+        while offset < bytes.len() && bytes[offset] == b' ' && spaces < 3 {
+            offset += 1;
+            spaces += 1;
+        }
+        if bytes.get(offset) == Some(&b'>') {
+            offset += 1;
+            if matches!(bytes.get(offset), Some(b' ' | b'\t')) {
+                offset += 1;
+            }
+            continue;
+        }
+        let marker = *bytes.get(offset)?;
+        return match marker {
+            b'#' | b'~' | b'`' => Some(offset),
+            b'-' | b'=' if bytes[offset..].iter().all(|byte| *byte == marker) => Some(offset),
+            _ => None,
+        };
+    }
 }
 
 /// The exact source bytes `entry_id`'s envelope carries, or a refusal when the version is not the
