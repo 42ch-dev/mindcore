@@ -628,7 +628,36 @@ let mind = mind.with_adoption_route(AdoptionRoute {
 ```
 
 The source collection is the host's: it writes the shared row `ke_shared` at revision 1 through the
-store's own carrier write, and adoption then copies it into the opened Mind.
+store's own carrier write, and adoption then copies it into the opened Mind. That row belongs to the
+shared scope, not to the Mind, so the host configures it on the store before any adoption:
+
+```rust
+use mindcore_runtime::KnowledgeEntry;
+
+let shared: KnowledgeEntry = serde_json::from_value(serde_json::json!({
+    "schema_version": 1,
+    "entry_id": "ke_shared",
+    "entry_type": "character",
+    "canonical_name": "row ke_shared",
+    "status": "confirmed",
+    "body": {},
+    "extensions": {},
+    "revision": 1,
+    "source_anchor": {
+        "schema_version": 1,
+        "source_id": "docs/ke_shared",
+        "extensions": {"mindcore": {}},
+    },
+}))
+.expect("a shared source row");
+ok(
+    store
+        .knowledge(KnowledgeScope::new("shared"))
+        .write_carrier_entry(shared, None)
+        .await,
+    "shared source",
+);
+```
 
 ```rust
 use mindcore_runtime::KnowledgeAdoptRequest;
@@ -675,9 +704,10 @@ for hit in ok(mind.search("birch", 10).await, "search") {
 
 A collection past the bounded list's 512 live entries is walked with the keyset page: pass
 `next_cursor` back as `cursor` until it is absent. The cursor names the Mind, its collection, the
-caller and the predicate it was issued under together with the collection's snapshot, so continuing
-another handle's page, or continuing after the collection or the grants moved, answers
-`CursorInvalid` rather than restarting or skipping.
+caller and the predicate it was issued under together with the collection's snapshot — never the
+handle that read the page. A second handle opened on the same Mind and scope continues it, while a
+cursor presented under another Mind, collection or caller, or after a row, a grant or the predicate
+moved, answers `CursorInvalid` rather than restarting or skipping.
 
 ```rust
 use std::num::NonZeroU32;
@@ -699,8 +729,9 @@ loop {
 }
 ```
 
-The whole journey — 513 ordinary rows written through `knowledge_put`, the document, the search,
-the exact-once walk, the cursor refusals and a cold reopen — is
+The whole journey — 513 ordinary rows written through `knowledge_put`, so 515 live rows with the
+carrier and the adopted copy, then the document, the search, the exact-once walk, the cursor refusals
+and a cold reopen — is
 [`crates/mindcore-consumer-tests/tests/knowledge_journey.rs`](../crates/mindcore-consumer-tests/tests/knowledge_journey.rs).
 
 ## Run the full story

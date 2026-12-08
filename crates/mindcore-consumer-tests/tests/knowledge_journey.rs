@@ -215,22 +215,14 @@ async fn walk(mind: &Mind) -> Vec<String> {
     }
 }
 
-/// One id appears exactly once, in ascending order, and every written row is there.
-fn assert_exact_once(seen: &[String]) {
-    // The carrier, the adopted copy and every written row.
-    assert_eq!(seen.len(), ROWS as usize + 2, "every live row exactly once");
-    let mut unique = seen.to_vec();
-    unique.sort();
-    unique.dedup();
-    assert_eq!(unique, seen, "ascending, with no duplicate and no gap");
-    assert_eq!(seen.first().map(String::as_str), Some("ke_0000"));
-    assert_eq!(seen.last().map(String::as_str), Some(SHARED_ENTRY));
-    for expected in ["ke_0512", "ke_carrier", SHARED_ENTRY] {
-        assert!(
-            seen.iter().any(|entry_id| entry_id == expected),
-            "{expected} is in the collection"
-        );
-    }
+/// The collection's complete live row set in ascending id order: every written row, the carrier
+/// the create answer named and the adopted copy the adoption answer named.
+fn expected_ids(carrier: &str, adopted: &str) -> Vec<String> {
+    let mut ids: Vec<String> = (0..ROWS).map(|index| format!("ke_{index:04}")).collect();
+    ids.push(carrier.to_owned());
+    ids.push(adopted.to_owned());
+    ids.sort();
+    ids
 }
 
 #[tokio::test]
@@ -244,6 +236,11 @@ async fn the_knowledge_journey_survives_a_store_reopen() {
     let adopted = serde_json::to_value(&adopted).expect("the adoption answer prints");
     assert_eq!(adopted["outcome"], "adopted");
     assert_eq!(adopted["entry"]["entry_id"], SHARED_ENTRY);
+    let adopted_id = adopted["entry"]["entry_id"]
+        .as_str()
+        .expect("the adoption answer names the copy")
+        .to_owned();
+    let expected = expected_ids(handle.carrier_entry_id(), &adopted_id);
     assert_eq!(
         adopted["entry"]["adoption_anchor"]["source_scope_id"],
         SHARED_SCOPE
@@ -268,7 +265,10 @@ async fn the_knowledge_journey_survives_a_store_reopen() {
             .await);
     }
     let seen = walk(&handle).await;
-    assert_exact_once(&seen);
+    assert_eq!(
+        seen, expected,
+        "every live row exactly once, in ascending id order"
+    );
     assert_eq!(
         reject_code(handle.knowledge_list().await),
         SpokeRejectCode::InternalError,
@@ -337,8 +337,8 @@ async fn the_knowledge_journey_survives_a_store_reopen() {
     );
     assert_eq!(
         walk(&reopened).await,
-        seen,
-        "the reopened collection pages in the same order"
+        expected,
+        "the reopened collection pages the same ordered ids"
     );
 
     // A row arriving between pages moves the snapshot, so the cursor refuses rather than

@@ -1,10 +1,12 @@
-//! The guided `docs/quickstart.md` step 9 snippets, assembled in one scope and executed in order.
+//! The guided `docs/quickstart.md` step 9 and step 10 snippets, assembled in one scope and
+//! executed in order.
 //!
 //! A tutorial's snippets are read as one program: the same `mind`, `created` and `record_id`
 //! carry from block to block, and a repeated `use` in that one scope is a compile error. This test
 //! is that assembly — one import list, the documented request shapes and order — so a snippet that
 //! would not compile or whose order is refused fails here instead of at a reader's keyboard.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use mindcore_runtime::ingest::{
@@ -13,12 +15,13 @@ use mindcore_runtime::ingest::{
 };
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
-    activation, authority_database, journal_dir, BatchState, CallerId, Capture,
-    MemoryCandidatesDismissRequest, MemoryCandidatesListRequest, MemoryRecordsCreateRequest,
-    MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest,
-    MemorySubjectsFenceRequest, MemorySubjectsGetRequest, Mind, MindStore, PolicyDecision,
-    PolicyHook, Principal, Reasoner, SettlementDraft, SpiError, SpokeRejectCode, SpokeResult,
-    StructuredReasonRequest, TenantAuthorities, TenantRepos,
+    activation, authority_database, journal_dir, AdoptionRoute, BatchState, CallerId, Capture,
+    KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeScope, MemoryCandidatesDismissRequest,
+    MemoryCandidatesListRequest, MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest,
+    MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest,
+    MemorySubjectsGetRequest, Mind, MindStore, PolicyDecision, PolicyHook, Principal, Reasoner,
+    SettlementDraft, SpiError, SpokeRejectCode, SpokeResult, StructuredReasonRequest,
+    TenantAuthorities, TenantRepos,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -584,5 +587,150 @@ async fn the_documented_step_8_composition_runs_beside_step_1_and_2() {
     }
 
     ingest_store.close().await;
+    store.close().await;
+}
+
+/// One ordinary knowledge row: the shape step 10's bulk writes put.
+fn knowledge_row(entry_id: &str) -> KnowledgeEntry {
+    serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "character",
+        "canonical_name": format!("row {entry_id}"),
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "revision": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{entry_id}"),
+            "extensions": {"mindcore": {}},
+        },
+    }))
+    .expect("a valid knowledge row")
+}
+
+/// The documented step 10 snippets in one scope and in order: the route on the handle, the host's
+/// shared source row, the adoption, the document write, the admitted search and the keyset walk.
+/// The step 1–2 composition is rebuilt here because the step 9 test's bare store cannot adopt or
+/// write a document.
+#[tokio::test]
+async fn the_documented_step_10_sequence_runs_as_assembled() {
+    let dir = TempDir::new().expect("temporary root");
+    std::fs::create_dir_all(dir.path().join("journal")).expect("the journal root");
+    let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
+    let tenant = ok(authorities.for_tenant("acme").await);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    ok(repos.for_tenant("acme").await);
+    ok(activation::activate(&tenant.pool).await);
+    let store = MindStore::open(&authority_database(&tenant))
+        .await
+        .expect("the tenant authority store");
+    let created = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Wren".to_string()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let principal: Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {"mindcore": {"tenant": "acme"}},
+    }))
+    .expect("the host principal");
+
+    // Step 10, route block: the host binds the shared source on the handle.
+    let mind = ok(Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await)
+        .with_journal_publisher(journal_dir(dir.path().join("journal")))
+        .with_adoption_route(AdoptionRoute {
+            scope_id: "spc_shared".to_owned(),
+            source: KnowledgeScope::new("shared"),
+        });
+
+    // Step 10, setup block: the shared row is the host's, written on the source collection.
+    let shared: KnowledgeEntry = serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": "ke_shared",
+        "entry_type": "character",
+        "canonical_name": "row ke_shared",
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "revision": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "docs/ke_shared",
+            "extensions": {"mindcore": {}},
+        },
+    }))
+    .expect("a shared source row");
+    ok(store
+        .knowledge(KnowledgeScope::new("shared"))
+        .write_carrier_entry(shared, None)
+        .await);
+
+    // Step 10, adopt block: the route copies the source into the opened Mind.
+    let adoption: KnowledgeAdoptRequest = serde_json::from_value(json!({
+        "source_scope_id": "spc_shared",
+        "source_entry_id": "ke_shared",
+        "source_revision": 1,
+        "destination_scope_id": created.id.as_str(),
+        "idempotency_key": "ke_shared-1",
+    }))
+    .expect("an adoption request");
+    let adopted = value_of!(&ok(mind.adopt(&adoption).await));
+    assert_eq!(adopted["outcome"], "adopted");
+    assert_eq!(
+        adopted["entry"]["adoption_anchor"]["source_scope_id"],
+        "spc_shared"
+    );
+
+    // Step 10, document block: one document through the same gate an import reaches.
+    let document = SourceDocument {
+        entry_id: "spec.notes".to_owned(),
+        bytes: "Silver birch bark under snow\n".to_owned(),
+    };
+    let written = value_of!(&ok(mind.write_document(&document, None, "req-1").await));
+    assert_eq!(written["entry_id"], "spec.notes");
+
+    // Step 10, search block: the admitted search ranks the document the handle wrote.
+    assert!(
+        ok(mind.search("birch", 10).await)
+            .iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.notes"),
+        "the documented search reaches the document"
+    );
+
+    // The documented walk is for a collection past 512 live entries, so seed the 513 ordinary
+    // rows it walks before paging.
+    for index in 0..513u32 {
+        ok(mind
+            .knowledge_put(knowledge_row(&format!("ke_{index:04}")), None)
+            .await);
+    }
+    let mut cursor: Option<String> = None;
+    let mut ids = Vec::new();
+    loop {
+        let page = ok(mind
+            .knowledge_list_page(NonZeroU32::new(200).expect("page limit"), cursor.as_deref())
+            .await);
+        ids.extend(page.entries.iter().map(|entry| entry.entry_id.clone()));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(
+        ids.len(),
+        515,
+        "513 ordinary rows, the carrier and the adopted copy"
+    );
+    let mut ascending = ids.clone();
+    ascending.sort();
+    ascending.dedup();
+    assert_eq!(ascending, ids, "ascending ids, each exactly once");
+
     store.close().await;
 }

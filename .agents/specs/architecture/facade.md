@@ -159,7 +159,7 @@ withheld document keeps the underlying read's own refusal, and a zero limit is t
 `knowledge_list_page(limit, cursor)` pages the same live, non-document rows `knowledge_list` lists,
 in `entry_id ASC` order, through the store's one keyset helper on one read transaction. It exists
 because the bounded list keeps its own contract: over 512 live entries `knowledge_list` still
-answers `COLLECTION_OVER_CAPACITY`, while a page is `1..=512` rows and zero or more is
+answers `COLLECTION_OVER_CAPACITY`, while a page is `1..=512` rows and zero or more than 512 is
 `INVALID_INPUT`. The cursor is
 `{ principal_id, space_id, collection, predicate_digest, after_entry_id, snapshot_digest }`: the
 caller, the Mind, its collection and the JCS SHA-256 of the admitted `Scope` it was issued under,
@@ -476,8 +476,8 @@ host that needs it embeds the adapter or the served surface directly.
 - `crates/mindcore-consumer-tests/tests/source_ingest.rs` — the source journey from outside the
   library, over the public API only: `cargo test --locked -p mindcore-consumer-tests --test source_ingest`.
 - `crates/mindcore-consumer-tests/tests/knowledge_journey.rs` — the knowledge journey from outside
-  the library: adoption, a document write, admitted search and a 513-row exact-once page walk
-  across a cold reopen:
+  the library: adoption, a document write, admitted search and a 515-row exact-once page walk (513
+  ordinary rows, the carrier and the adopted copy) across a cold reopen:
   `cargo test --locked -p mindcore-consumer-tests --test knowledge_journey`.
 - `crates/mindcore-consumer-tests/tests/material_to_mind.rs` — the material-to-Mind production
   journey from outside the library, mock reasoners included:
