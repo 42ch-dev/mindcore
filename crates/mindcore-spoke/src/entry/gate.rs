@@ -231,6 +231,38 @@ pub async fn write(
     }
 }
 
+/// What the publication worker observed, by request id (test evidence only).
+#[cfg(test)]
+mod publication_trace {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use super::sweep::Release;
+
+    #[derive(Clone, Debug)]
+    pub(super) struct Trace {
+        pub cancelled: bool,
+        pub answer_ok: bool,
+        pub already_exists: bool,
+        pub completion_ok: bool,
+        pub release: Option<Release>,
+    }
+
+    static LAST: Mutex<BTreeMap<String, Trace>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn record(request_id: &str, trace: Trace) {
+        LAST.lock()
+            .expect("the publication trace")
+            .insert(request_id.to_owned(), trace);
+    }
+
+    pub(super) fn take(request_id: &str) -> Option<Trace> {
+        LAST.lock()
+            .expect("the publication trace")
+            .remove(request_id)
+    }
+}
+
 /// One publication job's answer, its fence completion, and the worker-owned release.
 struct PublishedJob<T> {
     answer: Result<T, KnowledgeError>,
@@ -305,6 +337,11 @@ async fn publish_guarded<T: Send + 'static>(
         move |cancelled: mindcore_spi::Cancelled, transaction| {
             let _job_registration = job_registration;
             let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
+            #[cfg(test)]
+            receipt::gate::park_armed(&format!(
+                "publication-worker:{}",
+                release_observed.request_id
+            ));
             let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             let answer = match published {
                 Ok(answer) => answer,
@@ -337,6 +374,20 @@ async fn publish_guarded<T: Send + 'static>(
             } else {
                 None
             };
+            #[cfg(test)]
+            publication_trace::record(
+                &release_observed.request_id,
+                publication_trace::Trace {
+                    cancelled,
+                    answer_ok: answer.is_ok(),
+                    already_exists: matches!(answer, Err(KnowledgeError::AlreadyExists(_))),
+                    completion_ok: completion.is_ok(),
+                    release: release.as_ref().and_then(|answer| match answer {
+                        SpokeResult::Ok(release) => Some(*release),
+                        SpokeResult::Reject(_) => None,
+                    }),
+                },
+            );
             PublishedJob {
                 answer,
                 completion,
@@ -2040,6 +2091,110 @@ mod tests {
             "the fence after the job",
         );
         drop(fence);
+    }
+
+    /// Q01-AC28/AC33/AC31: a real single/batch write cancelled inside its publication worker must
+    /// keep the fence until rollback and SQL release finish, then return the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_single_and_batch_publication_cancellation() {
+        for count in [1_usize, 2_usize] {
+            let (services, _ran_on) = crate::entry::host_fixture::threaded();
+            let fixture = fixture_with_services(services.clone()).await;
+            let request_id = format!("req-cancel-publish-{count}");
+            let key = format!("publication-worker:{request_id}");
+            receipt::gate::arm(&key);
+
+            let pool = fixture.db.pool.clone();
+            let write_store = fixture.store.clone();
+            let write_services = services.clone();
+            let request_id_for_write = request_id.clone();
+            let writing = tokio::spawn(async move {
+                let bytes: Vec<Vec<u8>> = (0..count)
+                    .map(|index| document(&format!("spec.{index}"), "first", "cancelled"))
+                    .collect();
+                let targets: Vec<Target> = bytes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bytes)| target(&format!("spec.{index}"), None, bytes))
+                    .collect();
+                let digest = digest(10 + count as u8);
+                super::write(
+                    &pool,
+                    &write_store,
+                    &GateRequest {
+                        principal_id: PRINCIPAL,
+                        session_id: SESSION,
+                        request_id: &request_id_for_write,
+                        request_digest: &digest,
+                        tool: "knowledge-port",
+                        targets,
+                        dependencies: None,
+                        lease_expires_at: LEASE,
+                    },
+                    &write_services,
+                )
+                .await
+            });
+
+            let key_for_wait = key.clone();
+            tokio::task::spawn_blocking(move || receipt::gate::wait_until_parked(&key_for_wait))
+                .await
+                .expect("the park waiter");
+            writing.abort();
+            let _ = writing.await;
+
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    super::publish_fence(&fixture.db.pool),
+                )
+                .await
+                .is_err(),
+                "a cancelled publication released the fence under its worker"
+            );
+
+            receipt::gate::release(&key);
+            let fence = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                super::publish_fence(&fixture.db.pool),
+            )
+            .await
+            .expect("the worker ended and released the connection");
+            let fence = match fence {
+                SpokeResult::Ok(fence) => fence,
+                SpokeResult::Reject(reject) => panic!("the fence after cancellation: {reject:?}"),
+            };
+            drop(fence);
+
+            // The fence returns before SQL release finishes: wait for the worker's typed
+            // Release result, which is recorded only after the erased completion returns.
+            let trace = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(trace) = publication_trace::take(&request_id) {
+                        break trace;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the worker finished SQL release");
+            assert!(
+                trace.cancelled,
+                "the worker did not observe the caller's cancellation: {trace:?}"
+            );
+            assert!(
+                trace.answer_ok && !trace.already_exists,
+                "the fresh publication did not answer as expected: {trace:?}"
+            );
+            assert!(
+                trace.completion_ok,
+                "the fence did not complete, so SQL release was skipped: {trace:?}"
+            );
+            assert!(
+                trace.release.is_some(),
+                "the worker did not finish SQL release: {trace:?}"
+            );
+        }
     }
 
     /// Q01-AC28: an attempt whose caller disappears before installation is revoked by the worker.
