@@ -38,8 +38,10 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 candidate 的发现与 `dismiss_candidate`、record 的 create/get/list/update/promote/delete、
 `issue_grant`、`list_grants`、`revoke_grant`，以及 `freeze` 与 `unfreeze`——各自向同一个 adapter
 提交一个请求。`knowledge_get`、`knowledge_put` 与 `knowledge_list` 组合 scoped
-store；`cognition_read` 与 `deliberate` 抵达当前判断及其背后的 workflows。没有任何方法替你选择
-collection、owner 或视角，也没有任何方法替你选择 subject。
+store；`adopt` 经宿主绑定的 route 复制一条共享源，`write_document` 经 document gate 写入一条
+源文档，`search` 只对调用者当前获准的文档排序，`knowledge_list_page` 以 keyset cursor 走过超出
+列表 512 行上限的 collection；`cognition_read` 与 `deliberate` 抵达当前判断及其背后的
+workflows。没有任何方法替你选择 collection、owner 或视角，也没有任何方法替你选择 subject。
 
 ## 三种接入方式
 
@@ -228,13 +230,14 @@ chunk 是确定且无损的。`utf8-lines-v1` 在 4096 字节窗口内遇到第�
 内），更长的行则在上界之前最后一个 code point 边界处切分，每个 span 用 BLAKE3 计算 digest；按序拼接的 chunk
 字节可以无缝隙、无重叠地重建精确的已存源字节，每个 `chunk_id` 由文档、版本、ordinal、span 与 digest 推导。
 
-源文档旅程、material-to-Mind 生产旅程与 Memory 生命周期旅程都由库外的 crate 断言，它只依赖
+源文档旅程、material-to-Mind 生产旅程、Memory 生命周期旅程与知识旅程都由库外的 crate 断言，它只依赖
 `mindcore-runtime`，不接触其下任何一层：
 
 ```sh
 cargo test --locked -p mindcore-consumer-tests --test source_ingest
 cargo test --locked -p mindcore-consumer-tests --test material_to_mind
 cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle
+cargo test --locked -p mindcore-consumer-tests --test knowledge_journey
 ```
 
 ## 服务对端

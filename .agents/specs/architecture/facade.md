@@ -65,7 +65,9 @@ destination are the host's and the Mind's, never request-selected.
 | `freeze` / `unfreeze` | the memory adapter's `freeze_space` and `unfreeze_space` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`; the freeze/unfreeze transitions are the adapter's |
 | `knowledge_get(entry_id, revision)` | `read_entry`, or `read_entry_at_revision` when a revision is named, on the row's collection | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_put(entry, expected)` | `write_entry` — the one cognition validation boundary — on the row's collection | one `BEGIN IMMEDIATE`, committed | space-wide `knowledge_write` |
-| `knowledge_list()` | `list_entries_in` on the row's collection — bounded: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and the facade offers no pagination | one read transaction, rolled back | space-wide `knowledge_read` |
+| `knowledge_list()` | `list_entries_in` on the row's collection — the bounded list: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and `knowledge_list_page` is the separate path past that bound | one read transaction, rolled back | space-wide `knowledge_read` |
+| `knowledge_list_page(limit, cursor)` | the store's `knowledge_entry_page` keyset helper on the row's collection — the same live, non-document predicate and `entry_id ASC` order as `knowledge_list`, `1..=512` rows per page | one read transaction, rolled back | space-wide `knowledge_read` |
+| `search(query, limit)` | the retained port's `layered_read` and `ensure` over the Mind's registered collection, then the served reader's own `search` under the handle-bound scope: discovery admits the candidates, ranking admits every section, and every hit is re-authorized; the facade adds no lexical or vector implementation | the served reader's own read path; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
 | `import_documents(&DocumentImport)` | `entry::batch::documents_with_request_digest` — the existing document gate, which also returns the request digest it bound — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
 | `adopt(&KnowledgeAdoptRequest)` | the existing `AdoptionService` over the host-bound `AdoptionRoute`: one immediate-write transaction covering the grant check, the registry destination, the retirement terminal, the destination read and the create-only copy | the adoption port's one `BEGIN IMMEDIATE`, committed only when a copy was written | the adoption port's `knowledge_write` and `knowledge_read` on that transaction, after the facade has forced the route and the opened Mind |
@@ -142,6 +144,30 @@ raw SQL nor a document-specific writer. The gate's answer carries
 second version; an unnamed base is a create and cannot replace an occupied id, and a named base
 must be the live version. A document is not a knowledge row, so the live row list keeps its own
 contract and does not carry it.
+
+### Admitted search and keyset pagination
+
+`search(query, limit)` adds no lexical or vector implementation. The handle takes the retained
+port's `layered_read`, resolves the Mind's registered collection, runs the port's `ensure` — the
+published heads are adopted and every lagging document is brought current before anything ranks it
+— and calls the served reader's own `search` under the handle-bound scope. Discovery admits the
+candidate set, the set is pinned before ranking, only admitted sections are ranked, and every hit
+is re-derived and re-authorized. A revoked grant, a moved projection, a lagging document or a
+withheld document keeps the underlying read's own refusal, and a zero limit is the caller's
+`INVALID_INPUT` before any read; the facade invents no hit.
+
+`knowledge_list_page(limit, cursor)` pages the same live, non-document rows `knowledge_list` lists,
+in `entry_id ASC` order, through the store's one keyset helper on one read transaction. It exists
+because the bounded list keeps its own contract: over 512 live entries `knowledge_list` still
+answers `COLLECTION_OVER_CAPACITY`, while a page is `1..=512` rows and zero or more is
+`INVALID_INPUT`. The cursor is
+`{ principal_id, space_id, collection, predicate_digest, after_entry_id, snapshot_digest }`: the
+caller, the Mind, its collection and the JCS SHA-256 of the admitted `Scope` it was issued under,
+plus the collection's snapshot digest. Continuing another Mind's or another caller's page, or
+continuing after a row, a grant or the predicate moved, answers `CURSOR_INVALID` — never a silent
+restart or a skipped row. The snapshot digest is retained for exactly that: an entry-id cursor
+alone cannot see inserts, deletes or revisions between pages. Document cards are not rows; they
+reach search and the view surface, and neither the list nor its page silently adds them.
 
 ### The `review` fold
 
@@ -397,6 +423,12 @@ host that needs it embeds the adapter or the served surface directly.
   `NOT_AUTHORIZED`.
 - `write_document` reaches the same single-put gate an import does; it adds no writer, moves no
   validation point and preserves the gate's receipt extension.
+- `search` ranks only the caller's currently admitted documents and adds no ranking
+  implementation; every candidate set and every hit is re-authorized on live authority.
+- `knowledge_list_page` visits every live non-document row of an unchanged collection exactly once
+  in `entry_id` order. A cursor is bound to the Mind, its collection, the caller and the predicate
+  it was issued under, and a moved snapshot refuses it `CURSOR_INVALID` rather than restarting or
+  skipping; the bounded `knowledge_list` keeps its own 512-row contract and refusal.
 - An adopted copy keeps the port's anchor, retirement terminal and repeat rules; the facade
   re-derives none of them.
 - A subjectless `deliberate` settles only on space-level admission and writes its record with the
@@ -443,6 +475,10 @@ host that needs it embeds the adapter or the served surface directly.
 - `crates/mindcore-runtime/src/ingest.rs` — source import/read and the run/status/resume surface.
 - `crates/mindcore-consumer-tests/tests/source_ingest.rs` — the source journey from outside the
   library, over the public API only: `cargo test --locked -p mindcore-consumer-tests --test source_ingest`.
+- `crates/mindcore-consumer-tests/tests/knowledge_journey.rs` — the knowledge journey from outside
+  the library: adoption, a document write, admitted search and a 513-row exact-once page walk
+  across a cold reopen:
+  `cargo test --locked -p mindcore-consumer-tests --test knowledge_journey`.
 - `crates/mindcore-consumer-tests/tests/material_to_mind.rs` — the material-to-Mind production
   journey from outside the library, mock reasoners included:
   `cargo test --locked -p mindcore-consumer-tests --test material_to_mind`.

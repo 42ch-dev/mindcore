@@ -18,6 +18,7 @@ It is a guided path, not a complete API reference. The record model is in
 3. Write the carrier with one cognition record and read the derived `MindState`.
 4. Import source documents, produce a Mind from them and resume an interrupted run.
 5. Drive the rest of the Memory lifecycle: subjects, candidates, records, grants and freeze.
+6. Adopt shared knowledge, write a document, search it and page a collection past 512 rows.
 
 ## Prerequisites
 
@@ -318,7 +319,7 @@ println!("{}", serde_json::to_string_pretty(&cognition.mind_state).expect("the s
 A fresh carrier answers `None` — a Mind without a judgment is a state, not an error. `MindState` is
 derived on every read, never stored a second time. `knowledge_list` sits on the same handle; it is
 bounded, and a collection over 512 live entries answers the store's own
-`COLLECTION_OVER_CAPACITY` rather than paging.
+`COLLECTION_OVER_CAPACITY`. Step 10 covers the separate page path for a collection past that bound.
 
 ## 7. Deliberate, when the host supplies a reasoner
 
@@ -609,6 +610,98 @@ anything beneath `mindcore-runtime`, is
 [`crates/mindcore-consumer-tests/tests/memory_lifecycle.rs`](../crates/mindcore-consumer-tests/tests/memory_lifecycle.rs);
 this step's own snippets, assembled in one scope and run in the order above, are
 [`crates/mindcore-consumer-tests/tests/quickstart_sequence.rs`](../crates/mindcore-consumer-tests/tests/quickstart_sequence.rs).
+
+## 10. Adopt shared knowledge, write a document, search and page
+
+The scoped store also carries the shared-source path. The host binds the adoption route when it
+builds the handle: the route names the host's shared collection and the wire id recorded in every
+copy's anchor, never a destination. A handle without a route refuses every adoption with the fixed
+`NotAuthorized` before any read.
+
+```rust
+use mindcore_runtime::{AdoptionRoute, KnowledgeScope};
+
+let mind = mind.with_adoption_route(AdoptionRoute {
+    scope_id: "spc_shared".to_owned(),
+    source: KnowledgeScope::new("shared"),
+});
+```
+
+The source collection is the host's: it writes the shared row `ke_shared` at revision 1 through the
+store's own carrier write, and adoption then copies it into the opened Mind.
+
+```rust
+use mindcore_runtime::KnowledgeAdoptRequest;
+
+let adoption: KnowledgeAdoptRequest = serde_json::from_value(serde_json::json!({
+    "source_scope_id": "spc_shared",
+    "source_entry_id": "ke_shared",
+    "source_revision": 1,
+    "destination_scope_id": created.id.as_str(),
+    "idempotency_key": "ke_shared-1",
+}))
+.expect("an adoption request");
+let adopted = ok(mind.adopt(&adoption).await, "adopt");
+```
+
+`adopt` forces the route's source and the opened Mind over the request before the port's one
+transaction admits the caller, resolves the destination, walks the retirement chain and writes the
+anchored copy; a repeat answers `already_present` from the stored anchor. `write_document` is the
+same single-put gate an import reaches, for one source: the exact UTF-8 text travels in the
+canonical envelope, and the answer carries `extensions.mindcore.write_receipt`.
+
+```rust
+use mindcore_runtime::ingest::SourceDocument;
+
+let document = SourceDocument {
+    entry_id: "spec.notes".to_owned(),
+    bytes: "Silver birch bark under snow\n".to_owned(),
+};
+let written = ok(
+    mind.write_document(&document, None, "req-1").await,
+    "write document",
+);
+```
+
+A written document is not a knowledge row: `knowledge_list` and `knowledge_list_page` do not carry
+it. `search` ranks the documents the caller is admitted to and re-authorizes every hit on live
+authority, so a revoked grant or a withheld document keeps the read refusal.
+
+```rust
+for hit in ok(mind.search("birch", 10).await, "search") {
+    println!("{} {:.3}", hit.handle.document.entry_id, hit.score);
+}
+```
+
+A collection past the bounded list's 512 live entries is walked with the keyset page: pass
+`next_cursor` back as `cursor` until it is absent. The cursor names the Mind, its collection, the
+caller and the predicate it was issued under together with the collection's snapshot, so continuing
+another handle's page, or continuing after the collection or the grants moved, answers
+`CursorInvalid` rather than restarting or skipping.
+
+```rust
+use std::num::NonZeroU32;
+
+let mut cursor = None;
+loop {
+    let page = ok(
+        mind.knowledge_list_page(NonZeroU32::new(200).expect("page limit"), cursor.as_deref())
+            .await,
+        "page",
+    );
+    for entry in &page.entries {
+        println!("{}", entry.entry_id);
+    }
+    match page.next_cursor {
+        Some(next) => cursor = Some(next),
+        None => break,
+    }
+}
+```
+
+The whole journey — 513 ordinary rows written through `knowledge_put`, the document, the search,
+the exact-once walk, the cursor refusals and a cold reopen — is
+[`crates/mindcore-consumer-tests/tests/knowledge_journey.rs`](../crates/mindcore-consumer-tests/tests/knowledge_journey.rs).
 
 ## Run the full story
 
