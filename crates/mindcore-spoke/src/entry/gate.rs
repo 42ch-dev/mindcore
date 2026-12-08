@@ -594,7 +594,7 @@ async fn steps(
     // worker commits it before the post-fence settlement below.
     let (published, completion) = {
         let fence = match publish_fence(pool).await {
-            SpokeResult::Ok(fence) => mindcore_sqlite::Fence::new(fence),
+            SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => {
                 ok!(unwind(pool, store, &observed).await);
                 return SpokeResult::Reject(reject);
@@ -1573,6 +1573,10 @@ pub(crate) fn unsettled<T>() -> SpokeResult<T> {
 
 /// §2.3's mapping for one step's document-store refusal.
 fn store_refusal(error: KnowledgeError, step: &str) -> SpokeReject {
+    // A blocking job that did not finish keeps the host's own refusal, details included.
+    if let Some(reject) = error.host_blocking_refusal() {
+        return reject;
+    }
     match error {
         KnowledgeError::AttemptRevoked => refusal(
             SpokeRejectCode::RevisionConflict,
@@ -1806,6 +1810,45 @@ mod tests {
         );
     }
 
+    /// Q01-AC17: the fence is completed by the host's completion hook, never by the worker's own
+    /// runtime. The fixture's workers are plain `std::thread`s; the composed executor is the only
+    /// runtime, and a normal publication commits through it and hands the tenant's one connection
+    /// back before the call returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publication_completes_through_the_host_completion_hook() {
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let bytes = document("spec.a", "first", "the gate is shut");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-completion-hook",
+            request_digest: &digest(9),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &bytes)],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+
+        let receipt =
+            match super::write(&fixture.db.pool, &fixture.store, &request, &services).await {
+                SpokeResult::Ok(receipt) => receipt,
+                SpokeResult::Reject(reject) => panic!("the write: {reject:?}"),
+            };
+        assert!(matches!(receipt, Receipt::Committed(_)), "{receipt:?}");
+        assert!(head(&fixture, "spec.a").await.is_some(), "the head moved");
+        assert!(
+            !ran_on.lock().expect("worker record").is_empty(),
+            "the publication ran on the host's worker"
+        );
+        // The worker committed the fence through the host executor, so the connection is back.
+        let fence = expect_ok(
+            super::publish_fence(&fixture.db.pool).await,
+            "the fence after the publication",
+        );
+        drop(fence);
+    }
+
     /// Q01-AC13, Q01-AC10: an ordinary publication's fence is owned by the submitted job, so
     /// cancelling the waiting call releases nothing; the worker's own rollback then hands the
     /// tenant's one connection back. Both publication branches publish through this same seam.
@@ -1818,7 +1861,7 @@ mod tests {
         let (services, gate) = crate::entry::host_fixture::gated();
         let fence = expect_ok(super::publish_fence(&pool).await, "the publication fence");
         let awaiting = tokio::spawn(async move {
-            crate::entry::fenced_job(&services, mindcore_sqlite::Fence::new(fence), || {
+            crate::entry::fenced_job(&services, fence, || {
                 Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
             })
             .await

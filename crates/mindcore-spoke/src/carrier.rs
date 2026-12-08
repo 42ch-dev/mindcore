@@ -568,6 +568,9 @@ fn leaf_layer_not_served() -> SpokeReject {
 /// A read failure as the tool states it: a capability refusal stays the fixed no-detail refusal,
 /// a named layer fault keeps its reason, and everything else is the fixed storage text.
 fn read_refusal(error: KnowledgeError) -> SpokeReject {
+    if let Some(reject) = error.host_blocking_refusal() {
+        return reject;
+    }
     match error {
         KnowledgeError::CapabilityUnavailable(_) => SpokeReject {
             code: SpokeRejectCode::NotAuthorized,
@@ -673,5 +676,42 @@ fn invalid(reason: &str, message: impl Into<String>) -> SpokeReject {
         code: SpokeRejectCode::InvalidInput,
         message: message.into(),
         details: Some(details),
+    }
+}
+
+/// Q01-AC18: the carrier view keeps a host blocking failure's own refusal.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_join_failure_keeps_the_hosts_refusal() {
+        let mut details = serde_json::Map::new();
+        details.insert(
+            "kind".to_owned(),
+            serde_json::Value::String("blocking_join_failed".to_owned()),
+        );
+        details.insert(
+            "retry_class".to_owned(),
+            serde_json::Value::String("retryable".to_owned()),
+        );
+        let reject = read_refusal(KnowledgeError::HostBlockingFailed {
+            message: "the host blocking service failed to finish a job".to_owned(),
+            details,
+        });
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
     }
 }

@@ -9,13 +9,13 @@
 //! bounded by the configured tenant set rather than by traffic.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::{off_caller_owned, HostServices, SpiError};
 use mindcore_sqlite::{directory_leaf, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 /// What an in-crate test may observe about the repository open ordering: whether the directory's
 /// identity was already claimed at the instant `init` ran, per leaf.
@@ -78,9 +78,62 @@ pub const REPOSITORY: &str = "knowledge.git";
 pub struct TenantRepos {
     authorities: Arc<TenantAuthorities>,
     opened: Mutex<BTreeMap<String, Arc<GitDocumentStore>>>,
+    /// One open in flight per tenant, beside — not inside — the published cache.
+    opening: Arc<StdMutex<BTreeMap<String, Arc<InFlight>>>>,
     /// The execution seams a tenant's open and recovery run under. The cache fills it from the
     /// host's value, and the sweeper and every split write read the same one back.
     services: HostServices,
+}
+
+/// The one open of a tenant that has not ended yet.
+///
+/// It is created before the open's first await and moved into the job that runs recovery, so a
+/// cancelled caller abandons only its own wait: the record survives until recovery, claim handoff
+/// and cache publication end. A second open of the tenant is a waiter, never a second recovery,
+/// and it may not return a store before this open's owner completes.
+struct InFlight {
+    store: StdMutex<Option<Arc<GitDocumentStore>>>,
+    finished: watch::Sender<bool>,
+    openings: Arc<StdMutex<BTreeMap<String, Arc<InFlight>>>>,
+    tenant: String,
+}
+
+impl InFlight {
+    /// Hand the opened store to anyone waiting on this open.
+    fn publish(&self, store: Arc<GitDocumentStore>) {
+        *self.store.lock().expect("the in-flight store") = Some(store);
+    }
+
+    /// The store this open published, if it is still there.
+    fn published(&self) -> Option<Arc<GitDocumentStore>> {
+        self.store.lock().expect("the in-flight store").clone()
+    }
+
+    /// End this open: remove its owner entry, then wake every waiter.
+    fn finish(&self) {
+        let mut openings = self.openings.lock().expect("the in-flight owners");
+        if let Some(current) = openings.get(&self.tenant) {
+            if std::ptr::eq(Arc::as_ptr(current), self) {
+                openings.remove(&self.tenant);
+            }
+        }
+        drop(openings);
+        let _ = self.finished.send(true);
+    }
+}
+
+/// One open's ownership of its in-flight record, held by the recovery job.
+///
+/// Dropping it ends the open — including when a cancelled caller's result is dropped on the worker
+/// — so the record is never removed by a caller's `Drop` before recovery ended.
+struct Opening {
+    in_flight: Arc<InFlight>,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.in_flight.finish();
+    }
 }
 
 impl TenantRepos {
@@ -88,6 +141,7 @@ impl TenantRepos {
         Self {
             authorities,
             opened: Mutex::new(BTreeMap::new()),
+            opening: Arc::default(),
             services: HostServices::single_threaded(),
         }
     }
@@ -115,13 +169,58 @@ impl TenantRepos {
 
     /// The tenant's document store, created and recovered on first use.
     ///
-    /// The cache lock is held across the open, so two concurrent callers cannot build two stores
-    /// for one tenant — and two recovery passes cannot race on one repository.
+    /// One open per tenant runs at a time: the caller that claims the in-flight owner runs
+    /// recovery and publishes the store, and every other caller of the same tenant waits for that
+    /// owner to finish — no cache lock is held across that wait, and no second recovery starts.
+    /// A cancelled owner is ended by its job, not by the caller's `Drop`.
     pub async fn for_tenant(&self, tenant: &str) -> SpokeResult<Arc<GitDocumentStore>> {
-        let mut opened = self.opened.lock().await;
-        if let Some(store) = opened.get(tenant) {
-            return SpokeResult::Ok(Arc::clone(store));
+        loop {
+            if let Some(store) = self.opened.lock().await.get(tenant) {
+                return SpokeResult::Ok(Arc::clone(store));
+            }
+            let (in_flight, owner) = self.claim_open(tenant);
+            let Some(owner) = owner else {
+                // Another caller owns this tenant's open: wait for it, with no cache lock held.
+                let mut done = in_flight.finished.subscribe();
+                let _ = done.wait_for(|finished| *finished).await;
+                if let Some(store) = in_flight.published() {
+                    return SpokeResult::Ok(store);
+                }
+                continue;
+            };
+            // The cache may have been filled between the check above and claiming the owner.
+            if let Some(store) = self.opened.lock().await.get(tenant) {
+                drop(owner);
+                return SpokeResult::Ok(Arc::clone(store));
+            }
+            return self.open_tenant(tenant, owner).await;
         }
+    }
+
+    /// Claim this tenant's in-flight record, or join the open already running.
+    fn claim_open(&self, tenant: &str) -> (Arc<InFlight>, Option<Opening>) {
+        let mut openings = self.opening.lock().expect("the in-flight owners");
+        if let Some(current) = openings.get(tenant) {
+            return (Arc::clone(current), None);
+        }
+        let (finished, _) = watch::channel(false);
+        let in_flight = Arc::new(InFlight {
+            store: StdMutex::new(None),
+            finished,
+            openings: Arc::clone(&self.opening),
+            tenant: tenant.to_owned(),
+        });
+        openings.insert(tenant.to_owned(), Arc::clone(&in_flight));
+        (Arc::clone(&in_flight), Some(Opening { in_flight }))
+    }
+
+    /// Run one tenant's open and publish its store, owning the in-flight record until the end.
+    async fn open_tenant(
+        &self,
+        tenant: &str,
+        owner: Opening,
+    ) -> SpokeResult<Arc<GitDocumentStore>> {
+        let in_flight = Arc::clone(&owner.in_flight);
         let db = match self.authorities.for_tenant(tenant).await {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -147,15 +246,14 @@ impl TenantRepos {
         note_claim_at_init(&self.authorities, &path);
         // Init runs recovery, which is filesystem and object work: the host's worker owns it, so a
         // served write's first labelled call does not block the worker that awaits this open. The
-        // claim travels with the job and is handed back with the store, so cancelling this open
-        // releases neither: the identity stays taken until `init` ends, and it serializes the next
-        // open of the same leaf.
+        // claim and the in-flight owner travel with the job: cancelling this open releases
+        // neither — the identity stays taken and the next open of the tenant waits for this one.
         let initialized = off_caller_owned(&self.services, move |_cancelled| {
-            (claim, GitDocumentStore::init(&path))
+            (claim, owner, GitDocumentStore::init(&path))
         })
         .await;
-        let (claim, initialized) = match initialized {
-            Ok(pair) => pair,
+        let (claim, owner, initialized) = match initialized {
+            Ok(triple) => triple,
             Err(SpiError::Settlement(reject)) => return SpokeResult::Reject(reject),
             Err(error) => {
                 let reason =
@@ -174,7 +272,14 @@ impl TenantRepos {
                 return spoke_reject(SpokeRejectCode::InternalError, reason, None);
             }
         };
-        opened.insert(tenant.to_string(), Arc::clone(&store));
+        // Publish once, then end the open: a waiter that wakes up sees this store rather than
+        // starting a recovery of its own.
+        in_flight.publish(Arc::clone(&store));
+        self.opened
+            .lock()
+            .await
+            .insert(tenant.to_owned(), Arc::clone(&store));
+        drop(owner);
         SpokeResult::Ok(store)
     }
 
@@ -361,6 +466,97 @@ mod tests {
         assert!(
             acme.repo_path.join("HEAD").is_file(),
             "the cancelled open's job still initialized the repository"
+        );
+    }
+
+    /// Q01-AC16: canceling one opener leaves the tenant's in-flight owner intact; a second open of
+    /// the same tenant waits for it without the cache lock, starts no second recovery, and cannot
+    /// publish or return a store before the first open's job ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_open_waits_for_the_cancelled_one() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let (services, gate) = crate::entry::host_fixture::gated();
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities)).with_host_services(services.clone()),
+        );
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        let worker_gate = gate.clone();
+        let worker_repos = Arc::clone(&repos);
+        let cancelling = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                let mut future = Box::pin(worker_repos.for_tenant("acme"));
+                loop {
+                    if std::future::Future::poll(future.as_mut(), &mut cx).is_ready() {
+                        return;
+                    }
+                    if worker_gate.wait_started(std::time::Duration::from_millis(10)) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                cancelled_tx.send(()).expect("the test is waiting");
+                drop(future);
+            })
+        });
+
+        cancelled_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the open was cancelled while `init` ran");
+        // The in-flight owner survives the cancelled caller: a second open is a waiter, not a
+        // second recovery, and it holds no cache lock while it waits.
+        let retry = {
+            let repos = Arc::clone(&repos);
+            tokio::spawn(async move { repos.for_tenant("acme").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            gate.starts(),
+            1,
+            "a second open started a second recovery while the first was in flight"
+        );
+        assert!(
+            !retry.is_finished(),
+            "a second open returned before the first open's job ended"
+        );
+        assert!(
+            repos.opened.lock().await.get("acme").is_none(),
+            "the cancelled open published its store before its job ended"
+        );
+
+        gate.release();
+        cancelling.join().expect("the open thread");
+        match retry.await.expect("the second open") {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the second open: {reject:?}"),
+        }
+        assert!(
+            gate.starts() >= 2,
+            "the second open ran its own recovery once the first owner ended"
+        );
+        assert!(
+            repos.opened.lock().await.get("acme").is_some(),
+            "the second open published the store"
+        );
+        assert!(
+            acme.repo_path.join("HEAD").is_file(),
+            "the repository is initialized"
         );
     }
 

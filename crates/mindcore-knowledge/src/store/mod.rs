@@ -544,6 +544,14 @@ impl GitDocumentStore {
         let owned = self.clone();
         match mindcore_spi::off_caller(self.services(), move || job(&owned)).await {
             Ok(answer) => answer,
+            // A job that did not finish keeps its cause: the seam's message and its retry class
+            // travel to the consumer boundary instead of a flattened provider failure.
+            Err(mindcore_spi::SpiError::Settlement(reject)) => {
+                Err(KnowledgeError::HostBlockingFailed {
+                    message: reject.message,
+                    details: reject.details.unwrap_or_default(),
+                })
+            }
             Err(error) => Err(KnowledgeError::ProviderFailed(error.to_string())),
         }
     }

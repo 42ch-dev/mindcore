@@ -22,6 +22,7 @@
 //! handle a caller opens over one Mind.
 
 mod adoption;
+mod completion;
 mod frame;
 pub mod frame_tool;
 mod history_dedup;
@@ -72,6 +73,7 @@ use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 
 pub use adoption::AdoptionRoute;
+pub use completion::TokioCompletion;
 // The scope type an `AdoptionRoute` names its source with: a host building the route does not
 // reach into the storage crate for it.
 pub use journal::journal_dir;

@@ -189,10 +189,13 @@ async fn moved_dependencies(
             Ok(Some(head)) => head.version,
             Ok(None) => 0,
             Err(error) => {
+                if let Some(reject) = error.host_blocking_refusal() {
+                    return SpokeResult::Reject(reject);
+                }
                 return internal(format!(
                     "the head of dependency {}/{} could not be read: {error}",
                     dependency.collection, dependency.entry_id
-                ))
+                ));
             }
         };
         if observed != dependency.version {
@@ -537,6 +540,37 @@ mod tests {
         assert_eq!(
             stored,
             r#"[{"collection":"mind_wren","entry_id":"spec.a","version":1},{"collection":"mind_wren","entry_id":"spec.b","version":2}]"#
+        );
+    }
+
+    /// Q01-AC18: a dependency head whose blocking job did not finish answers the host's own
+    /// refusal instead of a flattened storage sentence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_failure_keeps_the_hosts_refusal() {
+        let fixture = fixture().await;
+        let observed = admit(&fixture, &dependencies(&[("spec.a", 1)])).await;
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(crate::entry::host_fixture::failing());
+        let reject = expect_reject(
+            observe_dependency_moves(&store, &observed).await,
+            "the failed dependency read",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
         );
     }
 

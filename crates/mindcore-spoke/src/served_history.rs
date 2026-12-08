@@ -434,6 +434,9 @@ fn history_absent<T>(document: &DocumentRef) -> SpokeResult<T> {
 /// A store answer as the served face states it: absence stays absence, an unusable range is the
 /// caller's input, and every other failure is the fixed storage text — never the store's own.
 fn history_refusal<T>(error: KnowledgeError, document: &DocumentRef) -> SpokeResult<T> {
+    if let Some(reject) = error.host_blocking_refusal() {
+        return SpokeResult::Reject(reject);
+    }
     match error {
         KnowledgeError::NotFound(_) => history_absent(document),
         KnowledgeError::InvalidDocument(_) => spoke_reject(
@@ -442,5 +445,58 @@ fn history_refusal<T>(error: KnowledgeError, document: &DocumentRef) -> SpokeRes
             None,
         ),
         _ => storage_unavailable(),
+    }
+}
+
+/// Q01-AC18: the served history face keeps a host blocking failure's own refusal.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use spoke_operations::SpokeReject;
+
+    #[test]
+    fn a_join_failure_keeps_the_hosts_refusal() {
+        let document = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.a".to_owned(),
+        };
+        let reject = match history_refusal::<()>(host_failure_error(), &document) {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("a failed worker cannot answer"),
+        };
+        assert_host_refusal(&reject);
+    }
+
+    fn host_failure_error() -> KnowledgeError {
+        let mut details = serde_json::Map::new();
+        details.insert(
+            "kind".to_owned(),
+            serde_json::Value::String("blocking_join_failed".to_owned()),
+        );
+        details.insert(
+            "retry_class".to_owned(),
+            serde_json::Value::String("retryable".to_owned()),
+        );
+        KnowledgeError::HostBlockingFailed {
+            message: "the host blocking service failed to finish a job".to_owned(),
+            details,
+        }
+    }
+
+    fn assert_host_refusal(reject: &SpokeReject) {
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.as_ref().expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
     }
 }
