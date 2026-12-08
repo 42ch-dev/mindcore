@@ -36,6 +36,17 @@ pub(crate) async fn git_job<T: Send + 'static>(
         .map_err(host_failure)
 }
 
+/// The gate's attempt submission: the store owns revocation when the caller disappears before
+/// the credential is installed.
+pub(crate) async fn begin_attempt_owned(
+    store: &mindcore_knowledge::store::GitDocumentStore,
+) -> Result<
+    Result<mindcore_spi::knowledge::AttemptCredential, mindcore_spi::knowledge::KnowledgeError>,
+    spoke_operations::SpokeReject,
+> {
+    store.begin_attempt_owned().await.map_err(host_failure)
+}
+
 /// Run `job` under the tenant's publication fence on the host's worker.
 ///
 /// The fence travels into the job, which commits it when the work stands and rolls it back

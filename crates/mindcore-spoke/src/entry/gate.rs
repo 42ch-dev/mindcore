@@ -194,9 +194,9 @@ struct Fenced {
 /// What one publication call answered, held while the fence is up so the two shapes share one
 /// release point: the caller decides what a refusal means only after the connection is its own.
 enum Published {
-    /// The job's own answer, or the host refusal that ended it.
-    Single(Result<Result<DocumentVersion, KnowledgeError>, SpokeReject>),
-    Batch(Result<Result<BatchOutcome, KnowledgeError>, SpokeReject>),
+    /// The job's own answer; a submission refusal returns before this point.
+    Single(Result<DocumentVersion, KnowledgeError>),
+    Batch(Result<BatchOutcome, KnowledgeError>),
 }
 
 /// One target resolved through the fence and the validator.
@@ -418,7 +418,7 @@ async fn steps(
     }
 
     // Step 4a: the attempt. Every refusal from here releases through R1/R2/R3.
-    let attempt = match super::git_job(store, |store| store.begin_attempt_sync()).await {
+    let attempt = match super::begin_attempt_owned(store).await {
         Ok(Ok(attempt)) => attempt,
         Ok(Err(error)) => {
             ok!(unwind(pool, store, &observed).await);
@@ -609,7 +609,7 @@ async fn steps(
             })
             .await
             {
-                Ok((answer, completion)) => (Published::Single(Ok(answer)), completion),
+                Ok((answer, completion)) => (Published::Single(answer), completion),
                 Err(reject) => return SpokeResult::Reject(reject),
             }
         } else {
@@ -621,7 +621,7 @@ async fn steps(
             })
             .await
             {
-                Ok((answer, completion)) => (Published::Batch(Ok(answer)), completion),
+                Ok((answer, completion)) => (Published::Batch(answer), completion),
                 Err(reject) => return SpokeResult::Reject(reject),
             }
         }
@@ -634,22 +634,20 @@ async fn steps(
         ));
     }
     let outcomes = match published {
-        Published::Single(Err(reject)) => return SpokeResult::Reject(reject),
-        Published::Batch(Err(reject)) => return SpokeResult::Reject(reject),
-        Published::Single(Ok(Err(error))) => {
+        Published::Single(Err(error)) => {
             ok!(unwind(pool, store, &observed).await);
             return SpokeResult::Reject(store_refusal(error, "the publication"));
         }
         // A decision already exists for this operation id: the request is a replay of a decided
         // write, and an unsettled batch is completed before the receipt answers.
-        Published::Batch(Ok(Err(KnowledgeError::AlreadyExists(_)))) => {
+        Published::Batch(Err(KnowledgeError::AlreadyExists(_))) => {
             return settle_receipt(pool, store, request, services).await
         }
-        Published::Batch(Ok(Err(error))) => {
+        Published::Batch(Err(error)) => {
             ok!(unwind(pool, store, &observed).await);
             return SpokeResult::Reject(store_refusal(error, "the publication"));
         }
-        Published::Batch(Ok(Ok(batch))) => {
+        Published::Batch(Ok(batch)) => {
             #[cfg(test)]
             receipt::gate::park_armed(&format!(
                 "gate-settle:{}/{}",
@@ -686,7 +684,7 @@ async fn steps(
                 Err(reject) => return SpokeResult::Reject(reject),
             }
         }
-        Published::Single(Ok(Ok(version))) => vec![Outcome {
+        Published::Single(Ok(version)) => vec![Outcome {
             collection: candidates[0].document.collection.clone(),
             entry_id: candidates[0].document.entry_id.clone(),
             published: true,
@@ -1890,6 +1888,54 @@ mod tests {
             "the fence after the job",
         );
         drop(fence);
+    }
+
+    /// Q01-AC28: an attempt whose caller disappears before installation is revoked by the worker.
+    /// The typed observer carries the real id, so the regression never parses Git refs or predicts
+    /// the credential.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canceled_attempt_is_revoked_before_install() {
+        let fixture = fixture().await;
+        let before: std::collections::BTreeSet<_> = fixture
+            .store
+            .attempt_states()
+            .expect("attempt states")
+            .into_iter()
+            .map(|observation| observation.attempt_id)
+            .collect();
+        let (services, gate) = crate::entry::host_fixture::gated();
+        let store = fixture.store.as_ref().clone().with_host_services(services);
+        let worker_store = store.clone();
+        let beginning =
+            tokio::spawn(async move { crate::entry::begin_attempt_owned(&worker_store).await });
+        assert!(
+            gate.wait_started(std::time::Duration::from_secs(5)),
+            "the begin-attempt job was submitted"
+        );
+        beginning.abort();
+        let _ = beginning.await;
+        gate.release();
+
+        let mut observed = None;
+        for _ in 0..500 {
+            let states = store.attempt_states().expect("attempt states");
+            let added: Vec<_> = states
+                .into_iter()
+                .filter(|observation| !before.contains(&observation.attempt_id))
+                .collect();
+            if !added.is_empty() {
+                observed = Some(added);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let added = observed.expect("the cancelled attempt was created");
+        assert!(
+            added.iter().all(|observation| {
+                observation.state == mindcore_knowledge::store::AttemptState::Revoked
+            }),
+            "the cancelled attempt stayed live: {added:?}"
+        );
     }
 
     /// Q01-AC22: a host that refuses a protected fence before running it releases the fence

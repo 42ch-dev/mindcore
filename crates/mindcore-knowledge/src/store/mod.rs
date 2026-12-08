@@ -443,6 +443,15 @@ pub struct HeadAttribution {
     pub attribution: Option<Attribution>,
 }
 
+/// One attempt's typed state, without exposing the repository or its refs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptObservation {
+    /// The credential's opaque id, exactly as the store issued it.
+    pub attempt_id: String,
+    /// Whether the attempt is still live or was revoked.
+    pub state: AttemptState,
+}
+
 impl GitDocumentStore {
     /// Open the bare repository at `path` and run recovery.
     ///
@@ -559,6 +568,47 @@ impl GitDocumentStore {
     /// The synchronous body behind [`DocumentStore::begin_attempt`], for a blocking job.
     pub fn begin_attempt_sync(&self) -> Result<AttemptCredential, KnowledgeError> {
         stage::begin_attempt(&self.repo)
+    }
+
+    /// Every attempt this store has issued, with its live/revoked state.
+    pub fn attempt_states(&self) -> Result<Vec<AttemptObservation>, KnowledgeError> {
+        let prefix = format!("{}/attempts/", refs::ROOT);
+        let mut observations = Vec::new();
+        for (name, _) in self.repo.list_refs(&prefix)? {
+            let encoded = name.strip_prefix(&prefix).ok_or_else(|| {
+                KnowledgeError::ProviderFailed(format!("unexpected attempt ref {name}"))
+            })?;
+            let attempt_id = String::from_utf8(refs::dec(encoded)).map_err(|_| {
+                KnowledgeError::ProviderFailed(format!(
+                    "attempt ref {name} does not name a utf-8 id"
+                ))
+            })?;
+            let state = stage::state(&self.repo, &AttemptCredential(attempt_id.clone()))?
+                .ok_or_else(|| {
+                    KnowledgeError::ProviderFailed(format!("attempt ref {name} has no state"))
+                })?;
+            observations.push(AttemptObservation { attempt_id, state });
+        }
+        observations.sort_by(|left, right| left.attempt_id.cmp(&right.attempt_id));
+        Ok(observations)
+    }
+
+    /// Create an attempt on the host's worker; if the caller disappears before the credential can
+    /// be installed on its intent, the worker revokes the uninstalled attempt itself.
+    pub async fn begin_attempt_owned(
+        &self,
+    ) -> Result<Result<AttemptCredential, KnowledgeError>, mindcore_spi::SpiError> {
+        let owned = self.clone();
+        mindcore_spi::off_caller_owned(self.services(), move |cancelled| {
+            let answer = owned.begin_attempt_sync();
+            if cancelled.is_cancelled() {
+                if let Ok(attempt) = &answer {
+                    let _ = owned.discard_sync(attempt);
+                }
+            }
+            answer
+        })
+        .await
     }
 
     /// The synchronous body behind [`DocumentStore::head`], for a blocking job.
