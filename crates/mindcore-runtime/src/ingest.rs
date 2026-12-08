@@ -138,7 +138,26 @@ pub struct IngestManifest {
     pub concurrency: usize,
     /// The chunking scheme the run's spans were produced under.
     pub chunk_version: String,
+    /// The prompt generation the run's role replies were produced under. A manifest written
+    /// before this field existed carries generation 1, and generation 1 is omitted from the JSON,
+    /// so those manifests keep their exact bytes and digest.
+    #[serde(
+        default = "prompt_version_v1",
+        skip_serializing_if = "is_prompt_version_v1"
+    )]
+    pub prompt_version: u64,
     pub sources: Vec<IngestSource>,
+}
+
+/// The prompt generation a manifest written before `prompt_version` existed was produced under.
+const V1_PROMPT_VERSION: u64 = 1;
+
+fn prompt_version_v1() -> u64 {
+    V1_PROMPT_VERSION
+}
+
+fn is_prompt_version_v1(version: &u64) -> bool {
+    *version == V1_PROMPT_VERSION
 }
 
 /// One production run to journal over documents an import already committed.
@@ -555,12 +574,22 @@ impl Mind {
             return invalid("an ingest run needs at least one source document");
         }
         // One pinned identity is one journaled document: admitting it twice would journal the same
-        // byte spans twice under different ordinals.
+        // byte spans twice under different ordinals. One document is also pinned at one version
+        // only, because chunks are read by document id: two versions of one id would silently
+        // journal one version's bytes for the other's spans.
         let mut pinned = BTreeSet::new();
+        let mut versions: BTreeMap<&str, u64> = BTreeMap::new();
         for document in &import.documents {
             if !pinned.insert((document.entry_id.as_str(), document.version)) {
                 return invalid(format!(
                     "the import names document {} at version {} more than once",
+                    document.entry_id, document.version
+                ));
+            }
+            if let Some(first) = versions.insert(document.entry_id.as_str(), document.version) {
+                return invalid(format!(
+                    "the import names document {} at versions {first} and {}; a run pins one \
+                     version per document",
                     document.entry_id, document.version
                 ));
             }
@@ -2024,6 +2053,8 @@ fn validate_preflight(manifest: &IngestManifest) -> SpokeResult<()> {
             manifest.methodology_version
         ));
     }
+    // shortcut: `prompt_version` is recorded and reported but not gated, because generation 1 is
+    // the only one that exists; add the check when a second prompt generation ships.
     validate_concurrency(manifest.concurrency)
 }
 
@@ -2517,7 +2548,13 @@ fn report_of(
     }
     SpokeResult::Ok(IngestReport {
         run_id: run.run_id.clone(),
-        methodology: methodology::methodology(),
+        // The descriptor the run was prompted under, not the one this build carries: a rebuilt
+        // report must state the provenance the journal recorded.
+        methodology: Methodology {
+            methodology_version: manifest.methodology_version.clone(),
+            prompt_version: manifest.prompt_version,
+            chunk_version: manifest.chunk_version.clone(),
+        },
         collection: collection.to_owned(),
         extractor: manifest.extractor.clone(),
         reviewer: manifest.reviewer.clone(),
@@ -2602,7 +2639,7 @@ fn corrupt_envelope<T>() -> SpokeResult<T> {
 fn document_items(import: &DocumentImport) -> SpokeResult<Vec<DocumentItem<'static>>> {
     let mut items = Vec::with_capacity(import.documents.len());
     for source in &import.documents {
-        if !source.entry_id.starts_with(DOCUMENT_PREFIX) {
+        let Some(suffix) = source.entry_id.strip_prefix(DOCUMENT_PREFIX) else {
             return SpokeResult::Reject(SpokeReject {
                 code: SpokeRejectCode::InvalidInput,
                 message: format!("a {DOCUMENT_TYPE} entry id must start with {DOCUMENT_PREFIX}"),
@@ -2611,6 +2648,9 @@ fn document_items(import: &DocumentImport) -> SpokeResult<Vec<DocumentItem<'stat
                     Value::String(DOCUMENT_LABEL_INVALID.to_owned()),
                 )])),
             });
+        };
+        if let SpokeResult::Reject(reject) = validate_source_id(&source.entry_id, suffix) {
+            return SpokeResult::Reject(reject);
         }
         let entry = match source_entry(&source.entry_id) {
             SpokeResult::Ok(entry) => entry,
@@ -2625,6 +2665,36 @@ fn document_items(import: &DocumentImport) -> SpokeResult<Vec<DocumentItem<'stat
         });
     }
     SpokeResult::Ok(items)
+}
+
+/// The most bytes a source entry id may occupy. The envelope writes the id into a metadata line
+/// and a `canonical_path`, so the domain is fixed here before any envelope exists.
+const MAX_SOURCE_ID_BYTES: usize = 200;
+
+/// Refuse an entry id whose bytes would not survive the envelope it is written into: the reserved
+/// prefix with a nonempty suffix, at most [`MAX_SOURCE_ID_BYTES`] bytes, no whitespace or control
+/// characters, and neither metadata nor fence delimiter. `suffix` is the id's own tail after the
+/// reserved prefix, which the caller already split off.
+fn validate_source_id(entry_id: &str, suffix: &str) -> SpokeResult<()> {
+    if suffix.is_empty() {
+        return invalid("a source document id needs a nonempty suffix after spec.");
+    }
+    if entry_id.len() > MAX_SOURCE_ID_BYTES {
+        return invalid(format!(
+            "the source document id is {} bytes; the domain is at most {MAX_SOURCE_ID_BYTES}",
+            entry_id.len()
+        ));
+    }
+    if entry_id
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return invalid("a source document id carries no whitespace or control characters");
+    }
+    if entry_id.contains("---") || entry_id.contains("~~~") {
+        return invalid("a source document id carries no metadata or fence delimiter");
+    }
+    SpokeResult::Ok(())
 }
 
 /// The document entry the gate projects: a confirmed document with its own source anchor.
@@ -2723,6 +2793,7 @@ fn manifest_of(request: &StartIngest, sources: &[VerifiedSource]) -> IngestManif
         settlement_policy: request.settlement_policy.clone(),
         concurrency: request.concurrency.get(),
         chunk_version: CHUNK_VERSION.to_owned(),
+        prompt_version: methodology::PROMPT_VERSION,
         sources: sources
             .iter()
             .map(|source| IngestSource {

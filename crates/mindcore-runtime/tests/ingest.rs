@@ -17,10 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use mindcore_base::boundary::CallerId;
+use mindcore_runtime::ingest::methodology::Methodology;
 use mindcore_runtime::ingest::{
-    methodology, DocumentImport, DocumentImportResult, IngestProviders, IngestSource,
-    PolicyBinding, PolicyDescriptor, ProposalOutcome, ProviderBinding, RoleBindingDescriptor,
-    SourceDocument, StartIngest, CHUNK_VERSION,
+    methodology, DocumentImport, DocumentImportResult, IngestManifest, IngestProviders,
+    IngestSource, PolicyBinding, PolicyDescriptor, ProposalOutcome, ProviderBinding,
+    RoleBindingDescriptor, SourceDocument, StartIngest, CHUNK_VERSION,
 };
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
@@ -911,6 +912,94 @@ async fn a_run_manifest_is_immutable_and_a_different_manifest_conflicts() {
 }
 
 #[tokio::test]
+async fn the_report_states_the_journaled_methodology_not_the_current_build() {
+    let fixture = fixture().await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.provenance", "one line\n"))
+        .await);
+    ok(fixture
+        .handle
+        .start_ingest(&run_request("run-provenance", imported, "Record it."))
+        .await);
+
+    // Rewind the journal to a run recorded under another prompt and chunk generation. The report
+    // this pass rebuilds must state the recorded provenance, not the values this build carries.
+    let mut manifest: Value = sqlx::query_scalar(
+        "SELECT manifest_json FROM ingest_runs WHERE space_id = ? AND run_id = 'run-provenance'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .map(|json: String| serde_json::from_str(&json).expect("the manifest"))
+    .expect("the journaled manifest");
+    manifest["prompt_version"] = json!(2);
+    manifest["chunk_version"] = json!("utf8-lines-custom");
+    let digest = ok(jcs_sha256_hex(&manifest));
+    sqlx::query(
+        "UPDATE ingest_runs SET manifest_json = ?, manifest_digest = ?, state = 'declared', \
+         report_json = NULL WHERE space_id = ? AND run_id = 'run-provenance'",
+    )
+    .bind(manifest.to_string())
+    .bind(&digest)
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("rewrite the manifest");
+
+    let rebuilt = ok(fixture.handle.resume_ingest("run-provenance").await);
+    assert_eq!(rebuilt.state, "completed");
+    assert_eq!(rebuilt.manifest.prompt_version, 2);
+    let report = rebuilt.report.as_ref().expect("the rebuilt report");
+    assert_eq!(
+        report.methodology,
+        Methodology {
+            methodology_version: methodology::METHODOLOGY_VERSION.to_owned(),
+            prompt_version: 2,
+            chunk_version: "utf8-lines-custom".to_owned(),
+        },
+        "the report states the journaled descriptor"
+    );
+    assert_ne!(
+        report.methodology.prompt_version,
+        methodology::PROMPT_VERSION,
+        "the report is not read from this build's constants"
+    );
+    assert_eq!(report.methodology.chunk_version, "utf8-lines-custom");
+}
+
+#[tokio::test]
+async fn a_manifest_without_prompt_version_keeps_its_bytes_and_reads_as_generation_one() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let started = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-v1-manifest", imported, "Record it."))
+        .await);
+    let journaled: Value = sqlx::query_scalar(
+        "SELECT manifest_json FROM ingest_runs WHERE space_id = ? AND run_id = 'run-v1-manifest'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .map(|json: String| serde_json::from_str(&json).expect("the manifest"))
+    .expect("the journaled manifest");
+
+    // Generation 1 is the field's default and is never written, so a manifest journaled before the
+    // field existed keeps the exact bytes and digest it was pinned under.
+    assert_eq!(journaled.get("prompt_version"), None);
+    assert_eq!(started.manifest.prompt_version, 1);
+    let parsed: IngestManifest =
+        serde_json::from_value(journaled.clone()).expect("the legacy manifest parses");
+    assert_eq!(parsed.prompt_version, 1);
+    assert_eq!(
+        serde_json::to_value(&parsed).expect("the manifest is representable"),
+        journaled,
+        "a generation-1 manifest re-serialises byte-identically"
+    );
+}
+
+#[tokio::test]
 async fn status_and_resume_survive_reopen_without_duplicate_documents() {
     let fixture = fixture().await;
     let import = two_documents();
@@ -1136,6 +1225,104 @@ async fn a_duplicate_pinned_source_refuses_before_the_run_is_journaled() {
     assert_eq!(
         runs, 0,
         "a duplicate refuses before any run row is inserted"
+    );
+}
+
+#[tokio::test]
+async fn a_document_pinned_at_two_versions_refuses_before_the_run_is_journaled() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let mut request = run_request("run-two-versions", imported, "Never.");
+    // A second version of a document the run already pins: its chunks are read by document id, so
+    // one version's bytes would be silently attributed to the other's spans.
+    let mut second = request.import.documents[0].clone();
+    second.version += 1;
+    request.import.documents.push(second);
+
+    let refusal = rejected(fixture.handle.start_ingest(&request).await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        refusal.message.contains("spec.alpha")
+            && refusal.message.contains("one version per document"),
+        "the refusal names the document and the rule: {refusal:?}"
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-two-versions").await).code,
+        SpokeRejectCode::NotFound
+    );
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
+        .fetch_one(&fixture.store.pool())
+        .await
+        .expect("the journal row count");
+    assert_eq!(
+        runs, 0,
+        "a second version of one document refuses before any run row is inserted"
+    );
+}
+
+#[tokio::test]
+async fn a_source_id_outside_the_envelope_domain_refuses_before_anything_publishes() {
+    let fixture = fixture().await;
+    let cases = [
+        // No suffix after the reserved prefix: the envelope cannot carry an empty name.
+        "spec.".to_owned(),
+        "spec.alpha beta".to_owned(),
+        "spec.alpha\u{7}beta".to_owned(),
+        "spec.alpha---beta".to_owned(),
+        "spec.alpha~~~beta".to_owned(),
+        // One byte over the 200-byte domain.
+        format!("spec.{}", "a".repeat(196)),
+    ];
+    for entry_id in cases {
+        let invalid = DocumentImport {
+            batch_id: "source-domain".to_owned(),
+            correction_round: 0,
+            documents: vec![SourceDocument {
+                entry_id: entry_id.clone(),
+                bytes: PLAIN.to_owned(),
+            }],
+        };
+        let refusal = rejected(fixture.handle.import_documents(&invalid).await);
+        assert_eq!(
+            refusal.code,
+            SpokeRejectCode::InvalidInput,
+            "{entry_id:?} is outside the domain: {refusal:?}"
+        );
+        assert_eq!(
+            refusal.details, None,
+            "{entry_id:?} refuses on the envelope domain, not the gate's label rule"
+        );
+        assert_eq!(
+            rejected(fixture.handle.read_document(&entry_id, 1).await).code,
+            SpokeRejectCode::NotFound,
+            "{entry_id:?} published nothing"
+        );
+    }
+
+    // An id inside the domain survives the envelope byte for byte, punctuation included. The
+    // envelope's own path segment rule caps the id at 64 bytes, which is inside the 200-byte
+    // domain checked here.
+    let entry_id = format!("spec.{}", "x".repeat(50));
+    let bytes = "line one\r\nline two — 🎉\n~~~\n";
+    let valid = DocumentImport {
+        batch_id: "source-domain-valid".to_owned(),
+        correction_round: 0,
+        documents: vec![SourceDocument {
+            entry_id: entry_id.clone(),
+            bytes: bytes.to_owned(),
+        }],
+    };
+    let admitted = ok(fixture.handle.import_documents(&valid).await);
+    assert_eq!(admitted.receipt.state, BatchState::Committed);
+    assert_eq!(admitted.documents.len(), 1);
+    assert_eq!(admitted.documents[0].entry_id, entry_id);
+    assert_eq!(
+        ok(fixture
+            .handle
+            .read_document(&entry_id, admitted.documents[0].version)
+            .await)
+        .bytes,
+        bytes
     );
 }
 
