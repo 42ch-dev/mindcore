@@ -18,6 +18,8 @@ What the consumer asks for is one crate it links, not an addon. Most of it exist
 - **Idempotency exists below the facade, not on every write.** The memory receipt carries an `idempotency_key` (`crates/mindcore-sqlite/src/repository.rs:686`) and the Knowledge gate records a caller request id with a receipt that answers `committed`, `incomplete`, `in_flight` or `unknown` (`crates/mindcore-runtime/src/scoped_read.rs:128-150`), but a caller that replays after a crash has no key to present on every write, and a repeated put is refused before the store runs (`2026-11-27-machine-owned-knowledge-writes.md`).
 - **`open` does not migrate forward; it refuses and is recreated.** `MindStore::open` applies pending embedded files and refuses a database that diverges: "There is no upgrade, downgrade or data-movement path: a refused database is recreated, not converted" (`crates/mindcore-sqlite/src/store.rs:101`; `docs/storage-compatibility.md`). A revision bump that leaves a consumer's memory behind is not an upgrade.
 
+And the crate an application links must not carry a transport. `spoke-connect` depends on `libp2p =0.57.1` unconditionally, so `mindcore-runtime`'s normal dependency closure is 391 crates, 230 of them through `spoke-connect`. An nshm that opens no socket links none of it.
+
 ## Proposal
 
 The Mind access surface is delivered as an **nshm**: one Rust crate, one registration entry, one specifier.
@@ -28,6 +30,7 @@ The Mind access surface is delivered as an **nshm**: one Rust crate, one registr
 - The exported surface is the contract. It is typed: `#[derive(JsObject)]` request and answer structs and `#[derive(PropEnum)]` enums, `Vec<u8>` for bytes, `SystemTime` for instants. The internal crates are not the API, and semver is promised on the exported surface rather than on internals.
 - **Cargo features per capability**, so an application that uses persistence and recall does not link deliberation: `client`, `memory`, `knowledge`, `grants`, `deliberate`. An app turns on only what it calls and pays only its size, build time and dependencies.
 - **A declared `nsh-core` version** in the crate's manifest (`nsh-core = "0.8"`), which `nsh add` checks against the running `nsh` and refuses by name instead of failing at compile time.
+- **The closure carries no transport.** The Connect serving surface — `mindcore-spoke`'s `serve.rs` and `mindcore-runtime`'s `MindcoreServe`, workflow tools, scoped-read session and history dedup — is a Cargo feature of those crates, and the nshm enables none of it. `spoke-connect` and its unconditional `libp2p` therefore never enter the nshm's dependency closure; an application that wants the SPOKE-peer form enables that feature on the crates it composes itself.
 - **Not in the package:** no Node-API addon, no npm package, no loader, and no second delivery form for a Native Shell application.
 
 **Client and Minds.**
@@ -69,7 +72,9 @@ The Mind access surface is delivered as an **nshm**: one Rust crate, one registr
 
 **Records and pages this replaces.** `2026-11-25-three-delivery-forms.md` (form 2); `2026-12-05-public-crate-release-boundary.md` (six public crates, the addon private); `2026-11-24-release-pipeline.md` (one `verify-*`/`publish-*` pair per public crate, and the `bindings/node` version rewrite); `2026-12-06-spoke-standardisation-cohort.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md` and `2026-12-02-mindframe-consumption-and-delivery-contract.md`, which name the native binding as a receiver, a parity form or a kernel crate; `.agents/specs/architecture/native-binding.md`, `.agents/specs/architecture/scoped-knowledge-parity.md`, `.agents/specs/architecture/daemon-kernel.md`, `.agents/specs/architecture/facade.md` and `.agents/specs/README.md`; `.agents/knowledge/architecture-patterns/a-native-addon-needs-one-failure-channel.md` and `.agents/knowledge/architecture-patterns/three-form-parity-oracles.md`; `README.md`, `README.zh-CN.md`, `docs/quickstart.md`, `docs/semver.md`, `docs/releasing.md` and `docs/serving.md`; `tooling/semver/check.mjs` and `tooling/semver/check.test.mjs`, which enumerate the public crates; `tooling/release/bump-version.mjs` and `tooling/release/release.test.mjs`, which rewrite the package's version; `tooling/eval/fixtures/pilot-40.jsonl`, whose questions name the form; and the workspace members `crates/mindcore-binding` and `bindings/node`.
 
-**Ablation.** Features per capability — removal would make every application link deliberation it never calls, which is the cost the consumer's request names. The declared `nsh-core` version — removal turns a version mismatch into a compile failure instead of a refusal by name. The typed surface — removal makes the wire JSON the contract, and the crate's semver promise would then be a promise about JSON shapes nobody declared.
+**Pages the serving feature changes.** `2026-11-21-spoke-017-serving-cohort.md`, `2026-11-25-one-surface-serves-many-minds.md` and `2026-11-24-durable-prune-dedup.md`, which compose the served surface from the runtime; `.agents/specs/architecture/serving-seam.md`, `.agents/specs/architecture/daemon-kernel.md`, `.agents/specs/architecture/scoped-knowledge-parity.md` and `.agents/specs/architecture/knowledge-write-entry.md`; `docs/serving.md`.
+
+**Ablation.** Features per capability — removal would make every application link deliberation it never calls, which is the cost the consumer's request names. The declared `nsh-core` version — removal turns a version mismatch into a compile failure instead of a refusal by name. The serving feature — removal puts `spoke-connect` and its 206 crates of `libp2p` into the closure of an application that opens no socket. The typed surface — removal makes the wire JSON the contract, and the crate's semver promise would then be a promise about JSON shapes nobody declared.
 
 ## Alternatives considered
 
@@ -92,6 +97,7 @@ The Mind access surface is delivered as an **nshm**: one Rust crate, one registr
 - The crate writes nothing outside the store root, opens no socket and reads no credential.
 - Every read answers one bounded page: no read scans a collection without a bound, and a collection larger than one page is read by cursor.
 - An application that turns on persistence and recall links no deliberation code.
+- The nshm's dependency closure contains no `spoke-connect` and no `libp2p`, and building the nshm alone compiles neither; an application that wants the served form enables that feature explicitly, and its absence changes no operation the nshm exports.
 - `nsh add` refuses a `nsh-core` version mismatch by name.
 - The whole surface is exercised on darwin arm64 and the result is recorded.
 - A repository-wide search of this workspace finds no `napi`, no `process.dlopen`, no `mindcore-binding` and no `bindings/node`; `tooling/semver/check.mjs` enumerates seven public crates; `README.md`, `README.zh-CN.md`, `docs/quickstart.md`, `docs/semver.md`, `docs/releasing.md` and `docs/serving.md` name the nshm as the TypeScript-host form.
@@ -104,3 +110,5 @@ The Mind access surface is delivered as an **nshm**: one Rust crate, one registr
 - **A published nshm cannot name `"targets"`.** The application decides on which targets the crate is linked (nsh.dev/docs/nshm, "Dependencies"), and a target without a native filesystem has no store at all.
 - **The Knowledge receipt is an existence oracle by design** (`2026-11-27-machine-owned-knowledge-writes.md`). Mitigation: the lookup keeps the caller's own request id and digest as its key, and another principal's request answers as unknown.
 - **`knowledge_list`'s cap changes meaning.** A caller that relied on the `COLLECTION_OVER_CAPACITY` refusal now paginates; the refusal stops being the answer to a large collection.
+- **The served form keeps its weight.** The feature removes `spoke-connect` and `libp2p` from the nshm's closure, not from an application that serves peers: that application still links 206 crates of `libp2p`, and the split makes the boundary explicit rather than cheaper for everyone.
+- **Crate count is not build time.** The counts in this record are closure sizes; `libsqlite3-sys` compiles bundled C and `sqlx-macros` is a procedural macro, and neither shows up in a count.
