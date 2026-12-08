@@ -105,7 +105,7 @@ A schema refusal is never recovered in place, and recreating the database is nev
 | --- | --- | --- |
 | `NewerSchema` | an applied version this build does not embed | keep it; a build that embeds every applied version opens it |
 | `DivergentSchema`, changed checksum | an applied version whose file differs from the recorded checksum | keep it; only a build whose embedded file for that version has exactly the recorded checksum opens it — the build that applied those bytes, not an arbitrary older or newer one |
-| `DivergentSchema`, gap | a recorded version missing before a later applied version | keep it; every build whose embedded set expects the missing version refuses it, the build that recorded the later ones included. A build whose embedded set is exactly the observed applied versions, with matching checksums — a repaired build — accepts it; so does a known-good copy |
+| `DivergentSchema`, gap | a recorded version missing before a later applied version | keep it; a build whose embedded set still names the missing version refuses it — the build that recorded the later ones included, while it still names it. A build whose embedded set begins with the observed applied versions and whose checksums match accepts it (a repaired build, or a producer that no longer ships the missing file); so does a known-good copy |
 | `UnrecognizedSchema` | user tables and no migration table — not a file this product wrote | keep it; only a build that knows that schema can open it |
 | `DirtySchema` | a recorded unfinished migration | keep it; recover from a known-good copy or a diagnosed repair |
 
@@ -114,11 +114,13 @@ To keep a refused store — or to copy any store — preserve the database toget
 the main file can miss committed rows.
 
 No build switch is a general recovery. A different build opens a refused store only when its embedded
-set accepts the applied rows: it embeds every applied version, and for each of them its file's
-checksum equals the recorded checksum. That covers the `NewerSchema` case (a build embedding the extra
-version), a changed checksum (the build that applied exactly those bytes), and a gap only when the
-build's embedded set is exactly the observed applied versions with their checksums — a repaired build,
-not a downgrade, because every build that still expects the missing version refuses it.
+set accepts the applied rows: the observed applied versions are a prefix of that build's embedded set —
+same versions, same order — and for each of them its file's checksum equals the recorded checksum; the
+remaining embedded files are pending forward work. That covers the `NewerSchema` case (a build
+embedding the extra version), a changed checksum (a build whose file for that version has exactly the
+recorded checksum), and a gap only when that build no longer expects the missing version. Whether the
+producing build accepts depends on its embedded set: it refuses while that set still names the missing
+version, and a downgrade is not a general recovery.
 
 A busy, locked, unreadable or permission-denied database is retried after the cause is fixed; it is
 not a migration mismatch.

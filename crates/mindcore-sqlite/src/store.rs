@@ -149,6 +149,18 @@ pub(crate) async fn preflight(connection: &mut SqliteConnection) -> Result<(), S
         .list_applied_migrations(MIGRATION_TABLE)
         .await
         .map_err(migration_sqlx)?;
+    // An existing migration table with no applied row is not a fresh store when the file already
+    // carries user tables: the migrator would rerun 0001 over them and partially write the file.
+    // The empty table is not evidence of a new database; refuse it like a missing one.
+    if applied.is_empty() && has_user_tables != 0 {
+        return Err(SchemaRefusal {
+            kind: SchemaRefusalKind::UnrecognizedSchema,
+            applied: Vec::new(),
+            embedded: embedded_versions(),
+            version: None,
+        }
+        .into());
+    }
     classify(&applied, MIGRATOR.migrations.as_ref())?;
     Ok(())
 }

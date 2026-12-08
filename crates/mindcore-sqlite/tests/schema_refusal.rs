@@ -188,6 +188,50 @@ async fn an_unfinished_migration_is_refused_as_dirty() {
     );
 }
 
+/// A file with user tables and an existing but empty migration table is not a fresh store: running
+/// 0001 over those tables would partially write the file. It is refused before WAL setup and the
+/// migrator, byte for byte.
+#[tokio::test]
+async fn user_tables_beside_an_empty_migration_table_are_refused_without_migrating() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let pool = raw_pool(&path).await;
+    sqlx::query("CREATE TABLE foreign_things (thing_id INTEGER PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .expect("write a foreign table");
+    sqlx::query(
+        "CREATE TABLE _sqlx_migrations (              version BIGINT PRIMARY KEY,              description TEXT NOT NULL,              installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,              success BOOLEAN NOT NULL,              checksum BLOB NOT NULL,              execution_time BIGINT NOT NULL          )",
+    )
+    .execute(&pool)
+    .await
+    .expect("write an empty migration table");
+    pool.close().await;
+    assert_eq!(
+        journal_mode(&path).await,
+        "delete",
+        "the fixture is a real non-WAL database"
+    );
+
+    let before = file_bytes(&path);
+    let refused = refusal(
+        MindStore::open(&path)
+            .await
+            .err()
+            .expect("a foreign schema is refused"),
+    );
+    assert_eq!(refused.kind, SchemaRefusalKind::UnrecognizedSchema);
+    assert_eq!(refused.kind.as_str(), "schema_unrecognized");
+    assert_eq!(refused.version, None);
+    assert!(refused.applied.is_empty());
+    assert_eq!(refused.embedded, embedded_versions());
+    assert_eq!(
+        file_bytes(&path),
+        before,
+        "no migration runs and no byte is written"
+    );
+}
+
 /// User tables with no migration table are a schema this build did not write; the migration table
 /// is not created over it.
 #[tokio::test]

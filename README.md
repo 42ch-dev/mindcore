@@ -335,8 +335,9 @@ The obligations the host takes, the `ServeFaces` fields and the served-operation
   database and any pending `-wal` byte-identical, and is never recreated or converted. A downgrade
   is not a recovery: a newer store needs a build that embeds every applied version; a changed checksum
   needs a build whose embedded file has exactly the recorded checksum; a gap is refused by every build
-  that still expects the missing version and opens only under a repaired build whose embedded set is
-  exactly the observed applied versions — like a dirty state, a known-good copy also serves.
+  whose embedded set still names the missing version and opens under a build whose embedded set begins
+  with the observed applied versions and matches their checksums — like a dirty state, a known-good
+  copy also serves.
 
 What `open` accepts and refuses is [storage compatibility](docs/storage-compatibility.md); the
 version policy behind it is [SemVer](docs/semver.md).
