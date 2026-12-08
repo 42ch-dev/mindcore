@@ -41,7 +41,7 @@ use serde_json::Value;
 
 use mindcore_base::cognition::LastCommitted;
 use mindcore_base::ids::SpaceId;
-use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
+use mindcore_spi::MindWorkflows;
 use mindcore_spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort,
     is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
@@ -94,8 +94,9 @@ pub use spoke_schemas::Principal;
 pub use spoke_schemas::{
     MemoryCandidatesDismissRequest, MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest,
     MemoryCandidatesGetResponse, MemoryCandidatesListRequest, MemoryCandidatesListResponse,
-    MemoryGrantsGrantRequest, MemoryGrantsGrantResponse, MemoryGrantsListRequest,
-    MemoryGrantsListResponse, MemoryGrantsRevokeRequest, MemoryGrantsRevokeResponse,
+    MemoryCandidatesReviewRequest, MemoryCaptureRequest, MemoryGrantsGrantRequest,
+    MemoryGrantsGrantResponse, MemoryGrantsListRequest, MemoryGrantsListResponse,
+    MemoryGrantsRevokeRequest, MemoryGrantsRevokeResponse, MemoryRecallRequest,
     MemoryRecordsCreateRequest, MemoryRecordsCreateResponse, MemoryRecordsDeleteRequest,
     MemoryRecordsDeleteResponse, MemoryRecordsGetRequest, MemoryRecordsGetResponse,
     MemoryRecordsListRequest, MemoryRecordsListResponse, MemoryRecordsPromoteRequest,
@@ -133,13 +134,21 @@ pub use mindcore_spi::{
     Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices,
     MutatingWorkRegistry, Timer, WorkerRegistration,
 };
+// The external consumer's mock workflow binding uses only the existing SPI contract. These are
+// visibility-only re-exports; no production entry point or behavior is added.
+pub use mindcore_spi::{
+    AbsorbSnapshot, CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord,
+    DeliberateRequest, DeliberateSnapshot, MindCapabilities, PageFact, PageVector, PageVectors,
+    RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact, SpiMindWorkflows,
+    WorkflowBinding,
+};
 // The record vocabulary a context pack and a validated proposal expose: a consumer reads a
 // pack's records and a cognition proposal without naming `spoke-schemas`.
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
-pub use spoke_schemas::data::cognition::CognitionTarget;
+pub use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 pub use spoke_schemas::memory_candidates_review_request::Decision as MemoryCandidatesReviewDecision;
 pub use spoke_schemas::{CognitionRecord, RetainedRecord};
-pub use tools::MindProviders;
+pub use tools::{workflow_reject, MindProviders};
 use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
 
 /// The tenant authority database file `MindStore::open` must open so that
