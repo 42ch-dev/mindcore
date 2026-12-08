@@ -72,10 +72,13 @@ use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 
 pub use adoption::AdoptionRoute;
+// The scope type an `AdoptionRoute` names its source with: a host building the route does not
+// reach into the storage crate for it.
 pub use journal::journal_dir;
 pub use mind::{Capture, Deliberation, Mind, Recall};
 pub use mindcore_base::boundary::CallerId;
 pub use mindcore_base::ids::MindId;
+pub use mindcore_base::knowledge::KnowledgeScope;
 // The host-setup surface `Mind::open_authenticated` already takes: a host that links only this
 // crate builds its tenant, store and repository cache without naming the crates underneath.
 pub use mindcore_spoke::entry::activation;
@@ -105,6 +108,9 @@ pub use spoke_schemas::{
 // receipt's typed state instead of decoding its JSON.
 pub use mindcore_spoke::entry::batch::{BatchReceipt, BatchState};
 pub use mindcore_spoke::entry::receipt::Receipt;
+// The adoption and document-write DTOs the two knowledge entry points take and answer with, so a
+// host that links only this crate names the existing SPOKE types instead of reaching beneath it.
+pub use spoke_schemas::{KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry};
 // The collaborator seam `IngestProviders` binds: a host that links only this crate implements
 // its extractor, reviewer and settlement policy without naming `mindcore-spi`.
 pub use mindcore_spi::{

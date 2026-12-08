@@ -94,6 +94,9 @@ pub struct Mind {
     /// One run's extractor, reviewer and settlement policy. The handle never invents them; a run
     /// that still has work refuses before its first model call without them.
     ingest: Option<crate::ingest::IngestProviders>,
+    /// The host-configured shared adoption source. `None` refuses every adoption before a read:
+    /// the handle never invents a source, and no request value selects one.
+    adoption: Option<crate::AdoptionRoute>,
 }
 
 /// The attribution an in-process facade write carries: the form has no connection, so the write
@@ -229,6 +232,7 @@ impl Mind {
                 scoped: None,
                 port: None,
                 ingest: None,
+                adoption: None,
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
@@ -374,6 +378,102 @@ impl Mind {
     pub fn with_scoped_knowledge(mut self, scoped: Arc<ScopedKnowledge>) -> Self {
         self.scoped = Some(scoped);
         self
+    }
+
+    /// Bind the host-configured shared adoption source this handle adopts from.
+    ///
+    /// The route describes the source only: the destination of every call is the collection this
+    /// Mind registered, resolved inside the call's transaction. A handle without a route refuses
+    /// every adoption with the fixed `NOT_AUTHORIZED` before any read, and no request value ever
+    /// selects, overrides or replaces the route.
+    #[must_use]
+    pub fn with_adoption_route(mut self, route: crate::AdoptionRoute) -> Self {
+        self.adoption = Some(route);
+        self
+    }
+
+    /// Adopt one shared knowledge entry into this Mind through the existing adoption port.
+    ///
+    /// Composition over [`crate::adoption::AdoptionService`], not a second copy path: the call's
+    /// request must name the handle's configured route as its source and this Mind as its
+    /// destination, and the service then runs the one immediate-write transaction that covers the
+    /// grant check, destination resolution, retirement-chain resolution, destination read and
+    /// create-only write. Source identity, the adoption anchor, the retirement terminal and the
+    /// occupancy rules are the port's own; nothing here re-derives them.
+    ///
+    /// A handle without the authenticated composition or without a bound route answers the one
+    /// fixed `NOT_AUTHORIZED`. A request naming another source or another destination answers the
+    /// port's existing refusals unchanged, so the caller learns nothing about the route.
+    pub async fn adopt(
+        &self,
+        request: &spoke_schemas::KnowledgeAdoptRequest,
+    ) -> SpokeResult<spoke_schemas::KnowledgeAdoptResponse> {
+        let Some(route) = self.adoption.clone() else {
+            return not_authorized();
+        };
+        let Some(port) = self.knowledge_port() else {
+            return not_authorized();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if request.destination_scope_id.as_str() != self.row.id.as_str() {
+            return not_authorized();
+        }
+        if request.source_scope_id.as_str() != route.scope_id {
+            return not_authorized();
+        }
+        let Some(frame) = self.frame.as_ref() else {
+            return not_authorized();
+        };
+        let service = crate::adoption::AdoptionService::new(Arc::clone(port.authorities()), route);
+        spoke_operations::AdoptionPort::adopt_knowledge_entry(
+            &service,
+            frame.principal(),
+            &scope,
+            request,
+        )
+        .await
+    }
+
+    /// Write one UTF-8 source document into this Mind's registered collection through the existing
+    /// document gate.
+    ///
+    /// The source is shaped exactly as [`Mind::import_documents`] shapes a batch item — the reserved
+    /// `spec.` label checked, the exact text carried in the canonical source envelope — and then
+    /// reaches the same single-put gate on the split the retained port holds. A create with no
+    /// `expected_base_revision` cannot replace an occupied id; a named base must be the live
+    /// version. The answer is the gate's, `entry.extensions.mindcore.write_receipt` included, so a
+    /// replay resolves from the receipt the request id already holds.
+    ///
+    /// A handle without the authenticated composition, or one whose live grant is gone, answers the
+    /// fixed `NOT_AUTHORIZED` before the source is interpreted.
+    pub async fn write_document(
+        &self,
+        document: &crate::ingest::SourceDocument,
+        expected_base_revision: Option<u64>,
+        request_id: &str,
+    ) -> SpokeResult<KnowledgeEntry> {
+        let Some(port) = self.knowledge_port() else {
+            return not_authorized();
+        };
+        let Some(split) = self.documents_split() else {
+            return not_authorized();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The live grant is read before any source byte is interpreted, exactly as the batch does.
+        if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
+            return SpokeResult::Reject(reject);
+        }
+        let item = match crate::ingest::source_item(document, expected_base_revision) {
+            SpokeResult::Ok(item) => item,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        mindcore_spoke::entry::batch::document(split, &scope, &item, request_id, None).await
     }
 
     /// The entry in the Mind's collection that holds its current judgment, as the row named it

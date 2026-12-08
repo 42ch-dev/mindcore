@@ -40,6 +40,14 @@ are re-exported by this crate, so a host implements the collaborators without na
 beneath it. An ingest run with work left refuses without them, a rebound descriptor or a
 publisher, before the first model call.
 
+A fourth is the adoption source, supplied with `with_adoption_route`: the host's
+`AdoptionRoute` names the shared source on the wire and describes no destination. A handle
+without a route refuses every adoption with the fixed `NOT_AUTHORIZED` before any read, and
+`adopt` additionally requires the request's `source_scope_id` to equal the route and its
+`destination_scope_id` to equal the opened Mind — a request naming either other value is the same
+refusal, so a caller learns nothing about the configured route. The route, the source and the
+destination are the host's and the Mind's, never request-selected.
+
 ### The operations
 
 | Operation | Composes | Transaction | Grants re-checked |
@@ -60,6 +68,8 @@ publisher, before the first model call.
 | `knowledge_list()` | `list_entries_in` on the row's collection — bounded: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and the facade offers no pagination | one read transaction, rolled back | space-wide `knowledge_read` |
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
 | `import_documents(&DocumentImport)` | `entry::batch::documents_with_request_digest` — the existing document gate, which also returns the request digest it bound — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
+| `adopt(&KnowledgeAdoptRequest)` | the existing `AdoptionService` over the host-bound `AdoptionRoute`: one immediate-write transaction covering the grant check, the registry destination, the retirement terminal, the destination read and the create-only copy | the adoption port's one `BEGIN IMMEDIATE`, committed only when a copy was written | the adoption port's `knowledge_write` and `knowledge_read` on that transaction, after the facade has forced the route and the opened Mind |
+| `write_document(&SourceDocument, expected, request_id)` | one `DocumentItem` shaped exactly as an import item (the reserved label, the canonical source envelope), then the split's one single-put gate | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`), before the source is interpreted |
 | `read_document(entry_id, version)` | `MindHistoryReads::history_scoped` on the row's collection — its admission transaction, then the document store's own `log` and `blob` reads — then the envelope is verified and decoded | an admission transaction, committed; then the store's Git reads, no SQLite transaction | scoped `knowledge_read`, re-admitted per read |
 | `start_ingest(&StartIngest)` | `write_receipt` on the import's request, one ordered comparison against the receipt's complete committed outcome list, `read_document` per pinned source with a digest check, `ingest::start` journaling the run and its chunks, then one executed pass: extract and review each unfinished chunk, settle accepted and revised claims through capture and review, and persist the report in the statement that marks the run terminal | the receipt and each pinned source are read outside it; the replay read resolves an existing run with no transaction; a new run and all its chunks are written in one `BEGIN IMMEDIATE`; role calls run outside any transaction, and settlement uses the capture/review boundaries' own transactions; the report is written in the terminal statement | the port's `batch_context` (`knowledge_write` and `knowledge_read`), then each settlement's own capture/review admission |
 | `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks and persisted report on one pooled connection | an admission transaction, committed by `batch_context`; then two plain reads on that connection, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
@@ -109,6 +119,26 @@ Only the live-grant refusals are blanket: a handle without the authenticated com
 whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is interpreted. Every
 source-import entry point reads that grant before it interprets the run id, the methodology, the
 import or the bound.
+
+### Adoption and document write
+
+`adopt` is composition over the served adoption port, not a second copy path. The handle forces
+the request's source to its bound route and its destination to the opened Mind before the service
+is called, so a request can neither read another collection nor write another Mind's; the port
+then runs the one transaction that admits the caller, resolves the registered destination, walks
+the retirement chain to its live terminal, applies the create-only occupancy rules and writes the
+anchored copy. Source identity, the anchor triple and the repeat answer (`already_present`) are the
+port's own. A retired source copies from its terminal under that terminal's id and revision.
+
+`write_document` is the same gate an import reaches, for one source instead of a batch. The source
+becomes one `DocumentItem` by the same constructor the import uses — the reserved `spec.` label is
+checked first, the exact UTF-8 text travels in the canonical envelope — and then runs the split's
+single-put gate on the split the retained port already holds. It calls neither `knowledge_put` nor
+raw SQL nor a document-specific writer. The gate's answer carries
+`entry.extensions.mindcore.write_receipt`, so the same request id replays the receipt rather than a
+second version; an unnamed base is a create and cannot replace an occupied id, and a named base
+must be the live version. A document is not a knowledge row, so the live row list keeps its own
+contract and does not carry it.
 
 ### The `review` fold
 
@@ -359,6 +389,13 @@ host that needs it embeds the adapter or the served surface directly.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
   durable staging answers `OUTCOME_UNCERTAIN`.
 - No facade operation accepts or derives a caller-supplied collection, owner or viewpoint.
+- No facade operation selects an adoption route, source or destination: `adopt` forces the
+  host-bound route and the opened Mind, and a request naming either other value is the one fixed
+  `NOT_AUTHORIZED`.
+- `write_document` reaches the same single-put gate an import does; it adds no writer, moves no
+  validation point and preserves the gate's receipt extension.
+- An adopted copy keeps the port's anchor, retirement terminal and repeat rules; the facade
+  re-derives none of them.
 - A subjectless `deliberate` settles only on space-level admission and writes its record with the
   Mind's id as the assessment context.
 - `journal_dir` derives its temporary name from a stable hash of the target path, so retries of the

@@ -2602,29 +2602,42 @@ fn corrupt_envelope<T>() -> SpokeResult<T> {
 fn document_items(import: &DocumentImport) -> SpokeResult<Vec<DocumentItem<'static>>> {
     let mut items = Vec::with_capacity(import.documents.len());
     for source in &import.documents {
-        if !source.entry_id.starts_with(DOCUMENT_PREFIX) {
-            return SpokeResult::Reject(SpokeReject {
-                code: SpokeRejectCode::InvalidInput,
-                message: format!("a {DOCUMENT_TYPE} entry id must start with {DOCUMENT_PREFIX}"),
-                details: Some(Map::from_iter([(
-                    "reason".to_owned(),
-                    Value::String(DOCUMENT_LABEL_INVALID.to_owned()),
-                )])),
-            });
-        }
-        let entry = match source_entry(&source.entry_id) {
-            SpokeResult::Ok(entry) => entry,
+        match source_item(source, None) {
+            SpokeResult::Ok(item) => items.push(item),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        items.push(DocumentItem {
-            item_id: source.entry_id.clone(),
-            entry,
-            collection: None,
-            base: None,
-            bytes: Some(source_envelope(&source.entry_id, source.bytes.as_bytes()).into_bytes()),
-        });
+        }
     }
     SpokeResult::Ok(items)
+}
+
+/// One source as the gate's declared item: the reserved label checked, then its canonical source
+/// envelope. Both the batch import and a single facade document write build their item here, so
+/// one source is declared identically whichever surface admitted it.
+pub(crate) fn source_item(
+    source: &SourceDocument,
+    base: Option<u64>,
+) -> SpokeResult<DocumentItem<'static>> {
+    if !source.entry_id.starts_with(DOCUMENT_PREFIX) {
+        return SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message: format!("a {DOCUMENT_TYPE} entry id must start with {DOCUMENT_PREFIX}"),
+            details: Some(Map::from_iter([(
+                "reason".to_owned(),
+                Value::String(DOCUMENT_LABEL_INVALID.to_owned()),
+            )])),
+        });
+    }
+    let entry = match source_entry(&source.entry_id) {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    SpokeResult::Ok(DocumentItem {
+        item_id: source.entry_id.clone(),
+        entry,
+        collection: None,
+        base,
+        bytes: Some(source_envelope(&source.entry_id, source.bytes.as_bytes()).into_bytes()),
+    })
 }
 
 /// The document entry the gate projects: a confirmed document with its own source anchor.

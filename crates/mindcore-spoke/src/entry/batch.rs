@@ -1832,6 +1832,29 @@ pub async fn documents_fallback(
     )
 }
 
+/// One document through the split's single-put gate, shaped exactly as the sequential fallback
+/// shapes it: the caller's own request id, its bytes and its fence in the host namespace.
+///
+/// This is the one writer behind both a batch item and a facade's single document write, so a
+/// document reaches the gate the same way whichever surface declared it. The caller's live grant
+/// is not read here: the face that composes this call reads it first, as `MindKnowledgePort::
+/// batch_context` does for a batch.
+pub async fn document(
+    split: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    item: &DocumentItem<'_>,
+    request_id: &str,
+    dependencies: Option<&Value>,
+) -> SpokeResult<KnowledgeEntry> {
+    let wire = match wire_put_entry(item, request_id, dependencies) {
+        SpokeResult::Ok(wire) => wire,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    split
+        .put_scoped_knowledge_entry(scope, wire, item.base)
+        .await
+}
+
 /// One item as the single-put wire shape carries it: the entry with its intent members set under
 /// the host namespace — the batch's own derived request id, the qualified target when the item
 /// names one, the document bytes and the declared dependency fence.

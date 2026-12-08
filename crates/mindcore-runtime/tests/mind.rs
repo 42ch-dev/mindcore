@@ -8,7 +8,7 @@ use mindcore_base::ids::SubjectId;
 use mindcore_base::ids::{mint, MindId, SpaceId};
 use mindcore_base::ir::MemoryRepository;
 use mindcore_base::ir::{MemoryGrantRow, MemoryJournalRow};
-use mindcore_base::knowledge::SOURCE_ANCHOR_REQUIRED;
+use mindcore_base::knowledge::{KnowledgeScope, SOURCE_ANCHOR_REQUIRED};
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
@@ -5630,4 +5630,289 @@ async fn a_freeze_is_refused_by_the_next_mutation_without_reopening_the_handle()
         "an open handle resumes after the unfreeze"
     );
     assert_eq!(created_record["result"]["revision"], 1);
+}
+
+// ---- Adoption and document write through the facade ----
+
+const TENANT: &str = "acme";
+const SHARED_SCOPE: &str = "spc_shared";
+const SOURCE_COLLECTION: &str = "shared";
+
+/// One activated tenant, the owner's Mind, an authenticated handle over it and the shared source
+/// the adoption route names. The handle carries the route and a journal publisher, so every entry
+/// point below runs on its production composition.
+struct KnowledgeFixture {
+    _dir: TempDir,
+    store: MindStore,
+    repos: Arc<mindcore_spoke::entry::TenantRepos>,
+    principal: mindcore_runtime::Principal,
+    mind: String,
+}
+
+async fn knowledge_fixture() -> KnowledgeFixture {
+    let dir = TempDir::new().expect("temporary root");
+    let authorities = Arc::new(ok(mindcore_runtime::TenantAuthorities::open(
+        dir.path().join("authority"),
+    )
+    .await));
+    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
+        &authorities,
+    )));
+    let authority = ok(authorities.for_tenant(TENANT).await);
+    ok(mindcore_spoke::entry::activation::activate(&authority.pool).await);
+    ok(repos.for_tenant(TENANT).await);
+    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+        .await
+        .expect("the tenant's authority store");
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let principal: mindcore_runtime::Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {"mindcore": {"tenant": TENANT}},
+    }))
+    .expect("the host principal");
+    // The one shared source row every adoption below copies, on the collection the route names.
+    ok(store
+        .knowledge(KnowledgeScope::new(SOURCE_COLLECTION))
+        .write_carrier_entry(entry("ke_shared", "shared row"), None)
+        .await);
+    KnowledgeFixture {
+        _dir: dir,
+        store,
+        repos,
+        principal,
+        mind: created.id.as_str().to_owned(),
+    }
+}
+
+impl KnowledgeFixture {
+    fn route(&self) -> mindcore_runtime::AdoptionRoute {
+        mindcore_runtime::AdoptionRoute {
+            scope_id: SHARED_SCOPE.to_owned(),
+            source: KnowledgeScope::new(SOURCE_COLLECTION),
+        }
+    }
+
+    async fn handle(&self) -> Mind {
+        ok(
+            Mind::open_authenticated(&self.store, self.principal.clone(), &self.mind, &self.repos)
+                .await,
+        )
+        .with_adoption_route(self.route())
+        .with_journal_publisher(journal_dir(self._dir.path().join("journal")))
+    }
+}
+
+fn adopt_request(
+    source_entry_id: &str,
+    source_revision: u64,
+) -> mindcore_runtime::KnowledgeAdoptRequest {
+    serde_json::from_value(json!({
+        "source_scope_id": SHARED_SCOPE,
+        "source_entry_id": source_entry_id,
+        "source_revision": source_revision,
+        "destination_scope_id": "PLACEHOLDER",
+        "idempotency_key": format!("{source_entry_id}-{source_revision}"),
+    }))
+    .expect("the adoption request")
+}
+
+fn source(entry_id: &str, bytes: &str) -> mindcore_runtime::ingest::SourceDocument {
+    mindcore_runtime::ingest::SourceDocument {
+        entry_id: entry_id.to_owned(),
+        bytes: bytes.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn adopt_writes_the_copy_and_keeps_the_anchor_and_receipt() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let mut request = adopt_request("ke_shared", 1);
+    request.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+
+    let adopted = ok(handle.adopt(&request).await);
+    let adopted = value_of(&adopted);
+    assert_eq!(adopted["outcome"], "adopted");
+    assert_eq!(adopted["entry"]["entry_id"], "ke_shared");
+    assert_eq!(
+        adopted["entry"]["adoption_anchor"]["source_scope_id"], SHARED_SCOPE,
+        "the anchor names the configured source, never a request value"
+    );
+    assert_eq!(adopted["entry"]["adoption_anchor"]["source_revision"], 1);
+
+    let stored = ok(handle.knowledge_get("ke_shared", None).await);
+    let stored_anchor =
+        serde_json::to_value(stored.adoption_anchor.expect("the copy keeps its anchor"))
+            .expect("the anchor serializes");
+    assert_eq!(stored_anchor, adopted["entry"]["adoption_anchor"]);
+
+    let repeat = value_of(&ok(handle.adopt(&request).await));
+    assert_eq!(
+        repeat["outcome"], "already_present",
+        "a repeat resolves from the stored anchor, not a second copy"
+    );
+    assert_eq!(repeat["entry"]["revision"], adopted["entry"]["revision"]);
+}
+
+#[tokio::test]
+async fn adopt_refuses_another_source_or_destination_before_any_read() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+
+    let mut foreign_source = adopt_request("ke_shared", 1);
+    foreign_source.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    foreign_source.source_scope_id = "spc_other".parse().expect("a scope id");
+    assert_eq!(
+        reject_code(handle.adopt(&foreign_source).await),
+        SpokeRejectCode::NotAuthorized,
+        "the caller cannot name another source"
+    );
+
+    let mut foreign_destination = adopt_request("ke_shared", 1);
+    foreign_destination.destination_scope_id = "spc_elsewhere".parse().expect("a scope id");
+    assert_eq!(
+        reject_code(handle.adopt(&foreign_destination).await),
+        SpokeRejectCode::NotAuthorized,
+        "the caller cannot name another destination"
+    );
+
+    // A handle with no route is refused before the request is read at all.
+    let unrouted = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    let mut valid = adopt_request("ke_shared", 1);
+    valid.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    assert_eq!(
+        reject_code(unrouted.adopt(&valid).await),
+        SpokeRejectCode::NotAuthorized
+    );
+}
+
+#[tokio::test]
+async fn adopt_resolves_a_retired_source_to_its_live_terminal() {
+    let fixture = knowledge_fixture().await;
+    ok(fixture
+        .store
+        .knowledge(KnowledgeScope::new(SOURCE_COLLECTION))
+        .write_carrier_entry(entry("ke_terminal", "terminal row"), None)
+        .await);
+    ok(fixture
+        .store
+        .knowledge(KnowledgeScope::new(SOURCE_COLLECTION))
+        .supersede_entry("ke_shared", 1, "ke_terminal")
+        .await);
+    let handle = fixture.handle().await;
+    let mut request = adopt_request("ke_shared", 1);
+    request.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+
+    let adopted = value_of(&ok(handle.adopt(&request).await));
+    assert_eq!(
+        adopted["entry"]["entry_id"], "ke_terminal",
+        "the copy takes the live terminal's id"
+    );
+    assert_eq!(
+        adopted["entry"]["adoption_anchor"]["source_entry_id"],
+        "ke_terminal"
+    );
+}
+
+#[tokio::test]
+async fn write_document_writes_through_the_gate_and_reports_its_receipt() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+
+    let written = ok(handle
+        .write_document(&source("spec.notes", "Hello world\n"), None, "req-1")
+        .await);
+    assert_eq!(written.entry_id, "spec.notes");
+    assert_eq!(written.entry_type, "spec");
+    assert_eq!(written.revision, Some(1), "a create publishes version one");
+    let receipt = written
+        .extensions
+        .get(&spoke_schemas::knowledge_entry::ExtensionKey::try_from("mindcore").expect("key"))
+        .and_then(|namespace| namespace.get("write_receipt"))
+        .expect("the gate answers its receipt");
+    assert_eq!(receipt["request_id"], "req-1");
+    assert_eq!(receipt["state"], "committed");
+
+    let read = ok(handle.read_document("spec.notes", 1).await);
+    assert_eq!(read.bytes, "Hello world\n", "the exact text comes back");
+
+    // The same request id replays the receipt instead of publishing a second version.
+    let replay = ok(handle
+        .write_document(&source("spec.notes", "Hello world\n"), None, "req-1")
+        .await);
+    assert_eq!(replay.revision, Some(1));
+
+    // An update names the live version; a stale base refuses the gate's own conflict.
+    let updated = ok(handle
+        .write_document(&source("spec.notes", "Hello again\n"), Some(1), "req-2")
+        .await);
+    assert_eq!(updated.revision, Some(2));
+    assert_eq!(
+        reject_code(
+            handle
+                .write_document(&source("spec.notes", "stale\n"), Some(1), "req-3")
+                .await
+        ),
+        SpokeRejectCode::RevisionConflict
+    );
+
+    // A create over an occupied id cannot replace it.
+    assert_eq!(
+        reject_code(
+            handle
+                .write_document(&source("spec.notes", "occupied\n"), None, "req-4")
+                .await
+        ),
+        SpokeRejectCode::KnowledgeEntryAlreadyExists
+    );
+
+    // The reserved label travels with the reserved type, and is refused before any tenant opens.
+    let unlabelled = reject_of(
+        handle
+            .write_document(&source("notes", "no label\n"), None, "req-5")
+            .await,
+    );
+    assert_eq!(unlabelled.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        unlabelled
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some("DOCUMENT_LABEL_INVALID")
+    );
+
+    // The document is not a knowledge row: the live row list keeps its own contract.
+    let listed = ok(handle.knowledge_list().await);
+    assert!(
+        listed.iter().all(|entry| entry.entry_id != "spec.notes"),
+        "a document is not a row"
+    );
+}
+
+#[tokio::test]
+async fn write_document_refuses_a_handle_without_the_authenticated_composition() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    assert_eq!(
+        reject_code(
+            handle
+                .write_document(&source("spec.notes", "text\n"), None, "req-1")
+                .await
+        ),
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(
+        reject_code(handle.adopt(&adopt_request("ke_shared", 1)).await),
+        SpokeRejectCode::NotAuthorized
+    );
 }
