@@ -303,40 +303,43 @@ impl Mind {
             family: Family::Documents,
             correction_round: import.correction_round,
         };
-        // A declaration recorded before this build wrote version 2 binds the version 1 envelope, and
-        // its digest covers those bytes. When the identity is already bound and the current
-        // encoding does not reproduce its digest, re-encode the same sources in the legacy envelope
-        // and replay only if that encoding is exactly the recorded digest: unchanged bytes then
-        // reach the retained receipt, while changed bytes still conflict instead of redefining the
-        // identity.
+        // The batch is validated, encoded and hashed once here, and the gate reuses this
+        // declaration instead of re-encoding the items. A declaration recorded before this build
+        // wrote version 2 binds the version 1 envelope, and its digest covers those bytes: when the
+        // identity is already bound and the current encoding does not reproduce its digest,
+        // re-encode the same sources in the legacy envelope and replay only if that encoding is
+        // exactly the recorded digest. Unchanged bytes then reach the retained receipt, while
+        // changed bytes still conflict instead of redefining the identity, and an identity with no
+        // recorded digest pays for no probe at all.
+        let mut declared = match batch::declare_document_batch(&scope, &identity, &items, None) {
+            SpokeResult::Ok(declared) => declared,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let recorded = match split.recorded_request_digest(&scope, &identity).await {
             SpokeResult::Ok(recorded) => recorded,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if let Some(recorded) = recorded {
-            let current = match batch::documents_request_digest(&scope, &identity, &items, None) {
-                SpokeResult::Ok(digest) => digest,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            if current != recorded {
+            if declared.request_digest() != recorded.as_str() {
                 let legacy = match document_items(import, EnvelopeFormat::Legacy) {
                     SpokeResult::Ok(items) => items,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
-                let legacy_digest =
-                    match batch::documents_request_digest(&scope, &identity, &legacy, None) {
-                        SpokeResult::Ok(digest) => digest,
+                let legacy_declared =
+                    match batch::declare_document_batch(&scope, &identity, &legacy, None) {
+                        SpokeResult::Ok(declared) => declared,
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
-                if legacy_digest == recorded {
+                if legacy_declared.request_digest() == recorded.as_str() {
                     items = legacy;
+                    declared = legacy_declared;
                 }
             }
         }
         // The batch binds the request digest itself, so the payload the gate hashed once is the
         // digest the result names. Nothing re-encodes the document items here.
-        let (receipt, request_digest) = match batch::documents_with_request_digest(
-            split, &scope, &identity, &items, None,
+        let (receipt, request_digest) = match batch::documents_with_declared_batch(
+            split, &scope, &identity, &items, None, declared,
         )
         .await
         {
@@ -2672,14 +2675,20 @@ fn envelope_prose(bytes: &[u8]) -> String {
 /// The byte offset where `line` could open a Markdown block, after the container markers a list
 /// item or blockquote may carry: indentation, one or more `>` quotes, unordered and ordered list
 /// markers and a task box. At the first content byte, a `#`, `~` or backtick marker is escaped,
-/// and so is a `-`/`=` line that is a setext underline or a rule. One backslash at that offset
-/// keeps the marker literal text; a marker inside a container is escaped where it sits.
+/// and so is a thematic break or a `-`/`=` line that is a setext underline or a rule. One backslash
+/// at that offset keeps the marker literal text; a marker inside a container is escaped where it
+/// sits.
 fn structural_marker(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut offset = 0;
     loop {
         while matches!(bytes.get(offset), Some(b' ' | b'\t')) {
             offset += 1;
+        }
+        // A thematic break (`***`, `* * *`, `- - -`, `___`) opens a rule in whatever container
+        // holds it, whichever marker it uses, and the compiler's own predicate decides that line.
+        if mindcore_knowledge::compiler::thematic_break(&bytes[offset..]) {
+            return Some(offset);
         }
         // A line that is only `-` or `=` is a setext underline or a rule in whatever container
         // holds it, so it must be escaped before `-` could be read as an empty list marker.
@@ -3338,6 +3347,39 @@ mod envelope_tests {
             compilation.sections.len(),
             1,
             "the envelope owns exactly one section"
+        );
+    }
+
+    /// The projection escapes exactly the lines the compiler reads as a thematic break, whichever
+    /// marker they use, and leaves emphasis and look-alikes alone: one shared predicate, so no
+    /// stored text can open a rule the grammar rejects.
+    #[test]
+    fn thematic_breaks_are_escaped_and_emphasis_is_not() {
+        let source = "***\n- - -\n___\n* * *\n**emphasis** stays\n___two\n";
+        let envelope = source_envelope_versioned(ENVELOPE_VERSION, "spec.rules", source.as_bytes());
+        assert_eq!(restored("spec.rules", &envelope), source);
+
+        let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
+        assert!(
+            compilation.violations.is_empty(),
+            "escaped breaks are canonical: {:?}",
+            compilation
+                .violations
+                .iter()
+                .map(|violation| (violation.rule, violation.message.clone()))
+                .collect::<Vec<_>>()
+        );
+        let prose = &envelope[compilation.sections[0].span.clone()];
+        for escaped in ["\\***", "\\- - -", "\\___", "\\* * *"] {
+            assert!(prose.contains(escaped), "{escaped} is escaped: {prose}");
+        }
+        assert!(
+            prose.contains("**emphasis** stays") && !prose.contains("\\**emphasis**"),
+            "emphasis stays prose: {prose}"
+        );
+        assert!(
+            prose.contains("___two") && !prose.contains("\\___two"),
+            "a look-alike that is not a rule stays unescaped: {prose}"
         );
     }
 

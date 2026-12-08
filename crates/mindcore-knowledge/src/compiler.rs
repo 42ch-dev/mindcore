@@ -625,7 +625,11 @@ fn paragraph_interrupt(bytes: &[u8]) -> bool {
 }
 
 /// `scan_hrule`: three or more of one of `*`, `-`, `_`, spaces and tabs allowed between.
-fn thematic_break(bytes: &[u8]) -> bool {
+///
+/// Public so a writer that projects source text into a document body escapes exactly the lines
+/// this compiler reads as a rule: one predicate, both sides.
+#[must_use]
+pub fn thematic_break(bytes: &[u8]) -> bool {
     let Some(marker) = bytes
         .first()
         .copied()
