@@ -234,8 +234,11 @@ impl MindStore {
         let mut conn = pool.acquire().await?;
         let applied = preflight(&mut conn).await?;
         enable_wal(&mut conn).await?;
+        // The single-connection pool hands the same connection back; passing the borrow to the
+        // migrator makes `open`'s future non-Send, which the addon's async exports reject.
+        drop(conn);
         MIGRATOR
-            .run(&mut conn)
+            .run(&pool)
             .await
             .map_err(|error| migration_error(error, &applied))?;
         Ok(Self {

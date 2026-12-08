@@ -37,7 +37,7 @@ use mindcore_spi::knowledge::DocumentRef;
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort, ScopedKnowledgeBoundary};
-use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, TenantAuthorities};
+use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, StoreError, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::memory_candidates_review_request::Decision as ReviewDecision;
 use spoke_schemas::{
@@ -422,23 +422,27 @@ fn store_path_refusal(path: &Path, error: &std::io::Error) -> SpokeReject {
 
 /// What a store that failed to open actually reported, as the refusal's two members.
 ///
-/// The kind is the failure's own: the io error's `ErrorKind` when sqlx hands one through, otherwise
-/// the pool, migration or database error's name, and for a database error its SQLite code — the one
-/// fact a host can act on. `"other"` is never invented in place of a real answer.
-fn store_open_details(path: &Path, error: &sqlx::Error) -> Option<Map<String, Value>> {
+/// The kind is the failure's own: the schema refusal's stable name, or the io error's `ErrorKind`
+/// when sqlx hands one through, otherwise the pool, migration or database error's name, and for a
+/// database error its SQLite code — the one fact a host can act on. `"other"` is never invented in
+/// place of a real answer.
+fn store_open_details(path: &Path, error: &StoreError) -> Option<Map<String, Value>> {
     let kind = match error {
-        sqlx::Error::Io(io) => io.kind().to_string(),
-        sqlx::Error::Configuration(_) => "configuration".to_string(),
-        sqlx::Error::InvalidArgument(_) => "invalid argument".to_string(),
-        sqlx::Error::Database(database) => database
-            .code()
-            .map_or_else(|| "database".to_string(), |code| format!("database {code}")),
-        sqlx::Error::Migrate(_) => "migration".to_string(),
-        sqlx::Error::PoolTimedOut => "pool timed out".to_string(),
-        sqlx::Error::PoolClosed => "pool closed".to_string(),
-        sqlx::Error::Protocol(_) => "protocol".to_string(),
-        sqlx::Error::RowNotFound => "row not found".to_string(),
-        other => other.to_string(),
+        StoreError::Schema(refusal) => refusal.kind.as_str().to_string(),
+        StoreError::Sqlx(error) => match error {
+            sqlx::Error::Io(io) => io.kind().to_string(),
+            sqlx::Error::Configuration(_) => "configuration".to_string(),
+            sqlx::Error::InvalidArgument(_) => "invalid argument".to_string(),
+            sqlx::Error::Database(database) => database
+                .code()
+                .map_or_else(|| "database".to_string(), |code| format!("database {code}")),
+            sqlx::Error::Migrate(_) => "migration".to_string(),
+            sqlx::Error::PoolTimedOut => "pool timed out".to_string(),
+            sqlx::Error::PoolClosed => "pool closed".to_string(),
+            sqlx::Error::Protocol(_) => "protocol".to_string(),
+            sqlx::Error::RowNotFound => "row not found".to_string(),
+            other => other.to_string(),
+        },
     };
     let mut details = Map::new();
     details.insert(
@@ -516,6 +520,7 @@ pub async fn open_client(options: ClientOptions) -> ClientResult {
             journal_root,
             authenticated: None,
         }),
+        Err(StoreError::Schema(refusal)) => ClientResult::refused(&refusal.into_spoke_reject()),
         Err(error) => ClientResult::refused(&SpokeReject {
             code: SpokeRejectCode::InternalError,
             message: format!(
@@ -602,6 +607,9 @@ pub async fn open_authenticated_client(options: AuthenticatedClientOptions) -> C
     };
     let store = match MindStore::open(&database).await {
         Ok(store) => store,
+        Err(StoreError::Schema(refusal)) => {
+            return ClientResult::refused(&refusal.into_spoke_reject())
+        }
         Err(error) => {
             return ClientResult::refused(&SpokeReject {
                 code: SpokeRejectCode::InternalError,
@@ -1503,11 +1511,12 @@ fn create_concurrently(level: &Path) {
 mod tests {
     use super::{
         absolute, client_create_mind, durable_root, knowledge_entry, mind_knowledge_container_view,
-        occurred_at, open_authenticated_client, optional_budget, optional_revision, path_fault,
-        review_decision, settle, store_open_details, store_path_fault, store_path_refusal,
-        whole_budget, whole_number, AuthenticatedClientOptions, ClientResult, CreateMindOptions,
-        MindId, MindResult, MindView, MindcoreClient, SpokeResult, Value, BINDING_DEFECT,
-        CREATE_CONCURRENTLY, INJECT_SYNC_FAILURE, OPEN_FAILURE, SYNC_ATTEMPTS,
+        occurred_at, open_authenticated_client, open_client, optional_budget, optional_revision,
+        path_fault, review_decision, settle, store_open_details, store_path_fault,
+        store_path_refusal, whole_budget, whole_number, AuthenticatedClientOptions, ClientOptions,
+        ClientResult, CreateMindOptions, MindId, MindResult, MindView, MindcoreClient, SpokeResult,
+        Value, BINDING_DEFECT, CREATE_CONCURRENTLY, INJECT_SYNC_FAILURE, OPEN_FAILURE,
+        SYNC_ATTEMPTS,
     };
     use serde_json::json;
     use spoke_operations::ScopedKnowledgePort;
@@ -1941,6 +1950,73 @@ mod tests {
             "the refusal names the Mind the host must not create again: {details}"
         );
         assert_eq!(details["code"], serde_json::json!("INTERNAL_ERROR"));
+    }
+
+    /// A schema this build does not serve is refused by name at the open boundary: the stable
+    /// kind and version sets travel in `details`, not as an opaque internal error.
+    #[test]
+    fn a_newer_store_is_refused_by_name_at_the_addon_boundary() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let scratch = tempfile::TempDir::new().expect("a scratch directory");
+        let store_path = scratch.path().join("mind.db");
+
+        runtime.block_on(async {
+            mindcore_sqlite::MindStore::open(&store_path)
+                .await
+                .expect("create the store")
+                .close()
+                .await;
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(&store_path)
+                        .create_if_missing(true),
+                )
+                .await
+                .expect("open a raw pool on the store file");
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations \
+                 (version, description, success, checksum, execution_time) \
+                 VALUES (9999, 'newer than this build', TRUE, x'00', -1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("record a version this build does not embed");
+            pool.close().await;
+        });
+
+        let result = runtime.block_on(open_client(ClientOptions {
+            store_path: store_path.display().to_string(),
+            caller_id: "caller_wren".to_string(),
+            journal_dir: None,
+        }));
+        assert!(!result.ok, "a newer schema is not served");
+        assert_eq!(result.code.as_deref(), Some("INVALID_STATUS"));
+        assert_eq!(
+            result.message.as_deref(),
+            Some("the database schema is not compatible with this build")
+        );
+        let details = result.details.expect("the refusal carries details");
+        assert_eq!(details["kind"], json!("schema_newer"));
+        assert_eq!(details["version"], json!(9999));
+        assert!(
+            details["applied"]
+                .as_array()
+                .expect("applied versions")
+                .contains(&json!(9999)),
+            "{details}"
+        );
+        assert!(
+            !details["embedded"]
+                .as_array()
+                .expect("embedded versions")
+                .is_empty(),
+            "{details}"
+        );
     }
 
     /// A store that fails after both probes report what actually failed, never a stand-in. A

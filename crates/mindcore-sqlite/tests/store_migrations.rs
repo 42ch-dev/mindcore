@@ -40,6 +40,194 @@ fn embedded_versions(embedded: &sqlx::migrate::Migrator) -> Vec<i64> {
     versions
 }
 
+/// The seeded rows, as (table, columns present in the oldest published set, primary-key order).
+/// The same query runs before and after the migration, so a column added later is compared only
+/// through the values that were already there.
+const PRESERVED_TABLES: [(&str, &[&str], &str); 7] = [
+    (
+        "memory_spaces",
+        &[
+            "space_id",
+            "display_name",
+            "authority_host_id",
+            "authority_generation",
+            "status",
+            "revision",
+            "created_at",
+        ],
+        "space_id",
+    ),
+    (
+        "memory_subjects",
+        &[
+            "space_id",
+            "subject_id",
+            "kind_ns",
+            "kind_id",
+            "status",
+            "fenced_contexts_json",
+            "revision",
+            "created_at",
+        ],
+        "space_id, subject_id",
+    ),
+    (
+        "memory_grants",
+        &[
+            "grant_id",
+            "space_id",
+            "subject_id",
+            "principal_id",
+            "capabilities_json",
+            "context_ids_json",
+            "shared_access",
+            "expires_at",
+            "revoked_at",
+            "revision",
+            "created_at",
+        ],
+        "grant_id",
+    ),
+    (
+        "memory_records",
+        &[
+            "record_id",
+            "space_id",
+            "subject_id",
+            "kind",
+            "content_json",
+            "scope_visibility",
+            "scope_context_id",
+            "provenance_json",
+            "import_ref_json",
+            "occurred_at",
+            "tombstone_json",
+            "revision",
+            "created_at",
+            "updated_at",
+        ],
+        "record_id",
+    ),
+    (
+        "memory_receipts",
+        &[
+            "receipt_id",
+            "space_id",
+            "requester_principal_id",
+            "op",
+            "idempotency_key",
+            "payload_digest",
+            "status",
+            "result_json",
+            "error_json",
+            "created_at",
+            "completed_at",
+            "owner_id",
+            "lease_expires_at",
+        ],
+        "receipt_id",
+    ),
+    (
+        "knowledge_entries",
+        &[
+            "collection",
+            "entry_id",
+            "revision",
+            "history_floor_revision",
+            "payload",
+            "cognition_head_seq",
+            "superseded_by",
+            "created_at",
+            "updated_at",
+        ],
+        "collection, entry_id",
+    ),
+    (
+        "knowledge_entry_revisions",
+        &[
+            "collection",
+            "entry_id",
+            "revision",
+            "payload",
+            "cognition_head_seq",
+            "recorded_at",
+        ],
+        "collection, entry_id, revision",
+    ),
+];
+
+/// The rows above plus the prune-dedup history, as canonical JSON so one comparison covers every
+/// column without a per-table tuple that has to be edited when a migration appends one.
+async fn preserved_rows(pool: &SqlitePool) -> Vec<String> {
+    let mut snapshot = Vec::new();
+    for (table, columns, order) in PRESERVED_TABLES {
+        snapshot.push(rows_json(pool, table, columns, order).await);
+    }
+    snapshot.push(
+        rows_json(
+            pool,
+            "history_dedup",
+            &[
+                "namespace",
+                "key",
+                "principal",
+                "payload_digest",
+                "outcome_json",
+            ],
+            "namespace, key",
+        )
+        .await,
+    );
+    snapshot
+}
+
+async fn rows_json(pool: &SqlitePool, table: &str, columns: &[&str], order: &str) -> String {
+    let columns = columns.join(", ");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT json_group_array(json_array({columns})) \
+         FROM (SELECT * FROM {table} ORDER BY {order})"
+    )))
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| panic!("read {table}: {error}"))
+}
+
+/// One row in each preserved plane, written into the oldest published set.
+const SEED_ROWS: [&str; 8] = [
+    "INSERT INTO memory_spaces \
+     (space_id, display_name, authority_host_id, authority_generation, status, revision, created_at) \
+     VALUES ('spc_wren', 'Wren', 'host-1', 1, 'active', 1, '2026-11-20T09:20:01.123Z')",
+    "INSERT INTO memory_subjects \
+     (space_id, subject_id, status, revision, created_at) \
+     VALUES ('spc_wren', 'wren', 'active', 1, '2026-11-20T09:20:02.123Z')",
+    "INSERT INTO memory_grants \
+     (grant_id, space_id, subject_id, principal_id, capabilities_json, revision, created_at) \
+     VALUES ('grant_wren', 'spc_wren', 'wren', 'caller_wren', '[\"memory.recall\"]', 1, \
+             '2026-11-20T09:20:03.123Z')",
+    "INSERT INTO memory_records \
+     (record_id, space_id, subject_id, kind, content_json, scope_visibility, provenance_json, \
+      revision, created_at, updated_at) \
+     VALUES ('rec_wren', 'spc_wren', 'wren', 'note', \
+             '{\"text\":\"the ferry leaves at first light\"}', 'shared', '{}', 1, \
+             '2026-11-20T09:20:04.123Z', '2026-11-20T09:20:04.123Z')",
+    "INSERT INTO memory_receipts \
+     (receipt_id, space_id, requester_principal_id, op, idempotency_key, payload_digest, status, \
+      result_json, created_at, completed_at) \
+     VALUES ('rcpt_wren', 'spc_wren', 'caller_wren', 'memory.records.capture', 'idem_wren', \
+             'digest_wren', 'committed', '{\"ok\":true}', '2026-11-20T09:20:05.123Z', \
+             '2026-11-20T09:20:05.123Z')",
+    "INSERT INTO knowledge_entries \
+     (collection, entry_id, revision, payload, created_at, updated_at) \
+     VALUES ('mind:spc_wren', 'entry_wren', 2, '{\"title\":\"Wren\"}', \
+             '2026-11-20T09:20:06.123Z', '2026-11-20T09:20:07.123Z')",
+    "INSERT INTO knowledge_entry_revisions \
+     (collection, entry_id, revision, payload, cognition_head_seq, recorded_at) \
+     VALUES ('mind:spc_wren', 'entry_wren', 1, '{\"title\":\"Wren, draft\"}', NULL, \
+             '2026-11-20T09:20:06.123Z')",
+    "INSERT INTO history_dedup (namespace, key, principal, payload_digest, outcome_json) \
+     VALUES ('mind:spc_wren', 'retry_wren', 'caller_wren', 'digest_wren', '{\"ok\":true}')",
+];
+
 #[tokio::test]
 async fn embedded_set_reopens() {
     let temp = tempfile::tempdir().expect("private temporary root");
@@ -606,4 +794,140 @@ async fn a_projection_current_before_0014_is_marked_for_reindex() {
         "the old row keeps its values until the reindex rewrites it"
     );
     store.close().await;
+}
+
+/// A database at the oldest published set keeps its Memory, Knowledge, grants, receipts and
+/// history rows across every appended migration, row for row.
+///
+/// The "old" set is built from the live `0001_init.sql` after the published-bytes pin runs, so an
+/// edit to that file fails here instead of defining a new "old" database that reopens cleanly.
+#[tokio::test]
+async fn an_older_store_keeps_every_row_while_it_migrates_forward() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+
+    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
+    let expected = embedded_versions(&embedded);
+    let oldest = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version == 1)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let pool = raw_pool(&path).await;
+    oldest.run(&pool).await.expect("write a 0.1.0 database");
+    for statement in SEED_ROWS {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("seed a row the migration must keep");
+    }
+    let before = preserved_rows(&pool).await;
+    pool.close().await;
+
+    let store = MindStore::open(&path)
+        .await
+        .expect("a 0.1.0 database migrates forward");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&store.pool())
+            .await
+            .expect("read the applied set");
+    assert_eq!(applied, expected, "every appended file applied");
+    assert_eq!(
+        preserved_rows(&store.pool()).await,
+        before,
+        "Memory, Knowledge, grants, receipts and history rows are unchanged"
+    );
+    let revoked: Option<String> = sqlx::query_scalar(
+        "SELECT revoked_at FROM knowledge_entries \
+         WHERE collection = 'mind:spc_wren' AND entry_id = 'entry_wren'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .expect("read the appended column");
+    assert_eq!(
+        revoked, None,
+        "a column appended after the row still defaults for it"
+    );
+    store.close().await;
+}
+
+/// A failing appended migration leaves no handle and records nothing: the file stays at the prefix
+/// it had, and a reopen fails the same way instead of serving half a schema.
+///
+/// The failure is injected into the database (its target table is renamed away), never into a
+/// published file. SQLx's SQLite migrator commits a file together with its row, so the failed file
+/// leaves no applied row and its statement rolls back; the recorded-unfinished state
+/// (`success = false`) is covered by `an_unfinished_migration_is_refused_as_dirty`.
+#[tokio::test]
+async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+
+    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
+    let versions = embedded_versions(&embedded);
+    let pending = *versions.last().expect("the embedded set is not empty");
+    let older = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version < pending)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let pool = raw_pool(&path).await;
+    older.run(&pool).await.expect("write an older database");
+    sqlx::query("ALTER TABLE ingest_proposals RENAME TO ingest_proposals_injected")
+        .execute(&pool)
+        .await
+        .expect("remove the table the appended migration alters");
+    pool.close().await;
+
+    let error = MindStore::open(&path)
+        .await
+        .err()
+        .expect("the appended migration fails");
+    assert!(
+        matches!(error, StoreError::Sqlx(_)),
+        "a failed migration is a storage failure, not a schema refusal: {error:?}"
+    );
+
+    let pool = raw_pool(&path).await;
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .expect("read the applied set after the failure");
+    assert_eq!(
+        applied,
+        versions[..versions.len() - 1].to_vec(),
+        "the failed file is not recorded as applied"
+    );
+    let renamed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'table' AND name = 'ingest_proposals_injected'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the fixture's table is still there");
+    pool.close().await;
+    assert_eq!(renamed, 1, "the failing migration wrote nothing");
+
+    assert!(
+        MindStore::open(&path).await.is_err(),
+        "a store with a failing pending file is never served half-upgraded"
+    );
 }
