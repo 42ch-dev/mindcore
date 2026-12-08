@@ -496,7 +496,7 @@ A capture the caller does not want settled leaves a pending candidate; dismiss i
 revision:
 
 ```rust
-use mindcore_runtime::{MemoryCandidatesDismissRequest, Capture};
+use mindcore_runtime::MemoryCandidatesDismissRequest;
 
 let other_text = "the lamp was lit at dusk";
 let other = serde_json::json!({ "text": other_text });
@@ -528,8 +528,11 @@ let dismiss: MemoryCandidatesDismissRequest = serde_json::from_value(serde_json:
 ok(mind.dismiss_candidate(&dismiss).await, "dismiss");
 ```
 
-`list_candidates` and `get_candidate` read the pending set; a dismissal consumes the candidate at
-revision 2, and repeating the same key replays the recorded receipt rather than consuming twice.
+`list_candidates` answers every candidate the caller may review — both `pending` ones and ones a
+decision already `consumed` — and `get_candidate` reads one by id; add `"status": "pending"` to the
+list request when you want only the work still waiting on a decision. A dismissal consumes the
+candidate at revision 2, and repeating the same key replays the recorded receipt rather than
+consuming twice.
 
 A subject can be fenced and unfenced, and a fence refuses the next write under it:
 
@@ -545,11 +548,24 @@ let fence: MemorySubjectsFenceRequest = serde_json::from_value(serde_json::json!
     "idempotency_key": "fence-subj-wren",
 }))
 .expect("a fence request");
-let fenced = ok(mind.fence_subject(&fence).await, "fence");
-assert_eq!(
-    serde_json::to_value(&fenced).expect("the response serializes")["result"]["status"],
-    "fenced"
-);
+let fenced = serde_json::to_value(&ok(mind.fence_subject(&fence).await, "fence"))
+    .expect("the response serializes");
+assert_eq!(fenced["result"]["status"], "fenced");
+// The fence answers revision 2; an unfence stands on the revision the subject now holds.
+assert_eq!(fenced["result"]["revision"], 2);
+
+let unfence: MemorySubjectsFenceRequest = serde_json::from_value(serde_json::json!({
+    "space_id": created.id.as_str(),
+    "subject_id": "subj_wren",
+    "action": "unfence",
+    "target": { "type": "subject" },
+    "expected_revision": 2,
+    "idempotency_key": "unfence-subj-wren",
+}))
+.expect("an unfence request");
+let unfenced = serde_json::to_value(&ok(mind.fence_subject(&unfence).await, "unfence"))
+    .expect("the response serializes");
+assert_eq!(unfenced["result"]["status"], "active");
 
 let read: MemorySubjectsGetRequest = serde_json::from_value(serde_json::json!({
     "space_id": created.id.as_str(),
@@ -559,10 +575,11 @@ let read: MemorySubjectsGetRequest = serde_json::from_value(serde_json::json!({
 ok(mind.get_subject(&read).await, "subject read");
 ```
 
-The `unfence` action on the same revision it now stands at restores `active`; a `get_subject`
-carries the subject's status, revision and fenced contexts. Records are created, corrected,
-promoted and tombstoned through the same handle. A stale `expected_revision` refuses
-`RevisionConflict`, and repeating an idempotency key replays the recorded receipt:
+The `unfence` action on the revision the fence left restores `active`, and until it does the subject's
+write gate refuses every record mutation under it with `SubjectFenced` — so unfence before the record
+steps below. A `get_subject` carries the subject's status, revision and fenced contexts. Records are
+created, corrected, promoted and tombstoned through the same handle. A stale `expected_revision`
+refuses `RevisionConflict`, and repeating an idempotency key replays the recorded receipt:
 
 ```rust
 use mindcore_runtime::{MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest};
@@ -598,7 +615,9 @@ space's own transitions: a freeze refuses the next fresh mutation on every open 
 adapter's reads and its maintenance allowlist — `unfreeze`, a revocation, a committed replay —
 stay available. The whole journey, across a store reopen and without touching anything beneath
 `mindcore-runtime`, is
-[`crates/mindcore-consumer-tests/tests/memory_lifecycle.rs`](../crates/mindcore-consumer-tests/tests/memory_lifecycle.rs).
+[`crates/mindcore-consumer-tests/tests/memory_lifecycle.rs`](../crates/mindcore-consumer-tests/tests/memory_lifecycle.rs);
+this step's own snippets, assembled in one scope and run in the order above, are
+[`crates/mindcore-consumer-tests/tests/quickstart_sequence.rs`](../crates/mindcore-consumer-tests/tests/quickstart_sequence.rs).
 
 ## Run the full story
 

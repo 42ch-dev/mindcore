@@ -394,6 +394,9 @@ host that needs it embeds the adapter or the served surface directly.
 - `crates/mindcore-consumer-tests/tests/memory_lifecycle.rs` — the Memory lifecycle journey from
   outside the library, live grant revocation on an open handle included:
   `cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle`.
+- `crates/mindcore-consumer-tests/tests/quickstart_sequence.rs` — the quickstart's step 9 snippets
+  assembled in one scope and executed in their documented order:
+  `cargo test --locked -p mindcore-consumer-tests --test quickstart_sequence`.
 - `crates/mindcore-runtime/examples/mind_facade.rs` — the documented end-to-end example:
 
   `cargo run --locked -p mindcore-runtime --example mind_facade`.
