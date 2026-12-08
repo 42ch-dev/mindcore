@@ -96,7 +96,9 @@ fn embedded_versions() -> Vec<i64> {
 /// exists and whether user tables do: a fresh file another cooperating opener initialized between
 /// two reads cannot be mistaken for a foreign one. A new or empty file gets its migration table
 /// here and continues; a file that carries user tables but no migration table is a schema this
-/// build did not write, so it is refused before SQLx would create the table over it.
+/// build did not write, so it is refused before SQLx would create the table over it. The same
+/// refusal covers an existing table with no applied row beside user tables: an empty migration
+/// table is not evidence of a new file, and `0001` would rerun over those tables.
 pub(crate) async fn preflight(connection: &mut SqliteConnection) -> Result<(), StoreError> {
     let (has_migration_table, has_user_tables): (i64, i64) = sqlx::query_as(
         "SELECT \
@@ -149,6 +151,18 @@ pub(crate) async fn preflight(connection: &mut SqliteConnection) -> Result<(), S
         .list_applied_migrations(MIGRATION_TABLE)
         .await
         .map_err(migration_sqlx)?;
+    // An existing migration table with no applied row is not a fresh store when the file already
+    // carries user tables: the migrator would rerun 0001 over them and partially write the file.
+    // The empty table is not evidence of a new database; refuse it like a missing one.
+    if applied.is_empty() && has_user_tables != 0 {
+        return Err(SchemaRefusal {
+            kind: SchemaRefusalKind::UnrecognizedSchema,
+            applied: Vec::new(),
+            embedded: embedded_versions(),
+            version: None,
+        }
+        .into());
+    }
     classify(&applied, MIGRATOR.migrations.as_ref())?;
     Ok(())
 }
