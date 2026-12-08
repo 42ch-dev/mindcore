@@ -4698,70 +4698,103 @@ mod tests {
         }
     }
 
-    /// The page's visible set is the scope predicate's: a row the predicate hides neither appears
-    /// nor consumes the page's limit.
+    /// An owner-private row, as `knowledge_list` still lists it.
+    fn owner_private(entry_id: &str, owner: &str) -> KnowledgeEntry {
+        let mut entry = plain_carrier(entry_id);
+        entry.disclosure =
+            Some(serde_json::from_value(json!("owner_private")).expect("a disclosure"));
+        entry.owner = Some(serde_json::from_value(json!(owner)).expect("an owner id"));
+        entry
+    }
+
+    /// The page enumerates `knowledge_list`'s own rows: after the caller's live `knowledge_read`
+    /// grant, the collection's live non-`spec` rows — `owner_private` included, because the bounded
+    /// list carries them too. A page adds no second visibility rule.
     #[tokio::test]
-    async fn knowledge_list_page_counts_only_rows_the_predicate_keeps() {
-        let (_temp, store) = page_fixture(6, "character").await;
+    async fn knowledge_list_page_enumerates_the_lists_rows_including_owner_private() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("page.db"))
+            .await
+            .expect("open store");
         let mut tx = store.pool().begin().await.expect("begin");
-        for index in 0..3 {
-            let mut entry = plain_carrier(&format!("ke_piece_{index}"));
-            entry.entry_type = "piece".to_string();
+        for index in 0..513u32 {
+            let entry_id = format!("ke_{index:04}");
+            let entry = if index % 3 == 0 {
+                owner_private(&entry_id, if index % 2 == 0 { "p_wren" } else { "p_else" })
+            } else {
+                plain_carrier(&entry_id)
+            };
             expect_ok(
                 write_entry(&mut tx, "wren", entry, None).await,
-                "seed a kept row",
+                "seed a row",
             );
         }
         tx.commit().await.expect("commit");
-        let scope: Scope = serde_json::from_value(json!({
-            "scope_id": "spc_wren",
-            "entry_types": ["piece"],
-        }))
-        .expect("the refined scope");
 
-        let page = expect_ok(
-            page(&store, &scope, "p_wren", "spc_wren", "wren", 10, None).await,
-            "a filtered page",
-        );
+        let scope = scope_of("spc_wren");
+        let mut seen = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = expect_ok(
+                page(
+                    &store,
+                    &scope,
+                    "p_wren",
+                    "spc_wren",
+                    "wren",
+                    128,
+                    after.as_deref(),
+                )
+                .await,
+                "a page",
+            );
+            seen.extend(page.entries.iter().map(|entry| entry.entry_id.clone()));
+            match page.next_cursor {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
+        }
+
+        let listed: Vec<String> = sqlx::query_scalar(
+            "SELECT entry_id FROM knowledge_entries \
+             WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+               AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
+             ORDER BY entry_id",
+        )
+        .bind("wren")
+        .fetch_all(&store.pool())
+        .await
+        .expect("list the collection");
         assert_eq!(
-            page.entries
-                .iter()
-                .map(|entry| entry.entry_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["ke_piece_0", "ke_piece_1", "ke_piece_2"],
-            "only the rows the predicate keeps are counted"
+            seen, listed,
+            "a page carries exactly the rows the list carries"
         );
-        assert!(page.next_cursor.is_none());
+        assert_eq!(seen.len(), 513);
+        assert!(
+            seen.iter().any(|entry_id| entry_id == "ke_0000")
+                && seen.iter().any(|entry_id| entry_id == "ke_0003"),
+            "owner-private rows are paged, whoever owns them"
+        );
     }
 
-    /// S04-AC4: a cursor names the read it was minted on. Another collection, another caller,
-    /// another Mind and another predicate each answer `CURSOR_INVALID`, as does a cursor that is
-    /// not this face's encoding.
+    /// S04-AC4: a cursor names the read it was minted on. Each case changes exactly one bound
+    /// member and leaves the others — the predicate digest included — identical; the predicate
+    /// itself is the last case.
     #[tokio::test]
     async fn knowledge_list_page_refuses_another_reads_cursor() {
         let (_temp, store) = page_fixture(5, "character").await;
-        let scope = scope_of("wren");
+        let scope = scope_of("spc_wren");
         let first = expect_ok(
             page(&store, &scope, "p_wren", "spc_wren", "wren", 2, None).await,
             "the first page",
         );
         let cursor = first.next_cursor.clone().expect("the read continues");
 
-        for (label, collection, principal, space, refined) in [
-            ("another collection", "other", "p_wren", "spc_wren", false),
-            ("another caller", "wren", "p_other", "spc_wren", false),
-            ("another mind", "wren", "p_wren", "spc_other", false),
-            ("another predicate", "wren", "p_wren", "spc_wren", true),
+        for (label, collection, principal, space) in [
+            ("another collection", "other", "p_wren", "spc_wren"),
+            ("another caller", "wren", "p_other", "spc_wren"),
+            ("another mind", "wren", "p_wren", "spc_other"),
         ] {
-            let scope: Scope = if refined {
-                serde_json::from_value(json!({
-                    "scope_id": "spc_wren",
-                    "entry_types": ["character"],
-                }))
-                .expect("the refined scope")
-            } else {
-                scope_of("spc_wren")
-            };
             let answer = page(
                 &store,
                 &scope,
@@ -4780,6 +4813,31 @@ mod tests {
                 ),
                 SpokeResult::Ok(_) => panic!("{label} must refuse the cursor"),
             }
+        }
+
+        // The predicate alone: the same id and caller, one more refinement.
+        let refined: Scope = serde_json::from_value(json!({
+            "scope_id": "spc_wren",
+            "entry_types": ["character"],
+        }))
+        .expect("the refined predicate");
+        match page(
+            &store,
+            &refined,
+            "p_wren",
+            "spc_wren",
+            "wren",
+            2,
+            Some(&cursor),
+        )
+        .await
+        {
+            SpokeResult::Reject(reject) => assert_eq!(
+                reject.code,
+                SpokeRejectCode::CursorInvalid,
+                "another predicate: the cursor is bound to another read"
+            ),
+            SpokeResult::Ok(_) => panic!("another predicate must refuse the cursor"),
         }
 
         for (label, raw) in [
@@ -4938,18 +4996,32 @@ pub struct KnowledgePageQuery<'a> {
     pub collection: &'a str,
     pub principal_id: &'a str,
     pub space_id: &'a str,
-    /// The admitted `Scope` the page filters with. `filter_knowledge_entries_by_scope` is the one
-    /// visibility rule; this helper adds no second one.
+    /// The caller-bound read predicate the cursor binds. Row visibility is `knowledge_list`'s own
+    /// rule — the collection's live non-`spec` rows after the caller's live `knowledge_read` grant
+    /// — so a page and the bounded list enumerate the same rows, `owner_private` included, and a
+    /// page introduces no second visibility rule.
     pub scope: &'a Scope,
     pub limit: usize,
     /// The decoded cursor of the previous page, or `None` for the first.
     pub after: Option<&'a str>,
 }
 
-/// The digest a cursor binds: JCS SHA-256 over the canonical scope, so a page refuses to continue
-/// under a predicate other than the one it began on.
+/// The digest a cursor binds: JCS SHA-256 over the canonical read predicate, so a page refuses to
+/// continue under a predicate other than the one it began on.
+///
+/// The caller binding is stripped first: the caller is its own cursor member, so the two stay
+/// independent — another caller refuses on `principal_id` alone, and a changed predicate refuses
+/// on this digest alone.
 fn predicate_digest(scope: &Scope) -> SpokeResult<String> {
-    let canonical = match serde_jcs::to_vec(scope) {
+    let mut predicate = scope.clone();
+    if let Some(extensions) = predicate.extensions.as_mut() {
+        let caller = ExtensionKey::try_from(CALLER_NAMESPACE).expect("the caller namespace key");
+        extensions.0.remove(&caller);
+        if extensions.0.is_empty() {
+            predicate.extensions = None;
+        }
+    }
+    let canonical = match serde_jcs::to_vec(&predicate) {
         Ok(canonical) => canonical,
         Err(error) => {
             return invalid_input(format!(
@@ -5080,13 +5152,13 @@ fn internal_error_string<T>(error: &sqlx::Error) -> SpokeResult<T> {
 /// One bounded keyset page of `collection`'s live non-document rows under `query.scope`, plus the
 /// snapshot digest the next cursor carries.
 ///
-/// The walk is one read transaction. It streams the whole visible `(entry_id)` sequence in
-/// `entry_id ASC` order — the same live/non-`spec` predicate and the same
-/// `filter_knowledge_entries_by_scope` the bounded list uses — into a BLAKE3 digest, so two pages
-/// agree on the collection only when they read the same visible set; the grant revisions and the
-/// predicate digest join that state. The rows a page returns are the first `limit` visible ids
-/// after the cursor, hydrated only for the page, so the memory a page costs follows the limit and
-/// not the collection.
+/// The walk is one read transaction. It streams the collection's whole `(entry_id, revision)`
+/// sequence in `entry_id ASC` order — the same live/non-`spec` predicate `knowledge_list` uses —
+/// into a BLAKE3 digest, so two pages agree on the collection only when they read the same rows;
+/// the grant revisions and the predicate digest join that state. The rows a page returns are the
+/// first `limit` ids after the cursor, hydrated only for the page, so the memory a page costs
+/// follows the limit and not the collection, and the page carries exactly the rows `knowledge_list`
+/// carries (`owner_private` included) rather than a second visibility rule's subset.
 ///
 /// A cursor whose binding or snapshot digest differs answers `CursorInvalid`: it never restarts
 /// at the beginning and never skips to the next row of a changed collection.
@@ -5134,46 +5206,31 @@ pub async fn knowledge_entry_page(
     let mut last_id: Option<String> = None;
     let mut page: Vec<String> = Vec::with_capacity(query.limit);
     {
-        let mut rows = sqlx::query_scalar::<_, String>(
-            "SELECT payload FROM knowledge_entries \
+        let mut rows = sqlx::query_as::<_, (String, i64, String)>(
+            "SELECT entry_id, revision, payload FROM knowledge_entries \
              WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
                AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
              ORDER BY entry_id ASC",
         )
         .bind(query.collection)
         .fetch(&mut **tx);
-        while let Some(payload) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
-            let payload = match payload {
-                Ok(payload) => payload,
+        while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+            let (entry_id, revision, payload) = match row {
+                Ok(row) => row,
                 Err(error) => return internal_error_string(&error),
             };
-            let entry = match decode(&payload) {
-                SpokeResult::Ok(entry) => entry,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            let kept = match filter_knowledge_entries_by_scope(
-                std::slice::from_ref(&entry),
-                query.scope,
-            ) {
-                SpokeResult::Ok(kept) => !kept.is_empty(),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            if !kept {
-                continue;
-            }
-            let revision = entry.revision.unwrap_or(0);
-            hasher.update(entry.entry_id.as_bytes());
+            hasher.update(entry_id.as_bytes());
             hasher.update(&[0]);
             hasher.update(&revision.to_le_bytes());
             if !after_seen {
-                after_seen = Some(entry.entry_id.as_str()) == after.as_deref();
+                after_seen = Some(entry_id.as_str()) == after.as_deref();
                 continue;
             }
             if page.len() == query.limit {
                 has_more = true;
                 continue;
             }
-            last_id = Some(entry.entry_id.clone());
+            last_id = Some(entry_id);
             page.push(payload);
         }
     }

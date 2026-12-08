@@ -2532,38 +2532,118 @@ fn report_of(
 /// The envelope's fixed summary line; it names the stored form, not the source.
 const ENVELOPE_SUMMARY: &str = "canonical source envelope";
 
+/// The envelope fence through its version token and encoding: the writer and the reader spell the
+/// fence through these two halves, so a version the reader does not know is a refusal rather than
+/// a silent misread.
+const ENVELOPE_FENCE: &str = "~~~mindcore-source-envelope v";
+const ENVELOPE_ENCODING: &str = " encoding=base64 length=";
+
+/// The envelope version this build writes. Version 2 adds the searchable prose section; version 1
+/// wrote the base64 fence and nothing else, and both still read back.
+const ENVELOPE_VERSION: &str = "2";
+
+/// The one section the envelope offers to search. Its id is fixed, so a document has at most one.
+const ENVELOPE_SECTION: &str = "## source text {#source kind=text}";
+
 /// The canonical source envelope for one id and its exact bytes: a document the unchanged
-/// compiler accepts, holding a base64 copy of the source in one fenced block.
+/// compiler accepts, holding a base64 copy of the source in one fenced block and, after it, one
+/// ordinary section carrying a searchable projection of the same text.
 ///
 /// The document grammar admits only canonical Markdown, so ordinary text carries no metadata
 /// block; base64 also keeps fence text, CRLF, lone CR, trailing whitespace and overlong lines out
-/// of the grammar's way. The envelope is deterministic — the same id and bytes always yield the
-/// same document — so a batch replay answers the same request digest.
+/// of the grammar's way, and it stays the only authority `restore_source` reads — the prose
+/// section is a lossy projection for ranking and is never reversed. The envelope is
+/// deterministic — the same id and bytes always yield the same document — so a batch replay
+/// answers the same request digest.
 fn source_envelope(entry_id: &str, bytes: &[u8]) -> String {
     format!(
         "---\ncanonical_path: docs/{entry_id}\nsummary: {ENVELOPE_SUMMARY}\nkind: source\n---\n\n\
-         # Source document\n\n~~~mindcore-source-envelope v1 encoding=base64 length={}\n{}\n~~~\n",
+         # Source document\n\n\
+         {ENVELOPE_FENCE}{ENVELOPE_VERSION}{ENVELOPE_ENCODING}{}\n{}\n~~~\n\n\
+         {ENVELOPE_SECTION}\n\n{}",
         bytes.len(),
         BASE64.encode(bytes),
+        envelope_prose(bytes),
     )
+}
+
+/// The source's text as one deterministic, lossy canonical section body: the projection search
+/// ranks, never the bytes a reader restores.
+///
+/// Line breaks are normalised (`\r\n` and a lone `\r` both end a line), a trailing space or tab
+/// is dropped, `<` is escaped so no stored text is inline HTML, and a line whose first character
+/// could open a heading, a fence or a setext underline is escaped, so no source text can inject
+/// structure into the envelope. Ordinary prose keeps its words, which is what makes the encrypted
+/// copy searchable at all.
+fn envelope_prose(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut prose = String::with_capacity(text.len());
+    for (position, line) in text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .enumerate()
+    {
+        if position > 0 {
+            prose.push('\n');
+        }
+        let line = line.trim_end_matches([' ', '\t']);
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        // A line that is only `-`/`=` is a setext underline or a rule; a leading `#`, `~` or
+        // backtick opens a heading or a fence. One backslash keeps each of them literal text.
+        let structural = line
+            .chars()
+            .next()
+            .is_some_and(|first| matches!(first, '#' | '~' | '`'))
+            || (!trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|character| matches!(character, '-' | '=')));
+        if structural {
+            prose.push('\\');
+        }
+        for character in line.chars() {
+            match character {
+                '<' => prose.push_str("&lt;"),
+                // Control characters are not text the grammar or the tokenizer read.
+                control if control.is_control() && control != '\t' => prose.push(' '),
+                other => prose.push(other),
+            }
+        }
+    }
+    prose
 }
 
 /// The exact source bytes `entry_id`'s envelope carries, or a refusal when the version is not the
 /// canonical envelope this id produces.
+///
+/// Both envelope versions read back: version 1 ends at its fence, version 2 carries the prose
+/// section after it. The prose is never read — the base64 copy is the only authority for bytes.
 fn restore_source(entry_id: &str, document: &str) -> SpokeResult<String> {
     let header = format!(
         "---\ncanonical_path: docs/{entry_id}\nsummary: {ENVELOPE_SUMMARY}\nkind: source\n---\n\n\
-         # Source document\n\n~~~mindcore-source-envelope v1 encoding=base64 length="
+         # Source document\n\n{ENVELOPE_FENCE}"
     );
     let Some(rest) = document.strip_prefix(header.as_str()) else {
         return corrupt_envelope();
     };
+    let Some((version, rest)) = rest.split_once(ENVELOPE_ENCODING) else {
+        return corrupt_envelope();
+    };
+    if version != "1" && version != ENVELOPE_VERSION {
+        return corrupt_envelope();
+    }
     let Some((length, rest)) = rest.split_once('\n') else {
         return corrupt_envelope();
     };
-    let Some(encoded) = rest.strip_suffix("\n~~~\n") else {
+    let Some((encoded, tail)) = rest.split_once("\n~~~\n") else {
         return corrupt_envelope();
     };
+    // Version 1 wrote the fence and nothing after it; version 2 appends the prose section, whose
+    // bytes are never read back.
+    if version == "1" && !tail.is_empty() {
+        return corrupt_envelope();
+    }
     let Ok(parsed) = length.parse::<usize>() else {
         return corrupt_envelope();
     };
@@ -2969,5 +3049,112 @@ mod guard_tests {
             "a finished run is no longer in flight"
         );
         drop(bob);
+    }
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::*;
+
+    fn restored(entry_id: &str, envelope: &str) -> String {
+        match restore_source(entry_id, envelope) {
+            SpokeResult::Ok(source) => source,
+            SpokeResult::Reject(reject) => panic!("the envelope did not restore: {reject:?}"),
+        }
+    }
+
+    /// The envelope is canonical, and the one section it carries is the source text as ordinary
+    /// prose: the words search ranks come from the same bytes the fence holds.
+    #[test]
+    fn the_envelope_restores_its_bytes_and_carries_a_searchable_section() {
+        let source = "Silver birch bark under snow\n银桦树的树皮在雪下\n";
+        let envelope = source_envelope("spec.notes", source.as_bytes());
+        assert_eq!(restored("spec.notes", &envelope), source);
+
+        let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
+        assert!(
+            compilation.violations.is_empty(),
+            "the envelope is canonical Markdown: {:?}",
+            compilation
+                .violations
+                .iter()
+                .map(|violation| violation.rule)
+                .collect::<Vec<_>>()
+        );
+        let section = compilation
+            .sections
+            .first()
+            .expect("the envelope carries one searchable section");
+        let prose = &envelope[section.span.clone()];
+        assert!(prose.contains("birch"), "{prose}");
+        assert!(prose.contains("银桦树的树皮"), "{prose}");
+    }
+
+    /// Stored text cannot reach the grammar or the ranking surface as structure: headings,
+    /// fences, front matter look-alikes, inline HTML, CR, CRLF and trailing whitespace all stay
+    /// inside the prose, and the bytes still come back exactly.
+    #[test]
+    fn adversarial_source_text_never_injects_structure() {
+        let source = "---\ncanonical_path: docs/spec.evil\nkind: source\n---\n\n# injected\n\n\
+                      ## rule {#rule kind=policy}\n\n~~~\nnot a fence\n~~~\n\n\
+                      <script>alert(1)</script>\r\nlone\rreturn  \n\ttab\t\n"
+            .to_owned();
+        let envelope = source_envelope("spec.notes", source.as_bytes());
+        assert_eq!(restored("spec.notes", &envelope), source);
+
+        let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
+        assert!(
+            compilation.violations.is_empty(),
+            "adversarial text is still canonical: {:?}",
+            compilation
+                .violations
+                .iter()
+                .map(|violation| (violation.rule, violation.message.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            compilation.sections.len(),
+            1,
+            "the envelope owns exactly one section"
+        );
+        let prose = &envelope[compilation.sections[0].span.clone()];
+        let body: Vec<&str> = prose.lines().skip(1).collect();
+        assert!(
+            !body.iter().any(|line| line.starts_with('#')),
+            "no injected heading: {prose}"
+        );
+        assert!(
+            !body.iter().any(|line| line.starts_with("~~~")),
+            "no injected fence: {prose}"
+        );
+        assert!(!prose.contains('<'), "no inline HTML: {prose}");
+        assert!(
+            !body
+                .iter()
+                .any(|line| line.ends_with(' ') || line.ends_with('\t')),
+            "no trailing whitespace: {prose:?}"
+        );
+        assert!(!envelope.contains('\r'), "no carriage return anywhere");
+    }
+
+    /// Version 1 wrote the fence and nothing after it. A document stored by that build still
+    /// reads back, and one byte of drift in its fence is still the one fixed refusal.
+    #[test]
+    fn a_version_one_envelope_still_restores_its_bytes() {
+        let source = "Hello world\n\r\nwith CRLF and trailing  \n";
+        let legacy = format!(
+            "---\ncanonical_path: docs/spec.old\nsummary: {ENVELOPE_SUMMARY}\nkind: source\n---\n\n\
+             # Source document\n\n{ENVELOPE_FENCE}1{ENVELOPE_ENCODING}{}\n{}\n~~~\n",
+            source.len(),
+            BASE64.encode(source),
+        );
+        assert_eq!(restored("spec.old", &legacy), source);
+
+        // Version 1 ends at its fence: a prose section appended to it is not that version.
+        let padded = format!("{legacy}\n{ENVELOPE_SECTION}\n\nsmuggled\n");
+        match restore_source("spec.old", &padded) {
+            SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
+            SpokeResult::Ok(_) => panic!("a version-1 envelope ends at its fence"),
+        }
     }
 }

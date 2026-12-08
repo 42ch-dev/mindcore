@@ -5654,9 +5654,9 @@ async fn knowledge_fixture() -> KnowledgeFixture {
 }
 
 /// The same fixture with the tenant's document gate left unseeded: a test that publishes a
-/// canonical document into the store itself writes its own disclosure row, which the activated
-/// tenant's reserved-prefix rule does not admit.
-async fn knowledge_search_fixture() -> KnowledgeFixture {
+/// document into the store itself writes its own disclosure row, which the activated tenant's
+/// reserved-prefix rule does not admit.
+async fn knowledge_unseeded_fixture() -> KnowledgeFixture {
     knowledge_fixture_activated(false).await
 }
 
@@ -6028,13 +6028,20 @@ async fn seed_mind_rows(fixture: &KnowledgeFixture, rows: u32) -> String {
         mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
     let mut tx = fixture.store.pool().begin().await.expect("begin the seed");
     for index in 0..rows {
-        ok(mindcore_sqlite::write_entry(
-            &mut tx,
-            &collection,
-            entry(&format!("ke_{index:04}"), "page row"),
-            None,
-        )
-        .await);
+        let mut row = entry(&format!("ke_{index:04}"), "page row");
+        // Every third row is owner-private, half of them owned by another caller: the page and
+        // `knowledge_list` carry them alike.
+        if index % 3 == 0 {
+            row.disclosure =
+                Some(serde_json::from_value(json!("owner_private")).expect("a disclosure"));
+            let owner = if index % 2 == 0 {
+                "caller_wren"
+            } else {
+                "caller_else"
+            };
+            row.owner = Some(serde_json::from_value(json!(owner)).expect("an owner"));
+        }
+        ok(mindcore_sqlite::write_entry(&mut tx, &collection, row, None).await);
     }
     tx.commit().await.expect("commit the seed");
     collection
@@ -6083,6 +6090,10 @@ async fn knowledge_list_page_walks_a_513_row_mind_exactly_once() {
         "every row exactly once, in the list's own order"
     );
     assert!(seen.len() >= 513, "the collection is past the list bound");
+    assert!(
+        seen.iter().any(|entry_id| entry_id == "ke_0003"),
+        "an owner-private row is paged: the list carries it too"
+    );
     assert_eq!(
         reject_code(handle.knowledge_list().await),
         SpokeRejectCode::InternalError,
@@ -6145,71 +6156,51 @@ async fn knowledge_list_page_refuses_a_foreign_or_stale_cursor() {
     );
 }
 
-/// S04-AC2: search ranks only the documents this caller is admitted to. The admitted set is the
-/// live one every other read uses, so withholding a document's disclosure record drops it from
-/// the answer and revoking the grant refuses the read outright.
+/// S04-AC2: search ranks only the documents this caller is admitted to, and a document written
+/// through the facade is searchable by its own text — English words and a CJK run alike. The
+/// admitted set is the live one every other read uses: withholding the document's disclosure
+/// record drops it from the answer, and a revoked grant refuses the read outright.
 #[tokio::test]
-async fn search_ranks_only_the_admitted_documents_and_refuses_a_revoked_grant() {
-    use mindcore_runtime::DocumentRef;
-    use mindcore_spi::knowledge::{DocumentStore, StageRequest};
-
-    let fixture = knowledge_search_fixture().await;
+async fn search_ranks_the_document_the_facade_wrote_and_refuses_a_revoked_grant() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 2).await;
     let handle = fixture.handle().await;
     let collection =
         mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
 
-    // One canonical document published to the tenant's store with its disclosure record, then
-    // projected: the state `Mind::search` ranks.
-    let documents = ok(fixture.repos.for_tenant(TENANT).await);
-    let document = DocumentRef {
-        collection: collection.clone(),
-        entry_id: "spec.notes".to_owned(),
-    };
-    let attempt = documents.begin_attempt().await.expect("an attempt");
-    let staged = documents
-        .stage(StageRequest {
-            document: &document,
-            path: "docs/spec.notes.md",
-            bytes: b"---\ncanonical_path: docs/spec.notes.md\nsummary: alpha notes\n---\n\n\
-                     # Notes\n\n## body {#body kind=text}\n\nalpha bark under snow.\n",
-            expected_base: None,
-            attempt: &attempt,
-        })
-        .await
-        .expect("a staged document");
-    documents
-        .publish(&attempt, &staged)
-        .await
-        .expect("a published head");
-    let mut tx = fixture.store.pool().begin().await.expect("begin");
-    let mut disclosure = entry("spec.notes", "docs/spec.notes.md");
-    disclosure.entry_type = "spec".to_owned();
-    disclosure.revision = None;
-    disclosure.source_anchor = None;
-    ok(mindcore_sqlite::write_entry(&mut tx, &collection, disclosure, None).await);
-    tx.commit().await.expect("commit the disclosure row");
-    ok(mindcore_spoke::entry::catchup::catch_up_collection(
-        &fixture.store.pool(),
-        documents.as_ref(),
-        &collection,
-    )
-    .await);
+    ok(handle
+        .write_document(
+            &source(
+                "spec.notes",
+                "Silver birch bark under snow\n银桦树的树皮在雪下\n",
+            ),
+            None,
+            "req-1",
+        )
+        .await);
 
-    let hits = ok(handle.search("alpha", 10).await);
-    assert!(
-        hits.iter()
-            .any(|hit| hit.handle.document.entry_id == "spec.notes"
-                && hit.handle.document.collection == collection),
-        "the admitted document ranks: {hits:?}"
-    );
-    assert!(
-        hits.iter()
-            .all(|hit| hit.handle.document.collection == collection),
-        "search never answers outside the Mind's registered collection"
-    );
+    // The projection's token rule splits on non-alphanumeric characters, so a CJK run is one
+    // token: the query names the run the prose carries.
+    for (label, query) in [
+        ("an English word", "birch"),
+        ("a CJK run", "银桦树的树皮在雪下"),
+    ] {
+        let hits = ok(handle.search(query, 10).await);
+        assert!(
+            hits.iter()
+                .any(|hit| hit.handle.document.entry_id == "spec.notes"
+                    && hit.handle.document.collection == collection),
+            "{label} ranks the written document: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .all(|hit| hit.handle.document.collection == collection),
+            "search never answers outside the Mind's registered collection"
+        );
+    }
 
     assert_eq!(
-        reject_code(handle.search("alpha", 0).await),
+        reject_code(handle.search("birch", 0).await),
         SpokeRejectCode::InvalidInput,
         "a search needs a positive limit"
     );
@@ -6225,7 +6216,7 @@ async fn search_ranks_only_the_admitted_documents_and_refuses_a_revoked_grant() 
     .await
     .expect("withhold the document");
     assert!(
-        ok(handle.search("alpha", 10).await).is_empty(),
+        ok(handle.search("birch", 10).await).is_empty(),
         "a withheld document is not admitted"
     );
 
@@ -6243,11 +6234,95 @@ async fn search_ranks_only_the_admitted_documents_and_refuses_a_revoked_grant() 
         .revoke_grant(&grant_revoke(&fixture.mind, &grant_id, 1, "g-revoke"))
         .await);
 
-    let refused = reject_of(handle.search("alpha", 10).await);
+    let refused = reject_of(handle.search("birch", 10).await);
     assert_eq!(refused.code, SpokeRejectCode::NotAuthorized);
     assert!(refused.details.is_none(), "{refused:?}");
     assert_eq!(
         reject_code(handle.knowledge_list_page(limit(2), None).await),
         SpokeRejectCode::NotAuthorized
     );
+}
+
+/// The bytes the facade wrote come back byte for byte, whatever they hold: CRLF, a lone CR,
+/// trailing whitespace, front matter and heading look-alikes, a fence and inline HTML all travel
+/// inside the envelope's base64 copy and never reach the document's own grammar.
+#[tokio::test]
+async fn a_written_document_reads_back_its_exact_bytes() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let text = "---\ncanonical_path: docs/spec.evil\nkind: source\n---\n\n# injected\n\n\
+                ## rule {#rule kind=policy}\n\n~~~\nnot a fence\n~~~\n\n\
+                <script>alert(1)</script>\n银桦树的树皮\r\nlone\rreturn  \n	tab\t\n";
+
+    let written = ok(handle
+        .write_document(&source("spec.notes", text), None, "req-1")
+        .await);
+    assert_eq!(written.revision, Some(1));
+    let read = ok(handle.read_document("spec.notes", 1).await);
+    assert_eq!(read.bytes, text, "the exact bytes come back");
+    // And the same document is searchable, while a look-alike heading never becomes structure.
+    for (label, query) in [
+        ("an escaped heading word", "injected"),
+        ("a CJK run", "银桦树的树皮"),
+    ] {
+        assert!(
+            !ok(handle.search(query, 10).await).is_empty(),
+            "{label} is searchable: {query}"
+        );
+    }
+}
+
+/// A version-1 envelope stored by an earlier build still reads back through the same facade: the
+/// reader accepts both formats and the base64 copy stays the only authority for bytes.
+#[tokio::test]
+async fn a_version_one_envelope_still_reads_back() {
+    use mindcore_runtime::DocumentRef;
+    use mindcore_spi::knowledge::{DocumentStore, StageRequest};
+
+    let fixture = knowledge_unseeded_fixture().await;
+    let handle = fixture.handle().await;
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let text = "Hello world\n\r\nwith CRLF and trailing  \n";
+
+    // Exactly what the previous envelope version wrote.
+    let encoded = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(text)
+    };
+    let envelope = format!(
+        "---\ncanonical_path: docs/spec.old\nsummary: canonical source envelope\nkind: source\n---\n\n\
+         # Source document\n\n~~~mindcore-source-envelope v1 encoding=base64 length={}\n{encoded}\n~~~\n",
+        text.len(),
+    );
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
+    let document = DocumentRef {
+        collection: collection.clone(),
+        entry_id: "spec.old".to_owned(),
+    };
+    let attempt = documents.begin_attempt().await.expect("an attempt");
+    let staged = documents
+        .stage(StageRequest {
+            document: &document,
+            path: "docs/spec.old.md",
+            bytes: envelope.as_bytes(),
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("a staged document");
+    documents
+        .publish(&attempt, &staged)
+        .await
+        .expect("a published head");
+    let mut tx = fixture.store.pool().begin().await.expect("begin");
+    let mut disclosure = entry("spec.old", "docs/spec.old.md");
+    disclosure.entry_type = "spec".to_owned();
+    disclosure.revision = None;
+    disclosure.source_anchor = None;
+    ok(mindcore_sqlite::write_entry(&mut tx, &collection, disclosure, None).await);
+    tx.commit().await.expect("commit the disclosure row");
+
+    let read = ok(handle.read_document("spec.old", 1).await);
+    assert_eq!(read.bytes, text, "an old envelope still restores its bytes");
 }
