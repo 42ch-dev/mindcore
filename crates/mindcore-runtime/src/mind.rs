@@ -166,6 +166,13 @@ fn retryable_internal<T>(message: impl Into<String>) -> SpokeResult<T> {
     reject(SpokeRejectCode::InternalError, message, "retryable")
 }
 
+/// Decode a rendered wire body through the adapter's own `wire::decode`: a body the caller's
+/// JSON cannot satisfy is the adapter's terminal invalid-input refusal, never the retryable
+/// internal failure it used to be, and both paths answer the same request identically.
+fn decode_request<T: serde::de::DeserializeOwned>(body: Value, what: &str) -> SpokeResult<T> {
+    mindcore_spoke::decode_request::<T>(&body, what)
+}
+
 /// A failure after the staging commit: rows may be durable, so the outcome is unknown and
 /// the caller resolves it instead of retrying blind.
 fn uncertain<T>(message: impl Into<String>) -> SpokeResult<T> {
@@ -628,13 +635,11 @@ impl Mind {
         recall: &Recall<'_>,
         max_tokens: NonZeroUsize,
     ) -> SpokeResult<ContextPack> {
-        let request: MemoryRecallRequest = match serde_json::from_value(self.recall_request(recall))
-        {
-            Ok(request) => request,
-            Err(error) => {
-                return retryable_internal(format!("the recall request does not decode: {error}"))
-            }
-        };
+        let request: MemoryRecallRequest =
+            match decode_request(self.recall_request(recall), "memory.recall request") {
+                SpokeResult::Ok(request) => request,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
         let workflows = SpiMindWorkflows::new(self.workflow_binding());
         let caps = self.providers.capabilities();
         match MindWorkflows::recall_context(
@@ -657,13 +662,9 @@ impl Mind {
     /// The engine owns replay, pending, deadline and revalidation; the handle only binds.
     pub async fn absorb(&self, capture: &Capture<'_>) -> SpokeResult<Vec<AbsorbCandidateOutcome>> {
         let request: MemoryCaptureRequest =
-            match serde_json::from_value(self.capture_request(capture)) {
-                Ok(request) => request,
-                Err(error) => {
-                    return retryable_internal(format!(
-                        "the capture request does not decode: {error}"
-                    ))
-                }
+            match decode_request(self.capture_request(capture), "memory.capture request") {
+                SpokeResult::Ok(request) => request,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
         let workflows = SpiMindWorkflows::new(self.workflow_binding());
         let caps = self.providers.capabilities();

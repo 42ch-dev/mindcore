@@ -122,9 +122,13 @@ pub use mindcore_spi::{
 // consumer that links only this crate reads a pack and an absorb outcome, and implements its
 // embedder, reasoner and lens without naming `mindcore-spi` or the workflow binding.
 pub use mindcore_spi::{
-    AbsorbCandidateOutcome, ContextPack, DomainLens, Embedder, EmbeddingIdentity,
+    AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DomainLens, Embedder,
+    EmbeddingIdentity, LensOutput, ProposalDraft, Recommendation,
 };
+// The record vocabulary a context pack and a validated proposal expose: a consumer reads a
+// pack's records and a cognition proposal without naming `spoke-schemas`.
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+pub use spoke_schemas::{CognitionRecord, RetainedRecord};
 pub use tools::MindProviders;
 use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
 

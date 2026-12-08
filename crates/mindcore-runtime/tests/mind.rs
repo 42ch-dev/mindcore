@@ -7023,3 +7023,76 @@ async fn workflow_absorb_refuses_a_cited_page_that_moved_during_reasoning() {
         "a refused absorb settles nothing"
     );
 }
+
+/// A caller's malformed body is terminal invalid input naming the request, never the retryable
+/// internal failure a decode error used to be classified as.
+fn assert_invalid_request(reject: &SpokeReject, what: &str) {
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{reject:?}");
+    assert_eq!(
+        retry_class(reject),
+        "terminal",
+        "repeating the same body cannot succeed: {reject:?}"
+    );
+    assert!(reject.message.starts_with(what), "{reject:?}");
+}
+
+#[tokio::test]
+async fn workflow_recall_context_refuses_a_malformed_selection_like_recall_does() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    for selection in [json!(null), json!({ "mode": "no_such_mode" })] {
+        let recall = Recall {
+            subject: SUBJECT,
+            selection: &selection,
+            max_items: 10,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        };
+        let refusal = reject_of(handle.recall_context(&recall, token_budget()).await);
+        assert_invalid_request(&refusal, "memory.recall request");
+        assert_eq!(
+            reject_of(handle.recall(&recall).await),
+            refusal,
+            "the workflow facade answers the adapter's refusal for the same body: {selection}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workflow_absorb_refuses_malformed_content_and_extensions_like_capture_does() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let null_content = json!(null);
+    let content = json!({ "text": "the north gate is shut" });
+    let not_a_map = json!("not an extensions map");
+    for (key, content, extensions) in [
+        ("cap-malformed-content", &null_content, None),
+        ("cap-malformed-extensions", &content, Some(&not_a_map)),
+    ] {
+        let capture = Capture {
+            subject: SUBJECT,
+            context: None,
+            content,
+            occurred_at: None,
+            kind_hint: None,
+            idempotency_key: key,
+            extensions,
+        };
+        let refusal = reject_of(handle.absorb(&capture).await);
+        assert_invalid_request(&refusal, "memory.capture request");
+        assert_eq!(
+            reject_of(handle.capture(&capture).await),
+            refusal,
+            "the workflow facade answers the adapter's refusal for the same body: {key}"
+        );
+    }
+}
