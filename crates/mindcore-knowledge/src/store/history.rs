@@ -274,7 +274,7 @@ pub fn changes(repo: &Repo, document: &DocumentRef) -> Result<Vec<ChangeEntry>, 
 }
 
 /// Versions `from..=to`, oldest first, both resolved against one chain.
-pub async fn log(
+pub fn log(
     repo: &Repo,
     from: &DocumentVersion,
     to: &DocumentVersion,
@@ -288,7 +288,7 @@ pub async fn log(
 /// order and both reference providers resolve each independently, so `diff(v3, v2)` compares a
 /// tombstone source against a live target. Both are resolved against one chain snapshot here for
 /// the same reason `log` is — one walk, one consistent view — but neither direction is refused.
-pub async fn diff(
+pub fn diff(
     repo: &Repo,
     from: &DocumentVersion,
     to: &DocumentVersion,

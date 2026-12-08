@@ -1989,26 +1989,46 @@ impl Mind {
         let publish = {
             let publisher = Arc::clone(publisher);
             let services = self.providers.services.clone();
-            mindcore_spi::off_caller(&services, move || {
+            let mut fence = mindcore_sqlite::Fence::new(transaction);
+            mindcore_spi::off_caller_owned(&services, move |cancelled| {
                 let result = publisher(&publish_targets);
-                (result, transaction)
+                // The worker owns the staging transaction: it commits on a fresh publication that
+                // stands and was not cancelled, and rolls back on every other path before the
+                // connection is let go. A retained receipt was already durable, so its staging is
+                // released exactly as the old drop did.
+                let completion =
+                    fence.complete(fresh && result.is_ok() && !cancelled.is_cancelled());
+                (result, completion)
             })
             .await
         };
-        let (published, back) = match publish {
+        let (published, completion) = match publish {
             Ok(pair) => pair,
-            // The job did not finish, so the transaction it owned is gone with it. A fresh stage
-            // has nothing durable to protect, so the host seam's own refusal travels unchanged —
-            // code, fixed message and `blocking_join_failed`/`retryable` details included. A
-            // retained receipt was durable before this call, so the caller resolves that outcome.
-            Err(SpiError::Settlement(reject)) if fresh => return SpokeResult::Reject(reject),
+            // The job did not finish: it rolled the transaction back on its own thread before the
+            // seam answered. A fresh stage has nothing durable to protect, so the host seam's own
+            // refusal travels unchanged — code, fixed message and `blocking_join_failed`/retryable
+            // details included. A retained receipt was durable before this call, so the caller
+            // resolves that outcome instead; it keeps the same exact details as the cause.
             Err(error) => {
-                return recovery_fault(format!("the publication task failed to join: {error}"));
+                let message = format!("the publication task failed to join: {error}");
+                return match error {
+                    SpiError::Settlement(reject) if fresh => SpokeResult::Reject(reject),
+                    SpiError::Settlement(reject) => SpokeResult::Reject(SpokeReject {
+                        code: SpokeRejectCode::OutcomeUncertain,
+                        message,
+                        details: reject.details,
+                    }),
+                    _ => recovery_fault(message),
+                };
             }
         };
-        let transaction = back;
+        if let Err(error) = completion {
+            return uncertain(format!(
+                "publication of receipt {receipt_id} could not complete its staging transaction: \
+                 {error}"
+            ));
+        }
         if let Err(error) = published {
-            drop(transaction);
             return match error {
                 // A fresh stage has not committed, so the refusal travels as it is; a retained
                 // receipt already has, so the failure answers the uncertain outcome instead.
@@ -2019,16 +2039,6 @@ impl Mind {
                 )),
                 other => recovery_fault(format!("publication failed: {other}")),
             };
-        }
-
-        if fresh {
-            if let Err(error) = transaction.commit().await {
-                return uncertain(format!(
-                    "{operation} staging for receipt {receipt_id} committed an unknown outcome: {error}"
-                ));
-            }
-        } else {
-            drop(transaction);
         }
         let mut settlement = match self.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,

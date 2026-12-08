@@ -540,6 +540,35 @@ mod tests {
         );
     }
 
+    /// Q01-AC15: the declared-dependency heads are Git reads, so they run on the host's worker and
+    /// never on the task that awaits the write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_dependency_heads_are_read_on_the_host_worker() {
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture().await;
+        let observed = admit(&fixture, &dependencies(&[("spec.a", 1)])).await;
+        let store = fixture.store.as_ref().clone().with_host_services(services);
+        let awaiting = std::thread::current().id();
+        let moved = expect_ok(
+            observe_dependency_moves(&store, &observed).await,
+            "the moved dependencies",
+        );
+        assert_eq!(
+            moved.len(),
+            1,
+            "the absent head moved under the declaration"
+        );
+        let ran = ran_on.lock().expect("worker record");
+        assert!(
+            !ran.is_empty(),
+            "the dependency read ran on the host's worker"
+        );
+        assert!(
+            ran.iter().all(|id| *id != awaiting),
+            "every dependency head was read off the awaiting task: {ran:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_dependency_that_moves_during_staging_refuses_every_mismatch_and_discards() {
         let fixture = fixture().await;

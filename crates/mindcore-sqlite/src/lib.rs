@@ -8,6 +8,7 @@ pub mod batch;
 pub mod cognition;
 pub mod derived_views;
 pub mod entry;
+pub mod fence;
 pub mod ingest;
 pub mod minds;
 pub mod projection;
@@ -15,9 +16,10 @@ pub mod retrieval;
 pub mod tenants;
 pub mod vectors;
 
+pub use fence::Fence;
 pub use tenants::{
     directory_leaf, is_tenant_token, regular_file_leaf, storage_identity, storage_leaf, LeafClaim,
-    StorageIdentity, TenantAuthorities, TenantDb,
+    OwnedLeafClaim, StorageIdentity, TenantAuthorities, TenantDb,
 };
 
 pub use knowledge::{

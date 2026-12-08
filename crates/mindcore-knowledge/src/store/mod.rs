@@ -533,6 +533,21 @@ impl GitDocumentStore {
         &self.services
     }
 
+    /// Run one synchronous store body on the host's worker.
+    ///
+    /// The seam's own answer is the body's; a worker that did not finish is the provider failure
+    /// that names it, never a silent inline retry on the awaiting thread.
+    async fn offloaded<U: Send + 'static>(
+        &self,
+        job: impl FnOnce(&GitDocumentStore) -> Result<U, KnowledgeError> + Send + 'static,
+    ) -> Result<U, KnowledgeError> {
+        let owned = self.clone();
+        match mindcore_spi::off_caller(self.services(), move || job(&owned)).await {
+            Ok(answer) => answer,
+            Err(error) => Err(KnowledgeError::ProviderFailed(error.to_string())),
+        }
+    }
+
     /// The synchronous body behind [`DocumentStore::begin_attempt`], for a blocking job.
     pub fn begin_attempt_sync(&self) -> Result<AttemptCredential, KnowledgeError> {
         stage::begin_attempt(&self.repo)
@@ -943,15 +958,18 @@ impl DocumentStore for GitDocumentStore {
     }
 
     async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
-        self.begin_attempt_sync()
+        self.offloaded(|store| store.begin_attempt_sync()).await
     }
 
     async fn head(&self, document: &DocumentRef) -> Result<Option<DocumentHead>, KnowledgeError> {
-        self.head_sync(document)
+        let document = document.clone();
+        self.offloaded(move |store| store.head_sync(&document))
+            .await
     }
 
     async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
-        self.blob_sync(version)
+        let version = version.clone();
+        self.offloaded(move |store| store.blob_sync(&version)).await
     }
 
     async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError> {
@@ -989,19 +1007,27 @@ impl DocumentStore for GitDocumentStore {
     }
 
     async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
-        self.discard_sync(attempt)
+        let attempt = attempt.clone();
+        self.offloaded(move |store| store.discard_sync(&attempt))
+            .await
     }
 
     async fn lineage(&self, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError> {
-        lineage::read(&self.repo, operation_id)
+        let operation_id = operation_id.to_owned();
+        self.offloaded(move |store| lineage::read(&store.repo, &operation_id))
+            .await
     }
 
     async fn write_lineage(&self, record: &LineageRecord) -> Result<(), KnowledgeError> {
-        lineage::write(&self.repo, record)
+        let record = record.clone();
+        self.offloaded(move |store| lineage::write(&store.repo, &record))
+            .await
     }
 
     async fn changes(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
-        self.changes_sync(document)
+        let document = document.clone();
+        self.offloaded(move |store| store.changes_sync(&document))
+            .await
     }
 
     async fn log(
@@ -1009,7 +1035,10 @@ impl DocumentStore for GitDocumentStore {
         from: &DocumentVersion,
         to: &DocumentVersion,
     ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
-        history::log(&self.repo, from, to).await
+        let from = from.clone();
+        let to = to.clone();
+        self.offloaded(move |store| history::log(&store.repo, &from, &to))
+            .await
     }
 
     async fn diff(
@@ -1017,7 +1046,10 @@ impl DocumentStore for GitDocumentStore {
         from: &DocumentVersion,
         to: &DocumentVersion,
     ) -> Result<DocumentDiff, KnowledgeError> {
-        history::diff(&self.repo, from, to).await
+        let from = from.clone();
+        let to = to.clone();
+        self.offloaded(move |store| history::diff(&store.repo, &from, &to))
+            .await
     }
 }
 

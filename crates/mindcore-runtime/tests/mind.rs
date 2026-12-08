@@ -5057,6 +5057,75 @@ async fn a_retained_receipt_keeps_the_uncertain_outcome_when_publication_fails()
     );
 }
 
+/// Q01-AC14: a retained receipt was durable before this call, so its publication job not finishing
+/// keeps the uncertain outcome — and with it the exact cause and retry class, never the generic
+/// `uncertain` class that hides a retryable host failure from the next recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retained_receipt_join_failure_keeps_its_exact_details() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let candidate = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(dir.path()));
+        capture_candidate(&handle, "cap-retained-join", "the gate is shut").await
+    };
+    retain_a_pending_dismissal(
+        &store,
+        dir.path().to_path_buf(),
+        space,
+        &candidate,
+        "dis-retained-join",
+    )
+    .await;
+
+    let failing = store.with_host_services(mindcore_spi::HostServices::new(
+        Arc::new(TokioTimer),
+        Arc::new(FailingWorker),
+    ));
+    let pool = failing.pool();
+    let handle = ok(Mind::open(&failing, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let retained = reject_of(
+        handle
+            .dismiss_candidate(&candidates_dismiss(
+                space,
+                &candidate,
+                1,
+                "dis-retained-join",
+            ))
+            .await,
+    );
+    assert_eq!(
+        retained.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "a durable receipt keeps the uncertain outcome: {retained:?}"
+    );
+    assert!(
+        retained
+            .message
+            .contains("the publication task failed to join"),
+        "the retained message names the join: {}",
+        retained.message
+    );
+    let details = retained.details.clone().expect("the join details");
+    assert_eq!(
+        details.get("kind").and_then(|value| value.as_str()),
+        Some("blocking_join_failed")
+    );
+    assert_eq!(
+        details.get("retry_class").and_then(|value| value.as_str()),
+        Some("retryable")
+    );
+    assert_eq!(
+        intent_states(&pool).await,
+        vec!["deferred".to_string()],
+        "the durable staging is left for the next recovery"
+    );
+}
+
 /// The positive retained-dismissal recovery across a real store reopen: a dismissal whose
 /// settlement was interrupted leaves a durable pending receipt and one consumed revision; closing
 /// the store and reopening the file with a working publisher finishes it exactly once, and the

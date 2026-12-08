@@ -30,6 +30,7 @@ blake3 = "1"
 serde_jcs = "0.3"
 sha2 = "0.10"
 async-trait.workspace = true
+futures-executor.workspace = true
 thiserror.workspace = true
 sqlx.workspace = true
 tokio.workspace = true

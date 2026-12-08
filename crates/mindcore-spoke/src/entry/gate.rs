@@ -589,35 +589,50 @@ async fn steps(
         };
     // The fence covers the Git head move only: every refusal below needs the pool (its release,
     // its receipt), and the tenant owns one connection — this transaction is using it — so the
-    // fence is dropped before any of them runs.
-    let published = {
+    // fence is completed before any of them runs. The fence itself moves into the worker's job:
+    // a cancelled request cannot release it while the publication still moves the head, and the
+    // worker commits it before the post-fence settlement below.
+    let (published, completion) = {
         let fence = match publish_fence(pool).await {
-            SpokeResult::Ok(fence) => fence,
+            SpokeResult::Ok(fence) => mindcore_sqlite::Fence::new(fence),
             SpokeResult::Reject(reject) => {
                 ok!(unwind(pool, store, &observed).await);
                 return SpokeResult::Reject(reject);
             }
         };
-        let published = if let [candidate] = &candidates[..] {
+        let owned = store.clone();
+        if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
             let candidate = candidate.clone();
-            Published::Single(
-                super::git_job(store, move |store| store.publish_sync(&attempt, &candidate)).await,
-            )
+            match super::fenced_job(store.services(), fence, move || {
+                owned.publish_sync(&attempt, &candidate)
+            })
+            .await
+            {
+                Ok((answer, completion)) => (Published::Single(Ok(answer)), completion),
+                Err(reject) => return SpokeResult::Reject(reject),
+            }
         } else {
             let operation = operation.clone();
             let attempt = attempt.clone();
             let candidates = candidates.clone();
-            Published::Batch(
-                super::git_job(store, move |store| {
-                    store.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
-                })
-                .await,
-            )
-        };
-        drop(fence);
-        published
+            match super::fenced_job(store.services(), fence, move || {
+                owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
+            })
+            .await
+            {
+                Ok((answer, completion)) => (Published::Batch(Ok(answer)), completion),
+                Err(reject) => return SpokeResult::Reject(reject),
+            }
+        }
     };
+    if let Err(error) = completion {
+        // The head may already have moved, so this is not an unwind: the caller gets the failure
+        // and the next read repairs itself, exactly as a join failure of the publication is.
+        return internal(format!(
+            "the publication fence could not be completed: {error}"
+        ));
+    }
     let outcomes = match published {
         Published::Single(Err(reject)) => return SpokeResult::Reject(reject),
         Published::Batch(Err(reject)) => return SpokeResult::Reject(reject),
@@ -897,7 +912,7 @@ fn document_metadata_entry(entry_id: &str) -> KnowledgeEntry {
 /// cannot arrive; a refusal that needs SQL releases the fence first.
 pub(crate) async fn publish_fence(
     pool: &SqlitePool,
-) -> SpokeResult<sqlx::Transaction<'_, sqlx::Sqlite>> {
+) -> SpokeResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
     match pool.begin_with("BEGIN IMMEDIATE").await {
         Ok(fence) => SpokeResult::Ok(fence),
         Err(_) => internal("the tenant's publication fence could not be taken"),
@@ -1789,6 +1804,49 @@ mod tests {
             ran.len() >= 5,
             "a create stages, publishes and reads the head, the attempt and the decision: {ran:?}"
         );
+    }
+
+    /// Q01-AC13, Q01-AC10: an ordinary publication's fence is owned by the submitted job, so
+    /// cancelling the waiting call releases nothing; the worker's own rollback then hands the
+    /// tenant's one connection back. Both publication branches publish through this same seam.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_publication_keeps_its_fence_until_the_worker_completes_it() {
+        use std::time::Duration;
+
+        let fixture = fixture().await;
+        let pool = fixture.db.pool.clone();
+        let (services, gate) = crate::entry::host_fixture::gated();
+        let fence = expect_ok(super::publish_fence(&pool).await, "the publication fence");
+        let awaiting = tokio::spawn(async move {
+            crate::entry::fenced_job(&services, mindcore_sqlite::Fence::new(fence), || {
+                Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
+            })
+            .await
+        });
+        assert!(
+            gate.wait_started(Duration::from_secs(5)),
+            "the publication job was submitted"
+        );
+        awaiting.abort();
+        let _ = awaiting.await;
+
+        // The caller is gone; the fence is not: the worker still owns it.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), super::publish_fence(&pool))
+                .await
+                .is_err(),
+            "a cancelled publication released the fence under its worker"
+        );
+
+        gate.release();
+        // The worker rolls its own transaction back, so the connection comes back.
+        let fence = expect_ok(
+            tokio::time::timeout(Duration::from_secs(5), super::publish_fence(&pool))
+                .await
+                .expect("the worker ended and released the connection"),
+            "the fence after the job",
+        );
+        drop(fence);
     }
 
     /// A distinct 64-hex digest per request, so two requests are two payloads.

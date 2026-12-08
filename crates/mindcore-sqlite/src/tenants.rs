@@ -222,14 +222,38 @@ impl TenantAuthorities {
     /// selects a tenant's storage, so reaching this is a deployment fault, and the message names
     /// both tenants and both paths.
     pub fn claim_leaf(&self, tenant: &str, leaf: &Path) -> SpokeResult<LeafClaim<'_>> {
+        match self.claim_identity(tenant, leaf) {
+            SpokeResult::Ok(identity) => SpokeResult::Ok(LeafClaim {
+                authorities: self,
+                identity,
+            }),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// Claim one leaf for a caller whose guard must outlive it.
+    ///
+    /// A worker owns the open, so the guard travels with the submitted job: the awaiting caller
+    /// only ever cancels, and the identity stays taken until that job ends.
+    pub fn claim_leaf_owned(
+        self: &Arc<Self>,
+        tenant: &str,
+        leaf: &Path,
+    ) -> SpokeResult<OwnedLeafClaim> {
+        match self.claim_identity(tenant, leaf) {
+            SpokeResult::Ok(identity) => SpokeResult::Ok(OwnedLeafClaim {
+                authorities: Arc::clone(self),
+                identity,
+            }),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// Register this open's reference to the leaf's identity, if it owns one.
+    fn claim_identity(&self, tenant: &str, leaf: &Path) -> SpokeResult<Option<StorageIdentity>> {
         let identity = match storage_identity(leaf) {
             Ok(Some(identity)) => identity,
-            Ok(None) => {
-                return SpokeResult::Ok(LeafClaim {
-                    authorities: self,
-                    identity: None,
-                })
-            }
+            Ok(None) => return SpokeResult::Ok(None),
             Err(error) => return unopenable(leaf, &error.to_string()),
         };
         let mut held = self.registry();
@@ -247,16 +271,10 @@ impl TenantAuthorities {
                     );
                 }
                 if registration.committed {
-                    return SpokeResult::Ok(LeafClaim {
-                        authorities: self,
-                        identity: None,
-                    });
+                    return SpokeResult::Ok(None);
                 }
                 registration.holders += 1;
-                SpokeResult::Ok(LeafClaim {
-                    authorities: self,
-                    identity: Some(identity),
-                })
+                SpokeResult::Ok(Some(identity))
             }
             Entry::Vacant(entry) => {
                 entry.insert(Registration {
@@ -265,10 +283,7 @@ impl TenantAuthorities {
                     holders: 1,
                     committed: false,
                 });
-                SpokeResult::Ok(LeafClaim {
-                    authorities: self,
-                    identity: Some(identity),
-                })
+                SpokeResult::Ok(Some(identity))
             }
         }
     }
@@ -402,32 +417,65 @@ impl LeafClaim<'_> {
     /// Keep the claim for the process's life: the handle it guards is now cached. A registration
     /// shared with another open is promoted whole, so that open's failure cannot release it.
     pub fn commit(mut self) {
-        let Some(identity) = self.identity.take() else {
-            return;
-        };
-        let mut held = self.authorities.registry();
-        if let Some(registration) = held.get_mut(&identity) {
-            registration.committed = true;
-        }
+        commit_claim(self.authorities, self.identity.take());
     }
 }
 
 impl Drop for LeafClaim<'_> {
     fn drop(&mut self) {
-        let Some(identity) = self.identity else {
-            return;
-        };
-        let mut held = self.authorities.registry();
-        let last = match held.get_mut(&identity) {
-            Some(registration) if !registration.committed => {
-                registration.holders -= 1;
-                registration.holders == 0
-            }
-            _ => false,
-        };
-        if last {
-            held.remove(&identity);
+        release_claim(self.authorities, self.identity.take());
+    }
+}
+
+/// One open's claim, owned so it can travel into the worker that runs the open.
+///
+/// The worker hands it back with the handle only on a successful delivery, and the caller
+/// commits it before it caches that handle; a cancelled caller drops the pair, which releases
+/// the identity after the job ended rather than under it.
+pub struct OwnedLeafClaim {
+    authorities: Arc<TenantAuthorities>,
+    identity: Option<StorageIdentity>,
+}
+
+impl OwnedLeafClaim {
+    /// Keep the claim for the process's life, as [`LeafClaim::commit`] does.
+    pub fn commit(mut self) {
+        commit_claim(&self.authorities, self.identity.take());
+    }
+}
+
+impl Drop for OwnedLeafClaim {
+    fn drop(&mut self) {
+        release_claim(&self.authorities, self.identity.take());
+    }
+}
+
+/// Promote one registration to the process's life.
+fn commit_claim(authorities: &TenantAuthorities, identity: Option<StorageIdentity>) {
+    let Some(identity) = identity else {
+        return;
+    };
+    let mut held = authorities.registry();
+    if let Some(registration) = held.get_mut(&identity) {
+        registration.committed = true;
+    }
+}
+
+/// Release one open's reference, dropping the registration with the last holder.
+fn release_claim(authorities: &TenantAuthorities, identity: Option<StorageIdentity>) {
+    let Some(identity) = identity else {
+        return;
+    };
+    let mut held = authorities.registry();
+    let last = match held.get_mut(&identity) {
+        Some(registration) if !registration.committed => {
+            registration.holders -= 1;
+            registration.holders == 0
         }
+        _ => false,
+    };
+    if last {
+        held.remove(&identity);
     }
 }
 

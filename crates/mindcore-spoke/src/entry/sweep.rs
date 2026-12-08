@@ -31,7 +31,7 @@ use std::time::Duration;
 use chrono::{SecondsFormat, Utc};
 use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore, OperationId};
 use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, KnowledgeError};
-use mindcore_spi::{off_caller_guarded, HostServices, SpiError};
+use mindcore_spi::HostServices;
 use mindcore_sqlite::entry::{
     expired_intents_after, read_claim, read_intent_in, ClaimState, IntentState, WriteIntent,
 };
@@ -530,14 +530,14 @@ pub(crate) async fn settle_tenant(
 ) -> Result<Settlement, SpokeReject> {
     let fence = match wait {
         FenceWait::Wait => match super::gate::publish_fence(pool).await {
-            SpokeResult::Ok(fence) => fence,
+            SpokeResult::Ok(fence) => mindcore_sqlite::Fence::new(fence),
             SpokeResult::Reject(reject) => return Err(reject),
         },
         FenceWait::Skip => {
             match tokio::time::timeout(SETTLEMENT_FENCE_WAIT, super::gate::publish_fence(pool))
                 .await
             {
-                Ok(SpokeResult::Ok(fence)) => fence,
+                Ok(SpokeResult::Ok(fence)) => mindcore_sqlite::Fence::new(fence),
                 Ok(SpokeResult::Reject(reject)) => return Err(reject),
                 Err(_) => return Ok(Settlement::Busy),
             }
@@ -545,19 +545,22 @@ pub(crate) async fn settle_tenant(
     };
     // The fence is held across the settlement on purpose: the heads move inside it. What moves is
     // only where the blocking work runs — on the host's worker, not the task that awaits it — and
-    // the fence itself travels with the job: a cancelled call waits for the worker instead of
-    // releasing the fence while a settlement is still moving heads under it.
+    // the fence itself travels with the job: the worker completes it (commit, or rollback when the
+    // settlement was refused or its caller was cancelled) before the connection goes back, so a
+    // cancelled pass cannot release the fence while a settlement is still moving heads under it.
     let settling = store.clone();
-    let (fence, settled) =
-        off_caller_guarded(services, fence, move || settling.settle_pending()).await;
-    drop(fence);
+    let (settled, completion) =
+        match super::fenced_job(services, fence, move || settling.settle_pending()).await {
+            Ok(pair) => pair,
+            Err(reject) => return Err(reject),
+        };
+    if let Err(error) = completion {
+        return Err(internal(format!(
+            "the publication fence could not be completed: {error}"
+        )));
+    }
     match settled {
-        Ok(Ok(settled)) => Ok(Settlement::Done(settled)),
-        Ok(Err(error)) => Err(internal(format!(
-            "the document store could not settle its decided batches: {error}"
-        ))),
-        // A worker that did not finish answers its own typed refusal, details intact.
-        Err(SpiError::Settlement(reject)) => Err(reject),
+        Ok(settled) => Ok(Settlement::Done(settled)),
         Err(error) => Err(internal(format!(
             "the document store could not settle its decided batches: {error}"
         ))),
