@@ -636,9 +636,11 @@ and the two read calls are not the same refusal:
 - `include_tombstoned: true` refuses the whole request with `NotAuthorized`, because the flag asks
   for rows the caller's admin grant does not cover.
 
-With the subject's `admin` grant and the applicable `records_read` or `recall` coverage all three
-answer the tombstone. The other calls in the set are `create_record`, `get_record` and
-`promote_record`, which moves a record to a context scope.
+With the subject's `admin` grant and the applicable `records_read` or `recall` coverage, `get_record`
+answers the tombstone and `include_tombstoned: true` lists it. A normal `list_records` still omits it:
+the flag, not the grant, asks for tombstoned rows, and only the explicit form widens the selection.
+The other calls in the set are `create_record`, `get_record` and `promote_record`, which moves a
+record to a context scope.
 
 Sharing is a grant, and it is live: `issue_grant`, `list_grants` and `revoke_grant` take the same
 DTOs; an admin caller sees every grant while any other caller sees only its own; and `list_grants`

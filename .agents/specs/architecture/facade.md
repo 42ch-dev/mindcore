@@ -371,10 +371,12 @@ host that needs it embeds the adapter or the served surface directly.
   digest always describes a file the publisher confined to the root; a target published without a
   `prior` keeps the rename's symlink protection.
 - A tombstone is visible only to a caller the subject's `admin` grant and the applicable read
-  coverage both admit. Without that admin grant the three read forms differ: `get_record` answers
-  `NotFound`, a normal `list_records` omits the row, and `include_tombstoned: true` refuses the
-  whole list `NOT_AUTHORIZED`. A candidate or grant list answers one page and continues through
-  `next_cursor`.
+  coverage both admit, and only through `get_record` or `include_tombstoned: true`; a normal
+  `list_records` omits the row whether or not the caller holds `admin`, because the flag rather than
+  the grant widens the selection. Without that admin grant the three read forms differ:
+  `get_record` answers `NotFound`, a normal `list_records` omits the row, and
+  `include_tombstoned: true` refuses the whole list `NOT_AUTHORIZED`. A candidate or grant list
+  answers one page and continues through `next_cursor`.
 - `capture` never journals: a non-Ready stage is a composition defect answered before any state
   changes — nothing has committed, so the retry class holds.
 - A candidate with no row defaults to revision 1; `review_candidate` answers its own `NotFound` for
