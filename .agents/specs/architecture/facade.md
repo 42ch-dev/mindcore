@@ -30,9 +30,10 @@ Their release revalidation is optimistic and does not make the SQLite and Git re
 
 Two inputs are the host's and the handle never invents them, as on the served surface: the journal
 publisher `review` settles through, supplied with `with_journal_publisher` (`journal_dir(root)` is
-the one publisher the crate offers), and the providers `deliberate` reasons with, supplied with
-`with_providers`. `review` without a publisher and `deliberate` without a reasoner are refused
-with the binding's and the workflow's own refusals.
+the one publisher the crate offers), and the providers `recall_context`, `absorb` and `deliberate`
+work with, supplied with `with_providers`. `review` without a publisher and `deliberate` without a
+reasoner are refused with the binding's and the workflow's own refusals; the other two degrade
+instead (below).
 
 A third is the production run's collaborator set, supplied with `with_ingest_providers`: the
 extractor and reviewer `Reasoner`s and the settlement `PolicyHook`. Their trait and request types
@@ -53,8 +54,10 @@ destination are the host's and the Mind's, never request-selected.
 | Operation | Composes | Transaction | Grants re-checked |
 |---|---|---|---|
 | `capture(&Capture)` | the memory adapter's `capture` with the Mind's id as `space_id` | one `BEGIN IMMEDIATE`, committed | the adapter's own, over the caller-named subject and placement |
+| `absorb(&Capture)` | `SpiMindWorkflows::absorb` over the same `MemoryCaptureRequest` `capture` sends, with the Mind's id as `space_id`, the handle's lens and providers, and its publisher when bound | the workflow's own: the capture transaction, each settlement on the capture and review boundaries' transactions, and one durable pending-decision marker | the same capture admission `capture` runs, then each settlement's own |
 | `review(candidate_id, decision, key)` | the candidate's revision and status read as metadata; `review_candidate` staged in one `BEGIN IMMEDIATE`; the staged intent read on it; publication off the async worker before the staging commits; `settle_journal` on a second transaction | the fold below | the adapter's own: `review` and `records_write` over the candidate |
 | `recall(&Recall)` | the memory adapter's `recall` | one read transaction, rolled back | the adapter's own, over the caller-named selection |
+| `recall_context(&Recall, max_tokens)` | `SpiMindWorkflows::recall_context` over the same `MemoryRecallRequest` `recall` sends, with the Mind's id as `space_id` and the handle's providers | the workflow's own: the recall snapshot and its vector read, then the projection fill | the recall snapshot's own admission and withhold, rebuilt on each snapshot read |
 | `ensure_subject` / `get_subject` / `fence_subject` | the memory adapter's `ensure_subject`, `get_subject` and `fence_subject` with the Mind's id as `space_id` | the writes one `BEGIN IMMEDIATE`, committed; the read one transaction, rolled back | the adapter's own live space and subject grant, fence and freeze gates |
 | `list_candidates` / `get_candidate` | the memory adapter's reads | one read transaction, rolled back | the adapter's own, over the caller-named subject |
 | `dismiss_candidate` | the adapter's staged `dismiss_candidate`, then the one fold: intent read on the staging transaction, publication before it commits, `settle_journal` on a second transaction | one `BEGIN IMMEDIATE`, then the settlement transaction | the adapter's own: `review` over the candidate |
@@ -77,6 +80,16 @@ destination are the host's and the Mind's, never request-selected.
 | `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks and persisted report on one pooled connection | an admission transaction, committed by `batch_context`; then two plain reads on that connection, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
 | `resume_ingest(run_id)` | `ingest_authority`, the same `ingest::status` journal read, the manifest's `write_receipt` re-read, which authorizes again on its own transaction before it looks the intent up, then the same executed pass from its durable checkpoints: a completed role checkpoint is revalidated, never called again | an admission transaction, committed; the journal's two reads with no explicit transaction and nothing rolled back; then the receipt call's own admission transaction, committed, before its pooled reads; role calls outside any transaction and settlement on the boundaries' own | the port's `batch_context` (`knowledge_write` and `knowledge_read`), re-checked by `write_receipt`, then each settlement's own admission |
 | `deliberate(&Deliberation)` | `SpiMindWorkflows::deliberate` with no subject, the row's carrier as holder and the Mind's id as assessment context | the workflow's own | space-wide `recall`, with the space-level withhold |
+
+`recall_context` and `absorb` are the workflow operations the facade adds over `recall` and
+`capture`: each renders the same request the adapter call renders, so the two entry points cannot
+disagree about subject, placement, budget, idempotency or source anchors, and each runs on the
+workflow's own transactions instead of a facade one. They read the capabilities `with_providers`
+bound and never a runtime default: an absent embedder ranks lexically and an absent reasoner leaves
+`absorb`'s fresh candidates pending with a durable decision marker, so only `deliberate` refuses a
+missing provider. The served surface advertises the same two workflows as
+`tools.mindcore.recall_context` and `tools.mindcore.absorb` under the same rule, and supplies no
+provider either.
 
 The fleet of lifecycle methods is one shape: each takes the existing SPOKE request DTO, refuses
 `InvalidInput` when its `space_id` names another Mind before a transaction opens, writes the opened

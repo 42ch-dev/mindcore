@@ -104,14 +104,21 @@ the client half from the same type.
 | history | `history = true` | `history.revisions.get`, `history.revisions.prune` per Mind |
 | adoption | `[adoption]` present | `knowledge.adopt` (capability `spoke-knowledge-adoption`) |
 | memory family | never — `ServeFaces.memory` is `None` | memory is reached through the tools below, not through `spoke-memory` |
-| tools | always | `tools.mindcore.recall_context`, `tools.mindcore.absorb`, `tools.mindcore.deliberate`, `tools.mindcore.read_cognition` |
+| workflow tools | always | `tools.mindcore.recall_context`, `tools.mindcore.absorb`, `tools.mindcore.deliberate`, `tools.mindcore.read_cognition` |
+| knowledge tools | `ServeFaces.knowledge` — always true here | `tools.mindcore.read_container_view`, and the six extension tools `tools.mindcore.knowledge_write_receipt`, `tools.mindcore.delete_knowledge_document`, `tools.mindcore.knowledge_publish_batch`, `tools.mindcore.knowledge_batch_identity`, `tools.mindcore.knowledge_history_get`, `tools.mindcore.assemble_mind_frame` |
 | host tools | none | no extra registration |
 | providers | none — `MindProviders::default()` | no embedder, reasoner, policy hook or domain lens |
 
-Because no provider is configured, the tool that needs one is advertised but cannot complete: a
-`tools.mindcore.deliberate` call answers `InternalError` with
-`details.kind = "reasoner_unavailable"`. A host that needs deliberation assembles its own surface
-with the providers it has (below).
+Because no provider is configured, the tools that could use one answer with what they can do
+without it: `tools.mindcore.deliberate` cannot complete and answers `InternalError` with
+`details.kind = "reasoner_unavailable"`, `tools.mindcore.recall_context` ranks lexically when no
+embedder is bound rather than refusing, and `tools.mindcore.absorb` leaves every fresh candidate
+`pending` and records that decision durably.
+A host that needs vector ranking, reasoning or a policy hook assembles its own surface with the
+providers it has (below). An embedding host reaches the same workflows in process through the
+`Mind` handle — `recall_context`, `absorb` and `deliberate` — with the providers it bound itself;
+neither the daemon nor the runtime supplies a default, so that path has the same absent-provider
+behavior.
 
 The manifest's `host_id` is the config's, its roles are `["data-store"]`, and its capabilities and
 tools are derived from what is served; the daemon supplies no capability string of its own.
@@ -146,8 +153,8 @@ one snapshot boundary; it never opens a transaction across provider work.
 | `history` | whether the per-Mind history face is composed | requires `knowledge`: `true` here with `false` there is an assembly `InvalidInput` refusal before any port exists |
 | `adoption` | `Some(AdoptionRoute)`: the one shared source collection, or `None` | describes the source only; see below |
 | `principals` | peer id → `Principal` | the mapping the workflow tools and every composed face admit through; never read from the wire |
-| `providers` | embedder, reasoner, policy hook and domain lens | injected into each workflow call; a tool whose provider is absent answers the workflow's own refusal |
-| `tools` | extra host tools | every descriptor is advertised and installed except the runtime's reserved ids — its four tool ids and the retired `tools.mindcore.adopt` — which are dropped |
+| `providers` | embedder, reasoner, policy hook and domain lens | injected into each workflow call; absent ones follow each workflow's own rule, which degrades except for `deliberate` (above) |
+| `tools` | extra host tools | every descriptor is advertised and installed except the runtime's reserved ids — its own eleven tool ids (the four workflow tools, `read_container_view` and the six extension tools) and the retired `tools.mindcore.adopt` — which are dropped |
 
 There is no route map. A served call names a Mind through the wire (`space_id`, or the knowledge
 scope's `scope_id`), admission maps the peer to its `Principal`, and the Mind's registry row names
@@ -228,15 +235,17 @@ string:
 
 - `spoke-memory` when a memory service is attached; `spoke-memory-transfer` only when that service
   reports every one of the five transfer operations. A bare `RemoteMemoryService` reports none.
-- `spoke-knowledge` and `spoke-knowledge-scoped` together when `knowledge` is true, and neither
-  otherwise — without the marker a per-Mind face could not serve a scoped `get` or `put` at all.
-  `ke-ownership` is never advertised: every admitted scope carries no `viewpoint`, so the flag
-  cannot be honoured and a request naming one is refused rather than served.
+- `spoke-knowledge`, `spoke-knowledge-scoped` and `spoke-knowledge-view` together when `knowledge`
+  is true, and none of them otherwise — without the marker a per-Mind face could not serve a scoped
+  `get` or `put` at all. `ke-ownership` is never advertised: every admitted scope carries no
+  `viewpoint`, so the flag cannot be honoured and a request naming one is refused rather than
+  served.
 - `spoke-history` when `history` is true, and never otherwise.
 - `spoke-knowledge-adoption` when an adoption source is configured.
 - `spoke-judgment` when the `tools.mindcore.deliberate` tool is registered, and one capability id
-  per registered tool — the runtime's four, plus any host tool that survives the reserved-id
-  filter. The `mindcore` namespace is advertised when at least one tool is registered.
+  per registered tool — the runtime's eleven when the knowledge face is composed, plus any host
+  tool that survives the reserved-id filter. The `mindcore` namespace is advertised when at least
+  one tool is registered.
 - The retired product tool `tools.mindcore.adopt` is dropped from every registration: no manifest
   advertises it and no handler answers it. `knowledge.adopt` replaces it; migration details are in
   [Migrating from `tools.mindcore.adopt`](migrating-from-tools-adopt.md).
