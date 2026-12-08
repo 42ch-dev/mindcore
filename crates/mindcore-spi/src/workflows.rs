@@ -474,6 +474,15 @@ impl SpiMindWorkflows {
         Self::with_host_services(binding, HostServices::single_threaded())
     }
 
+    /// The host composition this engine was built with.
+    ///
+    /// A call is bounded by the [`MindCapabilities::services`] it is handed, so
+    /// one call never mixes two hosts' execution ownership; this reports the
+    /// value the engine itself was composed on.
+    pub fn services(&self) -> &HostServices {
+        &self.services
+    }
+
     /// Bind frame assembly to an authenticated session.
     pub fn with_frame_session(mut self, session: Arc<dyn crate::frame::FrameSession>) -> Self {
         self.frame_session = Some(session);
@@ -1120,7 +1129,7 @@ impl SpiMindWorkflows {
         let schema = deliberate_schema();
         let prompt = task_prompt(DELIBERATE_PROMPT, CognitiveTaskKind::Deliberate, lens);
         let verdict = before_deadline(
-            &self.services,
+            caps.services,
             deadline,
             reasoner.reason_structured(StructuredReasonRequest {
                 task_kind: CognitiveTaskKind::Deliberate,
@@ -1159,7 +1168,7 @@ impl SpiMindWorkflows {
         let fallback = DefaultPolicy;
         let policy: &dyn PolicyHook = caps.policy_hook.unwrap_or(&fallback);
         let decision = before_deadline(
-            &self.services,
+            caps.services,
             deadline,
             policy.evaluate_settlement(SettlementDraft::Cognition { proposed: &record }),
         )

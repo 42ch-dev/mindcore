@@ -3859,6 +3859,59 @@ async fn deliberate_drops_a_hung_reasoner_at_the_deadline() {
     assert!(settlements.lock().expect("settlements").is_empty());
 }
 
+/// One call's services are its own: an engine composed on the bare timer still
+/// ends the call at the timer its capabilities carry. With the engine's value
+/// deciding instead, the bare timer never wakes and the call parks until the
+/// guard.
+#[tokio::test]
+async fn deliberate_bounds_the_call_by_the_capabilities_timer() {
+    let binding = DeliberateDouble::new();
+    let settlements = binding.settlements();
+    let workflows = SpiMindWorkflows::with_host_services(binding, HostServices::single_threaded());
+    let services = deadline_services();
+    let reasoner = HungReasoner;
+    let policy = AutoPolicy;
+    let caps = MindCapabilities {
+        services: &services,
+        router: None,
+        reasoner: Some(&reasoner),
+        policy_hook: Some(&policy),
+        ..bare_caps()
+    };
+    let holder = deliberate_holder();
+    let target = deliberate_target();
+    let evidence = [Evidence {
+        id: "ev_test",
+        text: "the gate test passed on this commit",
+    }];
+    let request = DeliberateRequest {
+        space_id: "spc_1",
+        subject_id: Some("subj_1"),
+        assessment_context_id: None,
+        holder: &holder,
+        target: &target,
+        evidence: &evidence,
+        timeout: TIGHT_TIMEOUT,
+    };
+
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        CANCELLATION_GUARD,
+        workflows.deliberate(&principal(), request, None, &caps),
+    )
+    .await
+    .expect("the call's own timer ends the wait");
+    let elapsed = started.elapsed();
+    let error = outcome.expect_err("a hung provider settles nothing");
+
+    assert!(matches!(error, SpiError::DeadlineExceeded));
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "the capabilities' timer ends the wait, not a later wake: {elapsed:?}"
+    );
+    assert!(settlements.lock().expect("settlements").is_empty());
+}
+
 #[tokio::test]
 async fn deliberate_starts_no_write_after_the_policy_overran_the_deadline() {
     let binding = DeliberateDouble::new();

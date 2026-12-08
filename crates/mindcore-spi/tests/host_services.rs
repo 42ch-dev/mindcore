@@ -193,6 +193,29 @@ fn the_single_threaded_worker_runs_inline() {
     );
 }
 
+/// The default worker contains a panicking job: the caller reads a join failure,
+/// never an unwind through its own stack.
+#[test]
+fn the_single_threaded_worker_answers_a_panic_as_a_join_failure() {
+    let services = HostServices::single_threaded();
+    let outcome = drive(
+        services
+            .blocking()
+            .call(Box::new(|| -> Box<dyn Any + Send> {
+                panic!("inline work failed")
+            }))
+            .into_future(),
+    );
+    let join = match outcome {
+        Ok(_) => panic!("a panicking job did not finish"),
+        Err(join) => join,
+    };
+    assert_eq!(
+        join.downcast::<&str>().expect("the payload, unformatted"),
+        "inline work failed"
+    );
+}
+
 /// The composed value is one handle: a clone names the same two seams.
 #[test]
 fn a_cloned_handle_keeps_the_composed_seams() {

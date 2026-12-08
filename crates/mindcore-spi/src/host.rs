@@ -116,8 +116,9 @@ impl HostServices {
     ///
     /// Its timer reads the host's clock and never wakes the caller, so the
     /// caller must poll again once the deadline passed; its worker runs finite
-    /// work inline. It creates no thread, which suits only a host that drives
-    /// its own polling; a multithreaded host supplies [`Self::new`].
+    /// work inline and answers a panic as a join failure. It creates no thread,
+    /// which suits only a host that drives its own polling; a multithreaded host
+    /// supplies [`Self::new`].
     pub fn single_threaded() -> Self {
         Self::new(Arc::new(BareTimer), Arc::new(Inline))
     }
@@ -152,8 +153,8 @@ impl Timer for BareTimer {
 
 /// A worker with no thread of its own: finite work runs where it is submitted.
 ///
-/// A panic propagates to the caller as it does for any inline call; only a host
-/// with a real worker catches one and answers [`BlockingJoin`].
+/// A job that panics answers the same [`BlockingJoin`] a worker thread would, so
+/// no caller sees an unwind this seam promised to contain.
 struct Inline;
 
 impl Blocking for Inline {
@@ -161,6 +162,8 @@ impl Blocking for Inline {
         &self,
         job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
     ) -> BlockingOutcome<Box<dyn Any + Send>> {
-        BlockingOutcome::new(Box::pin(ready(Ok(job()))))
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).map_err(BlockingJoin::new);
+        BlockingOutcome::new(Box::pin(ready(outcome)))
     }
 }

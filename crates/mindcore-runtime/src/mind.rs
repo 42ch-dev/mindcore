@@ -350,8 +350,14 @@ impl Mind {
     /// The providers `deliberate` reasons with: the host's own embedder, reasoner,
     /// settlement policy and lens. The handle never invents them; `deliberate`
     /// without a reasoner is refused with the workflow's own unavailability.
+    ///
+    /// The handle keeps the execution services it already has — the ones its
+    /// store carried at [`Mind::open`] or [`Mind::with_host_services`] installed —
+    /// so attaching providers never silently replaces a composition the host
+    /// chose. Setting services here is [`Mind::with_host_services`]'s job.
     #[must_use]
-    pub fn with_providers(mut self, providers: crate::MindProviders) -> Self {
+    pub fn with_providers(mut self, mut providers: crate::MindProviders) -> Self {
+        providers.services = self.providers.services.clone();
         self.providers = providers;
         self
     }

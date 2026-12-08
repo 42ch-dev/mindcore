@@ -1188,6 +1188,41 @@ impl mindcore_spi::PolicyHook for AutoPolicy {
     }
 }
 
+/// A tokio-backed timer: the deadline actually fires on the test's runtime, so a
+/// hung provider is ended by the composition under test.
+struct TokioTimer;
+
+impl mindcore_runtime::Timer for TokioTimer {
+    fn sleep(&self, duration: std::time::Duration) -> mindcore_runtime::DeadlineTimer {
+        mindcore_runtime::DeadlineTimer::new(Box::pin(tokio::time::sleep(duration)))
+    }
+}
+
+/// A worker that runs finite work where it was submitted.
+struct InlineWorker;
+
+impl mindcore_runtime::Blocking for InlineWorker {
+    fn call(
+        &self,
+        job: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
+    ) -> mindcore_runtime::BlockingOutcome<Box<dyn std::any::Any + Send>> {
+        mindcore_runtime::BlockingOutcome::new(Box::pin(std::future::ready(Ok(job()))))
+    }
+}
+
+/// A reasoner that never answers: only the call's deadline can end it.
+struct HungReasoner;
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for HungReasoner {
+    async fn reason_structured(
+        &self,
+        _request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        std::future::pending().await
+    }
+}
+
 /// The carrier as the Mind's target: the facade's holder is the row's carrier.
 fn cognition_target(carrier_entry_id: &str) -> spoke_schemas::data::cognition::CognitionTarget {
     serde_json::from_value(json!({
@@ -1430,6 +1465,61 @@ async fn cognition_read_serves_an_owner_private_carrier_to_the_in_process_caller
         "the sibling read returns the same owner-private carrier in full, which is why the facade \
          does not filter one read and not the other"
     );
+}
+
+/// Ordinary providers carry no composition of their own: attaching them to a
+/// handle opened on a store with a waking timer must keep that timer, so a hung
+/// provider still ends at the call's deadline with the typed refusal.
+#[tokio::test]
+async fn attaching_providers_keeps_the_timer_the_store_composed() {
+    let dir = TempDir::new().expect("temporary directory");
+    let store = MindStore::open(&dir.path().join("minds.db"))
+        .await
+        .expect("open store")
+        .with_host_services(mindcore_runtime::HostServices::new(
+            Arc::new(TokioTimer),
+            Arc::new(InlineWorker),
+        ));
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let target = cognition_target(&created.carrier_entry_id);
+    let evidence = [mindcore_spi::Evidence {
+        id: "ev_gate",
+        text: "the north gate is closed at dusk",
+    }];
+    let providers = MindProviders {
+        reasoner: Some(Arc::new(HungReasoner)),
+        policy_hook: Some(Arc::new(AutoPolicy)),
+        ..MindProviders::default()
+    };
+    let handle = ok(Mind::open(&store, &owner, &created.id).await).with_providers(providers);
+
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        handle.deliberate(&Deliberation {
+            target: &target,
+            evidence: &evidence,
+            timeout: std::time::Duration::from_millis(25),
+        }),
+    )
+    .await
+    .expect("a hung provider must not outlive the deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(25),
+        "the call's deadline is honoured, not shortened: {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "the call's own timer ends it, not a later wake: {elapsed:?}"
+    );
+
+    let reject = reject_of(outcome);
+    assert_eq!(reject.code, SpokeRejectCode::InternalError);
+    let details = reject.details.expect("the refusal carries typed details");
+    assert_eq!(details.get("kind"), Some(&json!("deadline_exceeded")));
+    assert_eq!(details.get("retry_class"), Some(&json!("retryable")));
 }
 
 #[tokio::test]

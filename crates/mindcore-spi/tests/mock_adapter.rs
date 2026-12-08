@@ -33,16 +33,6 @@ fn bare_services() -> &'static HostServices {
         std::sync::LazyLock::new(HostServices::single_threaded);
     &SERVICES
 }
-
-fn bare_caps() -> MindCapabilities<'static> {
-    MindCapabilities {
-        embedder: None,
-        reasoner: None,
-        router: None,
-        policy_hook: None,
-        services: bare_services(),
-    }
-}
 /// The scope id naming the shared source these adoption proofs read from.
 const SOURCE_SCOPE: &str = "spc_shared";
 
@@ -354,14 +344,6 @@ async fn no_embeddings_reports_unavailable() {
         embedder.embed_batch(&["text".to_string()]).await,
         Err(SpiError::EmbeddingsUnavailable)
     );
-}
-
-#[test]
-fn mind_capabilities_default_to_empty() {
-    let caps = bare_caps();
-    assert!(caps.embedder.is_none());
-    assert!(caps.reasoner.is_none());
-    assert!(caps.policy_hook.is_none());
 }
 
 #[tokio::test]
