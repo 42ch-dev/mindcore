@@ -142,7 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }).await)?;
     let mind = ok(Mind::open(&store, &caller, &row.id).await)?;
 
-    // The subject a memory write needs is the caller's own name: `ensure_subject` registers it
+    // The subject a memory write needs is the caller's to name: `ensure_subject` registers it
     // (and answers `created: false` once it exists). `capture` answers NOT_FOUND for a subject
     // nobody registered.
     let subject: MemorySubjectsEnsureRequest = serde_json::from_value(json!({

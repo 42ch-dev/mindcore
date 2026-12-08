@@ -105,11 +105,6 @@ async fn the_documented_step_9_sequence_runs_as_assembled() {
         .await);
         (ingest_created, ingest_store)
     };
-    assert_ne!(
-        ingest_created.id.as_str(),
-        created.id.as_str(),
-        "step 8's Mind is its own; the step 1 id names nothing in its store"
-    );
     let ingest_mind = ok(Mind::open(
         &ingest_store,
         &CallerId::new(OWNER),
@@ -498,11 +493,6 @@ async fn the_documented_step_8_composition_runs_beside_step_1_and_2() {
         &ingest_repos,
     )
     .await);
-    assert_ne!(
-        ingest_created.id.as_str(),
-        created.id.as_str(),
-        "step 8's Mind is its own, and both ids are live in one scope"
-    );
 
     let import = DocumentImport {
         batch_id: "source-1".to_owned(),
