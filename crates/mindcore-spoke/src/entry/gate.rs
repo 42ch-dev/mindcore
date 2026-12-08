@@ -304,9 +304,15 @@ fn release_on_host(
     store: &GitDocumentStore,
     observed: &WriteIntent,
 ) -> SpokeResult<sweep::Release> {
+    // The SQL boundary still reads Git (the receipt proof and the reserved-head scan). Those reads
+    // run on a separately owned inline cleanup seam, never on the publication worker's queue, so a
+    // saturated single-slot worker cannot deadlock on a nested submission.
+    let cleanup = store
+        .clone()
+        .with_host_services(mindcore_spi::HostServices::single_threaded());
     let boundary = |services: &HostServices| {
         let pool = pool.clone();
-        let store = store.clone();
+        let store = cleanup.clone();
         let observed = observed.clone();
         erased_on_host(services, async move {
             sweep::release_boundary_phase(&pool, &store, &observed).await
