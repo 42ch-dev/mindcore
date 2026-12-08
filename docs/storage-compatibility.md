@@ -48,16 +48,18 @@ A refusal touches no byte of the file: the connection is opened without a journa
 applied only after classification accepts the file. A new, missing or empty file is not a refusal:
 it gets the migration table, the whole embedded set applies, and it is served.
 
-A migration that fails while opening leaves no handle and does not record itself; the file stays at
-its previous applied set, and the next `open` fails again rather than serving a partially upgraded
-schema. SQLx's SQLite migrator commits each file together with its `_sqlx_migrations` row, so a
-failed file rolls back; a store whose table records an unfinished migration refuses as
-`DirtySchema`.
+A migration that fails while opening leaves no handle and does not record itself. The file's
+earlier statements roll back with the failing one, so the file stays at its previous applied set,
+and the next `open` fails again rather than serving a partially upgraded schema. SQLx's SQLite
+migrator commits each file together with its `_sqlx_migrations` row, so the whole file rolls back; a
+store whose table records an unfinished migration refuses as `DirtySchema`.
 
-At the historical `0.1.0` release the embedded set was the single `0001_init.sql`, so `open` ran it
-and created a database that already had that schema and recorded `{1}` in `_sqlx_migrations`. It
-accepted a database recorded as exactly `{1}`; any other recorded row set was refused with the
-matching `SchemaRefusalKind`, and with no later file there was nothing to append either.
+At the historical `0.1.0` release the embedded set was the single `0001_init.sql`, so `open` ran
+the migrator directly and created a database that already had that schema and recorded `{1}` in
+`_sqlx_migrations`. That release accepted a database recorded as exactly `{1}` and answered any
+other recorded row set with SQLx's own migration error; there was no `SchemaRefusal` then, and with
+no later file there was nothing to append either. Under this build the same states classify as the
+matching `SchemaRefusalKind`.
 
 Later releases only append, so a database recorded at the set of release *N* opens under release
 *N* and under every later release — the appended files are pending there and the migrator applies
@@ -66,9 +68,12 @@ set is a superset there), and it does not open under any release that rewrote or
 applied. `open` never repairs, downgrades or interprets a database: the only outcomes are "reopen",
 "append the pending files", and "refused with one of the typed refusals above".
 
-A schema refusal is not recoverable in place. Neither is a busy, locked, unreadable or
-permission-denied database — those are retried after the cause is fixed, and are not migration
-mismatches.
+A schema refusal is not recoverable in place. A store refused as `NewerSchema` opens normally
+under a later build that embeds the applied versions; until then the file is kept, not deleted. A
+store refused as `DivergentSchema`, `UnrecognizedSchema` or `DirtySchema` is likewise preserved:
+keep the file (or a copy) and open it with the build that produced it. Neither case requires
+recreating the database, and deletion is never a recovery step. A busy, locked, unreadable or
+permission-denied database is retried after the cause is fixed; it is not a migration mismatch.
 
 ## Rules for the migration set
 
@@ -139,9 +144,10 @@ that prerelease never uploaded, so those nineteen are published only when a rele
 - There is no data-movement path. Nothing reads a database produced by another product, by a
   fork's schema, or by a pre-release checkout of this repository and converts it. A database from a
   pre-release checkout is not an accepted applied set: if its `0001_init.sql` differs from the
-  locked one, `open` refuses it with `DivergentSchema` (`version = 1`) and the file must be
-  recreated (move it aside first if the records matter to you).
+  locked one, `open` refuses it with `DivergentSchema` (`version = 1`). Keep the refused file (or a
+  copy) and open it with the build whose checksum it carries; the open never rewrites or removes it.
 - There is no upgrade tool, no downgrade, no rewriting of the schema and no compatibility shim. Forward
   movement happens only by the migrator applying appended files, and only from a published set.
-- A store that refuses to open is not converted; the refusal leaves its bytes untouched, and the
-  supported recovery is to recreate the database, which loses its records.
+- A store that refuses to open is not converted, and the refusal leaves its bytes untouched.
+  Recovery is to open it with a compatible build or to keep it as a backup; recreating it is never
+  required and loses its records.

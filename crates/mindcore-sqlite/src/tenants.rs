@@ -37,7 +37,8 @@ use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::SqlitePool;
 
-use crate::store::{authority_options, MIGRATOR};
+use crate::store::{base_options, enable_wal, migration_error, preflight, MIGRATOR};
+use crate::StoreError;
 
 /// The directory under the authority root that holds one directory per tenant.
 const TENANTS: &str = "tenants";
@@ -433,11 +434,12 @@ impl Drop for LeafClaim<'_> {
 
 /// Open and migrate one tenant directory's authority database.
 ///
-/// The file is created, then claimed, then opened: `connect_with` sets `journal_mode=Wal`, which
-/// writes to the file, so the claim precedes the pool's first statement — a hard link into another
-/// tenant's `authority.sqlite3` is refused without that database ever being written through this
-/// handle, and a fresh file is never initialized under an identity nobody holds. The claim is
-/// committed only once the pool and its migration exist, and dropped otherwise.
+/// The file is created, then claimed, then opened: the claim precedes the pool's first statement,
+/// so a hard link into another tenant's `authority.sqlite3` is refused without that database ever
+/// being written through this handle, and a fresh file is never initialized under an identity
+/// nobody holds. The pool starts without a journal mode and classifies the file before WAL is
+/// applied, so an incompatible newer schema is refused without its bytes being rewritten. The
+/// claim is committed only once the pool and its migration exist, and dropped otherwise.
 async fn open_tenant(
     tenant: &str,
     directory: &Path,
@@ -451,10 +453,10 @@ async fn open_tenant(
         SpokeResult::Ok(path) => path,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    // The file is created here, before the claim: `connect_with` sets `journal_mode=Wal`, which
-    // writes to the file, so a fresh leaf would otherwise be claimed only after SQLite's first
-    // statement had already run on it. An existing leaf is judged by its type and never opened
-    // here, so a FIFO or a device at this path cannot stall the open on a blocking write.
+    // The file is created here, before the claim: the pool below writes to the file, so a fresh
+    // leaf would otherwise be claimed only after SQLite's first statement had already run on it.
+    // An existing leaf is judged by its type and never opened here, so a FIFO or a device at this
+    // path cannot stall the open on a blocking write.
     if let SpokeResult::Reject(reject) = regular_file_leaf(&path) {
         return SpokeResult::Reject(reject);
     }
@@ -468,15 +470,42 @@ async fn open_tenant(
     note_claim_at_connect(authorities, tenant, &path);
     let pool = match SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(authority_options(&path))
+        .connect_with(base_options(&path))
         .await
     {
         Ok(pool) => pool,
         Err(error) => return unopenable(&path, &error.to_string()),
     };
-    if let Err(error) = MIGRATOR.run(&pool).await {
+    let mut conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(error) => {
+            pool.close().await;
+            return unopenable(&path, &error.to_string());
+        }
+    };
+    let applied = match preflight(&mut conn).await {
+        Ok(applied) => applied,
+        Err(error) => {
+            drop(conn);
+            pool.close().await;
+            return open_failure(&path, error);
+        }
+    };
+    if let Err(error) = enable_wal(&mut conn).await {
+        drop(conn);
         pool.close().await;
-        return unopenable(&path, &error.to_string());
+        return open_failure(&path, error);
+    }
+    // The single-connection pool hands the same connection back; passing the borrow to the
+    // migrator makes this future non-Send, which the addon's async exports reject.
+    drop(conn);
+    if let Err(error) = MIGRATOR
+        .run(&pool)
+        .await
+        .map_err(|error| migration_error(error, &applied))
+    {
+        pool.close().await;
+        return open_failure(&path, error);
     }
     claim.commit();
     // `crate::entry::activate` is the seed transaction; starting it here rather than at
@@ -488,6 +517,15 @@ async fn open_tenant(
         directory: directory.to_path_buf(),
         repo_path,
     })
+}
+
+/// A schema this build cannot serve is named in the rejection; every other open failure keeps the
+/// path's own `INTERNAL_ERROR`.
+fn open_failure<T>(path: &Path, error: StoreError) -> SpokeResult<T> {
+    match error {
+        StoreError::Schema(refusal) => SpokeResult::Reject(refusal.into_spoke_reject()),
+        StoreError::Sqlx(error) => unopenable(path, &error.to_string()),
+    }
 }
 
 /// Resolve one storage leaf of a tenant directory, refusing a leaf that is a link out of it.
@@ -597,9 +635,9 @@ fn invalid_tenant<T>(tenant: &str) -> SpokeResult<T> {
 mod tests {
     use super::*;
 
-    /// `connect_with` sets `journal_mode=Wal`, which writes to the file, so a fresh leaf has to
-    /// exist and be claimed before the pool starts: the probe records the registry's state at the
-    /// instant it does.
+    /// The pool's first statement writes to the file (the migration table, then WAL), so a fresh
+    /// leaf has to exist and be claimed before the pool starts: the probe records the registry's
+    /// state at the instant it does.
     #[tokio::test]
     async fn a_fresh_leaf_is_created_and_claimed_before_the_pool_starts() {
         let temp = tempfile::TempDir::new().expect("temporary root");

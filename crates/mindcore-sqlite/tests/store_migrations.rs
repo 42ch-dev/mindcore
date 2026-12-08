@@ -860,13 +860,12 @@ async fn an_older_store_keeps_every_row_while_it_migrates_forward() {
     store.close().await;
 }
 
-/// A failing appended migration leaves no handle and records nothing: the file stays at the prefix
-/// it had, and a reopen fails the same way instead of serving half a schema.
+/// A migration that fails after earlier statements in the same file already ran leaves none of
+/// them behind: the file rolls back, no handle is served, and a reopen fails the same way.
 ///
-/// The failure is injected into the database (its target table is renamed away), never into a
-/// published file. SQLx's SQLite migrator commits a file together with its row, so the failed file
-/// leaves no applied row and its statement rolls back; the recorded-unfinished state
-/// (`success = false`) is covered by `an_unfinished_migration_is_refused_as_dirty`.
+/// The failure is injected into the database, never into a published file: `0008` alters
+/// `knowledge_entries`, rebuilds the live index, then creates `knowledge_rev`. The fixture creates
+/// that last table first, so the file fails at its fourth statement after the first three wrote.
 #[tokio::test]
 async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
     let temp = tempfile::tempdir().expect("private temporary root");
@@ -875,13 +874,12 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
     let embedded = sqlx::migrate!("./migrations");
     assert_published_bytes(&embedded);
     let versions = embedded_versions(&embedded);
-    let pending = *versions.last().expect("the embedded set is not empty");
     let older = sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(
             embedded
                 .migrations
                 .iter()
-                .filter(|migration| migration.version < pending)
+                .filter(|migration| migration.version <= 7)
                 .cloned()
                 .collect(),
         ),
@@ -889,11 +887,15 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
         ..embedded
     };
     let pool = raw_pool(&path).await;
-    older.run(&pool).await.expect("write an older database");
-    sqlx::query("ALTER TABLE ingest_proposals RENAME TO ingest_proposals_injected")
+    older.run(&pool).await.expect("write a 0007 database");
+    sqlx::query("CREATE TABLE knowledge_rev (marker TEXT NOT NULL)")
         .execute(&pool)
         .await
-        .expect("remove the table the appended migration alters");
+        .expect("pre-create the table 0008 creates last");
+    sqlx::query("INSERT INTO knowledge_rev (marker) VALUES ('injected')")
+        .execute(&pool)
+        .await
+        .expect("mark the injected table");
     pool.close().await;
 
     let error = MindStore::open(&path)
@@ -913,21 +915,60 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
             .expect("read the applied set after the failure");
     assert_eq!(
         applied,
-        versions[..versions.len() - 1].to_vec(),
+        versions[..7].to_vec(),
         "the failed file is not recorded as applied"
     );
-    let renamed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master \
-         WHERE type = 'table' AND name = 'ingest_proposals_injected'",
+    let revoked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('knowledge_entries') WHERE name = 'revoked_at'",
     )
     .fetch_one(&pool)
     .await
-    .expect("the fixture's table is still there");
+    .expect("read the preserved table's columns");
+    assert_eq!(
+        revoked, 0,
+        "the ALTER that ran before the failure rolled back"
+    );
+    let live_index: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_knowledge_entries_live'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the live index");
+    assert!(
+        !live_index.contains("revoked_at"),
+        "the index rebuild that ran before the failure rolled back: {live_index}"
+    );
+    let marker: String = sqlx::query_scalar("SELECT marker FROM knowledge_rev")
+        .fetch_one(&pool)
+        .await
+        .expect("the injected table is still the fixture's");
     pool.close().await;
-    assert_eq!(renamed, 1, "the failing migration wrote nothing");
+    assert_eq!(marker, "injected", "the failing migration wrote nothing");
 
     assert!(
         MindStore::open(&path).await.is_err(),
         "a store with a failing pending file is never served half-upgraded"
     );
+
+    // Removing the injection lets the same file take the rest: the failed attempt left no
+    // partial state behind, only the records it did not touch.
+    let pool = raw_pool(&path).await;
+    sqlx::query("DROP TABLE knowledge_rev")
+        .execute(&pool)
+        .await
+        .expect("remove the injected table");
+    pool.close().await;
+    let store = MindStore::open(&path)
+        .await
+        .expect("the rolled-back file takes the remaining migrations");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&store.pool())
+            .await
+            .expect("read the applied set after the retry");
+    assert_eq!(
+        applied, versions,
+        "the retry applies the whole embedded set"
+    );
+    store.close().await;
 }

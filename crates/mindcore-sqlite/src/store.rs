@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::migrate::{Migrate, MigrateError, Migrator};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::schema::{classify, SchemaRefusal, SchemaRefusalKind, StoreError};
@@ -20,20 +20,12 @@ const MIGRATION_TABLE: &str = "_sqlx_migrations";
 /// One connection serializes that database's writes, which is the property the dual-store
 /// boundary relies on to keep documents out of SQLite's single write connection. A tenant
 /// authority (`crate::tenants`) and a single-file store therefore open with the same policy.
-fn base_options(path: &Path) -> SqliteConnectOptions {
+pub(crate) fn base_options(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5))
-}
-
-/// The same policy with WAL applied at connect, for the paths that open a leaf they created.
-///
-/// WAL is a permanent change to the file's header, so `MindStore::open` cannot use this: it
-/// classifies the file first and applies WAL only once the file is known to be served.
-pub(crate) fn authority_options(path: &Path) -> SqliteConnectOptions {
-    base_options(path).journal_mode(SqliteJournalMode::Wal)
 }
 
 pub struct MindStore {
@@ -103,7 +95,7 @@ fn embedded_versions() -> Vec<i64> {
 /// but no migration table is a schema this build did not write, so it is refused before SQLx would
 /// create the table over it. The returned versions are what preflight observed, for the refusal
 /// raised if a concurrent change still reaches SQLx.
-async fn preflight(conn: &mut SqliteConnection) -> Result<Vec<i64>, StoreError> {
+pub(crate) async fn preflight(conn: &mut SqliteConnection) -> Result<Vec<i64>, StoreError> {
     let has_migration_table: bool = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
     )
@@ -169,7 +161,7 @@ async fn preflight(conn: &mut SqliteConnection) -> Result<Vec<i64>, StoreError> 
 
 /// Maps a SQLx migration error to the stable taxonomy, so a concurrent change that slipped past
 /// preflight still refuses by name instead of exposing a rendered SQLx message.
-fn migration_error(error: MigrateError, applied: &[i64]) -> StoreError {
+pub(crate) fn migration_error(error: MigrateError, applied: &[i64]) -> StoreError {
     let refusal = |kind, version| SchemaRefusal {
         kind,
         applied: applied.to_vec(),
@@ -194,7 +186,7 @@ fn migration_error(error: MigrateError, applied: &[i64]) -> StoreError {
 
 /// The journal mode every authority database ends up in, applied once the file is known to be
 /// served: switching to WAL rewrites the file header, and a refusal must not touch the bytes.
-async fn enable_wal(conn: &mut SqliteConnection) -> Result<(), StoreError> {
+pub(crate) async fn enable_wal(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     sqlx::query("PRAGMA journal_mode = WAL")
         .execute(&mut *conn)
         .await?;

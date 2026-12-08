@@ -2019,6 +2019,88 @@ mod tests {
         );
     }
 
+    /// The authenticated open reaches a tenant authority through `TenantAuthorities::for_tenant`.
+    /// A newer schema there is refused by name before WAL is applied, so the non-WAL file is left
+    /// byte-identical instead of being rewritten and reported as an untyped internal error.
+    #[test]
+    fn a_newer_tenant_authority_is_refused_by_name_before_wal_rewrites_it() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let scratch = tempfile::TempDir::new().expect("a scratch directory");
+        let root = scratch.path().join("authority");
+        let tenant_dir = root.join("tenants").join("acme");
+        std::fs::create_dir_all(&tenant_dir).expect("the tenant's directory");
+        let database = tenant_dir.join("authority.sqlite3");
+
+        runtime.block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(&database)
+                        .create_if_missing(true),
+                )
+                .await
+                .expect("open a raw pool on the authority file");
+            sqlx::query(
+                "CREATE TABLE _sqlx_migrations (\
+                 version BIGINT PRIMARY KEY, description TEXT NOT NULL, \
+                 installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                 success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)",
+            )
+            .execute(&pool)
+            .await
+            .expect("the migration table a newer build writes");
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations \
+                 (version, description, success, checksum, execution_time) \
+                 VALUES (9999, 'newer than this build', TRUE, x'00', -1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("record a version this build does not embed");
+            pool.close().await;
+        });
+        let before = std::fs::read(&database).expect("read the authority file");
+        let journal_mode: String = runtime.block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
+                .await
+                .expect("read the journal mode");
+            let mode = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&pool)
+                .await
+                .expect("read the journal mode");
+            pool.close().await;
+            mode
+        });
+        assert_eq!(journal_mode, "delete", "the fixture is a non-WAL database");
+
+        let result = runtime.block_on(open_authenticated_client(AuthenticatedClientOptions {
+            authority_root: root.display().to_string(),
+            caller_id: "caller_wren".to_string(),
+            tenant: "acme".to_string(),
+            journal_dir: None,
+        }));
+        assert!(!result.ok, "a newer tenant authority is not served");
+        assert_eq!(result.code.as_deref(), Some("INVALID_STATUS"));
+        assert_eq!(
+            result.message.as_deref(),
+            Some("the database schema is not compatible with this build")
+        );
+        let details = result.details.expect("the refusal carries details");
+        assert_eq!(details["kind"], json!("schema_newer"));
+        assert_eq!(details["version"], json!(9999));
+        assert_eq!(
+            std::fs::read(&database).expect("read the authority file again"),
+            before,
+            "classification refused the file before WAL could rewrite its header"
+        );
+    }
+
     /// A store that fails after both probes report what actually failed, never a stand-in. A
     /// database another connection holds in exclusive locking mode is the cheapest real failure to
     /// produce here.
