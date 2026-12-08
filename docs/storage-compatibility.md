@@ -57,21 +57,26 @@ main file and `-wal` bytes are unchanged; a `-shm` is rebuildable coordination s
 The lock artifact stays beside the database after success, refusal and crash. A new, missing or empty
 file is not a refusal: it gets the migration table, the whole embedded set applies, and it is served.
 
-A migration that fails while opening leaves no handle and does not record itself. For a normal file
-the *failing file's* statements roll back together with its `_sqlx_migrations` row, because SQLx's
-SQLite migrator commits each file as one unit. Files that already committed earlier in the same
-upgrade stay applied, so the store is left at a valid earlier prefix, not at its pre-open set.
-Reopening retries the remaining files, which is why a failure caused by the environment — a full
-disk, a lock, a collision the operator removes — can succeed once the cause is gone, and why the same
-persistent failure refuses again instead of serving a partially upgraded schema.
+A migration that fails while opening leaves no handle, but what it leaves behind depends on the SQLx
+path, and no single rule covers every failure:
 
-One file opts out of that per-file unit: `0020_cognition_append_prior_shape.sql` declares
-`-- no-transaction`, because it must run `PRAGMA foreign_keys = OFF` outside a transaction and
-therefore brackets its own `BEGIN … COMMIT`. The migrator cannot wrap it, so only that bracket rolls
-back: a failure after its commit but before its `_sqlx_migrations` row is written leaves the schema
-applied with no row, and the next `open` reruns the file over tables that already exist — an
-execution failure, not a clean earlier prefix. Keep such a store and treat it like a refused one: a
-known-good copy or a build repaired for that history.
+- An ordinary file's SQL and its `_sqlx_migrations` row travel in one transaction, so a failure in
+  either rolls back both: that file adds no schema change and no row, and earlier files that already
+  committed stay applied. Reopening retries the remaining files, which is why a failure caused by the
+  environment — a full disk, a lock, a collision the operator removes — can succeed once the cause is
+  gone, and why the same persistent failure refuses again instead of serving a partially upgraded
+  schema.
+- The one `-- no-transaction` file, `0020_cognition_append_prior_shape.sql`, is not wrapped by the
+  migrator: it declares `-- no-transaction` because it must run `PRAGMA foreign_keys = OFF` outside a
+  transaction, and it brackets its own `BEGIN … COMMIT`. A failure inside that bracket rolls it back
+  and records no row; a failure after its own commit but before its row is written leaves the schema
+  applied with no row, and the next `open` reruns the file over tables that already exist and fails
+  with an execution error rather than a clean earlier prefix. Keep such a store and treat it like a
+  refused one: a known-good copy or a build repaired for that history.
+- After a file and its row are committed, SQLx writes the measured `execution_time` in a separate
+  update. If that update fails, the schema and the row are already committed (`success = true`,
+  `execution_time = -1`): `open` surfaces the error, and the next `open` accepts and serves the
+  store; only the timing column stays at `-1`.
 
 A recorded unfinished migration is a different state: an applied `_sqlx_migrations` row with
 `success = false` refuses as `DirtySchema` on every build that checks the same row, including the
@@ -96,9 +101,9 @@ A schema refusal is never recovered in place, and recreating the database is nev
 
 | Refusal | What the store is | Recovery |
 | --- | --- | --- |
-| `NewerSchema` | an older build meeting a store a newer one wrote | keep it; open it with a build that embeds the applied versions |
-| `DivergentSchema`, changed checksum | an applied version whose embedded SQL changed | keep it; the refusal names the version. Only a build embedding exactly those applied bytes can open it, so a matching producer may — an older or newer build cannot |
-| `DivergentSchema`, gap | a recorded version missing before a later applied version | keep it; the refusal names the first missing version. No build that expects that version opens the store, the one that recorded the later version included; recover from a known-good copy or a build repaired for that history |
+| `NewerSchema` | an applied version this build does not embed | keep it; a build that embeds every applied version opens it |
+| `DivergentSchema`, changed checksum | an applied version whose file differs from the recorded checksum | keep it; only a build whose embedded file for that version has exactly the recorded checksum opens it — the build that applied those bytes, not an arbitrary older or newer one |
+| `DivergentSchema`, gap | a recorded version missing before a later applied version | keep it; no build opens it by switching versions: the missing version has no recorded checksum to match, so every build that expects it refuses the gap, the producing build included. Recover from a known-good copy or a build repaired for that history |
 | `UnrecognizedSchema` | user tables and no migration table — not a file this product wrote | keep it; only a build that knows that schema can open it |
 | `DirtySchema` | a recorded unfinished migration | keep it; recover from a known-good copy or a diagnosed repair |
 
@@ -106,10 +111,12 @@ To keep a refused store — or to copy any store — preserve the database toget
 `-shm`, when present) sidecars. A WAL database's committed state can live in `-wal`, so copying only
 the main file can miss committed rows.
 
-A downgrade is not a recovery. `NewerSchema` is the only refusal a different build resolves by opening
-the store, and only when that build embeds the applied versions. A changed checksum opens only under
-the build whose bytes match the applied one — not necessarily the newest, and not necessarily an
-older one either. A gap and a recorded dirty state open under no build that checks the same history.
+No build switch is a general recovery. A different build opens a refused store only when its embedded
+set matches the applied rows — it embeds every applied version, and for each of them its file's
+checksum equals the recorded checksum. That covers the `NewerSchema` case (a build embedding the extra
+version) and a changed checksum (the build that applied exactly those bytes). A gap is resolved by no
+build, because there is no recorded checksum for the missing version to match, and a downgrade
+resolves none of these.
 
 A busy, locked, unreadable or permission-denied database is retried after the cause is fixed; it is
 not a migration mismatch.
