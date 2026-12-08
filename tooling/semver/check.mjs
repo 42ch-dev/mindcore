@@ -6,6 +6,11 @@
 // is safe on a brand-new history. The diff is blocking on a release tag commit;
 // `--blocking` makes it blocking everywhere, for the release workflow's window
 // between the merged release PR and the tag it is about to create.
+//
+// `--static` stops after the static checks. CI runs that: the API diff builds
+// rustdoc JSON for the current and the baseline tree of every published crate,
+// which costs minutes per crate, and off a release tag its verdict is only a
+// warning. The release gate is where the diff has to block.
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -237,13 +242,14 @@ function publishableAtBaseline(rootDir, tag, crate) {
   return publishesToCratesIo(parseToml(manifest).package?.publish);
 }
 
-export function main(rootDir = repoRoot(), { blocking: forceBlocking = false } = {}) {
+export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, staticOnly = false } = {}) {
   const errors = checkManifests(rootDir);
   if (errors.length) {
     for (const error of errors) console.error(`error: ${error}`);
     console.error('SemVer policy violations — see docs/semver.md');
     return 1;
   }
+  if (staticOnly) return 0;
 
   const tag = baselineTag(rootDir);
   if (!tag) {
@@ -325,16 +331,25 @@ function repoRoot() {
   return join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 }
 
-// CLI: `--blocking` forces the API diff to block off a tag commit; any other
-// argument is a usage error.
+// CLI: `--blocking` forces the API diff to block off a tag commit; `--static`
+// skips the API diff entirely. The two are contradictory — `--blocking` exists
+// to make the diff decide the exit status, and `--static` never runs it — so
+// passing both is a usage error rather than a silently weakened release gate.
+// Any other argument is a usage error.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2);
-  const unknown = args.filter((arg) => arg !== '--blocking');
+  const unknown = args.filter((arg) => arg !== '--blocking' && arg !== '--static');
   if (unknown.length) {
     console.error(
-      `Usage: node tooling/semver/check.mjs [--blocking]\nunknown argument: ${unknown[0]}`,
+      `Usage: node tooling/semver/check.mjs [--blocking] [--static]\nunknown argument: ${unknown[0]}`,
     );
     process.exit(1);
   }
-  process.exit(main(undefined, { blocking: args.includes('--blocking') }));
+  if (args.includes('--blocking') && args.includes('--static')) {
+    console.error('Usage: node tooling/semver/check.mjs [--blocking] [--static]\n--blocking and --static are mutually exclusive');
+    process.exit(1);
+  }
+  process.exit(
+    main(undefined, { blocking: args.includes('--blocking'), staticOnly: args.includes('--static') }),
+  );
 }
