@@ -246,8 +246,9 @@ report、candidate/subject/record/grant/freeze 生命周期、adoption、文档�
 `absorb`（settle、pending、replay 与 revalidation）、`deliberate`，以及既有的
 capture/review/recall/cognition_read/knowledge get/put/list 表面——最后再证明 513+ 存活
 knowledge 行的 exact-once 分页。`recall_context` 的知识读取走有界的 512 行列表，因此旅程在
-513 行阶段之前执行它：存活 knowledge 行超过 512 行时 `recall_context` 返回 `InternalError`，
-分页目前不能组合进该 workflow（记录为 `I-000314`）。
+513 行阶段之前执行它：被准入读取 Knowledge 的调用方在存活 knowledge 行超过 512 行时得到
+`InternalError`，而只有 recall 准入的调用方仍会收到 knowledge 槽为空的 pack；分页目前不能组合进
+该 workflow（记录为 `I-000314`）。
 
 ## 服务对端
 

@@ -6983,6 +6983,96 @@ async fn workflow_absorb_settles_and_replays_after_reopen() {
 }
 
 #[tokio::test]
+async fn workflow_absorb_replays_the_capture_receipt_of_the_identical_body() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    // A member only the wire body carries: the typed request drops `structured: null`, so the
+    // receipt identity must come from the rendered body both paths share.
+    let text = "the gate is shut at dusk";
+    let content = json!({ "text": text, "structured": null });
+    let extensions = json!({
+        "mindcore": {
+            "source_id": "docs/cap-wf-body",
+            "quote_span": { "start": 0, "end": text.len() },
+        }
+    });
+    let capture = Capture {
+        subject: SUBJECT,
+        context: None,
+        content: &content,
+        occurred_at: None,
+        kind_hint: None,
+        idempotency_key: "cap-wf-body",
+        extensions: Some(&extensions),
+    };
+
+    let committed = ok(handle.capture(&capture).await);
+    let candidate_id = value_of(&committed)["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("a captured candidate")
+        .to_owned();
+
+    let outcomes = ok(handle.absorb(&capture).await);
+    assert_eq!(
+        outcomes,
+        vec![AbsorbCandidateOutcome::Pending {
+            candidate_id: candidate_id.clone()
+        }],
+        "absorb replays the capture receipt of the identical body"
+    );
+    let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
+        .fetch_one(&store.pool())
+        .await
+        .expect("count candidate rows");
+    assert_eq!(candidates, 1, "the replay captured nothing new");
+}
+
+#[tokio::test]
+async fn workflow_absorb_conflicts_a_distinct_body_under_the_same_key() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let text = "the gate is shut";
+    let captured_content = json!({ "text": text, "structured": null });
+    let omitted_content = json!({ "text": text });
+    let extensions = json!({
+        "mindcore": {
+            "source_id": "docs/cap-wf-body-conflict",
+            "quote_span": { "start": 0, "end": text.len() },
+        }
+    });
+    let captured_body = Capture {
+        subject: SUBJECT,
+        context: None,
+        content: &captured_content,
+        occurred_at: None,
+        kind_hint: None,
+        idempotency_key: "cap-wf-body-conflict",
+        extensions: Some(&extensions),
+    };
+    let omitted_body = Capture {
+        content: &omitted_content,
+        ..captured_body
+    };
+
+    ok(handle.capture(&captured_body).await);
+    let refusal = reject_of(handle.absorb(&omitted_body).await);
+
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::IdempotencyConflict,
+        "a body that differs only by the dropped nullable member is not the captured one: {refusal:?}"
+    );
+}
+
+#[tokio::test]
 async fn workflow_absorb_refuses_a_cited_page_that_moved_during_reasoning() {
     let (dir, store) = fixture().await;
     let owner = CallerId::new(OWNER);

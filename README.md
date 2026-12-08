@@ -283,9 +283,10 @@ lifecycle, adoption, document search, `recall_context`, `absorb` (settle, pendin
 revalidation), `deliberate`, and the existing
 capture/review/recall/cognition_read/knowledge get/put/list surface — and then proves exact-once
 pagination over 513+ live knowledge rows. `recall_context` reads knowledge through the bounded
-512-row list, so the journey runs it before the 513-row phase: a Mind with more than 512 live
-knowledge rows answers `InternalError`, and pagination does not compose into the workflow yet
-(tracked as `I-000314`).
+512-row list, so the journey runs it before the 513-row phase: a caller admitted to read Knowledge
+gets `InternalError` once the Mind holds more than 512 live knowledge rows, a recall-only caller
+instead gets the pack with an empty knowledge slot, and pagination does not compose into the
+workflow yet (tracked as `I-000314`).
 
 ## Serving a peer
 

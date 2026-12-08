@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mindcore_runtime::{
-    CognitionRecord, CognitiveTaskKind, ContextPack, DomainLens, LensOutput, MindProviders,
-    ProposalDraft, Reasoner, Recommendation, RetainedRecord, SpiError, StructuredReasonRequest,
+    CognitiveTaskKind, DomainLens, LensOutput, MindProviders, ProposalDraft, Reasoner,
+    Recommendation, SpiError, StructuredReasonRequest,
 };
 use serde_json::{json, Value};
 
@@ -79,71 +79,12 @@ impl Reasoner for UpperReasoner {
 
 #[test]
 fn a_runtime_only_consumer_implements_the_provider_surface() {
-    let lens: Arc<dyn DomainLens> = Arc::new(StanceLens);
-    let providers = MindProviders {
+    // Compile proof only: the impls above are what an external host writes against
+    // `mindcore-runtime` alone. The whole-MVP journey calls these providers through the facade,
+    // so no mock behavior is asserted here.
+    let _ = MindProviders {
         reasoner: Some(Arc::new(UpperReasoner)),
-        lens: Some(Arc::clone(&lens)),
+        lens: Some(Arc::new(StanceLens)),
         ..MindProviders::default()
     };
-    assert!(providers.lens.is_some() && providers.reasoner.is_some());
-
-    let absorb = lens.describe(CognitiveTaskKind::Absorb);
-    let rerank = lens.describe(CognitiveTaskKind::Rerank);
-    assert_ne!(
-        absorb.salience_criteria, rerank.salience_criteria,
-        "a shared reasoner tells absorb from rerank by kind"
-    );
-    assert_eq!(
-        lens.describe(CognitiveTaskKind::Deliberate).redlines,
-        REDLINES
-    );
-
-    assert!(lens
-        .validate_proposal(
-            &ProposalDraft::Absorb {
-                action: "promote",
-                target_record_id: None,
-                rationale: None,
-                cited_ids: &["record-admitted"],
-            },
-            &["record-admitted"]
-        )
-        .is_ok());
-    assert!(lens
-        .validate_proposal(
-            &ProposalDraft::Absorb {
-                action: "promote",
-                target_record_id: None,
-                rationale: None,
-                cited_ids: &["record-elsewhere"],
-            },
-            &["record-admitted"]
-        )
-        .is_err());
-}
-
-#[test]
-fn the_pack_and_proposal_record_types_are_named_from_the_runtime() {
-    // The signatures alone are not enough: a consumer matches the record vocabulary a pack
-    // and a proposal expose, so those types are part of the public surface too.
-    fn count_live(pack: &ContextPack) -> usize {
-        pack.records
-            .iter()
-            .filter(|record| match record {
-                RetainedRecord::LiveRecord(_) => true,
-                RetainedRecord::TombstonedRecord(_) => false,
-            })
-            .count()
-    }
-    fn carries_record(record: Option<&CognitionRecord>) -> bool {
-        record.is_some()
-    }
-
-    let empty = ContextPack {
-        records: Vec::new(),
-        knowledge: Vec::new(),
-        tokens_used: 0,
-    };
-    assert_eq!(count_live(&empty), 0);
-    assert!(!carries_record(None));
 }

@@ -169,8 +169,8 @@ fn retryable_internal<T>(message: impl Into<String>) -> SpokeResult<T> {
 /// Decode a rendered wire body through the adapter's own `wire::decode`: a body the caller's
 /// JSON cannot satisfy is the adapter's terminal invalid-input refusal, never the retryable
 /// internal failure it used to be, and both paths answer the same request identically.
-fn decode_request<T: serde::de::DeserializeOwned>(body: Value, what: &str) -> SpokeResult<T> {
-    mindcore_spoke::decode_request::<T>(&body, what)
+fn decode_request<T: serde::de::DeserializeOwned>(body: &Value, what: &str) -> SpokeResult<T> {
+    mindcore_spoke::decode_request::<T>(body, what)
 }
 
 /// A failure after the staging commit: rows may be durable, so the outcome is unknown and
@@ -501,7 +501,9 @@ impl Mind {
 
     /// The wire body of one capture with this Mind's id as `space_id`: `capture` sends it to the
     /// adapter and `absorb` to the workflow engine, so subject, placement, idempotency and
-    /// source-anchor shape cannot drift between the two paths.
+    /// source-anchor shape cannot drift between the two paths. Both hand over this exact body:
+    /// the receipt key is digested over it, so members only the wire body can carry — a
+    /// `content.structured: null` the typed request drops — still distinguish two bodies.
     fn capture_request(&self, capture: &Capture<'_>) -> Value {
         let mut request = json!({
             "space_id": self.row.id.as_str(),
@@ -627,16 +629,18 @@ impl Mind {
 
     /// Pack a context pack for this Mind: `SpiMindWorkflows::recall_context` over the same
     /// `MemoryRecallRequest` `recall` sends, with the Mind's id as `space_id`, the handle's
-    /// caller as principal and the host's providers. Without an embedder or reasoner the
-    /// workflow's existing lexical path stands; provider work runs outside any transaction and
-    /// the release revalidates the snapshot.
+    /// caller as principal and the host's providers. Ranking follows what the host bound:
+    /// without an embedder the workflow's lexical path ranks the page; an embedder alone
+    /// vector-ranks it without the reasoner's permutation; both rerank. Provider work runs
+    /// outside any transaction and the release revalidates the page and knowledge set it
+    /// planned over.
     pub async fn recall_context(
         &self,
         recall: &Recall<'_>,
         max_tokens: NonZeroUsize,
     ) -> SpokeResult<ContextPack> {
         let request: MemoryRecallRequest =
-            match decode_request(self.recall_request(recall), "memory.recall request") {
+            match decode_request(&self.recall_request(recall), "memory.recall request") {
                 SpokeResult::Ok(request) => request,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
@@ -657,25 +661,33 @@ impl Mind {
     }
 
     /// Decide and settle one capture through this Mind: `SpiMindWorkflows::absorb` over the same
-    /// `MemoryCaptureRequest` `capture` sends. Without a reasoner every fresh candidate stays
-    /// pending and its durable decision marker records that outcome; a replay reports it again.
-    /// The engine owns replay, pending, deadline and revalidation; the handle only binds.
+    /// body `capture` sends, handed over rendered so the two paths share one receipt: a `capture`
+    /// then an `absorb` of the same `Capture` replay each other, and a changed body under the
+    /// same key conflicts. Without a reasoner every fresh candidate stays pending and its durable
+    /// decision marker records that outcome; a replay reports it again.
+    ///
+    /// The engine owns replay, pending and revalidation: it starts from the committed capture
+    /// receipt and rechecks the revisions a decision cites plus the settlement's own admission
+    /// and CAS, so a change outside those citations does not refuse it. Capture commits before
+    /// any provider or policy await, so `absorb` promises no engine deadline: a stalled provider
+    /// leaves the durable capture to replay rather than bounding the call.
     pub async fn absorb(&self, capture: &Capture<'_>) -> SpokeResult<Vec<AbsorbCandidateOutcome>> {
-        let request: MemoryCaptureRequest =
-            match decode_request(self.capture_request(capture), "memory.capture request") {
-                SpokeResult::Ok(request) => request,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
+        let body = self.capture_request(capture);
+        let request: MemoryCaptureRequest = match decode_request(&body, "memory.capture request") {
+            SpokeResult::Ok(request) => request,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let workflows = SpiMindWorkflows::new(self.workflow_binding());
         let caps = self.providers.capabilities();
-        match MindWorkflows::absorb(
-            &workflows,
-            &principal(&self.caller),
-            &request,
-            self.providers.lens.as_deref(),
-            &caps,
-        )
-        .await
+        match workflows
+            .absorb_with_body(
+                &principal(&self.caller),
+                &body,
+                &request,
+                self.providers.lens.as_deref(),
+                &caps,
+            )
+            .await
         {
             Ok(outcomes) => SpokeResult::Ok(outcomes),
             Err(error) => SpokeResult::Reject(workflow_reject(error)),

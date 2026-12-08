@@ -992,15 +992,29 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
             blake3::hash(bytes.as_bytes()).to_hex().to_string(),
             "the reopened document digest is BLAKE3 over its exact bytes"
         );
-        assert_eq!(
-            refused(handle.read_document(&document.entry_id, 2).await),
-            SpokeRejectCode::NotFound,
-            "a resume writes no later document version"
-        );
         reopened_bytes.insert(document.entry_id.clone(), bytes);
     }
     let resumed = ok(handle.resume_ingest("run-mvp").await);
     assert_eq!(resumed.state, "completed", "{resumed:?}");
+    for admitted in &imported.documents {
+        assert_eq!(
+            refused(
+                handle
+                    .read_document(&admitted.entry_id, admitted.version + 1)
+                    .await
+            ),
+            SpokeRejectCode::NotFound,
+            "the successful resume publishes no later document version"
+        );
+        assert_eq!(
+            ok(handle
+                .read_document(&admitted.entry_id, admitted.version)
+                .await)
+            .bytes,
+            reopened_bytes[&admitted.entry_id],
+            "resume keeps the receipt-pinned version byte-identical"
+        );
+    }
     assert_eq!(
         extractor_calls.load(Ordering::SeqCst),
         4,
@@ -1119,6 +1133,17 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
     assert_eq!(settled, resumed);
     assert_eq!(extractor_calls.load(Ordering::SeqCst), 4);
     assert_eq!(resume_reviewer_calls.load(Ordering::SeqCst), 1);
+    for admitted in &imported.documents {
+        assert_eq!(
+            refused(
+                handle
+                    .read_document(&admitted.entry_id, admitted.version + 1)
+                    .await
+            ),
+            SpokeRejectCode::NotFound,
+            "the completed replay publishes no later document version"
+        );
+    }
 
     // Row 5 — candidate get/list and dismissal preserve revision and replay.
     let lamp = "the lamp was lit at dusk";
@@ -1501,7 +1526,9 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
         other => panic!("the injected reasoner settles the candidate: {other:?}"),
     };
     assert_eq!(absorb_calls.load(Ordering::SeqCst), 1);
-    let replay_handle = ok(Mind::open(&host.store, &owner, &host.mind_id()).await);
+    // A fresh handle with the counting reasoner configured: a replay that called it would show.
+    let replay_handle = ok(Mind::open(&host.store, &owner, &host.mind_id()).await)
+        .with_providers(workflow_providers(Arc::clone(&workflow), true));
     let replay = ok(absorb(
         &replay_handle,
         LIFE_SUBJECT,
@@ -1674,9 +1701,16 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
                 assert_ne!(cursor.as_deref(), Some(next.as_str()));
                 cursor = Some(next);
             }
-            None => break,
+            None => {
+                cursor = None;
+                break;
+            }
         }
     }
+    assert!(
+        cursor.is_none(),
+        "the final data page returns no next_cursor"
+    );
     let mut expected: Vec<String> = (0..ROWS).map(|index| format!("ke_{index:04}")).collect();
     expected.push("ke_fact".to_owned());
     expected.push(SHARED_ENTRY.to_owned());
