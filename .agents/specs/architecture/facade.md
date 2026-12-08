@@ -85,11 +85,15 @@ destination are the host's and the Mind's, never request-selected.
 `capture`: each renders the same request the adapter call renders, so the two entry points cannot
 disagree about subject, placement, budget, idempotency or source anchors, and each runs on the
 workflow's own transactions instead of a facade one. They read the capabilities `with_providers`
-bound and never a runtime default: an absent embedder ranks lexically and an absent reasoner leaves
-`absorb`'s fresh candidates pending with a durable decision marker, so only `deliberate` refuses a
-missing provider. The served surface advertises the same two workflows as
-`tools.mindcore.recall_context` and `tools.mindcore.absorb` under the same rule, and supplies no
-provider either.
+bound and never a runtime default: among `recall_context`, `absorb` and `deliberate`, an absent
+embedder makes `recall_context` rank lexically, an absent reasoner leaves `absorb`'s fresh
+candidates pending with a durable decision marker, and only `deliberate` refuses a missing provider.
+A production ingest run with work left is the separate provider-dependent path: it refuses without
+the `with_ingest_providers` collaborators. The served surface advertises the same two workflows as
+`tools.mindcore.recall_context` and `tools.mindcore.absorb` under the same rule. Neither the runtime
+nor the daemon supplies a provider default, and the reference daemon sets
+`MindProviders::default()`; a host that assembles its own surface may set `ServeFaces.providers`, so
+only that reference daemon defaults them absent.
 
 The fleet of lifecycle methods is one shape: each takes the existing SPOKE request DTO, refuses
 `InvalidInput` when its `space_id` names another Mind before a transaction opens, writes the opened
