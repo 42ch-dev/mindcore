@@ -29,6 +29,18 @@ fn migrate_error(error: Error) -> MigrateError {
     }
 }
 
+/// Every version the embedded set carries, in application order. The base-upgrade tests assert the
+/// whole applied set, so appending a migration updates them without a literal list that drifts.
+fn embedded_versions(embedded: &sqlx::migrate::Migrator) -> Vec<i64> {
+    let mut versions: Vec<i64> = embedded
+        .migrations
+        .iter()
+        .map(|migration| migration.version)
+        .collect();
+    versions.sort_unstable();
+    versions
+}
+
 #[tokio::test]
 async fn embedded_set_reopens() {
     let temp = tempfile::tempdir().expect("private temporary root");
@@ -324,6 +336,7 @@ async fn a_database_that_applied_0006_takes_0007_and_0008() {
     // would otherwise define a new "old" database that reopens cleanly.
     let embedded = sqlx::migrate!("./migrations");
     assert_published_bytes(&embedded);
+    let expected = embedded_versions(&embedded);
     let published = sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(
             embedded
@@ -354,9 +367,11 @@ async fn a_database_that_applied_0006_takes_0007_and_0008() {
             .fetch_all(&store.pool())
             .await
             .expect("read the applied versions after the open");
+    // The ingest journal appended migrations 22–24 after the 0006 base. A reopened store applies
+    // the whole embedded set, so assert against the embedded versions instead of a literal list
+    // that has to be edited every time a migration is appended (this one drifted from 21 to 24).
     assert_eq!(
-        applied,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+        applied, expected,
         "everything appended after the base applied"
     );
     // The table 0007 adds exists and starts empty.
@@ -382,6 +397,7 @@ async fn a_database_that_applied_0007_takes_0008() {
 
     let embedded = sqlx::migrate!("./migrations");
     assert_published_bytes(&embedded);
+    let expected = embedded_versions(&embedded);
     let published = sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(
             embedded
@@ -442,9 +458,10 @@ async fn a_database_that_applied_0007_takes_0008() {
             .fetch_all(&store.pool())
             .await
             .expect("read the applied versions after the open");
+    // Same rule as the 0006 base: the 0007 store applies the whole embedded set, including the
+    // ingest migrations 22–24 appended later, so compare with the embedded versions.
     assert_eq!(
-        applied,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+        applied, expected,
         "everything appended after the base applied"
     );
 
