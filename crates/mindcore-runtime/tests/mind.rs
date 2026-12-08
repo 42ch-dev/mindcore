@@ -8,7 +8,7 @@ use mindcore_base::ids::SubjectId;
 use mindcore_base::ids::{mint, MindId, SpaceId};
 use mindcore_base::ir::MemoryRepository;
 use mindcore_base::ir::{MemoryGrantRow, MemoryJournalRow};
-use mindcore_base::knowledge::SOURCE_ANCHOR_REQUIRED;
+use mindcore_base::knowledge::{KnowledgeScope, SOURCE_ANCHOR_REQUIRED};
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
@@ -5630,4 +5630,988 @@ async fn a_freeze_is_refused_by_the_next_mutation_without_reopening_the_handle()
         "an open handle resumes after the unfreeze"
     );
     assert_eq!(created_record["result"]["revision"], 1);
+}
+
+// ---- Adoption and document write through the facade ----
+
+const TENANT: &str = "acme";
+const SHARED_SCOPE: &str = "spc_shared";
+const SOURCE_COLLECTION: &str = "shared";
+
+/// One activated tenant, the owner's Mind, an authenticated handle over it and the shared source
+/// the adoption route names. The handle carries the route and a journal publisher, so every entry
+/// point below runs on its production composition.
+struct KnowledgeFixture {
+    _dir: TempDir,
+    store: MindStore,
+    repos: Arc<mindcore_spoke::entry::TenantRepos>,
+    principal: mindcore_runtime::Principal,
+    mind: String,
+}
+
+async fn knowledge_fixture() -> KnowledgeFixture {
+    knowledge_fixture_activated(true).await
+}
+
+/// The same fixture with the tenant's document gate left unseeded: a test that publishes a
+/// document into the store itself writes its own disclosure row, which the activated tenant's
+/// reserved-prefix rule does not admit.
+async fn knowledge_unseeded_fixture() -> KnowledgeFixture {
+    knowledge_fixture_activated(false).await
+}
+
+async fn knowledge_fixture_activated(activated: bool) -> KnowledgeFixture {
+    let dir = TempDir::new().expect("temporary root");
+    let authorities = Arc::new(ok(mindcore_runtime::TenantAuthorities::open(
+        dir.path().join("authority"),
+    )
+    .await));
+    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
+        &authorities,
+    )));
+    let authority = ok(authorities.for_tenant(TENANT).await);
+    if activated {
+        ok(mindcore_spoke::entry::activation::activate(&authority.pool).await);
+    }
+    ok(repos.for_tenant(TENANT).await);
+    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+        .await
+        .expect("the tenant's authority store");
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let principal: mindcore_runtime::Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {"mindcore": {"tenant": TENANT}},
+    }))
+    .expect("the host principal");
+    // The one shared source row every adoption below copies, on the collection the route names.
+    ok(store
+        .knowledge(KnowledgeScope::new(SOURCE_COLLECTION))
+        .write_carrier_entry(entry("ke_shared", "shared row"), None)
+        .await);
+    KnowledgeFixture {
+        _dir: dir,
+        store,
+        repos,
+        principal,
+        mind: created.id.as_str().to_owned(),
+    }
+}
+
+impl KnowledgeFixture {
+    fn route(&self) -> mindcore_runtime::AdoptionRoute {
+        mindcore_runtime::AdoptionRoute {
+            scope_id: SHARED_SCOPE.to_owned(),
+            source: KnowledgeScope::new(SOURCE_COLLECTION),
+        }
+    }
+
+    async fn handle(&self) -> Mind {
+        ok(
+            Mind::open_authenticated(&self.store, self.principal.clone(), &self.mind, &self.repos)
+                .await,
+        )
+        .with_adoption_route(self.route())
+        .with_journal_publisher(journal_dir(self._dir.path().join("journal")))
+    }
+}
+
+fn adopt_request(
+    source_entry_id: &str,
+    source_revision: u64,
+) -> mindcore_runtime::KnowledgeAdoptRequest {
+    serde_json::from_value(json!({
+        "source_scope_id": SHARED_SCOPE,
+        "source_entry_id": source_entry_id,
+        "source_revision": source_revision,
+        "destination_scope_id": "PLACEHOLDER",
+        "idempotency_key": format!("{source_entry_id}-{source_revision}"),
+    }))
+    .expect("the adoption request")
+}
+
+fn source(entry_id: &str, bytes: &str) -> mindcore_runtime::ingest::SourceDocument {
+    mindcore_runtime::ingest::SourceDocument {
+        entry_id: entry_id.to_owned(),
+        bytes: bytes.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn adopt_writes_the_copy_and_keeps_the_anchor_and_receipt() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let mut request = adopt_request("ke_shared", 1);
+    request.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+
+    let adopted = ok(handle.adopt(&request).await);
+    let adopted = value_of(&adopted);
+    assert_eq!(adopted["outcome"], "adopted");
+    assert_eq!(adopted["entry"]["entry_id"], "ke_shared");
+    assert_eq!(
+        adopted["entry"]["adoption_anchor"]["source_scope_id"], SHARED_SCOPE,
+        "the anchor names the configured source, never a request value"
+    );
+    assert_eq!(adopted["entry"]["adoption_anchor"]["source_revision"], 1);
+
+    let stored = ok(handle.knowledge_get("ke_shared", None).await);
+    let stored_anchor =
+        serde_json::to_value(stored.adoption_anchor.expect("the copy keeps its anchor"))
+            .expect("the anchor serializes");
+    assert_eq!(stored_anchor, adopted["entry"]["adoption_anchor"]);
+
+    let repeat = value_of(&ok(handle.adopt(&request).await));
+    assert_eq!(
+        repeat["outcome"], "already_present",
+        "a repeat resolves from the stored anchor, not a second copy"
+    );
+    assert_eq!(repeat["entry"]["revision"], adopted["entry"]["revision"]);
+}
+
+#[tokio::test]
+async fn adopt_refuses_another_source_or_destination_before_any_read() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+
+    let mut foreign_source = adopt_request("ke_shared", 1);
+    foreign_source.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    foreign_source.source_scope_id = "spc_other".parse().expect("a scope id");
+    assert_eq!(
+        reject_code(handle.adopt(&foreign_source).await),
+        SpokeRejectCode::NotAuthorized,
+        "the caller cannot name another source"
+    );
+
+    let mut foreign_destination = adopt_request("ke_shared", 1);
+    foreign_destination.destination_scope_id = "spc_elsewhere".parse().expect("a scope id");
+    assert_eq!(
+        reject_code(handle.adopt(&foreign_destination).await),
+        SpokeRejectCode::NotAuthorized,
+        "the caller cannot name another destination"
+    );
+
+    // A handle with no route is refused before the request is read at all.
+    let unrouted = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    let mut valid = adopt_request("ke_shared", 1);
+    valid.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    assert_eq!(
+        reject_code(unrouted.adopt(&valid).await),
+        SpokeRejectCode::NotAuthorized
+    );
+}
+
+/// Every row of `collection` as `(entry_id, revision)`, so a refused call can be shown to have read
+/// and written nothing.
+async fn collection_rows(store: &MindStore, collection: &str) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT entry_id, revision FROM knowledge_entries WHERE collection = ? ORDER BY entry_id",
+    )
+    .bind(collection)
+    .fetch_all(&store.pool())
+    .await
+    .expect("read the collection")
+}
+
+#[tokio::test]
+async fn a_revoked_knowledge_grant_refuses_before_the_source_revision_is_read() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let destination =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let source_before = collection_rows(&fixture.store, SOURCE_COLLECTION).await;
+    let destination_before = collection_rows(&fixture.store, &destination).await;
+
+    // The owner's one grant covers knowledge_read/write until it is revoked through the handle.
+    let listed = value_of(&ok(handle.list_grants(&grants_list(&fixture.mind)).await));
+    let grant_id = listed["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .find(|grant| grant["principal_id"] == OWNER)
+        .and_then(|grant| grant["grant_id"].as_str())
+        .expect("the owner's grant")
+        .to_owned();
+    let revoked = value_of(&ok(handle
+        .revoke_grant(&grant_revoke(&fixture.mind, &grant_id, 1, "g-revoke"))
+        .await));
+    assert_eq!(revoked["result"]["revoked"], true);
+
+    // A request naming the bound source and destination with no revision is refused exactly as one
+    // with a live revision: the grant is decided before the request is interpreted.
+    let mut zero = adopt_request("ke_shared", 0);
+    zero.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    let mut positive = adopt_request("ke_shared", 1);
+    positive.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    let refused_zero = reject_of(handle.adopt(&zero).await);
+    let refused_positive = reject_of(handle.adopt(&positive).await);
+    assert_eq!(refused_positive.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(
+        refused_zero, refused_positive,
+        "a revoked caller must not read its answer from the revision it sent"
+    );
+    assert!(refused_zero.details.is_none(), "{refused_zero:?}");
+
+    assert_eq!(
+        collection_rows(&fixture.store, SOURCE_COLLECTION).await,
+        source_before,
+        "a refused adoption reads no source row"
+    );
+    assert_eq!(
+        collection_rows(&fixture.store, &destination).await,
+        destination_before,
+        "a refused adoption writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn an_admitted_caller_still_learns_a_zero_source_revision_is_invalid() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let source_before = collection_rows(&fixture.store, SOURCE_COLLECTION).await;
+
+    let mut zero = adopt_request("ke_shared", 0);
+    zero.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    let refused = reject_of(handle.adopt(&zero).await);
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InvalidInput,
+        "an admitted caller's bad revision is still reported as its own input error"
+    );
+    assert!(refused.details.is_none(), "{refused:?}");
+    assert_eq!(
+        collection_rows(&fixture.store, SOURCE_COLLECTION).await,
+        source_before,
+        "an invalid revision reads no source row"
+    );
+}
+
+#[tokio::test]
+async fn adopt_resolves_a_retired_source_to_its_live_terminal() {
+    let fixture = knowledge_fixture().await;
+    ok(fixture
+        .store
+        .knowledge(KnowledgeScope::new(SOURCE_COLLECTION))
+        .write_carrier_entry(entry("ke_terminal", "terminal row"), None)
+        .await);
+    ok(fixture
+        .store
+        .knowledge(KnowledgeScope::new(SOURCE_COLLECTION))
+        .supersede_entry("ke_shared", 1, "ke_terminal")
+        .await);
+    let handle = fixture.handle().await;
+    let mut request = adopt_request("ke_shared", 1);
+    request.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+
+    let adopted = value_of(&ok(handle.adopt(&request).await));
+    assert_eq!(
+        adopted["entry"]["entry_id"], "ke_terminal",
+        "the copy takes the live terminal's id"
+    );
+    assert_eq!(
+        adopted["entry"]["adoption_anchor"]["source_entry_id"],
+        "ke_terminal"
+    );
+}
+
+#[tokio::test]
+async fn write_document_writes_through_the_gate_and_reports_its_receipt() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+
+    let written = ok(handle
+        .write_document(&source("spec.notes", "Hello world\n"), None, "req-1")
+        .await);
+    assert_eq!(written.entry_id, "spec.notes");
+    assert_eq!(written.entry_type, "spec");
+    assert_eq!(written.revision, Some(1), "a create publishes version one");
+    let receipt = written
+        .extensions
+        .get(&spoke_schemas::knowledge_entry::ExtensionKey::try_from("mindcore").expect("key"))
+        .and_then(|namespace| namespace.get("write_receipt"))
+        .expect("the gate answers its receipt");
+    assert_eq!(receipt["request_id"], "req-1");
+    assert_eq!(receipt["state"], "committed");
+
+    let read = ok(handle.read_document("spec.notes", 1).await);
+    assert_eq!(read.bytes, "Hello world\n", "the exact text comes back");
+
+    // The same request id replays the receipt instead of publishing a second version.
+    let replay = ok(handle
+        .write_document(&source("spec.notes", "Hello world\n"), None, "req-1")
+        .await);
+    assert_eq!(replay.revision, Some(1));
+
+    // An update names the live version; a stale base refuses the gate's own conflict.
+    let updated = ok(handle
+        .write_document(&source("spec.notes", "Hello again\n"), Some(1), "req-2")
+        .await);
+    assert_eq!(updated.revision, Some(2));
+    assert_eq!(
+        reject_code(
+            handle
+                .write_document(&source("spec.notes", "stale\n"), Some(1), "req-3")
+                .await
+        ),
+        SpokeRejectCode::RevisionConflict
+    );
+
+    // A create over an occupied id cannot replace it.
+    assert_eq!(
+        reject_code(
+            handle
+                .write_document(&source("spec.notes", "occupied\n"), None, "req-4")
+                .await
+        ),
+        SpokeRejectCode::KnowledgeEntryAlreadyExists
+    );
+
+    // The reserved label travels with the reserved type, and is refused before any tenant opens.
+    let unlabelled = reject_of(
+        handle
+            .write_document(&source("notes", "no label\n"), None, "req-5")
+            .await,
+    );
+    assert_eq!(unlabelled.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        unlabelled
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some("DOCUMENT_LABEL_INVALID")
+    );
+
+    // The document is not a knowledge row: the live row list keeps its own contract.
+    let listed = ok(handle.knowledge_list().await);
+    assert!(
+        listed.iter().all(|entry| entry.entry_id != "spec.notes"),
+        "a document is not a row"
+    );
+}
+
+#[tokio::test]
+async fn write_document_refuses_a_handle_without_the_authenticated_composition() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    assert_eq!(
+        reject_code(
+            handle
+                .write_document(&source("spec.notes", "text\n"), None, "req-1")
+                .await
+        ),
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(
+        reject_code(handle.adopt(&adopt_request("ke_shared", 1)).await),
+        SpokeRejectCode::NotAuthorized
+    );
+}
+
+// ---- Admitted search and keyset pagination through the facade ----
+
+fn limit(value: u32) -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(value).expect("a positive page limit")
+}
+
+/// `rows` live non-document entries in the Mind's own collection, written in one transaction so
+/// the fixture costs one commit rather than one per row.
+async fn seed_mind_rows(fixture: &KnowledgeFixture, rows: u32) -> String {
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let mut tx = fixture.store.pool().begin().await.expect("begin the seed");
+    for index in 0..rows {
+        let mut row = entry(&format!("ke_{index:04}"), "page row");
+        // Every third row is owner-private, half of them owned by another caller: the facade
+        // discloses the caller's own and withholds another caller's, under one viewpoint.
+        if index % 3 == 0 {
+            row.disclosure =
+                Some(serde_json::from_value(json!("owner-private")).expect("a disclosure"));
+            let owner = if index % 2 == 0 {
+                "caller_wren"
+            } else {
+                "caller_else"
+            };
+            row.owner = Some(serde_json::from_value(json!(owner)).expect("an owner"));
+        }
+        ok(mindcore_sqlite::write_entry(&mut tx, &collection, row, None).await);
+    }
+    tx.commit().await.expect("commit the seed");
+    collection
+}
+
+/// S04-AC3 through the public handle: a 513+ row collection is navigated exactly once in
+/// `entry_id` order, while `knowledge_list` keeps its bounded refusal.
+#[tokio::test]
+async fn knowledge_list_page_walks_a_513_row_mind_exactly_once() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 513).await;
+    let handle = fixture.handle().await;
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = ok(handle
+            .knowledge_list_page(limit(200), cursor.as_deref())
+            .await);
+        seen.extend(page.entries.iter().map(|entry| entry.entry_id.clone()));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    // The caller's own owner-private rows (index % 6 == 0) are admitted; another caller's
+    // (index % 6 == 3) stay absent.
+    let mut expected: Vec<String> = (0..513u32)
+        .filter(|index| index % 6 != 3)
+        .map(|index| format!("ke_{index:04}"))
+        .collect();
+    // The fixture's own carrier row is a live non-document row of the collection too.
+    expected.push("ke_carrier".to_owned());
+    assert_eq!(
+        seen, expected,
+        "every admitted row exactly once, in the list's own order"
+    );
+    assert_eq!(
+        seen.len(),
+        429,
+        "the admitted rows of a 513-row collection: 428 own or plain, plus the carrier"
+    );
+    assert!(
+        seen.iter().any(|entry_id| entry_id == "ke_0000"),
+        "the caller's own owner-private row is paged"
+    );
+    assert!(
+        !seen.iter().any(|entry_id| entry_id == "ke_0003"),
+        "a foreign owner-private row is withheld from the page"
+    );
+    // The bounded list refuses on its capacity, not on a storage fault hiding behind the same
+    // code: the detail names the collection over the bound.
+    let capacity = match handle.knowledge_list().await {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("the bounded list keeps its refusal"),
+    };
+    assert_eq!(capacity.code, SpokeRejectCode::InternalError);
+    assert_eq!(
+        capacity
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some("COLLECTION_OVER_CAPACITY"),
+        "the bounded list refuses on capacity, not on a storage fault"
+    );
+}
+
+/// I-000309 through the public handle: `knowledge_list` and `knowledge_list_page` enumerate the
+/// same admitted set. A foreign `owner-private` row is absent from both; the bounded list keeps its
+/// own 512-row contract.
+#[tokio::test]
+async fn knowledge_list_and_page_agree_on_the_admitted_set() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 6).await;
+    let handle = fixture.handle().await;
+
+    let listed: Vec<String> = ok(handle.knowledge_list().await)
+        .into_iter()
+        .map(|entry| entry.entry_id)
+        .collect();
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = ok(handle
+            .knowledge_list_page(limit(2), cursor.as_deref())
+            .await);
+        seen.extend(page.entries.iter().map(|entry| entry.entry_id.clone()));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen, listed, "the page carries exactly the list's rows");
+    assert_eq!(
+        listed,
+        ["ke_0000", "ke_0001", "ke_0002", "ke_0004", "ke_0005", "ke_carrier"],
+        "the caller's own owner-private row (ke_0000) is disclosed; another caller's (ke_0003) stays absent"
+    );
+}
+
+/// S04-AC4 through the public handle: another Mind's page and a moved snapshot both refuse the
+/// cursor, and a limit past the bound is the caller's own input error.
+#[tokio::test]
+async fn knowledge_list_page_refuses_a_foreign_or_stale_cursor() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 6).await;
+    let handle = fixture.handle().await;
+    let first = ok(handle.knowledge_list_page(limit(2), None).await);
+    let cursor = first.next_cursor.clone().expect("the read continues");
+
+    // The owner's second Mind: another space and another collection.
+    let second = ok(minds::create(&fixture.store, &request(OWNER)).await);
+    let elsewhere = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        second.id.as_str(),
+        &fixture.repos,
+    )
+    .await);
+    assert_eq!(
+        reject_code(elsewhere.knowledge_list_page(limit(2), Some(&cursor)).await),
+        SpokeRejectCode::CursorInvalid,
+        "a cursor is bound to the Mind that minted it"
+    );
+
+    assert_eq!(
+        reject_code(handle.knowledge_list_page(limit(513), None).await),
+        SpokeRejectCode::InvalidInput,
+        "a page is at most 512 rows"
+    );
+
+    // One row arrives between the pages.
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let mut tx = fixture
+        .store
+        .pool()
+        .begin()
+        .await
+        .expect("begin the insert");
+    ok(mindcore_sqlite::write_entry(
+        &mut tx,
+        &collection,
+        entry("ke_late", "a row that arrives between pages"),
+        None,
+    )
+    .await);
+    tx.commit().await.expect("commit the insert");
+    assert_eq!(
+        reject_code(handle.knowledge_list_page(limit(2), Some(&cursor)).await),
+        SpokeRejectCode::CursorInvalid,
+        "a changed snapshot refuses the cursor instead of restarting or skipping"
+    );
+}
+
+/// S04-AC2: search ranks only the documents this caller is admitted to, and a document written
+/// through the facade is searchable by its own text — English words and a CJK run alike. The
+/// admitted set is the live one every other read uses: withholding the document's disclosure
+/// record drops it from the answer, and a revoked grant refuses the read outright.
+#[tokio::test]
+async fn search_ranks_the_document_the_facade_wrote_and_refuses_a_revoked_grant() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 2).await;
+    let handle = fixture.handle().await;
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+
+    ok(handle
+        .write_document(
+            &source(
+                "spec.notes",
+                "Silver birch bark under snow\n银桦树的树皮在雪下\n",
+            ),
+            None,
+            "req-1",
+        )
+        .await);
+
+    // The projection's token rule splits on non-alphanumeric characters, so a CJK run is one
+    // token: the query names the run the prose carries.
+    for (label, query) in [
+        ("an English word", "birch"),
+        ("a CJK run", "银桦树的树皮在雪下"),
+    ] {
+        let hits = ok(handle.search(query, 10).await);
+        assert!(
+            hits.iter()
+                .any(|hit| hit.handle.document.entry_id == "spec.notes"
+                    && hit.handle.document.collection == collection),
+            "{label} ranks the written document: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .all(|hit| hit.handle.document.collection == collection),
+            "search never answers outside the Mind's registered collection"
+        );
+    }
+
+    assert_eq!(
+        reject_code(handle.search("birch", 0).await),
+        SpokeRejectCode::InvalidInput,
+        "a search needs a positive limit"
+    );
+
+    // Withholding the document's disclosure record takes it out of the admitted set: the same
+    // search answers nothing rather than an error or a stale hit.
+    sqlx::query(
+        "UPDATE knowledge_entries SET revoked_at = '2026-01-01T00:00:00Z' \
+         WHERE collection = ? AND entry_id = 'spec.notes'",
+    )
+    .bind(&collection)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("withhold the document");
+    assert!(
+        ok(handle.search("birch", 10).await).is_empty(),
+        "a withheld document is not admitted"
+    );
+
+    // Revoke the owner's one grant and re-read both knowledge paths.
+    let listed = value_of(&ok(handle.list_grants(&grants_list(&fixture.mind)).await));
+    let grant_id = listed["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .find(|grant| grant["principal_id"] == OWNER)
+        .and_then(|grant| grant["grant_id"].as_str())
+        .expect("the owner's grant")
+        .to_owned();
+    ok(handle
+        .revoke_grant(&grant_revoke(&fixture.mind, &grant_id, 1, "g-revoke"))
+        .await);
+
+    let refused = reject_of(handle.search("birch", 10).await);
+    assert_eq!(refused.code, SpokeRejectCode::NotAuthorized);
+    assert!(refused.details.is_none(), "{refused:?}");
+    assert_eq!(
+        reject_code(handle.knowledge_list_page(limit(2), None).await),
+        SpokeRejectCode::NotAuthorized
+    );
+}
+
+/// The bytes the facade wrote come back byte for byte, whatever they hold: CRLF, a lone CR,
+/// trailing whitespace, front matter and heading look-alikes, a fence and inline HTML all travel
+/// inside the envelope's base64 copy and never reach the document's own grammar.
+#[tokio::test]
+async fn a_written_document_reads_back_its_exact_bytes() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let text = "---\ncanonical_path: docs/spec.evil\nkind: source\n---\n\n# injected\n\n\
+                ## rule {#rule kind=policy}\n\n~~~\nnot a fence\n~~~\n\n\
+                <script>alert(1)</script>\n银桦树的树皮\r\nlone\rreturn  \n	tab\t\n";
+
+    let written = ok(handle
+        .write_document(&source("spec.notes", text), None, "req-1")
+        .await);
+    assert_eq!(written.revision, Some(1));
+    let read = ok(handle.read_document("spec.notes", 1).await);
+    assert_eq!(read.bytes, text, "the exact bytes come back");
+    // And the same document is searchable, while a look-alike heading never becomes structure.
+    for (label, query) in [
+        ("an escaped heading word", "injected"),
+        ("a CJK run", "银桦树的树皮"),
+    ] {
+        assert!(
+            !ok(handle.search(query, 10).await).is_empty(),
+            "{label} is searchable: {query}"
+        );
+    }
+}
+
+/// Markdown that only becomes structure under indentation or a blockquote is still prose: the
+/// document writes, reads back byte for byte, and every construct's words rank. An indented,
+/// blockquoted or setext heading would otherwise make the compiler refuse the envelope.
+#[tokio::test]
+async fn a_written_document_with_container_headings_stays_prose() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let text = "  ## Notes\n   ### Deep\n> ## Quote\n>>   ### Nested\n  > ## Indented\n\
+                >\t## Tabbed\nSetext title\n============\n---\n~~~\nfenced text\n~~~\n\
+                ```\ncode text\n```\nplain ## inline\n";
+
+    let written = ok(handle
+        .write_document(&source("spec.notes", text), None, "req-1")
+        .await);
+    assert_eq!(written.revision, Some(1));
+    let read = ok(handle.read_document("spec.notes", 1).await);
+    assert_eq!(read.bytes, text, "the exact bytes come back");
+
+    for word in [
+        "notes", "deep", "quote", "nested", "indented", "tabbed", "setext", "fenced", "code",
+        "inline",
+    ] {
+        assert!(
+            ok(handle.search(word, 10).await)
+                .iter()
+                .any(|hit| hit.handle.document.entry_id == "spec.notes"),
+            "{word} is searchable prose"
+        );
+    }
+}
+
+/// A heading that only becomes one inside a list item — ordered, unordered, nested, blockquoted,
+/// task-list or an indented continuation — is still prose: the document writes, reads back byte
+/// for byte, and every construct's words rank, English and CJK alike.
+#[tokio::test]
+async fn a_written_document_with_list_container_headings_stays_prose() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let text = "123. ## Ordered child\n- ## Bullet child\n1. > ## Nested child\n\
+                - [ ] ## Task child\n- item\n    ## Continued child\n- ## 桦树标题\n";
+
+    let written = ok(handle
+        .write_document(&source("spec.lists", text), None, "req-1")
+        .await);
+    assert_eq!(written.revision, Some(1));
+    let read = ok(handle.read_document("spec.lists", 1).await);
+    assert_eq!(read.bytes, text, "the exact bytes come back");
+
+    for word in [
+        "ordered",
+        "bullet",
+        "nested",
+        "task",
+        "continued",
+        "桦树标题",
+    ] {
+        assert!(
+            ok(handle.search(word, 10).await)
+                .iter()
+                .any(|hit| hit.handle.document.entry_id == "spec.lists"),
+            "{word} is searchable prose"
+        );
+    }
+}
+
+/// A document written through the public handle is still ranked after the Mind is reopened from
+/// disk: the tenant authorities, repository cache, store and handle are rebuilt from the same
+/// root, so the answer is persisted projection state rather than this process's memory.
+#[tokio::test]
+async fn a_written_document_is_still_searchable_after_the_mind_reopens() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    ok(handle
+        .write_document(
+            &source(
+                "spec.notes",
+                "Silver birch bark under snow\n银桦树的树皮在雪下\n",
+            ),
+            None,
+            "req-1",
+        )
+        .await);
+    assert!(
+        !ok(handle.search("birch", 10).await).is_empty(),
+        "the writer ranks its own document"
+    );
+    drop(handle);
+
+    let authorities = Arc::new(ok(mindcore_runtime::TenantAuthorities::open(
+        fixture._dir.path().join("authority"),
+    )
+    .await));
+    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
+        &authorities,
+    )));
+    let tenant = ok(authorities.for_tenant(TENANT).await);
+    ok(repos.for_tenant(TENANT).await);
+    let store = MindStore::open(&mindcore_runtime::authority_database(&tenant))
+        .await
+        .expect("the authority store reopens");
+    let reopened =
+        ok(
+            Mind::open_authenticated(&store, fixture.principal.clone(), &fixture.mind, &repos)
+                .await,
+        );
+
+    for query in ["birch", "银桦树的树皮在雪下"] {
+        assert!(
+            ok(reopened.search(query, 10).await)
+                .iter()
+                .any(|hit| hit.handle.document.entry_id == "spec.notes"),
+            "the reopened Mind still ranks the document: {query}"
+        );
+    }
+}
+
+/// S04-AC4 through the public handle: a grant's revision moves while the grant stays valid, so a
+/// fresh request is still admitted but the cursor minted before the move is refused — the cursor
+/// binds the authority state it was issued under, not only the authorization outcome.
+#[tokio::test]
+async fn knowledge_list_page_refuses_a_cursor_after_the_grant_revision_moved() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 6).await;
+    let handle = fixture.handle().await;
+    let first = ok(handle.knowledge_list_page(limit(2), None).await);
+    let cursor = first.next_cursor.clone().expect("the read continues");
+
+    let moved = sqlx::query(
+        "UPDATE memory_grants SET revision = revision + 1 \
+         WHERE space_id = ? AND principal_id = ?",
+    )
+    .bind(&fixture.mind)
+    .bind(OWNER)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("move the grant revision");
+    assert_eq!(moved.rows_affected(), 1, "the owner's live grant moved");
+
+    let fresh = ok(handle.knowledge_list_page(limit(2), None).await);
+    assert_eq!(fresh.entries.len(), 2, "a valid grant still pages");
+    assert_eq!(
+        reject_code(handle.knowledge_list_page(limit(2), Some(&cursor)).await),
+        SpokeRejectCode::CursorInvalid,
+        "a moved grant revision refuses the cursor while the grant stays valid"
+    );
+}
+
+/// I-000310: with two live covering grants, expiring one leaves a fresh page admitted through the
+/// survivor while the cursor minted under the former live set is refused. The expiry is written
+/// into the past — no sleep, no revision bump — so only liveness moves the bound selection.
+#[tokio::test]
+async fn knowledge_list_page_refuses_a_cursor_after_a_covering_grant_expires() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 6).await;
+    let handle = fixture.handle().await;
+
+    let second = "grant_second_read";
+    sqlx::query(
+        "INSERT INTO memory_grants (grant_id, space_id, subject_id, principal_id, \
+         capabilities_json, context_ids_json, shared_access, expires_at, revoked_at, revision, \
+         created_at) VALUES (?, ?, NULL, ?, ?, '[]', 0, ?, NULL, 1, ?)",
+    )
+    .bind(second)
+    .bind(&fixture.mind)
+    .bind(OWNER)
+    .bind(json!(["knowledge_read"]).to_string())
+    .bind("2100-01-01T00:00:00.000Z")
+    .bind("2026-12-03T00:00:00.000Z")
+    .execute(&fixture.store.pool())
+    .await
+    .expect("the second covering grant");
+
+    let first = ok(handle.knowledge_list_page(limit(2), None).await);
+    let cursor = first.next_cursor.clone().expect("the read continues");
+
+    // Expiry by passage of time: the row and its revision stay exactly as they were.
+    sqlx::query("UPDATE memory_grants SET expires_at = '2020-01-01T00:00:00Z' WHERE grant_id = ?")
+        .bind(second)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("the second grant expires");
+
+    let fresh = ok(handle.knowledge_list_page(limit(2), None).await);
+    assert_eq!(
+        fresh.entries.len(),
+        2,
+        "the surviving covering grant still admits a fresh page"
+    );
+    assert_eq!(
+        reject_code(handle.knowledge_list_page(limit(2), Some(&cursor)).await),
+        SpokeRejectCode::CursorInvalid,
+        "an expired covering grant moves the bound selection"
+    );
+}
+
+/// A version-1 envelope stored by an earlier build still reads back through the same facade: the
+/// reader accepts both formats and the base64 copy stays the only authority for bytes.
+#[tokio::test]
+async fn a_version_one_envelope_still_reads_back() {
+    use mindcore_runtime::DocumentRef;
+    use mindcore_spi::knowledge::{DocumentStore, StageRequest};
+
+    let fixture = knowledge_unseeded_fixture().await;
+    let handle = fixture.handle().await;
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let text = "Hello world\n\r\nwith CRLF and trailing  \n";
+
+    // Exactly what the previous envelope version wrote.
+    let encoded = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(text)
+    };
+    let envelope = format!(
+        "---\ncanonical_path: docs/spec.old\nsummary: canonical source envelope\nkind: source\n---\n\n\
+         # Source document\n\n~~~mindcore-source-envelope v1 encoding=base64 length={}\n{encoded}\n~~~\n",
+        text.len(),
+    );
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
+    let document = DocumentRef {
+        collection: collection.clone(),
+        entry_id: "spec.old".to_owned(),
+    };
+    let attempt = documents.begin_attempt().await.expect("an attempt");
+    let staged = documents
+        .stage(StageRequest {
+            document: &document,
+            path: "docs/spec.old.md",
+            bytes: envelope.as_bytes(),
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("a staged document");
+    documents
+        .publish(&attempt, &staged)
+        .await
+        .expect("a published head");
+    let mut tx = fixture.store.pool().begin().await.expect("begin");
+    let mut disclosure = entry("spec.old", "docs/spec.old.md");
+    disclosure.entry_type = "spec".to_owned();
+    disclosure.revision = None;
+    disclosure.source_anchor = None;
+    ok(mindcore_sqlite::write_entry(&mut tx, &collection, disclosure, None).await);
+    tx.commit().await.expect("commit the disclosure row");
+
+    let read = ok(handle.read_document("spec.old", 1).await);
+    assert_eq!(read.bytes, text, "an old envelope still restores its bytes");
+}
+
+/// I-000312: a form feed (or any control) ending a line is valid UTF-8 source. Normalising
+/// controls before trimming keeps the searchable projection free of the trailing space the
+/// compiler refuses, so both source writers publish, the bytes round-trip exactly and the words
+/// stay searchable.
+#[tokio::test]
+async fn a_control_character_at_a_line_end_round_trips_and_stays_searchable() {
+    use mindcore_runtime::ingest::{DocumentImport, SourceDocument};
+    use mindcore_spoke::entry::batch::BatchState;
+
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let text = "Page one\u{000c}\nPage two\u{000b}\n";
+
+    ok(handle
+        .write_document(&source("spec.controls", text), None, "req-controls")
+        .await);
+    assert_eq!(
+        ok(handle.read_document("spec.controls", 1).await).bytes,
+        text,
+        "a control-ended line round-trips byte for byte"
+    );
+    assert!(
+        ok(handle.search("Page", 10).await)
+            .iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.controls"),
+        "the normalised projection stays searchable"
+    );
+
+    let imported = ok(handle
+        .import_documents(&DocumentImport {
+            batch_id: "source-controls".to_owned(),
+            correction_round: 0,
+            documents: vec![SourceDocument {
+                entry_id: "spec.controls-import".to_owned(),
+                bytes: text.to_owned(),
+            }],
+        })
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(
+        ok(handle.read_document("spec.controls-import", 1).await).bytes,
+        text,
+        "the import path restores the same bytes"
+    );
+    assert!(
+        ok(handle.search("Page", 10).await)
+            .iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.controls-import"),
+        "the imported source is searchable too"
+    );
 }

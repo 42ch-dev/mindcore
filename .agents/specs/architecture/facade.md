@@ -40,6 +40,14 @@ are re-exported by this crate, so a host implements the collaborators without na
 beneath it. An ingest run with work left refuses without them, a rebound descriptor or a
 publisher, before the first model call.
 
+A fourth is the adoption source, supplied with `with_adoption_route`: the host's
+`AdoptionRoute` names the shared source on the wire and describes no destination. A handle
+without a route refuses every adoption with the fixed `NOT_AUTHORIZED` before any read, and
+`adopt` additionally requires the request's `source_scope_id` to equal the route and its
+`destination_scope_id` to equal the opened Mind — a request naming either other value is the same
+refusal, so a caller learns nothing about the configured route. The route, the source and the
+destination are the host's and the Mind's, never request-selected.
+
 ### The operations
 
 | Operation | Composes | Transaction | Grants re-checked |
@@ -57,9 +65,13 @@ publisher, before the first model call.
 | `freeze` / `unfreeze` | the memory adapter's `freeze_space` and `unfreeze_space` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`; the freeze/unfreeze transitions are the adapter's |
 | `knowledge_get(entry_id, revision)` | `read_entry`, or `read_entry_at_revision` when a revision is named, on the row's collection | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_put(entry, expected)` | `write_entry` — the one cognition validation boundary — on the row's collection | one `BEGIN IMMEDIATE`, committed | space-wide `knowledge_write` |
-| `knowledge_list()` | `list_entries_in` on the row's collection — bounded: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and the facade offers no pagination | one read transaction, rolled back | space-wide `knowledge_read` |
+| `knowledge_list()` | `list_entries_in` on the row's collection — the bounded list: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and `knowledge_list_page` is the separate path past that bound | one read transaction, rolled back | space-wide `knowledge_read` |
+| `knowledge_list_page(limit, cursor)` | the store's `knowledge_entry_page` keyset helper on the row's collection — the same live, non-document predicate and `entry_id ASC` order as `knowledge_list`, `1..=512` rows per page | one read transaction, rolled back | space-wide `knowledge_read` |
+| `search(query, limit)` | the retained port's `layered_read` and `ensure` over the Mind's registered collection, then the served reader's own `search` under the handle-bound scope: discovery admits the candidates, ranking admits every section, and every hit is re-authorized; the facade adds no lexical or vector implementation | the served reader's own read path; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
 | `import_documents(&DocumentImport)` | `entry::batch::documents_with_request_digest` — the existing document gate, which also returns the request digest it bound — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
+| `adopt(&KnowledgeAdoptRequest)` | the existing `AdoptionService` over the host-bound `AdoptionRoute`: one immediate-write transaction covering the grant check, the registry destination, the retirement terminal, the destination read and the create-only copy | the adoption port's one `BEGIN IMMEDIATE`, committed only when a copy was written | the adoption port's `knowledge_write` and `knowledge_read` on that transaction, after the facade has compared the request's source and destination for equality with the bound route and the opened Mind |
+| `write_document(&SourceDocument, expected, request_id)` | one `DocumentItem` shaped exactly as an import item (the reserved label, the canonical source envelope), then the split's one single-put gate | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`), before the source is interpreted |
 | `read_document(entry_id, version)` | `MindHistoryReads::history_scoped` on the row's collection — its admission transaction, then the document store's own `log` and `blob` reads — then the envelope is verified and decoded | an admission transaction, committed; then the store's Git reads, no SQLite transaction | scoped `knowledge_read`, re-admitted per read |
 | `start_ingest(&StartIngest)` | `write_receipt` on the import's request, one ordered comparison against the receipt's complete committed outcome list, `read_document` per pinned source with a digest check, `ingest::start` journaling the run and its chunks, then one executed pass: extract and review each unfinished chunk, settle accepted and revised claims through capture and review, and persist the report in the statement that marks the run terminal | the receipt and each pinned source are read outside it; the replay read resolves an existing run with no transaction; a new run and all its chunks are written in one `BEGIN IMMEDIATE`; role calls run outside any transaction, and settlement uses the capture/review boundaries' own transactions; the report is written in the terminal statement | the port's `batch_context` (`knowledge_write` and `knowledge_read`), then each settlement's own capture/review admission |
 | `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks and persisted report on one pooled connection | an admission transaction, committed by `batch_context`; then two plain reads on that connection, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
@@ -109,6 +121,69 @@ Only the live-grant refusals are blanket: a handle without the authenticated com
 whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is interpreted. Every
 source-import entry point reads that grant before it interprets the run id, the methodology, the
 import or the bound.
+
+### Adoption and document write
+
+`adopt` is composition over the served adoption port, not a second copy path. The handle requires
+the request's `source_scope_id` to equal its bound route and its `destination_scope_id` to equal the
+opened Mind; a mismatch is the one fixed `NOT_AUTHORIZED` before the service is called — the same
+refusal the direct port answers `NOT_FOUND` for a mismatched source — so the request is never
+rewritten and the caller learns nothing about the configured route. The port then runs the one
+transaction that admits the caller, resolves the registered destination, walks
+the retirement chain to its live terminal, applies the create-only occupancy rules and writes the
+anchored copy. Source identity, the anchor triple and the repeat answer (`already_present`) are the
+port's own. A retired source copies from its terminal under that terminal's id and revision.
+A zero `source_revision` is refused as `INVALID_INPUT` only after that transaction's live grant
+check, so a handle whose grant was revoked answers the one fixed `NOT_AUTHORIZED` for a bad
+revision exactly as for a good one, before any source or destination row is read.
+
+`write_document` is the same gate an import reaches, for one source instead of a batch. The source
+becomes one `DocumentItem` by the same constructor the import uses — the reserved `spec.` label is
+checked first, the exact UTF-8 text travels in the canonical envelope — and then runs the split's
+single-put gate on the split the retained port already holds. It calls neither `knowledge_put` nor
+raw SQL nor a document-specific writer. The gate's answer carries
+`entry.extensions.mindcore.write_receipt`, so the same request id replays the receipt rather than a
+second version; an unnamed base is a create and cannot replace an occupied id, and a named base
+must be the live version. A document is not a knowledge row, so the live row list keeps its own
+contract and does not carry it.
+
+### Admitted search and keyset pagination
+
+`search(query, limit)` adds no lexical or vector implementation. The handle takes the retained
+port's `layered_read`, resolves the Mind's registered collection, runs the port's `ensure` — the
+published heads are adopted and every lagging document is brought current before anything ranks it
+— and calls the served reader's own `search` under the handle-bound scope. Discovery admits the
+candidate set, the set is pinned before ranking, only admitted sections are ranked, and every hit
+is re-derived and re-authorized. Loss of the caller's own grant, a moved projection or a lagging
+document keeps the underlying read's own refusal; an already-withheld document is never admitted,
+so it is omitted from ranking and the query may answer no hits. A zero limit is the caller's
+`INVALID_INPUT` before any read; the facade invents no hit.
+
+`knowledge_list_page(limit, cursor)` pages the same live, non-document rows `knowledge_list` lists
+— both apply the caller-scoped disclosure predicate, so a withheld row is absent from both — in
+`entry_id ASC` order, through the store's one keyset helper on one read transaction. The predicate's
+`viewpoint` is the authenticated caller's own principal id, the identifier an `owner-private` row's
+`owner` names: the caller's own private rows are disclosed and every other principal's stay absent.
+A handle opened without the authenticated composition has no caller, so its list reads
+viewpoint-free and withholds every `owner-private` row — the one place the facade's admitted set is
+explicitly narrower, never a guessed viewpoint — and the page itself answers `NOT_AUTHORIZED`, since
+a bare handle has no cursor identity. It exists because the bounded list keeps its own
+contract: the bound counts the collection's live non-document rows before disclosure, so a Mind
+holding more than 512 live rows answers `COLLECTION_OVER_CAPACITY` for every caller even when that
+caller's admitted set is far smaller; a page is `1..=512` rows and zero or more than 512 is
+`INVALID_INPUT`. The cursor is
+`{ principal_id, space_id, collection, predicate_digest, after_entry_id, snapshot_digest }`: the
+caller, the Mind, its collection and the JCS SHA-256 of the admitted `Scope` it was issued under,
+plus the collection's snapshot digest. That digest folds the admitted collection's
+`(entry_id, revision)` sequence and the `(grant_id, revision)` pairs of the live grants that cover
+`knowledge_read` at the instant admission sampled — the same selection and instant the admission
+used, so the cursor binds the authority state it was issued under. Continuing another Mind's or
+another caller's page, or continuing after a row, the predicate or the live covering grant selection
+moved, answers `CURSOR_INVALID` — never a silent restart or a skipped row. The snapshot digest is
+retained for exactly that: an entry-id cursor alone cannot see inserts, deletes or revisions between
+pages, and a covering grant that expires leaves the live selection even though its stored row and
+revision stay put. Document cards are not rows; they reach search and the view surface, and neither
+the list nor its page silently adds them.
 
 ### The `review` fold
 
@@ -213,7 +288,10 @@ carrier answers its records here, as `knowledge_get` returns the same carrier ve
 exact UTF-8 source as base64 in one fenced block, so ordinary text, CRLF, lone CR, trailing
 whitespace, fence text and non-ASCII never reach the document grammar. The batch is validated and
 declared before the gate's one decision point, so an invalid batch publishes nothing and the same
-identity and bytes replay from the same receipt. The batch binds `request_digest` once — it folds
+identity and bytes replay from the same receipt. A declaration recorded under the envelope's first
+version replays in that version: the facade re-encodes the same sources in the recorded format and
+reaches the retained receipt only when that encoding is exactly the recorded digest, so changed
+bytes still conflict. The batch binds `request_digest` once — it folds
 the item digests it just computed rather than re-encoding any payload — and answers that digest, so
 the result names the operation the receipt was written under.
 
@@ -321,21 +399,24 @@ second run reproduces the same chunk identities.
 ### Admission decisions the spec records
 
 **The facade is convenience, not a sandbox.** An in-process caller already holds the store and
-can read any row through it, so the facade deliberately does not reproduce the served path's
-per-principal routing and disclosure predicates: a space-wide `knowledge_read` /
-`knowledge_write` grant reaches the whole Mind collection, whatever `owner` an entry carries.
-The boundary the facade composes is the store's own — `read_entry`, `write_entry` and
-`list_entries_in`, the validation and revision checks inside them — not the adoption port
-`put_knowledge_entry`, which is a different surface.
+can read any row through it, so the facade does not reproduce the served path's per-principal
+routing: a space-wide `knowledge_read` / `knowledge_write` grant reaches the whole Mind collection.
+The one disclosure rule the facade does apply is the knowledge list and page's admitted set, under
+the authenticated caller's own `viewpoint` (above); `knowledge_get`, the revision read and the
+store-level `read_entry`/`write_entry`/`list_entries_in` boundary remain raw, so an entry a
+disclosure predicate would withhold is still reachable by id through them. The boundary the facade
+composes is the store's own — `read_entry`, `write_entry` and `list_entries_in`, the validation and
+revision checks inside them — not the adoption port `put_knowledge_entry`, which is a different
+surface.
 
 The same rule binds `cognition_read`. It is a read of the admitted Mind's carrier and applies no
 disclosure predicate: an `owner`-private carrier answers its records to a caller the space-wide
 `knowledge_read` grant admits, exactly as `knowledge_get` on the same handle returns that carrier
-verbatim. Disclosure is the served surface's duty, where a peer's viewpoint exists and
-`MemoryAdapter::read_cognition` filters the carrier through
-`knowledge_entry_visible_to_viewpoint`; the facade does not duplicate that filter, because a
-predicate on one read of the carrier while its sibling read returns the same carrier in full
-would be a claim the facade cannot keep.
+verbatim. The served surface filters the same carrier through
+`knowledge_entry_visible_to_viewpoint`; the facade does not, because a predicate on one read of the
+carrier while its sibling read returns the same carrier in full would be a claim the facade cannot
+keep. Only the list and page bind a viewpoint, and they bind it from the authenticated caller —
+never from a request.
 
 **Reflections are off.** Every handle builds its adapter and workflow binding with
 `reflections: false` and offers no switch: the reflection surface (§7.25–§7.27 of the SPOKE
@@ -358,7 +439,21 @@ host that needs it embeds the adapter or the served surface directly.
   its own transaction, so a no-op promotion's receipt is durable before it answers.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
   durable staging answers `OUTCOME_UNCERTAIN`.
-- No facade operation accepts or derives a caller-supplied collection, owner or viewpoint.
+- No facade operation accepts a caller-supplied collection, owner or viewpoint; the knowledge list
+  and page derive the disclosure `viewpoint` from the authenticated caller's own principal id.
+- No facade operation selects an adoption route, source or destination: `adopt` compares the
+  request's source and destination for equality with the host-bound route and the opened Mind, and
+  a request naming either other value is the one fixed `NOT_AUTHORIZED`.
+- `write_document` reaches the same single-put gate an import does; it adds no writer, moves no
+  validation point and preserves the gate's receipt extension.
+- `search` ranks only the caller's currently admitted documents and adds no ranking
+  implementation; every candidate set and every hit is re-authorized on live authority.
+- `knowledge_list_page` visits every live non-document row of an unchanged collection exactly once
+  in `entry_id` order. A cursor is bound to the Mind, its collection, the caller and the predicate
+  it was issued under, and a moved snapshot refuses it `CURSOR_INVALID` rather than restarting or
+  skipping; the bounded `knowledge_list` keeps its own 512-row contract and refusal.
+- An adopted copy keeps the port's anchor, retirement terminal and repeat rules; the facade
+  re-derives none of them.
 - A subjectless `deliberate` settles only on space-level admission and writes its record with the
   Mind's id as the assessment context.
 - `journal_dir` derives its temporary name from a stable hash of the target path, so retries of the
@@ -403,6 +498,10 @@ host that needs it embeds the adapter or the served surface directly.
 - `crates/mindcore-runtime/src/ingest.rs` — source import/read and the run/status/resume surface.
 - `crates/mindcore-consumer-tests/tests/source_ingest.rs` — the source journey from outside the
   library, over the public API only: `cargo test --locked -p mindcore-consumer-tests --test source_ingest`.
+- `crates/mindcore-consumer-tests/tests/knowledge_journey.rs` — the knowledge journey from outside
+  the library: adoption, a document write, admitted search and a 515-row exact-once page walk (513
+  ordinary rows, the carrier and the adopted copy) across a cold reopen:
+  `cargo test --locked -p mindcore-consumer-tests --test knowledge_journey`.
 - `crates/mindcore-consumer-tests/tests/material_to_mind.rs` — the material-to-Mind production
   journey from outside the library, mock reasoners included:
   `cargo test --locked -p mindcore-consumer-tests --test material_to_mind`.

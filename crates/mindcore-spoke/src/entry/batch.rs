@@ -1201,18 +1201,32 @@ pub async fn documents(
     }
 }
 
-/// [`documents`], carrying the gate request digest the declaration actually bound.
-///
-/// A caller that must name the operation digest its receipt was written under — the source-import
-/// facade does — reads it from here instead of folding the item payload a second time. Both answer
-/// the same receipt for the same inputs.
-pub async fn documents_with_request_digest(
-    port: &crate::entry::split::SplitKnowledgePort,
+/// One document batch's computed declaration: the digests the identity binds and the gate
+/// publishes under. It owns no borrow of the items, so a caller can compare a retained digest and
+/// then hand the very same declaration to the gate without encoding the list twice.
+pub struct DeclaredDocumentBatch {
+    list_digest: String,
+    request_digest: String,
+}
+
+impl DeclaredDocumentBatch {
+    /// The operation digest this batch binds, which the gate's declaration records.
+    #[must_use]
+    pub fn request_digest(&self) -> &str {
+        &self.request_digest
+    }
+}
+
+/// Compute — validate, encode and fold — a document batch's declaration without declaring or
+/// publishing anything. It is exactly the work [`documents_with_request_digest`] does before its
+/// decision point, so a caller that must compare a retained identity's digest encodes the list
+/// once and reuses the result at the gate.
+pub fn declare_document_batch(
     scope: &Scope,
     identity: &BatchIdentity,
     items: &[DocumentItem<'_>],
     dependencies: Option<&Value>,
-) -> SpokeResult<(BatchReceipt, String)> {
+) -> SpokeResult<DeclaredDocumentBatch> {
     if identity.family != Family::Documents {
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
     }
@@ -1244,7 +1258,6 @@ pub async fn documents_with_request_digest(
         }
     }
     let mut declared = Vec::with_capacity(items.len());
-    let mut targets = Vec::with_capacity(items.len());
     for (position, item) in items.iter().enumerate() {
         let digest = match document_digest(item) {
             SpokeResult::Ok(digest) => digest,
@@ -1261,12 +1274,6 @@ pub async fn documents_with_request_digest(
             item_digest: digest,
             skip: None,
         });
-        targets.push(crate::entry::split::DocumentTarget {
-            entry: &item.entry,
-            collection: item.collection,
-            expected_base: item.base,
-            bytes: item.bytes.as_deref(),
-        });
     }
     let list_digest = match declared_digest(identity, &declared) {
         SpokeResult::Ok(digest) => digest,
@@ -1279,6 +1286,55 @@ pub async fn documents_with_request_digest(
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
+    SpokeResult::Ok(DeclaredDocumentBatch {
+        list_digest,
+        request_digest,
+    })
+}
+
+/// [`documents`], carrying the gate request digest the declaration actually bound.
+///
+/// A caller that must name the operation digest its receipt was written under — the source-import
+/// facade does — reads it from here instead of folding the item payload a second time. Both answer
+/// the same receipt for the same inputs.
+pub async fn documents_with_request_digest(
+    port: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &[DocumentItem<'_>],
+    dependencies: Option<&Value>,
+) -> SpokeResult<(BatchReceipt, String)> {
+    let declared = match declare_document_batch(scope, identity, items, dependencies) {
+        SpokeResult::Ok(declared) => declared,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    documents_with_declared_batch(port, scope, identity, items, dependencies, declared).await
+}
+
+/// [`documents_with_request_digest`] over a declaration already computed by
+/// [`declare_document_batch`]: the same gate and the same receipt, with the items encoded and
+/// hashed once.
+pub async fn documents_with_declared_batch(
+    port: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &[DocumentItem<'_>],
+    dependencies: Option<&Value>,
+    declared: DeclaredDocumentBatch,
+) -> SpokeResult<(BatchReceipt, String)> {
+    let DeclaredDocumentBatch {
+        list_digest,
+        request_digest,
+    } = declared;
+    let targets: Vec<crate::entry::split::DocumentTarget<'_>> = items
+        .iter()
+        .map(|item| crate::entry::split::DocumentTarget {
+            entry: &item.entry,
+            collection: item.collection,
+            expected_base: item.base,
+            bytes: item.bytes.as_deref(),
+        })
+        .collect();
     // One execution per identity at a time (`wp1-design.md` §9.6): the guard spans this whole
     // call — declaration, admission, settlement — so the sequence can never decide on an identity
     // whose gate invocation is between its declaration and its admission, and a released intent
@@ -1830,6 +1886,29 @@ pub async fn documents_fallback(
         Vec::new(),
         GateAnswer::Decided,
     )
+}
+
+/// One document through the split's single-put gate, shaped exactly as the sequential fallback
+/// shapes it: the caller's own request id, its bytes and its fence in the host namespace.
+///
+/// This is the one writer behind both a batch item and a facade's single document write, so a
+/// document reaches the gate the same way whichever surface declared it. The caller's live grant
+/// is not read here: the face that composes this call reads it first, as `MindKnowledgePort::
+/// batch_context` does for a batch.
+pub async fn document(
+    split: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    item: &DocumentItem<'_>,
+    request_id: &str,
+    dependencies: Option<&Value>,
+) -> SpokeResult<KnowledgeEntry> {
+    let wire = match wire_put_entry(item, request_id, dependencies) {
+        SpokeResult::Ok(wire) => wire,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    split
+        .put_scoped_knowledge_entry(scope, wire, item.base)
+        .await
 }
 
 /// One item as the single-put wire shape carries it: the entry with its intent members set under

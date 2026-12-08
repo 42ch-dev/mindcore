@@ -1,10 +1,12 @@
-//! The guided `docs/quickstart.md` step 9 snippets, assembled in one scope and executed in order.
+//! The guided `docs/quickstart.md` step 8, step 9 and step 10 snippets, assembled in one scope and
+//! executed in order.
 //!
 //! A tutorial's snippets are read as one program: the same `mind`, `created` and `record_id`
 //! carry from block to block, and a repeated `use` in that one scope is a compile error. This test
 //! is that assembly — one import list, the documented request shapes and order — so a snippet that
 //! would not compile or whose order is refused fails here instead of at a reader's keyboard.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use mindcore_runtime::ingest::{
@@ -13,12 +15,13 @@ use mindcore_runtime::ingest::{
 };
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
-    activation, authority_database, journal_dir, BatchState, CallerId, Capture,
-    MemoryCandidatesDismissRequest, MemoryCandidatesListRequest, MemoryRecordsCreateRequest,
-    MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest,
-    MemorySubjectsFenceRequest, MemorySubjectsGetRequest, Mind, MindStore, PolicyDecision,
-    PolicyHook, Principal, Reasoner, SettlementDraft, SpiError, SpokeRejectCode, SpokeResult,
-    StructuredReasonRequest, TenantAuthorities, TenantRepos,
+    activation, authority_database, journal_dir, AdoptionRoute, BatchState, CallerId, Capture,
+    KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeScope, MemoryCandidatesDismissRequest,
+    MemoryCandidatesListRequest, MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest,
+    MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest,
+    MemorySubjectsGetRequest, Mind, MindStore, PolicyDecision, PolicyHook, Principal, Reasoner,
+    SettlementDraft, SpiError, SpokeRejectCode, SpokeResult, StructuredReasonRequest,
+    TenantAuthorities, TenantRepos,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -574,5 +577,183 @@ async fn the_documented_step_8_composition_runs_beside_step_1_and_2() {
     }
 
     ingest_store.close().await;
+    store.close().await;
+}
+
+/// One ordinary knowledge row: the shape step 10's bulk writes put.
+fn knowledge_row(entry_id: &str) -> KnowledgeEntry {
+    serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "character",
+        "canonical_name": format!("row {entry_id}"),
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "revision": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{entry_id}"),
+            "extensions": {"mindcore": {}},
+        },
+    }))
+    .expect("a valid knowledge row")
+}
+
+/// The documented step 8 then step 10 snippets in one scope and in order: step 8's import, the
+/// route on the same handle, the host's shared source row, the adoption, the document write, the
+/// admitted search and the keyset walk. The step 1–2 composition is rebuilt here because the step 9
+/// test's bare store cannot adopt or write a document.
+#[tokio::test]
+async fn the_documented_step_10_sequence_runs_as_assembled() {
+    let dir = TempDir::new().expect("temporary root");
+    std::fs::create_dir_all(dir.path().join("journal")).expect("the journal root");
+    let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
+    let tenant = ok(authorities.for_tenant("acme").await);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    ok(repos.for_tenant("acme").await);
+    ok(activation::activate(&tenant.pool).await);
+    let store = MindStore::open(&authority_database(&tenant))
+        .await
+        .expect("the tenant authority store");
+    let created = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Wren".to_string()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let principal: Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {"mindcore": {"tenant": "acme"}},
+    }))
+    .expect("the host principal");
+
+    // Steps 1–2's handle, with step 8's journal publisher bound before any run.
+    let mind = ok(Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await)
+        .with_journal_publisher(journal_dir(dir.path().join("journal")));
+
+    // Step 8 on this same handle: its create-only import occupies `spec.notes`.
+    let import = DocumentImport {
+        batch_id: "source-1".to_owned(),
+        correction_round: 0,
+        documents: vec![SourceDocument {
+            entry_id: "spec.notes".to_owned(),
+            bytes: "# Notes\n\n- one\n- two\n".to_owned(),
+        }],
+    };
+    let imported = ok(mind.import_documents(&import).await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+
+    // Step 10, route block: the host binds the shared source on the same handle.
+    let mind = mind.with_adoption_route(AdoptionRoute {
+        scope_id: "spc_shared".to_owned(),
+        source: KnowledgeScope::new("shared"),
+    });
+
+    // Step 10, setup block: the shared row is the host's, written on the source collection.
+    let shared: KnowledgeEntry = serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": "ke_shared",
+        "entry_type": "character",
+        "canonical_name": "row ke_shared",
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "revision": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "docs/ke_shared",
+            "extensions": {"mindcore": {}},
+        },
+    }))
+    .expect("a shared source row");
+    ok(store
+        .knowledge(KnowledgeScope::new("shared"))
+        .write_carrier_entry(shared, None)
+        .await);
+
+    // Step 10, adopt block: the route copies the source into the opened Mind.
+    let adoption: KnowledgeAdoptRequest = serde_json::from_value(json!({
+        "source_scope_id": "spc_shared",
+        "source_entry_id": "ke_shared",
+        "source_revision": 1,
+        "destination_scope_id": created.id.as_str(),
+        "idempotency_key": "ke_shared-1",
+    }))
+    .expect("an adoption request");
+    let adopted = value_of!(&ok(mind.adopt(&adoption).await));
+    assert_eq!(adopted["outcome"], "adopted");
+    assert_eq!(
+        adopted["entry"]["adoption_anchor"]["source_scope_id"],
+        "spc_shared"
+    );
+
+    // Step 10, document block: a distinct id, since step 8's `spec.notes` is occupied.
+    let document = SourceDocument {
+        entry_id: "spec.knowledge-note".to_owned(),
+        bytes: "Silver birch bark under snow\n".to_owned(),
+    };
+    let written = value_of!(&ok(mind.write_document(&document, None, "req-1").await));
+    assert_eq!(written["entry_id"], "spec.knowledge-note");
+    assert_eq!(
+        ok(mind.read_document("spec.notes", 1).await).bytes,
+        "# Notes\n\n- one\n- two\n",
+        "step 8's document keeps its bytes"
+    );
+
+    // Step 10, search block: the admitted search ranks the document the handle wrote.
+    assert!(
+        ok(mind.search("birch", 10).await)
+            .iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.knowledge-note"),
+        "the documented search reaches the document"
+    );
+
+    // The documented walk is for a collection past 512 live entries, so seed the 513 ordinary
+    // rows it walks before paging.
+    for index in 0..513u32 {
+        ok(mind
+            .knowledge_put(knowledge_row(&format!("ke_{index:04}")), None)
+            .await);
+    }
+    let mut cursor: Option<String> = None;
+    let mut ids = Vec::new();
+    // 515 rows at 200 a page: four pages, and a stalled walk fails here rather than hanging.
+    let mut ended = false;
+    for _ in 0..4 {
+        let page = ok(mind
+            .knowledge_list_page(NonZeroU32::new(200).expect("page limit"), cursor.as_deref())
+            .await);
+        ids.extend(page.entries.iter().map(|entry| entry.entry_id.clone()));
+        match page.next_cursor {
+            Some(next) => {
+                assert!(!page.entries.is_empty(), "a continued page is never empty");
+                assert_ne!(
+                    cursor.as_deref(),
+                    Some(next.as_str()),
+                    "the cursor advances"
+                );
+                cursor = Some(next);
+            }
+            None => {
+                ended = true;
+                break;
+            }
+        }
+    }
+    assert!(ended, "the walk ends within its page bound");
+    assert_eq!(
+        ids.len(),
+        515,
+        "513 ordinary rows, the carrier and the adopted copy"
+    );
+    let mut ascending = ids.clone();
+    ascending.sort();
+    ascending.dedup();
+    assert_eq!(ascending, ids, "ascending ids, each exactly once");
+
     store.close().await;
 }
