@@ -304,13 +304,13 @@ impl Mind {
             correction_round: import.correction_round,
         };
         // The batch is validated, encoded and hashed once here, and the gate reuses this
-        // declaration instead of re-encoding the items. A declaration recorded before this build
-        // wrote version 2 binds the version 1 envelope, and its digest covers those bytes: when the
-        // identity is already bound and the current encoding does not reproduce its digest,
+        // declaration instead of re-encoding the items. The recorded-digest probe always runs;
+        // only the legacy re-encoding is conditional. A declaration recorded before this build
+        // wrote version 2 binds the version 1 envelope, and its digest covers those bytes: when
+        // the identity is already bound and the current encoding does not reproduce its digest,
         // re-encode the same sources in the legacy envelope and replay only if that encoding is
         // exactly the recorded digest. Unchanged bytes then reach the retained receipt, while
-        // changed bytes still conflict instead of redefining the identity, and an identity with no
-        // recorded digest pays for no probe at all.
+        // changed bytes still conflict instead of redefining the identity.
         let mut declared = match batch::declare_document_batch(&scope, &identity, &items, None) {
             SpokeResult::Ok(declared) => declared,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),

@@ -492,6 +492,9 @@ fn four_write_boundaries_are_present() {
                 "retire_identity",
                 "recall_context",
                 "absorb",
+                // The raw-body variant of `absorb`: a caller that already rendered the capture
+                // body keeps the same receipt identity and crosses no new boundary.
+                "absorb_with_body",
                 "deliberate",
                 "route_recall",
                 "page_fact",
