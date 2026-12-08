@@ -46,10 +46,22 @@ use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::{
     HydrationHandle, KnowledgeEntry, KnowledgeHydrateResponse, KnowledgeViewEntry,
-    KnowledgeViewLayer, KnowledgeViewRequest, MemoryCandidatesReviewResponse,
-    MemoryCaptureResponse, MemoryRecallResponse, Principal, Scope,
+    KnowledgeViewLayer, KnowledgeViewRequest, MemoryCandidatesDismissRequest,
+    MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest, MemoryCandidatesGetResponse,
+    MemoryCandidatesListRequest, MemoryCandidatesListResponse, MemoryCandidatesReviewResponse,
+    MemoryCaptureResponse, MemoryGrantsGrantRequest, MemoryGrantsGrantResponse,
+    MemoryGrantsListRequest, MemoryGrantsListResponse, MemoryGrantsRevokeRequest,
+    MemoryGrantsRevokeResponse, MemoryRecallResponse, MemoryRecordsCreateRequest,
+    MemoryRecordsCreateResponse, MemoryRecordsDeleteRequest, MemoryRecordsDeleteResponse,
+    MemoryRecordsGetRequest, MemoryRecordsGetResponse, MemoryRecordsListRequest,
+    MemoryRecordsListResponse, MemoryRecordsPromoteRequest, MemoryRecordsPromoteResponse,
+    MemoryRecordsUpdateRequest, MemoryRecordsUpdateResponse, MemorySpacesFreezeRequest,
+    MemorySpacesFreezeResponse, MemorySpacesUnfreezeRequest, MemorySpacesUnfreezeResponse,
+    MemorySubjectsEnsureRequest, MemorySubjectsEnsureResponse, MemorySubjectsFenceRequest,
+    MemorySubjectsFenceResponse, MemorySubjectsGetRequest, MemorySubjectsGetResponse, Principal,
+    Scope,
 };
-use sqlx::SqlitePool;
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::sync::Arc;
 
 use crate::frame::FrameComposition;
@@ -79,6 +91,9 @@ pub struct Mind {
     /// The authenticated knowledge port this handle retained at open: its own authority, document
     /// cache and write split. `None` on a handle opened without the host composition.
     port: Option<Arc<MindKnowledgePort>>,
+    /// One run's extractor, reviewer and settlement policy. The handle never invents them; a run
+    /// that still has work refuses before its first model call without them.
+    ingest: Option<crate::ingest::IngestProviders>,
 }
 
 /// The attribution an in-process facade write carries: the form has no connection, so the write
@@ -188,6 +203,15 @@ fn ready<T: serde::de::DeserializeOwned>(stage: SpokeResult<MemoryStage>) -> Spo
     }
 }
 
+/// The idempotency key a rendered mutation carries: a retained receipt is resolved under the key
+/// the adapter staged, so a request without one cannot be settled.
+fn staged_key(body: &Value) -> SpokeResult<&str> {
+    match body.get("idempotency_key").and_then(Value::as_str) {
+        Some(key) => SpokeResult::Ok(key),
+        None => retryable_internal("the request carries no idempotency key"),
+    }
+}
+
 impl Mind {
     /// Open the Mind `mind_id` for `caller`: one call to `minds::get` under the caller's live
     /// grants. A Mind the caller cannot see answers the registry's own `NotFound`; a frozen
@@ -204,6 +228,7 @@ impl Mind {
                 providers: crate::MindProviders::default(),
                 scoped: None,
                 port: None,
+                ingest: None,
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
@@ -289,7 +314,13 @@ impl Mind {
     ///
     /// The closure returns `Ok(())` only after every target's exact bytes are durable. It runs
     /// while the handle holds the store's one connection, so it must not touch the store.
-    /// `review` without a publisher is refused before anything is staged.
+    ///
+    /// The publisher is required by every staged method — `review` and `dismiss_candidate` as much
+    /// as the four record mutations — whenever the call has journal work to publish, fresh or
+    /// recovered; without one such a call is refused and its staging rolls back. A `Ready` answer
+    /// (`capture` always, a no-op `promote_record`) publishes nothing and needs no publisher.
+    /// `journal_dir(root)` is the crate's own publisher; it honours each target's `prior` digest as
+    /// a compare-and-swap, so a recovery cannot republish bytes a newer projection replaced.
     #[must_use]
     pub fn with_journal_publisher(
         mut self,
@@ -306,6 +337,35 @@ impl Mind {
     pub fn with_providers(mut self, providers: crate::MindProviders) -> Self {
         self.providers = providers;
         self
+    }
+
+    /// One production run's extractor, reviewer and settlement policy. A run whose work is
+    /// unfinished refuses before its first model call when these are absent or name another
+    /// implementation than the journaled manifest did.
+    #[must_use]
+    pub fn with_ingest_providers(mut self, providers: crate::ingest::IngestProviders) -> Self {
+        self.ingest = Some(providers);
+        self
+    }
+
+    /// The role bindings this handle carries, when the host bound them.
+    pub(crate) fn ingest_providers(&self) -> Option<&crate::ingest::IngestProviders> {
+        self.ingest.as_ref()
+    }
+
+    /// The one memory adapter composition every in-process memory operation reuses.
+    pub(crate) fn memory_adapter(&self) -> &MemoryAdapter {
+        &self.adapter
+    }
+
+    /// The authenticated caller as the adapter's wire principal.
+    pub(crate) fn caller_principal(&self) -> Principal {
+        principal(&self.caller)
+    }
+
+    /// Whether this handle can publish a journaled settlement; `review` refuses without one.
+    pub(crate) fn has_journal_publisher(&self) -> bool {
+        self.publisher.is_some()
     }
 
     /// The session's scoped knowledge entry: the host constructs one instance and hands the same
@@ -419,6 +479,457 @@ impl Mind {
             .await;
         drop(transaction);
         ready(stage)
+    }
+
+    /// Register the caller-named subject in this Mind's space: the adapter's `ensure_subject`
+    /// over one immediate-write transaction, with the Mind's id forced as `space_id`. An
+    /// existing subject answers `created: false` and its current status and revision unchanged;
+    /// its fenced contexts are preserved but not returned — `get_subject` answers those.
+    pub async fn ensure_subject(
+        &self,
+        request: &MemorySubjectsEnsureRequest,
+    ) -> SpokeResult<MemorySubjectsEnsureResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the subject registration transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .ensure_subject(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.commit_ready("memory.subjects.ensure", stage, transaction)
+            .await
+    }
+
+    /// Read the caller-named subject as the adapter's `get_subject` answers it: one read
+    /// transaction, rolled back after the read, with the Mind's id forced as `space_id`.
+    pub async fn get_subject(
+        &self,
+        request: &MemorySubjectsGetRequest,
+    ) -> SpokeResult<MemorySubjectsGetResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the subject read transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .get_subject(&mut transaction, &principal(&self.caller), body)
+            .await;
+        drop(transaction);
+        ready(stage)
+    }
+
+    /// Fence or unfence the caller-named subject or one of its contexts: the adapter's
+    /// `fence_subject` over one immediate-write transaction, with the Mind's id forced as
+    /// `space_id`. Fence and unfence are the request's own `action`/`target`; the revision and
+    /// refusal semantics are the adapter's.
+    pub async fn fence_subject(
+        &self,
+        request: &MemorySubjectsFenceRequest,
+    ) -> SpokeResult<MemorySubjectsFenceResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the fence transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .fence_subject(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.commit_ready("memory.subjects.fence", stage, transaction)
+            .await
+    }
+
+    /// This Mind's candidates for the caller-named subject: the adapter's `list_candidates`
+    /// over one read transaction, rolled back after the read, with the Mind's id forced as
+    /// `space_id`. Admission, filtering, pagination and cursor rules are the adapter's.
+    pub async fn list_candidates(
+        &self,
+        request: &MemoryCandidatesListRequest,
+    ) -> SpokeResult<MemoryCandidatesListResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the candidate list transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .list_candidates(&mut transaction, &principal(&self.caller), body)
+            .await;
+        drop(transaction);
+        ready(stage)
+    }
+
+    /// Read one candidate by id: the adapter's `get_candidate` over one read transaction,
+    /// rolled back after the read, with the Mind's id forced as `space_id`.
+    pub async fn get_candidate(
+        &self,
+        request: &MemoryCandidatesGetRequest,
+    ) -> SpokeResult<MemoryCandidatesGetResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the candidate read transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .get_candidate(&mut transaction, &principal(&self.caller), body)
+            .await;
+        drop(transaction);
+        ready(stage)
+    }
+
+    /// Create one record in this Mind's space: the adapter's staged `create_record`, settled by
+    /// the one fold, with the Mind's id forced as `space_id`. Content rules, admission, revision
+    /// and replay semantics are the adapter's.
+    pub async fn create_record(
+        &self,
+        request: &MemoryRecordsCreateRequest,
+    ) -> SpokeResult<MemoryRecordsCreateResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let key = match staged_key(&body) {
+            SpokeResult::Ok(key) => key.to_string(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the record creation transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .create_record(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.settle_staged("memory.records.create", &key, stage, transaction)
+            .await
+    }
+
+    /// Read one record by id: the adapter's `get_record` over one read transaction, rolled back
+    /// after the read, with the Mind's id forced as `space_id`. A tombstoned record answers its
+    /// tombstone to a caller the adapter admits to it, and nothing otherwise.
+    pub async fn get_record(
+        &self,
+        request: &MemoryRecordsGetRequest,
+    ) -> SpokeResult<MemoryRecordsGetResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the record read transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .get_record(&mut transaction, &principal(&self.caller), body)
+            .await;
+        drop(transaction);
+        ready(stage)
+    }
+
+    /// List the caller-named subject's records: the adapter's `list_records` over one read
+    /// transaction, rolled back after the read, with the Mind's id forced as `space_id`.
+    /// Selection, visibility, pagination and tombstone filtering are the adapter's.
+    pub async fn list_records(
+        &self,
+        request: &MemoryRecordsListRequest,
+    ) -> SpokeResult<MemoryRecordsListResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the record list transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .list_records(&mut transaction, &principal(&self.caller), body)
+            .await;
+        drop(transaction);
+        ready(stage)
+    }
+
+    /// Update one record's content: the adapter's staged `update_record`, settled by the one fold.
+    /// A stale `expected_revision` refuses `RevisionConflict` and a repeated key replays the
+    /// adapter's recorded receipt.
+    pub async fn update_record(
+        &self,
+        request: &MemoryRecordsUpdateRequest,
+    ) -> SpokeResult<MemoryRecordsUpdateResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let key = match staged_key(&body) {
+            SpokeResult::Ok(key) => key.to_string(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the record update transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .update_record(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.settle_staged("memory.records.update", &key, stage, transaction)
+            .await
+    }
+
+    /// Move one record to the request's target scope: the adapter's staged `promote_record`,
+    /// settled by the one fold. A target equal to the record's own scope is the adapter's no-op
+    /// answer; the revision and replay semantics are the adapter's.
+    pub async fn promote_record(
+        &self,
+        request: &MemoryRecordsPromoteRequest,
+    ) -> SpokeResult<MemoryRecordsPromoteResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let key = match staged_key(&body) {
+            SpokeResult::Ok(key) => key.to_string(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the record promotion transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .promote_record(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.settle_staged("memory.records.promote", &key, stage, transaction)
+            .await
+    }
+
+    /// Tombstone one record: the adapter's staged `delete_record`, settled by the one fold. The
+    /// content is emptied and the tombstone retained; a stale revision refuses and a repeated key
+    /// replays the adapter's recorded receipt.
+    pub async fn delete_record(
+        &self,
+        request: &MemoryRecordsDeleteRequest,
+    ) -> SpokeResult<MemoryRecordsDeleteResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let key = match staged_key(&body) {
+            SpokeResult::Ok(key) => key.to_string(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the record deletion transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .delete_record(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.settle_staged("memory.records.delete", &key, stage, transaction)
+            .await
+    }
+
+    /// Issue one grant in this Mind's space: the adapter's `grant` over one immediate-write
+    /// transaction, committed on its `Ready`, with the Mind's id forced as `space_id`. The
+    /// granter's live admin coverage is re-read and the adapter's non-amplification rule applies.
+    pub async fn issue_grant(
+        &self,
+        request: &MemoryGrantsGrantRequest,
+    ) -> SpokeResult<MemoryGrantsGrantResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the grant issuance transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .grant(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.commit_ready("memory.grants.grant", stage, transaction)
+            .await
+    }
+
+    /// List the grants this Mind's space holds: the adapter's `list_grants` over one read
+    /// transaction, rolled back after the read, with the Mind's id forced as `space_id`. An
+    /// admin caller sees every grant; any other caller sees only its own.
+    pub async fn list_grants(
+        &self,
+        request: &MemoryGrantsListRequest,
+    ) -> SpokeResult<MemoryGrantsListResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the grant list transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .list_grants(&mut transaction, &principal(&self.caller), body)
+            .await;
+        drop(transaction);
+        ready(stage)
+    }
+
+    /// Revoke one grant: the adapter's `revoke_grant` over one immediate-write transaction,
+    /// committed on its `Ready`. The next operation on any open handle re-reads live grants and
+    /// refuses that grant; nothing here caches it. Revocation removes only the named grant, so an
+    /// operation another live grant still covers keeps working on the same handle.
+    pub async fn revoke_grant(
+        &self,
+        request: &MemoryGrantsRevokeRequest,
+    ) -> SpokeResult<MemoryGrantsRevokeResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the grant revocation transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .revoke_grant(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.commit_ready("memory.grants.revoke", stage, transaction)
+            .await
+    }
+
+    /// Freeze this Mind: the adapter's `freeze_space` over one immediate-write transaction,
+    /// committed on its `Ready`. Every later fresh freeze-gated mutation on any open handle
+    /// re-reads the live status and refuses `SpaceFrozen`; the adapter's reads, its maintenance
+    /// allowlist (`unfreeze`, a grant revocation, a committed replay) and its already-authorized
+    /// maintenance work keep their semantics.
+    pub async fn freeze(
+        &self,
+        request: &MemorySpacesFreezeRequest,
+    ) -> SpokeResult<MemorySpacesFreezeResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the freeze transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .freeze_space(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.commit_ready("memory.spaces.freeze", stage, transaction)
+            .await
+    }
+
+    /// Unfreeze this Mind: the adapter's `unfreeze_space` over one immediate-write transaction,
+    /// committed on its `Ready`. The next mutation re-reads the live status, so an open handle
+    /// resumes without reopening.
+    pub async fn unfreeze(
+        &self,
+        request: &MemorySpacesUnfreezeRequest,
+    ) -> SpokeResult<MemorySpacesUnfreezeResponse> {
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the unfreeze transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .unfreeze_space(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.commit_ready("memory.spaces.unfreeze", stage, transaction)
+            .await
     }
 
     /// Read one entry of this Mind's collection: `knowledge_read` admitted on one read
@@ -881,6 +1392,274 @@ impl Mind {
         }
     }
 
+    /// The wire form of one SPOKE request DTO with this Mind's identity forced: a request whose
+    /// `space_id` names another Mind is refused before any transaction opens, and the space the
+    /// adapter sees is always the opened one.
+    fn forced_request<T: serde::Serialize>(&self, request: &T) -> SpokeResult<Value> {
+        let mut body = match serde_json::to_value(request) {
+            Ok(body) => body,
+            Err(error) => {
+                return retryable_internal(format!("the request could not be rendered: {error}"))
+            }
+        };
+        if body.get("space_id").and_then(Value::as_str) != Some(self.row.id.as_str()) {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                "the request's space_id must name this Mind",
+                "terminal",
+            );
+        }
+        body["space_id"] = json!(self.row.id.as_str());
+        SpokeResult::Ok(body)
+    }
+
+    /// Resolve one single-transaction mutation's stage into its pinned response: the adapter's
+    /// own rows commit with the staging transaction, and a refusal or any other stage rolls it
+    /// back.
+    async fn commit_ready<T: serde::de::DeserializeOwned>(
+        &self,
+        operation: &str,
+        staged: SpokeResult<MemoryStage>,
+        transaction: Transaction<'static, Sqlite>,
+    ) -> SpokeResult<T> {
+        let body = match staged {
+            SpokeResult::Ok(MemoryStage::Ready(body)) => body,
+            SpokeResult::Ok(stage) => {
+                drop(transaction);
+                return retryable_internal(format!(
+                    "{operation} answered an unexpected stage: {stage:?}"
+                ));
+            }
+            SpokeResult::Reject(reject) => {
+                drop(transaction);
+                return SpokeResult::Reject(reject);
+            }
+        };
+        if let Err(error) = transaction.commit().await {
+            return uncertain(format!("{operation} committed an unknown outcome: {error}"));
+        }
+        match serde_json::from_value(body) {
+            Ok(response) => SpokeResult::Ok(response),
+            Err(error) => uncertain(format!(
+                "{operation}'s committed response does not match its schema: {error}"
+            )),
+        }
+    }
+
+    /// The one staged-settlement fold: stage → publish → settle. A `JournalPending` stage
+    /// publishes the intent's targets before the staging is durable, so a refused publication
+    /// rolls everything back and the same idempotency key can be repeated; `Ready` is the
+    /// adapter's committed answer — a replay's receipt already exists, while a fresh no-op (a
+    /// promotion to the record's own scope) wrote its receipt on this transaction — and an
+    /// `OUTCOME_UNCERTAIN` refusal continues a receipt that is already pending. Settlement runs
+    /// on a second transaction, and any failure from there answers `OUTCOME_UNCERTAIN` because
+    /// durable work may be outstanding.
+    async fn settle_staged<T: serde::de::DeserializeOwned>(
+        &self,
+        operation: &str,
+        idempotency_key: &str,
+        staged: SpokeResult<MemoryStage>,
+        mut transaction: Transaction<'static, Sqlite>,
+    ) -> SpokeResult<T> {
+        let space = SpaceId::new(self.row.id.as_str());
+        let (receipt_id, fresh) = match staged {
+            SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => (receipt_id, true),
+            SpokeResult::Ok(MemoryStage::Ready(body)) => {
+                let response = match serde_json::from_value(body) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        drop(transaction);
+                        return retryable_internal(format!(
+                            "the adapter's ready answer does not match its schema: {error}"
+                        ));
+                    }
+                };
+                if let Err(error) = transaction.commit().await {
+                    return uncertain(format!(
+                        "{operation}'s ready transaction committed an unknown outcome: {error}"
+                    ));
+                }
+                return SpokeResult::Ok(response);
+            }
+            SpokeResult::Ok(stage) => {
+                drop(transaction);
+                return retryable_internal(format!(
+                    "{operation} answered an unexpected stage: {stage:?}"
+                ));
+            }
+            SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::OutcomeUncertain => {
+                let key = ReceiptKey {
+                    space: space.clone(),
+                    requester: CallerId::new(self.caller.as_str()),
+                    operation: operation.to_string(),
+                    idempotency_key: idempotency_key.to_string(),
+                };
+                let receipt = match SqliteMemoryRepository
+                    .review_receipt(&mut transaction, &key)
+                    .await
+                {
+                    Ok(Some(ReceiptRead::Retained(receipt))) => receipt,
+                    _other => {
+                        drop(transaction);
+                        return SpokeResult::Reject(reject);
+                    }
+                };
+                (receipt.receipt_id.clone(), false)
+            }
+            SpokeResult::Reject(reject) => {
+                drop(transaction);
+                return SpokeResult::Reject(reject);
+            }
+        };
+        // A retained receipt was already durable before this call, so every later failure has to
+        // keep answering the uncertain outcome: a retryable or terminal refusal would tell the
+        // caller its unsettled work does not exist.
+        let recovery_fault = |message: String| {
+            if fresh {
+                retryable_internal(message)
+            } else {
+                uncertain(message)
+            }
+        };
+        let Some(publisher) = self.publisher.as_ref() else {
+            drop(transaction);
+            return if fresh {
+                reject(
+                    SpokeRejectCode::InvalidInput,
+                    format!(
+                        "this Mind handle has no journal publisher, so it cannot settle {operation}"
+                    ),
+                    "terminal",
+                )
+            } else {
+                uncertain(format!(
+                    "this Mind handle has no journal publisher, so it cannot settle the durable \
+                     {operation} receipt {receipt_id}"
+                ))
+            };
+        };
+
+        let intent = match SqliteMemoryRepository
+            .journal_intent(&mut transaction, &space, &receipt_id)
+            .await
+        {
+            Ok(Some(intent)) => intent,
+            Ok(None) => {
+                drop(transaction);
+                return recovery_fault(format!("receipt {receipt_id} has no journaled intent"));
+            }
+            Err(_) => {
+                drop(transaction);
+                return recovery_fault(format!("journal intent {receipt_id} could not be read"));
+            }
+        };
+
+        let publish_targets = intent.targets.clone();
+        let publish = {
+            let publisher = Arc::clone(publisher);
+            tokio::task::spawn_blocking(move || {
+                let result = publisher(&publish_targets);
+                (result, transaction)
+            })
+        };
+        let (published, back) = match publish.await {
+            Ok(pair) => pair,
+            Err(error) => {
+                return recovery_fault(format!("the publication task failed to join: {error}"));
+            }
+        };
+        let transaction = back;
+        if let Err(error) = published {
+            drop(transaction);
+            return match error {
+                // A fresh stage has not committed, so the refusal travels as it is; a retained
+                // receipt already has, so the failure answers the uncertain outcome instead.
+                SpiError::Settlement(reject) if fresh => SpokeResult::Reject(reject),
+                SpiError::Settlement(reject) => uncertain(format!(
+                    "publication of receipt {receipt_id} failed after it was staged: {}: {}",
+                    reject.code, reject.message
+                )),
+                other => recovery_fault(format!("publication failed: {other}")),
+            };
+        }
+
+        if fresh {
+            if let Err(error) = transaction.commit().await {
+                return uncertain(format!(
+                    "{operation} staging for receipt {receipt_id} committed an unknown outcome: {error}"
+                ));
+            }
+        } else {
+            drop(transaction);
+        }
+        let mut settlement = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return uncertain(format!(
+                    "settlement transaction for receipt {receipt_id} could not begin: {error}"
+                ))
+            }
+        };
+        let settled = self
+            .adapter
+            .settle_journal(&mut settlement, &space, &receipt_id)
+            .await;
+        let body = match settled {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => {
+                drop(settlement);
+                return uncertain(format!(
+                    "settlement of receipt {receipt_id} failed after it was staged: {}: {}",
+                    reject.code, reject.message
+                ));
+            }
+        };
+        if let Err(error) = settlement.commit().await {
+            return uncertain(format!(
+                "settlement of receipt {receipt_id} committed an unknown outcome: {error}"
+            ));
+        }
+        match serde_json::from_value(body) {
+            Ok(response) => SpokeResult::Ok(response),
+            Err(error) => uncertain(format!(
+                "the settled receipt {receipt_id} does not match its schema: {error}"
+            )),
+        }
+    }
+
+    /// Dismiss one pending candidate and answer the settled receipt, not a `MemoryStage`: the
+    /// same stage → publish → settle fold `review` runs, without the records a decision stages.
+    /// The candidate's admission, revision and idempotency semantics are the adapter's.
+    pub async fn dismiss_candidate(
+        &self,
+        request: &MemoryCandidatesDismissRequest,
+    ) -> SpokeResult<MemoryCandidatesDismissResponse> {
+        let idempotency_key = request.idempotency_key.as_str();
+        let body = match self.forced_request(request) {
+            SpokeResult::Ok(body) => body,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the dismissal staging transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stage = self
+            .adapter
+            .dismiss_candidate(&mut transaction, &principal(&self.caller), body)
+            .await;
+        self.settle_staged(
+            "memory.candidates.dismiss",
+            idempotency_key,
+            stage,
+            transaction,
+        )
+        .await
+    }
+
     /// Review one pending candidate and answer the settled receipt, not a `MemoryStage`.
     ///
     /// The fold stages the whole decision inside one immediate-write transaction, reads the
@@ -895,16 +1674,6 @@ impl Mind {
         decision: &Decision,
         idempotency_key: &str,
     ) -> SpokeResult<MemoryCandidatesReviewResponse> {
-        let publisher = match self.publisher.as_ref() {
-            Some(publisher) => publisher,
-            None => {
-                return reject(
-                    SpokeRejectCode::InvalidInput,
-                    "this Mind handle has no journal publisher, so it cannot settle a review",
-                    "terminal",
-                )
-            }
-        };
         let space = SpaceId::new(self.row.id.as_str());
         let caller = principal(&self.caller);
         let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
@@ -997,142 +1766,13 @@ impl Mind {
                 }),
             )
             .await;
-        enum Staging {
-            Fresh { receipt_id: String },
-            PendingRetry { receipt_id: String },
-        }
-        let staging = match stage {
-            SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => {
-                Staging::Fresh { receipt_id }
-            }
-            SpokeResult::Ok(MemoryStage::Ready(body)) => {
-                drop(transaction);
-                return match serde_json::from_value(body) {
-                    Ok(response) => SpokeResult::Ok(response),
-                    Err(error) => retryable_internal(format!(
-                        "the replayed receipt does not match its schema: {error}"
-                    )),
-                };
-            }
-            SpokeResult::Ok(stage) => {
-                drop(transaction);
-                return retryable_internal(format!(
-                    "review answered an unexpected stage: {stage:?}"
-                ));
-            }
-            SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::OutcomeUncertain => {
-                let key = ReceiptKey {
-                    space: space.clone(),
-                    requester: mindcore_base::boundary::CallerId::new(self.caller.as_str()),
-                    operation: "memory.candidates.review".to_string(),
-                    idempotency_key: idempotency_key.to_string(),
-                };
-                let receipt = match SqliteMemoryRepository
-                    .review_receipt(&mut transaction, &key)
-                    .await
-                {
-                    Ok(Some(ReceiptRead::Retained(receipt))) => receipt,
-                    _other => {
-                        drop(transaction);
-                        return SpokeResult::Reject(reject);
-                    }
-                };
-                Staging::PendingRetry {
-                    receipt_id: receipt.receipt_id.clone(),
-                }
-            }
-            SpokeResult::Reject(reject) => {
-                drop(transaction);
-                return SpokeResult::Reject(reject);
-            }
-        };
-        let (receipt_id, fresh) = match staging {
-            Staging::Fresh { receipt_id } => (receipt_id, true),
-            Staging::PendingRetry { receipt_id } => (receipt_id, false),
-        };
-
-        let intent = match SqliteMemoryRepository
-            .journal_intent(&mut transaction, &space, &receipt_id)
-            .await
-        {
-            Ok(Some(intent)) => intent,
-            Ok(None) => {
-                drop(transaction);
-                return retryable_internal(format!("receipt {receipt_id} has no journaled intent"));
-            }
-            Err(_) => {
-                drop(transaction);
-                return retryable_internal(format!(
-                    "journal intent {receipt_id} could not be read"
-                ));
-            }
-        };
-
-        let publish_targets = intent.targets.clone();
-        let publish = {
-            let publisher = Arc::clone(publisher);
-            tokio::task::spawn_blocking(move || {
-                let result = publisher(&publish_targets);
-                (result, transaction)
-            })
-        };
-        let (published, back) = match publish.await {
-            Ok(pair) => pair,
-            Err(error) => {
-                return retryable_internal(format!("the publication task failed to join: {error}"));
-            }
-        };
-        let transaction = back;
-        if let Err(error) = published {
-            drop(transaction);
-            return match error {
-                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
-                other => retryable_internal(format!("publication failed: {other}")),
-            };
-        }
-
-        if fresh {
-            if let Err(error) = transaction.commit().await {
-                return uncertain(format!(
-                    "review staging for receipt {receipt_id} committed an unknown outcome: {error}"
-                ));
-            }
-        } else {
-            drop(transaction);
-        }
-        let mut settlement = match self.pool.begin_with("BEGIN IMMEDIATE").await {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                return uncertain(format!(
-                    "settlement transaction for receipt {receipt_id} could not begin: {error}"
-                ))
-            }
-        };
-        let settled = self
-            .adapter
-            .settle_journal(&mut settlement, &space, &receipt_id)
-            .await;
-        let body = match settled {
-            SpokeResult::Ok(body) => body,
-            SpokeResult::Reject(reject) => {
-                drop(settlement);
-                return uncertain(format!(
-                    "settlement of receipt {receipt_id} failed after it was staged: {}: {}",
-                    reject.code, reject.message
-                ));
-            }
-        };
-        if let Err(error) = settlement.commit().await {
-            return uncertain(format!(
-                "settlement of receipt {receipt_id} committed an unknown outcome: {error}"
-            ));
-        }
-        match serde_json::from_value(body) {
-            Ok(response) => SpokeResult::Ok(response),
-            Err(error) => uncertain(format!(
-                "the settled receipt {receipt_id} does not match its schema: {error}"
-            )),
-        }
+        self.settle_staged(
+            "memory.candidates.review",
+            idempotency_key,
+            stage,
+            transaction,
+        )
+        .await
     }
 
     /// Read this Mind's judgment over one read transaction, rolled back after the read. The

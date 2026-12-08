@@ -35,7 +35,10 @@ carrier update changes the current judgment. That separation is the product.
 
 `mindcore_runtime::Mind` is the handle over one Mind: `open` is one registry read, and every
 operation re-reads the live state on its own transaction — the handle caches no grant and confers
-none. `capture`, `recall` and `review` compose the memory adapter; `knowledge_get`,
+none. `capture`, `recall` and `review` compose the memory adapter, and the lifecycle operations —
+`ensure_subject`, `get_subject`, `fence_subject`, the candidate discovery and `dismiss_candidate`,
+the record create/get/list/update/promote/delete set, `issue_grant`, `list_grants`, `revoke_grant`,
+`freeze` and `unfreeze` — hand that same adapter one request each. `knowledge_get`,
 `knowledge_put` and `knowledge_list` compose the scoped store; `cognition_read` and `deliberate`
 reach the current judgment and the workflows behind it. No method takes a collection, an owner or
 a viewpoint, and none chooses a subject for you.
@@ -98,7 +101,6 @@ mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 spoke-operations = "0.20.0"
 spoke-schemas = "0.20.0"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
@@ -115,7 +117,7 @@ git `mindcore-runtime` would be two copies of the same types.
 ```rust
 use mindcore_base::boundary::CallerId;
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{Capture, Mind};
+use mindcore_runtime::{Capture, MemorySubjectsEnsureRequest, Mind};
 use mindcore_sqlite::MindStore;
 use serde_json::json;
 use spoke_operations::SpokeResult;
@@ -140,24 +142,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }).await)?;
     let mind = ok(Mind::open(&store, &caller, &row.id).await)?;
 
-    // The host provisions the subject row a memory write needs; `capture` answers NOT_FOUND for
-    // an unknown subject.
-    sqlx::query(
-        "INSERT INTO memory_subjects (space_id, subject_id, status, revision, created_at) \
-         VALUES (?, ?, 'active', 1, '2026-01-01T00:00:00.000Z')",
-    )
-    .bind(row.id.as_str())
-    .bind("wren")
-    .execute(&store.pool())
-    .await?;
+    // The subject a memory write needs is the caller's to name: `ensure_subject` registers it
+    // (and answers `created: false` once it exists). `capture` answers NOT_FOUND for a subject
+    // nobody registered.
+    let subject: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": row.id.as_str(),
+        "subject_id": "wren",
+    }))?;
+    ok(mind.ensure_subject(&subject).await)?;
 
+    // A capture declares its source anchor: the production boundary refuses one without it.
+    let text = "the north gate was closed at dusk";
+    let content = json!({ "text": text });
+    let extensions = json!({
+        "mindcore": { "source_id": "docs/north-gate", "quote_span": { "start": 0, "end": text.len() } },
+    });
     ok(mind.capture(&Capture {
         subject: "wren",
         context: None,
-        content: &json!({ "text": "the north gate was closed at dusk" }),
+        content: &content,
         occurred_at: None,
         kind_hint: None,
         idempotency_key: "capture-north-gate",
+        extensions: Some(&extensions),
     }).await)?;
 
     Ok(())
@@ -221,15 +228,36 @@ descriptors, settlement policy, concurrency bound, chunk version and the per-sou
 and digests — is never rewritten: the same run id and manifest answer the journaled run, and a
 different manifest refuses with `IDEMPOTENCY_CONFLICT` without changing it. `ingest_status` and
 `resume_ingest` read one caller's run back with its chunks in ordinal order; `resume_ingest`
-re-reads the receipt instead of inferring success from the journal. In this slice a run stays
-`declared`: no model is called and no production report exists.
+re-reads the receipt instead of inferring success from the journal.
+
+A run executes under the built-in `mindcore-source-memory-v1` methodology. The host binds an
+extractor reasoner, a reviewer reasoner and a settlement policy with `with_ingest_providers`; the
+trait types they implement are re-exported by `mindcore-runtime`, so a host compiles against that
+crate alone. Every chunk is extracted and reviewed outside any storage transaction, and accepted or
+revised claims settle through the existing capture and review boundaries. The persisted report
+accounts for every proposal — committed record ids, the reviewer's decision and stated reason, or
+the rejected, pending or failed detail. A run is `completed` only when every chunk and proposal is
+terminal; mixed or unresolved work reports `partial` or `failed`. A handle with no bound providers,
+a rebound descriptor or no journal publisher refuses a run that still has work before the first
+model call: a fresh start leaves the run it just journaled `declared` and unadvanced, and a resume
+leaves its run exactly as it was. A run whose every chunk is already terminal but which never wrote
+its report persists that report from the journal without binding any of them. An unsupported
+methodology is refused before any run row is written: a fresh start journals nothing, while a
+resume refuses before any model call and leaves its run exactly as it was.
+
+After reopen, `resume_ingest` continues the same run: completed extractor and reviewer checkpoints
+are revalidated rather than called again, and an uncertain settlement reuses its stable receipt
+identity, so no Memory is duplicated. The produced records are consumed through `recall` and record
+read. `cognition_read` remains a separate Knowledge-carrier read; production never projects Memory
+into it.
 
 Because a run is seeded only from one wholly committed receipt, a **terminal partial** import
 cannot seed a run over its published subset, and two separate imports cannot be merged into one
 run: `start_ingest` takes exactly one receipt's complete ordered outcomes. Continuing a corpus that
 the gate left partial needs a supported batch reconciliation step, which this slice does not
-provide. `resume_ingest` writes no document version, run row or chunk row; the receipt resolver it
-calls may still repair its own receipt row when only the Git decision or head witness is durable.
+provide. `resume_ingest` writes no document version and produces no duplicate Memory; it updates
+the run and chunk checkpoints, the settlement state and the persisted report. The receipt resolver
+it calls may still repair its own receipt row when only the Git decision or head witness is durable.
 
 Chunks are deterministic and lossless. `utf8-lines-v1` ends a chunk at the first newline inside the
 4096-byte window (the newline stays in the chunk) and cuts a longer line at the last code-point
@@ -237,11 +265,14 @@ boundary at or before the bound, hashing each span with BLAKE3; the ordered chun
 exact stored source with no gap or overlap, and each `chunk_id` derives from the document, version,
 ordinal, span and digest.
 
-The journey is asserted from outside the library by a crate that depends on `mindcore-runtime` and
-nothing beneath it:
+The source journey, the material-to-Mind production journey and the Memory lifecycle journey are
+asserted from outside the library by a crate that depends on `mindcore-runtime` and nothing beneath
+it:
 
 ```sh
 cargo test --locked -p mindcore-consumer-tests --test source_ingest
+cargo test --locked -p mindcore-consumer-tests --test material_to_mind
+cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle
 ```
 
 ## Serving a peer

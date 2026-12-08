@@ -1295,6 +1295,10 @@ impl MemoryAdapter {
             freeze_gated: true,
         };
         admission::gate(&self.repository, tx, &gated).await?;
+        // A durable intent for this subject may still owe its own projection: tombstoning now
+        // would let that intent republish pre-deletion bytes over the tombstone.
+        self.withhold_if_unsettled(tx, &op.space, subject_id.as_str())
+            .await?;
         if matches!(current.state, RecordState::Tombstoned { .. }) {
             return Err(Reject::terminal(
                 SpokeRejectCode::InvalidStatusTransition,

@@ -34,7 +34,10 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 
 `mindcore_runtime::Mind` 是一个 Mind 之上的句柄：`open` 只做一次 registry 读取，之后每个操作都在
 自己的事务上重新读取实时状态——句柄不缓存授权，也不授予授权。`capture`、`recall` 与
-`review` 组合 memory adapter；`knowledge_get`、`knowledge_put` 与 `knowledge_list` 组合 scoped
+`review` 组合 memory adapter；生命周期操作——`ensure_subject`、`get_subject`、`fence_subject`、
+candidate 的发现与 `dismiss_candidate`、record 的 create/get/list/update/promote/delete、
+`issue_grant`、`list_grants`、`revoke_grant`，以及 `freeze` 与 `unfreeze`——各自向同一个 adapter
+提交一个请求。`knowledge_get`、`knowledge_put` 与 `knowledge_list` 组合 scoped
 store；`cognition_read` 与 `deliberate` 抵达当前判断及其背后的 workflows。没有任何方法替你选择
 collection、owner 或视角，也没有任何方法替你选择 subject。
 
@@ -91,7 +94,6 @@ mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 spoke-operations = "0.20.0"
 spoke-schemas = "0.20.0"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
@@ -106,7 +108,7 @@ registry 引入。`mindcore-knowledge`、`mindcore-spoke` 与 `mindcore-runtime`
 ```rust
 use mindcore_base::boundary::CallerId;
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{Capture, Mind};
+use mindcore_runtime::{Capture, MemorySubjectsEnsureRequest, Mind};
 use mindcore_sqlite::MindStore;
 use serde_json::json;
 use spoke_operations::SpokeResult;
@@ -131,23 +133,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }).await)?;
     let mind = ok(Mind::open(&store, &caller, &row.id).await)?;
 
-    // 宿主先写入 memory 写操作所需的 subject 行；`capture` 对未知 subject 回答 NOT_FOUND。
-    sqlx::query(
-        "INSERT INTO memory_subjects (space_id, subject_id, status, revision, created_at) \
-         VALUES (?, ?, 'active', 1, '2026-01-01T00:00:00.000Z')",
-    )
-    .bind(row.id.as_str())
-    .bind("wren")
-    .execute(&store.pool())
-    .await?;
+    // memory 写操作所需的 subject 由调用方自己指定：`ensure_subject` 注册它（已存在时回答
+    // `created: false`）。`capture` 对没人注册过的 subject 回答 NOT_FOUND。
+    let subject: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": row.id.as_str(),
+        "subject_id": "wren",
+    }))?;
+    ok(mind.ensure_subject(&subject).await)?;
 
+    // capture 必须声明来源锚点：生产边界会拒绝没有锚点的 capture。
+    let text = "the north gate was closed at dusk";
+    let content = json!({ "text": text });
+    let extensions = json!({
+        "mindcore": { "source_id": "docs/north-gate", "quote_span": { "start": 0, "end": text.len() } },
+    });
     ok(mind.capture(&Capture {
         subject: "wren",
         context: None,
-        content: &json!({ "text": "the north gate was closed at dusk" }),
+        content: &content,
         occurred_at: None,
         kind_hint: None,
         idempotency_key: "capture-north-gate",
+        extensions: Some(&extensions),
     }).await)?;
 
     Ok(())
@@ -196,22 +203,41 @@ cargo run --locked -p mindcore-sqlite --example iteration_01
 extractor 与 reviewer 的 binding 描述符、settlement policy、并发上限、chunk 版本以及每个源文档的 id、版本与
 digest——不会被重写：同一个 run id 与同一份 manifest 回答已记录的运行，不同的 manifest 以
 `IDEMPOTENCY_CONFLICT` 拒绝且不做任何改动。`ingest_status` 与 `resume_ingest` 按 ordinal 顺序读回某个调用者
-的一次运行及其 chunks；`resume_ingest` 重新读取 receipt，而不是从 journal 状态推断成功。本切片中运行始终停在
-`declared`：不调用任何模型，也不存在生产报告。
+的一次运行及其 chunks；`resume_ingest` 重新读取 receipt，而不是从 journal 状态推断成功。
+
+运行在内置的 `mindcore-source-memory-v1` methodology 下执行。宿主通过 `with_ingest_providers` 绑定 extractor
+与 reviewer 两个 reasoner 以及 settlement policy；它们实现的 trait 类型由 `mindcore-runtime` 重新导出，因此
+宿主只依赖这一个 crate 即可编译。每个 chunk 的提取与审查都在任何存储事务之外进行，被接受或修订的 claim 走既有
+的 capture 与 review 边界落定。持久化的 report 为每个 proposal 记账——已提交的 record id、reviewer 的决策与
+理由，或 rejected、pending、failed 的具体原因。只有当每个 chunk 与 proposal 都是终态时运行才是 `completed`；
+混合或未决的工作报告为 `partial` 或 `failed`。未绑定 provider 的 handle、被重新绑定的描述符或缺少
+journal publisher 会拒绝仍有工作的运行，且发生在第一次模型调用之前：全新启动会把它刚记录的运行留在
+`declared` 且未推进，恢复则让运行保持原样。若运行的每个 chunk 都已是终态、只是从未写入 report，则在不绑定
+上述任何协作者的情况下由 journal 持久化该 report。不支持的 methodology 会在写入任何运行行之前被拒绝：
+全新启动不记录任何运行；恢复一份在不支持的 methodology 下记录的运行，会在任何模型调用之前被拒绝并让该
+运行保持原样。
+
+重新打开之后，`resume_ingest` 继续同一次运行：已完成的 extractor 与 reviewer checkpoint 会被重新校验而不是
+再次调用，不确定的 settlement 复用其稳定的 receipt 身份，因此不会重复产生 Memory。产出的 record 通过 `recall`
+与 record read 消费。`cognition_read` 仍是独立的 Knowledge carrier 读取；生产不会把 Memory 投影进它。
 
 因为一次运行只由一份完全提交的 receipt 播种，**终态不完整**的导入既不能用其已发布子集播种运行，也不能把两次
 独立导入合并成一次运行：`start_ingest` 只接受一份 receipt 的完整有序结果。要继续 gate 留下的不完整语料，需要
-本切片未提供的批量对账步骤。`resume_ingest` 不写入任何文档版本、运行行或 chunk 行；它调用的 receipt 解析器在
-只有 Git 决策或 head 见证持久化时，仍可能修复它自己的 receipt 行。
+本切片未提供的批量对账步骤。`resume_ingest` 不写入任何文档版本，也不会重复产生 Memory；它会更新运行与 chunk
+的 checkpoint、settlement 状态以及持久化的 report。它调用的 receipt 解析器在只有 Git 决策或 head 见证持久化
+时，仍可能修复它自己的 receipt 行。
 
 chunk 是确定且无损的。`utf8-lines-v1` 在 4096 字节窗口内遇到第一个换行处结束一个 chunk（换行留在该 chunk
 内），更长的行则在上界之前最后一个 code point 边界处切分，每个 span 用 BLAKE3 计算 digest；按序拼接的 chunk
 字节可以无缝隙、无重叠地重建精确的已存源字节，每个 `chunk_id` 由文档、版本、ordinal、span 与 digest 推导。
 
-这条旅程由库外的 crate 断言，它只依赖 `mindcore-runtime`，不接触其下任何一层：
+源文档旅程、material-to-Mind 生产旅程与 Memory 生命周期旅程都由库外的 crate 断言，它只依赖
+`mindcore-runtime`，不接触其下任何一层：
 
 ```sh
 cargo test --locked -p mindcore-consumer-tests --test source_ingest
+cargo test --locked -p mindcore-consumer-tests --test material_to_mind
+cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle
 ```
 
 ## 服务对端
