@@ -524,6 +524,14 @@ impl GitDocumentStore {
         })
     }
 
+    /// The canonical repository root this store owns.
+    ///
+    /// A host uses this identity to scope its own bookkeeping (for example, a test-only drain or
+    /// park registry); it exposes no Git handle and cannot mutate the repository.
+    pub fn repository_path(&self) -> &Path {
+        self.repo.path()
+    }
+
     /// The repository handle this store owns.
     ///
     /// `pub(crate)`: the raw handle exposes `cas_*` and object helpers that bypass the store's

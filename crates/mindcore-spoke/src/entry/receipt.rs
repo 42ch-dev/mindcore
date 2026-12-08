@@ -159,7 +159,10 @@ pub(crate) async fn receipt_of(
     //    call, and a retry that installed a newer attempt anywhere in this call is caught by the
     //    closing `attempt_seq` comparison.
     #[cfg(test)]
-    gate::park_armed(&format!("receipt-batch:{}", scoped.key()));
+    gate::park_armed(
+        store.repository_path(),
+        &format!("receipt-batch:{}", scoped.key()),
+    );
     let operation = ok!(decided_operation(store, scoped, legacy, &intent.collection).await);
     let decided = ok!(document_job(store, {
         let operation = operation.clone();
@@ -181,7 +184,10 @@ pub(crate) async fn receipt_of(
         None => false,
     };
     #[cfg(test)]
-    gate::park_armed(&format!("receipt-marker:{}", operation.key()));
+    gate::park_armed(
+        store.repository_path(),
+        &format!("receipt-marker:{}", operation.key()),
+    );
 
     // A recorded candidate proved by `(base, candidate)`: one ref read when the head is the base
     // (not published, in-flight poll cheap), outright publication when it is the candidate, and one
@@ -189,14 +195,20 @@ pub(crate) async fn receipt_of(
     let witness = ok!(head_evidence(pool, store, intent).await);
 
     #[cfg(test)]
-    gate::park_armed(&format!("receipt-settled:{}", operation.key()));
+    gate::park_armed(
+        store.repository_path(),
+        &format!("receipt-settled:{}", operation.key()),
+    );
     let settled = ok!(document_job(store, {
         let operation = operation.clone();
         move |store| store.settled_outcome(&operation)
     })
     .await);
     #[cfg(test)]
-    gate::park_armed(&format!("receipt-closing:{}", operation.key()));
+    gate::park_armed(
+        store.repository_path(),
+        &format!("receipt-closing:{}", operation.key()),
+    );
 
     // 4. The settled record is the decision: it wins over a witness that suggests `committed` when
     //    any target it names is unpublished, and its outcomes are what I2 persists.
@@ -701,65 +713,10 @@ fn internal_reject(message: &str) -> SpokeReject {
     }
 }
 
-/// A park point for the one interleaving no deterministic fixture can drive: a settlement landing
-/// between the decision read and the retained-record read.
+/// The test-only per-root park registry shared by receipts, publication and sweep hooks.
 #[cfg(test)]
 pub(crate) mod gate {
-    use std::collections::BTreeSet;
-    use std::sync::{Condvar, LazyLock, Mutex};
-
-    #[derive(Default)]
-    struct State {
-        armed: BTreeSet<String>,
-        parked: BTreeSet<String>,
-        released: BTreeSet<String>,
-    }
-
-    static STATE: LazyLock<(Mutex<State>, Condvar)> =
-        LazyLock::new(|| (Mutex::new(State::default()), Condvar::new()));
-
-    fn state() -> &'static (Mutex<State>, Condvar) {
-        &STATE
-    }
-
-    /// Arm a key: [`park_armed`] blocks at it once, for the test that drives the interleaving.
-    pub(crate) fn arm(key: &str) {
-        let (lock, wake) = state();
-        let mut state = lock.lock().expect("receipt gate");
-        state.armed.insert(key.to_string());
-        wake.notify_all();
-    }
-
-    /// Park here only when the key was armed; every other read passes straight through.
-    pub(crate) fn park_armed(key: &str) {
-        let (lock, wake) = state();
-        let mut state = lock.lock().expect("receipt gate");
-        if !state.armed.contains(key) {
-            return;
-        }
-        state.parked.insert(key.to_string());
-        wake.notify_all();
-        while !state.released.contains(key) {
-            state = wake.wait(state).expect("receipt gate");
-        }
-    }
-
-    /// Block until a thread is parked at this key.
-    pub(crate) fn wait_until_parked(key: &str) {
-        let (lock, wake) = state();
-        let mut state = lock.lock().expect("receipt gate");
-        while !state.parked.contains(key) {
-            state = wake.wait(state).expect("receipt gate");
-        }
-    }
-
-    /// Let a parked thread continue.
-    pub(crate) fn release(key: &str) {
-        let (lock, wake) = state();
-        let mut state = lock.lock().expect("receipt gate");
-        state.released.insert(key.to_string());
-        wake.notify_all();
-    }
+    pub(crate) use crate::entry::test_gate::*;
 }
 
 #[cfg(test)]
@@ -1240,7 +1197,8 @@ mod tests {
         let pool = fixture.db.pool.clone();
         let store = Arc::clone(&fixture.store);
         let key = format!("receipt-settled:{}", operation.key());
-        gate::arm(&key);
+        let root_gate = gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&key);
         let reader = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1249,13 +1207,13 @@ mod tests {
             runtime.block_on(receipt_with(&pool, &store, COLLECTION, PRINCIPAL, request))
         });
 
-        gate::wait_until_parked(&key);
+        root_gate.wait_until_parked(&key);
         std::fs::remove_file(&guard).expect("release the head lock");
         assert_eq!(
             fixture.store.settle_pending().expect("settlement"),
             vec![operation]
         );
-        gate::release(&key);
+        root_gate.release(&key);
 
         let (answer, written) = expect_ok(reader.join().expect("reader"), "the receipt");
         assert_eq!(
@@ -1285,7 +1243,8 @@ mod tests {
         let pool = fixture.db.pool.clone();
         let store = Arc::clone(&fixture.store);
         let key = format!("receipt-closing:{}", operation.key());
-        gate::arm(&key);
+        let root_gate = gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&key);
         let reader = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1294,13 +1253,13 @@ mod tests {
             runtime.block_on(receipt_with(&pool, &store, COLLECTION, PRINCIPAL, request))
         });
 
-        gate::wait_until_parked(&key);
+        root_gate.wait_until_parked(&key);
         std::fs::remove_file(&guard).expect("release the head lock");
         assert_eq!(
             fixture.store.settle_pending().expect("settlement"),
             vec![operation]
         );
-        gate::release(&key);
+        root_gate.release(&key);
 
         let (answer, written) = expect_ok(reader.join().expect("reader"), "the receipt");
         assert_eq!(

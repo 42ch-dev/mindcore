@@ -17,6 +17,8 @@ pub mod review;
 pub mod routing;
 pub mod split;
 pub mod sweep;
+#[cfg(test)]
+mod test_gate;
 
 pub use authority::TenantRepos;
 
