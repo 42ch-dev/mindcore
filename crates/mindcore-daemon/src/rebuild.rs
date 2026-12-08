@@ -59,8 +59,8 @@ pub async fn rebuild(config_path: &Path, tenant: &str) -> Result<Report, DaemonE
         SpokeResult::Ok(db) => db.pool.clone(),
         SpokeResult::Reject(reject) => {
             return Err(DaemonError::Store(format!(
-                "{}: {}",
-                reject.code, reject.message
+                "tenant {tenant}: {}",
+                crate::serve::open_reason(&reject)
             )))
         }
     };

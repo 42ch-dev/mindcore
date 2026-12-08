@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use sqlx::migrate::{Migrate, MigrateError, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{Connection, SqliteConnection, SqlitePool};
 
+use crate::open_lock::OpenLock;
 use crate::schema::{classify, SchemaRefusal, SchemaRefusalKind, StoreError};
 
 pub(crate) static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -91,29 +92,24 @@ fn embedded_versions() -> Vec<i64> {
 
 /// Classifies the database on the connection the migrator will use, before anything is applied.
 ///
-/// A new or empty file gets its migration table here and continues; a file that carries user tables
-/// but no migration table is a schema this build did not write, so it is refused before SQLx would
-/// create the table over it. The returned versions are what preflight observed, for the refusal
-/// raised if a concurrent change still reaches SQLx.
-pub(crate) async fn preflight(conn: &mut SqliteConnection) -> Result<Vec<i64>, StoreError> {
-    let has_migration_table: bool = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+/// Both catalog facts come from one statement, so one snapshot answers whether the migration table
+/// exists and whether user tables do: a fresh file another cooperating opener initialized between
+/// two reads cannot be mistaken for a foreign one. A new or empty file gets its migration table
+/// here and continues; a file that carries user tables but no migration table is a schema this
+/// build did not write, so it is refused before SQLx would create the table over it.
+pub(crate) async fn preflight(connection: &mut SqliteConnection) -> Result<(), StoreError> {
+    let (has_migration_table, has_user_tables): (i64, i64) = sqlx::query_as(
+        "SELECT \
+             EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1), \
+             EXISTS(SELECT 1 FROM sqlite_master \
+                    WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' AND name <> ?1)",
     )
     .bind(MIGRATION_TABLE)
-    .fetch_one(&mut *conn)
-    .await?
-        > 0;
-    let has_user_tables: bool = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM sqlite_master \
-         WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' AND name <> ?1",
-    )
-    .bind(MIGRATION_TABLE)
-    .fetch_one(&mut *conn)
-    .await?
-        > 0;
+    .fetch_one(&mut *connection)
+    .await?;
 
-    if !has_migration_table {
-        if has_user_tables {
+    if has_migration_table == 0 {
+        if has_user_tables != 0 {
             return Err(SchemaRefusal {
                 kind: SchemaRefusalKind::UnrecognizedSchema,
                 applied: Vec::new(),
@@ -122,20 +118,21 @@ pub(crate) async fn preflight(conn: &mut SqliteConnection) -> Result<Vec<i64>, S
             }
             .into());
         }
-        conn.ensure_migrations_table(MIGRATION_TABLE)
+        connection
+            .ensure_migrations_table(MIGRATION_TABLE)
             .await
-            .map_err(|error| migration_error(error, &[]))?;
+            .map_err(migration_sqlx)?;
     }
 
-    if let Some(version) = conn
+    if let Some(version) = connection
         .dirty_version(MIGRATION_TABLE)
         .await
-        .map_err(|error| migration_error(error, &[]))?
+        .map_err(migration_sqlx)?
     {
-        let applied = conn
+        let applied = connection
             .list_applied_migrations(MIGRATION_TABLE)
             .await
-            .map_err(|error| migration_error(error, &[]))?
+            .map_err(migration_sqlx)?
             .into_iter()
             .map(|migration| migration.version)
             .collect();
@@ -148,40 +145,64 @@ pub(crate) async fn preflight(conn: &mut SqliteConnection) -> Result<Vec<i64>, S
         .into());
     }
 
-    let applied = conn
+    let applied = connection
         .list_applied_migrations(MIGRATION_TABLE)
         .await
-        .map_err(|error| migration_error(error, &[]))?;
+        .map_err(migration_sqlx)?;
     classify(&applied, MIGRATOR.migrations.as_ref())?;
-    Ok(applied
-        .into_iter()
-        .map(|migration| migration.version)
-        .collect())
+    Ok(())
 }
 
-/// Maps a SQLx migration error to the stable taxonomy, so a concurrent change that slipped past
-/// preflight still refuses by name instead of exposing a rendered SQLx message.
-pub(crate) fn migration_error(error: MigrateError, applied: &[i64]) -> StoreError {
-    let refusal = |kind, version| SchemaRefusal {
-        kind,
-        applied: applied.to_vec(),
-        embedded: embedded_versions(),
-        version,
-    };
-    match error {
-        MigrateError::VersionMissing(version)
-        | MigrateError::VersionNotPresent(version)
-        | MigrateError::VersionTooNew(version, _) => {
-            refusal(SchemaRefusalKind::NewerSchema, Some(version)).into()
+/// A failed migration-table read or creation is a storage failure, not a schema refusal.
+fn migration_sqlx(error: MigrateError) -> StoreError {
+    StoreError::Sqlx(sqlx::Error::Migrate(Box::new(error)))
+}
+
+/// Maps a migrator failure to the stable taxonomy, taking the applied set from the connection's
+/// state at the failure rather than from the classification that preceded it.
+///
+/// A cooperating opener cannot commit a version this one missed — the store root's open lock
+/// serializes them — but a non-cooperating writer still can, and the SQLx error names that version
+/// without carrying the set it read. The refusal is therefore rebuilt from a fresh read on the
+/// same connection; when that read describes no refusal, the SQLx error is preserved rather than
+/// inventing versions for it.
+pub(crate) async fn migration_failure(
+    connection: &mut SqliteConnection,
+    error: MigrateError,
+) -> StoreError {
+    let classification = matches!(
+        &error,
+        MigrateError::VersionMissing(_)
+            | MigrateError::VersionNotPresent(_)
+            | MigrateError::VersionTooNew(_, _)
+            | MigrateError::VersionMismatch(_)
+            | MigrateError::VersionTooOld(_, _)
+            | MigrateError::Dirty(_)
+    );
+    if classification {
+        if let Some(refusal) = authoritative_refusal(connection).await {
+            return refusal.into();
         }
-        MigrateError::VersionMismatch(version) | MigrateError::VersionTooOld(version, _) => {
-            refusal(SchemaRefusalKind::DivergentSchema, Some(version)).into()
-        }
-        MigrateError::Dirty(version) => {
-            refusal(SchemaRefusalKind::DirtySchema, Some(version)).into()
-        }
-        other => StoreError::Sqlx(sqlx::Error::Migrate(Box::new(other))),
     }
+    migration_sqlx(error)
+}
+
+/// The refusal the connection's own migration table now describes, if it describes one.
+async fn authoritative_refusal(connection: &mut SqliteConnection) -> Option<SchemaRefusal> {
+    let dirty = connection.dirty_version(MIGRATION_TABLE).await.ok()?;
+    let applied = connection
+        .list_applied_migrations(MIGRATION_TABLE)
+        .await
+        .ok()?;
+    if let Some(version) = dirty {
+        return Some(SchemaRefusal {
+            kind: SchemaRefusalKind::DirtySchema,
+            applied: applied.iter().map(|migration| migration.version).collect(),
+            embedded: embedded_versions(),
+            version: Some(version),
+        });
+    }
+    classify(&applied, MIGRATOR.migrations.as_ref()).err()
 }
 
 /// The journal mode every authority database ends up in, applied once the file is known to be
@@ -191,6 +212,121 @@ pub(crate) async fn enable_wal(conn: &mut SqliteConnection) -> Result<(), StoreE
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// Opens the database at `path` for serving, serialized with every other cooperating opener.
+///
+/// The store root's open lock is taken before a connection exists and held until the returned pool
+/// is established. One read-write connection runs the whole window — classification, WAL when the
+/// file is accepted, and the migrator — so the migrator runs on the connection that classified the
+/// file. A refusal closes that connection with no-checkpoint-on-close still enabled and releases the
+/// lock only afterwards: committed frames pending in a `-wal` stay there, and the main database is
+/// not rewritten.
+pub(crate) async fn initialize(path: &Path) -> Result<SqlitePool, StoreError> {
+    let lock = OpenLock::acquire(path).map_err(|error| StoreError::Sqlx(sqlx::Error::Io(error)))?;
+    initialize_locked(path, lock).await
+}
+
+/// [`initialize`] for a caller that already holds the root's lock, so it can serialize the steps
+/// that precede the connection — for a tenant, creating and claiming the authority leaf.
+pub(crate) async fn initialize_locked(
+    path: &Path,
+    lock: OpenLock,
+) -> Result<SqlitePool, StoreError> {
+    let mut connection = initialization_connection(path).await?;
+    if let Err(error) = run_initialization(&mut connection).await {
+        // The refusal is the answer; teardown of an unusable connection must not replace it.
+        let _ = connection.close().await;
+        return Err(error);
+    }
+    connection.close().await?;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(base_options(path))
+        .await?;
+    drop(lock);
+    Ok(pool)
+}
+
+/// The one connection the initialization window uses: the authority options plus no checkpointing
+/// on close, applied before the first statement.
+async fn initialization_connection(path: &Path) -> Result<SqliteConnection, StoreError> {
+    let mut connection = SqliteConnection::connect_with(&base_options(path)).await?;
+    configure_no_checkpoint_on_close(&mut connection).await?;
+    Ok(connection)
+}
+
+/// Turns off SQLite's checkpoint-on-close for this connection.
+///
+/// A store refused while committed frames are pending in its `-wal` must keep those bytes. The last
+/// read-write connection's close is otherwise allowed to fold the frames into the main database and
+/// remove the sidecars, rewriting the very file the refusal promised not to touch, even though no
+/// WAL pragma ran. The setting is per connection, so the pool that serves an accepted store is
+/// established on a fresh connection afterwards and keeps SQLite's normal close.
+async fn configure_no_checkpoint_on_close(
+    connection: &mut SqliteConnection,
+) -> Result<(), StoreError> {
+    let mut locked = connection.lock_handle().await?;
+    let raw = locked.as_raw_handle();
+    let mut previous: std::ffi::c_int = 0;
+    // SAFETY: `raw` is borrowed from `locked`, no pointer escapes the guard, and SQLx's worker
+    // thread is excluded from the handle while the guard is held.
+    let code = unsafe {
+        libsqlite3_sys::sqlite3_db_config(
+            raw.as_ptr(),
+            libsqlite3_sys::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            1,
+            &mut previous,
+        )
+    };
+    #[cfg(test)]
+    note_initialization_handle(raw.as_ptr() as usize);
+    if code != libsqlite3_sys::SQLITE_OK {
+        // The database was never classified, so this is a storage failure, not a schema refusal.
+        return Err(StoreError::Sqlx(sqlx::Error::Configuration(
+            format!("SQLite refused SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE with code {code}").into(),
+        )));
+    }
+    drop(locked);
+    Ok(())
+}
+
+/// Classifies, enables WAL when accepted, and migrates — all on the one connection handed in.
+async fn run_initialization(connection: &mut SqliteConnection) -> Result<(), StoreError> {
+    preflight(connection).await?;
+    enable_wal(connection).await?;
+    run_migrator(connection).await
+}
+
+/// Runs the embedded migrator on the initialization connection and maps its failure from the
+/// connection's own state.
+async fn run_migrator(connection: &mut SqliteConnection) -> Result<(), StoreError> {
+    #[cfg(test)]
+    note_migration_connection(connection).await;
+    match MIGRATOR.run_direct(None, &mut *connection, false).await {
+        Ok(()) => Ok(()),
+        Err(error) => Err(migration_failure(connection, error).await),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The raw handles the initialization window used, in order: the no-checkpoint configuration,
+    /// then the migrator. A unit test asserts both are the same connection.
+    static INITIALIZATION_HANDLES: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn note_initialization_handle(handle: usize) {
+    INITIALIZATION_HANDLES.with(|handles| handles.borrow_mut().push(handle));
+}
+
+#[cfg(test)]
+async fn note_migration_connection(connection: &mut SqliteConnection) {
+    if let Ok(mut locked) = connection.lock_handle().await {
+        note_initialization_handle(locked.as_raw_handle().as_ptr() as usize);
+    }
 }
 
 impl MindStore {
@@ -208,31 +344,23 @@ impl MindStore {
     /// silently diverging from it.
     ///
     /// Before anything is applied, `open` classifies `_sqlx_migrations` against the embedded set on
-    /// the connection the migrator uses. An applied set that is the known prefix of the embedded one
-    /// is served — the remaining files are pending forward work. A database this build cannot serve
-    /// is refused with a named [`SchemaRefusal`]: an applied version it does not embed
+    /// the one connection that will migrate the file, inside the store root's cross-process open
+    /// lock. An applied set that is the known prefix of the embedded one is served — the remaining
+    /// files are pending forward work. A database this build cannot serve is refused with a named
+    /// [`SchemaRefusal`]: an applied version it does not embed
     /// ([`SchemaRefusalKind::NewerSchema`]), a changed historical checksum or a gap in the applied
     /// prefix ([`SchemaRefusalKind::DivergentSchema`]), an unfinished migration
     /// ([`SchemaRefusalKind::DirtySchema`]), or user tables with no migration table
-    /// ([`SchemaRefusalKind::UnrecognizedSchema`]). A refusal touches no bytes: the connection is
-    /// opened without a journal mode, and WAL — a permanent header change — is applied only after
-    /// the file is classified as one this build serves. There is no upgrade, downgrade, recreate or
-    /// data-movement path.
+    /// ([`SchemaRefusalKind::UnrecognizedSchema`]). A refusal rewrites neither the main database nor
+    /// a pending `-wal` (the `-shm` is rebuildable and may change): the connection opens without a
+    /// journal mode, WAL — a permanent header change — is applied only after the file is classified
+    /// as one this build serves, and the refusal connection closes with checkpoint-on-close turned
+    /// off. There is no upgrade, downgrade, recreate or data-movement path.
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(base_options(path))
-            .await?;
-        let mut conn = pool.acquire().await?;
-        let applied = preflight(&mut conn).await?;
-        enable_wal(&mut conn).await?;
-        // The single-connection pool hands the same connection back; passing the borrow to the
-        // migrator makes `open`'s future non-Send, which the addon's async exports reject.
-        drop(conn);
-        MIGRATOR
-            .run(&pool)
-            .await
-            .map_err(|error| migration_error(error, &applied))?;
+        // The whole initialization runs on one connection inside the lock. Blocking on it keeps
+        // `&mut SqliteConnection` out of this future's state: the addon polls `open` without a
+        // reactor, and a borrow held across an await would make the future non-`Send`.
+        let pool = futures_executor::block_on(initialize(path))?;
         Ok(Self {
             pool,
             seam: Arc::new(SnapshotSeam::default()),
@@ -246,5 +374,91 @@ impl MindStore {
     /// A handle to this store's pool, for adapters that bind over the same connection.
     pub fn pool(&self) -> SqlitePool {
         self.pool.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A version this build does not embed, committed by a writer that never takes the open lock.
+    const NEWER: i64 = 9_999;
+
+    fn recorded_handles() -> Vec<usize> {
+        INITIALIZATION_HANDLES.with(|handles| handles.borrow().clone())
+    }
+
+    /// Classification, WAL setup and the migrator run on the one connection the window opened.
+    #[tokio::test]
+    async fn the_initialization_window_uses_one_physical_connection() {
+        INITIALIZATION_HANDLES.with(|handles| handles.borrow_mut().clear());
+        let temp = tempfile::tempdir().expect("private temporary root");
+        let path = temp.path().join("mindcore.db");
+        MindStore::open(&path)
+            .await
+            .expect("open the store")
+            .close()
+            .await;
+
+        let recorded = recorded_handles();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "the no-checkpoint configuration and the migrator both ran"
+        );
+        assert_eq!(
+            recorded[0], recorded[1],
+            "the migrator ran on the connection that classified the file"
+        );
+    }
+
+    /// A version committed after classification still reaches the refusal with its own set.
+    #[tokio::test]
+    async fn a_late_unknown_version_is_refused_with_the_committed_set() {
+        let temp = tempfile::tempdir().expect("private temporary root");
+        let path = temp.path().join("mindcore.db");
+        MindStore::open(&path)
+            .await
+            .expect("create the store")
+            .close()
+            .await;
+
+        let mut connection = initialization_connection(&path)
+            .await
+            .expect("open the initialization connection");
+        preflight(&mut connection)
+            .await
+            .expect("the served set classifies");
+        // A non-cooperating writer commits a version after that classification.
+        let mut writer = SqliteConnection::connect_with(&base_options(&path))
+            .await
+            .expect("open the writer connection");
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (?1, 'written after classification', TRUE, X'00', -1)",
+        )
+        .bind(NEWER)
+        .execute(&mut writer)
+        .await
+        .expect("commit the newer version");
+        writer.close().await.expect("close the writer");
+
+        let error = run_migrator(&mut connection)
+            .await
+            .expect_err("the migrator meets the newer version");
+        connection
+            .close()
+            .await
+            .expect("close the initialization connection");
+        let refusal = match error {
+            StoreError::Schema(refusal) => refusal,
+            other => panic!("expected a schema refusal, got {other:?}"),
+        };
+        assert_eq!(refusal.kind, SchemaRefusalKind::NewerSchema);
+        assert_eq!(refusal.version, Some(NEWER));
+        assert!(
+            refusal.applied.contains(&NEWER),
+            "the applied set comes from the refused state, not from the earlier preflight"
+        );
     }
 }

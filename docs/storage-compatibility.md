@@ -23,8 +23,13 @@ Published files are immutable.
 
 ## What `open` accepts
 
-`open` classifies the database's `_sqlx_migrations` rows against the embedded set on the same
-connection it migrates, before any pending file runs. There is no other compatibility path.
+`open` takes the store root's open lock (`<canonical database directory>/.mindcore-open.lock`)
+before it opens the database and holds it until the serving pool exists. One read-write connection
+then runs the whole initialization window: one catalog snapshot classifies the file, WAL is enabled
+only for a file this build serves, and the migrator runs on that same connection. Cooperating
+openers — direct and tenant, in one process or several — therefore serialize, and no opener can
+classify a file another is halfway through initializing. The lock is advisory: a program that writes
+the file without taking it is outside this promise. There is no other compatibility path.
 
 | Applied state, relative to the embedded set | Result |
 | --- | --- |
@@ -44,15 +49,26 @@ surfaces the addon's refusal envelope uses `SchemaRefusal::into_spoke_reject`: c
 `INVALID_STATUS`, message `"the database schema is not compatible with this build"`, and details
 `{"kind": …, "applied": [...], "embedded": [...], "version": …}`.
 
-A refusal touches no byte of the file: the connection is opened without a journal mode, and WAL is
-applied only after classification accepts the file. A new, missing or empty file is not a refusal:
-it gets the migration table, the whole embedded set applies, and it is served.
+A refusal rewrites neither the main database nor a `-wal` that still holds committed frames: the
+connection is opened without a journal mode, WAL is applied only after classification accepts the
+file, and the refusal connection closes with checkpoint-on-close turned off, so SQLite cannot fold a
+pending WAL into the main file or remove it on the way out. Once every connection is quiescent the
+main file and `-wal` bytes are unchanged; a `-shm` is rebuildable coordination state and may change.
+The lock artifact stays beside the database after success, refusal and crash. A new, missing or empty
+file is not a refusal: it gets the migration table, the whole embedded set applies, and it is served.
 
-A migration that fails while opening leaves no handle and does not record itself. The file's
-earlier statements roll back with the failing one, so the file stays at its previous applied set,
-and the next `open` fails again rather than serving a partially upgraded schema. SQLx's SQLite
-migrator commits each file together with its `_sqlx_migrations` row, so the whole file rolls back; a
-store whose table records an unfinished migration refuses as `DirtySchema`.
+A migration that fails while opening leaves no handle and does not record itself: the *failing
+file's* statements roll back together with its `_sqlx_migrations` row, because SQLx's SQLite migrator
+commits each file as one unit. Files that already committed earlier in the same upgrade stay
+applied, so the store is left at a valid earlier prefix, not at its pre-open set. Reopening retries
+the remaining files, which is why a failure caused by the environment — a full disk, a lock, a
+collision the operator removes — can succeed once the cause is gone, and why the same persistent
+failure refuses again instead of serving a partially upgraded schema.
+
+A recorded unfinished migration is a different state: an applied `_sqlx_migrations` row with
+`success = false` refuses as `DirtySchema` on every build that checks the same row, including the
+one that wrote it, and retrying does not clear it. Keep the store and recover it from a known-good
+copy or a diagnosed repair of that row; `open` never rewrites it.
 
 At the historical `0.1.0` release the embedded set was the single `0001_init.sql`, so `open` ran
 the migrator directly and created a database that already had that schema and recorded `{1}` in
@@ -68,12 +84,21 @@ set is a superset there), and it does not open under any release that rewrote or
 applied. `open` never repairs, downgrades or interprets a database: the only outcomes are "reopen",
 "append the pending files", and "refused with one of the typed refusals above".
 
-A schema refusal is not recoverable in place. A store refused as `NewerSchema` opens normally
-under a later build that embeds the applied versions; until then the file is kept, not deleted. A
-store refused as `DivergentSchema`, `UnrecognizedSchema` or `DirtySchema` is likewise preserved:
-keep the file (or a copy) and open it with the build that produced it. Neither case requires
-recreating the database, and deletion is never a recovery step. A busy, locked, unreadable or
-permission-denied database is retried after the cause is fixed; it is not a migration mismatch.
+A schema refusal is never recovered in place, and recreating the database is never a recovery step.
+
+| Refusal | What the store is | Recovery |
+| --- | --- | --- |
+| `NewerSchema` | an older build meeting a store a newer one wrote | keep it; open it with a build that embeds the applied versions |
+| `DivergentSchema` | applied history this build cannot reconcile (a changed historical checksum, or a gap) | keep it; open it with the build whose migration bytes it recorded |
+| `UnrecognizedSchema` | user tables and no migration table — not a file this product wrote | keep it; only a build that knows that schema can open it |
+| `DirtySchema` | a recorded unfinished migration | keep it; recover from a known-good copy or a diagnosed repair |
+
+To keep a refused store — or to copy any store — preserve the database together with its `-wal` (and
+`-shm`, when present) sidecars. A WAL database's committed state can live in `-wal`, so copying only
+the main file can miss committed rows.
+
+A busy, locked, unreadable or permission-denied database is retried after the cause is fixed; it is
+not a migration mismatch.
 
 ## Rules for the migration set
 

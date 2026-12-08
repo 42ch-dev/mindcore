@@ -34,10 +34,10 @@ use std::sync::Arc;
 use std::os::unix::fs::MetadataExt;
 
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::SqlitePool;
 
-use crate::store::{base_options, enable_wal, migration_error, preflight, MIGRATOR};
+use crate::open_lock::OpenLock;
+use crate::store::initialize_locked;
 use crate::StoreError;
 
 /// The directory under the authority root that holds one directory per tenant.
@@ -434,12 +434,14 @@ impl Drop for LeafClaim<'_> {
 
 /// Open and migrate one tenant directory's authority database.
 ///
-/// The file is created, then claimed, then opened: the claim precedes the pool's first statement,
-/// so a hard link into another tenant's `authority.sqlite3` is refused without that database ever
+/// The file is created, then claimed, then initialized: the claim precedes the first statement, so
+/// a hard link into another tenant's `authority.sqlite3` is refused without that database ever
 /// being written through this handle, and a fresh file is never initialized under an identity
-/// nobody holds. The pool starts without a journal mode and classifies the file before WAL is
-/// applied, so an incompatible newer schema is refused without its bytes being rewritten. The
-/// claim is committed only once the pool and its migration exist, and dropped otherwise.
+/// nobody holds. Initialization is the direct store's own path, so the tenant's directory is the
+/// store root whose open lock serializes this open with every other cooperating opener: one
+/// connection classifies the file before WAL is applied, and an incompatible schema is refused
+/// without the main database or a pending `-wal` being rewritten. The claim is committed only once
+/// the pool and its migration exist, and dropped otherwise.
 async fn open_tenant(
     tenant: &str,
     directory: &Path,
@@ -452,6 +454,14 @@ async fn open_tenant(
     let repo_path = match storage_leaf(directory, "knowledge.git") {
         SpokeResult::Ok(path) => path,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    // The root's open lock is taken before anything under the tenant directory is created or
+    // claimed: a cooperating opener of the same authority then waits instead of racing that
+    // creation (`create_new` would refuse the opener that lost), and no opener classifies a file
+    // another is halfway through initializing. It stays held through the pool's establishment.
+    let open_lock = match OpenLock::acquire(&path) {
+        Ok(lock) => lock,
+        Err(error) => return unopenable(&path, &error.to_string()),
     };
     // The file is created here, before the claim: the pool below writes to the file, so a fresh
     // leaf would otherwise be claimed only after SQLite's first statement had already run on it.
@@ -468,45 +478,10 @@ async fn open_tenant(
     };
     #[cfg(test)]
     note_claim_at_connect(authorities, tenant, &path);
-    let pool = match SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(base_options(&path))
-        .await
-    {
+    let pool = match initialize_locked(&path, open_lock).await {
         Ok(pool) => pool,
-        Err(error) => return unopenable(&path, &error.to_string()),
+        Err(error) => return open_failure(&path, error),
     };
-    let mut conn = match pool.acquire().await {
-        Ok(conn) => conn,
-        Err(error) => {
-            pool.close().await;
-            return unopenable(&path, &error.to_string());
-        }
-    };
-    let applied = match preflight(&mut conn).await {
-        Ok(applied) => applied,
-        Err(error) => {
-            drop(conn);
-            pool.close().await;
-            return open_failure(&path, error);
-        }
-    };
-    if let Err(error) = enable_wal(&mut conn).await {
-        drop(conn);
-        pool.close().await;
-        return open_failure(&path, error);
-    }
-    // The single-connection pool hands the same connection back; passing the borrow to the
-    // migrator makes this future non-Send, which the addon's async exports reject.
-    drop(conn);
-    if let Err(error) = MIGRATOR
-        .run(&pool)
-        .await
-        .map_err(|error| migration_error(error, &applied))
-    {
-        pool.close().await;
-        return open_failure(&path, error);
-    }
     claim.commit();
     // `crate::entry::activate` is the seed transaction; starting it here rather than at
     // `for_tenant`'s return keeps this module to the open policy and leaves the call site to the

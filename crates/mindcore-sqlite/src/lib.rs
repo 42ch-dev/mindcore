@@ -1,6 +1,7 @@
 //! SQLite (SQLx) backend implementing the mindcore-base storage traits over one local database file.
 
 mod knowledge;
+mod open_lock;
 mod repository;
 mod schema;
 mod store;

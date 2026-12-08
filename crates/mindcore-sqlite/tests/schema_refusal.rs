@@ -303,3 +303,234 @@ async fn new_and_empty_files_open() {
         .close()
         .await;
 }
+
+/// The `-wal` file SQLite pairs with a database.
+fn wal_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path
+        .file_name()
+        .expect("the database has a file name")
+        .to_os_string();
+    name.push("-wal");
+    path.with_file_name(name)
+}
+
+/// The store root's open lock, beside the database.
+fn open_lock_path(path: &Path) -> std::path::PathBuf {
+    path.parent()
+        .expect("the database has a store root")
+        .join(".mindcore-open.lock")
+}
+
+/// A database this build wrote, then one newer migration row committed into its `-wal` only: the
+/// fixture is copied the way SQLite documents a hot copy, main file and `-wal` together, while the
+/// writing connection is still open, so the copy really carries committed uncheckpointed frames.
+async fn pending_wal_copy(source: &Path, target: &Path, version: i64) {
+    std::fs::create_dir_all(source.parent().expect("the source has a store root"))
+        .expect("the source's store root");
+    MindStore::open(source)
+        .await
+        .expect("create the source store")
+        .close()
+        .await;
+    let pool = raw_pool(source).await;
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (?1, 'written by a newer build', TRUE, X'00', -1)",
+    )
+    .bind(version)
+    .execute(&pool)
+    .await
+    .expect("record the newer migration in the WAL");
+    let pending = std::fs::metadata(wal_path(source)).expect("the fixture leaves a -wal");
+    assert!(
+        pending.len() > 0,
+        "the fixture leaves committed frames in -wal"
+    );
+
+    std::fs::create_dir_all(target.parent().expect("the copy has a store root"))
+        .expect("the copy's store root");
+    std::fs::copy(source, target).expect("copy the main database");
+    std::fs::copy(wal_path(source), wal_path(target)).expect("copy the pending -wal");
+    // The fixture writer stops after the copy; a checkpoint it runs belongs to the source, not to
+    // the copy the refusal is asserted on.
+    pool.close().await;
+}
+
+/// A refusal of a database whose newer version is committed but uncheckpointed leaves the main
+/// database and the pending `-wal` byte-identical once every fixture connection is gone. The `-shm`
+/// is rebuildable coordination state and is not asserted.
+#[tokio::test]
+async fn a_refusal_keeps_a_pending_wal_byte_identical() {
+    // A real committed, uncheckpointed pending-WAL fixture, not a clean-closed database.
+    const NEWER: i64 = 9_999;
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let source = temp.path().join("source").join("mindcore.db");
+    let copy = temp.path().join("refused").join("mindcore.db");
+    pending_wal_copy(&source, &copy, NEWER).await;
+
+    let before_main = file_bytes(&copy);
+    let before_wal = file_bytes(&wal_path(&copy));
+    let refused = refusal(
+        MindStore::open(&copy)
+            .await
+            .err()
+            .expect("a newer schema is refused"),
+    );
+    assert_eq!(refused.kind, SchemaRefusalKind::NewerSchema);
+    assert_eq!(refused.version, Some(NEWER));
+    assert!(
+        refused.applied.contains(&NEWER),
+        "the refusal names the version it read through the WAL"
+    );
+    assert_eq!(
+        file_bytes(&copy),
+        before_main,
+        "the refused main database is not rewritten by the checkpoint on last close"
+    );
+    assert_eq!(
+        file_bytes(&wal_path(&copy)),
+        before_wal,
+        "the pending -wal is neither checkpointed nor removed"
+    );
+
+    let lock = std::fs::File::open(open_lock_path(&copy)).expect("the lock artifact exists");
+    assert!(
+        lock.try_lock().is_ok(),
+        "the refusal released the open lock"
+    );
+}
+
+/// Cooperating first opens of one fresh store serialize on the root lock, so none of them can read
+/// a half-initialized catalog and call a database this build is creating foreign.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_fresh_opens_serialize_on_the_store_root_lock() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let path = path.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            MindStore::open(&path).await.map(|store| store.pool())
+        }));
+    }
+    for task in tasks {
+        let pool = task
+            .await
+            .expect("the open task")
+            .expect("a fresh store opens for every cooperating opener");
+        let applied: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .expect("read the applied set");
+        assert_eq!(applied, embedded_versions(), "one complete migration set");
+        pool.close().await;
+    }
+    assert!(
+        open_lock_path(&path).is_file(),
+        "the root lock artifact remains"
+    );
+}
+
+/// The open lock is a persistent, regular, owner-only artifact inside the store root, released on
+/// every exit.
+#[tokio::test]
+async fn the_open_lock_is_persistent_and_owner_only() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    MindStore::open(&path)
+        .await
+        .expect("open a new store")
+        .close()
+        .await;
+
+    let lock = open_lock_path(&path);
+    let metadata = std::fs::symlink_metadata(&lock).expect("the artifact outlives the open");
+    assert!(metadata.file_type().is_file(), "a regular file, not a link");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            metadata.permissions().mode() & 0o077,
+            0,
+            "no group or other access on the artifact"
+        );
+    }
+    let released = std::fs::File::open(&lock).expect("the artifact is readable");
+    assert!(
+        released.try_lock().is_ok(),
+        "the successful open released the lock"
+    );
+}
+
+/// A symlink at the lock's name is refused and left where it is: the lock is never taken through a
+/// link and nothing is unlinked.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_at_the_open_lock_is_refused() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    MindStore::open(&path)
+        .await
+        .expect("open a new store")
+        .close()
+        .await;
+    let lock = open_lock_path(&path);
+    std::fs::remove_file(&lock).expect("remove the artifact the first open created");
+    let target = temp.path().join("elsewhere");
+    std::fs::write(&target, b"keep").expect("the symlink's target");
+    std::os::unix::fs::symlink(&target, &lock).expect("plant a symlink at the lock's name");
+
+    let error = MindStore::open(&path)
+        .await
+        .err()
+        .expect("a symlinked lock is refused");
+    assert!(
+        matches!(error, StoreError::Sqlx(_)),
+        "a lock fault is a storage failure, not a schema refusal"
+    );
+    assert!(
+        std::fs::symlink_metadata(&lock)
+            .expect("the symlink survives")
+            .file_type()
+            .is_symlink(),
+        "nothing unlinked the symlink"
+    );
+    assert_eq!(
+        std::fs::read(&target).expect("the target survives"),
+        b"keep",
+        "nothing was written through the link"
+    );
+}
+
+/// The lock's name resolves in the canonical store root: a store reached through a linked parent
+/// root still takes the one inode both openers can compute.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_open_lock_is_confined_to_the_canonical_store_root() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let real = temp.path().join("real");
+    std::fs::create_dir(&real).expect("the canonical store root");
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("a linked store root");
+
+    MindStore::open(&link.join("mindcore.db"))
+        .await
+        .expect("open through the linked root")
+        .close()
+        .await;
+    assert!(
+        real.join(".mindcore-open.lock").is_file(),
+        "the artifact sits in the canonical root"
+    );
+}
+
+/// The public open future is `Send`, which the addon's executor requires.
+#[test]
+fn the_open_future_is_send() {
+    fn assert_send<T: Send>(_: T) {}
+    assert_send(MindStore::open(Path::new("unused.db")));
+}
