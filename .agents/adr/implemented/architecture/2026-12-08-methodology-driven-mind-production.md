@@ -66,10 +66,15 @@ chunks are extracted and reviewed outside any storage transaction, keeping at mo
 concurrency bound of role calls in flight within that supported maximum, and each validated reply is
 checkpointed as soon as it completes so a slow later call never withholds an earlier durable one.
 Settlement runs one proposal at a time. The journaled manifest is re-validated before any advance: a
-handle without the journaled collaborators, a rebound descriptor, a missing journal publisher, an
-unsupported stored methodology or an out-of-range bound refuses before the first model call. A
-refused **fresh** start has already journaled its declared run, so the refusal leaves that run
-declared and unadvanced; a refused resume leaves the existing run exactly as it was.
+handle without the journaled collaborators, a rebound descriptor or a missing journal publisher
+refuses a run that still has work before the first model call. A refused **fresh** start has already
+journaled its declared run, so that refusal leaves the run declared and unadvanced; a refused resume
+leaves the existing run exactly as it was. Every other fresh-start refusal happens before anything is
+journaled: the run id domain, the projection that must name the receipt's complete ordered committed
+sources, the methodology and the concurrency bound are all checked before the run row is written, so
+a fresh start refused for one of them journals nothing. A stored run naming an unsupported
+methodology or an out-of-range bound is refused before any model call and stays exactly as it was
+journaled.
 
 **The report accounts for every item and is the terminal answer.** It is built only from journal
 rows — chunk recovery states, both role output digests, and every proposal's kind, text, anchor,

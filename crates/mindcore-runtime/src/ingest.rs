@@ -1637,6 +1637,25 @@ impl Mind {
             .await
         {
             SpokeResult::Ok(candidate) => candidate,
+            // A revoked or missing grant refuses the run, exactly as a direct read refuses: it is
+            // the live admission's answer, not this proposal's settlement failure.
+            SpokeResult::Reject(reject) if admission_refusal(&reject) => {
+                return SpokeResult::Reject(reject)
+            }
+            // A read no transaction could answer has no durable effect behind it, so the proposal
+            // stays retryable rather than failing the run's accounting for a state no caller saw.
+            SpokeResult::Reject(reject) if retryable_read(&reject) => {
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Pending,
+                    Some(format!(
+                        "the candidate could not be read: {}",
+                        reject.message
+                    )),
+                    true,
+                    Some(candidate_id),
+                    Vec::new(),
+                ))
+            }
             SpokeResult::Reject(reject) => {
                 return SpokeResult::Ok(row(
                     ProposalOutcome::Failed,
@@ -1858,8 +1877,10 @@ impl Mind {
                 match serde_json::from_value(body.get("candidate").cloned().unwrap_or(Value::Null))
                 {
                     Ok(candidate) => SpokeResult::Ok(candidate),
+                    // A body that is not a candidate is the same answer on every attempt, so it
+                    // fails the proposal instead of retrying forever.
                     Err(error) => {
-                        internal(format!("the candidate body is not a candidate: {error}"))
+                        invalid(format!("the candidate body is not a candidate: {error}"))
                     }
                 }
             }
@@ -2274,6 +2295,23 @@ fn recorded_rationale(prior: Option<&ProposalRow>) -> Option<String> {
 /// reclaimed one answers.
 fn admission_refusal(reject: &SpokeReject) -> bool {
     matches!(reject.code, SpokeRejectCode::NotAuthorized)
+}
+
+/// Whether a refused candidate read is transient. The protocol already states this in
+/// `details.retry_class`; a refusal this runtime raised before any transaction existed carries no
+/// class at all, and it is the read that could not begin — retryable, like `Reject::internal`.
+/// Everything else, including a terminal `INTERNAL_ERROR` such as the withholding refusal, is
+/// deterministic and fails the proposal.
+fn retryable_read(reject: &SpokeReject) -> bool {
+    match reject
+        .details
+        .as_ref()
+        .and_then(|details| details.get("retry_class"))
+        .and_then(Value::as_str)
+    {
+        Some(class) => class == "retryable",
+        None => reject.code == SpokeRejectCode::InternalError,
+    }
 }
 
 /// Whether the candidate row still exists. Only classification depends on it: the review receipt
@@ -3057,5 +3095,81 @@ mod guard_tests {
             "a finished run is no longer in flight"
         );
         drop(bob);
+    }
+}
+
+#[cfg(test)]
+mod read_failure_tests {
+    use serde_json::{Map, Value};
+
+    use super::{
+        admission_refusal, internal, invalid, retryable_read, SpokeReject, SpokeRejectCode,
+    };
+    use spoke_operations::spoke_reject;
+
+    fn refusal<T: std::fmt::Debug>(result: super::SpokeResult<T>) -> SpokeReject {
+        match result {
+            super::SpokeResult::Reject(reject) => reject,
+            super::SpokeResult::Ok(value) => panic!("expected a refusal, got {value:?}"),
+        }
+    }
+
+    fn classed(code: SpokeRejectCode, class: &str) -> SpokeReject {
+        let mut details = Map::new();
+        details.insert("retry_class".to_owned(), Value::String(class.to_owned()));
+        refusal::<()>(spoke_reject(
+            code,
+            String::from("storage failure before commit"),
+            Some(details),
+        ))
+    }
+
+    /// Every answer a refused fresh candidate read can carry: the read that never began is
+    /// retryable, the live admission's refusal refuses the run, and only a deterministic refusal
+    /// fails the proposal. The values are the ones the read path itself produces.
+    #[test]
+    fn a_refused_candidate_read_is_classified_by_its_own_typed_answer() {
+        let unstarted = refusal::<()>(internal(
+            "the candidate read could not begin: database is locked",
+        ));
+        assert!(
+            retryable_read(&unstarted),
+            "a read no transaction started is retryable: {unstarted:?}"
+        );
+        assert!(!admission_refusal(&unstarted));
+
+        assert!(
+            retryable_read(&classed(SpokeRejectCode::InternalError, "retryable")),
+            "the protocol's retryable class is retryable"
+        );
+
+        let admission = refusal::<()>(spoke_reject(
+            SpokeRejectCode::NotAuthorized,
+            String::from("the caller is not admitted to the named mind"),
+            None,
+        ));
+        assert!(
+            admission_refusal(&admission),
+            "the live admission's refusal refuses the run: {admission:?}"
+        );
+        assert!(!retryable_read(&admission));
+
+        assert!(
+            !retryable_read(&classed(SpokeRejectCode::InternalError, "terminal")),
+            "a terminal INTERNAL_ERROR (the withholding refusal) fails the proposal once"
+        );
+        assert!(
+            !retryable_read(&classed(SpokeRejectCode::NotFound, "terminal")),
+            "a hidden or reclaimed candidate fails the proposal once"
+        );
+
+        let body = refusal::<()>(invalid(
+            "the candidate body is not a candidate: missing field `kind`",
+        ));
+        assert!(
+            !retryable_read(&body),
+            "a body that is not a candidate never changes: {body:?}"
+        );
+        assert_eq!(body.code, SpokeRejectCode::InvalidInput);
     }
 }
