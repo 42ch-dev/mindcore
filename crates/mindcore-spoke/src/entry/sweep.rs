@@ -338,6 +338,9 @@ impl Sweeper {
                     db.repo_path.display()
                 ))
                 .await;
+                let _registration = store
+                    .mutating_work_registry()
+                    .map(|registry| registry.register());
                 match release(&db.pool, &store, &observed).await {
                     SpokeResult::Ok(Release::Released) => {
                         report.released.push(request_id);
@@ -549,11 +552,17 @@ pub(crate) async fn settle_tenant(
     // settlement was refused or its caller was cancelled) before the connection goes back, so a
     // cancelled pass cannot release the fence while a settlement is still moving heads under it.
     let settling = store.clone();
-    let (settled, completion) =
-        match super::fenced_job(services, fence, move || settling.settle_pending()).await {
-            Ok(pair) => pair,
-            Err(reject) => return Err(reject),
-        };
+    let registration = store
+        .mutating_work_registry()
+        .map(|registry| registry.register());
+    let (settled, completion) = match super::fenced_job(services, fence, registration, move || {
+        settling.settle_pending()
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(reject) => return Err(reject),
+    };
     if let Err(error) = completion {
         return Err(internal(format!(
             "the publication fence could not be completed: {error}"

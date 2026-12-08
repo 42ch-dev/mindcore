@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use sqlx::{Sqlite, Transaction};
 
-use mindcore_spi::HostServices;
+use mindcore_spi::{HostServices, WorkerRegistration};
 
 /// One held transaction, completed by the host's executor on behalf of the worker that owns it.
 pub struct Fence {
@@ -34,8 +34,22 @@ impl Fence {
     ///
     /// This is the rejected-submission path: the host refused the job, so the thread that made the
     /// submission must not drive the pooled transaction itself.
-    pub fn abandon(mut self) {
-        self.hand_off();
+    pub fn abandon(self) {
+        self.abandon_with(None);
+    }
+
+    /// Hand a live fence and its worker registration to the host's executor for rollback.
+    ///
+    /// The registration drops only after the cleanup closure finishes, so a drain cannot empty
+    /// while an abandoned fence still owns a pooled connection.
+    pub fn abandon_with(mut self, registration: Option<WorkerRegistration>) {
+        let Some(transaction) = self.transaction.take() else {
+            return;
+        };
+        self.services.completion().abandon(Box::new(move || {
+            let _registration = registration;
+            let _ = futures_executor::block_on(transaction.rollback());
+        }));
     }
 
     /// The one nonblocking release: the transaction travels to the host's executor.

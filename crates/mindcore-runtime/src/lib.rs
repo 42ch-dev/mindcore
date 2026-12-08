@@ -130,7 +130,8 @@ pub use mindcore_spi::{
 // The execution seams a host composes once: it names its own timer and worker, and no
 // `mindcore-spi` dependency enters its graph for that.
 pub use mindcore_spi::{
-    Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+    Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices,
+    MutatingWorkRegistry, Timer, WorkerRegistration,
 };
 // The record vocabulary a context pack and a validated proposal expose: a consumer reads a
 // pack's records and a cognition proposal without naming `spoke-schemas`.

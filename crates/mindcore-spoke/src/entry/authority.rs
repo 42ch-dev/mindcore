@@ -124,6 +124,8 @@ pub struct TenantRepos {
     /// The execution seams a tenant's open and recovery run under. The cache fills it from the
     /// host's value, and the sweeper and every split write read the same one back.
     services: HostServices,
+    /// The host's drain registry: startup/rebuild mutations stay registered through cleanup.
+    mutating_work: Option<Arc<dyn mindcore_spi::MutatingWorkRegistry>>,
 }
 
 /// The one open of a tenant that has not ended yet.
@@ -185,6 +187,8 @@ impl InFlight {
 /// — so the record is never removed by a caller's `Drop` before recovery ended.
 struct Opening {
     in_flight: Arc<InFlight>,
+    /// Held until cache publication or abandoned cleanup ends.
+    registration: Option<mindcore_spi::WorkerRegistration>,
 }
 
 impl Drop for Opening {
@@ -211,6 +215,7 @@ impl TenantRepos {
             opened: Mutex::new(BTreeMap::new()),
             opening: Arc::default(),
             services: HostServices::single_threaded(),
+            mutating_work: None,
         }
     }
 
@@ -224,6 +229,16 @@ impl TenantRepos {
     /// The execution seams this cache composes.
     pub fn services(&self) -> &HostServices {
         &self.services
+    }
+
+    /// Install the host's drain registry for startup/rebuild mutations.
+    #[must_use]
+    pub fn with_mutating_work_registry(
+        mut self,
+        registry: Arc<dyn mindcore_spi::MutatingWorkRegistry>,
+    ) -> Self {
+        self.mutating_work = Some(registry);
+        self
     }
 
     /// Install the host's one composition before this cache opens anything.
@@ -317,7 +332,17 @@ impl TenantRepos {
             tenant: tenant.to_owned(),
         });
         openings.insert(tenant.to_owned(), Arc::clone(&in_flight));
-        (Arc::clone(&in_flight), Some(Opening { in_flight }))
+        let registration = self
+            .mutating_work
+            .as_ref()
+            .map(|registry| registry.register());
+        (
+            Arc::clone(&in_flight),
+            Some(Opening {
+                in_flight,
+                registration,
+            }),
+        )
     }
 
     /// Run one tenant's open and publish its store, owning the in-flight record until the end.
@@ -354,7 +379,9 @@ impl TenantRepos {
         // served write's first labelled call does not block the worker that awaits this open. The
         // claim and the in-flight owner travel with the job: cancelling this open releases
         // neither — the identity stays taken and the next open of the tenant waits for this one.
+        let job_registration = owner.registration.clone();
         let initialized = off_caller_owned(&self.services, move |_cancelled| {
+            let _job_registration = job_registration;
             (claim, owner, GitDocumentStore::init(&path))
         })
         .await;
@@ -377,7 +404,15 @@ impl TenantRepos {
             }
         };
         let store = match initialized {
-            Ok(store) => Arc::new(store.with_host_services(self.services.clone())),
+            Ok(store) => {
+                let store = store.with_host_services(self.services.clone());
+                match &self.mutating_work {
+                    Some(registry) => {
+                        Arc::new(store.with_mutating_work_registry(Arc::clone(registry)))
+                    }
+                    None => Arc::new(store),
+                }
+            }
             Err(error) => {
                 let reason =
                     format!("the document store for tenant {tenant} could not be opened: {error}");

@@ -284,6 +284,7 @@ async fn publish_guarded<T: Send + 'static>(
     store: GitDocumentStore,
     observed: WriteIntent,
     fence: sqlx::Transaction<'static, sqlx::Sqlite>,
+    registration: Option<mindcore_spi::WorkerRegistration>,
     job: impl FnOnce() -> Result<T, KnowledgeError> + Send + 'static,
 ) -> Result<PublishedJob<T>, SpokeReject> {
     let completion_services = services.clone();
@@ -292,15 +293,17 @@ async fn publish_guarded<T: Send + 'static>(
     let release_pool = pool.clone();
     let release_store = store.clone();
     let release_observed = observed.clone();
+    let job_registration = registration.clone();
     mindcore_spi::off_caller_guarded(
         services,
         fence,
         move |transaction| {
             // The host refused the job: release the pooled transaction on the host's executor,
             // never on the submitting thread.
-            mindcore_sqlite::Fence::new(transaction, release_services).abandon();
+            mindcore_sqlite::Fence::new(transaction, release_services).abandon_with(registration);
         },
         move |cancelled: mindcore_spi::Cancelled, transaction| {
+            let _job_registration = job_registration;
             let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
             let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             let answer = match published {
@@ -487,6 +490,9 @@ async fn steps(
             // would leave two live attempts for one request and orphan the first one's staging set.
             Receipt::Unknown => {
                 if observed.attempt.is_some() && observed.state == IntentState::Staging {
+                    let _registration = store
+                        .mutating_work_registry()
+                        .map(|registry| registry.register());
                     match ok!(sweep::release(pool, store, &observed).await) {
                         Release::Released | Release::Settled | Release::NotReleased => {}
                         Release::Skipped | Release::NeedsDecision => {
@@ -716,6 +722,9 @@ async fn steps(
             }
         };
         let owned = store.clone();
+        let registration = store
+            .mutating_work_registry()
+            .map(|registry| registry.register());
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
             let candidate = candidate.clone();
@@ -725,6 +734,7 @@ async fn steps(
                 store.clone(),
                 observed.clone(),
                 fence,
+                registration,
                 move || owned.publish_sync(&attempt, &candidate),
             )
             .await
@@ -747,6 +757,7 @@ async fn steps(
                 store.clone(),
                 observed.clone(),
                 fence,
+                registration,
                 move || {
                     owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
                 },
@@ -2000,7 +2011,7 @@ mod tests {
         let (services, gate) = crate::entry::host_fixture::gated();
         let fence = expect_ok(super::publish_fence(&pool).await, "the publication fence");
         let awaiting = tokio::spawn(async move {
-            crate::entry::fenced_job(&services, fence, || {
+            crate::entry::fenced_job(&services, fence, None, || {
                 Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
             })
             .await
@@ -2059,7 +2070,7 @@ mod tests {
 
         let mut observed = None;
         for _ in 0..500 {
-            let states = store.attempt_states().expect("attempt states");
+            let states = fixture.store.attempt_states().expect("attempt states");
             let added: Vec<_> = states
                 .into_iter()
                 .filter(|observation| !before.contains(&observation.attempt_id))
@@ -2147,7 +2158,7 @@ mod tests {
             }),
         );
         let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
-        let mut future = Box::pin(crate::entry::fenced_job(&services, fence, || {
+        let mut future = Box::pin(crate::entry::fenced_job(&services, fence, None, || {
             Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
         }));
         let waker = Waker::noop();

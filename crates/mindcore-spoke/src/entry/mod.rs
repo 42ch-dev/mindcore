@@ -56,6 +56,7 @@ pub(crate) async fn begin_attempt_owned(
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     fence: sqlx::Transaction<'static, sqlx::Sqlite>,
+    registration: Option<mindcore_spi::WorkerRegistration>,
     job: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<(Result<T, E>, Result<(), String>), spoke_operations::SpokeReject>
 where
@@ -64,15 +65,17 @@ where
 {
     let job_services = services.clone();
     let release_services = services.clone();
+    let job_registration = registration.clone();
     mindcore_spi::off_caller_guarded(
         services,
         fence,
         move |transaction| {
             // The host refused the job: the pooled transaction is released on the host's executor,
             // never on the thread that made the submission.
-            mindcore_sqlite::Fence::new(transaction, release_services).abandon();
+            mindcore_sqlite::Fence::new(transaction, release_services).abandon_with(registration);
         },
         move |cancelled: mindcore_spi::Cancelled, transaction| {
+            let _job_registration = job_registration;
             let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
             // The accepted job owns the panic path too: it rolls back before the panic leaves this
             // worker, so `Fence::drop` stays the rejected-submission path only.

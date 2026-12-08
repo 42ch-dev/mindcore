@@ -430,6 +430,8 @@ pub struct GitDocumentStore {
     /// The host's worker seam: every Git job this store runs is submitted there by the async
     /// composition that owns the handle. A clone keeps the same value.
     services: mindcore_spi::HostServices,
+    /// The host's drain registry, when this store was opened by a mutating host.
+    mutating_work: Option<Arc<dyn mindcore_spi::MutatingWorkRegistry>>,
 }
 
 /// A document's head commit and the write attribution that commit carries.
@@ -497,6 +499,7 @@ impl GitDocumentStore {
             ancestry_queries: Arc::default(),
             blob_reads: Arc::default(),
             services: mindcore_spi::HostServices::single_threaded(),
+            mutating_work: None,
         };
         recovery::recover(store.repo())?;
         Ok(store)
@@ -517,6 +520,7 @@ impl GitDocumentStore {
             ancestry_queries: Arc::default(),
             blob_reads: Arc::default(),
             services: mindcore_spi::HostServices::single_threaded(),
+            mutating_work: None,
         })
     }
 
@@ -540,6 +544,21 @@ impl GitDocumentStore {
     /// The worker seam this handle was composed with.
     pub fn services(&self) -> &mindcore_spi::HostServices {
         &self.services
+    }
+
+    /// Install the host's drain registry for detached mutating workers.
+    #[must_use]
+    pub fn with_mutating_work_registry(
+        mut self,
+        registry: Arc<dyn mindcore_spi::MutatingWorkRegistry>,
+    ) -> Self {
+        self.mutating_work = Some(registry);
+        self
+    }
+
+    /// The host's drain registry, when this store belongs to a mutating host.
+    pub fn mutating_work_registry(&self) -> Option<&Arc<dyn mindcore_spi::MutatingWorkRegistry>> {
+        self.mutating_work.as_ref()
     }
 
     /// Run one synchronous store body on the host's worker.
