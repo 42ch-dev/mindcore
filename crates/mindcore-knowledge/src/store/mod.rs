@@ -445,6 +445,46 @@ pub struct HeadAttribution {
     pub attribution: Option<Attribution>,
 }
 
+/// One minted attempt whose ownership has not been transferred to an intent.
+///
+/// Dropping it hands the uninstalled credential's revocation to the host's executor without
+/// blocking or submitting to the `Blocking` queue; a confirmed installation disarms it.
+pub struct PendingAttempt {
+    store: GitDocumentStore,
+    credential: Option<AttemptCredential>,
+}
+
+impl PendingAttempt {
+    /// The credential, while this guard still owns it.
+    pub fn credential(&self) -> &AttemptCredential {
+        self.credential
+            .as_ref()
+            .expect("the attempt is installed exactly once")
+    }
+
+    /// Confirmed installation: ownership moves to the intent's recovery path.
+    pub fn install(mut self) -> AttemptCredential {
+        self.credential
+            .take()
+            .expect("the attempt is installed exactly once")
+    }
+}
+
+impl Drop for PendingAttempt {
+    fn drop(&mut self) {
+        let Some(credential) = self.credential.take() else {
+            return;
+        };
+        let store = self.store.clone();
+        self.store
+            .services()
+            .completion()
+            .abandon(Box::new(move || {
+                let _ = store.discard_sync(&credential);
+            }));
+    }
+}
+
 /// One attempt's typed state, without exposing the repository or its refs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttemptObservation {
@@ -620,20 +660,35 @@ impl GitDocumentStore {
         Ok(observations)
     }
 
-    /// Create an attempt on the host's worker; if the caller disappears before the credential can
-    /// be installed on its intent, the worker revokes the uninstalled attempt itself.
+    /// Create an attempt on the host's worker and keep revocation ownership until installation.
+    ///
+    /// The returned [`PendingAttempt`] revokes the uninstalled credential nonblockingly when it is
+    /// dropped — a ready-but-unconsumed mint result or a cancellation during the install await.
+    /// Only a confirmed installation transfers ownership to the intent's recovery path.
     pub async fn begin_attempt_owned(
         &self,
-    ) -> Result<Result<AttemptCredential, KnowledgeError>, mindcore_spi::SpiError> {
+    ) -> Result<Result<PendingAttempt, KnowledgeError>, mindcore_spi::SpiError> {
         let owned = self.clone();
         mindcore_spi::off_caller_owned(self.services(), move |cancelled| {
-            let answer = owned.begin_attempt_sync();
-            if cancelled.is_cancelled() {
-                if let Ok(attempt) = &answer {
-                    let _ = owned.discard_sync(attempt);
+            match owned.begin_attempt_sync() {
+                Ok(credential) => {
+                    if cancelled.is_cancelled() {
+                        // The caller is gone: revoke here and answer the worker's own handoff of
+                        // nothing, so no guard can fire a second revocation.
+                        let _ = owned.discard_sync(&credential);
+                        Ok(PendingAttempt {
+                            store: owned,
+                            credential: None,
+                        })
+                    } else {
+                        Ok(PendingAttempt {
+                            store: owned,
+                            credential: Some(credential),
+                        })
+                    }
                 }
+                Err(error) => Err(error),
             }
-            answer
         })
         .await
     }

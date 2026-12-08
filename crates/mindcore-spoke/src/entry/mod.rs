@@ -43,7 +43,7 @@ pub(crate) async fn git_job<T: Send + 'static>(
 pub(crate) async fn begin_attempt_owned(
     store: &mindcore_knowledge::store::GitDocumentStore,
 ) -> Result<
-    Result<mindcore_spi::knowledge::AttemptCredential, mindcore_spi::knowledge::KnowledgeError>,
+    Result<mindcore_knowledge::store::PendingAttempt, mindcore_spi::knowledge::KnowledgeError>,
     spoke_operations::SpokeReject,
 > {
     store.begin_attempt_owned().await.map_err(host_failure)

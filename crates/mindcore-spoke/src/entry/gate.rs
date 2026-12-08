@@ -270,27 +270,16 @@ struct PublishedJob<T> {
     release: Option<SpokeResult<sweep::Release>>,
 }
 
-/// Run the async SQL release on the host's executor and hand `Release` back to the worker.
-///
-/// The task owns the pool handles and observed intent, so the caller's dropped future never
-/// performs or waits for this cleanup. A wrong erased type is a host contract violation, never a
-/// join refusal.
-fn release_on_host(
-    services: &HostServices,
-    pool: &SqlitePool,
-    store: &GitDocumentStore,
-    observed: &WriteIntent,
-) -> SpokeResult<sweep::Release> {
-    let task = {
-        let pool = pool.clone();
-        let store = store.clone();
-        let observed = observed.clone();
-        Box::pin(async move {
-            Box::new(sweep::release(&pool, &store, &observed).await) as Box<dyn Any + Send>
-        })
-    };
+/// Run one async SQL release segment on the host's executor and hand its typed answer back.
+fn erased_on_host<T, F>(services: &HostServices, task: F) -> SpokeResult<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = SpokeResult<T>> + Send + 'static,
+{
+    let task: std::pin::Pin<Box<dyn std::future::Future<Output = Box<dyn Any + Send>> + Send>> =
+        Box::pin(async move { Box::new(task.await) as Box<dyn Any + Send> });
     match services.completion().complete_erased(task) {
-        Ok(value) => match value.downcast::<SpokeResult<sweep::Release>>() {
+        Ok(value) => match value.downcast::<SpokeResult<T>>() {
             Ok(answer) => *answer,
             Err(_) => {
                 panic!("the host completion service answered another type than its job returned")
@@ -302,6 +291,47 @@ fn release_on_host(
             details: None,
         }),
     }
+}
+
+/// Run the split release: SQL boundary, direct Git cleanup on this worker, SQL boundary, finish.
+///
+/// The Git segment uses synchronous store primitives directly, so a saturated single-slot
+/// `Blocking` queue cannot deadlock on a nested submission. Only the SQL bookkeeping travels to
+/// the host's completion executor.
+fn release_on_host(
+    services: &HostServices,
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+) -> SpokeResult<sweep::Release> {
+    let boundary = |services: &HostServices| {
+        let pool = pool.clone();
+        let store = store.clone();
+        let observed = observed.clone();
+        erased_on_host(services, async move {
+            sweep::release_boundary_phase(&pool, &store, &observed).await
+        })
+    };
+    match boundary(services) {
+        SpokeResult::Ok(Some(answer)) => return SpokeResult::Ok(answer),
+        SpokeResult::Ok(None) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    match sweep::release_git_direct(store, observed) {
+        SpokeResult::Ok(Some(answer)) => return SpokeResult::Ok(answer),
+        SpokeResult::Ok(None) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    match boundary(services) {
+        SpokeResult::Ok(Some(answer)) => return SpokeResult::Ok(answer),
+        SpokeResult::Ok(None) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let pool = pool.clone();
+    let observed = observed.clone();
+    erased_on_host(services, async move {
+        sweep::release_finish(&pool, &observed).await
+    })
 }
 
 /// Publish under the fence with worker-owned cleanup.
@@ -620,7 +650,7 @@ async fn steps(
     let installed = match intent::retry(
         pool,
         &observed,
-        &attempt.0,
+        &attempt.credential().0,
         request.lease_expires_at,
         &admitted,
     )
@@ -628,11 +658,7 @@ async fn steps(
     {
         SpokeResult::Ok(sequence) => sequence,
         SpokeResult::Reject(reject) => {
-            let _ = super::git_job(store, {
-                let attempt = attempt.clone();
-                move |store| store.discard_sync(&attempt)
-            })
-            .await;
+            // The guard revokes the uninstalled attempt nonblockingly when it drops here.
             return SpokeResult::Reject(reject);
         }
     };
@@ -652,16 +678,14 @@ async fn steps(
         let _registration = store
             .mutating_work_registry()
             .map(|registry| registry.register());
-        let _ = super::git_job(store, {
-            let attempt = attempt.clone();
-            move |store| store.discard_sync(&attempt)
-        })
-        .await;
+        // The guard revokes the uninstalled attempt nonblockingly when this call returns.
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
         // so its receipt is the answer. `unknown` says no durable record proves this request
         // published — the put boundary refuses it rather than echo the submitted entry.
         return settle_receipt(pool, store, request, services).await;
     };
+    // Confirmed installation: ownership moves from the guard to the row's recovery path.
+    let attempt = attempt.install();
     observed = advanced(observed, &attempt, sequence);
 
     #[cfg(test)]

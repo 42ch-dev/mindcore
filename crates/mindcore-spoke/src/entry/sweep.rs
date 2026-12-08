@@ -622,12 +622,10 @@ pub async fn release(
     if observed.state != IntentState::Staging {
         return SpokeResult::Ok(Release::NotReleased);
     }
-    let cleared = match release_boundary(pool, store, observed).await {
-        SpokeResult::Ok(cleared) => cleared,
+    match release_boundary_phase(pool, store, observed).await {
+        SpokeResult::Ok(Some(answer)) => return SpokeResult::Ok(answer),
+        SpokeResult::Ok(None) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    };
-    if let Some(answer) = cleared {
-        return SpokeResult::Ok(answer);
     }
     #[cfg(test)]
     gate::park(
@@ -661,9 +659,6 @@ pub async fn release(
             {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    // A held ref lock is not this tenant's failure: I3 did not run, the claims stay
-                    // reserved, and a later pass retries (§5.3, "A pass must not be starved or aborted").
-                    // The revocation marker may already be advanced, so the row is not "untouched".
                     if matches!(error, KnowledgeError::RefBusy) {
                         return SpokeResult::Ok(Release::Skipped);
                     }
@@ -675,8 +670,6 @@ pub async fn release(
                 Err(reject) => return SpokeResult::Reject(reject),
             }
         }
-        // R2 on every pass. A concurrent releaser may have revoked the marker between the read
-        // above and `discard`, which leaves the staging set of that interrupted sweep to this pass.
         match super::git_job(store, {
             let credential = credential.clone();
             move |store| store.discard_staging(&credential)
@@ -695,17 +688,72 @@ pub async fn release(
             }
             Err(reject) => return SpokeResult::Reject(reject),
         }
-        // The boundary again (QC1-01): the first answer is stale the moment a publish queues
-        // behind this pass, and I3 deletes reservations, so the head a single create left in the
-        // window is proved into its receipt or left protected — never deleted blind.
-        let cleared = match release_boundary(pool, store, observed).await {
-            SpokeResult::Ok(cleared) => cleared,
+        match release_boundary_phase(pool, store, observed).await {
+            SpokeResult::Ok(Some(answer)) => return SpokeResult::Ok(answer),
+            SpokeResult::Ok(None) => {}
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        if let Some(answer) = cleared {
-            return SpokeResult::Ok(answer);
         }
     }
+    release_finish(pool, observed).await
+}
+
+/// The SQL half of the I3 boundary, submitted alone so a worker can run it without the Git reads.
+pub(crate) async fn release_boundary_phase(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+) -> SpokeResult<Option<Release>> {
+    release_boundary(pool, store, observed).await
+}
+
+/// The Git-only release segment, run directly on the worker that owns the fence.
+///
+/// It performs no `Blocking::call` and waits for no other job: a saturated worker queue cannot
+/// deadlock it. `RefBusy` skips this pass, exactly as the offloaded path does.
+pub(crate) fn release_git_direct(
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+) -> SpokeResult<Option<Release>> {
+    let Some(attempt) = &observed.attempt else {
+        return SpokeResult::Ok(None);
+    };
+    let credential = AttemptCredential(attempt.clone());
+    let marker = match store.attempt_state(attempt) {
+        Ok(marker) => marker,
+        Err(error) => {
+            return SpokeResult::Reject(internal(format!(
+                "the attempt of {} could not be read: {error}",
+                observed.request_id
+            )))
+        }
+    };
+    if marker == Some(AttemptState::Live) {
+        match store.discard_sync(&credential) {
+            Ok(()) => {}
+            Err(KnowledgeError::RefBusy) => return SpokeResult::Ok(Some(Release::Skipped)),
+            Err(error) => {
+                return SpokeResult::Reject(internal(format!(
+                    "the attempt of {} could not be revoked: {error}",
+                    observed.request_id
+                )))
+            }
+        }
+    }
+    match store.discard_staging(&credential) {
+        Ok(()) => SpokeResult::Ok(None),
+        Err(KnowledgeError::RefBusy) => SpokeResult::Ok(Some(Release::Skipped)),
+        Err(error) => SpokeResult::Reject(internal(format!(
+            "the staging set of {} could not be collected: {error}",
+            observed.request_id
+        ))),
+    }
+}
+
+/// The final SQL segment: the I3 boundary again, then the row release.
+pub(crate) async fn release_finish(
+    pool: &SqlitePool,
+    observed: &WriteIntent,
+) -> SpokeResult<Release> {
     match intent::release(pool, observed).await {
         SpokeResult::Ok(true) => SpokeResult::Ok(Release::Released),
         SpokeResult::Ok(false) => SpokeResult::Ok(Release::NotReleased),
