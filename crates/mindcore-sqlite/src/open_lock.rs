@@ -50,23 +50,49 @@ fn canonical_root(database: &Path) -> io::Result<PathBuf> {
 fn open_artifact(path: &Path) -> io::Result<File> {
     let mut create = OpenOptions::new();
     create.read(true).write(true).create_new(true);
+    hardened(&mut create);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         create.mode(0o600);
     }
-    match create.open(path) {
-        Ok(artifact) => Ok(artifact),
+    let artifact = match create.open(path) {
+        Ok(artifact) => artifact,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let existing = std::fs::symlink_metadata(path)?;
             if !existing.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} is not a regular file", path.display()),
-                ));
+                return Err(not_a_regular_file(path));
             }
-            OpenOptions::new().read(true).write(true).open(path)
+            let mut open = OpenOptions::new();
+            open.read(true).write(true);
+            hardened(&mut open);
+            open.open(path)?
         }
-        Err(error) => Err(error),
+        Err(error) => Err(error)?,
+    };
+    // The name can be swapped between the type check and the open: the handle's own type is the
+    // one the lock is taken on, so a link or a FIFO that slipped through is refused here.
+    if !artifact.metadata()?.is_file() {
+        return Err(not_a_regular_file(path));
     }
+    Ok(artifact)
+}
+
+fn not_a_regular_file(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} is not a regular file", path.display()),
+    )
+}
+
+/// Keeps the artifact's open from following a link or blocking on a FIFO: the close/open ordering
+/// of the record and the name cannot be observed atomically through the path alone.
+fn hardened(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    let _ = options;
 }

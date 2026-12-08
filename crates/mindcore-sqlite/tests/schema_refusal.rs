@@ -506,6 +506,48 @@ async fn a_symlink_at_the_open_lock_is_refused() {
     );
 }
 
+/// A FIFO at the lock's name is refused without blocking: the artifact must be a regular file, and
+/// the open itself is hardened so a FIFO can never stall it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fifo_at_the_open_lock_is_refused_without_blocking() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let lock = open_lock_path(&path);
+    if !matches!(
+        std::process::Command::new("mkfifo").arg(&lock).status(),
+        Ok(status) if status.success()
+    ) {
+        // No `mkfifo` on this host: the symlink case carries the type refusal.
+        return;
+    }
+
+    let error = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        MindStore::open(&path),
+    )
+    .await
+    {
+        Ok(result) => result
+            .err()
+            .expect("a non-regular lock artifact is refused"),
+        Err(_) => panic!("the open blocked on the FIFO lock artifact"),
+    };
+    assert!(
+        matches!(error, StoreError::Sqlx(_)),
+        "a lock fault is a storage failure, not a schema refusal"
+    );
+    assert!(
+        std::fs::symlink_metadata(&lock)
+            .expect("the FIFO survives")
+            .file_type()
+            .is_fifo(),
+        "nothing replaced or unlinked the FIFO"
+    );
+}
+
 /// The lock's name resolves in the canonical store root: a store reached through a linked parent
 /// root still takes the one inode both openers can compute.
 #[cfg(unix)]

@@ -207,10 +207,19 @@ async fn authoritative_refusal(connection: &mut SqliteConnection) -> Option<Sche
 
 /// The journal mode every authority database ends up in, applied once the file is known to be
 /// served: switching to WAL rewrites the file header, and a refusal must not touch the bytes.
+///
+/// The mode SQLite answers is the mode the store now serves under, so anything but `wal` is a
+/// storage failure: this build does not silently serve a rollback-journal database whose file
+/// cannot enter WAL.
 pub(crate) async fn enable_wal(conn: &mut SqliteConnection) -> Result<(), StoreError> {
-    sqlx::query("PRAGMA journal_mode = WAL")
-        .execute(&mut *conn)
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+        .fetch_one(&mut *conn)
         .await?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::Sqlx(sqlx::Error::Configuration(
+            format!("SQLite kept journal mode {mode:?} on a store this build serves").into(),
+        )));
+    }
     Ok(())
 }
 
@@ -594,6 +603,28 @@ mod tests {
             !IDENTITY_VIOLATION.load(Ordering::SeqCst),
             "every window ran the migrator on the connection that classified the file"
         );
+    }
+
+    /// A database SQLite will not move to WAL is a storage failure, never a silently served rollback
+    /// journal. An in-memory database answers `memory` to the WAL request, which is the deterministic
+    /// shape of a store that cannot enter WAL.
+    #[tokio::test]
+    async fn a_store_that_cannot_enter_wal_is_a_storage_failure() {
+        let options = SqliteConnectOptions::new().in_memory(true);
+        let mut connection = SqliteConnection::connect_with(&options)
+            .await
+            .expect("open an in-memory database");
+        let error = enable_wal(&mut connection)
+            .await
+            .expect_err("an in-memory database cannot enter WAL");
+        connection.close().await.expect("close the connection");
+        match error {
+            StoreError::Sqlx(sqlx::Error::Configuration(message)) => assert!(
+                message.to_string().contains("journal mode"),
+                "the failure names the mode SQLite kept: {message}"
+            ),
+            other => panic!("expected a storage failure, got {other:?}"),
+        }
     }
 
     /// A version committed after classification still reaches the refusal with its own set.

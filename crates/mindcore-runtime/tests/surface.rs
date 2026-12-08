@@ -63,23 +63,50 @@ impl Fixture {
         Arc::clone(&self.tenants)
     }
 
-    fn serve(self) -> MindcoreServe {
+    /// The serving side plus the fixture's temporary root, kept alive while the surface is used:
+    /// the served pool attaches the database's WAL on its first statement, so the root must still
+    /// exist when a test queries through the surface.
+    fn serve(self) -> Served {
         let published = Arc::new(Mutex::new(Vec::new()));
         let tenants = self.tenants();
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-        MindcoreServe::new(
-            self.store,
-            tenants,
-            repos,
-            false,
-            move |targets: &[Value]| {
-                published
-                    .lock()
-                    .expect("publish lock")
-                    .push(targets.to_vec());
-                Ok(())
-            },
-        )
+        Served {
+            _dir: self._dir,
+            surface: MindcoreServe::new(
+                self.store,
+                tenants,
+                repos,
+                false,
+                move |targets: &[Value]| {
+                    published
+                        .lock()
+                        .expect("publish lock")
+                        .push(targets.to_vec());
+                    Ok(())
+                },
+            ),
+        }
+    }
+}
+
+/// The serving side plus the fixture's temporary root.
+struct Served {
+    _dir: TempDir,
+    surface: MindcoreServe,
+}
+
+impl Served {
+    /// The fixture's temporary root, for tests that assert it outlives the surface.
+    fn root(&self) -> &std::path::Path {
+        self._dir.path()
+    }
+}
+
+impl std::ops::Deref for Served {
+    type Target = MindcoreServe;
+
+    fn deref(&self) -> &MindcoreServe {
+        &self.surface
     }
 }
 
@@ -865,4 +892,25 @@ async fn the_adoption_face_is_advertised_exactly_when_a_source_is_configured() {
             .is_none(),
         "the absent face answers no adoption probe"
     );
+}
+
+/// The fixture's store root outlives the served surface: the served pool attaches the database's WAL
+/// on its first statement, so an assembly that reads the registry must still find the root. The
+/// fixture once dropped the root with itself, and that read failed as "mind storage is unavailable".
+#[tokio::test]
+async fn the_store_root_outlives_the_served_surface() {
+    let serve = Fixture::open().await.serve();
+    let database = serve.root().join("runtime_serve.db");
+    assert!(database.is_file(), "the root travels with the surface");
+    expect_ok(
+        serve
+            .surface(ServeFaces {
+                knowledge: true,
+                adoption: Some(route("spoke-source", "shared-source")),
+                ..faces(metadata("runtime"))
+            })
+            .await,
+        "the adoption assembly reads the registry",
+    );
+    assert!(database.is_file(), "the root is still there after the read");
 }

@@ -422,27 +422,26 @@ fn store_path_refusal(path: &Path, error: &std::io::Error) -> SpokeReject {
 
 /// What a store that failed to open actually reported, as the refusal's two members.
 ///
-/// The kind is the failure's own: the schema refusal's stable name, or the io error's `ErrorKind`
-/// when sqlx hands one through, otherwise the pool, migration or database error's name, and for a
-/// database error its SQLite code — the one fact a host can act on. `"other"` is never invented in
-/// place of a real answer.
-fn store_open_details(path: &Path, error: &StoreError) -> Option<Map<String, Value>> {
+/// The kind is the failure's own: the io error's `ErrorKind` when sqlx hands one through,
+/// otherwise the pool, migration or database error's name, and for a database error its SQLite
+/// code — the one fact a host can act on. `"other"` is never invented in place of a real answer.
+///
+/// A schema refusal never reaches this projection: it has its own envelope (`into_spoke_reject`),
+/// so this takes the storage error the schema arm leaves over.
+fn store_open_details(path: &Path, error: &sqlx::Error) -> Option<Map<String, Value>> {
     let kind = match error {
-        StoreError::Schema(refusal) => refusal.kind.as_str().to_string(),
-        StoreError::Sqlx(error) => match error {
-            sqlx::Error::Io(io) => io.kind().to_string(),
-            sqlx::Error::Configuration(_) => "configuration".to_string(),
-            sqlx::Error::InvalidArgument(_) => "invalid argument".to_string(),
-            sqlx::Error::Database(database) => database
-                .code()
-                .map_or_else(|| "database".to_string(), |code| format!("database {code}")),
-            sqlx::Error::Migrate(_) => "migration".to_string(),
-            sqlx::Error::PoolTimedOut => "pool timed out".to_string(),
-            sqlx::Error::PoolClosed => "pool closed".to_string(),
-            sqlx::Error::Protocol(_) => "protocol".to_string(),
-            sqlx::Error::RowNotFound => "row not found".to_string(),
-            other => other.to_string(),
-        },
+        sqlx::Error::Io(io) => io.kind().to_string(),
+        sqlx::Error::Configuration(_) => "configuration".to_string(),
+        sqlx::Error::InvalidArgument(_) => "invalid argument".to_string(),
+        sqlx::Error::Database(database) => database
+            .code()
+            .map_or_else(|| "database".to_string(), |code| format!("database {code}")),
+        sqlx::Error::Migrate(_) => "migration".to_string(),
+        sqlx::Error::PoolTimedOut => "pool timed out".to_string(),
+        sqlx::Error::PoolClosed => "pool closed".to_string(),
+        sqlx::Error::Protocol(_) => "protocol".to_string(),
+        sqlx::Error::RowNotFound => "row not found".to_string(),
+        other => other.to_string(),
     };
     let mut details = Map::new();
     details.insert(
@@ -521,7 +520,7 @@ pub async fn open_client(options: ClientOptions) -> ClientResult {
             authenticated: None,
         }),
         Err(StoreError::Schema(refusal)) => ClientResult::refused(&refusal.into_spoke_reject()),
-        Err(error) => ClientResult::refused(&SpokeReject {
+        Err(StoreError::Sqlx(error)) => ClientResult::refused(&SpokeReject {
             code: SpokeRejectCode::InternalError,
             message: format!(
                 "storePath {} could not be opened: {error}",
@@ -610,7 +609,7 @@ pub async fn open_authenticated_client(options: AuthenticatedClientOptions) -> C
         Err(StoreError::Schema(refusal)) => {
             return ClientResult::refused(&refusal.into_spoke_reject())
         }
-        Err(error) => {
+        Err(StoreError::Sqlx(error)) => {
             return ClientResult::refused(&SpokeReject {
                 code: SpokeRejectCode::InternalError,
                 message: format!(
@@ -2121,7 +2120,10 @@ mod tests {
         let error = runtime.block_on(async {
             match mindcore_sqlite::MindStore::open(&store_path).await {
                 Ok(_) => panic!("garbage is not a database"),
-                Err(error) => error,
+                Err(mindcore_sqlite::StoreError::Sqlx(error)) => error,
+                Err(mindcore_sqlite::StoreError::Schema(refusal)) => {
+                    panic!("garbage is a storage failure, not a schema refusal: {refusal:?}")
+                }
             }
         });
         let details = store_open_details(&store_path, &error).expect("details");
