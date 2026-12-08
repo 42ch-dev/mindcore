@@ -238,7 +238,10 @@ impl Mind {
                 adapter: MemoryAdapter::new(false),
                 publisher: None,
                 frame: None,
-                providers: crate::MindProviders::default(),
+                providers: crate::MindProviders {
+                    services: store.services().clone(),
+                    ..crate::MindProviders::default()
+                },
                 scoped: None,
                 port: None,
                 ingest: None,
@@ -350,6 +353,13 @@ impl Mind {
     #[must_use]
     pub fn with_providers(mut self, providers: crate::MindProviders) -> Self {
         self.providers = providers;
+        self
+    }
+
+    /// Compose the host's timer and worker seams for this handle: the same value
+    /// every workflow call, its nested provider calls and its tools run on.
+    pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
+        self.providers.services = services;
         self
     }
 
@@ -646,7 +656,10 @@ impl Mind {
                 SpokeResult::Ok(request) => request,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-        let workflows = SpiMindWorkflows::new(self.workflow_binding());
+        let workflows = SpiMindWorkflows::with_host_services(
+            self.workflow_binding(),
+            self.providers.services.clone(),
+        );
         let caps = self.providers.capabilities();
         match MindWorkflows::recall_context(
             &workflows,
@@ -679,7 +692,10 @@ impl Mind {
             SpokeResult::Ok(request) => request,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let workflows = SpiMindWorkflows::new(self.workflow_binding());
+        let workflows = SpiMindWorkflows::with_host_services(
+            self.workflow_binding(),
+            self.providers.services.clone(),
+        );
         let caps = self.providers.capabilities();
         match workflows
             .absorb_with_body(
@@ -1705,7 +1721,14 @@ impl Mind {
                 );
             }
         }
-        crate::frame_tool::assemble_in_composition(frame, &self.pool, false, arguments).await
+        crate::frame_tool::assemble_in_composition(
+            frame,
+            &self.pool,
+            false,
+            &self.providers.services,
+            arguments,
+        )
+        .await
     }
 
     /// The authenticated knowledge port this handle retained at open, when the host supplied the
@@ -2287,7 +2310,8 @@ impl Mind {
             );
         }
         let binding = MemoryWorkflowBinding::new(self.pool.clone(), false);
-        let mut workflows = SpiMindWorkflows::new(binding);
+        let mut workflows =
+            SpiMindWorkflows::with_host_services(binding, self.providers.services.clone());
         let authenticated = if let Some(frame) = &self.frame {
             workflows = workflows.with_frame_session(frame.clone());
             frame.principal().clone()
@@ -2329,7 +2353,8 @@ impl Mind {
             &self.row.knowledge.collection,
             &self.row.carrier_entry_id,
         );
-        let workflows = SpiMindWorkflows::new(binding);
+        let workflows =
+            SpiMindWorkflows::with_host_services(binding, self.providers.services.clone());
         let request = DeliberateRequest {
             space_id: self.row.id.as_str(),
             subject_id: None,

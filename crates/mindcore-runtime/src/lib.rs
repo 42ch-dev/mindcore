@@ -125,6 +125,11 @@ pub use mindcore_spi::{
     AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DeliberateOutcome, DomainLens,
     Embedder, EmbeddingIdentity, Evidence, LensOutput, ProposalDraft, Recommendation,
 };
+// The execution seams a host composes once: it names its own timer and worker, and no
+// `mindcore-spi` dependency enters its graph for that.
+pub use mindcore_spi::{
+    Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+};
 // The record vocabulary a context pack and a validated proposal expose: a consumer reads a
 // pack's records and a cognition proposal without naming `spoke-schemas`.
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -232,7 +237,20 @@ impl MindcoreServe {
         let publish = Arc::clone(&self.publish);
         let binding = MemoryWorkflowBinding::new(self.store.pool(), self.reflections)
             .with_publisher(move |targets| publish(targets));
-        Arc::new(SpiMindWorkflows::new(binding))
+        Arc::new(SpiMindWorkflows::with_host_services(
+            binding,
+            self.store.services().clone(),
+        ))
+    }
+
+    /// Compose the host's timer and worker seams for this surface.
+    ///
+    /// The store hands them to every handle it opens and the surface's workflows
+    /// and tool providers use the same value, so one served call never mixes two
+    /// hosts' execution ownership.
+    pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
+        self.store = self.store.with_host_services(services);
+        self
     }
 
     #[cfg(test)]
@@ -284,6 +302,11 @@ impl MindcoreServe {
     /// Asynchronous because the adoption source is checked against the registry: the source must
     /// not collide with any Mind that exists at assembly.
     pub async fn surface(&self, faces: ServeFaces) -> SpokeResult<MindcoreSurface> {
+        // One surface runs on one execution ownership: the value the store was
+        // composed with, so a workflow call and its nested provider calls cannot
+        // disagree about where a deadline or a blocking job runs.
+        let mut faces = faces;
+        faces.providers.services = self.store.services().clone();
         if faces.history && !faces.knowledge {
             return SpokeResult::Reject(SpokeReject {
                 code: SpokeRejectCode::InvalidInput,
@@ -330,6 +353,7 @@ impl MindcoreServe {
                     Arc::clone(&principals),
                     Arc::clone(&faces.principal_tenants),
                     self.reflections,
+                    self.store.services().clone(),
                 )
                 .registrations(),
             );

@@ -22,7 +22,9 @@ use mindcore_spi::frame::{
     FrameAdmission, FrameDeps, FrameRequest, FrameSession, SystemFrameClock, Watermark,
 };
 use mindcore_spi::frame_binding::HostExt;
-use mindcore_spi::{MindWorkflows, RetrievalInput, SpiError, SpiMindWorkflows, VisibleSet};
+use mindcore_spi::{
+    HostServices, MindWorkflows, RetrievalInput, SpiError, SpiMindWorkflows, VisibleSet,
+};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MemoryWorkflowBinding;
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
@@ -106,6 +108,7 @@ pub async fn assemble(
     repos: &Arc<TenantRepos>,
     pool: &SqlitePool,
     reflections: bool,
+    services: &HostServices,
     arguments: Value,
 ) -> SpokeResult<Value> {
     let input = match decode(arguments) {
@@ -122,7 +125,7 @@ pub async fn assemble(
         SpokeResult::Ok(composition) => Arc::new(composition),
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    assemble_decoded(composition, pool, reflections, input).await
+    assemble_decoded(composition, pool, reflections, services, input).await
 }
 
 /// Decode the request and assemble through the authenticated composition the handle opened with.
@@ -131,13 +134,14 @@ pub(crate) async fn assemble_in_composition(
     composition: &Arc<FrameComposition>,
     pool: &SqlitePool,
     reflections: bool,
+    services: &HostServices,
     arguments: Value,
 ) -> SpokeResult<Value> {
     let input = match decode(arguments) {
         SpokeResult::Ok(input) => input,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    assemble_decoded(Arc::clone(composition), pool, reflections, input).await
+    assemble_decoded(Arc::clone(composition), pool, reflections, services, input).await
 }
 
 /// The one request decode: every wire member becomes the in-process input it names.
@@ -198,6 +202,7 @@ async fn assemble_decoded(
     composition: Arc<FrameComposition>,
     pool: &SqlitePool,
     reflections: bool,
+    services: &HostServices,
     input: FrameInput,
 ) -> SpokeResult<Value> {
     let request = FrameRequest {
@@ -226,8 +231,11 @@ async fn assemble_decoded(
         freshness: &freshness,
         documents: composition.documents(),
     };
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(pool.clone(), reflections))
-        .with_frame_session(session);
+    let workflows = SpiMindWorkflows::with_host_services(
+        MemoryWorkflowBinding::new(pool.clone(), reflections),
+        services.clone(),
+    )
+    .with_frame_session(session);
     match workflows
         .assemble_mind_frame(principal, &request, &deps, input.now, None)
         .await

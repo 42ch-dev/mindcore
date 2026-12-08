@@ -15,10 +15,10 @@ use serde_json::{json, Value};
 use mindcore_spi::{
     adopt_knowledge_entry, AbsorbCandidateOutcome, ActiveRecallRouter, AdoptionOutcome,
     AdoptionWritePort, CognitiveTaskKind, ContextPack, DefaultPolicy, DeliberateOutcome,
-    DeliberateRequest, DomainLens, Embedder, EmbeddingIdentity, LensOutput, MindCapabilities,
-    MindWorkflows, NoEmbeddings, PolicyDecision, PolicyHook, PromptReasoner, ProposalDraft,
-    Reasoner, RouterCapabilities, RouterIdentity, RoutingPrompt, SettlementDraft, SpiError,
-    StructuredReasonRequest,
+    DeliberateRequest, DomainLens, Embedder, EmbeddingIdentity, HostServices, LensOutput,
+    MindCapabilities, MindWorkflows, NoEmbeddings, PolicyDecision, PolicyHook, PromptReasoner,
+    ProposalDraft, Reasoner, RouterCapabilities, RouterIdentity, RoutingPrompt, SettlementDraft,
+    SpiError, StructuredReasonRequest,
 };
 use spoke_operations::{spoke_reject, KnowledgeEntryPort, SpokeRejectCode, SpokeResult};
 use spoke_schemas::ops::memory_candidates_review_request::Decision;
@@ -27,6 +27,22 @@ use spoke_schemas::{
     Principal,
 };
 
+/// The explicit runtime-free services a fixture composes: inline work, no thread.
+fn bare_services() -> &'static HostServices {
+    static SERVICES: std::sync::LazyLock<HostServices> =
+        std::sync::LazyLock::new(HostServices::single_threaded);
+    &SERVICES
+}
+
+fn bare_caps() -> MindCapabilities<'static> {
+    MindCapabilities {
+        embedder: None,
+        reasoner: None,
+        router: None,
+        policy_hook: None,
+        services: bare_services(),
+    }
+}
 /// The scope id naming the shared source these adoption proofs read from.
 const SOURCE_SCOPE: &str = "spc_shared";
 
@@ -289,6 +305,7 @@ fn external_impls_bind_to_every_capability_trait() {
     );
 
     let _caps = MindCapabilities {
+        services: bare_services(),
         router: Some(router_dyn),
         embedder: Some(embedder_dyn),
         reasoner: Some(reasoner_dyn),
@@ -341,7 +358,7 @@ async fn no_embeddings_reports_unavailable() {
 
 #[test]
 fn mind_capabilities_default_to_empty() {
-    let caps = MindCapabilities::default();
+    let caps = bare_caps();
     assert!(caps.embedder.is_none());
     assert!(caps.reasoner.is_none());
     assert!(caps.policy_hook.is_none());

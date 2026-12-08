@@ -21,7 +21,8 @@ use serde_json::{json, Map, Value};
 
 use mindcore_spi::{
     AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, DomainLens,
-    Embedder, Evidence, MindCapabilities, MindWorkflows, PolicyHook, Reasoner, SpiError,
+    Embedder, Evidence, HostServices, MindCapabilities, MindWorkflows, PolicyHook, Reasoner,
+    SpiError,
 };
 use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
@@ -69,7 +70,7 @@ pub const ASSEMBLE_MIND_FRAME: &str = crate::frame_tool::ASSEMBLE_MIND_FRAME;
 ///
 /// Held as owned handles so a handler can live for the whole responder session; each call borrows
 /// them into [`MindCapabilities`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MindProviders {
     /// Embedding capability, when the host provides one.
     pub embedder: Option<Arc<dyn Embedder>>,
@@ -79,6 +80,26 @@ pub struct MindProviders {
     pub policy_hook: Option<Arc<dyn PolicyHook>>,
     /// Domain lens applied to absorb and deliberate.
     pub lens: Option<Arc<dyn DomainLens>>,
+    /// The host's timer and worker seams; a host with its own supplies them here
+    /// and on the store its handles open.
+    pub services: HostServices,
+}
+
+impl Default for MindProviders {
+    /// The runtime-free composition: provider capabilities are absent, and the
+    /// execution seams are the single-threaded default [`MindStore::open`]
+    /// installs.
+    ///
+    /// [`MindStore::open`]: mindcore_sqlite::MindStore::open
+    fn default() -> Self {
+        Self {
+            embedder: None,
+            reasoner: None,
+            policy_hook: None,
+            lens: None,
+            services: HostServices::single_threaded(),
+        }
+    }
 }
 
 impl MindProviders {
@@ -88,6 +109,7 @@ impl MindProviders {
             embedder: self.embedder.as_deref(),
             reasoner: self.reasoner.as_deref(),
             policy_hook: self.policy_hook.as_deref(),
+            services: &self.services,
         }
     }
 }
@@ -483,6 +505,8 @@ pub(crate) struct ExtensionTools {
     principals: MemoryAdmission,
     principal_tenants: Arc<BTreeMap<String, String>>,
     reflections: bool,
+    /// The host's execution seams: the frame tool builds its own workflow engine.
+    services: HostServices,
 }
 
 impl ExtensionTools {
@@ -495,6 +519,7 @@ impl ExtensionTools {
         principals: MemoryAdmission,
         principal_tenants: Arc<BTreeMap<String, String>>,
         reflections: bool,
+        services: HostServices,
     ) -> Self {
         Self {
             // One entry per surface: history, delete and receipt carry no per-session issuance
@@ -510,6 +535,7 @@ impl ExtensionTools {
             principals,
             principal_tenants,
             reflections,
+            services,
         }
     }
 
@@ -574,6 +600,7 @@ impl ExtensionTools {
         let principals = Arc::clone(&self.principals);
         let principal_tenants = Arc::clone(&self.principal_tenants);
         let reflections = self.reflections;
+        let services = self.services.clone();
         ToolRegistration::new(descriptor, move |responder| {
             let session: Weak<ConnectResponder> = Arc::downgrade(responder);
             let port = Arc::clone(&port);
@@ -583,6 +610,7 @@ impl ExtensionTools {
             let pool = pool.clone();
             let principals = Arc::clone(&principals);
             let principal_tenants = Arc::clone(&principal_tenants);
+            let services = services.clone();
             let handler: ToolHandler = Arc::new(move |arguments: Value| {
                 let session = session.clone();
                 let port = Arc::clone(&port);
@@ -592,6 +620,7 @@ impl ExtensionTools {
                 let pool = pool.clone();
                 let principals = Arc::clone(&principals);
                 let principal_tenants = Arc::clone(&principal_tenants);
+                let services = services.clone();
                 Box::pin(async move {
                     let peer_id = match authenticated_peer(&session) {
                         Ok(peer_id) => peer_id,
@@ -607,6 +636,7 @@ impl ExtensionTools {
                             &repos,
                             &pool,
                             reflections,
+                            &services,
                             arguments,
                         )
                         .await;

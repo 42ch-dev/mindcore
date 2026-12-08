@@ -1,0 +1,230 @@
+//! The host service contract as a consumer sees it: a composed timer that ends a
+//! deadline, a composed worker that runs a job off the awaiting thread, and the
+//! join payload a host keeps unformatted.
+//!
+//! Everything here drives the public surface only and never enters a runtime:
+//! each wait is polled by the test itself, which is what a bare synchronous host
+//! does.
+
+use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer};
+
+/// A bare poll loop: poll, and while still pending wait a millisecond and poll
+/// again. No executor, no waker delivery, so a timer that only reads a clock is
+/// enough.
+fn drive<F: Future>(future: F) -> F::Output {
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut future = std::pin::pin!(future);
+    let started = Instant::now();
+    loop {
+        if let Poll::Ready(outcome) = future.as_mut().poll(&mut context) {
+            return outcome;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the bare loop must not wait forever"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn the_single_threaded_timer_ends_a_deadline_without_a_thread_or_a_wake() {
+    let services = HostServices::single_threaded();
+    let mut timer = services.timer().sleep(Duration::from_millis(25));
+    let started = Instant::now();
+    let elapsed = drive(std::future::poll_fn(move |cx| {
+        if timer.poll(cx).is_ready() {
+            Poll::Ready(started.elapsed())
+        } else {
+            Poll::Pending
+        }
+    }));
+    assert!(
+        elapsed >= Duration::from_millis(25),
+        "the timer cannot fire early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the timer fires once its deadline passed: {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_composed_timer_is_the_one_the_services_hand_out() {
+    /// A host timer that is already expired: the composition, not the crate,
+    /// decides when a deadline ends.
+    struct Expired;
+
+    impl Timer for Expired {
+        fn sleep(&self, _duration: Duration) -> DeadlineTimer {
+            DeadlineTimer::new(Box::pin(std::future::ready(())))
+        }
+    }
+
+    let services = HostServices::new(Arc::new(Expired), Arc::new(ThreadWorker));
+    let mut timer = services.timer().sleep(Duration::from_secs(3600));
+    drive(std::future::poll_fn(move |cx| timer.poll(cx)));
+}
+
+/// A host worker: each job runs on its own thread and a panic comes back as the
+/// payload it was, never as text.
+struct ThreadWorker;
+
+impl Blocking for ThreadWorker {
+    fn call(
+        &self,
+        job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+    ) -> BlockingOutcome<Box<dyn Any + Send>> {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            let _ = sender.send(outcome.map_err(BlockingJoin::new));
+        });
+        BlockingOutcome::new(Box::pin(std::future::poll_fn(move |_| {
+            match receiver.try_recv() {
+                Ok(outcome) => Poll::Ready(outcome),
+                Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+                Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(Err(BlockingJoin::new(
+                    Box::new("the worker thread vanished"),
+                ))),
+            }
+        })))
+    }
+}
+
+/// The timer the worker cases compose: its waits never end, so the job's own
+/// answer is what the test reads.
+fn pending_timer() -> &'static HostServices {
+    static SERVICES: std::sync::LazyLock<HostServices> = std::sync::LazyLock::new(|| {
+        HostServices::new(Arc::new(PendingTimer), Arc::new(ThreadWorker))
+    });
+    &SERVICES
+}
+
+struct PendingTimer;
+
+impl Timer for PendingTimer {
+    fn sleep(&self, _duration: Duration) -> DeadlineTimer {
+        DeadlineTimer::new(Box::pin(std::future::pending()))
+    }
+}
+
+#[test]
+fn a_composed_worker_runs_the_job_off_the_awaiting_thread() {
+    let services = pending_timer();
+    let caller = thread::current().id();
+    let worker = Arc::new(Mutex::new(None));
+    let observed = Arc::clone(&worker);
+    let outcome = drive(
+        services
+            .blocking()
+            .call(Box::new(move || {
+                *observed.lock().expect("worker slot") = Some(thread::current().id());
+                Box::new(7_u32) as Box<dyn Any + Send>
+            }))
+            .into_future(),
+    );
+    let value = outcome
+        .unwrap_or_else(|_| panic!("the composed worker finishes the job"))
+        .downcast::<u32>()
+        .expect("the job's own value comes back unchanged");
+    assert_eq!(*value, 7);
+    let worker = worker.lock().expect("worker slot").expect("the job ran");
+    assert_ne!(
+        worker, caller,
+        "the job runs off the awaiting caller's thread"
+    );
+}
+
+#[test]
+fn a_worker_panic_comes_back_as_its_payload() {
+    let services = pending_timer();
+    let outcome = drive(
+        services
+            .blocking()
+            .call(Box::new(|| -> Box<dyn Any + Send> {
+                panic!("the job failed")
+            }))
+            .into_future(),
+    );
+    let join = match outcome {
+        Ok(_) => panic!("a panicking job did not finish"),
+        Err(join) => join,
+    };
+    assert_eq!(
+        join.downcast::<&str>().expect("the payload, unformatted"),
+        "the job failed"
+    );
+}
+
+/// The inline seam runs finite work where it was submitted and answers ready.
+#[test]
+fn the_single_threaded_worker_runs_inline() {
+    let services = HostServices::single_threaded();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&runs);
+    let caller = thread::current().id();
+    let outcome = drive(
+        services
+            .blocking()
+            .call(Box::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Box::new(thread::current().id()) as Box<dyn Any + Send>
+            }))
+            .into_future(),
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *outcome
+            .unwrap_or_else(|_| panic!("inline work answers"))
+            .downcast::<thread::ThreadId>()
+            .expect("the caller's own thread id"),
+        caller
+    );
+}
+
+/// The composed value is one handle: a clone names the same two seams.
+#[test]
+fn a_cloned_handle_keeps_the_composed_seams() {
+    let services = pending_timer().clone();
+    let caller = thread::current().id();
+    let outcome = drive(
+        services
+            .blocking()
+            .call(Box::new(move || {
+                Box::new(thread::current().id()) as Box<dyn Any + Send>
+            }))
+            .into_future(),
+    );
+    assert_ne!(
+        *outcome
+            .unwrap_or_else(|_| panic!("the cloned handle answers"))
+            .downcast::<thread::ThreadId>()
+            .expect("a thread id"),
+        caller
+    );
+}
+
+/// Compile-time: the deadline wait and a submitted job cross a `Send` boundary,
+/// and the timer needs no `Sync` future.
+#[test]
+fn the_service_values_cross_a_send_boundary() {
+    fn assert_send<T: Send>(_: &T) {}
+    let services = HostServices::single_threaded();
+    let timer: Pin<Box<DeadlineTimer>> = Box::pin(services.timer().sleep(Duration::ZERO));
+    assert_send(&timer);
+    let outcome: BlockingOutcome<Box<dyn Any + Send>> = services
+        .blocking()
+        .call(Box::new(|| Box::new(1_u32) as Box<dyn Any + Send>));
+    assert_send(&outcome);
+}

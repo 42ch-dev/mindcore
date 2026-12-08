@@ -8,18 +8,19 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use mindcore_spi::{
-    page_fact, snapshot_fact, AbsorbCandidateOutcome, AbsorbSnapshot, CandidateLifecycle,
-    CaptureOutcome, CapturedCandidate, CitedRecord, CognitiveTaskKind, DeliberateOutcome,
-    DeliberateRequest, DeliberateSnapshot, DomainLens, Embedder, EmbeddingIdentity, Evidence,
-    LensOutput, MindCapabilities, NoEmbeddings, PageFact, PageVector, PageVectors, PolicyDecision,
-    PolicyHook, ProposalDraft, Reasoner, RecallSnapshot, Recommendation, RecordFill, SettledRecord,
-    SettledRevision, SettlementDraft, SnapshotFact, SpiError, SpiMindWorkflows,
-    StructuredReasonRequest, WorkflowBinding,
+    page_fact, snapshot_fact, AbsorbCandidateOutcome, AbsorbSnapshot, Blocking, BlockingOutcome,
+    CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord, CognitiveTaskKind,
+    DeadlineTimer, DeliberateOutcome, DeliberateRequest, DeliberateSnapshot, DomainLens, Embedder,
+    EmbeddingIdentity, Evidence, HostServices, LensOutput, MindCapabilities, NoEmbeddings,
+    PageFact, PageVector, PageVectors, PolicyDecision, PolicyHook, ProposalDraft, Reasoner,
+    RecallSnapshot, Recommendation, RecordFill, SettledRecord, SettledRevision, SettlementDraft,
+    SnapshotFact, SpiError, SpiMindWorkflows, StructuredReasonRequest, Timer, WorkflowBinding,
 };
 use spoke_operations::{validate_judgment_typed, SpokeRejectCode};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -28,6 +29,49 @@ use spoke_schemas::{
     MemoryCaptureRequest, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
     RetainedRecord,
 };
+
+/// The explicit runtime-free services a fixture composes: inline work, no thread.
+fn bare_services() -> &'static HostServices {
+    static SERVICES: std::sync::LazyLock<HostServices> =
+        std::sync::LazyLock::new(HostServices::single_threaded);
+    &SERVICES
+}
+
+fn bare_caps() -> MindCapabilities<'static> {
+    MindCapabilities {
+        embedder: None,
+        reasoner: None,
+        router: None,
+        policy_hook: None,
+        services: bare_services(),
+    }
+}
+/// The host timer a tokio-driven fixture supplies: a hung provider still ends at
+/// its deadline instead of parking the executor with nothing to wake it.
+struct TokioTimer;
+
+impl Timer for TokioTimer {
+    fn sleep(&self, duration: std::time::Duration) -> DeadlineTimer {
+        DeadlineTimer::new(Box::pin(tokio::time::sleep(duration)))
+    }
+}
+
+/// The worker seam of the same fixture: finite work runs under the test.
+struct InlineWorker;
+
+impl Blocking for InlineWorker {
+    fn call(
+        &self,
+        job: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
+    ) -> BlockingOutcome<Box<dyn std::any::Any + Send>> {
+        BlockingOutcome::new(Box::pin(std::future::ready(Ok(job()))))
+    }
+}
+
+/// Services whose deadline actually fires on the test's runtime.
+fn deadline_services() -> HostServices {
+    HostServices::new(Arc::new(TokioTimer), Arc::new(InlineWorker))
+}
 
 fn principal() -> Principal {
     serde_json::from_value(json!({ "principal_id": "prn_1", "extensions": {} })).expect("principal")
@@ -632,7 +676,10 @@ fn budget(tokens: usize) -> NonZeroUsize {
 
 #[tokio::test]
 async fn workflow_frame_refuses_before_dependencies() {
-    let workflows = SpiMindWorkflows::new(StubBinding::new(vec![snapshot(vec![], vec![])]));
+    let workflows = SpiMindWorkflows::with_host_services(
+        StubBinding::new(vec![snapshot(vec![], vec![])]),
+        bare_services().clone(),
+    );
     frame_support::assert_refusal(&workflows).await;
 }
 
@@ -645,11 +692,13 @@ async fn no_embeddings_preserves_lexical_order_and_provenance() {
         ],
         Vec::new(),
     );
-    let workflows = SpiMindWorkflows::new(StubBinding::new(vec![page]));
+    let workflows =
+        SpiMindWorkflows::with_host_services(StubBinding::new(vec![page]), bare_services().clone());
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         embedder: Some(&NoEmbeddings),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let pack = workflows
@@ -684,12 +733,14 @@ async fn planted_vectors_rerank_only_the_page() {
         ],
         Vec::new(),
     );
-    let workflows = SpiMindWorkflows::new(StubBinding::new(vec![page]));
+    let workflows =
+        SpiMindWorkflows::with_host_services(StubBinding::new(vec![page]), bare_services().clone());
     let embedder = planted_embedder();
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         embedder: Some(&embedder),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let pack = workflows
@@ -719,7 +770,7 @@ async fn a_tombstone_is_never_embedded_or_filled() {
         Vec::new(),
     );
     let binding = StubBinding::new(vec![page]);
-    let workflows = SpiMindWorkflows::new(binding.clone());
+    let workflows = SpiMindWorkflows::with_host_services(binding.clone(), bare_services().clone());
     let embedder = planted_embedder();
     let caps = embedding_caps(&embedder);
 
@@ -766,9 +817,10 @@ fn vector_page(guards_revision: u64) -> Vec<RetainedRecord> {
 
 fn embedding_caps(embedder: &dyn Embedder) -> MindCapabilities<'_> {
     MindCapabilities {
+        services: bare_services(),
         router: None,
         embedder: Some(embedder),
-        ..MindCapabilities::default()
+        ..bare_caps()
     }
 }
 
@@ -785,7 +837,7 @@ fn warm_vectors() -> [(&'static str, u64, Vec<f32>); 3] {
 async fn a_warm_identical_recall_needs_no_provider_call() {
     let binding = StubBinding::new(vec![snapshot(vector_page(1), Vec::new())])
         .seeded(&planted("1"), &warm_vectors());
-    let workflows = SpiMindWorkflows::new(binding.clone());
+    let workflows = SpiMindWorkflows::with_host_services(binding.clone(), bare_services().clone());
     let embedder = planted_embedder();
     let caps = embedding_caps(&embedder);
 
@@ -828,7 +880,7 @@ async fn a_warm_identical_recall_needs_no_provider_call() {
 async fn a_new_query_with_warm_records_embeds_only_the_query() {
     let binding = StubBinding::new(vec![snapshot(vector_page(1), Vec::new())])
         .seeded(&planted("1"), &warm_vectors());
-    let workflows = SpiMindWorkflows::new(binding.clone());
+    let workflows = SpiMindWorkflows::with_host_services(binding.clone(), bare_services().clone());
     let embedder = planted_embedder();
     let caps = embedding_caps(&embedder);
     workflows
@@ -863,7 +915,7 @@ async fn a_new_query_with_warm_records_embeds_only_the_query() {
 async fn a_stale_revision_embeds_only_that_record() {
     let binding = StubBinding::new(vec![snapshot(vector_page(2), Vec::new())])
         .seeded(&planted("1"), &warm_vectors());
-    let workflows = SpiMindWorkflows::new(binding.clone());
+    let workflows = SpiMindWorkflows::with_host_services(binding.clone(), bare_services().clone());
     let embedder = planted_embedder();
 
     workflows
@@ -887,7 +939,7 @@ async fn a_stale_revision_embeds_only_that_record() {
 async fn a_new_identity_embeds_every_record_again() {
     let binding = StubBinding::new(vec![snapshot(vector_page(1), Vec::new())])
         .seeded(&planted("1"), &warm_vectors());
-    let workflows = SpiMindWorkflows::new(binding.clone());
+    let workflows = SpiMindWorkflows::with_host_services(binding.clone(), bare_services().clone());
     let other = PlantedEmbedder {
         identity: planted("2"),
         texts: Arc::new(Mutex::new(Vec::new())),
@@ -924,20 +976,20 @@ async fn an_embedder_free_or_unavailable_recall_probes_no_vector_cache() {
     let binding = StubBinding::new(vec![snapshot(vector_page(1), Vec::new())])
         .seeded(&planted("1"), &warm_vectors());
 
-    let workflows = SpiMindWorkflows::new(binding.clone());
+    let workflows = SpiMindWorkflows::with_host_services(binding.clone(), bare_services().clone());
     let pack = workflows
         .recall_context(
             &principal(),
             &request(Some("north gate")),
             budget(4096),
-            &MindCapabilities::default(),
+            &bare_caps(),
         )
         .await
         .expect("pack");
     assert_eq!(ids(&pack), ["rec_b", "rec_a", "rec_c"], "adapter order");
     assert_eq!(binding.vector_reads(), 0, "no embedder probes nothing");
 
-    let workflows = SpiMindWorkflows::new(binding.clone());
+    let workflows = SpiMindWorkflows::with_host_services(binding.clone(), bare_services().clone());
     let cold = UnavailableEmbedder(planted("1"));
     let pack = workflows
         .recall_context(
@@ -978,7 +1030,7 @@ async fn a_miss_batch_that_goes_unavailable_keeps_the_warm_slot() {
     }
 
     let binding = StubBinding::new(vec![snapshot(vector_page(1), Vec::new())]);
-    let workflows = SpiMindWorkflows::new(binding.clone());
+    let workflows = SpiMindWorkflows::with_host_services(binding.clone(), bare_services().clone());
     let warm = planted_embedder();
     let warm_pack = workflows
         .recall_context(
@@ -1048,7 +1100,7 @@ async fn a_refused_recall_leaves_no_cached_query_vector() {
         snapshot(vector_page(1), Vec::new()),
         snapshot(vector_page(2), Vec::new()),
     ]);
-    let workflows = SpiMindWorkflows::new(binding.clone());
+    let workflows = SpiMindWorkflows::with_host_services(binding.clone(), bare_services().clone());
     let embedder = planted_embedder();
     let caps = embedding_caps(&embedder);
 
@@ -1096,13 +1148,14 @@ async fn a_refused_recall_leaves_no_cached_query_vector() {
 #[tokio::test]
 async fn no_provider_work_runs_before_a_withheld_read_is_refused() {
     let embedder = planted_embedder();
-    let workflows = SpiMindWorkflows::new(RefusingBinding(SpiError::Settlement(
-        spoke_operations::SpokeReject {
+    let workflows = SpiMindWorkflows::with_host_services(
+        RefusingBinding(SpiError::Settlement(spoke_operations::SpokeReject {
             code: SpokeRejectCode::NotAuthorized,
             message: "subject is withheld".to_string(),
             details: None,
-        },
-    )));
+        })),
+        bare_services().clone(),
+    );
 
     let error = workflows
         .recall_context(
@@ -1134,11 +1187,14 @@ async fn budget_counts_both_slots_and_emits_whole_items() {
         [&record_a, &record_b].map(|record| serde_json::to_string(record).expect("size").len());
     let entry_sizes =
         [&entry_a, &entry_b].map(|entry| serde_json::to_string(entry).expect("size").len());
-    let workflows = SpiMindWorkflows::new(StubBinding::new(vec![snapshot(
-        vec![record_a, record_b],
-        vec![entry_a, entry_b],
-    )]));
-    let caps = MindCapabilities::default();
+    let workflows = SpiMindWorkflows::with_host_services(
+        StubBinding::new(vec![snapshot(
+            vec![record_a, record_b],
+            vec![entry_a, entry_b],
+        )]),
+        bare_services().clone(),
+    );
+    let caps = bare_caps();
 
     let exact = workflows
         .recall_context(
@@ -1187,15 +1243,10 @@ async fn changed_revision_returns_revision_conflict() {
             Vec::new(),
         ),
     ]);
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
 
     let error = workflows
-        .recall_context(
-            &principal(),
-            &request(None),
-            budget(4096),
-            &MindCapabilities::default(),
-        )
+        .recall_context(&principal(), &request(None), budget(4096), &bare_caps())
         .await
         .expect_err("a changed snapshot must not release a pack");
 
@@ -1207,21 +1258,17 @@ async fn changed_revision_returns_revision_conflict() {
 
 #[tokio::test]
 async fn current_read_refusal_propagates() {
-    let workflows = SpiMindWorkflows::new(RefusingBinding(SpiError::Settlement(
-        spoke_operations::SpokeReject {
+    let workflows = SpiMindWorkflows::with_host_services(
+        RefusingBinding(SpiError::Settlement(spoke_operations::SpokeReject {
             code: SpokeRejectCode::NotAuthorized,
             message: "principal holds no recall grant".to_string(),
             details: None,
-        },
-    )));
+        })),
+        bare_services().clone(),
+    );
 
     let error = workflows
-        .recall_context(
-            &principal(),
-            &request(None),
-            budget(4096),
-            &MindCapabilities::default(),
-        )
+        .recall_context(&principal(), &request(None), budget(4096), &bare_caps())
         .await
         .expect_err("a refused read must not release a pack");
 
@@ -1242,23 +1289,28 @@ async fn reasoner_permutation_reranks_the_hybrid_page() {
         Vec::new(),
     );
     let embedder = planted_embedder();
-    let hybrid = SpiMindWorkflows::new(StubBinding::new(vec![page.clone()]));
+    let hybrid = SpiMindWorkflows::with_host_services(
+        StubBinding::new(vec![page.clone()]),
+        bare_services().clone(),
+    );
     let without_reasoner = hybrid
         .recall_context(
             &principal(),
             &request(Some("north gate")),
             budget(4096),
             &MindCapabilities {
+                services: bare_services(),
                 router: None,
                 embedder: Some(&embedder),
-                ..MindCapabilities::default()
+                ..bare_caps()
             },
         )
         .await
         .expect("hybrid pack");
     assert_eq!(ids(&without_reasoner), ["rec_a", "rec_c", "rec_b"]);
 
-    let reranked = SpiMindWorkflows::new(StubBinding::new(vec![page]));
+    let reranked =
+        SpiMindWorkflows::with_host_services(StubBinding::new(vec![page]), bare_services().clone());
     let reasoner = FixedReasoner {
         record_ids: vec!["rec_b", "rec_c", "rec_a"],
     };
@@ -1268,10 +1320,11 @@ async fn reasoner_permutation_reranks_the_hybrid_page() {
             &request(Some("north gate")),
             budget(4096),
             &MindCapabilities {
+                services: bare_services(),
                 router: None,
                 embedder: Some(&embedder),
                 reasoner: Some(&reasoner),
-                ..MindCapabilities::default()
+                ..bare_caps()
             },
         )
         .await
@@ -1292,7 +1345,8 @@ async fn reasoner_may_not_widen_or_repeat_the_page() {
     let reasoner = FixedReasoner {
         record_ids: vec!["rec_a", "rec_ghost"],
     };
-    let workflows = SpiMindWorkflows::new(StubBinding::new(vec![page]));
+    let workflows =
+        SpiMindWorkflows::with_host_services(StubBinding::new(vec![page]), bare_services().clone());
 
     let error = workflows
         .recall_context(
@@ -1300,10 +1354,11 @@ async fn reasoner_may_not_widen_or_repeat_the_page() {
             &request(Some("north gate")),
             budget(4096),
             &MindCapabilities {
+                services: bare_services(),
                 router: None,
                 embedder: Some(&embedder),
                 reasoner: Some(&reasoner),
-                ..MindCapabilities::default()
+                ..bare_caps()
             },
         )
         .await
@@ -1792,7 +1847,11 @@ fn absorb_at(
         live: None,
     };
     let seen = Arc::new(Mutex::new(Vec::new()));
-    (SpiMindWorkflows::new(double), recorded, seen)
+    (
+        SpiMindWorkflows::with_host_services(double, bare_services().clone()),
+        recorded,
+        seen,
+    )
 }
 
 /// An absorb double whose capture receipt holds two pending candidates.
@@ -1807,7 +1866,10 @@ fn absorb_two_pending() -> (SpiMindWorkflows, Recorded) {
         captures: AtomicUsize::new(0),
         live: None,
     };
-    (SpiMindWorkflows::new(double), recorded)
+    (
+        SpiMindWorkflows::with_host_services(double, bare_services().clone()),
+        recorded,
+    )
 }
 
 /// An absorb double whose post-settlement warm reads `live`.
@@ -1821,7 +1883,10 @@ fn absorb_with_live(live: SettledRecord) -> (SpiMindWorkflows, Recorded) {
         captures: AtomicUsize::new(0),
         live: Some(live),
     };
-    (SpiMindWorkflows::new(double), recorded)
+    (
+        SpiMindWorkflows::with_host_services(double, bare_services().clone()),
+        recorded,
+    )
 }
 
 #[tokio::test]
@@ -1833,10 +1898,11 @@ async fn promote_settles_through_one_review() {
     };
     let verdict = json!({ "action": "promote", "evidence_ids": ["rec_gate"] });
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -1881,6 +1947,7 @@ async fn the_warm_embeds_the_settled_revision() {
         seen: Arc::new(Mutex::new(Vec::new())),
     };
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&FixedVerdict(
             json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
@@ -1926,6 +1993,7 @@ async fn a_record_that_moved_before_the_live_read_warms_nothing() {
         seen: Arc::new(Mutex::new(Vec::new())),
     };
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&FixedVerdict(
             json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
@@ -1970,10 +2038,11 @@ async fn update_hands_policy_the_typed_target_and_settles_it() {
         "evidence_ids": ["rec_gate"]
     });
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -2022,10 +2091,11 @@ async fn dismiss_submits_a_drop_review() {
         "evidence_ids": ["rec_gate"]
     });
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -2061,10 +2131,11 @@ async fn fabricated_evidence_never_reaches_policy_or_a_write() {
     };
     let verdict = json!({ "action": "promote", "evidence_ids": ["rec_ghost"] });
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let error = workflows
@@ -2091,9 +2162,10 @@ async fn an_update_must_cite_the_record_it_targets() {
         "evidence_ids": []
     });
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&FixedVerdict(verdict)),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let error = workflows
@@ -2109,7 +2181,7 @@ async fn an_update_must_cite_the_record_it_targets() {
 #[tokio::test]
 async fn no_reasoner_keeps_the_capture_result_pending() {
     let (workflows, recorded, _) = absorb(pending_candidate());
-    let caps = MindCapabilities::default();
+    let caps = bare_caps();
 
     let outcomes = workflows
         .absorb(&principal(), &capture_request(), None, &caps)
@@ -2143,7 +2215,7 @@ async fn no_reasoner_keeps_the_capture_result_pending() {
 #[tokio::test]
 async fn a_replay_that_finds_no_marker_writes_none() {
     let (workflows, recorded) = absorb_two_pending();
-    let caps = MindCapabilities::default();
+    let caps = bare_caps();
     recorded.fail_pending_write.store(true, Ordering::SeqCst);
 
     let failed = workflows
@@ -2191,9 +2263,10 @@ async fn default_policy_leaves_the_candidate_pending() {
     let (workflows, recorded, _) = absorb(pending_candidate());
     let verdict = json!({ "action": "promote", "evidence_ids": ["rec_gate"] });
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&FixedVerdict(verdict)),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -2229,9 +2302,10 @@ async fn a_replay_never_settles_what_a_policy_held() {
             &capture_request(),
             None,
             &MindCapabilities {
+                services: bare_services(),
                 router: None,
                 reasoner: Some(&reasoner),
-                ..MindCapabilities::default()
+                ..bare_caps()
             },
         )
         .await
@@ -2253,10 +2327,11 @@ async fn a_replay_never_settles_what_a_policy_held() {
             &capture_request(),
             None,
             &MindCapabilities {
+                services: bare_services(),
                 router: None,
                 reasoner: Some(&reasoner),
                 policy_hook: Some(&policy),
-                ..MindCapabilities::default()
+                ..bare_caps()
             },
         )
         .await
@@ -2283,10 +2358,11 @@ async fn a_policy_rejection_drops_over_the_cited_evidence() {
         "evidence_ids": ["rec_gate"]
     });
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -2317,9 +2393,10 @@ async fn a_policy_rejection_drops_over_the_cited_evidence() {
 async fn a_consumed_candidate_reports_its_recorded_outcome() {
     let (workflows, recorded, _) = absorb(consumed_candidate());
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&UnreachableReasoner),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -2340,7 +2417,7 @@ async fn a_consumed_candidate_reports_its_recorded_outcome() {
 #[tokio::test]
 async fn no_reasoner_replay_reports_the_recorded_outcome() {
     let (workflows, recorded, _) = absorb_replayed(consumed_candidate());
-    let caps = MindCapabilities::default();
+    let caps = bare_caps();
 
     let outcomes = workflows
         .absorb(&principal(), &capture_request(), None, &caps)
@@ -2361,9 +2438,10 @@ async fn no_reasoner_replay_reports_the_recorded_outcome() {
 async fn a_dismissed_candidate_reports_the_record_it_updated() {
     let (workflows, recorded, _) = absorb_after_update(dismissed_candidate(), Some("rec_gate"));
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&UnreachableReasoner),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -2387,9 +2465,10 @@ async fn a_dismissed_candidate_reports_the_record_it_updated() {
 async fn a_dismissed_candidate_without_a_settled_update_is_dropped() {
     let (workflows, recorded, _) = absorb(dismissed_candidate());
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&UnreachableReasoner),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -2457,10 +2536,11 @@ async fn a_lens_adds_its_domain_guidance_to_the_absorb_prompt() {
     };
     let reasoner = LensAwareReasoner(Arc::clone(&prompt));
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -2877,17 +2957,18 @@ async fn deliberate_refuses_a_basis_record_without_a_source_anchor() {
         RetainedRecord::TombstonedRecord(record) => record.provenance.anchors.clear(),
     }
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -2935,7 +3016,7 @@ async fn deliberate_refuses_an_unanchored_record_cited_only_in_record_ids() {
         RetainedRecord::TombstonedRecord(record) => record.provenance.anchors.clear(),
     }
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let mut verdict = promote_verdict();
     verdict["record_ids"] = json!(["rec_gate", "rec_plain"]);
     let reasoner = DeliberateReasoner {
@@ -2944,10 +3025,11 @@ async fn deliberate_refuses_an_unanchored_record_cited_only_in_record_ids() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -2995,7 +3077,7 @@ async fn deliberate_refuses_an_unanchored_record_cited_in_a_none_verdict() {
         RetainedRecord::TombstonedRecord(record) => record.provenance.anchors.clear(),
     }
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: json!({
             "recommendation": { "kind": "none" },
@@ -3007,10 +3089,11 @@ async fn deliberate_refuses_an_unanchored_record_cited_in_a_none_verdict() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3062,17 +3145,18 @@ async fn deliberate_refuses_a_record_whose_anchor_omits_the_quote_span() {
         RetainedRecord::TombstonedRecord(record) => record.provenance.anchors = span_only,
     }
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3111,17 +3195,18 @@ async fn deliberate_settles_the_stamped_record_onto_the_committed_carrier() {
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
     let citations = binding.citations();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3217,7 +3302,7 @@ async fn deliberate_hands_the_binding_its_request_deadline() {
 
     let binding = DeliberateDouble::new();
     let deadlines = binding.deadlines();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner_entered = Arc::new(Mutex::new(None));
     let reasoner_handed = Arc::new(Mutex::new(None));
     let reasoner = SlowReasoner::new(
@@ -3227,10 +3312,11 @@ async fn deliberate_hands_the_binding_its_request_deadline() {
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3299,17 +3385,18 @@ async fn deliberate_hands_the_binding_its_request_deadline() {
 async fn an_empty_explicit_assessment_context_is_a_caller_input_error() {
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3383,17 +3470,18 @@ async fn deliberate_refuses_fabricated_references_before_any_write() {
     for verdict in verdicts.drain(..) {
         let binding = DeliberateDouble::new();
         let settlements = binding.settlements();
-        let workflows = SpiMindWorkflows::new(binding);
+        let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
         let reasoner = DeliberateReasoner {
             verdict,
             calls: Arc::new(AtomicUsize::new(0)),
         };
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            services: bare_services(),
             router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
-            ..MindCapabilities::default()
+            ..bare_caps()
         };
         let holder = deliberate_holder();
         let target = deliberate_target();
@@ -3428,7 +3516,7 @@ async fn deliberate_refuses_fabricated_references_before_any_write() {
 async fn deliberate_lens_violation_refuses_before_policy_and_write() {
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
@@ -3436,10 +3524,11 @@ async fn deliberate_lens_violation_refuses_before_policy_and_write() {
     let lens = RefusingAdrLens(Arc::new(Mutex::new(None)));
     let policy = UnreachablePolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3512,7 +3601,7 @@ impl DomainLens for RefusingNoneLens {
 async fn deliberate_lens_refuses_a_none_recommendation() {
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: json!({
             "recommendation": { "kind": "none" },
@@ -3525,10 +3614,11 @@ async fn deliberate_lens_refuses_a_none_recommendation() {
     let lens = RefusingNoneLens(Arc::new(Mutex::new(None)));
     let policy = UnreachablePolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3612,6 +3702,29 @@ impl Reasoner for SlowReasoner {
     }
 }
 
+/// A provider that never answers: its guard records that the deadline dropped it.
+struct HungDroppingReasoner(Arc<AtomicBool>);
+
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Reasoner for HungDroppingReasoner {
+    async fn reason_structured(
+        &self,
+        _request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        let _guard = DropFlag(Arc::clone(&self.0));
+        std::future::pending::<()>().await;
+        unreachable!("a pending provider never answers")
+    }
+}
+
 /// A policy that never resolves: only the deadline can end the call.
 struct HungPolicy;
 
@@ -3630,18 +3743,93 @@ impl PolicyHook for HungPolicy {
 const TIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
 const CANCELLATION_GUARD: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// A bare poll loop: poll, and while still pending wait a millisecond and poll
+/// again. The single-threaded timer never wakes its caller, so the host drives
+/// the wait itself.
+fn drive<F: std::future::Future>(future: F) -> F::Output {
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut future = std::pin::pin!(future);
+    let started = std::time::Instant::now();
+    loop {
+        if let Poll::Ready(outcome) = future.as_mut().poll(&mut context) {
+            return outcome;
+        }
+        assert!(
+            started.elapsed() < CANCELLATION_GUARD,
+            "the bare loop must not wait past the guard"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// The single-threaded composition under a caller-driven poll loop: no thread,
+/// no waker delivery, and the hung provider is dropped at the deadline.
+#[test]
+fn a_hung_provider_is_dropped_at_its_deadline_on_a_bare_poll_loop() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let services = HostServices::single_threaded();
+    let workflows = SpiMindWorkflows::with_host_services(DeliberateDouble::new(), services.clone());
+    let reasoner = HungDroppingReasoner(Arc::clone(&dropped));
+    let policy = AutoPolicy;
+    let caps = MindCapabilities {
+        services: &services,
+        router: None,
+        reasoner: Some(&reasoner),
+        policy_hook: Some(&policy),
+        ..bare_caps()
+    };
+    let holder = deliberate_holder();
+    let target = deliberate_target();
+    let evidence = [Evidence {
+        id: "ev_test",
+        text: "the gate test passed on this commit",
+    }];
+    let timeout = std::time::Duration::from_millis(25);
+    let request = DeliberateRequest {
+        space_id: "spc_1",
+        subject_id: Some("subj_1"),
+        assessment_context_id: None,
+        holder: &holder,
+        target: &target,
+        evidence: &evidence,
+        timeout,
+    };
+
+    let started = std::time::Instant::now();
+    let error = drive(workflows.deliberate(&principal(), request, None, &caps))
+        .expect_err("a hung provider settles nothing");
+    let elapsed = started.elapsed();
+
+    assert!(matches!(error, SpiError::DeadlineExceeded));
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the provider future is dropped at expiry"
+    );
+    assert!(
+        elapsed >= timeout,
+        "the deadline is honoured, not shortened: {elapsed:?}"
+    );
+    assert!(
+        elapsed < CANCELLATION_GUARD,
+        "the wait ends at its deadline: {elapsed:?}"
+    );
+}
+
 #[tokio::test]
 async fn deliberate_drops_a_hung_reasoner_at_the_deadline() {
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let services = deadline_services();
+    let workflows = SpiMindWorkflows::with_host_services(binding, services.clone());
     let reasoner = HungReasoner;
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: &services,
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3675,17 +3863,19 @@ async fn deliberate_drops_a_hung_reasoner_at_the_deadline() {
 async fn deliberate_starts_no_write_after_the_policy_overran_the_deadline() {
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let services = deadline_services();
+    let workflows = SpiMindWorkflows::with_host_services(binding, services.clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = HungPolicy;
     let caps = MindCapabilities {
+        services: &services,
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3730,7 +3920,7 @@ async fn deliberate_retries_a_stale_carrier_twice_then_surfaces_it() {
         .push_back(Err(revision_conflict()));
     let snapshots = binding.snapshots();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let calls = Arc::new(AtomicUsize::new(0));
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
@@ -3738,10 +3928,11 @@ async fn deliberate_retries_a_stale_carrier_twice_then_surfaces_it() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3785,17 +3976,18 @@ async fn deliberate_retries_a_stale_carrier_twice_then_surfaces_it() {
 async fn deliberate_retries_a_stale_carrier_until_the_snapshot_holds() {
     let binding = DeliberateDouble::failing(revision_conflict()).then_settling(4);
     let snapshots = binding.snapshots();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3850,17 +4042,18 @@ async fn deliberate_does_not_retry_a_refusal_or_an_uncertain_write() {
         message: "no admission".to_string(),
         details: None,
     }));
-    let workflows = SpiMindWorkflows::new(refusing);
+    let workflows = SpiMindWorkflows::with_host_services(refusing, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let error = workflows
         .deliberate(&principal(), request, None, &caps)
@@ -3874,7 +4067,7 @@ async fn deliberate_does_not_retry_a_refusal_or_an_uncertain_write() {
     let binding = DeliberateDouble::failing(uncertain_write());
     let snapshots = binding.snapshots();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
@@ -3895,10 +4088,11 @@ async fn deliberate_does_not_retry_a_refusal_or_an_uncertain_write() {
         timeout: std::time::Duration::from_secs(30),
     };
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let error = workflows
         .deliberate(&principal(), request, None, &caps)
@@ -3919,7 +4113,7 @@ async fn deliberate_does_not_retry_a_refusal_or_an_uncertain_write() {
 async fn deliberate_none_recommendation_writes_nothing() {
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: json!({
             "recommendation": { "kind": "none" },
@@ -3931,10 +4125,11 @@ async fn deliberate_none_recommendation_writes_nothing() {
     };
     let policy = UnreachablePolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -3978,17 +4173,18 @@ async fn deliberate_none_recommendation_writes_nothing() {
 async fn deliberate_needs_review_carries_the_pending_judgment_and_writes_nothing() {
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = HoldingPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -4045,17 +4241,18 @@ async fn deliberate_needs_review_carries_the_pending_judgment_and_writes_nothing
 async fn deliberate_refuses_a_cited_revision_the_released_validator_rejects() {
     let binding = DeliberateDouble::serving(u64::pow(2, 53));
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -4099,7 +4296,7 @@ async fn deliberate_refuses_a_cited_revision_the_released_validator_rejects() {
 async fn deliberate_without_a_reasoner_is_unavailable() {
     let binding = DeliberateDouble::new();
     let snapshots = binding.snapshots();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let holder = deliberate_holder();
     let target = deliberate_target();
     let evidence = [Evidence {
@@ -4117,7 +4314,7 @@ async fn deliberate_without_a_reasoner_is_unavailable() {
     };
 
     let error = workflows
-        .deliberate(&principal(), request, None, &MindCapabilities::default())
+        .deliberate(&principal(), request, None, &bare_caps())
         .await
         .expect_err("no reasoner, no verdict");
 
@@ -4130,17 +4327,18 @@ async fn deliberate_starts_no_attempt_once_the_deadline_passed() {
     let binding = DeliberateDouble::new();
     let snapshots = binding.snapshots();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -4176,17 +4374,18 @@ async fn deliberate_starts_no_attempt_once_the_deadline_passed() {
 async fn deliberate_clamps_an_absurd_timeout_and_still_settles() {
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let reasoner = DeliberateReasoner {
         verdict: promote_verdict(),
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let holder = deliberate_holder();
     let target = deliberate_target();
@@ -4259,10 +4458,11 @@ async fn an_absorb_lens_violation_refuses_before_policy_and_write() {
     };
     let reasoner = FixedVerdict(json!({ "action": "promote", "evidence_ids": ["rec_gate"] }));
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let error = workflows
@@ -4333,10 +4533,11 @@ async fn an_absorb_lens_enforces_a_redline_on_the_dismissal_rationale() {
         "evidence_ids": ["rec_gate"],
     }));
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
 
     let error = workflows
@@ -4493,14 +4694,15 @@ async fn only_the_lens_differs_across_the_narrative_and_engineering_deliberation
     };
     let narrative_policy = AutoPolicy;
     let narrative_caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&narrative_reasoner),
         policy_hook: Some(&narrative_policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let outcome = workflows
         .deliberate(
             &principal(),
@@ -4520,14 +4722,15 @@ async fn only_the_lens_differs_across_the_narrative_and_engineering_deliberation
     };
     let engineering_policy = AutoPolicy;
     let engineering_caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&engineering_reasoner),
         policy_hook: Some(&engineering_policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
     let outcome = workflows
         .deliberate(
             &principal(),
@@ -4579,14 +4782,15 @@ async fn an_engineering_adr_needs_a_verified_citation_before_the_hook() {
     };
     let policy = UnreachablePolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
 
     let error = workflows
         .deliberate(
@@ -4617,14 +4821,15 @@ async fn an_engineering_adr_needs_a_verified_citation_before_the_hook() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let binding = DeliberateDouble::new();
     let settlements = binding.settlements();
-    let workflows = SpiMindWorkflows::new(binding);
+    let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone());
 
     let outcome = workflows
         .deliberate(
@@ -4646,10 +4851,11 @@ async fn only_the_lens_differs_across_the_narrative_and_engineering_absorb() {
     let narrative_reasoner = LensAwareReasoner(Arc::clone(&narrative_prompt));
     let narrative_policy = AutoPolicy;
     let narrative_caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&narrative_reasoner),
         policy_hook: Some(&narrative_policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let (narrative_workflows, narrative_recorded, _) = absorb(pending_candidate());
     let outcomes = narrative_workflows
@@ -4671,10 +4877,11 @@ async fn only_the_lens_differs_across_the_narrative_and_engineering_absorb() {
     let engineering_reasoner = LensAwareReasoner(Arc::clone(&engineering_prompt));
     let engineering_policy = AutoPolicy;
     let engineering_caps = MindCapabilities {
+        services: bare_services(),
         router: None,
         reasoner: Some(&engineering_reasoner),
         policy_hook: Some(&engineering_policy),
-        ..MindCapabilities::default()
+        ..bare_caps()
     };
     let (engineering_workflows, engineering_recorded, _) = absorb(pending_candidate());
     let outcomes = engineering_workflows

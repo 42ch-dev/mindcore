@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mindcore_spi::HostServices;
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
@@ -28,6 +29,8 @@ pub struct MindStore {
     pub(crate) pool: SqlitePool,
     /// The read-projection seam every port of this store shares.
     pub(crate) seam: Arc<SnapshotSeam>,
+    /// The host's execution seams, inherited by every handle opened here.
+    services: HostServices,
 }
 
 /// The seam a unit test uses to hold one snapshot read between its two statements and commit a
@@ -110,7 +113,22 @@ impl MindStore {
         Ok(Self {
             pool,
             seam: Arc::new(SnapshotSeam::default()),
+            services: HostServices::single_threaded(),
         })
+    }
+
+    /// Compose the host's execution seams for every handle this store opens.
+    ///
+    /// A host with a timer and a worker of its own replaces the runtime-free
+    /// single-threaded default here; the store never looks a service up.
+    pub fn with_host_services(mut self, services: HostServices) -> Self {
+        self.services = services;
+        self
+    }
+
+    /// The execution seams a handle opened on this store inherits.
+    pub fn services(&self) -> &HostServices {
+        &self.services
     }
 
     pub async fn close(self) {
