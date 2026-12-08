@@ -432,6 +432,38 @@ pub(crate) fn live_grant(row: &MemoryGrantRow, now: DateTime<Utc>) -> bool {
     row.revoked_at.is_none() && !expiry_passed(row.expires_at.as_deref(), now)
 }
 
+/// `(grant_id, revision)` of the caller's live grants that cover `capability` in `space_id` at
+/// `now`, in grant-id order. It is the same live selection and coverage [`covered`] admits on, so
+/// a caller can bind a pagination snapshot to exactly the authority that admitted it: an expired
+/// covering grant leaves this list, an unrelated grant never enters it.
+pub(crate) fn covering_grant_revisions(
+    rows: &[MemoryGrantRow],
+    principal: &str,
+    space: &str,
+    now: DateTime<Utc>,
+    capability: &str,
+) -> AResult<Vec<(String, i64)>> {
+    let requirement = space_requirement(capability);
+    let mut bound = Vec::new();
+    for row in rows.iter().filter(|row| live_grant(row, now)) {
+        let grant = wire_grant(row)?;
+        if grant_covers(&grant, principal, space, now, &requirement) {
+            bound.push((row.grant_id.clone(), revision_of(row)?));
+        }
+    }
+    bound.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(bound)
+}
+
+fn revision_of(row: &MemoryGrantRow) -> AResult<i64> {
+    row.revision.as_i64().ok_or_else(|| {
+        Reject::terminal(
+            spoke_operations::SpokeRejectCode::InternalError,
+            format!("stored grant {} carries no integer revision", row.grant_id),
+        )
+    })
+}
+
 /// Does any live grant reach this subject at all (§7.6 "any capability")?
 pub(crate) fn any_grant_for_subject(
     rows: &[MemoryGrantRow],

@@ -68,10 +68,12 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         // receipt_value is projection only and opens no store or transaction. The Memory
         // lifecycle mutations are the adapter's own staged methods: the handle names the
         // transaction they run in and owns none.
+        // `write_document` is gate composition, not a new boundary: it shapes the source like the
+        // batch item and delegates to `entry::batch::document`, opening no store or transaction.
         (
             "mindcore-runtime/src/mind.rs",
             "knowledge_put knowledge_put_carrier knowledge_delete_document knowledge_write_receipt \
-             create_record update_record promote_record delete_record",
+             create_record update_record promote_record delete_record write_document",
         ),
         ("mindcore-runtime/src/scoped_read.rs", "delete write_receipt write_receipt_value"),
         ("mindcore-sqlite/src/cognition.rs", "write_carrier"),
@@ -476,6 +478,9 @@ fn four_write_boundaries_are_present() {
                 "disclosed_head_in",
                 // M23 wp1 cold-path admission helper.
                 "history_document_admitted_in",
+                // The page continues the admitted-set read: it decodes the same live/non-`spec`
+                // rows the caller's disclosure covers and writes nothing.
+                "knowledge_entry_page",
             ],
         ),
         (
@@ -487,6 +492,9 @@ fn four_write_boundaries_are_present() {
                 "retire_identity",
                 "recall_context",
                 "absorb",
+                // The raw-body variant of `absorb`: a caller that already rendered the capture
+                // body keeps the same receipt identity and crosses no new boundary.
+                "absorb_with_body",
                 "deliberate",
                 "route_recall",
                 "page_fact",

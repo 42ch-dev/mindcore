@@ -262,6 +262,7 @@ impl WorkflowBinding for StubBinding {
         &self,
         _principal: &Principal,
         _request: &MemoryCaptureRequest,
+        _body: &Value,
     ) -> Result<CaptureOutcome, SpiError> {
         unserved()
     }
@@ -270,6 +271,7 @@ impl WorkflowBinding for StubBinding {
         &self,
         _principal: &Principal,
         _request: &MemoryCaptureRequest,
+        _body: &Value,
         _pending_candidate_ids: &[&str],
     ) -> Result<(), SpiError> {
         unserved()
@@ -417,6 +419,7 @@ impl WorkflowBinding for RefusingBinding {
         &self,
         _principal: &Principal,
         _request: &MemoryCaptureRequest,
+        _body: &Value,
     ) -> Result<CaptureOutcome, SpiError> {
         unserved()
     }
@@ -425,6 +428,7 @@ impl WorkflowBinding for RefusingBinding {
         &self,
         _principal: &Principal,
         _request: &MemoryCaptureRequest,
+        _body: &Value,
         _pending_candidate_ids: &[&str],
     ) -> Result<(), SpiError> {
         unserved()
@@ -1474,6 +1478,7 @@ impl WorkflowBinding for AbsorbDouble {
         &self,
         _principal: &Principal,
         _request: &MemoryCaptureRequest,
+        _body: &Value,
     ) -> Result<CaptureOutcome, SpiError> {
         let call = self.captures.fetch_add(1, Ordering::SeqCst);
         let decision = self
@@ -1515,6 +1520,7 @@ impl WorkflowBinding for AbsorbDouble {
         &self,
         _principal: &Principal,
         _request: &MemoryCaptureRequest,
+        _body: &Value,
         pending_candidate_ids: &[&str],
     ) -> Result<(), SpiError> {
         if self
@@ -2563,6 +2569,7 @@ impl WorkflowBinding for DeliberateDouble {
         &self,
         _principal: &Principal,
         _request: &MemoryCaptureRequest,
+        _body: &Value,
     ) -> Result<CaptureOutcome, SpiError> {
         unserved()
     }
@@ -2571,6 +2578,7 @@ impl WorkflowBinding for DeliberateDouble {
         &self,
         _principal: &Principal,
         _request: &MemoryCaptureRequest,
+        _body: &Value,
         _pending_candidate_ids: &[&str],
     ) -> Result<(), SpiError> {
         unserved()

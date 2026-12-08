@@ -142,12 +142,19 @@ pub trait WorkflowBinding: Send + Sync {
     /// Run the existing capture path — admission, idempotency probe and the
     /// deterministic classifier — and return the candidates it holds.
     ///
+    /// `body` is the exact rendered `memory.capture` request the caller sent:
+    /// the receipt key is digested over it, so the probe replays only a body a
+    /// previous call committed and never one that merely decodes to the same
+    /// typed request. A caller that cannot supply the original body renders
+    /// `request` itself.
+    ///
     /// A replay returns the ids its recorded receipt holds and reports itself,
     /// so nothing it names was captured by this call.
     async fn capture(
         &self,
         principal: &Principal,
         request: &MemoryCaptureRequest,
+        body: &Value,
     ) -> Result<CaptureOutcome, SpiError>;
 
     /// Persist the durable decision marker for one absorb run that left
@@ -163,10 +170,14 @@ pub trait WorkflowBinding: Send + Sync {
     /// a replay never calls it, so a run that failed before this write leaves
     /// its decision unrecorded and later replays project current state.
     /// Never call it for an empty set or a failed decision.
+    ///
+    /// `body` is the same rendered capture request `capture` probed with: the
+    /// receipt looked up must be the one that call committed.
     async fn record_absorb_pending(
         &self,
         principal: &Principal,
         request: &MemoryCaptureRequest,
+        body: &Value,
         pending_candidate_ids: &[&str],
     ) -> Result<(), SpiError>;
 
@@ -628,10 +639,29 @@ impl SpiMindWorkflows {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<Vec<AbsorbCandidateOutcome>, SpiError> {
+        let body = serde_json::to_value(request)
+            .map_err(|error| SpiError::InvalidInput(format!("capture request: {error}")))?;
+        self.absorb_with_body(principal, &body, request, lens, caps)
+            .await
+    }
+
+    /// Decide what each captured candidate becomes, keyed by `body`: the capture receipt the
+    /// probe reads and the pending marker it records are both looked up over this exact rendered
+    /// `memory.capture` request, so a caller that already holds the body keeps the receipt
+    /// identity `capture` committed. A typed caller goes through [`Self::absorb`], which renders
+    /// the request once for it.
+    pub async fn absorb_with_body(
+        &self,
+        principal: &Principal,
+        body: &Value,
+        request: &MemoryCaptureRequest,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+    ) -> Result<Vec<AbsorbCandidateOutcome>, SpiError> {
         let CaptureOutcome {
             candidates,
             replayed,
-        } = self.binding.capture(principal, request).await?;
+        } = self.binding.capture(principal, request, body).await?;
         let mut outcomes = Vec::with_capacity(candidates.len());
         let mut held: Vec<String> = Vec::new();
         for CapturedCandidate {
@@ -675,7 +705,7 @@ impl SpiMindWorkflows {
         if !held.is_empty() {
             let pending: Vec<&str> = held.iter().map(String::as_str).collect();
             self.binding
-                .record_absorb_pending(principal, request, &pending)
+                .record_absorb_pending(principal, request, body, &pending)
                 .await?;
         }
         Ok(outcomes)
@@ -2642,6 +2672,7 @@ mod tests {
             &self,
             _principal: &Principal,
             _request: &MemoryCaptureRequest,
+            _body: &Value,
         ) -> Result<CaptureOutcome, SpiError> {
             unreachable!("this double serves recall only")
         }
@@ -2650,6 +2681,7 @@ mod tests {
             &self,
             _principal: &Principal,
             _request: &MemoryCaptureRequest,
+            _body: &Value,
             _pending_candidate_ids: &[&str],
         ) -> Result<(), SpiError> {
             unreachable!("this double serves recall only")

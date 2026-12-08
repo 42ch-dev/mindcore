@@ -39,7 +39,10 @@ none. `capture`, `recall` and `review` compose the memory adapter, and the lifec
 `ensure_subject`, `get_subject`, `fence_subject`, the candidate discovery and `dismiss_candidate`,
 the record create/get/list/update/promote/delete set, `issue_grant`, `list_grants`, `revoke_grant`,
 `freeze` and `unfreeze` — hand that same adapter one request each. `knowledge_get`,
-`knowledge_put` and `knowledge_list` compose the scoped store; `cognition_read` and `deliberate`
+`knowledge_put` and `knowledge_list` compose the scoped store; `adopt` copies one shared source
+through the host-bound route, `write_document` writes one source through the document gate,
+`search` ranks only the documents the caller is admitted to, and `knowledge_list_page` walks a
+collection past the list's 512-row bound with a keyset cursor; `cognition_read` and `deliberate`
 reach the current judgment and the workflows behind it. No method takes a collection, an owner or
 a viewpoint, and none chooses a subject for you.
 
@@ -265,15 +268,28 @@ boundary at or before the bound, hashing each span with BLAKE3; the ordered chun
 exact stored source with no gap or overlap, and each `chunk_id` derives from the document, version,
 ordinal, span and digest.
 
-The source journey, the material-to-Mind production journey and the Memory lifecycle journey are
-asserted from outside the library by a crate that depends on `mindcore-runtime` and nothing beneath
-it:
+The source journey, the material-to-Mind production journey, the Memory lifecycle journey, the
+knowledge journey and the whole-MVP journey are asserted from outside the library by a crate that
+depends on `mindcore-runtime` and nothing beneath it:
 
 ```sh
 cargo test --locked -p mindcore-consumer-tests --test source_ingest
 cargo test --locked -p mindcore-consumer-tests --test material_to_mind
 cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle
+cargo test --locked -p mindcore-consumer-tests --test knowledge_journey
+cargo test --locked -p mindcore-consumer-tests --test consumer_mvp
 ```
+
+`consumer_mvp` is the acceptance journey: after a cold reopen it exercises every owner-named
+capability — registry, sources and the persisted report, candidate/subject/record/grant/freeze
+lifecycle, adoption, document search, `recall_context`, `absorb` (settle, pending, replay and
+revalidation), `deliberate`, and the existing
+capture/review/recall/cognition_read/knowledge get/put/list surface — and then proves exact-once
+pagination over 513+ live knowledge rows. `recall_context` reads knowledge through the bounded
+512-row list, so the journey runs it before the 513-row phase: a caller admitted to read Knowledge
+gets `InternalError` once the Mind holds more than 512 live knowledge rows, a recall-only caller
+instead gets the pack with an empty knowledge slot, and pagination does not compose into the
+workflow yet (tracked as `I-000314`).
 
 ## Serving a peer
 

@@ -40,7 +40,7 @@ use serde_json::Value;
 
 use mindcore_base::cognition::LastCommitted;
 use mindcore_base::ids::SpaceId;
-use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiMindWorkflows};
+use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
 use mindcore_spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort,
     is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
@@ -72,16 +72,19 @@ use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 
 pub use adoption::AdoptionRoute;
+// The scope type an `AdoptionRoute` names its source with: a host building the route does not
+// reach into the storage crate for it.
 pub use journal::journal_dir;
 pub use mind::{Capture, Deliberation, Mind, Recall};
 pub use mindcore_base::boundary::CallerId;
 pub use mindcore_base::ids::MindId;
+pub use mindcore_base::knowledge::KnowledgeScope;
 // The host-setup surface `Mind::open_authenticated` already takes: a host that links only this
 // crate builds its tenant, store and repository cache without naming the crates underneath.
 pub use mindcore_spoke::entry::activation;
 pub use mindcore_spoke::entry::TenantRepos;
 pub use mindcore_spoke::Cognition;
-pub use mindcore_sqlite::{MindStore, TenantAuthorities, TenantDb};
+pub use mindcore_sqlite::{KnowledgeEntryPage, MindStore, TenantAuthorities, TenantDb};
 pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
 pub use spoke_schemas::Principal;
 // The Memory lifecycle DTOs the facade methods take and answer with: a host that links only this
@@ -105,12 +108,29 @@ pub use spoke_schemas::{
 // receipt's typed state instead of decoding its JSON.
 pub use mindcore_spoke::entry::batch::{BatchReceipt, BatchState};
 pub use mindcore_spoke::entry::receipt::Receipt;
+// The adoption, document-write, search and pagination DTOs the knowledge entry points take and
+// answer with, so a host that links only this crate names the existing types instead of reaching
+// beneath them.
+pub use spoke_schemas::{KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry};
 // The collaborator seam `IngestProviders` binds: a host that links only this crate implements
 // its extractor, reviewer and settlement policy without naming `mindcore-spi`.
 pub use mindcore_spi::{
-    PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
+    DocumentRef, PolicyDecision, PolicyHook, Reasoner, SearchHit, SectionHandle, SettlementDraft,
+    SpiError, StructuredReasonRequest,
 };
+// The workflow facade's return types and the provider traits a host builds its mocks with: a
+// consumer that links only this crate reads a pack and an absorb outcome, and implements its
+// embedder, reasoner and lens without naming `mindcore-spi` or the workflow binding.
+pub use mindcore_spi::{
+    AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DeliberateOutcome, DomainLens,
+    Embedder, EmbeddingIdentity, Evidence, LensOutput, ProposalDraft, Recommendation,
+};
+// The record vocabulary a context pack and a validated proposal expose: a consumer reads a
+// pack's records and a cognition proposal without naming `spoke-schemas`.
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+pub use spoke_schemas::data::cognition::CognitionTarget;
+pub use spoke_schemas::memory_candidates_review_request::Decision as MemoryCandidatesReviewDecision;
+pub use spoke_schemas::{CognitionRecord, RetainedRecord};
 pub use tools::MindProviders;
 use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
 

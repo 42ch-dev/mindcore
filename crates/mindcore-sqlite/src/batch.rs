@@ -298,6 +298,46 @@ pub struct Declaration<'a> {
     pub gate_request_id: &'a str,
 }
 
+/// The digest `declaration`'s identity is already bound to, if any: the declaration record, else
+/// the gate's own write intent an upgraded store carries from before that table existed. `None`
+/// means the identity is unbound, so a fresh declaration may bind it.
+pub async fn recorded_request_digest(
+    pool: &SqlitePool,
+    declaration: &Declaration<'_>,
+) -> SpokeResult<Option<String>> {
+    let collection = crate::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(
+        declaration.scope_id,
+    ));
+    let recorded: Result<Option<(String,)>, sqlx::Error> = sqlx::query_as(
+        "SELECT request_digest FROM batch_declarations \
+         WHERE principal_id = ? AND scope_id = ? AND batch_id = ? AND correction_round = ?",
+    )
+    .bind(declaration.principal_id)
+    .bind(declaration.scope_id)
+    .bind(declaration.batch_id)
+    .bind(declaration.correction_round)
+    .fetch_optional(pool)
+    .await;
+    match recorded {
+        Ok(Some((digest,))) => return SpokeResult::Ok(Some(digest)),
+        Ok(None) => {}
+        Err(error) => return internal(format!("the declaration could not be read: {error}")),
+    }
+    let gate: Result<Option<(String,)>, sqlx::Error> = sqlx::query_as(
+        "SELECT request_digest FROM write_intents \
+         WHERE collection = ? AND principal_id = ? AND request_id = ?",
+    )
+    .bind(&collection)
+    .bind(declaration.principal_id)
+    .bind(declaration.gate_request_id)
+    .fetch_optional(pool)
+    .await;
+    match gate {
+        Ok(gate) => SpokeResult::Ok(gate.map(|(digest,)| digest)),
+        Err(error) => internal(format!("the gate intent could not be read: {error}")),
+    }
+}
+
 /// What [`declare_batch`] did with the declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Declared {

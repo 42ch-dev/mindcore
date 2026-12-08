@@ -3007,6 +3007,7 @@ name = "mindcore-consumer-tests"
 version = "0.2.0-alpha.1"
 dependencies = [
  "async-trait",
+ "blake3",
  "mindcore-runtime",
  "serde_json",
  "tempfile",
@@ -3137,6 +3138,7 @@ name = "mindcore-sqlite"
 version = "0.2.0-alpha.1"
 dependencies = [
  "async-trait",
+ "blake3",
  "chrono",
  "ed25519-dalek 3.0.0",
  "log",
@@ -3144,7 +3146,9 @@ dependencies = [
  "mindcore-spi",
  "mindcore-spoke",
  "serde",
+ "serde_jcs 0.3.0",
  "serde_json",
+ "sha2 0.10.9",
  "spoke-connect",
  "spoke-operations",
  "spoke-schemas",
