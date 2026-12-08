@@ -4771,6 +4771,11 @@ fn grants_list(space_id: &str) -> MemoryGrantsListRequest {
     serde_json::from_value(json!({ "space_id": space_id })).expect("a grant list request")
 }
 
+fn grants_list_for(space_id: &str, principal_id: &str) -> MemoryGrantsListRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "principal_id": principal_id }))
+        .expect("a principal-scoped grant list request")
+}
+
 fn grant_revoke(
     space_id: &str,
     grant_id: &str,
@@ -5070,6 +5075,88 @@ async fn a_revoked_grant_is_refused_by_the_next_operation_on_the_open_handle() {
         .expect("the revoked grant stays listed");
     assert_eq!(listed["revision"], 2);
     assert!(listed["revoked_at"].is_string(), "the grant is revoked");
+}
+
+#[tokio::test]
+async fn a_non_admin_lists_only_its_own_grants() {
+    const MIRA: &str = "caller_mira";
+    const NOA: &str = "caller_noa";
+    let (_, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let mira_grant = value_of(&ok(handle
+        .issue_grant(&grant_request(
+            space,
+            MIRA,
+            &["capture", "recall"],
+            "g-mira",
+        ))
+        .await));
+    let mira_grant_id = mira_grant["result"]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_string();
+    let noa_grant = value_of(&ok(handle
+        .issue_grant(&grant_request(space, NOA, &["capture", "recall"], "g-noa"))
+        .await));
+    let noa_grant_id = noa_grant["result"]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_string();
+
+    let admin = value_of(&ok(handle.list_grants(&grants_list(space)).await));
+    let admin_ids: Vec<&str> = admin["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .filter_map(|grant| grant["grant_id"].as_str())
+        .collect();
+    assert!(
+        admin_ids.contains(&mira_grant_id.as_str()) && admin_ids.contains(&noa_grant_id.as_str()),
+        "the admin view lists every grant in the space"
+    );
+
+    let mira = ok(Mind::open(&store, &CallerId::new(MIRA), &created.id).await);
+
+    // Own view: only MIRA's grant, and no other principal's row.
+    let own = value_of(&ok(mira.list_grants(&grants_list(space)).await));
+    let own_rows = own["grants"].as_array().expect("a grant page");
+    assert_eq!(own_rows.len(), 1, "a non-admin sees exactly its own grants");
+    assert_eq!(own_rows[0]["grant_id"], mira_grant_id.as_str());
+    assert_eq!(own_rows[0]["principal_id"], MIRA);
+    assert!(
+        own_rows
+            .iter()
+            .all(|grant| grant["grant_id"] != noa_grant_id.as_str()),
+        "the other principal's grant is absent from the own view"
+    );
+
+    // Explicitly naming the other principal still answers the caller's own view.
+    let foreign = value_of(&ok(mira.list_grants(&grants_list_for(space, NOA)).await));
+    let foreign_rows = foreign["grants"].as_array().expect("a grant page");
+    assert_eq!(
+        foreign_rows.len(),
+        1,
+        "a non-admin asking for another principal is narrowed to itself"
+    );
+    assert_eq!(foreign_rows[0]["grant_id"], mira_grant_id.as_str());
+    assert_eq!(foreign_rows[0]["principal_id"], MIRA);
+    assert!(
+        foreign_rows
+            .iter()
+            .all(|grant| grant["grant_id"] != noa_grant_id.as_str()),
+        "the foreign grant is not disclosed by an explicit request"
+    );
+
+    // Admin full-list behavior is preserved: NOA's grant is still there for the owner.
+    let all = value_of(&ok(handle.list_grants(&grants_list_for(space, NOA)).await));
+    let all_rows = all["grants"].as_array().expect("a grant page");
+    assert_eq!(all_rows.len(), 1, "the admin selection narrows to NOA");
+    assert_eq!(all_rows[0]["grant_id"], noa_grant_id.as_str());
+    assert_eq!(all_rows[0]["principal_id"], NOA);
 }
 
 #[tokio::test]

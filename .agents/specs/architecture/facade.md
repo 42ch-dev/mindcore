@@ -69,11 +69,13 @@ publisher, before the first model call.
 The fleet of lifecycle methods is one shape: each takes the existing SPOKE request DTO, refuses
 `InvalidInput` when its `space_id` names another Mind before a transaction opens, writes the opened
 Mind's id over it, and answers the existing pinned response DTO. No parallel request or response
-schema exists. `ensure_subject` answers an existing subject with its current status, revision and
-fenced contexts, so a repeated ensure resets nothing; `freeze` and `unfreeze` are the adapter's
+schema exists. `ensure_subject` answers the subject's id, `created`, its current status and its
+revision — and nothing more — so a repeated ensure resets nothing; the fenced contexts are
+`get_subject`'s answer, not the ensure's. `freeze` and `unfreeze` are the adapter's
 `freeze_space`/`unfreeze_space` transitions, not a facade state machine. Every mutation's admission
-is re-read on its own transaction: a revoked grant or a freeze is observed by the next operation on
-an already-open handle, with no reopen and no cached row status standing in for live admission.
+is re-read on its own transaction: a revoked grant, or a freeze, is observed by the next freeze-gated
+fresh mutation on an already-open handle, with no reopen and no cached row status standing in for
+live admission.
 
 No operation accepts a collection, an `owner` or a `viewpoint` from the caller. `Capture.subject`
 and `Recall.subject` are the caller's and are never defaulted; `review` reads its subject from the
@@ -345,8 +347,11 @@ host that needs it embeds the adapter or the served surface directly.
 - Every operation reads the caller's live grants on its own transaction before reading or writing:
   the store and workflow operations admit on that transaction, and the source-ingest operations
   admit through the port's `batch_context` grant read, which commits before any row is read.
-- A revoked grant or a freeze refuses the next operation on an already-open handle: the handle
-  caches no admission, and no row status stands in for the adapter's live read.
+- A revoked grant refuses the next operation on an already-open handle, and a freeze refuses the
+  next freeze-gated fresh mutation: the handle caches no admission, and no row status stands in for
+  the adapter's live read. A freeze never refuses a read, and the adapter's maintenance allowlist —
+  `unfreeze`, a grant revocation and the replay of an already-committed key — stays available under
+  it.
 - Record mutations and candidate dismissal settle through the one fold; a `Ready` answer commits
   its own transaction, so a no-op promotion's receipt is durable before it answers.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a

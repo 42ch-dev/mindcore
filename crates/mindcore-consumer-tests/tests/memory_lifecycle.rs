@@ -9,10 +9,10 @@
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
     journal_dir, CallerId, Capture, MemoryCandidatesDismissRequest, MemoryCandidatesGetRequest,
-    MemoryCandidatesListRequest, MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest,
-    MemoryRecordsCreateRequest, MemoryRecordsGetRequest, MemoryRecordsListRequest,
-    MemorySubjectsEnsureRequest, MemorySubjectsGetRequest, Mind, MindStore, SpokeRejectCode,
-    SpokeResult,
+    MemoryCandidatesListRequest, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
+    MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest, MemoryRecordsGetRequest,
+    MemoryRecordsListRequest, MemorySubjectsEnsureRequest, MemorySubjectsGetRequest, Mind,
+    MindStore, SpokeRejectCode, SpokeResult,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -103,6 +103,15 @@ fn records_list(space_id: &str) -> MemoryRecordsListRequest {
     .expect("a record list request")
 }
 
+fn grants_list(space_id: &str) -> MemoryGrantsListRequest {
+    serde_json::from_value(json!({ "space_id": space_id })).expect("a grant list request")
+}
+
+fn grants_list_for(space_id: &str, principal_id: &str) -> MemoryGrantsListRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "principal_id": principal_id }))
+        .expect("a principal-scoped grant list request")
+}
+
 fn grant_request(space_id: &str, grantee: &str, key: &str) -> MemoryGrantsGrantRequest {
     serde_json::from_value(json!({
         "space_id": space_id,
@@ -128,6 +137,80 @@ fn grant_revoke(
         "idempotency_key": key,
     }))
     .expect("a grant revocation request")
+}
+
+#[tokio::test]
+async fn a_non_admin_lists_only_its_own_grants() {
+    const NOA: &str = "caller_noa";
+    let dir = TempDir::new().expect("temporary root");
+    let store = MindStore::open(&dir.path().join("minds.db"))
+        .await
+        .expect("the authority store");
+    let created = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Wren".to_string()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let space_id = created.id.as_str().to_string();
+    let owner = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await);
+
+    let mira_grant = value_of!(&ok(owner
+        .issue_grant(&grant_request(&space_id, MIRA, "g-list-mira"))
+        .await));
+    let mira_grant_id = mira_grant["result"]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_string();
+    let noa_grant = value_of!(&ok(owner
+        .issue_grant(&grant_request(&space_id, NOA, "g-list-noa"))
+        .await));
+    let noa_grant_id = noa_grant["result"]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_string();
+
+    let mira = ok(Mind::open(&store, &CallerId::new(MIRA), &created.id).await);
+    let own = value_of!(&ok(mira.list_grants(&grants_list(&space_id)).await));
+    let own_rows = own["grants"].as_array().expect("a grant page");
+    assert_eq!(own_rows.len(), 1, "a non-admin sees exactly its own grants");
+    assert_eq!(own_rows[0]["grant_id"], mira_grant_id.as_str());
+    assert_eq!(own_rows[0]["principal_id"], MIRA);
+    assert!(
+        own_rows
+            .iter()
+            .all(|grant| grant["grant_id"] != noa_grant_id.as_str()),
+        "the other principal's grant is absent from the own view"
+    );
+
+    let foreign = value_of!(&ok(mira
+        .list_grants(&grants_list_for(&space_id, NOA))
+        .await));
+    let foreign_rows = foreign["grants"].as_array().expect("a grant page");
+    assert_eq!(
+        foreign_rows.len(),
+        1,
+        "a non-admin asking for another principal is narrowed to itself"
+    );
+    assert_eq!(foreign_rows[0]["grant_id"], mira_grant_id.as_str());
+    assert_eq!(foreign_rows[0]["principal_id"], MIRA);
+    assert!(
+        foreign_rows
+            .iter()
+            .all(|grant| grant["grant_id"] != noa_grant_id.as_str()),
+        "the foreign grant is not disclosed by an explicit request"
+    );
+
+    let all = value_of!(&ok(owner
+        .list_grants(&grants_list_for(&space_id, NOA))
+        .await));
+    let all_rows = all["grants"].as_array().expect("a grant page");
+    assert_eq!(all_rows.len(), 1, "the admin selection narrows to NOA");
+    assert_eq!(all_rows[0]["grant_id"], noa_grant_id.as_str());
+    assert_eq!(all_rows[0]["principal_id"], NOA);
 }
 
 #[tokio::test]
