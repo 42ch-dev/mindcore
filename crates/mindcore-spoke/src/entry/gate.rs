@@ -40,6 +40,7 @@
 //! a replayed request answers the receipt its durable records name, and a decided-but-unsettled
 //! batch answers `InFlight` with its claims still reserved (§2.3 step 6b).
 
+use std::any::Any;
 use std::num::NonZeroU64;
 
 use serde_json::{Map, Value};
@@ -228,6 +229,120 @@ pub async fn write(
         SpokeResult::Ok(Receipt::Unknown) => unsettled(),
         other => other,
     }
+}
+
+/// One publication job's answer, its fence completion, and the worker-owned release.
+struct PublishedJob<T> {
+    answer: Result<T, KnowledgeError>,
+    completion: Result<(), String>,
+    release: Option<SpokeResult<sweep::Release>>,
+}
+
+/// Run the async SQL release on the host's executor and hand `Release` back to the worker.
+///
+/// The task owns the pool handles and observed intent, so the caller's dropped future never
+/// performs or waits for this cleanup. A wrong erased type is a host contract violation, never a
+/// join refusal.
+fn release_on_host(
+    services: &HostServices,
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+) -> SpokeResult<sweep::Release> {
+    let task = {
+        let pool = pool.clone();
+        let store = store.clone();
+        let observed = observed.clone();
+        Box::pin(async move {
+            Box::new(sweep::release(&pool, &store, &observed).await) as Box<dyn Any + Send>
+        })
+    };
+    match services.completion().complete_erased(task) {
+        Ok(value) => match value.downcast::<SpokeResult<sweep::Release>>() {
+            Ok(answer) => *answer,
+            Err(_) => {
+                panic!("the host completion service answered another type than its job returned")
+            }
+        },
+        Err(_) => SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message: "the host completion service failed to finish the unwind".to_owned(),
+            details: None,
+        }),
+    }
+}
+
+/// Publish under the fence with worker-owned cleanup.
+///
+/// The worker owns the fence, the durable intent and the unwind inputs: it commits on a standing
+/// publication, rolls back and runs `sweep::release` through `complete_erased` on cancellation or
+/// refusal, and waits for `Release` before it lets the claim/guard go. A durable commit never
+/// unwinds. A panic takes the same rollback/release path before it leaves the worker.
+async fn publish_guarded<T: Send + 'static>(
+    services: &HostServices,
+    pool: SqlitePool,
+    store: GitDocumentStore,
+    observed: WriteIntent,
+    fence: sqlx::Transaction<'static, sqlx::Sqlite>,
+    job: impl FnOnce() -> Result<T, KnowledgeError> + Send + 'static,
+) -> Result<PublishedJob<T>, SpokeReject> {
+    let completion_services = services.clone();
+    let job_services = services.clone();
+    let release_services = services.clone();
+    let release_pool = pool.clone();
+    let release_store = store.clone();
+    let release_observed = observed.clone();
+    mindcore_spi::off_caller_guarded(
+        services,
+        fence,
+        move |transaction| {
+            // The host refused the job: release the pooled transaction on the host's executor,
+            // never on the submitting thread.
+            mindcore_sqlite::Fence::new(transaction, release_services).abandon();
+        },
+        move |cancelled: mindcore_spi::Cancelled, transaction| {
+            let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
+            let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            let answer = match published {
+                Ok(answer) => answer,
+                Err(payload) => {
+                    let _ = fence.complete(false);
+                    let _ = release_on_host(
+                        &completion_services,
+                        &release_pool,
+                        &release_store,
+                        &release_observed,
+                    );
+                    std::panic::resume_unwind(payload);
+                }
+            };
+            let cancelled = cancelled.is_cancelled();
+            let completion = fence.complete(answer.is_ok() && !cancelled);
+            // A replay's AlreadyExists is settled by the caller, not unwound. Every other
+            // refusal or cancellation releases the intent after the fence rollback.
+            let release = if completion.is_ok() && (cancelled || answer.is_err()) {
+                if matches!(answer, Err(KnowledgeError::AlreadyExists(_))) {
+                    None
+                } else {
+                    Some(release_on_host(
+                        &completion_services,
+                        &release_pool,
+                        &release_store,
+                        &release_observed,
+                    ))
+                }
+            } else {
+                None
+            };
+            PublishedJob {
+                answer,
+                completion,
+                release,
+            }
+        },
+    )
+    .await
+    .map_err(super::host_failure)
 }
 
 async fn steps(
@@ -592,7 +707,7 @@ async fn steps(
     // fence is completed before any of them runs. The fence itself moves into the worker's job:
     // a cancelled request cannot release it while the publication still moves the head, and the
     // worker commits it before the post-fence settlement below.
-    let (published, completion) = {
+    let (published, completion, release) = {
         let fence = match publish_fence(pool).await {
             SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => {
@@ -604,26 +719,48 @@ async fn steps(
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
             let candidate = candidate.clone();
-            match super::fenced_job(store.services(), fence, move || {
-                owned.publish_sync(&attempt, &candidate)
-            })
+            let result = match publish_guarded(
+                services,
+                pool.clone(),
+                store.clone(),
+                observed.clone(),
+                fence,
+                move || owned.publish_sync(&attempt, &candidate),
+            )
             .await
             {
-                Ok((answer, completion)) => (Published::Single(answer), completion),
+                Ok(result) => result,
                 Err(reject) => return SpokeResult::Reject(reject),
-            }
+            };
+            (
+                Published::Single(result.answer),
+                result.completion,
+                result.release,
+            )
         } else {
             let operation = operation.clone();
             let attempt = attempt.clone();
             let candidates = candidates.clone();
-            match super::fenced_job(store.services(), fence, move || {
-                owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
-            })
+            let result = match publish_guarded(
+                services,
+                pool.clone(),
+                store.clone(),
+                observed.clone(),
+                fence,
+                move || {
+                    owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
+                },
+            )
             .await
             {
-                Ok((answer, completion)) => (Published::Batch(answer), completion),
+                Ok(result) => result,
                 Err(reject) => return SpokeResult::Reject(reject),
-            }
+            };
+            (
+                Published::Batch(result.answer),
+                result.completion,
+                result.release,
+            )
         }
     };
     if let Err(error) = completion {
@@ -635,7 +772,9 @@ async fn steps(
     }
     let outcomes = match published {
         Published::Single(Err(error)) => {
-            ok!(unwind(pool, store, &observed).await);
+            if let Some(SpokeResult::Reject(reject)) = release {
+                return SpokeResult::Reject(reject);
+            }
             return SpokeResult::Reject(store_refusal(error, "the publication"));
         }
         // A decision already exists for this operation id: the request is a replay of a decided
@@ -644,7 +783,9 @@ async fn steps(
             return settle_receipt(pool, store, request, services).await
         }
         Published::Batch(Err(error)) => {
-            ok!(unwind(pool, store, &observed).await);
+            if let Some(SpokeResult::Reject(reject)) = release {
+                return SpokeResult::Reject(reject);
+            }
             return SpokeResult::Reject(store_refusal(error, "the publication"));
         }
         Published::Batch(Ok(batch)) => {
@@ -2078,11 +2219,16 @@ mod tests {
         super::write(&fixture.db.pool, &fixture.store, request, bare_services()).await
     }
 
-    /// The bare composition: a gate's settlement runs on the test's own polling, which is all a
-    /// fixture has.
+    /// The test host: a plain-thread worker plus the host completion executor.
+    ///
+    /// A pooled fence cannot be completed by the inline driver (its connection return would be
+    /// scheduled on the same runtime thread the driver is blocking), so the gate tests compose
+    /// the same real completion hook as the daemon.
     fn bare_services() -> &'static HostServices {
-        static SERVICES: std::sync::LazyLock<HostServices> =
-            std::sync::LazyLock::new(HostServices::single_threaded);
+        static SERVICES: std::sync::LazyLock<HostServices> = std::sync::LazyLock::new(|| {
+            let (services, _) = crate::entry::host_fixture::threaded();
+            services
+        });
         &SERVICES
     }
 

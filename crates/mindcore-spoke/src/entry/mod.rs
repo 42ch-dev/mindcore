@@ -95,7 +95,7 @@ where
 
 /// The refusal a host seam that could not answer its job raises: the seam's own typed
 /// settlement refusal when it has one, the existing internal failure otherwise.
-fn host_failure(error: mindcore_spi::SpiError) -> spoke_operations::SpokeReject {
+pub(crate) fn host_failure(error: mindcore_spi::SpiError) -> spoke_operations::SpokeReject {
     match error {
         mindcore_spi::SpiError::Settlement(reject) => reject,
         error => spoke_operations::SpokeReject {
