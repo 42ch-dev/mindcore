@@ -138,7 +138,26 @@ pub struct IngestManifest {
     pub concurrency: usize,
     /// The chunking scheme the run's spans were produced under.
     pub chunk_version: String,
+    /// The prompt generation the run's role replies were produced under. A manifest written
+    /// before this field existed carries generation 1, and generation 1 is omitted from the JSON,
+    /// so those manifests keep their exact bytes and digest.
+    #[serde(
+        default = "prompt_version_v1",
+        skip_serializing_if = "is_prompt_version_v1"
+    )]
+    pub prompt_version: u64,
     pub sources: Vec<IngestSource>,
+}
+
+/// The prompt generation a manifest written before `prompt_version` existed was produced under.
+const V1_PROMPT_VERSION: u64 = 1;
+
+fn prompt_version_v1() -> u64 {
+    V1_PROMPT_VERSION
+}
+
+fn is_prompt_version_v1(version: &u64) -> bool {
+    *version == V1_PROMPT_VERSION
 }
 
 /// One production run to journal over documents an import already committed.
@@ -518,6 +537,8 @@ impl Mind {
     ///
     /// A run with nothing left to do — every chunk settled, terminally failed, held for a human or
     /// rejected, and no retryable work — answers its journal unchanged without binding a provider.
+    /// One that ended without writing its report persists it from the journal, likewise without a
+    /// provider: the report is the only missing part of a terminal run.
     pub async fn resume_ingest(&self, run_id: &str) -> SpokeResult<IngestStatus> {
         let (port, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
@@ -588,12 +609,22 @@ impl Mind {
             return invalid("an ingest run needs at least one source document");
         }
         // One pinned identity is one journaled document: admitting it twice would journal the same
-        // byte spans twice under different ordinals.
+        // byte spans twice under different ordinals. One document is also pinned at one version
+        // only, because chunks are read by document id: two versions of one id would silently
+        // journal one version's bytes for the other's spans.
         let mut pinned = BTreeSet::new();
+        let mut versions: BTreeMap<&str, u64> = BTreeMap::new();
         for document in &import.documents {
             if !pinned.insert((document.entry_id.as_str(), document.version)) {
                 return invalid(format!(
                     "the import names document {} at version {} more than once",
+                    document.entry_id, document.version
+                ));
+            }
+            if let Some(first) = versions.insert(document.entry_id.as_str(), document.version) {
+                return invalid(format!(
+                    "the import names document {} at versions {first} and {}; a run pins one \
+                     version per document",
                     document.entry_id, document.version
                 ));
             }
@@ -701,8 +732,9 @@ impl Mind {
     ///
     /// Everything a model could answer for is decided before this call writes: the run's manifest
     /// methodology and role/policy descriptors must match the bound providers and the handle must
-    /// carry a journal publisher, so a missing or rebound collaborator refuses without a role call
-    /// or a run-state advance. A run with no work left answers its journal as it stands.
+    /// carry a journal publisher, so a missing or rebound collaborator refuses a run with work left
+    /// without a role call or a run-state advance. A run with no work left answers its journal as
+    /// it stands; one that never wrote its report persists it without binding a collaborator.
     async fn advance(
         &self,
         authority: &TenantDb,
@@ -739,6 +771,21 @@ impl Mind {
         // request had to satisfy are re-checked here before any state advance or model call.
         if let SpokeResult::Reject(reject) = validate_preflight(&manifest) {
             return SpokeResult::Reject(reject);
+        }
+        // Every chunk and proposal is terminal, so the only work left is the report that makes the
+        // run terminal: no collaborator answers for rebuilding it from the journal.
+        if !unfinished(&run.chunks, &proposals) {
+            if let SpokeResult::Reject(reject) =
+                self.persist_report(authority, key, &manifest).await
+            {
+                return SpokeResult::Reject(reject);
+            }
+            return match ingest::status(&authority.pool, space_id, requester, run.run_id.as_str())
+                .await
+            {
+                SpokeResult::Ok(Some(run)) => status_of(run),
+                _ => internal("the executed ingest run is no longer journaled"),
+            };
         }
         let Some(providers) = self.ingest_providers() else {
             return unavailable(format!(
@@ -1297,6 +1344,18 @@ impl Mind {
         }
 
         // The complete report is durable before the run is reported terminal.
+        self.persist_report(authority, key, manifest).await
+    }
+
+    /// Persist the report that accounts for every journaled chunk and proposal, then mark the run
+    /// terminal. No provider is called: the report is read only from what the journal holds.
+    async fn persist_report(
+        &self,
+        authority: &TenantDb,
+        key: RunKey<'_>,
+        manifest: &IngestManifest,
+    ) -> SpokeResult<()> {
+        let pool = &authority.pool;
         let run = match reload_run(pool, key).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1611,6 +1670,25 @@ impl Mind {
             .await
         {
             SpokeResult::Ok(candidate) => candidate,
+            // A revoked or missing grant refuses the run, exactly as a direct read refuses: it is
+            // the live admission's answer, not this proposal's settlement failure.
+            SpokeResult::Reject(reject) if admission_refusal(&reject) => {
+                return SpokeResult::Reject(reject)
+            }
+            // A read no transaction could answer has no durable effect behind it, so the proposal
+            // stays retryable rather than failing the run's accounting for a state no caller saw.
+            SpokeResult::Reject(reject) if retryable_read(&reject) => {
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Pending,
+                    Some(format!(
+                        "the candidate could not be read: {}",
+                        reject.message
+                    )),
+                    true,
+                    Some(candidate_id),
+                    Vec::new(),
+                ))
+            }
             SpokeResult::Reject(reject) => {
                 return SpokeResult::Ok(row(
                     ProposalOutcome::Failed,
@@ -1832,8 +1910,10 @@ impl Mind {
                 match serde_json::from_value(body.get("candidate").cloned().unwrap_or(Value::Null))
                 {
                     Ok(candidate) => SpokeResult::Ok(candidate),
+                    // A body that is not a candidate is the same answer on every attempt, so it
+                    // fails the proposal instead of retrying forever.
                     Err(error) => {
-                        internal(format!("the candidate body is not a candidate: {error}"))
+                        invalid(format!("the candidate body is not a candidate: {error}"))
                     }
                 }
             }
@@ -2057,6 +2137,8 @@ fn validate_preflight(manifest: &IngestManifest) -> SpokeResult<()> {
             manifest.methodology_version
         ));
     }
+    // shortcut: `prompt_version` is recorded and reported but not gated, because generation 1 is
+    // the only one that exists; add the check when a second prompt generation ships.
     validate_concurrency(manifest.concurrency)
 }
 
@@ -2246,6 +2328,23 @@ fn recorded_rationale(prior: Option<&ProposalRow>) -> Option<String> {
 /// reclaimed one answers.
 fn admission_refusal(reject: &SpokeReject) -> bool {
     matches!(reject.code, SpokeRejectCode::NotAuthorized)
+}
+
+/// Whether a refused candidate read is transient. The protocol already states this in
+/// `details.retry_class`; a refusal this runtime raised before any transaction existed carries no
+/// class at all, and it is the read that could not begin — retryable, like `Reject::internal`.
+/// Everything else, including a terminal `INTERNAL_ERROR` such as the withholding refusal, is
+/// deterministic and fails the proposal.
+fn retryable_read(reject: &SpokeReject) -> bool {
+    match reject
+        .details
+        .as_ref()
+        .and_then(|details| details.get("retry_class"))
+        .and_then(Value::as_str)
+    {
+        Some(class) => class == "retryable",
+        None => reject.code == SpokeRejectCode::InternalError,
+    }
 }
 
 /// Whether the candidate row still exists. Only classification depends on it: the review receipt
@@ -2550,7 +2649,13 @@ fn report_of(
     }
     SpokeResult::Ok(IngestReport {
         run_id: run.run_id.clone(),
-        methodology: methodology::methodology(),
+        // The descriptor the run was prompted under, not the one this build carries: a rebuilt
+        // report must state the provenance the journal recorded.
+        methodology: Methodology {
+            methodology_version: manifest.methodology_version.clone(),
+            prompt_version: manifest.prompt_version,
+            chunk_version: manifest.chunk_version.clone(),
+        },
         collection: collection.to_owned(),
         extractor: manifest.extractor.clone(),
         reviewer: manifest.reviewer.clone(),
@@ -2839,7 +2944,7 @@ fn source_item_in(
     base: Option<u64>,
     format: EnvelopeFormat,
 ) -> SpokeResult<DocumentItem<'static>> {
-    if !source.entry_id.starts_with(DOCUMENT_PREFIX) {
+    let Some(suffix) = source.entry_id.strip_prefix(DOCUMENT_PREFIX) else {
         return SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
             message: format!("a {DOCUMENT_TYPE} entry id must start with {DOCUMENT_PREFIX}"),
@@ -2848,6 +2953,9 @@ fn source_item_in(
                 Value::String(DOCUMENT_LABEL_INVALID.to_owned()),
             )])),
         });
+    };
+    if let SpokeResult::Reject(reject) = validate_source_id(&source.entry_id, suffix) {
+        return SpokeResult::Reject(reject);
     }
     let entry = match source_entry(&source.entry_id) {
         SpokeResult::Ok(entry) => entry,
@@ -2863,6 +2971,36 @@ fn source_item_in(
                 .into_bytes(),
         ),
     })
+}
+
+/// The most bytes a source entry id may occupy. The envelope writes the id into a metadata line
+/// and a `canonical_path`, so the domain is fixed here before any envelope exists.
+const MAX_SOURCE_ID_BYTES: usize = 200;
+
+/// Refuse an entry id whose bytes would not survive the envelope it is written into: the reserved
+/// prefix with a nonempty suffix, at most [`MAX_SOURCE_ID_BYTES`] bytes, no whitespace or control
+/// characters, and neither metadata nor fence delimiter. `suffix` is the id's own tail after the
+/// reserved prefix, which the caller already split off.
+fn validate_source_id(entry_id: &str, suffix: &str) -> SpokeResult<()> {
+    if suffix.is_empty() {
+        return invalid("a source document id needs a nonempty suffix after spec.");
+    }
+    if entry_id.len() > MAX_SOURCE_ID_BYTES {
+        return invalid(format!(
+            "the source document id is {} bytes; the domain is at most {MAX_SOURCE_ID_BYTES}",
+            entry_id.len()
+        ));
+    }
+    if entry_id
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return invalid("a source document id carries no whitespace or control characters");
+    }
+    if entry_id.contains("---") || entry_id.contains("~~~") {
+        return invalid("a source document id carries no metadata or fence delimiter");
+    }
+    SpokeResult::Ok(())
 }
 
 /// The document entry the gate projects: a confirmed document with its own source anchor.
@@ -2961,6 +3099,7 @@ fn manifest_of(request: &StartIngest, sources: &[VerifiedSource]) -> IngestManif
         settlement_policy: request.settlement_policy.clone(),
         concurrency: request.concurrency.get(),
         chunk_version: CHUNK_VERSION.to_owned(),
+        prompt_version: methodology::PROMPT_VERSION,
         sources: sources
             .iter()
             .map(|source| IngestSource {
@@ -3596,5 +3735,81 @@ mod legacy_replay_tests {
             }
             SpokeResult::Ok(_) => panic!("changed bytes must not replay the retained declaration"),
         }
+    }
+}
+
+#[cfg(test)]
+mod read_failure_tests {
+    use serde_json::{Map, Value};
+
+    use super::{
+        admission_refusal, internal, invalid, retryable_read, SpokeReject, SpokeRejectCode,
+    };
+    use spoke_operations::spoke_reject;
+
+    fn refusal<T: std::fmt::Debug>(result: super::SpokeResult<T>) -> SpokeReject {
+        match result {
+            super::SpokeResult::Reject(reject) => reject,
+            super::SpokeResult::Ok(value) => panic!("expected a refusal, got {value:?}"),
+        }
+    }
+
+    fn classed(code: SpokeRejectCode, class: &str) -> SpokeReject {
+        let mut details = Map::new();
+        details.insert("retry_class".to_owned(), Value::String(class.to_owned()));
+        refusal::<()>(spoke_reject(
+            code,
+            String::from("storage failure before commit"),
+            Some(details),
+        ))
+    }
+
+    /// Every answer a refused fresh candidate read can carry: the read that never began is
+    /// retryable, the live admission's refusal refuses the run, and only a deterministic refusal
+    /// fails the proposal. The values are the ones the read path itself produces.
+    #[test]
+    fn a_refused_candidate_read_is_classified_by_its_own_typed_answer() {
+        let unstarted = refusal::<()>(internal(
+            "the candidate read could not begin: database is locked",
+        ));
+        assert!(
+            retryable_read(&unstarted),
+            "a read no transaction started is retryable: {unstarted:?}"
+        );
+        assert!(!admission_refusal(&unstarted));
+
+        assert!(
+            retryable_read(&classed(SpokeRejectCode::InternalError, "retryable")),
+            "the protocol's retryable class is retryable"
+        );
+
+        let admission = refusal::<()>(spoke_reject(
+            SpokeRejectCode::NotAuthorized,
+            String::from("the caller is not admitted to the named mind"),
+            None,
+        ));
+        assert!(
+            admission_refusal(&admission),
+            "the live admission's refusal refuses the run: {admission:?}"
+        );
+        assert!(!retryable_read(&admission));
+
+        assert!(
+            !retryable_read(&classed(SpokeRejectCode::InternalError, "terminal")),
+            "a terminal INTERNAL_ERROR (the withholding refusal) fails the proposal once"
+        );
+        assert!(
+            !retryable_read(&classed(SpokeRejectCode::NotFound, "terminal")),
+            "a hidden or reclaimed candidate fails the proposal once"
+        );
+
+        let body = refusal::<()>(invalid(
+            "the candidate body is not a candidate: missing field `kind`",
+        ));
+        assert!(
+            !retryable_read(&body),
+            "a body that is not a candidate never changes: {body:?}"
+        );
+        assert_eq!(body.code, SpokeRejectCode::InvalidInput);
     }
 }

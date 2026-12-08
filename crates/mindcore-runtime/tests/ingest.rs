@@ -17,10 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use mindcore_base::boundary::CallerId;
+use mindcore_runtime::ingest::methodology::Methodology;
 use mindcore_runtime::ingest::{
-    methodology, DocumentImport, DocumentImportResult, IngestProviders, IngestSource,
-    PolicyBinding, PolicyDescriptor, ProposalOutcome, ProviderBinding, RoleBindingDescriptor,
-    SourceDocument, StartIngest, CHUNK_VERSION,
+    methodology, DocumentImport, DocumentImportResult, IngestManifest, IngestProviders,
+    IngestSource, PolicyBinding, PolicyDescriptor, ProposalOutcome, ProviderBinding,
+    RoleBindingDescriptor, SourceDocument, StartIngest, CHUNK_VERSION,
 };
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
@@ -911,6 +912,94 @@ async fn a_run_manifest_is_immutable_and_a_different_manifest_conflicts() {
 }
 
 #[tokio::test]
+async fn the_report_states_the_journaled_methodology_not_the_current_build() {
+    let fixture = fixture().await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.provenance", "one line\n"))
+        .await);
+    ok(fixture
+        .handle
+        .start_ingest(&run_request("run-provenance", imported, "Record it."))
+        .await);
+
+    // Rewind the journal to a run recorded under another prompt and chunk generation. The report
+    // this pass rebuilds must state the recorded provenance, not the values this build carries.
+    let mut manifest: Value = sqlx::query_scalar(
+        "SELECT manifest_json FROM ingest_runs WHERE space_id = ? AND run_id = 'run-provenance'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .map(|json: String| serde_json::from_str(&json).expect("the manifest"))
+    .expect("the journaled manifest");
+    manifest["prompt_version"] = json!(2);
+    manifest["chunk_version"] = json!("utf8-lines-custom");
+    let digest = ok(jcs_sha256_hex(&manifest));
+    sqlx::query(
+        "UPDATE ingest_runs SET manifest_json = ?, manifest_digest = ?, state = 'declared', \
+         report_json = NULL WHERE space_id = ? AND run_id = 'run-provenance'",
+    )
+    .bind(manifest.to_string())
+    .bind(&digest)
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("rewrite the manifest");
+
+    let rebuilt = ok(fixture.handle.resume_ingest("run-provenance").await);
+    assert_eq!(rebuilt.state, "completed");
+    assert_eq!(rebuilt.manifest.prompt_version, 2);
+    let report = rebuilt.report.as_ref().expect("the rebuilt report");
+    assert_eq!(
+        report.methodology,
+        Methodology {
+            methodology_version: methodology::METHODOLOGY_VERSION.to_owned(),
+            prompt_version: 2,
+            chunk_version: "utf8-lines-custom".to_owned(),
+        },
+        "the report states the journaled descriptor"
+    );
+    assert_ne!(
+        report.methodology.prompt_version,
+        methodology::PROMPT_VERSION,
+        "the report is not read from this build's constants"
+    );
+    assert_eq!(report.methodology.chunk_version, "utf8-lines-custom");
+}
+
+#[tokio::test]
+async fn a_manifest_without_prompt_version_keeps_its_bytes_and_reads_as_generation_one() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let started = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-v1-manifest", imported, "Record it."))
+        .await);
+    let journaled: Value = sqlx::query_scalar(
+        "SELECT manifest_json FROM ingest_runs WHERE space_id = ? AND run_id = 'run-v1-manifest'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .map(|json: String| serde_json::from_str(&json).expect("the manifest"))
+    .expect("the journaled manifest");
+
+    // Generation 1 is the field's default and is never written, so a manifest journaled before the
+    // field existed keeps the exact bytes and digest it was pinned under.
+    assert_eq!(journaled.get("prompt_version"), None);
+    assert_eq!(started.manifest.prompt_version, 1);
+    let parsed: IngestManifest =
+        serde_json::from_value(journaled.clone()).expect("the legacy manifest parses");
+    assert_eq!(parsed.prompt_version, 1);
+    assert_eq!(
+        serde_json::to_value(&parsed).expect("the manifest is representable"),
+        journaled,
+        "a generation-1 manifest re-serialises byte-identically"
+    );
+}
+
+#[tokio::test]
 async fn status_and_resume_survive_reopen_without_duplicate_documents() {
     let fixture = fixture().await;
     let import = two_documents();
@@ -1136,6 +1225,104 @@ async fn a_duplicate_pinned_source_refuses_before_the_run_is_journaled() {
     assert_eq!(
         runs, 0,
         "a duplicate refuses before any run row is inserted"
+    );
+}
+
+#[tokio::test]
+async fn a_document_pinned_at_two_versions_refuses_before_the_run_is_journaled() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let mut request = run_request("run-two-versions", imported, "Never.");
+    // A second version of a document the run already pins: its chunks are read by document id, so
+    // one version's bytes would be silently attributed to the other's spans.
+    let mut second = request.import.documents[0].clone();
+    second.version += 1;
+    request.import.documents.push(second);
+
+    let refusal = rejected(fixture.handle.start_ingest(&request).await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        refusal.message.contains("spec.alpha")
+            && refusal.message.contains("one version per document"),
+        "the refusal names the document and the rule: {refusal:?}"
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-two-versions").await).code,
+        SpokeRejectCode::NotFound
+    );
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
+        .fetch_one(&fixture.store.pool())
+        .await
+        .expect("the journal row count");
+    assert_eq!(
+        runs, 0,
+        "a second version of one document refuses before any run row is inserted"
+    );
+}
+
+#[tokio::test]
+async fn a_source_id_outside_the_envelope_domain_refuses_before_anything_publishes() {
+    let fixture = fixture().await;
+    let cases = [
+        // No suffix after the reserved prefix: the envelope cannot carry an empty name.
+        "spec.".to_owned(),
+        "spec.alpha beta".to_owned(),
+        "spec.alpha\u{7}beta".to_owned(),
+        "spec.alpha---beta".to_owned(),
+        "spec.alpha~~~beta".to_owned(),
+        // One byte over the 200-byte domain.
+        format!("spec.{}", "a".repeat(196)),
+    ];
+    for entry_id in cases {
+        let invalid = DocumentImport {
+            batch_id: "source-domain".to_owned(),
+            correction_round: 0,
+            documents: vec![SourceDocument {
+                entry_id: entry_id.clone(),
+                bytes: PLAIN.to_owned(),
+            }],
+        };
+        let refusal = rejected(fixture.handle.import_documents(&invalid).await);
+        assert_eq!(
+            refusal.code,
+            SpokeRejectCode::InvalidInput,
+            "{entry_id:?} is outside the domain: {refusal:?}"
+        );
+        assert_eq!(
+            refusal.details, None,
+            "{entry_id:?} refuses on the envelope domain, not the gate's label rule"
+        );
+        assert_eq!(
+            rejected(fixture.handle.read_document(&entry_id, 1).await).code,
+            SpokeRejectCode::NotFound,
+            "{entry_id:?} published nothing"
+        );
+    }
+
+    // An id inside the domain survives the envelope byte for byte, punctuation included. The
+    // envelope's own path segment rule caps the id at 64 bytes, which is inside the 200-byte
+    // domain checked here.
+    let entry_id = format!("spec.{}", "x".repeat(50));
+    let bytes = "line one\r\nline two — 🎉\n~~~\n";
+    let valid = DocumentImport {
+        batch_id: "source-domain-valid".to_owned(),
+        correction_round: 0,
+        documents: vec![SourceDocument {
+            entry_id: entry_id.clone(),
+            bytes: bytes.to_owned(),
+        }],
+    };
+    let admitted = ok(fixture.handle.import_documents(&valid).await);
+    assert_eq!(admitted.receipt.state, BatchState::Committed);
+    assert_eq!(admitted.documents.len(), 1);
+    assert_eq!(admitted.documents[0].entry_id, entry_id);
+    assert_eq!(
+        ok(fixture
+            .handle
+            .read_document(&entry_id, admitted.documents[0].version)
+            .await)
+        .bytes,
+        bytes
     );
 }
 
@@ -3212,6 +3399,84 @@ async fn a_stale_terminal_report_is_rebuilt_without_replaying_roles() {
 }
 
 #[tokio::test]
+async fn a_terminal_run_without_a_report_finalizes_without_a_provider() {
+    let (extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, reviewer_calls) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.terminal", "one\n"))
+        .await);
+
+    // The pass settles every chunk and proposal but stops before its terminal report write.
+    sqlx::query(
+        "CREATE TRIGGER interrupt_terminal_report BEFORE UPDATE ON ingest_runs \
+         WHEN NEW.state IN ('completed', 'failed', 'partial') \
+         BEGIN SELECT RAISE(ABORT, 'interrupted terminal report'); END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the terminal fault");
+    let refused = rejected(
+        fixture
+            .handle
+            .start_ingest(&run_request("run-terminal", imported, "Record it."))
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InternalError, "{refused:?}");
+    sqlx::query("DROP TRIGGER interrupt_terminal_report")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the terminal fault");
+    let ended = ok(fixture.handle.ingest_status("run-terminal").await);
+    assert_eq!(ended.state, "extracting", "{ended:?}");
+    assert!(
+        ended.report.is_none(),
+        "the interrupted pass never wrote its report"
+    );
+
+    // Every chunk is terminal, so a handle binding no extractor, reviewer, policy or publisher
+    // finalizes the run from its journal alone.
+    let handle = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    let completed = ok(handle.resume_ingest("run-terminal").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(
+        completed
+            .report
+            .as_ref()
+            .expect("the rebuilt report")
+            .proposals
+            .len(),
+        1,
+        "the report accounts for the terminal chunk"
+    );
+    assert_eq!(extractor_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reviewer_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_bound_above_the_supported_maximum_is_refused_without_journaling() {
     let fixture = fixture().await;
     let imported = ok(fixture
@@ -3435,4 +3700,186 @@ async fn a_blocked_second_call_does_not_withhold_the_first_checkpoint() {
         "both chunks are reviewed once"
     );
     assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 2);
+}
+
+/// A candidate read that never answered is not a settlement failure: the proposal stays pending
+/// and retryable, and a resume that can read the candidate settles it exactly once.
+#[tokio::test]
+async fn a_transient_candidate_read_stays_retryable_and_settles_on_resume() {
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    // The capture commits and the read that follows cannot decode the row it staged: the protocol
+    // answers that with the retryable `INTERNAL_ERROR` class, the same answer a read whose
+    // transaction never began carries.
+    sqlx::query(
+        "CREATE TRIGGER unreadable_candidate AFTER INSERT ON memory_candidates \
+         BEGIN UPDATE memory_candidates SET content_json = '{' \
+         WHERE candidate_id = NEW.candidate_id; END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the candidate fault");
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.unread", "unreadable line\n"))
+        .await);
+    let partial = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-unread", imported, "Record it."))
+        .await);
+    assert_eq!(partial.state, "partial", "{partial:?}");
+    let report = partial.report.as_ref().expect("the report");
+    assert_eq!(report.proposals.len(), 1);
+    assert_eq!(
+        report.proposals[0].outcome,
+        ProposalOutcome::Pending,
+        "a read that never answered is not a failed proposal"
+    );
+    assert!(
+        report.proposals[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("could not be read"),
+        "{:?}",
+        report.proposals[0]
+    );
+    let retryable: i64 = sqlx::query_scalar(
+        "SELECT retryable FROM ingest_proposals WHERE space_id = ? AND run_id = 'run-unread'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .expect("the journaled proposal");
+    assert_eq!(retryable, 1, "the journal keeps the proposal retryable");
+    assert!(
+        settled_texts(&fixture.store.pool()).await.is_empty(),
+        "nothing settled behind the unread candidate"
+    );
+
+    // Repair what the read could not decode and resume: the same proposal identity settles once.
+    sqlx::query("DROP TRIGGER unreadable_candidate")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the candidate fault");
+    sqlx::query("UPDATE memory_candidates SET content_json = ? WHERE space_id = ?")
+        .bind(r#"{"text":"unreadable line"}"#)
+        .bind(&fixture.mind)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("repair the candidate body");
+    let completed = ok(fixture.handle.resume_ingest("run-unread").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    let report = completed.report.as_ref().expect("the report");
+    assert_eq!(report.proposals.len(), 1);
+    assert_eq!(report.proposals[0].outcome, ProposalOutcome::Committed);
+    assert_eq!(
+        settled_texts(&fixture.store.pool()).await.len(),
+        1,
+        "the retried read settles the claim once"
+    );
+}
+
+/// A fresh candidate read the live admission refuses refuses the run, not the proposal: the run
+/// stays declared and unadvanced with no failed report, and a resume under the restored grant
+/// settles the claim once.
+#[tokio::test]
+async fn the_live_admission_refusal_of_a_fresh_candidate_read_refuses_the_run() {
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    // The grant row is really revoked once the capture commits, so the read that follows is the
+    // live admission answering the one fixed `NOT_AUTHORIZED`, as a direct read would.
+    sqlx::query(
+        "CREATE TRIGGER revoke_admission AFTER INSERT ON memory_candidates \
+         BEGIN UPDATE memory_grants SET revoked_at = datetime('now') \
+         WHERE space_id = NEW.space_id; END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the revocation");
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.revoked-read", "revoked read line\n"))
+        .await);
+    let refusal = rejected(
+        fixture
+            .handle
+            .start_ingest(&run_request("run-revoked-read", imported, "Record it."))
+            .await,
+    );
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::NotAuthorized,
+        "the admission's refusal refuses the run: {refusal:?}"
+    );
+    assert!(
+        refusal.details.is_none(),
+        "the admission refusal discloses nothing: {refusal:?}"
+    );
+
+    sqlx::query("DROP TRIGGER revoke_admission")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the revocation");
+    sqlx::query("UPDATE memory_grants SET revoked_at = NULL WHERE space_id = ?")
+        .bind(&fixture.mind)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("restore the grant");
+    let declared = ok(fixture.handle.ingest_status("run-revoked-read").await);
+    assert_eq!(
+        declared.state, "extracting",
+        "the refused pass is left mid-run, never terminal: {declared:?}"
+    );
+    assert!(
+        declared.report.is_none(),
+        "no terminal report was written behind the refusal"
+    );
+    assert_eq!(declared.chunks.len(), 1);
+    let proposals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ingest_proposals WHERE space_id = ? AND run_id = 'run-revoked-read'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .expect("the journaled proposals");
+    assert_eq!(proposals, 0, "the refused run reported no failed proposal");
+
+    let completed = ok(fixture.handle.resume_ingest("run-revoked-read").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(
+        completed.report.as_ref().expect("the report").proposals[0].outcome,
+        ProposalOutcome::Committed
+    );
+    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 1);
 }
