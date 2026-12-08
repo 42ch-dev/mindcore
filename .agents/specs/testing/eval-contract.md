@@ -386,8 +386,11 @@ the same run as the treatment. It has three parts:
    `read_entry_at_revision` when a revision is named (`crates/mindcore-runtime/src/mind.rs`,
    `knowledge_get`).
 2. `knowledge_list()` — `list_entries_in` on the row's collection. Bounded: a collection with more
-   than 512 live entries answers `COLLECTION_OVER_CAPACITY`, and the facade offers no pagination
-   (`SERVED_KNOWLEDGE_LIST_LIMIT`, `crates/mindcore-sqlite/src/knowledge.rs`).
+   than 512 live entries answers `COLLECTION_OVER_CAPACITY` (`SERVED_KNOWLEDGE_LIST_LIMIT`,
+   `crates/mindcore-sqlite/src/knowledge.rs`). The baseline has no page path — it is the pinned
+   `main` read path — so a bucket collection over 512 live entries cannot be listed by it. The
+   current facade also offers `knowledge_list_page`; a treatment, or a later pin, may use it, and
+   that page is not part of this baseline.
 3. Naive full-text matching — done by the runner over the entry text that `knowledge_list()` returns
    for each collection: term overlap between the question and the entry, scored by the tokenizer and
    ordered by the total-order key defined below. `ReadBinding::search` on `main` returns an empty
