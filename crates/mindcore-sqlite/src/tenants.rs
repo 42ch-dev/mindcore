@@ -935,14 +935,15 @@ mod tests {
 mod delivery_tests {
     use super::*;
 
-    /// Spins without sleeping until `event` is recorded for `leaf`; bounded so a regression fails
-    /// instead of hanging the test.
-    fn wait_for_event(leaf: &Path, event: &'static str) -> bool {
-        for _ in 0..5_000_000 {
+    /// Waits until `event` is recorded for `leaf`, yielding to the runtime between checks: the
+    /// worker's pool teardown needs the runtime, and a busy spin would starve it. Bounded, so a
+    /// regression fails instead of hanging the test.
+    async fn wait_for_event(leaf: &Path, event: &'static str) -> bool {
+        for _ in 0..6_000 {
             if delivery_order::has(leaf, event) {
                 return true;
             }
-            std::thread::yield_now();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         false
     }
@@ -1053,14 +1054,14 @@ mod delivery_tests {
             "the open waits for its worker"
         );
         assert!(
-            wait_for_event(&path, "ready-queued"),
+            wait_for_event(&path, "ready-queued").await,
             "the worker queued the served handle"
         );
 
         // Dropping the caller is the cancellation: the queued value and the ack channel go with it.
         drop(open);
         assert!(
-            wait_for_event(&path, "lock-released"),
+            wait_for_event(&path, "lock-released").await,
             "the worker settles the delivery and releases the lock"
         );
         assert_eq!(

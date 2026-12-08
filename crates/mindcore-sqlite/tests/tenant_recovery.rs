@@ -219,15 +219,40 @@ async fn concurrent_first_opens_of_one_tenant_complete_on_a_single_executor_thre
     }
 }
 
-/// The applied set the authority at `path` records, or `None` while it is still being created.
+/// A probe pool on the authority that never creates it: an absent file is an error, not a new file.
+async fn probe_pool(path: &Path) -> Result<SqlitePool, sqlx::Error> {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path))
+        .await
+}
+
+/// The applied set the authority records, or `None` while its worker has not created or finished it.
+///
+/// The worker creates the directory and the file under the store root's lock, so a poll that
+/// arrives first sees "unable to open database file" (SQLite 14) and a poll that arrives during the
+/// migration sees "no such table" (SQLite 1); both mean "not yet". Any other answer — a schema
+/// refusal, a bad file, a broken statement — is surfaced, so this wait cannot hide a real failure.
 async fn applied_at(path: &Path) -> Option<Vec<i64>> {
-    let pool = raw_pool(path).await;
+    if !path.is_file() {
+        return None;
+    }
+    let pool = match probe_pool(path).await {
+        Ok(pool) => pool,
+        Err(sqlx::Error::Database(database)) if database.code().as_deref() == Some("14") => {
+            return None
+        }
+        Err(error) => panic!("open the authority for polling: {error}"),
+    };
     let applied = sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
         .fetch_all(&pool)
-        .await
-        .ok();
+        .await;
     pool.close().await;
-    applied
+    match applied {
+        Ok(applied) => Some(applied),
+        Err(sqlx::Error::Database(database)) if database.code().as_deref() == Some("1") => None,
+        Err(error) => panic!("read the applied set while polling: {error}"),
+    }
 }
 
 /// Waits until the lock artifact can be taken, bounded: the dropped open's worker must be done.
@@ -284,10 +309,13 @@ async fn a_dropped_tenant_open_still_finishes_and_releases_the_lock() {
     artifact.unlock().expect("release the open lock");
     drop(artifact);
 
-    // The worker finishes on its own: it commits the full set and releases the lock.
+    // The worker finishes on its own: it commits the full set and releases the lock. The poll is
+    // tolerant of the transient window before the worker creates the file and its table, and
+    // surfaces every other answer.
+    let expected = embedded_versions();
     let started = std::time::Instant::now();
     loop {
-        if applied_at(&database).await.as_deref() == Some(&embedded_versions()[..]) {
+        if applied_at(&database).await.as_deref() == Some(&expected[..]) {
             break;
         }
         assert!(
