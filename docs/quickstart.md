@@ -17,6 +17,7 @@ It is a guided path, not a complete API reference. The record model is in
 2. Capture a memory, review it and recall the settled record.
 3. Write the carrier with one cognition record and read the derived `MindState`.
 4. Import source documents, produce a Mind from them and resume an interrupted run.
+5. Drive the rest of the Memory lifecycle: subjects, candidates, records, grants and freeze.
 
 ## Prerequisites
 
@@ -55,8 +56,6 @@ mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 # The SPOKE versions this workspace pins.
 spoke-operations = "0.20.0"
 spoke-schemas = "0.20.0"
-# For the host's own subject provisioning (step 3).
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
@@ -158,25 +157,29 @@ parent, and only the host can make that entry durable, so sync the parent exactl
 
 ## 3. Capture a memory
 
-Before a memory write, the host provisions the subject rows it means to write under, exactly as on
-the served surface. A single row insert is a complete atomic write in SQLite:
+Before a memory write, the subject it is written under must exist. `ensure_subject` registers the
+caller-named subject — the caller names it, never the facade:
 
 ```rust
-sqlx::query(
-    "INSERT INTO memory_subjects (space_id, subject_id, status, revision, created_at) \
-     VALUES (?, ?, 'active', 1, '2026-01-01T00:00:00.000Z')",
-)
-.bind(created.id.as_str())
-.bind("subj_wren")
-.execute(&store.pool())
-.await
-.expect("provision the subject");
+use mindcore_runtime::MemorySubjectsEnsureRequest;
+
+let subject: MemorySubjectsEnsureRequest = serde_json::from_value(serde_json::json!({
+    "space_id": created.id.as_str(),
+    "subject_id": "subj_wren",
+}))
+.expect("an ensure request");
+ok(mind.ensure_subject(&subject).await, "ensure subject");
 ```
 
 ```rust
 use mindcore_runtime::Capture;
 
-let content = serde_json::json!({ "text": "the north gate is shut after dusk" });
+let text = "the north gate is shut after dusk";
+let content = serde_json::json!({ "text": text });
+// The capture declares its source anchor: the production boundary refuses one without it.
+let extensions = serde_json::json!({
+    "mindcore": { "source_id": "docs/north-gate", "quote_span": { "start": 0, "end": text.len() } },
+});
 let capture = Capture {
     subject: "subj_wren",
     context: None,
@@ -184,6 +187,7 @@ let capture = Capture {
     occurred_at: None,
     kind_hint: None,
     idempotency_key: "cap-north-gate",
+    extensions: Some(&extensions),
 };
 let captured = ok(mind.capture(&capture).await, "capture");
 let candidate_id = serde_json::to_value(&captured).expect("the response serializes")
@@ -348,11 +352,24 @@ live `recall` grant, and an unsettled intent anywhere in the Mind withholds the 
 Source import and the run journal need the **authenticated composition** steps 1–2 opened, not a
 bare `Mind::open` handle: a bare handle answers `NOT_AUTHORIZED` before it interprets the request.
 That handle already points at the tenant's authority database and binds the tenant's document
-store, so this step reuses it — give it a journal publisher if step 2 has not, and add the host's
-role collaborators below. The consumer test
-([`crates/mindcore-consumer-tests/tests/source_ingest.rs`](../crates/mindcore-consumer-tests/tests/source_ingest.rs))
-runs the same composition end to end.
+store, so this step reuses it. Bind its journal publisher before any run, then add the host's role
+collaborators below. The consumer tests
+([`crates/mindcore-consumer-tests/tests/source_ingest.rs`](../crates/mindcore-consumer-tests/tests/source_ingest.rs)
+and [`crates/mindcore-consumer-tests/tests/material_to_mind.rs`](../crates/mindcore-consumer-tests/tests/material_to_mind.rs))
+run the same composition end to end.
 
+```rust
+std::fs::create_dir_all("journal").expect("create the journal root");
+std::fs::File::open(".")
+    .and_then(|parent| parent.sync_all())
+    .expect("sync the journal root's creation entry");
+let mind = mind.with_journal_publisher(journal_dir("journal"));
+```
+
+A run settles accepted and revised claims through the memory and review boundaries, so this handle
+publishes too: bind the journal root before any run, exactly as step 2 did. A handle that binds
+providers but no publisher journals the run and then refuses it before the first model call, leaving
+the journaled run as it was.
 The import is create-only: a batch writes new ids, and `correction_round` changes the request
 identity rather than overwriting an occupied id.
 
@@ -439,6 +456,159 @@ Completed extractor and reviewer checkpoints are revalidated, never called again
 settlement reuses its receipt identity, so no Memory is duplicated. Read the report with
 `ingest_status(run_id)` and consume the produced records through `recall` and record read.
 `cognition_read` is a separate Knowledge-carrier read: production does not project Memory into it.
+
+## 9. Drive the rest of the memory lifecycle
+
+Steps 3–5 compose one write path; the same handle also carries the rest of a subject's lifecycle.
+This section continues on the step 2 `mind`, the step 1 `created` and the step 4 `record_id`.
+Step 8 reused that authenticated handle and added its ingest publisher/providers, so the lifecycle
+calls below keep using the same Mind and bindings.
+Each call takes an existing SPOKE request DTO re-exported by `mindcore-runtime`, and the handle
+forces its own id as `space_id`, so a request names only what it is about — a `space_id` naming
+another Mind refuses `InvalidInput` before a transaction opens.
+
+A capture the caller does not want settled leaves a pending candidate; dismiss it under its
+revision:
+
+```rust
+use mindcore_runtime::MemoryCandidatesDismissRequest;
+
+let other_text = "the lamp was lit at dusk";
+let other = serde_json::json!({ "text": other_text });
+let other_anchor = serde_json::json!({
+    "mindcore": { "source_id": "docs/north-lamp", "quote_span": { "start": 0, "end": other_text.len() } },
+});
+let pending = ok(mind.capture(&Capture {
+    subject: "subj_wren",
+    context: None,
+    content: &other,
+    occurred_at: None,
+    kind_hint: None,
+    idempotency_key: "cap-north-lamp",
+    extensions: Some(&other_anchor),
+}).await, "capture");
+let other_candidate = serde_json::to_value(&pending).expect("the response serializes")
+    ["result"]["candidate_ids"][0]
+    .as_str()
+    .expect("the capture stages one candidate")
+    .to_string();
+
+let dismiss: MemoryCandidatesDismissRequest = serde_json::from_value(serde_json::json!({
+    "space_id": created.id.as_str(),
+    "candidate_id": other_candidate,
+    "expected_revision": 1,
+    "idempotency_key": "dismiss-north-lamp",
+}))
+.expect("a dismissal request");
+ok(mind.dismiss_candidate(&dismiss).await, "dismiss");
+```
+
+`list_candidates` answers one page of the candidates the caller may review — both `pending` ones and
+ones a decision already `consumed` — and `get_candidate` reads one by id; add `"status": "pending"`
+to the list request when you want only the work still waiting on a decision. A page holds at most
+the adapter's `max_page_size`; when the response carries a `next_cursor`, pass it back as `cursor`
+with the same selection until it is absent, or you will leave pending work unreviewed. A dismissal
+consumes the candidate at revision 2, and repeating the same key replays the recorded receipt
+rather than consuming twice.
+
+A subject can be fenced and unfenced, and a fence refuses the next write under it:
+
+```rust
+use mindcore_runtime::{MemorySubjectsFenceRequest, MemorySubjectsGetRequest};
+
+let fence: MemorySubjectsFenceRequest = serde_json::from_value(serde_json::json!({
+    "space_id": created.id.as_str(),
+    "subject_id": "subj_wren",
+    "action": "fence",
+    "target": { "type": "subject" },
+    "expected_revision": 1,
+    "idempotency_key": "fence-subj-wren",
+}))
+.expect("a fence request");
+let fenced = serde_json::to_value(&ok(mind.fence_subject(&fence).await, "fence"))
+    .expect("the response serializes");
+assert_eq!(fenced["result"]["status"], "fenced");
+// The fence answers revision 2; an unfence stands on the revision the subject now holds.
+assert_eq!(fenced["result"]["revision"], 2);
+
+let unfence: MemorySubjectsFenceRequest = serde_json::from_value(serde_json::json!({
+    "space_id": created.id.as_str(),
+    "subject_id": "subj_wren",
+    "action": "unfence",
+    "target": { "type": "subject" },
+    "expected_revision": 2,
+    "idempotency_key": "unfence-subj-wren",
+}))
+.expect("an unfence request");
+let unfenced = serde_json::to_value(&ok(mind.fence_subject(&unfence).await, "unfence"))
+    .expect("the response serializes");
+assert_eq!(unfenced["result"]["status"], "active");
+
+let read: MemorySubjectsGetRequest = serde_json::from_value(serde_json::json!({
+    "space_id": created.id.as_str(),
+    "subject_id": "subj_wren",
+}))
+.expect("a subject read request");
+ok(mind.get_subject(&read).await, "subject read");
+```
+
+The `unfence` action on the revision the fence left restores `active`, and until it does the subject's
+write gate refuses every record mutation under it with `SubjectFenced` — so unfence before the record
+steps below. A `get_subject` carries the subject's status, revision and fenced contexts. Records are
+created, corrected, promoted and tombstoned through the same handle. A stale `expected_revision`
+refuses `RevisionConflict`, and repeating an idempotency key replays the recorded receipt:
+
+```rust
+use mindcore_runtime::{MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest};
+
+let correct: MemoryRecordsUpdateRequest = serde_json::from_value(serde_json::json!({
+    "space_id": created.id.as_str(),
+    "record_id": record_id,
+    "content": { "text": "the north gate was shut before dusk" },
+    "expected_revision": 1,
+    "idempotency_key": "correct-north-gate",
+}))
+.expect("a correction request");
+ok(mind.update_record(&correct).await, "correct");
+
+let tombstone: MemoryRecordsDeleteRequest = serde_json::from_value(serde_json::json!({
+    "space_id": created.id.as_str(),
+    "record_id": record_id,
+    "expected_revision": 2,
+    "idempotency_key": "delete-north-gate",
+}))
+.expect("a deletion request");
+ok(mind.delete_record(&tombstone).await, "delete");
+```
+
+Deletion tombstones the row: the content empties, the record leaves a live list, and the row stays
+as its tombstone. Each way of looking at it refuses differently without the subject's `admin` grant,
+and the two read calls are not the same refusal:
+
+- `get_record` answers `NotFound`, the same answer an unknown record id gets.
+- A normal `list_records` omits the tombstone rather than refusing.
+- `include_tombstoned: true` refuses the whole request with `NotAuthorized`, because the flag asks
+  for rows the caller's admin grant does not cover.
+
+With the subject's `admin` grant and the applicable `records_read` or `recall` coverage, `get_record`
+answers the tombstone and `include_tombstoned: true` lists it. A normal `list_records` still omits it:
+the flag, not the grant, asks for tombstoned rows, and only the explicit form widens the selection.
+The other calls in the set are `create_record`, `get_record` and `promote_record`, which moves a
+record to a context scope.
+
+Sharing is a grant, and it is live: `issue_grant`, `list_grants` and `revoke_grant` take the same
+DTOs; an admin caller sees every grant while any other caller sees only its own; and `list_grants`
+answers one page, so pass `next_cursor` back as `cursor` until it is absent. Revocation removes the
+named grant only: the next operation re-reads the caller's live grants and refuses only when no
+remaining grant still covers it, so a caller holding a second covering grant keeps working on the
+open handle. `freeze` and `unfreeze` are the space's own transitions: a freeze refuses the next
+fresh freeze-gated mutation on every open handle, while the adapter's reads, its maintenance
+allowlist — `unfreeze`, a grant revocation, a committed replay — and its already-authorized
+maintenance work stay available. The whole journey, across a store reopen and without touching
+anything beneath `mindcore-runtime`, is
+[`crates/mindcore-consumer-tests/tests/memory_lifecycle.rs`](../crates/mindcore-consumer-tests/tests/memory_lifecycle.rs);
+this step's own snippets, assembled in one scope and run in the order above, are
+[`crates/mindcore-consumer-tests/tests/quickstart_sequence.rs`](../crates/mindcore-consumer-tests/tests/quickstart_sequence.rs).
 
 ## Run the full story
 

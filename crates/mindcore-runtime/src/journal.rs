@@ -45,6 +45,17 @@ use serde_json::Value;
 ///
 /// Target paths are the adapter's own (`records/<id>.md`, `candidates/<id>.md`,
 /// `profiles/<digest>.md`): they are confined to `root` as given rather than re-derived here.
+///
+/// Compare-and-swap: a target that names `prior` — the digest of the bytes the effect expects to
+/// be replacing — is published only when the file currently holds exactly those bytes. A target
+/// under a required `prior` whose final component is absent, a symlink or any other non-regular
+/// entry is refused before it is read, so the predecessor digest can only describe a file inside
+/// the root; the rename's own symlink protection still covers a target published without a
+/// `prior`. A file whose projection digest differs is refused before
+/// the temporary file is written and before the rename, so a stale recovery can never overwrite a
+/// newer projection (a tombstone, a later correction) with its own older bytes. The digest is the
+/// adapter's own: [`mindcore_spoke::content_digest`] over the file's content, the same algorithm
+/// that names the effect's `digest` and `prior`.
 pub fn journal_dir(
     root: impl Into<PathBuf>,
 ) -> impl Fn(&[Value]) -> Result<(), SpiError> + Send + Sync + 'static {
@@ -126,6 +137,63 @@ pub fn journal_dir(
                 if !metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
                     return Err(SpiError::InvalidInput(format!(
                         "journal target {path} already exists as a non-file entry"
+                    )));
+                }
+            }
+            if let Some(prior) = target.get("prior").and_then(Value::as_str) {
+                // A predecessor digest must describe a file the parent confinement above resolved:
+                // reading through a final-component symlink would digest a referent outside the
+                // root and let its existence decide the compare-and-swap.
+                match std::fs::symlink_metadata(&file) {
+                    Ok(metadata) if metadata.file_type().is_file() => {}
+                    Ok(_) => {
+                        return Err(SpiError::InvalidInput(format!(
+                            "journal target {path} is not a regular file, but the publication \
+                             replaces a projection its prior digest names"
+                        )))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(SpiError::InvalidInput(format!(
+                            "journal target {path} is absent, but the publication replaces a \
+                             projection its prior digest names"
+                        )))
+                    }
+                    Err(error) => {
+                        return Err(SpiError::Settlement(spoke_reject(format!(
+                            "journal target {path} could not be inspected: {error}"
+                        ))))
+                    }
+                }
+                let current = match std::fs::read_to_string(&file) {
+                    Ok(current) => current,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(SpiError::InvalidInput(format!(
+                            "journal target {path} is absent, but the publication replaces a \
+                             projection its prior digest names"
+                        )))
+                    }
+                    Err(error) => {
+                        return Err(SpiError::Settlement(spoke_reject(format!(
+                            "journal target {path} could not be read: {error}"
+                        ))))
+                    }
+                };
+                let landed = mindcore_spoke::content_digest(&current).map_err(|error| {
+                    SpiError::Settlement(spoke_reject(format!(
+                        "the projection at {path} could not be digested: {error}"
+                    )))
+                })?;
+                // A retained retry republishes a target that already landed before its settlement
+                // was interrupted: its own bytes are not a newer projection to protect.
+                let own = mindcore_spoke::content_digest(content).map_err(|error| {
+                    SpiError::Settlement(spoke_reject(format!(
+                        "journal target {path} could not be digested: {error}"
+                    )))
+                })?;
+                if landed != prior && landed != own {
+                    return Err(SpiError::InvalidInput(format!(
+                        "journal target {path} holds another projection than its prior digest \
+                         names: refusing to replace newer bytes with older ones"
                     )));
                 }
             }

@@ -65,8 +65,14 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-spi/src/retrieval.rs", "admit"),
         ("mindcore-spi/src/knowledge/mod.rs", "admit"),
         // Scoped delete/receipt facade methods delegate to the served write boundary above;
-        // receipt_value is projection only and opens no store or transaction.
-        ("mindcore-runtime/src/mind.rs", "knowledge_put knowledge_put_carrier knowledge_delete_document knowledge_write_receipt"),
+        // receipt_value is projection only and opens no store or transaction. The Memory
+        // lifecycle mutations are the adapter's own staged methods: the handle names the
+        // transaction they run in and owns none.
+        (
+            "mindcore-runtime/src/mind.rs",
+            "knowledge_put knowledge_put_carrier knowledge_delete_document knowledge_write_receipt \
+             create_record update_record promote_record delete_record",
+        ),
         ("mindcore-runtime/src/scoped_read.rs", "delete write_receipt write_receipt_value"),
         ("mindcore-sqlite/src/cognition.rs", "write_carrier"),
         ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),

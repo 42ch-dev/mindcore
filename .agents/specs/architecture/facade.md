@@ -47,6 +47,14 @@ publisher, before the first model call.
 | `capture(&Capture)` | the memory adapter's `capture` with the Mind's id as `space_id` | one `BEGIN IMMEDIATE`, committed | the adapter's own, over the caller-named subject and placement |
 | `review(candidate_id, decision, key)` | the candidate's revision and status read as metadata; `review_candidate` staged in one `BEGIN IMMEDIATE`; the staged intent read on it; publication off the async worker before the staging commits; `settle_journal` on a second transaction | the fold below | the adapter's own: `review` and `records_write` over the candidate |
 | `recall(&Recall)` | the memory adapter's `recall` | one read transaction, rolled back | the adapter's own, over the caller-named selection |
+| `ensure_subject` / `get_subject` / `fence_subject` | the memory adapter's `ensure_subject`, `get_subject` and `fence_subject` with the Mind's id as `space_id` | the writes one `BEGIN IMMEDIATE`, committed; the read one transaction, rolled back | the adapter's own live space and subject grant, fence and freeze gates |
+| `list_candidates` / `get_candidate` | the memory adapter's reads | one read transaction, rolled back | the adapter's own, over the caller-named subject |
+| `dismiss_candidate` | the adapter's staged `dismiss_candidate`, then the one fold: intent read on the staging transaction, publication before it commits, `settle_journal` on a second transaction | one `BEGIN IMMEDIATE`, then the settlement transaction | the adapter's own: `review` over the candidate |
+| `create_record` / `update_record` / `promote_record` / `delete_record` | the adapter's staged operation, then the same one fold | one `BEGIN IMMEDIATE`, then the settlement transaction; a no-op promotion answers `Ready` and commits its own transaction | the adapter's own live grant, subject, placement, freeze and revision gates |
+| `get_record` / `list_records` | the memory adapter's reads | one read transaction, rolled back | the adapter's own live grant and placement selection, tombstone visibility included |
+| `issue_grant` / `revoke_grant` | the memory adapter's `grant` and `revoke_grant` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`, and for issuance its non-amplification rule |
+| `list_grants` | the memory adapter's `list_grants` | one read transaction, rolled back | the adapter's live grants: an admin caller sees every grant, any other caller only its own |
+| `freeze` / `unfreeze` | the memory adapter's `freeze_space` and `unfreeze_space` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`; the freeze/unfreeze transitions are the adapter's |
 | `knowledge_get(entry_id, revision)` | `read_entry`, or `read_entry_at_revision` when a revision is named, on the row's collection | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_put(entry, expected)` | `write_entry` — the one cognition validation boundary — on the row's collection | one `BEGIN IMMEDIATE`, committed | space-wide `knowledge_write` |
 | `knowledge_list()` | `list_entries_in` on the row's collection — bounded: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and the facade offers no pagination | one read transaction, rolled back | space-wide `knowledge_read` |
@@ -57,6 +65,19 @@ publisher, before the first model call.
 | `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks and persisted report on one pooled connection | an admission transaction, committed by `batch_context`; then two plain reads on that connection, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
 | `resume_ingest(run_id)` | `ingest_authority`, the same `ingest::status` journal read, the manifest's `write_receipt` re-read, which authorizes again on its own transaction before it looks the intent up, then the same executed pass from its durable checkpoints: a completed role checkpoint is revalidated, never called again | an admission transaction, committed; the journal's two reads with no explicit transaction and nothing rolled back; then the receipt call's own admission transaction, committed, before its pooled reads; role calls outside any transaction and settlement on the boundaries' own | the port's `batch_context` (`knowledge_write` and `knowledge_read`), re-checked by `write_receipt`, then each settlement's own admission |
 | `deliberate(&Deliberation)` | `SpiMindWorkflows::deliberate` with no subject, the row's carrier as holder and the Mind's id as assessment context | the workflow's own | space-wide `recall`, with the space-level withhold |
+
+The fleet of lifecycle methods is one shape: each takes the existing SPOKE request DTO, refuses
+`InvalidInput` when its `space_id` names another Mind before a transaction opens, writes the opened
+Mind's id over it, and answers the existing pinned response DTO. No parallel request or response
+schema exists. `ensure_subject` answers the subject's id, `created`, its current status and its
+revision — and nothing more — so a repeated ensure resets nothing; the fenced contexts are
+`get_subject`'s answer, not the ensure's. `freeze` and `unfreeze` are the adapter's
+`freeze_space`/`unfreeze_space` transitions, not a facade state machine. Every mutation's admission
+is re-read on its own transaction: a revoked grant, or a freeze, is observed by the next operation
+that grant or that freeze still gates on an already-open handle, with no reopen and no cached row
+status standing in for live admission. Revocation removes only the named grant, so a caller another
+live grant still covers keeps working; a freeze stops fresh freeze-gated mutations but not reads,
+the maintenance allowlist or already-authorized maintenance work.
 
 No operation accepts a collection, an `owner` or a `viewpoint` from the caller. `Capture.subject`
 and `Recall.subject` are the caller's and are never defaulted; `review` reads its subject from the
@@ -328,6 +349,13 @@ host that needs it embeds the adapter or the served surface directly.
 - Every operation reads the caller's live grants on its own transaction before reading or writing:
   the store and workflow operations admit on that transaction, and the source-ingest operations
   admit through the port's `batch_context` grant read, which commits before any row is read.
+- A revoked grant refuses the next operation it alone covered on an already-open handle — one
+  another live grant still covers proceeds — and a freeze refuses the next freeze-gated fresh
+  mutation: the handle caches no admission, and no row status stands in for the adapter's live read.
+  A freeze never refuses a read, and the adapter's maintenance allowlist — `unfreeze`, a grant
+  revocation and the replay of an already-committed key — stays available under it.
+- Record mutations and candidate dismissal settle through the one fold; a `Ready` answer commits
+  its own transaction, so a no-op promotion's receipt is durable before it answers.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
   durable staging answers `OUTCOME_UNCERTAIN`.
 - No facade operation accepts or derives a caller-supplied collection, owner or viewpoint.
@@ -335,7 +363,20 @@ host that needs it embeds the adapter or the served surface directly.
   Mind's id as the assessment context.
 - `journal_dir` derives its temporary name from a stable hash of the target path, so retries of the
   same target reuse one temporary name and a crashed earlier attempt's leftover is overwritten
-  rather than accumulated.
+  rather than accumulated. A target naming `prior` is compare-and-swap: the current bytes' digest
+  must equal it (or already be the target's own bytes, for a retained retry) before the temporary
+  file is written and renamed, so a recovered intent cannot republish older bytes over a newer
+  projection such as a tombstone. A target under a required `prior` whose final component is
+  absent, a symlink or any other non-regular entry is refused before it is read, so a predecessor
+  digest always describes a file the publisher confined to the root; a target published without a
+  `prior` keeps the rename's symlink protection.
+- A tombstone is visible only to a caller the subject's `admin` grant and the applicable read
+  coverage both admit, and only through `get_record` or `include_tombstoned: true`; a normal
+  `list_records` omits the row whether or not the caller holds `admin`, because the flag rather than
+  the grant widens the selection. Without that admin grant the three read forms differ:
+  `get_record` answers `NotFound`, a normal `list_records` omits the row, and
+  `include_tombstoned: true` refuses the whole list `NOT_AUTHORIZED`. A candidate or grant list
+  answers one page and continues through `next_cursor`.
 - `capture` never journals: a non-Ready stage is a composition defect answered before any state
   changes — nothing has committed, so the retry class holds.
 - A candidate with no row defaults to revision 1; `review_candidate` answers its own `NotFound` for
@@ -365,6 +406,13 @@ host that needs it embeds the adapter or the served surface directly.
 - `crates/mindcore-consumer-tests/tests/material_to_mind.rs` — the material-to-Mind production
   journey from outside the library, mock reasoners included:
   `cargo test --locked -p mindcore-consumer-tests --test material_to_mind`.
+- `crates/mindcore-consumer-tests/tests/memory_lifecycle.rs` — the Memory lifecycle journey from
+  outside the library, live grant revocation on an open handle included:
+  `cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle`.
+- `crates/mindcore-consumer-tests/tests/quickstart_sequence.rs` — the quickstart's step 9 snippets
+  assembled in one scope and executed in their documented order, plus the step 8 composition run
+  beside the step 1–2 bindings with and without its journal publisher:
+  `cargo test --locked -p mindcore-consumer-tests --test quickstart_sequence`.
 - `crates/mindcore-runtime/examples/mind_facade.rs` — the documented end-to-end example:
 
   `cargo run --locked -p mindcore-runtime --example mind_facade`.

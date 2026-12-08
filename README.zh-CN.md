@@ -34,7 +34,10 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 
 `mindcore_runtime::Mind` 是一个 Mind 之上的句柄：`open` 只做一次 registry 读取，之后每个操作都在
 自己的事务上重新读取实时状态——句柄不缓存授权，也不授予授权。`capture`、`recall` 与
-`review` 组合 memory adapter；`knowledge_get`、`knowledge_put` 与 `knowledge_list` 组合 scoped
+`review` 组合 memory adapter；生命周期操作——`ensure_subject`、`get_subject`、`fence_subject`、
+candidate 的发现与 `dismiss_candidate`、record 的 create/get/list/update/promote/delete、
+`issue_grant`、`list_grants`、`revoke_grant`，以及 `freeze` 与 `unfreeze`——各自向同一个 adapter
+提交一个请求。`knowledge_get`、`knowledge_put` 与 `knowledge_list` 组合 scoped
 store；`cognition_read` 与 `deliberate` 抵达当前判断及其背后的 workflows。没有任何方法替你选择
 collection、owner 或视角，也没有任何方法替你选择 subject。
 
@@ -91,7 +94,6 @@ mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 spoke-operations = "0.20.0"
 spoke-schemas = "0.20.0"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
@@ -106,7 +108,7 @@ registry 引入。`mindcore-knowledge`、`mindcore-spoke` 与 `mindcore-runtime`
 ```rust
 use mindcore_base::boundary::CallerId;
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{Capture, Mind};
+use mindcore_runtime::{Capture, MemorySubjectsEnsureRequest, Mind};
 use mindcore_sqlite::MindStore;
 use serde_json::json;
 use spoke_operations::SpokeResult;
@@ -131,23 +133,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }).await)?;
     let mind = ok(Mind::open(&store, &caller, &row.id).await)?;
 
-    // 宿主先写入 memory 写操作所需的 subject 行；`capture` 对未知 subject 回答 NOT_FOUND。
-    sqlx::query(
-        "INSERT INTO memory_subjects (space_id, subject_id, status, revision, created_at) \
-         VALUES (?, ?, 'active', 1, '2026-01-01T00:00:00.000Z')",
-    )
-    .bind(row.id.as_str())
-    .bind("wren")
-    .execute(&store.pool())
-    .await?;
+    // memory 写操作所需的 subject 由调用方自己指定：`ensure_subject` 注册它（已存在时回答
+    // `created: false`）。`capture` 对没人注册过的 subject 回答 NOT_FOUND。
+    let subject: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": row.id.as_str(),
+        "subject_id": "wren",
+    }))?;
+    ok(mind.ensure_subject(&subject).await)?;
 
+    // capture 必须声明来源锚点：生产边界会拒绝没有锚点的 capture。
+    let text = "the north gate was closed at dusk";
+    let content = json!({ "text": text });
+    let extensions = json!({
+        "mindcore": { "source_id": "docs/north-gate", "quote_span": { "start": 0, "end": text.len() } },
+    });
     ok(mind.capture(&Capture {
         subject: "wren",
         context: None,
-        content: &json!({ "text": "the north gate was closed at dusk" }),
+        content: &content,
         occurred_at: None,
         kind_hint: None,
         idempotency_key: "capture-north-gate",
+        extensions: Some(&extensions),
     }).await)?;
 
     Ok(())
@@ -221,12 +228,13 @@ chunk 是确定且无损的。`utf8-lines-v1` 在 4096 字节窗口内遇到第�
 内），更长的行则在上界之前最后一个 code point 边界处切分，每个 span 用 BLAKE3 计算 digest；按序拼接的 chunk
 字节可以无缝隙、无重叠地重建精确的已存源字节，每个 `chunk_id` 由文档、版本、ordinal、span 与 digest 推导。
 
-源文档旅程与 material-to-Mind 生产旅程都由库外的 crate 断言，它只依赖 `mindcore-runtime`，不接触其下任何
-一层：
+源文档旅程、material-to-Mind 生产旅程与 Memory 生命周期旅程都由库外的 crate 断言，它只依赖
+`mindcore-runtime`，不接触其下任何一层：
 
 ```sh
 cargo test --locked -p mindcore-consumer-tests --test source_ingest
 cargo test --locked -p mindcore-consumer-tests --test material_to_mind
+cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle
 ```
 
 ## 服务对端

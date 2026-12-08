@@ -11,7 +11,15 @@ use mindcore_base::ir::{MemoryGrantRow, MemoryJournalRow};
 use mindcore_base::knowledge::SOURCE_ANCHOR_REQUIRED;
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{Capture, Deliberation, Mind, MindProviders, Recall};
+use mindcore_runtime::{
+    Capture, Deliberation, MemoryCandidatesDismissRequest, MemoryCandidatesGetRequest,
+    MemoryCandidatesListRequest, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
+    MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest,
+    MemoryRecordsGetRequest, MemoryRecordsListRequest, MemoryRecordsPromoteRequest,
+    MemoryRecordsUpdateRequest, MemorySpacesFreezeRequest, MemorySpacesUnfreezeRequest,
+    MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest, MemorySubjectsGetRequest, Mind,
+    MindProviders, Recall,
+};
 use mindcore_spi::SpiError;
 use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
 use serde_json::{json, Map, Number, Value};
@@ -767,6 +775,128 @@ async fn the_public_publisher_publishes_a_nested_subtree_under_an_existing_root(
         )
         .expect("the published target"),
         "exact published bytes"
+    );
+}
+
+/// The publisher's compare-and-swap: a target naming a `prior` digest it does not find at the
+/// path is refused, and the file already there keeps its bytes. Without it a stale recovery
+/// would republish pre-deletion bytes over a tombstone.
+#[tokio::test]
+async fn the_public_publisher_refuses_to_replace_bytes_that_moved_past_its_prior_digest() {
+    let dir = TempDir::new().expect("temporary directory");
+    let root = dir.path().join("journal");
+    std::fs::create_dir_all(&root).expect("the host creates the root");
+    let publisher = mindcore_runtime::journal_dir(&root);
+    let path = "records/rec_target.md";
+    let target = root.join(path);
+    std::fs::create_dir_all(target.parent().expect("a parent")).expect("the target directory");
+    std::fs::write(&target, "the tombstoned projection").expect("the current projection");
+    let stale_prior = mindcore_spoke::content_digest("a superseded correction")
+        .expect("the prior projection digests");
+
+    let refused = publisher(&[json!({
+        "path": path,
+        "content": "pre-deletion bytes",
+        "prior": stale_prior,
+    })]);
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("refusing to replace newer bytes"),
+        "the prior mismatch is refused: {message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("the retained projection"),
+        "the tombstoned projection",
+        "the refusal left the newer bytes in place"
+    );
+    assert!(
+        !std::fs::read_dir(target.parent().expect("a parent"))
+            .expect("the target directory")
+            .any(|entry| entry
+                .expect("a dir entry")
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")),
+        "no temporary file survived the refusal"
+    );
+
+    // A required prior under an absent target is a refusal too, not a fresh write.
+    let absent = publisher(&[json!({
+        "path": "records/rec_absent.md",
+        "content": "older bytes",
+        "prior": stale_prior,
+    })]);
+    assert!(
+        format!("{absent:?}").contains("is absent"),
+        "a missing target under a required prior is refused: {absent:?}"
+    );
+    assert!(
+        !root.join("records/rec_absent.md").exists(),
+        "nothing was created"
+    );
+
+    // The matching prior swaps the file, and a repeat of the same target (its bytes already
+    // landed) republishes idempotently for a retained retry.
+    let current = std::fs::read_to_string(&target).expect("the current projection");
+    let matching = mindcore_spoke::content_digest(&current).expect("the current digest");
+    publisher(&[json!({
+        "path": path,
+        "content": "a newer projection",
+        "prior": matching,
+    })])
+    .expect("a matching prior replaces the projection");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("the replaced projection"),
+        "a newer projection"
+    );
+    publisher(&[json!({
+        "path": path,
+        "content": "a newer projection",
+        "prior": matching,
+    })])
+    .expect("a retained retry of bytes that already landed is not a stale overwrite");
+}
+
+/// A `prior`-bearing target whose final component is a symlink is refused before the read: the
+/// referent outside the root is never digested, its existence cannot decide the swap, and neither
+/// the referent nor the link is written through.
+#[tokio::test]
+async fn the_public_publisher_refuses_a_prior_bearing_target_symlink() {
+    let dir = TempDir::new().expect("temporary directory");
+    let root = dir.path().join("journal");
+    std::fs::create_dir_all(root.join("records")).expect("the host creates the root");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("create the escape destination");
+    let victim = outside.join("victim.md");
+    std::fs::write(&victim, "bytes outside the journal root").expect("the outside referent");
+    let publisher = mindcore_runtime::journal_dir(&root);
+    let path = "records/rec_escape.md";
+    let link = root.join(path);
+    std::os::unix::fs::symlink(&victim, &link).expect("swap in the target symlink");
+    let prior = mindcore_spoke::content_digest("bytes outside the journal root")
+        .expect("the referent digests");
+
+    // The prior matches the referent exactly, so only the symlink itself can refuse the read.
+    let refused = publisher(&[json!({
+        "path": path,
+        "content": "publication bytes",
+        "prior": prior,
+    })]);
+    assert!(
+        format!("{refused:?}").contains("is not a regular file"),
+        "a prior-bearing target symlink is refused: {refused:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("the untouched referent"),
+        "bytes outside the journal root",
+        "the referent outside the root was never replaced"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("the target entry")
+            .file_type()
+            .is_symlink(),
+        "the refusal left the target entry as the symlink it was"
     );
 }
 
@@ -4072,4 +4202,1432 @@ mod frame_refusal {
             }
         }
     }
+}
+
+// ---- The subject and candidate lifecycle over the existing SPOKE DTOs ----------------------
+
+fn subjects_ensure(space_id: &str) -> MemorySubjectsEnsureRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "subject_id": SUBJECT }))
+        .expect("an ensure request")
+}
+
+fn subjects_get(space_id: &str) -> MemorySubjectsGetRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "subject_id": SUBJECT }))
+        .expect("a subject read request")
+}
+
+fn subjects_fence(
+    space_id: &str,
+    action: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemorySubjectsFenceRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT,
+        "action": action,
+        "target": { "type": "subject" },
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a fence request")
+}
+
+fn candidates_list(space_id: &str) -> MemoryCandidatesListRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "subject_id": SUBJECT }))
+        .expect("a candidate list request")
+}
+
+fn candidates_get(space_id: &str, candidate_id: &str) -> MemoryCandidatesGetRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "candidate_id": candidate_id }))
+        .expect("a candidate read request")
+}
+
+fn candidates_dismiss(
+    space_id: &str,
+    candidate_id: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemoryCandidatesDismissRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "candidate_id": candidate_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a dismissal request")
+}
+
+fn page_candidate_ids(page: &Value) -> Vec<String> {
+    page["candidates"]
+        .as_array()
+        .expect("a candidates page")
+        .iter()
+        .map(|candidate| {
+            candidate["candidate_id"]
+                .as_str()
+                .expect("a candidate id")
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_subject_lifecycle_ensures_gets_and_fences_the_named_subject() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let first = value_of(&ok(handle.ensure_subject(&subjects_ensure(space)).await));
+    assert_eq!(first["status"], "committed", "ensure settles its receipt");
+    assert_eq!(first["result"]["created"], true);
+    assert_eq!(first["result"]["status"], "active");
+    assert_eq!(first["result"]["revision"], 1);
+
+    let again = value_of(&ok(handle.ensure_subject(&subjects_ensure(space)).await));
+    assert_eq!(
+        again["result"]["created"], false,
+        "a repeated ensure does not recreate the subject"
+    );
+    assert_eq!(again["result"]["status"], "active");
+    assert_eq!(
+        again["result"]["revision"], 1,
+        "an existing subject keeps its status and revision"
+    );
+
+    let read = value_of(&ok(handle.get_subject(&subjects_get(space)).await));
+    assert_eq!(read["subject"]["subject_id"], SUBJECT);
+    assert_eq!(read["subject"]["status"], "active");
+    assert_eq!(read["subject"]["revision"], 1);
+
+    let fenced = value_of(&ok(handle
+        .fence_subject(&subjects_fence(space, "fence", 1, "fence-1"))
+        .await));
+    assert_eq!(fenced["result"]["status"], "fenced");
+    assert_eq!(fenced["result"]["revision"], 2);
+    let read = value_of(&ok(handle.get_subject(&subjects_get(space)).await));
+    assert_eq!(
+        read["subject"]["status"], "fenced",
+        "the next read observes the fence"
+    );
+
+    let unfenced = value_of(&ok(handle
+        .fence_subject(&subjects_fence(space, "unfence", 2, "unfence-1"))
+        .await));
+    assert_eq!(unfenced["result"]["status"], "active");
+    assert_eq!(unfenced["result"]["revision"], 3);
+
+    let replayed = value_of(&ok(handle
+        .fence_subject(&subjects_fence(space, "unfence", 2, "unfence-1"))
+        .await));
+    assert_eq!(
+        replayed["receipt_id"], unfenced["receipt_id"],
+        "the same key replays the recorded receipt"
+    );
+}
+
+#[tokio::test]
+async fn an_ensure_after_a_fence_returns_the_fenced_subject_and_a_frozen_space_still_refuses() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let first = value_of(&ok(handle.ensure_subject(&subjects_ensure(space)).await));
+    assert_eq!(first["result"]["created"], true);
+
+    let fenced = value_of(&ok(handle
+        .fence_subject(&subjects_fence(space, "fence", 1, "fence-then-ensure"))
+        .await));
+    assert_eq!(fenced["result"]["status"], "fenced");
+    assert_eq!(fenced["result"]["revision"], 2);
+
+    let ensured = value_of(&ok(handle.ensure_subject(&subjects_ensure(space)).await));
+    assert_eq!(
+        ensured["result"]["created"], false,
+        "an ensure after a fence returns the existing subject: {ensured}"
+    );
+    assert_eq!(
+        ensured["result"]["status"], "fenced",
+        "the ensure answers the current status, not a refusal"
+    );
+    assert_eq!(ensured["result"]["revision"], 2, "and the current revision");
+    let read = value_of(&ok(handle.get_subject(&subjects_get(space)).await));
+    assert_eq!(read["subject"]["status"], "fenced");
+    assert_eq!(
+        read["subject"]["revision"], 2,
+        "the ensure reset no fence and no revision"
+    );
+
+    freeze_space(&store, space).await;
+    let frozen = reject_of(handle.ensure_subject(&subjects_ensure(space)).await);
+    assert_eq!(
+        frozen.code,
+        SpokeRejectCode::SpaceFrozen,
+        "the freeze gate still applies to ensure: {frozen:?}"
+    );
+}
+
+#[tokio::test]
+async fn every_lifecycle_method_refuses_a_request_that_names_another_mind() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let sibling = ok(minds::create(&store, &request("caller_other")).await);
+    let space = created.id.as_str();
+    let foreign = sibling.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+
+    let refused = [
+        reject_code(handle.ensure_subject(&subjects_ensure(foreign)).await),
+        reject_code(handle.get_subject(&subjects_get(foreign)).await),
+        reject_code(
+            handle
+                .fence_subject(&subjects_fence(foreign, "fence", 1, "fence-foreign"))
+                .await,
+        ),
+        reject_code(handle.list_candidates(&candidates_list(foreign)).await),
+        reject_code(
+            handle
+                .get_candidate(&candidates_get(foreign, "cand_foreign"))
+                .await,
+        ),
+        reject_code(
+            handle
+                .dismiss_candidate(&candidates_dismiss(
+                    foreign,
+                    "cand_foreign",
+                    1,
+                    "dis-foreign",
+                ))
+                .await,
+        ),
+        reject_code(
+            handle
+                .create_record(&record_create(foreign, "rec-foreign", "a foreign record"))
+                .await,
+        ),
+        reject_code(handle.get_record(&record_get(foreign, "rec_foreign")).await),
+        reject_code(handle.list_records(&records_list(foreign, false)).await),
+        reject_code(
+            handle
+                .update_record(&record_update(
+                    foreign,
+                    "rec_foreign",
+                    1,
+                    "changed",
+                    "up-foreign",
+                ))
+                .await,
+        ),
+        reject_code(
+            handle
+                .promote_record(&record_promote(
+                    foreign,
+                    "rec_foreign",
+                    1,
+                    "ctx_foreign",
+                    "pr-foreign",
+                ))
+                .await,
+        ),
+        reject_code(
+            handle
+                .delete_record(&record_delete(foreign, "rec_foreign", 1, "del-foreign"))
+                .await,
+        ),
+        reject_code(
+            handle
+                .issue_grant(&grant_request(
+                    foreign,
+                    "caller_foreign",
+                    &["capture"],
+                    "g-foreign",
+                ))
+                .await,
+        ),
+        reject_code(handle.list_grants(&grants_list(foreign)).await),
+        reject_code(
+            handle
+                .revoke_grant(&grant_revoke(foreign, "grt_foreign", 1, "rev-foreign"))
+                .await,
+        ),
+        reject_code(
+            handle
+                .freeze(&freeze_request(foreign, 1, "fz-foreign"))
+                .await,
+        ),
+        reject_code(
+            handle
+                .unfreeze(&unfreeze_request(foreign, 1, "uf-foreign"))
+                .await,
+        ),
+    ];
+    for code in refused {
+        assert_eq!(code, SpokeRejectCode::InvalidInput);
+    }
+    assert_eq!(
+        reject_code(handle.get_subject(&subjects_get(space)).await),
+        SpokeRejectCode::NotFound,
+        "the refused ensure wrote nothing into the opened Mind"
+    );
+}
+
+#[tokio::test]
+async fn pending_candidates_are_discoverable_after_the_handle_reopens() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let first = capture_candidate(&handle, "cap-discover-1", "the gate is shut").await;
+    let second = capture_candidate(&handle, "cap-discover-2", "the lamp is on").await;
+    drop(handle);
+
+    let reopened = ok(Mind::open(&store, &owner, &created.id).await);
+    let pending = value_of(&ok(reopened.list_candidates(&candidates_list(space)).await));
+    let listed = page_candidate_ids(&pending);
+    assert_eq!(
+        listed.len(),
+        2,
+        "both candidates survive the reopen: {pending}"
+    );
+    assert!(listed.contains(&first) && listed.contains(&second));
+    assert!(
+        pending["candidates"]
+            .as_array()
+            .expect("a page")
+            .iter()
+            .all(|candidate| candidate["status"] == "pending"),
+        "discovery lists the pending stage: {pending}"
+    );
+
+    let read = value_of(&ok(reopened
+        .get_candidate(&candidates_get(space, &first))
+        .await));
+    assert_eq!(read["candidate"]["candidate_id"], first.as_str());
+    assert_eq!(read["candidate"]["status"], "pending");
+    assert_eq!(read["candidate"]["revision"], 1);
+}
+
+#[tokio::test]
+async fn dismiss_publishes_settles_and_replays_the_candidate_it_consumed() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let candidate = capture_candidate(&handle, "cap-dismiss", "the gate is shut").await;
+
+    let dismissed = value_of(&ok(handle
+        .dismiss_candidate(&candidates_dismiss(space, &candidate, 1, "dis-settle"))
+        .await));
+    assert_eq!(
+        dismissed["status"], "committed",
+        "dismissal answers a settled receipt"
+    );
+    assert_eq!(dismissed["result"]["candidate_id"], candidate.as_str());
+    assert_eq!(dismissed["result"]["outcome"], "dismissed");
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["applied".to_string()]
+    );
+    assert!(
+        dir.path()
+            .join("candidates")
+            .join(format!("{candidate}.md"))
+            .exists(),
+        "the consumed candidate projection was published"
+    );
+
+    let replayed = value_of(&ok(handle
+        .dismiss_candidate(&candidates_dismiss(space, &candidate, 1, "dis-settle"))
+        .await));
+    assert_eq!(
+        replayed["receipt_id"], dismissed["receipt_id"],
+        "the same key replays the recorded receipt"
+    );
+
+    let shell = value_of(&ok(handle
+        .get_candidate(&candidates_get(space, &candidate))
+        .await));
+    assert_eq!(shell["candidate"]["status"], "consumed");
+    assert_eq!(
+        shell["candidate"]["revision"], 2,
+        "the dismissal bumped the revision once"
+    );
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["applied".to_string()],
+        "the replay staged nothing"
+    );
+
+    let stale = capture_candidate(&handle, "cap-dismiss-stale", "the lamp is on").await;
+    assert_eq!(
+        reject_code(
+            handle
+                .dismiss_candidate(&candidates_dismiss(space, &stale, 2, "dis-stale"))
+                .await
+        ),
+        SpokeRejectCode::RevisionConflict
+    );
+    let still = value_of(&ok(handle
+        .get_candidate(&candidates_get(space, &stale))
+        .await));
+    assert_eq!(still["candidate"]["status"], "pending");
+    assert_eq!(still["candidate"]["revision"], 1);
+}
+
+#[tokio::test]
+async fn a_dismissal_without_a_publisher_rolls_back_and_leaves_the_candidate_pending() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+    let candidate = capture_candidate(&handle, "cap-unpublished", "the gate is shut").await;
+
+    let refused = reject_of(
+        handle
+            .dismiss_candidate(&candidates_dismiss(space, &candidate, 1, "dis-unpublished"))
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        count_intents(&store.pool()).await,
+        0,
+        "no staged intent survives the rollback"
+    );
+    let shell = value_of(&ok(handle
+        .get_candidate(&candidates_get(space, &candidate))
+        .await));
+    assert_eq!(shell["candidate"]["status"], "pending");
+    assert_eq!(shell["candidate"]["revision"], 1);
+}
+
+/// Leave one dismissal's receipt retained and pending, as an interrupted recovery finds it: the
+/// publisher moves the intent out of `pending` once the staging transaction checked out the only
+/// connection, so the settlement that follows refuses and the handle answers `OUTCOME_UNCERTAIN`.
+async fn retain_a_pending_dismissal(
+    store: &MindStore,
+    journal_root: std::path::PathBuf,
+    space: &str,
+    candidate: &str,
+    key: &str,
+) {
+    let owner = CallerId::new(OWNER);
+    let publish = journal_dir(journal_root);
+    let interference_pool = store.pool();
+    let handle = ok(Mind::open(store, &owner, &MindId::new(space)).await).with_journal_publisher(
+        move |targets| {
+            publish(targets)?;
+            let (registered, is_registered) = mpsc::channel::<()>();
+            let pool = interference_pool.clone();
+            tokio::spawn(async move {
+                let acquire = pool.acquire();
+                tokio::pin!(acquire);
+                std::future::poll_fn(|cx| {
+                    let polled = std::future::Future::poll(acquire.as_mut(), cx);
+                    assert!(
+                        polled.is_pending(),
+                        "the one connection is still checked out"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                registered.send(()).expect("signal the registration");
+                let mut connection = acquire.await.expect("the one connection");
+                sqlx::query("UPDATE memory_journal SET state = 'deferred'")
+                    .execute(&mut *connection)
+                    .await
+                    .expect("move the intent out of pending");
+            });
+            is_registered
+                .recv()
+                .expect("the interference task registered its acquisition");
+            Ok(())
+        },
+    );
+    let rejected = reject_of(
+        handle
+            .dismiss_candidate(&candidates_dismiss(space, candidate, 1, key))
+            .await,
+    );
+    assert_eq!(
+        rejected.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "the first attempt leaves a retained receipt: {rejected:?}"
+    );
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["deferred".to_string()],
+        "the staging is durable and unsettled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retained_receipt_without_a_publisher_keeps_the_uncertain_outcome() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let candidate = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(dir.path()));
+        capture_candidate(&handle, "cap-retained", "the gate is shut").await
+    };
+    retain_a_pending_dismissal(
+        &store,
+        dir.path().to_path_buf(),
+        space,
+        &candidate,
+        "dis-retained",
+    )
+    .await;
+
+    let reopened = ok(Mind::open(&store, &owner, &created.id).await);
+    let retained = reject_of(
+        reopened
+            .dismiss_candidate(&candidates_dismiss(space, &candidate, 1, "dis-retained"))
+            .await,
+    );
+    assert_eq!(
+        retained.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "a publisher-less recovery of a durable receipt keeps the uncertain outcome: {retained:?}"
+    );
+    assert_eq!(retry_class(&retained), "uncertain");
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["deferred".to_string()],
+        "the durable staging is left for the next recovery"
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM memory_candidates WHERE candidate_id = ?")
+            .bind(&candidate)
+            .fetch_one(&store.pool())
+            .await
+            .expect("the candidate row");
+    assert_eq!(
+        status, "consumed",
+        "the failed recovery left the staged consumption in place"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retained_receipt_keeps_the_uncertain_outcome_when_publication_fails() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let candidate = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(dir.path()));
+        capture_candidate(&handle, "cap-retained-publish", "the lamp is on").await
+    };
+    retain_a_pending_dismissal(
+        &store,
+        dir.path().to_path_buf(),
+        space,
+        &candidate,
+        "dis-retained-publish",
+    )
+    .await;
+
+    let refusal = SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: "the medium is full".to_string(),
+        details: None,
+    };
+    let settling = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(move |_| Err(SpiError::Settlement(refusal.clone())));
+    let retained = reject_of(
+        settling
+            .dismiss_candidate(&candidates_dismiss(
+                space,
+                &candidate,
+                1,
+                "dis-retained-publish",
+            ))
+            .await,
+    );
+    assert_eq!(
+        retained.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "a retained receipt does not travel the publisher's settlement refusal: {retained:?}"
+    );
+    assert_eq!(retry_class(&retained), "uncertain");
+
+    let io_failing = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(move |_| Err(SpiError::EmbeddingFailed("disk gone".to_string())));
+    let retained = reject_of(
+        io_failing
+            .dismiss_candidate(&candidates_dismiss(
+                space,
+                &candidate,
+                1,
+                "dis-retained-publish",
+            ))
+            .await,
+    );
+    assert_eq!(
+        retained.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "a retained receipt keeps the uncertain outcome on any publication failure: {retained:?}"
+    );
+    assert_eq!(retry_class(&retained), "uncertain");
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["deferred".to_string()],
+        "no failed recovery settled the intent"
+    );
+}
+
+/// The positive retained-dismissal recovery across a real store reopen: a dismissal whose
+/// settlement was interrupted leaves a durable pending receipt and one consumed revision; closing
+/// the store and reopening the file with a working publisher finishes it exactly once, and the
+/// same key then replays that committed receipt instead of consuming twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retained_dismissal_settles_once_across_a_store_reopen() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str().to_string();
+    ensure_subject(&store, created.id.as_str()).await;
+    let journal_root = dir.path().to_path_buf();
+    let candidate = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(&journal_root));
+        capture_candidate(&handle, "cap-retained-reopen", "the gate is shut").await
+    };
+    retain_a_pending_dismissal(
+        &store,
+        journal_root.clone(),
+        &space,
+        &candidate,
+        "dis-retained-reopen",
+    )
+    .await;
+    store.close().await;
+
+    let store = MindStore::open(&dir.path().join("minds.db"))
+        .await
+        .expect("reopen the authority store");
+    sqlx::query("UPDATE memory_journal SET state = 'pending'")
+        .execute(&store.pool())
+        .await
+        .expect("the recovered intent is pending again after the reopen");
+
+    let reopened = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(&journal_root));
+    let settled = value_of(&ok(reopened
+        .dismiss_candidate(&candidates_dismiss(
+            &space,
+            &candidate,
+            1,
+            "dis-retained-reopen",
+        ))
+        .await));
+    assert_eq!(settled["status"], "committed");
+    assert_eq!(settled["result"]["outcome"], "dismissed");
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["applied".to_string()],
+        "the recovered dismissal settled exactly one intent"
+    );
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM memory_candidates WHERE candidate_id = ?")
+            .bind(&candidate)
+            .fetch_one(&store.pool())
+            .await
+            .expect("the consumed candidate revision");
+    assert_eq!(revision, 2, "the dismissal bumped the revision once");
+
+    let replayed = value_of(&ok(reopened
+        .dismiss_candidate(&candidates_dismiss(
+            &space,
+            &candidate,
+            1,
+            "dis-retained-reopen",
+        ))
+        .await));
+    assert_eq!(
+        replayed["receipt_id"], settled["receipt_id"],
+        "the same key replays the committed receipt"
+    );
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["applied".to_string()],
+        "the replay staged nothing"
+    );
+    assert!(
+        journal_root
+            .join("candidates")
+            .join(format!("{candidate}.md"))
+            .is_file(),
+        "the dismissal's own projection landed under the journal root"
+    );
+}
+
+// ---- Records, grants and freeze over the existing SPOKE DTOs -------------------------------
+
+/// Publish through `journal_dir`, then move every intent out of `pending` before the settlement
+/// transaction can settle it: the settlement then refuses and the handle answers
+/// `OUTCOME_UNCERTAIN`, exactly the interrupted-recovery state a crash leaves behind.
+fn interrupting_publisher(
+    journal_root: std::path::PathBuf,
+    pool: sqlx::SqlitePool,
+) -> impl Fn(&[Value]) -> Result<(), SpiError> + Send + Sync + 'static {
+    move |targets| {
+        journal_dir(&journal_root)(targets)?;
+        let pool = pool.clone();
+        let (registered, is_registered) = mpsc::channel::<()>();
+        tokio::spawn(async move {
+            let acquire = pool.acquire();
+            tokio::pin!(acquire);
+            std::future::poll_fn(|cx| {
+                let polled = std::future::Future::poll(acquire.as_mut(), cx);
+                assert!(
+                    polled.is_pending(),
+                    "the one connection is still checked out"
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+            registered.send(()).expect("signal the registration");
+            let mut connection = acquire.await.expect("the one connection");
+            sqlx::query("UPDATE memory_journal SET state = 'deferred' WHERE state = 'pending'")
+                .execute(&mut *connection)
+                .await
+                .expect("move the intent out of pending");
+        });
+        is_registered
+            .recv()
+            .expect("the interference task registered its acquisition");
+        Ok(())
+    }
+}
+
+/// The exact ordering QC2 F-001 describes: an update stages and publishes, its settlement is
+/// interrupted, and a deletion is then attempted. The deletion must be withheld while the
+/// update's intent is unsettled; once the update recovers, the deletion commits, and the older
+/// update receipt can no longer republish pre-deletion content over the tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tombstone_cannot_be_overwritten_by_an_unsettled_older_correction() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str().to_string();
+    ensure_subject(&store, created.id.as_str()).await;
+    let journal_root = dir.path().to_path_buf();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(&journal_root));
+    let created_record = value_of(&ok(handle
+        .create_record(&record_create(
+            &space,
+            "rec-stale-recovery",
+            "the guard is posted",
+        ))
+        .await));
+    let record_id = created_record["result"]["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_string();
+    let target = journal_root.join("records").join(format!("{record_id}.md"));
+
+    // The correction stages and publishes, and its settlement is interrupted.
+    let interrupted = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(interrupting_publisher(journal_root.clone(), store.pool()));
+    let refused = reject_of(
+        interrupted
+            .update_record(&record_update(
+                &space,
+                &record_id,
+                1,
+                "the guard was pulled back",
+                "rec-stale-update",
+            ))
+            .await,
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "the interrupted settlement answers the uncertain outcome: {refused:?}"
+    );
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["applied".to_string(), "deferred".to_string()],
+        "the update intent is durable and unsettled"
+    );
+    assert!(
+        std::fs::read_to_string(&target)
+            .expect("the published correction")
+            .contains("the guard was pulled back"),
+        "the interrupted correction already reached the journal"
+    );
+
+    // A fresh deletion of the same record is withheld while that intent is unsettled.
+    let withheld = reject_of(
+        handle
+            .delete_record(&record_delete(&space, &record_id, 2, "rec-stale-delete"))
+            .await,
+    );
+    assert_eq!(withheld.code, SpokeRejectCode::InternalError);
+    assert_eq!(
+        withheld
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some("UNRECONCILED"),
+        "the deletion is withheld by the unsettled-intent gate: {withheld:?}"
+    );
+    assert_eq!(
+        withheld
+            .details
+            .as_ref()
+            .and_then(|details| details.get("subject_id"))
+            .and_then(Value::as_str),
+        Some(SUBJECT)
+    );
+    let still_live: String =
+        sqlx::query_scalar("SELECT content_json FROM memory_records WHERE record_id = ?")
+            .bind(&record_id)
+            .fetch_one(&store.pool())
+            .await
+            .expect("the record row");
+    assert!(
+        still_live.contains("the guard was pulled back"),
+        "the withheld deletion left the corrected record in place: {still_live}"
+    );
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM memory_records WHERE record_id = ?")
+            .bind(&record_id)
+            .fetch_one(&store.pool())
+            .await
+            .expect("the record revision");
+    assert_eq!(revision, 2, "the withheld deletion bumped nothing");
+
+    // Once the update recovers, the deletion commits.
+    sqlx::query("UPDATE memory_journal SET state = 'pending' WHERE state = 'deferred'")
+        .execute(&store.pool())
+        .await
+        .expect("restore the intent to pending");
+    let working = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(&journal_root));
+    let recovered = value_of(&ok(working
+        .update_record(&record_update(
+            &space,
+            &record_id,
+            1,
+            "the guard was pulled back",
+            "rec-stale-update",
+        ))
+        .await));
+    assert_eq!(recovered["status"], "committed", "the correction settles");
+    let tombstoned = value_of(&ok(working
+        .delete_record(&record_delete(&space, &record_id, 2, "rec-stale-delete"))
+        .await));
+    assert_eq!(tombstoned["result"]["tombstoned"], true);
+
+    // The older correction's receipt replays and must not restore the deleted content.
+    let replayed = value_of(&ok(working
+        .update_record(&record_update(
+            &space,
+            &record_id,
+            1,
+            "the guard was pulled back",
+            "rec-stale-update",
+        ))
+        .await));
+    assert_eq!(
+        replayed["receipt_id"], recovered["receipt_id"],
+        "the settled correction replays its own receipt"
+    );
+    let after = value_of(&ok(working
+        .get_record(&record_get(&space, &record_id))
+        .await));
+    assert_eq!(
+        after["record"]["content"]["text"], "",
+        "the replay did not restore pre-deletion content"
+    );
+    assert!(after["record"]["tombstone"].is_object());
+    assert_eq!(after["record"]["revision"], 3);
+    assert!(
+        std::fs::read_to_string(&target)
+            .expect("the journal projection")
+            .contains("\"text\":\"\""),
+        "the journal holds the tombstone, not the older correction's bytes"
+    );
+}
+
+fn record_create(space_id: &str, key: &str, text: &str) -> MemoryRecordsCreateRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": text },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": key,
+    }))
+    .expect("a record creation request")
+}
+
+fn record_get(space_id: &str, record_id: &str) -> MemoryRecordsGetRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "record_id": record_id }))
+        .expect("a record read request")
+}
+
+fn records_list(space_id: &str, include_tombstoned: bool) -> MemoryRecordsListRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT,
+        "selection": { "mode": "subject_all" },
+        "include_tombstoned": include_tombstoned,
+    }))
+    .expect("a record list request")
+}
+
+fn record_update(
+    space_id: &str,
+    record_id: &str,
+    expected_revision: u64,
+    text: &str,
+    key: &str,
+) -> MemoryRecordsUpdateRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "record_id": record_id,
+        "content": { "text": text },
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a record update request")
+}
+
+fn record_promote(
+    space_id: &str,
+    record_id: &str,
+    expected_revision: u64,
+    context_id: &str,
+    key: &str,
+) -> MemoryRecordsPromoteRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "record_id": record_id,
+        "expected_revision": expected_revision,
+        "target_scope": { "visibility": "context", "context_id": context_id },
+        "idempotency_key": key,
+    }))
+    .expect("a record promotion request")
+}
+
+fn record_delete(
+    space_id: &str,
+    record_id: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemoryRecordsDeleteRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "record_id": record_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a record deletion request")
+}
+
+fn grant_request(
+    space_id: &str,
+    grantee: &str,
+    capabilities: &[&str],
+    key: &str,
+) -> MemoryGrantsGrantRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "principal_id": grantee,
+        "capabilities": capabilities,
+        "context_ids": [],
+        "shared_access": false,
+        "idempotency_key": key,
+    }))
+    .expect("a grant issuance request")
+}
+
+fn grants_list(space_id: &str) -> MemoryGrantsListRequest {
+    serde_json::from_value(json!({ "space_id": space_id })).expect("a grant list request")
+}
+
+fn grants_list_for(space_id: &str, principal_id: &str) -> MemoryGrantsListRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "principal_id": principal_id }))
+        .expect("a principal-scoped grant list request")
+}
+
+fn grant_revoke(
+    space_id: &str,
+    grant_id: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemoryGrantsRevokeRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "grant_id": grant_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a grant revocation request")
+}
+
+fn freeze_request(space_id: &str, expected_revision: u64, key: &str) -> MemorySpacesFreezeRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a freeze request")
+}
+
+fn unfreeze_request(
+    space_id: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemorySpacesUnfreezeRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("an unfreeze request")
+}
+
+#[tokio::test]
+async fn the_record_lifecycle_creates_reads_updates_promotes_and_tombstones() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    ok(handle.ensure_subject(&subjects_ensure(space)).await);
+
+    let created_record = value_of(&ok(handle
+        .create_record(&record_create(space, "rec-create", "the first text"))
+        .await));
+    assert_eq!(
+        created_record["status"], "committed",
+        "a record creation settles its receipt"
+    );
+    assert_eq!(created_record["result"]["revision"], 1);
+    let record_id = created_record["result"]["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_string();
+
+    let read = value_of(&ok(handle.get_record(&record_get(space, &record_id)).await));
+    assert_eq!(read["record"]["content"]["text"], "the first text");
+    assert_eq!(read["record"]["revision"], 1);
+
+    let listed = value_of(&ok(handle.list_records(&records_list(space, false)).await));
+    assert_eq!(
+        listed["records"].as_array().expect("a record page").len(),
+        1
+    );
+    assert_eq!(listed["total_authorized"], 1);
+
+    let updated = value_of(&ok(handle
+        .update_record(&record_update(
+            space,
+            &record_id,
+            1,
+            "the corrected text",
+            "rec-update",
+        ))
+        .await));
+    assert_eq!(updated["result"]["revision"], 2);
+    let replayed = value_of(&ok(handle
+        .update_record(&record_update(
+            space,
+            &record_id,
+            1,
+            "the corrected text",
+            "rec-update",
+        ))
+        .await));
+    assert_eq!(
+        replayed["receipt_id"], updated["receipt_id"],
+        "the same key replays the update"
+    );
+    assert_eq!(
+        reject_code(
+            handle
+                .update_record(&record_update(
+                    space,
+                    &record_id,
+                    1,
+                    "stale text",
+                    "rec-stale"
+                ))
+                .await
+        ),
+        SpokeRejectCode::RevisionConflict,
+        "a stale revision refuses"
+    );
+
+    let promoted = value_of(&ok(handle
+        .promote_record(&record_promote(
+            space,
+            &record_id,
+            2,
+            "ctx_room",
+            "rec-promote",
+        ))
+        .await));
+    assert_eq!(promoted["result"]["revision"], 3);
+    assert_eq!(
+        promoted["result"]["scope"],
+        json!({ "visibility": "context", "context_id": "ctx_room" })
+    );
+
+    // A promotion to the record's own scope is the adapter's no-op: the answer is a fresh Ready
+    // whose receipt must still be durable, so a repeat replays that same receipt.
+    let noop = value_of(&ok(handle
+        .promote_record(&record_promote(
+            space,
+            &record_id,
+            3,
+            "ctx_room",
+            "rec-promote-noop",
+        ))
+        .await));
+    assert_eq!(noop["result"]["revision"], 3);
+    let noop_replay = value_of(&ok(handle
+        .promote_record(&record_promote(
+            space,
+            &record_id,
+            3,
+            "ctx_room",
+            "rec-promote-noop",
+        ))
+        .await));
+    assert_eq!(
+        noop_replay["receipt_id"], noop["receipt_id"],
+        "the no-op promotion's receipt is durable"
+    );
+
+    let deleted = value_of(&ok(handle
+        .delete_record(&record_delete(space, &record_id, 3, "rec-delete"))
+        .await));
+    assert_eq!(deleted["result"]["tombstoned"], true);
+    assert_eq!(deleted["result"]["record_id"], record_id.as_str());
+    let deleted_replay = value_of(&ok(handle
+        .delete_record(&record_delete(space, &record_id, 3, "rec-delete"))
+        .await));
+    assert_eq!(
+        deleted_replay["receipt_id"], deleted["receipt_id"],
+        "the same key replays the deletion"
+    );
+    assert_eq!(
+        reject_code(
+            handle
+                .delete_record(&record_delete(space, &record_id, 4, "rec-delete-again"))
+                .await
+        ),
+        SpokeRejectCode::InvalidStatusTransition,
+        "a tombstoned record refuses a second deletion"
+    );
+
+    let tombstone = value_of(&ok(handle.get_record(&record_get(space, &record_id)).await));
+    assert_eq!(
+        tombstone["record"]["content"]["text"], "",
+        "the tombstone empties the content"
+    );
+    assert!(tombstone["record"]["tombstone"].is_object());
+    assert_eq!(tombstone["record"]["revision"], 4);
+
+    let live = value_of(&ok(handle.list_records(&records_list(space, false)).await));
+    assert_eq!(
+        live["records"].as_array().expect("a record page").len(),
+        0,
+        "a tombstoned record is not a live selection"
+    );
+    let with_tombstones = value_of(&ok(handle.list_records(&records_list(space, true)).await));
+    assert_eq!(
+        with_tombstones["records"]
+            .as_array()
+            .expect("a record page")
+            .len(),
+        1,
+        "admin tombstone inclusion keeps the record"
+    );
+
+    let states = intent_states(&store.pool()).await;
+    assert_eq!(states.len(), 4, "create, update, promote and delete staged");
+    assert!(states.iter().all(|state| state == "applied"));
+}
+
+#[tokio::test]
+async fn a_revoked_grant_is_refused_by_the_next_operation_on_the_open_handle() {
+    const MIRA: &str = "caller_mira";
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    ok(handle.ensure_subject(&subjects_ensure(space)).await);
+    let record = value_of(&ok(handle
+        .create_record(&record_create(space, "rec-granted", "a readable record"))
+        .await));
+    let record_id = record["result"]["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_string();
+
+    let issued = value_of(&ok(handle
+        .issue_grant(&grant_request(
+            space,
+            MIRA,
+            &["capture", "review", "records_write", "recall"],
+            "g-issue",
+        ))
+        .await));
+    assert_eq!(issued["status"], "committed");
+    assert_eq!(issued["result"]["revision"], 1);
+    let grant_id = issued["result"]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_string();
+
+    let grants = value_of(&ok(handle.list_grants(&grants_list(space)).await));
+    let listed = grants["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .find(|grant| grant["grant_id"] == grant_id.as_str())
+        .expect("the issued grant is listed");
+    assert_eq!(listed["principal_id"], MIRA);
+    assert_eq!(listed["revision"], 1);
+
+    let mira = ok(Mind::open(&store, &CallerId::new(MIRA), &created.id).await);
+    let admitted = value_of(&ok(mira.get_subject(&subjects_get(space)).await));
+    assert_eq!(
+        admitted["subject"]["subject_id"], SUBJECT,
+        "the grant admits the handle while it is live"
+    );
+
+    let revoked = value_of(&ok(handle
+        .revoke_grant(&grant_revoke(space, &grant_id, 1, "g-revoke"))
+        .await));
+    assert_eq!(revoked["result"]["revoked"], true);
+    assert_eq!(revoked["result"]["revision"], 2);
+
+    // The same handle, no reopen: every operation re-reads the caller's live grants.
+    assert_eq!(
+        reject_code(mira.get_subject(&subjects_get(space)).await),
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(
+        reject_code(mira.ensure_subject(&subjects_ensure(space)).await),
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(
+        reject_code(mira.list_candidates(&candidates_list(space)).await),
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(
+        reject_code(mira.get_record(&record_get(space, &record_id)).await),
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(
+        reject_code(
+            mira.create_record(&record_create(space, "rec-after-revoke", "no"))
+                .await
+        ),
+        SpokeRejectCode::NotAuthorized
+    );
+
+    let replayed = value_of(&ok(handle
+        .revoke_grant(&grant_revoke(space, &grant_id, 1, "g-revoke"))
+        .await));
+    assert_eq!(
+        replayed["receipt_id"], revoked["receipt_id"],
+        "the same key replays the revocation"
+    );
+    let grants = value_of(&ok(handle.list_grants(&grants_list(space)).await));
+    let listed = grants["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .find(|grant| grant["grant_id"] == grant_id.as_str())
+        .expect("the revoked grant stays listed");
+    assert_eq!(listed["revision"], 2);
+    assert!(listed["revoked_at"].is_string(), "the grant is revoked");
+}
+
+#[tokio::test]
+async fn a_non_admin_lists_only_its_own_grants() {
+    const MIRA: &str = "caller_mira";
+    const NOA: &str = "caller_noa";
+    // The directory guard stays alive until the store closes: the live SQLite database and its WAL
+    // files live under it.
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let mira_grant = value_of(&ok(handle
+        .issue_grant(&grant_request(
+            space,
+            MIRA,
+            &["capture", "recall"],
+            "g-mira",
+        ))
+        .await));
+    let mira_grant_id = mira_grant["result"]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_string();
+    let noa_grant = value_of(&ok(handle
+        .issue_grant(&grant_request(space, NOA, &["capture", "recall"], "g-noa"))
+        .await));
+    let noa_grant_id = noa_grant["result"]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_string();
+
+    let admin = value_of(&ok(handle.list_grants(&grants_list(space)).await));
+    let admin_ids: Vec<&str> = admin["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .filter_map(|grant| grant["grant_id"].as_str())
+        .collect();
+    assert!(
+        admin_ids.contains(&mira_grant_id.as_str()) && admin_ids.contains(&noa_grant_id.as_str()),
+        "the admin view lists every grant in the space"
+    );
+
+    let mira = ok(Mind::open(&store, &CallerId::new(MIRA), &created.id).await);
+
+    // Own view: only MIRA's grant, and no other principal's row.
+    let own = value_of(&ok(mira.list_grants(&grants_list(space)).await));
+    let own_rows = own["grants"].as_array().expect("a grant page");
+    assert_eq!(own_rows.len(), 1, "a non-admin sees exactly its own grants");
+    assert_eq!(own_rows[0]["grant_id"], mira_grant_id.as_str());
+    assert_eq!(own_rows[0]["principal_id"], MIRA);
+    assert!(
+        own_rows
+            .iter()
+            .all(|grant| grant["grant_id"] != noa_grant_id.as_str()),
+        "the other principal's grant is absent from the own view"
+    );
+
+    // Explicitly naming the other principal still answers the caller's own view.
+    let foreign = value_of(&ok(mira.list_grants(&grants_list_for(space, NOA)).await));
+    let foreign_rows = foreign["grants"].as_array().expect("a grant page");
+    assert_eq!(
+        foreign_rows.len(),
+        1,
+        "a non-admin asking for another principal is narrowed to itself"
+    );
+    assert_eq!(foreign_rows[0]["grant_id"], mira_grant_id.as_str());
+    assert_eq!(foreign_rows[0]["principal_id"], MIRA);
+    assert!(
+        foreign_rows
+            .iter()
+            .all(|grant| grant["grant_id"] != noa_grant_id.as_str()),
+        "the foreign grant is not disclosed by an explicit request"
+    );
+
+    // Admin full-list behavior is preserved: NOA's grant is still there for the owner.
+    let all = value_of(&ok(handle.list_grants(&grants_list_for(space, NOA)).await));
+    let all_rows = all["grants"].as_array().expect("a grant page");
+    assert_eq!(all_rows.len(), 1, "the admin selection narrows to NOA");
+    assert_eq!(all_rows[0]["grant_id"], noa_grant_id.as_str());
+    assert_eq!(all_rows[0]["principal_id"], NOA);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn a_freeze_is_refused_by_the_next_mutation_without_reopening_the_handle() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    ok(handle.ensure_subject(&subjects_ensure(space)).await);
+
+    let frozen = value_of(&ok(handle
+        .freeze(&freeze_request(space, 1, "fz-freeze"))
+        .await));
+    assert_eq!(frozen["result"]["status"], "frozen");
+    assert_eq!(frozen["result"]["revision"], 2);
+
+    // The same handle, no reopen: the next mutation re-reads the live space status.
+    assert_eq!(
+        reject_code(
+            handle
+                .create_record(&record_create(space, "rec-frozen", "no"))
+                .await
+        ),
+        SpokeRejectCode::SpaceFrozen
+    );
+    assert_eq!(
+        reject_code(handle.ensure_subject(&subjects_ensure(space)).await),
+        SpokeRejectCode::SpaceFrozen
+    );
+    assert_eq!(
+        reject_code(
+            handle
+                .issue_grant(&grant_request(
+                    space,
+                    "caller_else",
+                    &["capture"],
+                    "g-frozen"
+                ))
+                .await
+        ),
+        SpokeRejectCode::SpaceFrozen
+    );
+    let read = value_of(&ok(handle.get_subject(&subjects_get(space)).await));
+    assert_eq!(
+        read["subject"]["status"], "active",
+        "the adapter's read path is not freeze-gated"
+    );
+
+    let frozen_replay = value_of(&ok(handle
+        .freeze(&freeze_request(space, 1, "fz-freeze"))
+        .await));
+    assert_eq!(
+        frozen_replay["receipt_id"], frozen["receipt_id"],
+        "the same key replays the freeze"
+    );
+
+    let unfrozen = value_of(&ok(handle
+        .unfreeze(&unfreeze_request(space, 2, "fz-unfreeze"))
+        .await));
+    assert_eq!(unfrozen["result"]["status"], "active");
+    assert_eq!(unfrozen["result"]["revision"], 3);
+
+    let created_record = value_of(&ok(handle
+        .create_record(&record_create(space, "rec-thawed", "after the thaw"))
+        .await));
+    assert_eq!(
+        created_record["status"], "committed",
+        "an open handle resumes after the unfreeze"
+    );
+    assert_eq!(created_record["result"]["revision"], 1);
 }

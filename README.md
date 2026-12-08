@@ -35,7 +35,10 @@ carrier update changes the current judgment. That separation is the product.
 
 `mindcore_runtime::Mind` is the handle over one Mind: `open` is one registry read, and every
 operation re-reads the live state on its own transaction — the handle caches no grant and confers
-none. `capture`, `recall` and `review` compose the memory adapter; `knowledge_get`,
+none. `capture`, `recall` and `review` compose the memory adapter, and the lifecycle operations —
+`ensure_subject`, `get_subject`, `fence_subject`, the candidate discovery and `dismiss_candidate`,
+the record create/get/list/update/promote/delete set, `issue_grant`, `list_grants`, `revoke_grant`,
+`freeze` and `unfreeze` — hand that same adapter one request each. `knowledge_get`,
 `knowledge_put` and `knowledge_list` compose the scoped store; `cognition_read` and `deliberate`
 reach the current judgment and the workflows behind it. No method takes a collection, an owner or
 a viewpoint, and none chooses a subject for you.
@@ -98,7 +101,6 @@ mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 spoke-operations = "0.20.0"
 spoke-schemas = "0.20.0"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
@@ -115,7 +117,7 @@ git `mindcore-runtime` would be two copies of the same types.
 ```rust
 use mindcore_base::boundary::CallerId;
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{Capture, Mind};
+use mindcore_runtime::{Capture, MemorySubjectsEnsureRequest, Mind};
 use mindcore_sqlite::MindStore;
 use serde_json::json;
 use spoke_operations::SpokeResult;
@@ -140,24 +142,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }).await)?;
     let mind = ok(Mind::open(&store, &caller, &row.id).await)?;
 
-    // The host provisions the subject row a memory write needs; `capture` answers NOT_FOUND for
-    // an unknown subject.
-    sqlx::query(
-        "INSERT INTO memory_subjects (space_id, subject_id, status, revision, created_at) \
-         VALUES (?, ?, 'active', 1, '2026-01-01T00:00:00.000Z')",
-    )
-    .bind(row.id.as_str())
-    .bind("wren")
-    .execute(&store.pool())
-    .await?;
+    // The subject a memory write needs is the caller's own name: `ensure_subject` registers it
+    // (and answers `created: false` once it exists). `capture` answers NOT_FOUND for a subject
+    // nobody registered.
+    let subject: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": row.id.as_str(),
+        "subject_id": "wren",
+    }))?;
+    ok(mind.ensure_subject(&subject).await)?;
 
+    // A capture declares its source anchor: the production boundary refuses one without it.
+    let text = "the north gate was closed at dusk";
+    let content = json!({ "text": text });
+    let extensions = json!({
+        "mindcore": { "source_id": "docs/north-gate", "quote_span": { "start": 0, "end": text.len() } },
+    });
     ok(mind.capture(&Capture {
         subject: "wren",
         context: None,
-        content: &json!({ "text": "the north gate was closed at dusk" }),
+        content: &content,
         occurred_at: None,
         kind_hint: None,
         idempotency_key: "capture-north-gate",
+        extensions: Some(&extensions),
     }).await)?;
 
     Ok(())
@@ -255,12 +262,14 @@ boundary at or before the bound, hashing each span with BLAKE3; the ordered chun
 exact stored source with no gap or overlap, and each `chunk_id` derives from the document, version,
 ordinal, span and digest.
 
-The source journey and the material-to-Mind production journey are asserted from outside the
-library by a crate that depends on `mindcore-runtime` and nothing beneath it:
+The source journey, the material-to-Mind production journey and the Memory lifecycle journey are
+asserted from outside the library by a crate that depends on `mindcore-runtime` and nothing beneath
+it:
 
 ```sh
 cargo test --locked -p mindcore-consumer-tests --test source_ingest
 cargo test --locked -p mindcore-consumer-tests --test material_to_mind
+cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle
 ```
 
 ## Serving a peer
