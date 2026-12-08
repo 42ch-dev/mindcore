@@ -26,6 +26,8 @@ related_components:
 
 # Three-form parity oracles
 
+**Proposed.** `2026-12-08-mind-access-as-an-nshm.md` would replace the native-binding form with an nshm; the three forms stand until that record is implemented.
+
 ## Context
 
 A parity suite can pass while comparing different states, checking only selected

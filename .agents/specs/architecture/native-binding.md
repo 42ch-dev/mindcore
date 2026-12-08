@@ -1,5 +1,7 @@
 # Architecture: the TypeScript native binding
 
+> A proposed record (`2026-12-08-mind-access-as-an-nshm.md`) would retire this surface; this page describes the addon as it stands.
+
 ## Scope
 
 `crates/mindcore-binding` and `bindings/node`: the native addon through which a TypeScript process
