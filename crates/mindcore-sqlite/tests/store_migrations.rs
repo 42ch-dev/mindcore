@@ -888,6 +888,15 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
     };
     let pool = raw_pool(&path).await;
     older.run(&pool).await.expect("write a 0007 database");
+    // The rows a failed upgrade must not lose: one in each Memory plane, the Knowledge entry and
+    // its revision, and the prune-dedup history. The snapshot below compares them value by value.
+    for statement in SEED_ROWS {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("seed user data the failing migration must keep");
+    }
+    let before = preserved_rows(&pool).await;
     sqlx::query("CREATE TABLE knowledge_rev (marker TEXT NOT NULL)")
         .execute(&pool)
         .await
@@ -942,8 +951,13 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
         .fetch_one(&pool)
         .await
         .expect("the injected table is still the fixture's");
+    let after_failure = preserved_rows(&pool).await;
     pool.close().await;
     assert_eq!(marker, "injected", "the failing migration wrote nothing");
+    assert_eq!(
+        after_failure, before,
+        "every seeded Memory and Knowledge row survives the failed migration unchanged"
+    );
 
     assert!(
         MindStore::open(&path).await.is_err(),
@@ -969,6 +983,11 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
     assert_eq!(
         applied, versions,
         "the retry applies the whole embedded set"
+    );
+    assert_eq!(
+        preserved_rows(&store.pool()).await,
+        before,
+        "the retry keeps every seeded row value-for-value"
     );
     store.close().await;
 }
