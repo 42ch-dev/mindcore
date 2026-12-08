@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_spi::{off_caller_owned, HostServices, SpiError};
+use mindcore_spi::{HostServices, SpiError};
 use mindcore_sqlite::{directory_leaf, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use tokio::sync::{watch, Mutex};
@@ -150,6 +150,24 @@ enum Terminal {
     Refusal(SpokeReject),
     /// The owner ended without an answer: a waiter may start a new recovery.
     Abandoned,
+}
+
+/// The seam's fixed join refusal, recorded as a terminal answer by the owner's worker.
+fn join_refusal() -> SpokeReject {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "kind".to_owned(),
+        serde_json::Value::String("blocking_join_failed".to_owned()),
+    );
+    details.insert(
+        "retry_class".to_owned(),
+        serde_json::Value::String("retryable".to_owned()),
+    );
+    SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: "the host blocking service failed to finish a job".to_owned(),
+        details: Some(details),
+    }
 }
 
 impl InFlight {
@@ -354,7 +372,10 @@ impl TenantRepos {
         let in_flight = Arc::clone(&owner.in_flight);
         let db = match self.authorities.for_tenant(tenant).await {
             SpokeResult::Ok(db) => db,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                in_flight.settle(Terminal::Refusal(reject.clone()));
+                return SpokeResult::Reject(reject);
+            }
         };
         // The configured leaf, not `repo_path`'s resolved target: a repository leaf is never a
         // link, so this is the one path a write, a served read and an export all name — a link
@@ -365,11 +386,15 @@ impl TenantRepos {
         // fresh one is registered before its initialization writes anything. `directory_leaf`
         // judges the leaf by its own type, so a link is refused here rather than followed.
         if let SpokeResult::Reject(reject) = directory_leaf(&path) {
+            in_flight.settle(Terminal::Refusal(reject.clone()));
             return SpokeResult::Reject(reject);
         }
         let claim = match self.authorities.claim_leaf_owned(tenant, &path) {
             SpokeResult::Ok(claim) => claim,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                in_flight.settle(Terminal::Refusal(reject.clone()));
+                return SpokeResult::Reject(reject);
+            }
         };
         // The claim is released on the failure path below: an identity left behind by a failed
         // open would refuse a later tenant whose leaf received the freed inode.
@@ -380,27 +405,42 @@ impl TenantRepos {
         // claim and the in-flight owner travel with the job: cancelling this open releases
         // neither — the identity stays taken and the next open of the tenant waits for this one.
         let job_registration = owner.registration.clone();
-        let initialized = off_caller_owned(&self.services, move |_cancelled| {
-            let _job_registration = job_registration;
-            (claim, owner, GitDocumentStore::init(&path))
-        })
+        let release_refusal = join_refusal();
+        let initialized = mindcore_spi::off_caller_guarded(
+            &self.services,
+            (claim, owner),
+            move |(claim, owner)| {
+                // The host refused the job: record the terminal answer before the owner drops,
+                // so a waiter wakes to the refusal rather than a retryable abandoned owner.
+                let _claim = claim;
+                let in_flight = Arc::clone(&owner.in_flight);
+                in_flight.settle(Terminal::Refusal(release_refusal));
+                drop(owner);
+            },
+            move |_cancelled: mindcore_spi::Cancelled, (claim, owner)| {
+                let _job_registration = job_registration;
+                let in_flight = Arc::clone(&owner.in_flight);
+                let initialized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    GitDocumentStore::init(&path)
+                }));
+                match initialized {
+                    Ok(result) => (claim, owner, result),
+                    Err(payload) => {
+                        in_flight.settle(Terminal::Refusal(join_refusal()));
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            },
+        )
         .await;
         let (claim, owner, initialized) = match initialized {
             Ok(triple) => triple,
-            Err(SpiError::Settlement(reject)) => {
-                in_flight.settle(Terminal::Refusal(reject.clone()));
-                return SpokeResult::Reject(reject);
-            }
+            // The worker recorded the terminal refusal before it dropped the owner.
+            Err(SpiError::Settlement(reject)) => return SpokeResult::Reject(reject),
             Err(error) => {
                 let reason =
                     format!("the document store for tenant {tenant} could not be opened: {error}");
-                let reject = match spoke_reject::<()>(SpokeRejectCode::InternalError, reason, None)
-                {
-                    SpokeResult::Reject(reject) => reject,
-                    SpokeResult::Ok(()) => unreachable!("a refusal is a refusal"),
-                };
-                in_flight.settle(Terminal::Refusal(reject.clone()));
-                return SpokeResult::Reject(reject);
+                return spoke_reject(SpokeRejectCode::InternalError, reason, None);
             }
         };
         let store = match initialized {
@@ -416,7 +456,13 @@ impl TenantRepos {
             Err(error) => {
                 let reason =
                     format!("the document store for tenant {tenant} could not be opened: {error}");
-                return spoke_reject(SpokeRejectCode::InternalError, reason, None);
+                let reject = match spoke_reject::<()>(SpokeRejectCode::InternalError, reason, None)
+                {
+                    SpokeResult::Reject(reject) => reject,
+                    SpokeResult::Ok(()) => unreachable!("a refusal is a refusal"),
+                };
+                in_flight.settle(Terminal::Refusal(reject.clone()));
+                return SpokeResult::Reject(reject);
             }
         };
         #[cfg(test)]
@@ -739,6 +785,68 @@ mod tests {
             "a late waiter must see the completed owner"
         );
         assert!(matches!(in_flight.answer(), Some(Terminal::Success(_))));
+    }
+
+    /// Q01-AC36: ordinary initialization/claim errors and worker join refusals are recorded as a
+    /// sticky terminal `Refusal` before the owner drops, so a waiter never retries recovery.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn init_and_claim_errors_are_sticky_refusals() {
+        // A regular file where the repository leaf belongs: `directory_leaf` refuses the open.
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = TenantRepos::new(Arc::clone(&authorities));
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        std::fs::write(&acme.repo_path, b"not a directory").expect("the regular file");
+        let (in_flight, owner) = repos.claim_open("acme");
+        let refusal = match repos.open_tenant("acme", owner.expect("the owner")).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("a regular repository leaf cannot open"),
+        };
+        match in_flight.answer() {
+            Some(Terminal::Refusal(seen)) => assert_eq!(seen, refusal),
+            _ => panic!("the ordinary error was not a sticky refusal"),
+        }
+
+        // A worker that refuses the join: the owner records the exact join refusal before it drops.
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = TenantRepos::new(Arc::clone(&authorities))
+            .with_host_services(crate::entry::host_fixture::failing());
+        let (in_flight, owner) = repos.claim_open("beta");
+        let refusal = match repos.open_tenant("beta", owner.expect("the owner")).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("a failed worker cannot open"),
+        };
+        assert_eq!(
+            refusal.message,
+            "the host blocking service failed to finish a job"
+        );
+        // The rejected guard is abandoned nonblockingly; wait for the owner's terminal answer.
+        let mut answer = None;
+        for _ in 0..500 {
+            if let Some(answer_now) = in_flight.answer() {
+                answer = Some(answer_now);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        match answer {
+            Some(Terminal::Refusal(seen)) => assert_eq!(seen, refusal),
+            _ => panic!("the join refusal was not sticky"),
+        }
     }
 
     /// Q01-AC27: a terminal refusal is the owner's answer. A waiter joined to it receives that

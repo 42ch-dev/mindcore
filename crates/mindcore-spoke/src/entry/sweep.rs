@@ -329,9 +329,14 @@ impl Sweeper {
                     }
                     Ok(Ok(false)) => {}
                     Ok(Err(error)) => {
+                        // A blocking job that did not finish keeps the host's own refusal; only a
+                        // completed read may answer "no decision".
+                        if let Some(reject) = error.host_blocking_refusal() {
+                            return Err(reject);
+                        }
                         return Err(internal(format!(
                             "the decision of {request_id} could not be read: {error}"
-                        )))
+                        )));
                     }
                     Err(reject) => return Err(reject),
                 }
@@ -387,6 +392,17 @@ impl Sweeper {
                                 report.skipped.push(request_id);
                                 continue;
                             }
+                            // A failed decision probe keeps the host's own refusal; it is never
+                            // read as "no decision".
+                            Ok(Err(error)) => {
+                                if let Some(reject) = error.host_blocking_refusal() {
+                                    return Err(reject);
+                                }
+                                return Err(internal(format!(
+                                    "the decision of {request_id} could not be re-read after the \
+                                     release refused: {error}"
+                                )));
+                            }
                             // One intent with an unexplainable head is that intent's defect, not
                             // the tenant's: counting it and moving on keeps every later expired
                             // intent reachable, where aborting the pass would starve them all.
@@ -397,11 +413,6 @@ impl Sweeper {
                                 );
                                 report.failures += 1;
                                 continue;
-                            }
-                            Ok(Err(error)) => {
-                                return Err(internal(format!(
-                                    "the decision of {request_id} could not be re-read: {error}"
-                                )))
                             }
                             Err(host) => return Err(host),
                         }

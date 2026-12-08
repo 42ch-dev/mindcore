@@ -648,6 +648,10 @@ async fn steps(
         installed
     };
     let Some(sequence) = installed else {
+        // The replay discard mutates Git before its settlement: register it too.
+        let _registration = store
+            .mutating_work_registry()
+            .map(|registry| registry.register());
         let _ = super::git_job(store, {
             let attempt = attempt.clone();
             move |store| store.discard_sync(&attempt)
@@ -1481,19 +1485,20 @@ async fn settle_receipt(
             Ok(legacy) => {
                 match receipt::decided_operation(store, operation, legacy, collection).await {
                     SpokeResult::Ok(operation) => operation,
-                    SpokeResult::Reject(_) => {
-                        return SpokeResult::Reject(SpokeReject {
-                            code: SpokeRejectCode::InternalError,
-                            message: "the replay's operation id could not be resolved".into(),
-                            details: None,
-                        })
-                    }
+                    // A replay decision probe that did not finish keeps its own refusal: it is
+                    // never replaced with an operation-id context sentence.
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 }
             }
             Err(_) => operation,
         };
         ok!(settle_own_batch(pool, store, &operation, services).await);
     }
+    // Foreground replay mutates Git and SQL: register before the decision probes and hold the
+    // entry through the settlement's SQL cleanup.
+    let _registration = store
+        .mutating_work_registry()
+        .map(|registry| registry.register());
     let answer = receipt::receipt(
         pool,
         store,
