@@ -673,11 +673,13 @@ let adoption: KnowledgeAdoptRequest = serde_json::from_value(serde_json::json!({
 let adopted = ok(mind.adopt(&adoption).await, "adopt");
 ```
 
-`adopt` forces the route's source and the opened Mind over the request before the port's one
-transaction admits the caller, resolves the destination, walks the retirement chain and writes the
-anchored copy; a repeat answers `already_present` from the stored anchor. `write_document` is the
-same single-put gate an import reaches, for one source: the exact UTF-8 text travels in the
-canonical envelope, and the answer carries `extensions.mindcore.write_receipt`.
+`adopt` requires the request's source and destination to equal the route's source and the opened
+Mind: any other value answers the fixed `NotAuthorized` — the direct port's `NotFound` for a
+mismatched source is collapsed here — before the port's one transaction admits the caller, resolves
+the destination, walks the retirement chain and writes the anchored copy; a repeat answers
+`already_present` from the stored anchor. `write_document` is the same single-put gate an import
+reaches, for one source: the exact UTF-8 text travels in the canonical envelope, and the answer
+carries `extensions.mindcore.write_receipt`.
 
 `SourceDocument` is already in scope from step 8's import, so this step reuses that binding and
 writes a document id of its own: create-only `write_document(None)` refuses an occupied id, and

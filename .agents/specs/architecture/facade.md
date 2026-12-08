@@ -70,7 +70,7 @@ destination are the host's and the Mind's, never request-selected.
 | `search(query, limit)` | the retained port's `layered_read` and `ensure` over the Mind's registered collection, then the served reader's own `search` under the handle-bound scope: discovery admits the candidates, ranking admits every section, and every hit is re-authorized; the facade adds no lexical or vector implementation | the served reader's own read path; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
 | `import_documents(&DocumentImport)` | `entry::batch::documents_with_request_digest` — the existing document gate, which also returns the request digest it bound — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
-| `adopt(&KnowledgeAdoptRequest)` | the existing `AdoptionService` over the host-bound `AdoptionRoute`: one immediate-write transaction covering the grant check, the registry destination, the retirement terminal, the destination read and the create-only copy | the adoption port's one `BEGIN IMMEDIATE`, committed only when a copy was written | the adoption port's `knowledge_write` and `knowledge_read` on that transaction, after the facade has forced the route and the opened Mind |
+| `adopt(&KnowledgeAdoptRequest)` | the existing `AdoptionService` over the host-bound `AdoptionRoute`: one immediate-write transaction covering the grant check, the registry destination, the retirement terminal, the destination read and the create-only copy | the adoption port's one `BEGIN IMMEDIATE`, committed only when a copy was written | the adoption port's `knowledge_write` and `knowledge_read` on that transaction, after the facade has compared the request's source and destination for equality with the bound route and the opened Mind |
 | `write_document(&SourceDocument, expected, request_id)` | one `DocumentItem` shaped exactly as an import item (the reserved label, the canonical source envelope), then the split's one single-put gate | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`), before the source is interpreted |
 | `read_document(entry_id, version)` | `MindHistoryReads::history_scoped` on the row's collection — its admission transaction, then the document store's own `log` and `blob` reads — then the envelope is verified and decoded | an admission transaction, committed; then the store's Git reads, no SQLite transaction | scoped `knowledge_read`, re-admitted per read |
 | `start_ingest(&StartIngest)` | `write_receipt` on the import's request, one ordered comparison against the receipt's complete committed outcome list, `read_document` per pinned source with a digest check, `ingest::start` journaling the run and its chunks, then one executed pass: extract and review each unfinished chunk, settle accepted and revised claims through capture and review, and persist the report in the statement that marks the run terminal | the receipt and each pinned source are read outside it; the replay read resolves an existing run with no transaction; a new run and all its chunks are written in one `BEGIN IMMEDIATE`; role calls run outside any transaction, and settlement uses the capture/review boundaries' own transactions; the report is written in the terminal statement | the port's `batch_context` (`knowledge_write` and `knowledge_read`), then each settlement's own capture/review admission |
@@ -124,10 +124,12 @@ import or the bound.
 
 ### Adoption and document write
 
-`adopt` is composition over the served adoption port, not a second copy path. The handle forces
-the request's source to its bound route and its destination to the opened Mind before the service
-is called, so a request can neither read another collection nor write another Mind's; the port
-then runs the one transaction that admits the caller, resolves the registered destination, walks
+`adopt` is composition over the served adoption port, not a second copy path. The handle requires
+the request's `source_scope_id` to equal its bound route and its `destination_scope_id` to equal the
+opened Mind; a mismatch is the one fixed `NOT_AUTHORIZED` before the service is called — the same
+refusal the direct port answers `NOT_FOUND` for a mismatched source — so the request is never
+rewritten and the caller learns nothing about the configured route. The port then runs the one
+transaction that admits the caller, resolves the registered destination, walks
 the retirement chain to its live terminal, applies the create-only occupancy rules and writes the
 anchored copy. Source identity, the anchor triple and the repeat answer (`already_present`) are the
 port's own. A retired source copies from its terminal under that terminal's id and revision.
@@ -424,9 +426,9 @@ host that needs it embeds the adapter or the served surface directly.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
   durable staging answers `OUTCOME_UNCERTAIN`.
 - No facade operation accepts or derives a caller-supplied collection, owner or viewpoint.
-- No facade operation selects an adoption route, source or destination: `adopt` forces the
-  host-bound route and the opened Mind, and a request naming either other value is the one fixed
-  `NOT_AUTHORIZED`.
+- No facade operation selects an adoption route, source or destination: `adopt` compares the
+  request's source and destination for equality with the host-bound route and the opened Mind, and
+  a request naming either other value is the one fixed `NOT_AUTHORIZED`.
 - `write_document` reaches the same single-put gate an import does; it adds no writer, moves no
   validation point and preserves the gate's receipt extension.
 - `search` ranks only the caller's currently admitted documents and adds no ranking
