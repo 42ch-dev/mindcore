@@ -488,6 +488,10 @@ fn four_write_boundaries_are_present() {
             include_str!("../../mindcore-spi/src/workflows.rs"),
             &[
                 "new",
+                // The host seam Task 1 added: one constructor carrying the composed timer and
+                // worker, and the accessor that reports the composition the handle was built with.
+                "with_host_services",
+                "services",
                 "with_frame_session",
                 "retire_identity",
                 "recall_context",

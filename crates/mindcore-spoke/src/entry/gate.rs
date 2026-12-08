@@ -58,6 +58,7 @@ use mindcore_spi::knowledge::{
     AttemptCredential, BatchOutcome, Compilation, DocumentRef, DocumentStore, DocumentVersion,
     KnowledgeError, PublishOutcome, StageRequest, UnpublishedReason, Violation,
 };
+use mindcore_spi::HostServices;
 use mindcore_sqlite::entry::{
     read_claim, read_intent_in, record_staged_commits, settle_intent, AdmittedTarget, ClaimState,
     ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState, IntentTarget, NewIntent,
@@ -220,8 +221,9 @@ pub async fn write(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
+    services: &HostServices,
 ) -> SpokeResult<Receipt> {
-    match steps(pool, store, request).await {
+    match steps(pool, store, request, services).await {
         SpokeResult::Ok(Receipt::Unknown) => unsettled(),
         other => other,
     }
@@ -231,6 +233,7 @@ async fn steps(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
+    services: &HostServices,
 ) -> SpokeResult<Receipt> {
     // Step 1: the members this gate owns, in the order §2.3's rows name them.
     ok!(label_grammar(request));
@@ -361,7 +364,7 @@ async fn steps(
     // A replay stages nothing unless its records say nothing was published: `unknown` is the one
     // answer that authorizes a resend (§2.4).
     if !admitted_fresh {
-        match ok!(decide(pool, store, request).await) {
+        match ok!(decide(pool, store, request, services).await) {
             // §2.4: a retry makes the previous attempt unable to publish before it re-fences.
             // The release has to have happened for that to hold: `Skipped` means a ref lock was busy,
             // so the old attempt is still live and the claims are still reserved — advancing now
@@ -465,7 +468,7 @@ async fn steps(
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
         // so its receipt is the answer. `unknown` says no durable record proves this request
         // published — the put boundary refuses it rather than echo the submitted entry.
-        return settle_receipt(pool, store, request).await;
+        return settle_receipt(pool, store, request, services).await;
     };
     observed = advanced(observed, &attempt, sequence);
 
@@ -589,7 +592,7 @@ async fn steps(
         // A decision already exists for this operation id: the request is a replay of a decided
         // write, and an unsettled batch is completed before the receipt answers.
         Published::Batch(Err(KnowledgeError::AlreadyExists(_))) => {
-            return settle_receipt(pool, store, request).await
+            return settle_receipt(pool, store, request, services).await
         }
         Published::Batch(Err(error)) => {
             ok!(unwind(pool, store, &observed).await);
@@ -606,7 +609,7 @@ async fn steps(
             // the **authoritative** outcome: settlement can publish a target this call's pass
             // reported busy, and carrying the stale candidate outcome into I2 would record
             // `incomplete` for a document that has a head — and delete its claim.
-            ok!(settle_own_batch(pool, store, &operation).await);
+            ok!(settle_own_batch(pool, store, &operation, services).await);
             match store.has_batch(&operation) {
                 Ok(false) => {}
                 Ok(true) => return SpokeResult::Ok(Receipt::InFlight),
@@ -1128,6 +1131,7 @@ async fn decide(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
+    services: &HostServices,
 ) -> SpokeResult<Receipt> {
     let collection = request
         .targets
@@ -1143,7 +1147,7 @@ async fn decide(
     )
     .await);
     match answer {
-        Receipt::InFlight => settle_receipt(pool, store, request).await,
+        Receipt::InFlight => settle_receipt(pool, store, request, services).await,
         settled => SpokeResult::Ok(settled),
     }
 }
@@ -1153,6 +1157,7 @@ async fn settle_receipt(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
+    services: &HostServices,
 ) -> SpokeResult<Receipt> {
     let collection = request
         .targets
@@ -1176,7 +1181,7 @@ async fn settle_receipt(
             },
             Err(_) => operation,
         };
-        ok!(settle_own_batch(pool, store, &operation).await);
+        ok!(settle_own_batch(pool, store, &operation, services).await);
     }
     let answer = receipt::receipt(
         pool,
@@ -1212,6 +1217,7 @@ async fn settle_own_batch(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     operation: &OperationId,
+    services: &HostServices,
 ) -> SpokeResult<()> {
     if !matches!(store.has_batch(operation), Ok(true)) {
         return SpokeResult::Ok(());
@@ -1219,7 +1225,7 @@ async fn settle_own_batch(
     // A settlement failure is this call's answer: the decision's I2 row did not stand, so a
     // success receipt here would hide a failed durable write from the caller. The settled Git
     // record is not an answer either — the next read repairs the row.
-    match super::sweep::settle_tenant(pool, store, super::sweep::FenceWait::Wait).await {
+    match super::sweep::settle_tenant(pool, store, super::sweep::FenceWait::Wait, services).await {
         Ok(_) => SpokeResult::Ok(()),
         Err(reject) => SpokeResult::Reject(reject),
     }
@@ -1656,7 +1662,15 @@ mod tests {
     }
 
     async fn gate(fixture: &Fixture, request: &GateRequest<'_>) -> SpokeResult<Receipt> {
-        super::write(&fixture.db.pool, &fixture.store, request).await
+        super::write(&fixture.db.pool, &fixture.store, request, bare_services()).await
+    }
+
+    /// The bare composition: a gate's settlement runs on the test's own polling, which is all a
+    /// fixture has.
+    fn bare_services() -> &'static HostServices {
+        static SERVICES: std::sync::LazyLock<HostServices> =
+            std::sync::LazyLock::new(HostServices::single_threaded);
+        &SERVICES
     }
 
     async fn head(
@@ -2510,7 +2524,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request).await
+                super::write(&pool, &store, &request, bare_services()).await
             }
         });
         receipt::gate::wait_until_parked(&key);
@@ -3067,7 +3081,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request).await
+                super::write(&pool, &store, &request, bare_services()).await
             }
         });
         receipt::gate::wait_until_parked("gate-stage:req-revoked");
@@ -3338,7 +3352,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request).await
+                super::write(&pool, &store, &request, bare_services()).await
             }
         });
         receipt::gate::wait_until_parked(key);
@@ -3866,7 +3880,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request).await
+                super::write(&pool, &store, &request, bare_services()).await
             }
         });
         receipt::gate::wait_until_parked("gate-stage:req-missing");
@@ -3934,7 +3948,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request).await
+                super::write(&pool, &store, &request, bare_services()).await
             }
         });
         receipt::gate::wait_until_parked("gate-publish:peer.acme/req-loser");
@@ -4148,7 +4162,7 @@ mod tests {
                         dependencies: None,
                         lease_expires_at: LEASE,
                     };
-                    super::write(&pool, &store, &request).await
+                    super::write(&pool, &store, &request, bare_services()).await
                 })
             }
         });

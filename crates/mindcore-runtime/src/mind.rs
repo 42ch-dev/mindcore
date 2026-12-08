@@ -1988,13 +1988,17 @@ impl Mind {
         let publish_targets = intent.targets.clone();
         let publish = {
             let publisher = Arc::clone(publisher);
-            tokio::task::spawn_blocking(move || {
+            let services = self.providers.services.clone();
+            mindcore_spi::off_caller(&services, move || {
                 let result = publisher(&publish_targets);
                 (result, transaction)
             })
+            .await
         };
-        let (published, back) = match publish.await {
+        let (published, back) = match publish {
             Ok(pair) => pair,
+            // The job did not finish, so the transaction it owned is gone with it: the same answer
+            // a failed blocking task had, now carrying the host seam's typed refusal.
             Err(error) => {
                 return recovery_fault(format!("the publication task failed to join: {error}"));
             }

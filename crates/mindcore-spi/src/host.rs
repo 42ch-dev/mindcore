@@ -15,6 +15,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use serde_json::{json, Map};
+use spoke_operations::{SpokeReject, SpokeRejectCode};
+
+use crate::SpiError;
+
 /// One host timer future, created by [`Timer::sleep`] for one deadline.
 ///
 /// `Send` but not `Clone`: a deadline belongs to exactly one wait. No `Sync`
@@ -132,6 +137,44 @@ impl HostServices {
     pub fn blocking(&self) -> &dyn Blocking {
         self.blocking.as_ref()
     }
+}
+
+/// Run one finite blocking job on the host's worker seam and answer its value unchanged.
+///
+/// The job owns everything it reads: it cannot borrow the caller's stack. A join
+/// failure — or a worker that handed back another type — answers the fixed retryable
+/// internal refusal; the panic payload never reaches a caller.
+pub async fn off_caller<T: Send + 'static>(
+    services: &HostServices,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, SpiError> {
+    let outcome = services
+        .blocking()
+        .call(Box::new(move || Box::new(job()) as Box<dyn Any + Send>))
+        .into_future()
+        .await;
+    match outcome {
+        Ok(value) => value
+            .downcast::<T>()
+            .map(|value| *value)
+            .map_err(|_| join_failed()),
+        Err(_) => Err(join_failed()),
+    }
+}
+
+/// The one refusal a blocking job that did not finish answers.
+///
+/// Fixed message and details on purpose: nothing from the worker's internals — the
+/// panic payload included — may reach the caller's refusal.
+fn join_failed() -> SpiError {
+    let mut details = Map::new();
+    details.insert("kind".to_string(), json!("blocking_join_failed"));
+    details.insert("retry_class".to_string(), json!("retryable"));
+    SpiError::Settlement(SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: "the host blocking service failed to finish a job".into(),
+        details: Some(details),
+    })
 }
 
 /// A timer that only reads the host's clock, so a bare host re-polls on its own

@@ -26,7 +26,9 @@ pub use adoption::{
     adopt_knowledge_entry, adopt_knowledge_entry_typed, AdoptionDestinationPort, AdoptionOutcome,
 };
 pub use frame::{FrameDeps, FrameRequest, MindFrame, RetrievalMod};
-pub use host::{Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer};
+pub use host::{
+    off_caller, Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+};
 pub use knowledge::{
     AdmittedReadBinding, AnchoredEntry, AttemptCredential, BatchCredential, BatchOutcome,
     ChangeEntry, CommitRef, Compilation, Compiler, CurrentView, DocumentDiff, DocumentHead,

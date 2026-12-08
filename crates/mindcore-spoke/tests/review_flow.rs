@@ -32,6 +32,13 @@ const REVIEWER: &str = "p_reviewer";
 const READER: &str = "p_reader";
 const NOW: &str = "2026-12-04T09:00:00.000Z";
 
+/// The bare composition: the fixture's gate settlements run on the test's own polling.
+fn bare_services() -> &'static mindcore_spi::HostServices {
+    static SERVICES: std::sync::LazyLock<mindcore_spi::HostServices> =
+        std::sync::LazyLock::new(mindcore_spi::HostServices::single_threaded);
+    &SERVICES
+}
+
 /// A canonical document with two anchored sections; `alpha`'s and `beta`'s bodies are the edits.
 fn bytes(alpha: &str, beta: &str) -> Vec<u8> {
     format!(
@@ -128,7 +135,8 @@ impl Harness {
             lease_expires_at: "2030-01-01T00:00:00.000000000Z",
         };
         let receipt = expect_ok(
-            mindcore_spoke::entry::gate::write(&self.pool, &self.store, &request).await,
+            mindcore_spoke::entry::gate::write(&self.pool, &self.store, &request, bare_services())
+                .await,
             "the gate publish",
         );
         match receipt {

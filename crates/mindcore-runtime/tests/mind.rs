@@ -509,6 +509,53 @@ async fn a_refused_publication_leaves_nothing_staged_and_the_same_key_then_settl
     );
 }
 
+/// Q01-AC2: the journal publication is finite blocking work, so the handle's worker owns it and
+/// the task that awaits the settlement never runs the publisher itself. The receipt it answers is
+/// the same one an inline composition answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_journal_publication_runs_on_the_host_worker() {
+    let (dir, store) = fixture().await;
+    let store = store.with_host_services(mindcore_spi::HostServices::new(
+        Arc::new(TokioTimer),
+        Arc::new(PoolWorker),
+    ));
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let candidate_id = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(dir.path()));
+        capture_candidate(&handle, "cap-worker-publish", "the gate is shut").await
+    };
+
+    let journal = journal_dir(dir.path());
+    let published_on = Arc::new(std::sync::Mutex::new(None));
+    let record = Arc::clone(&published_on);
+    let awaiting = std::thread::current().id();
+    let handle =
+        ok(Mind::open(&store, &owner, &created.id).await).with_journal_publisher(move |targets| {
+            *record.lock().expect("publication record") = Some(std::thread::current().id());
+            journal(targets)
+        });
+    let reviewed = ok(handle
+        .review(&candidate_id, &promote(), "rev-worker-publish")
+        .await);
+    assert_eq!(
+        value_of(&reviewed)["status"],
+        "committed",
+        "the composed worker answers the same receipt an inline composition does"
+    );
+    assert_eq!(count_records(&store.pool()).await, 1, "one record row");
+    let ran_on = published_on
+        .lock()
+        .expect("publication record")
+        .expect("the publisher ran");
+    assert_ne!(
+        ran_on, awaiting,
+        "the publication runs on the host's worker, not on the task that awaits it"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_settle_answers_outcome_uncertain_and_leaves_the_intent_pending() {
     let (dir, store) = fixture().await;
@@ -1195,6 +1242,28 @@ struct TokioTimer;
 impl mindcore_runtime::Timer for TokioTimer {
     fn sleep(&self, duration: std::time::Duration) -> mindcore_runtime::DeadlineTimer {
         mindcore_runtime::DeadlineTimer::new(Box::pin(tokio::time::sleep(duration)))
+    }
+}
+
+/// The runtime's blocking pool as the worker seam: the job runs off the awaiting
+/// worker, which is where a publication must land.
+struct PoolWorker;
+
+impl mindcore_runtime::Blocking for PoolWorker {
+    fn call(
+        &self,
+        job: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
+    ) -> mindcore_runtime::BlockingOutcome<Box<dyn std::any::Any + Send>> {
+        let joined = tokio::task::spawn_blocking(job);
+        mindcore_runtime::BlockingOutcome::new(Box::pin(async move {
+            match joined.await {
+                Ok(value) => Ok(value),
+                Err(error) if error.is_panic() => {
+                    Err(mindcore_runtime::BlockingJoin::new(error.into_panic()))
+                }
+                Err(_) => Err(mindcore_runtime::BlockingJoin::new(Box::new(()))),
+            }
+        }))
     }
 }
 
@@ -2038,6 +2107,13 @@ async fn publication_blocks_no_executor_progress_and_commits_after_it_confirms()
     }
 
     let (dir, store) = fixture().await;
+    // Publication leaves the async worker only through the composed worker seam: an inline one
+    // would park the executor thread in the publisher's blocking wait, which is the mutation this
+    // case names.
+    let store = store.with_host_services(mindcore_spi::HostServices::new(
+        Arc::new(TokioTimer),
+        Arc::new(PoolWorker),
+    ));
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
     ensure_subject(&store, created.id.as_str()).await;
@@ -2133,6 +2209,12 @@ async fn a_cancelled_review_keeps_the_transaction_until_the_publication_ends() {
     }
 
     let (dir, store) = fixture().await;
+    // The transaction moves into the worker's job, so the worker seam is what keeps it owned
+    // after the awaiting task is cancelled.
+    let store = store.with_host_services(mindcore_spi::HostServices::new(
+        Arc::new(TokioTimer),
+        Arc::new(PoolWorker),
+    ));
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
     ensure_subject(&store, created.id.as_str()).await;
