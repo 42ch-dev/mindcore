@@ -3701,3 +3701,185 @@ async fn a_blocked_second_call_does_not_withhold_the_first_checkpoint() {
     );
     assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 2);
 }
+
+/// A candidate read that never answered is not a settlement failure: the proposal stays pending
+/// and retryable, and a resume that can read the candidate settles it exactly once.
+#[tokio::test]
+async fn a_transient_candidate_read_stays_retryable_and_settles_on_resume() {
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    // The capture commits and the read that follows cannot decode the row it staged: the protocol
+    // answers that with the retryable `INTERNAL_ERROR` class, the same answer a read whose
+    // transaction never began carries.
+    sqlx::query(
+        "CREATE TRIGGER unreadable_candidate AFTER INSERT ON memory_candidates \
+         BEGIN UPDATE memory_candidates SET content_json = '{' \
+         WHERE candidate_id = NEW.candidate_id; END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the candidate fault");
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.unread", "unreadable line\n"))
+        .await);
+    let partial = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-unread", imported, "Record it."))
+        .await);
+    assert_eq!(partial.state, "partial", "{partial:?}");
+    let report = partial.report.as_ref().expect("the report");
+    assert_eq!(report.proposals.len(), 1);
+    assert_eq!(
+        report.proposals[0].outcome,
+        ProposalOutcome::Pending,
+        "a read that never answered is not a failed proposal"
+    );
+    assert!(
+        report.proposals[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("could not be read"),
+        "{:?}",
+        report.proposals[0]
+    );
+    let retryable: i64 = sqlx::query_scalar(
+        "SELECT retryable FROM ingest_proposals WHERE space_id = ? AND run_id = 'run-unread'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .expect("the journaled proposal");
+    assert_eq!(retryable, 1, "the journal keeps the proposal retryable");
+    assert!(
+        settled_texts(&fixture.store.pool()).await.is_empty(),
+        "nothing settled behind the unread candidate"
+    );
+
+    // Repair what the read could not decode and resume: the same proposal identity settles once.
+    sqlx::query("DROP TRIGGER unreadable_candidate")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the candidate fault");
+    sqlx::query("UPDATE memory_candidates SET content_json = ? WHERE space_id = ?")
+        .bind(r#"{"text":"unreadable line"}"#)
+        .bind(&fixture.mind)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("repair the candidate body");
+    let completed = ok(fixture.handle.resume_ingest("run-unread").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    let report = completed.report.as_ref().expect("the report");
+    assert_eq!(report.proposals.len(), 1);
+    assert_eq!(report.proposals[0].outcome, ProposalOutcome::Committed);
+    assert_eq!(
+        settled_texts(&fixture.store.pool()).await.len(),
+        1,
+        "the retried read settles the claim once"
+    );
+}
+
+/// A fresh candidate read the live admission refuses refuses the run, not the proposal: the run
+/// stays declared and unadvanced with no failed report, and a resume under the restored grant
+/// settles the claim once.
+#[tokio::test]
+async fn the_live_admission_refusal_of_a_fresh_candidate_read_refuses_the_run() {
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    // The grant row is really revoked once the capture commits, so the read that follows is the
+    // live admission answering the one fixed `NOT_AUTHORIZED`, as a direct read would.
+    sqlx::query(
+        "CREATE TRIGGER revoke_admission AFTER INSERT ON memory_candidates \
+         BEGIN UPDATE memory_grants SET revoked_at = datetime('now') \
+         WHERE space_id = NEW.space_id; END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the revocation");
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.revoked-read", "revoked read line\n"))
+        .await);
+    let refusal = rejected(
+        fixture
+            .handle
+            .start_ingest(&run_request("run-revoked-read", imported, "Record it."))
+            .await,
+    );
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::NotAuthorized,
+        "the admission's refusal refuses the run: {refusal:?}"
+    );
+    assert!(
+        refusal.details.is_none(),
+        "the admission refusal discloses nothing: {refusal:?}"
+    );
+
+    sqlx::query("DROP TRIGGER revoke_admission")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the revocation");
+    sqlx::query("UPDATE memory_grants SET revoked_at = NULL WHERE space_id = ?")
+        .bind(&fixture.mind)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("restore the grant");
+    let declared = ok(fixture.handle.ingest_status("run-revoked-read").await);
+    assert_eq!(
+        declared.state, "extracting",
+        "the refused pass is left mid-run, never terminal: {declared:?}"
+    );
+    assert!(
+        declared.report.is_none(),
+        "no terminal report was written behind the refusal"
+    );
+    assert_eq!(declared.chunks.len(), 1);
+    let proposals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ingest_proposals WHERE space_id = ? AND run_id = 'run-revoked-read'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&fixture.store.pool())
+    .await
+    .expect("the journaled proposals");
+    assert_eq!(proposals, 0, "the refused run reported no failed proposal");
+
+    let completed = ok(fixture.handle.resume_ingest("run-revoked-read").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(
+        completed.report.as_ref().expect("the report").proposals[0].outcome,
+        ProposalOutcome::Committed
+    );
+    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 1);
+}
