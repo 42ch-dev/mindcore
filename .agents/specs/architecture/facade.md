@@ -174,12 +174,16 @@ caller's admitted set is far smaller; a page is `1..=512` rows and zero or more 
 `INVALID_INPUT`. The cursor is
 `{ principal_id, space_id, collection, predicate_digest, after_entry_id, snapshot_digest }`: the
 caller, the Mind, its collection and the JCS SHA-256 of the admitted `Scope` it was issued under,
-plus the collection's snapshot digest. Continuing another Mind's or another caller's page, or
-continuing after a row, the predicate or the live covering grant selection moved, answers
-`CURSOR_INVALID` — never a silent restart or a skipped row. The snapshot digest is retained for
-exactly that: an entry-id cursor alone cannot see inserts, deletes or revisions between pages, and
-a grant that expires leaves the live selection even though its stored row and revision stay put. Document cards are not rows; they
-reach search and the view surface, and neither the list nor its page silently adds them.
+plus the collection's snapshot digest. That digest folds the admitted collection's
+`(entry_id, revision)` sequence and the `(grant_id, revision)` pairs of the live grants that cover
+`knowledge_read` at the instant admission sampled — the same selection and instant the admission
+used, so the cursor binds the authority state it was issued under. Continuing another Mind's or
+another caller's page, or continuing after a row, the predicate or the live covering grant selection
+moved, answers `CURSOR_INVALID` — never a silent restart or a skipped row. The snapshot digest is
+retained for exactly that: an entry-id cursor alone cannot see inserts, deletes or revisions between
+pages, and a covering grant that expires leaves the live selection even though its stored row and
+revision stay put. Document cards are not rows; they reach search and the view surface, and neither
+the list nor its page silently adds them.
 
 ### The `review` fold
 
