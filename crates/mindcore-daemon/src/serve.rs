@@ -26,13 +26,13 @@ use mindcore_runtime::{journal_dir, AdoptionRoute, MindcoreServe, MindcoreSurfac
 use mindcore_spoke::entry::activation;
 use mindcore_spoke::entry::sweep::{SweepReport, Sweeper};
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_sqlite::{MindStore, TenantAuthorities};
+use mindcore_sqlite::{MindStore, StoreError, TenantAuthorities};
 use serde_json::json;
 use spoke_connect::remote::{
     connect_responder, ConnectResponder, ConnectResponderOptions, MemoryAdmission, RemoteIdentity,
     RemoteServePorts, Transport,
 };
-use spoke_operations::{spoke_ok, spoke_reject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{spoke_ok, spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{HostCapabilityManifest, Principal};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
@@ -284,9 +284,9 @@ pub async fn run(
     lock: StoreLock,
 ) -> Result<(), DaemonError> {
     let database = host_database(&store_path);
-    let store = MindStore::open(&database)
-        .await
-        .map_err(|error| DaemonError::Store(format!("{}: {error}", database.display())))?;
+    let store = MindStore::open(&database).await.map_err(|error| {
+        DaemonError::Store(format!("{}: {}", database.display(), store_reason(&error)))
+    })?;
     let pool = store.pool();
     let tenants = match TenantAuthorities::open(store_path.clone()).await {
         SpokeResult::Ok(tenants) => Arc::new(tenants),
@@ -485,6 +485,48 @@ pub(crate) mod trace {
     }
 }
 
+/// The operator-facing reason an open failed, keeping a schema refusal's discriminating facts.
+///
+/// The addon's refusal envelope is unchanged; this is what a startup or rebuild message carries
+/// instead of the generic incompatibility text, so a downgrade names the schema class, the
+/// offending version and the sets that were compared.
+pub(crate) fn open_reason(reject: &SpokeReject) -> String {
+    let Some(details) = reject.details.as_ref() else {
+        return format!("{}: {}", reject.code, reject.message);
+    };
+    let Some(kind) = details.get("kind").and_then(|value| value.as_str()) else {
+        return format!("{}: {}", reject.code, reject.message);
+    };
+    let versions = |key: &str| {
+        details
+            .get(key)
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_i64())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    format!(
+        "{}: {} ({kind}, version {:?}, applied {:?}, embedded {:?})",
+        reject.code,
+        reject.message,
+        details.get("version").and_then(|value| value.as_i64()),
+        versions("applied"),
+        versions("embedded"),
+    )
+}
+
+/// [`open_reason`] for a direct store open, whose typed error is not a wire rejection.
+pub(crate) fn store_reason(error: &StoreError) -> String {
+    match error {
+        StoreError::Schema(refusal) => open_reason(&refusal.clone().into_spoke_reject()),
+        StoreError::Sqlx(error) => error.to_string(),
+    }
+}
+
 /// Warms and activates every tenant the daemon is configured to serve, before the surface exists.
 ///
 /// The set is the configured peer set plus whatever tenant directories already exist under the
@@ -529,8 +571,8 @@ async fn activate_tenants(
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => {
                 return Err(DaemonError::Store(format!(
-                    "tenant {tenant}: {}: {}",
-                    reject.code, reject.message
+                    "tenant {tenant}: {}",
+                    open_reason(&reject)
                 )))
             }
         };

@@ -328,10 +328,15 @@ The obligations the host takes, the `ServeFaces` fields and the served-operation
   resolves through the source's retirement chain, so it names the live terminal rather than a
   retired hop.
 - **Immutable migrations.** A published migration file never changes — the lock records its
-  sha256 — and new schema arrives as appended files. A database whose applied set is a prefix of
-  the embedded set reopens, and the appended files are applied; a version the embedded set does not
-  contain (`VersionMissing`), a changed checksum (`VersionMismatch`) or a pending file that reruns
-  over tables already present (`ExecuteMigration`) is refused rather than converted.
+  sha256 — and new schema arrives as appended files. Opening takes the store root's lock and runs
+  one connection's catalog snapshot, WAL setup and migration, so cooperating openers serialize. A
+  database whose applied set is a prefix of the embedded set reopens and takes the appended files;
+  a newer, divergent, unrecognized or unfinished schema is refused by typed name, keeping the main
+  database and any pending `-wal` byte-identical, and is never recreated or converted. A downgrade
+  is not a recovery: a newer store needs a build that embeds every applied version; a changed checksum
+  needs a build whose embedded file has exactly the recorded checksum; a gap is refused by every build
+  that expects the missing version, and — like a dirty state — needs a known-good copy or a repaired
+  build.
 
 What `open` accepts and refuses is [storage compatibility](docs/storage-compatibility.md); the
 version policy behind it is [SemVer](docs/semver.md).

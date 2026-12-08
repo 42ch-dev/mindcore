@@ -479,3 +479,47 @@ async fn the_command_names_unclassifiable_anchors_and_exits_three() {
         );
     }
 }
+
+/// A tenant authority a newer build wrote is refused with the schema kind and version, so an
+/// operator can tell a downgrade from a dirty or divergent history.
+#[tokio::test]
+async fn a_newer_tenant_authority_names_its_schema_kind_and_version() {
+    let fixture = fixture().await;
+    let database = fixture
+        .root
+        .join("tenants")
+        .join(TENANT)
+        .join("authority.sqlite3");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
+        .await
+        .expect("open a raw pool on the tenant authority");
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (9999, 'newer than this build', TRUE, X'00', -1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("record a version this build does not embed");
+    pool.close().await;
+
+    let error = rebuild::rebuild(&fixture.config, TENANT)
+        .await
+        .expect_err("a newer tenant authority is refused");
+    let DaemonError::Store(message) = &error else {
+        panic!("expected a store refusal, got {error:?}");
+    };
+    assert!(
+        message.contains("schema_newer"),
+        "the typed kind is named: {message}"
+    );
+    assert!(
+        message.contains("9999"),
+        "the offending version is named: {message}"
+    );
+    assert!(
+        message.contains("applied") && message.contains("embedded"),
+        "the compared sets are named: {message}"
+    );
+}
