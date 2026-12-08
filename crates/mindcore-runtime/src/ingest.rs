@@ -504,6 +504,8 @@ impl Mind {
     ///
     /// A run with nothing left to do — every chunk settled, terminally failed, held for a human or
     /// rejected, and no retryable work — answers its journal unchanged without binding a provider.
+    /// One that ended without writing its report persists it from the journal, likewise without a
+    /// provider: the report is the only missing part of a terminal run.
     pub async fn resume_ingest(&self, run_id: &str) -> SpokeResult<IngestStatus> {
         let (port, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
@@ -697,8 +699,9 @@ impl Mind {
     ///
     /// Everything a model could answer for is decided before this call writes: the run's manifest
     /// methodology and role/policy descriptors must match the bound providers and the handle must
-    /// carry a journal publisher, so a missing or rebound collaborator refuses without a role call
-    /// or a run-state advance. A run with no work left answers its journal as it stands.
+    /// carry a journal publisher, so a missing or rebound collaborator refuses a run with work left
+    /// without a role call or a run-state advance. A run with no work left answers its journal as
+    /// it stands; one that never wrote its report persists it without binding a collaborator.
     async fn advance(
         &self,
         authority: &TenantDb,
@@ -735,6 +738,21 @@ impl Mind {
         // request had to satisfy are re-checked here before any state advance or model call.
         if let SpokeResult::Reject(reject) = validate_preflight(&manifest) {
             return SpokeResult::Reject(reject);
+        }
+        // Every chunk and proposal is terminal, so the only work left is the report that makes the
+        // run terminal: no collaborator answers for rebuilding it from the journal.
+        if !unfinished(&run.chunks, &proposals) {
+            if let SpokeResult::Reject(reject) =
+                self.persist_report(authority, key, &manifest).await
+            {
+                return SpokeResult::Reject(reject);
+            }
+            return match ingest::status(&authority.pool, space_id, requester, run.run_id.as_str())
+                .await
+            {
+                SpokeResult::Ok(Some(run)) => status_of(run),
+                _ => internal("the executed ingest run is no longer journaled"),
+            };
         }
         let Some(providers) = self.ingest_providers() else {
             return unavailable(format!(
@@ -1293,6 +1311,18 @@ impl Mind {
         }
 
         // The complete report is durable before the run is reported terminal.
+        self.persist_report(authority, key, manifest).await
+    }
+
+    /// Persist the report that accounts for every journaled chunk and proposal, then mark the run
+    /// terminal. No provider is called: the report is read only from what the journal holds.
+    async fn persist_report(
+        &self,
+        authority: &TenantDb,
+        key: RunKey<'_>,
+        manifest: &IngestManifest,
+    ) -> SpokeResult<()> {
+        let pool = &authority.pool;
         let run = match reload_run(pool, key).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),

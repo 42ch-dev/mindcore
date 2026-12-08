@@ -411,7 +411,9 @@ chosen by the `PolicyDescriptor` — and supply them with `with_ingest_providers
 // `providers` is the host's `IngestProviders`; its trait types are re-exported by
 // `mindcore-runtime`. A handle without them refuses a run that still has work before any model
 // call: a fresh start leaves the run it just journaled `declared` and unadvanced, and a resume
-// leaves the run exactly as it was.
+// leaves the run exactly as it was. A fully terminal run that never wrote its report is finalized
+// from its journal without them, and an unsupported methodology is refused before any run row is
+// written.
 let mind = mind.with_ingest_providers(providers);
 ```
 

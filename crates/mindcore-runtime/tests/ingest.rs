@@ -3399,6 +3399,84 @@ async fn a_stale_terminal_report_is_rebuilt_without_replaying_roles() {
 }
 
 #[tokio::test]
+async fn a_terminal_run_without_a_report_finalizes_without_a_provider() {
+    let (extractor, extractor_calls) =
+        scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, reviewer_calls) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.terminal", "one\n"))
+        .await);
+
+    // The pass settles every chunk and proposal but stops before its terminal report write.
+    sqlx::query(
+        "CREATE TRIGGER interrupt_terminal_report BEFORE UPDATE ON ingest_runs \
+         WHEN NEW.state IN ('completed', 'failed', 'partial') \
+         BEGIN SELECT RAISE(ABORT, 'interrupted terminal report'); END",
+    )
+    .execute(&fixture.store.pool())
+    .await
+    .expect("install the terminal fault");
+    let refused = rejected(
+        fixture
+            .handle
+            .start_ingest(&run_request("run-terminal", imported, "Record it."))
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InternalError, "{refused:?}");
+    sqlx::query("DROP TRIGGER interrupt_terminal_report")
+        .execute(&fixture.store.pool())
+        .await
+        .expect("remove the terminal fault");
+    let ended = ok(fixture.handle.ingest_status("run-terminal").await);
+    assert_eq!(ended.state, "extracting", "{ended:?}");
+    assert!(
+        ended.report.is_none(),
+        "the interrupted pass never wrote its report"
+    );
+
+    // Every chunk is terminal, so a handle binding no extractor, reviewer, policy or publisher
+    // finalizes the run from its journal alone.
+    let handle = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    let completed = ok(handle.resume_ingest("run-terminal").await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(
+        completed
+            .report
+            .as_ref()
+            .expect("the rebuilt report")
+            .proposals
+            .len(),
+        1,
+        "the report accounts for the terminal chunk"
+    );
+    assert_eq!(extractor_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reviewer_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_bound_above_the_supported_maximum_is_refused_without_journaling() {
     let fixture = fixture().await;
     let imported = ok(fixture
