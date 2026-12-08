@@ -3,9 +3,10 @@
 `mindcore` follows SemVer 2.0. This document is the single source of truth for
 how version numbers move and what storage compatibility is guaranteed. The
 static rules below and the API diff are machine-checked by
-`tooling/semver/check.mjs`, which runs in CI on every push and pull request and
-again in `release.yml`'s read-only `semver-gate` job, before `bind` creates the
-version's intent tag and the first crate uploads. The dependency-follow rules and the choice
+`tooling/semver/check.mjs`. CI runs its static rules only (`--static`) on every
+push and pull request; the API diff runs in `release.yml`'s read-only
+`semver-gate` job, before `bind` creates the version's intent tag and the first
+crate uploads. The dependency-follow rules and the choice
 between a minor and a patch bump are reviewed with the release PR; the checkers
 do not classify a change for you.
 
@@ -133,7 +134,10 @@ baseline either: a version whose cohort never completed has no `v<version>` tag,
 so nothing diffs against what it did upload — that compatibility is reviewed,
 not enforced. Off a tag commit without
 the flag, violations are reported as non-blocking warnings, so a breaking
-change can land on `main` and be enforced by a release PR's version bump. A
+change can land on `main` and be enforced by a release PR's version bump. CI
+passes `--static` and never runs the diff: it builds rustdoc JSON for the
+current and the baseline tree of every published crate, and its verdict there
+is a warning the release gate would repeat anyway. A
 shallow clone that hides every `v*` tag is an error — fetch the tags and their
 history (`actions/checkout: fetch-depth: 0`) — not a pass. No stable `v*` tag
 — a fresh repository, or one whose history holds only prerelease tags — prints

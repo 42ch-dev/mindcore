@@ -98,15 +98,12 @@ jobs:
         with:
           node-version: 24.18.1
           package-manager-cache: false
-      # The API diff runs against the previous v* tag, so the tool is needed on every
-      # branch once a tag exists — a prebuilt binary, not a from-source install.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
-        with:
-          tool: cargo-semver-checks
+      # Static manifest rules only: the API diff builds rustdoc JSON for the
+      # current and the baseline tree of every published crate, costs minutes
+      # per crate on a cold cache, and is non-blocking off a release tag. It
+      # blocks in `release.yml`'s `semver-gate`, before the tag exists.
       - name: SemVer policy check
-        run: node tooling/semver/check.mjs
-        env:
-          SQLX_OFFLINE: "true"
+        run: node tooling/semver/check.mjs --static
       - name: Migration compatibility check
         run: node tooling/migrations/check.mjs
       - name: Test the release checkers

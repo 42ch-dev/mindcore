@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { after } from 'node:test';
@@ -372,6 +372,52 @@ test('the API diff blocks on a release tag commit without --blocking', () => {
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
     });
     assert.equal(run.status, 1, run.stderr);
+  });
+});
+
+test('--static checks the manifests and never runs the API diff', () => {
+  gitRepo(({ root, git, commit }) => {
+    cleanFixture(root);
+    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
+    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
+    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
+    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+
+    // A baseline tag exists, so the default run would diff; this fake cargo
+    // records every invocation so the test can prove none happened.
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const log = join(root, 'cargo-args.log');
+    writeFileSync(
+      join(bin, 'cargo'),
+      `#!/bin/sh\necho "$@" >> "${log}"\nexit 100\n`,
+      { mode: 0o755 },
+    );
+
+    git('add', '--all');
+    git('commit', '--quiet', '-m', 'release 0.1.0');
+    git('tag', 'v0.1.0');
+    commit('breaking change');
+
+    const run = (...args) =>
+      spawnSync(process.execPath, ['tooling/semver/check.mjs', ...args], {
+        cwd: root,
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+
+    assert.equal(run('--static').status, 0, run('--static').stderr);
+    assert.equal(existsSync(log), false, 'the API diff must not run under --static');
+
+    // A static violation still fails: --static drops the diff, not the rules.
+    crateToml(root, 'mindcore-base', { publish: 'false' });
+    assert.equal(run('--static').status, 1);
+
+    // --blocking exists to make the diff decide the exit status, so pairing it
+    // with --static is refused instead of quietly weakening the release gate.
+    const both = run('--static', '--blocking');
+    assert.equal(both.status, 1);
+    assert.ok(both.stderr.includes('mutually exclusive'), both.stderr);
   });
 });
 
