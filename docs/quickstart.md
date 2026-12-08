@@ -348,10 +348,10 @@ live `recall` grant, and an unsettled intent anywhere in the Mind withholds the 
 
 ## 8. Import sources, produce a Mind and resume an interrupted run
 
-Source import and the run journal need the **authenticated composition**, not the bare handle steps
-1–7 opened: a bare handle answers `NOT_AUTHORIZED` before it interprets the request. The host
-activates its tenant, points the store at that tenant's authority database and opens the Mind
-against the tenant's document store — the order below is the one
+Source import and the run journal need the **authenticated composition** bound to a document store,
+not the bare handle steps 1–7 opened: a bare handle answers `NOT_AUTHORIZED` before it interprets
+the request. This section builds its own second Mind — the names below are `ingest_*` and `import`,
+not the step 2 `mind`, so the earlier bindings stay in scope for step 9. The order is the one
 [`crates/mindcore-consumer-tests/tests/source_ingest.rs`](../crates/mindcore-consumer-tests/tests/source_ingest.rs)
 runs as a test:
 
@@ -370,14 +370,14 @@ let tenant = ok(authorities.for_tenant("acme").await, "tenant");
 let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
 ok(repos.for_tenant("acme").await, "documents");
 ok(activation::activate(&tenant.pool).await, "activate");
-let store = MindStore::open(&authority_database(&tenant))
+let ingest_store = MindStore::open(&authority_database(&tenant))
     .await
     .expect("the tenant authority store");
-// Create the Mind in this store: step 1's `mind.db` id and its grant do not exist here, and the
-// registry read behind the authenticated open runs against this authority store.
-let created = ok(
+// Create the Mind in this store: step 1's id and its grant do not exist here, and the registry
+// read behind the authenticated open runs against this authority store.
+let ingest_created = ok(
     minds::create(
-        &store,
+        &ingest_store,
         &CreateMind {
             mind_id: None,
             display_name: Some("Wren".to_owned()),
@@ -392,15 +392,15 @@ let principal: Principal = serde_json::from_value(serde_json::json!({
     "extensions": {"mindcore": {"tenant": "acme"}},
 }))
 .expect("the host principal");
-let mind = ok(
-    Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await,
+let ingest_mind = ok(
+    Mind::open_authenticated(&ingest_store, principal, ingest_created.id.as_str(), &repos).await,
     "open authenticated",
 );
 ```
 
-That handle replaces the step 2 one for this section; give it a journal publisher the same way if
-it also reviews candidates. The import is create-only: a batch writes new ids, and
-`correction_round` changes the request identity rather than overwriting an occupied id.
+That handle is this section's own; give it a journal publisher the same way if it also reviews
+candidates. The import is create-only: a batch writes new ids, and `correction_round` changes the
+request identity rather than overwriting an occupied id.
 
 ```rust
 use mindcore_runtime::ingest::{
@@ -416,7 +416,7 @@ let import = DocumentImport {
         bytes: "# Notes\n\n- one\n- two\n".to_owned(),
     }],
 };
-let imported = ok(mind.import_documents(&import).await, "import");
+let imported = ok(ingest_mind.import_documents(&import).await, "import");
 ```
 
 Four states need different host action:
@@ -440,14 +440,14 @@ chosen by the `PolicyDescriptor` — and supply them with `with_ingest_providers
 // `providers` is the host's `IngestProviders`; its trait types are re-exported by
 // `mindcore-runtime`. A handle without them refuses a run that still has work before any model
 // call, and leaves the journaled run as it was.
-let mind = mind.with_ingest_providers(providers);
+let ingest_mind = ingest_mind.with_ingest_providers(providers);
 ```
 
 `start_ingest` needs one wholly committed receipt and binds the run to that receipt's complete
 ordered committed outcomes:
 
 ```rust
-let started = ok(mind.start_ingest(&StartIngest {
+let started = ok(ingest_mind.start_ingest(&StartIngest {
     run_id: "run-1".to_owned(),
     import: imported.clone(),
     intent: "Summarize the corpus.".to_owned(),
@@ -488,6 +488,9 @@ settlement reuses its receipt identity, so no Memory is duplicated. Read the rep
 ## 9. Drive the rest of the memory lifecycle
 
 Steps 3–5 compose one write path; the same handle also carries the rest of a subject's lifecycle.
+This section continues on the step 2 `mind` and the step 4 `created` and `record_id`, not on the
+step 8 `ingest_mind`: step 8 opened a different Mind in a different store, so its ids name
+nothing here. Assembled in one scope, the names below are the ones steps 3–5 already bound.
 Each call takes an existing SPOKE request DTO re-exported by `mindcore-runtime`, and the handle
 forces its own id as `space_id`, so a request names only what it is about — a `space_id` naming
 another Mind refuses `InvalidInput` before a transaction opens.
@@ -528,11 +531,13 @@ let dismiss: MemoryCandidatesDismissRequest = serde_json::from_value(serde_json:
 ok(mind.dismiss_candidate(&dismiss).await, "dismiss");
 ```
 
-`list_candidates` answers every candidate the caller may review — both `pending` ones and ones a
-decision already `consumed` — and `get_candidate` reads one by id; add `"status": "pending"` to the
-list request when you want only the work still waiting on a decision. A dismissal consumes the
-candidate at revision 2, and repeating the same key replays the recorded receipt rather than
-consuming twice.
+`list_candidates` answers one page of the candidates the caller may review — both `pending` ones and
+ones a decision already `consumed` — and `get_candidate` reads one by id; add `"status": "pending"`
+to the list request when you want only the work still waiting on a decision. A page holds at most
+the adapter's `max_page_size`; when the response carries a `next_cursor`, pass it back as `cursor`
+with the same selection until it is absent, or you will leave pending work unreviewed. A dismissal
+consumes the candidate at revision 2, and repeating the same key replays the recorded receipt
+rather than consuming twice.
 
 A subject can be fenced and unfenced, and a fence refuses the next write under it:
 
@@ -605,16 +610,21 @@ ok(mind.delete_record(&tombstone).await, "delete");
 ```
 
 Deletion tombstones the row: the content empties, the record leaves a live list, and a read of it
-still answers its tombstone (`include_tombstoned` keeps it in a list). The other calls in the set
-are `create_record`, `get_record` and `promote_record`, which moves a record to a context scope.
+still answers its tombstone. A tombstoned row is only found by a caller the subject's `admin` grant
+and the applicable read coverage both admit, and `include_tombstoned` asks for it in a list; without
+that admin coverage the tombstone is simply absent. The other calls in the set are `create_record`,
+`get_record` and `promote_record`, which moves a record to a context scope.
 
 Sharing is a grant, and it is live: `issue_grant`, `list_grants` and `revoke_grant` take the same
-DTOs; an admin caller sees every grant while any other caller sees only its own; and a revoked
-grant refuses the very next operation on an already-open handle. `freeze` and `unfreeze` are the
-space's own transitions: a freeze refuses the next fresh mutation on every open handle, while the
-adapter's reads and its maintenance allowlist — `unfreeze`, a revocation, a committed replay —
-stay available. The whole journey, across a store reopen and without touching anything beneath
-`mindcore-runtime`, is
+DTOs; an admin caller sees every grant while any other caller sees only its own; and `list_grants`
+answers one page, so pass `next_cursor` back as `cursor` until it is absent. Revocation removes the
+named grant only: the next operation re-reads the caller's live grants and refuses only when no
+remaining grant still covers it, so a caller holding a second covering grant keeps working on the
+open handle. `freeze` and `unfreeze` are the space's own transitions: a freeze refuses the next
+fresh freeze-gated mutation on every open handle, while the adapter's reads, its maintenance
+allowlist — `unfreeze`, a grant revocation, a committed replay — and its already-authorized
+maintenance work stay available. The whole journey, across a store reopen and without touching
+anything beneath `mindcore-runtime`, is
 [`crates/mindcore-consumer-tests/tests/memory_lifecycle.rs`](../crates/mindcore-consumer-tests/tests/memory_lifecycle.rs);
 this step's own snippets, assembled in one scope and run in the order above, are
 [`crates/mindcore-consumer-tests/tests/quickstart_sequence.rs`](../crates/mindcore-consumer-tests/tests/quickstart_sequence.rs).

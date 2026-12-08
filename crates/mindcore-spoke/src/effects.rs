@@ -10,7 +10,7 @@ use mindcore_base::ir::{MemoryCandidateIr, MemoryProfileRow, MemoryRecordIr};
 
 use crate::policy;
 use crate::project;
-use crate::reject::AResult;
+use crate::reject::{AResult, Reject};
 
 fn version() -> WireVersion {
     WireVersion::new(serde_json::Number::from(project::SCHEMA_VERSION))
@@ -192,5 +192,11 @@ pub(crate) fn profile_effect(profile: &MemoryProfileRow) -> AResult<Value> {
 /// The digest a replaced projection's effect names as its predecessor.
 pub(crate) fn projection_digest(path: &str, content: &str) -> AResult<String> {
     let _ = path;
-    policy::digest(&json!({ "content": content }))
+    content_digest(content).map_err(Reject::invalid)
+}
+
+/// The digest one projection's bytes carry: the adapter names it as an effect's `digest`, and a
+/// publisher recomputes it over the bytes already on the medium to confirm the predecessor.
+pub fn content_digest(content: &str) -> Result<String, String> {
+    policy::digest(&json!({ "content": content })).map_err(|reject| reject.message)
 }

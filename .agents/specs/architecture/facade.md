@@ -73,9 +73,11 @@ schema exists. `ensure_subject` answers the subject's id, `created`, its current
 revision — and nothing more — so a repeated ensure resets nothing; the fenced contexts are
 `get_subject`'s answer, not the ensure's. `freeze` and `unfreeze` are the adapter's
 `freeze_space`/`unfreeze_space` transitions, not a facade state machine. Every mutation's admission
-is re-read on its own transaction: a revoked grant, or a freeze, is observed by the next freeze-gated
-fresh mutation on an already-open handle, with no reopen and no cached row status standing in for
-live admission.
+is re-read on its own transaction: a revoked grant, or a freeze, is observed by the next operation
+that grant or that freeze still gates on an already-open handle, with no reopen and no cached row
+status standing in for live admission. Revocation removes only the named grant, so a caller another
+live grant still covers keeps working; a freeze stops fresh freeze-gated mutations but not reads,
+the maintenance allowlist or already-authorized maintenance work.
 
 No operation accepts a collection, an `owner` or a `viewpoint` from the caller. `Capture.subject`
 and `Recall.subject` are the caller's and are never defaulted; `review` reads its subject from the
@@ -347,11 +349,11 @@ host that needs it embeds the adapter or the served surface directly.
 - Every operation reads the caller's live grants on its own transaction before reading or writing:
   the store and workflow operations admit on that transaction, and the source-ingest operations
   admit through the port's `batch_context` grant read, which commits before any row is read.
-- A revoked grant refuses the next operation on an already-open handle, and a freeze refuses the
-  next freeze-gated fresh mutation: the handle caches no admission, and no row status stands in for
-  the adapter's live read. A freeze never refuses a read, and the adapter's maintenance allowlist —
-  `unfreeze`, a grant revocation and the replay of an already-committed key — stays available under
-  it.
+- A revoked grant refuses the next operation it alone covered on an already-open handle — one
+  another live grant still covers proceeds — and a freeze refuses the next freeze-gated fresh
+  mutation: the handle caches no admission, and no row status stands in for the adapter's live read.
+  A freeze never refuses a read, and the adapter's maintenance allowlist — `unfreeze`, a grant
+  revocation and the replay of an already-committed key — stays available under it.
 - Record mutations and candidate dismissal settle through the one fold; a `Ready` answer commits
   its own transaction, so a no-op promotion's receipt is durable before it answers.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
@@ -361,7 +363,13 @@ host that needs it embeds the adapter or the served surface directly.
   Mind's id as the assessment context.
 - `journal_dir` derives its temporary name from a stable hash of the target path, so retries of the
   same target reuse one temporary name and a crashed earlier attempt's leftover is overwritten
-  rather than accumulated.
+  rather than accumulated. A target naming `prior` is compare-and-swap: the current bytes' digest
+  must equal it (or already be the target's own bytes, for a retained retry) before the temporary
+  file is written and renamed, so a recovered intent cannot republish older bytes over a newer
+  projection such as a tombstone. A missing file under a required `prior` is refused too.
+- A tombstone is visible only to a caller the subject's `admin` grant and the applicable read
+  coverage both admit, with `include_tombstoned` naming it in a list; a candidate or grant list
+  answers one page and continues through `next_cursor`.
 - `capture` never journals: a non-Ready stage is a composition defect answered before any state
   changes — nothing has committed, so the retry class holds.
 - A candidate with no row defaults to revision 1; `review_candidate` answers its own `NotFound` for

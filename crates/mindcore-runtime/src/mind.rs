@@ -314,8 +314,13 @@ impl Mind {
     ///
     /// The closure returns `Ok(())` only after every target's exact bytes are durable. It runs
     /// while the handle holds the store's one connection, so it must not touch the store.
-    /// `review` and `dismiss_candidate` without a publisher are refused, and their staging
-    /// rolls back.
+    ///
+    /// The publisher is required by every staged method — `review` and `dismiss_candidate` as much
+    /// as the four record mutations — whenever the call has journal work to publish, fresh or
+    /// recovered; without one such a call is refused and its staging rolls back. A `Ready` answer
+    /// (`capture` always, a no-op `promote_record`) publishes nothing and needs no publisher.
+    /// `journal_dir(root)` is the crate's own publisher; it honours each target's `prior` digest as
+    /// a compare-and-swap, so a recovery cannot republish bytes a newer projection replaced.
     #[must_use]
     pub fn with_journal_publisher(
         mut self,
@@ -478,8 +483,8 @@ impl Mind {
 
     /// Register the caller-named subject in this Mind's space: the adapter's `ensure_subject`
     /// over one immediate-write transaction, with the Mind's id forced as `space_id`. An
-    /// existing subject answers `created: false` and its current status, revision and fenced
-    /// contexts unchanged.
+    /// existing subject answers `created: false` and its current status and revision unchanged;
+    /// its fenced contexts are preserved but not returned — `get_subject` answers those.
     pub async fn ensure_subject(
         &self,
         request: &MemorySubjectsEnsureRequest,
@@ -845,7 +850,8 @@ impl Mind {
 
     /// Revoke one grant: the adapter's `revoke_grant` over one immediate-write transaction,
     /// committed on its `Ready`. The next operation on any open handle re-reads live grants and
-    /// refuses the revoked caller; nothing here caches the grant.
+    /// refuses that grant; nothing here caches it. Revocation removes only the named grant, so an
+    /// operation another live grant still covers keeps working on the same handle.
     pub async fn revoke_grant(
         &self,
         request: &MemoryGrantsRevokeRequest,
@@ -871,8 +877,10 @@ impl Mind {
     }
 
     /// Freeze this Mind: the adapter's `freeze_space` over one immediate-write transaction,
-    /// committed on its `Ready`. Every later mutation on any open handle re-reads the live status
-    /// and refuses `SpaceFrozen`; reads that the adapter does not freeze-gate still answer.
+    /// committed on its `Ready`. Every later fresh freeze-gated mutation on any open handle
+    /// re-reads the live status and refuses `SpaceFrozen`; the adapter's reads, its maintenance
+    /// allowlist (`unfreeze`, a grant revocation, a committed replay) and its already-authorized
+    /// maintenance work keep their semantics.
     pub async fn freeze(
         &self,
         request: &MemorySpacesFreezeRequest,

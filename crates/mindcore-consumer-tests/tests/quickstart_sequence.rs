@@ -79,7 +79,61 @@ async fn the_documented_step_9_sequence_runs_as_assembled() {
         .expect("a record id")
         .to_string();
 
-    // Step 9, first block: capture a pending candidate and dismiss it under its revision.
+    // Step 8's shape: its own second Mind in a second store, under the `ingest_*` names the page
+    // uses. Building it must not disturb the step 2 handle or its bindings, which step 9 resumes.
+    let ingest_store_path = dir.path().join("ingest.db");
+    let (ingest_created, ingest_store) = {
+        let ingest_store = MindStore::open(&ingest_store_path)
+            .await
+            .expect("the step 8 authority store");
+        let ingest_created = ok(minds::create(
+            &ingest_store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("Wren".to_string()),
+                owner: CallerId::new(OWNER),
+            },
+        )
+        .await);
+        (ingest_created, ingest_store)
+    };
+    assert_ne!(
+        ingest_created.id.as_str(),
+        created.id.as_str(),
+        "step 8's Mind is its own; the step 1 id names nothing in its store"
+    );
+    let ingest_mind = ok(Mind::open(
+        &ingest_store,
+        &CallerId::new(OWNER),
+        &mindcore_runtime::MindId::new(ingest_created.id.as_str().to_string()),
+    )
+    .await)
+    .with_journal_publisher(journal_dir(dir.path().join("journal")));
+    // The documented ingest section is create-only: its own subject and record are its own.
+    let ingest_subject: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": ingest_created.id.as_str(),
+        "subject_id": SUBJECT,
+    }))
+    .expect("an ensure request");
+    ok(ingest_mind.ensure_subject(&ingest_subject).await);
+    // Step 1's id is not this store's: the step 2 handle's request naming it refuses.
+    let foreign: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": ingest_created.id.as_str(),
+        "subject_id": SUBJECT,
+    }))
+    .expect("an ensure request");
+    match mind.ensure_subject(&foreign).await {
+        SpokeResult::Reject(reject) => assert_eq!(
+            reject.code,
+            SpokeRejectCode::InvalidInput,
+            "the step 2 handle refuses a space_id naming another Mind: {reject:?}"
+        ),
+        SpokeResult::Ok(_) => panic!("the step 2 handle accepted step 8's Mind id"),
+    }
+    ingest_store.close().await;
+
+    // Step 9, first block: capture a pending candidate and dismiss it under its revision. The
+    // step 2 `mind`, `created` and `record_id` are still the live bindings.
     let other_text = "the lamp was lit at dusk";
     let other = json!({ "text": other_text });
     let other_anchor = json!({
