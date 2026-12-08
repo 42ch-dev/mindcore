@@ -679,11 +679,13 @@ anchored copy; a repeat answers `already_present` from the stored anchor. `write
 same single-put gate an import reaches, for one source: the exact UTF-8 text travels in the
 canonical envelope, and the answer carries `extensions.mindcore.write_receipt`.
 
-```rust
-use mindcore_runtime::ingest::SourceDocument;
+`SourceDocument` is already in scope from step 8's import, so this step reuses that binding and
+writes a document id of its own: create-only `write_document(None)` refuses an occupied id, and
+`spec.notes` is step 8's.
 
+```rust
 let document = SourceDocument {
-    entry_id: "spec.notes".to_owned(),
+    entry_id: "spec.knowledge-note".to_owned(),
     bytes: "Silver birch bark under snow\n".to_owned(),
 };
 let written = ok(
@@ -729,9 +731,9 @@ loop {
 }
 ```
 
-The whole journey — 513 ordinary rows written through `knowledge_put`, so 515 live rows with the
-carrier and the adopted copy, then the document, the search, the exact-once walk, the cursor refusals
-and a cold reopen — is
+The whole journey — the document, 513 ordinary rows written through `knowledge_put` (so 515 live
+rows with the carrier and the adopted copy), the search, the exact-once walk, the cursor refusals and
+a cold reopen — is
 [`crates/mindcore-consumer-tests/tests/knowledge_journey.rs`](../crates/mindcore-consumer-tests/tests/knowledge_journey.rs).
 
 ## Run the full story

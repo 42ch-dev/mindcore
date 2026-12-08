@@ -1,4 +1,4 @@
-//! The guided `docs/quickstart.md` step 9 and step 10 snippets, assembled in one scope and
+//! The guided `docs/quickstart.md` step 8, step 9 and step 10 snippets, assembled in one scope and
 //! executed in order.
 //!
 //! A tutorial's snippets are read as one program: the same `mind`, `created` and `record_id`
@@ -610,10 +610,10 @@ fn knowledge_row(entry_id: &str) -> KnowledgeEntry {
     .expect("a valid knowledge row")
 }
 
-/// The documented step 10 snippets in one scope and in order: the route on the handle, the host's
-/// shared source row, the adoption, the document write, the admitted search and the keyset walk.
-/// The step 1–2 composition is rebuilt here because the step 9 test's bare store cannot adopt or
-/// write a document.
+/// The documented step 8 then step 10 snippets in one scope and in order: step 8's import, the
+/// route on the same handle, the host's shared source row, the adoption, the document write, the
+/// admitted search and the keyset walk. The step 1–2 composition is rebuilt here because the step 9
+/// test's bare store cannot adopt or write a document.
 #[tokio::test]
 async fn the_documented_step_10_sequence_runs_as_assembled() {
     let dir = TempDir::new().expect("temporary root");
@@ -641,13 +641,27 @@ async fn the_documented_step_10_sequence_runs_as_assembled() {
     }))
     .expect("the host principal");
 
-    // Step 10, route block: the host binds the shared source on the handle.
+    // Steps 1–2's handle, with step 8's journal publisher bound before any run.
     let mind = ok(Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await)
-        .with_journal_publisher(journal_dir(dir.path().join("journal")))
-        .with_adoption_route(AdoptionRoute {
-            scope_id: "spc_shared".to_owned(),
-            source: KnowledgeScope::new("shared"),
-        });
+        .with_journal_publisher(journal_dir(dir.path().join("journal")));
+
+    // Step 8 on this same handle: its create-only import occupies `spec.notes`.
+    let import = DocumentImport {
+        batch_id: "source-1".to_owned(),
+        correction_round: 0,
+        documents: vec![SourceDocument {
+            entry_id: "spec.notes".to_owned(),
+            bytes: "# Notes\n\n- one\n- two\n".to_owned(),
+        }],
+    };
+    let imported = ok(mind.import_documents(&import).await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+
+    // Step 10, route block: the host binds the shared source on the same handle.
+    let mind = mind.with_adoption_route(AdoptionRoute {
+        scope_id: "spc_shared".to_owned(),
+        source: KnowledgeScope::new("shared"),
+    });
 
     // Step 10, setup block: the shared row is the host's, written on the source collection.
     let shared: KnowledgeEntry = serde_json::from_value(json!({
@@ -687,19 +701,24 @@ async fn the_documented_step_10_sequence_runs_as_assembled() {
         "spc_shared"
     );
 
-    // Step 10, document block: one document through the same gate an import reaches.
+    // Step 10, document block: a distinct id, since step 8's `spec.notes` is occupied.
     let document = SourceDocument {
-        entry_id: "spec.notes".to_owned(),
+        entry_id: "spec.knowledge-note".to_owned(),
         bytes: "Silver birch bark under snow\n".to_owned(),
     };
     let written = value_of!(&ok(mind.write_document(&document, None, "req-1").await));
-    assert_eq!(written["entry_id"], "spec.notes");
+    assert_eq!(written["entry_id"], "spec.knowledge-note");
+    assert_eq!(
+        ok(mind.read_document("spec.notes", 1).await).bytes,
+        "# Notes\n\n- one\n- two\n",
+        "step 8's document keeps its bytes"
+    );
 
     // Step 10, search block: the admitted search ranks the document the handle wrote.
     assert!(
         ok(mind.search("birch", 10).await)
             .iter()
-            .any(|hit| hit.handle.document.entry_id == "spec.notes"),
+            .any(|hit| hit.handle.document.entry_id == "spec.knowledge-note"),
         "the documented search reaches the document"
     );
 
