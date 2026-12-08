@@ -3,9 +3,12 @@
 //! One external host runs the owner-named journey in order and reopens the whole composition
 //! between production and consumption: the registry, a subject, a source corpus with two mock
 //! reasoners, the persisted report and its resume, the candidate/subject/record/grant/freeze
-//! lifecycle, adoption, document writes, admitted search, 513+ entry pagination, `recall_context`,
-//! `absorb` (settle, pending, replay and revalidation), `deliberate`, and the existing
-//! capture/review/recall/cognition_read/knowledge get/put/list surface.
+//! lifecycle, adoption, document writes, admitted search, knowledge get/put/list, `recall_context`,
+//! `absorb` (settle, pending, replay and revalidation), `deliberate`, 513+ entry pagination, then
+//! the existing capture/review/recall/cognition_read surface.
+//!
+//! The workflow calls run before the 513-row phase: `recall_context` reads knowledge through the
+//! bounded 512-row list, so composing it past that bound stays deferred (`I-000314`).
 //!
 //! The crate links `mindcore-runtime` and nothing beneath it: every request, answer, provider and
 //! result type below is re-exported there, the reasoners and embedder are ordinary trait
