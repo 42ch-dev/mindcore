@@ -221,35 +221,55 @@ pub(crate) fn worker_failure() -> StoreError {
     StoreError::Sqlx(sqlx::Error::Configuration(WORKER_FAILURE.into()))
 }
 
-/// The worker's side of the caller's answer: a one-shot delivery whose failure hands the value back.
+/// The worker's side of the caller's answer: a queued value plus the ownership ack it waits for.
 ///
-/// Delivery is the worker's last chance to learn that the caller is gone. A caller that dropped its
-/// future is not a reason to abandon what the worker just built: the pool must be closed and its
-/// connections awaited, and an uncommitted claim must be allowed to drop, before the worker releases
-/// the store root's lock.
+/// A successful `oneshot::send` only queues the value; the caller may be dropped before it ever
+/// takes it. Ownership therefore stays with the worker until the caller confirms it owns what it
+/// received — after the cache publication (tenant) or the handle's construction (direct). Until
+/// then the worker keeps its pool handle, the uncommitted claim and the store root's lock, and a
+/// caller that goes away without acknowledging is answered by closing the pool and waiting for its
+/// connections before the claim drops and the lock is released.
 pub(crate) struct Answer<T, E> {
-    sender: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<T, E>>>>,
+    ready: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<T, E>>>>,
+    ack: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+/// One queued delivery whose ownership ack is still outstanding.
+pub(crate) struct Handover {
+    ack: Option<tokio::sync::oneshot::Receiver<()>>,
+    queued: bool,
+}
+
+impl Handover {
+    /// Whether the caller's answer channel accepted the value.
+    pub(crate) fn queued(&self) -> bool {
+        self.queued
+    }
+
+    /// Waits for the caller to confirm it owns the value; `false` when it went away first.
+    pub(crate) fn wait(self) -> bool {
+        match self.ack {
+            Some(ack) => futures_executor::block_on(ack).is_ok(),
+            None => false,
+        }
+    }
 }
 
 impl<T, E> Answer<T, E> {
-    /// Delivers the served value. `Err(value)` means the caller is gone and the worker still owns
-    /// what it was about to hand over.
-    pub(crate) fn deliver(&self, value: T) -> Result<(), T> {
-        let sender = self.sender.lock().expect("answer lock").take();
-        match sender {
-            Some(sender) => match sender.send(Ok(value)) {
-                Ok(()) => Ok(()),
-                Err(Ok(value)) => Err(value),
-                Err(Err(_)) => unreachable!("the worker delivers a pool, not a failure"),
-            },
-            // Nothing was waiting: the worker keeps the value and settles it itself.
-            None => Err(value),
-        }
+    /// Queues the served value; ownership stays with the worker until [`Handover::wait`] answers.
+    pub(crate) fn handover(&self, value: T) -> Handover {
+        let ack = self.ack.lock().expect("ack lock").take();
+        let sender = self.ready.lock().expect("answer lock").take();
+        let queued = match sender {
+            Some(sender) => matches!(sender.send(Ok(value)), Ok(())),
+            None => false,
+        };
+        Handover { ack, queued }
     }
 
     /// Answers a failure; a caller that already took a value, or is gone, needs nothing.
     fn fail(&self, error: E) {
-        let sender = self.sender.lock().expect("answer lock").take();
+        let sender = self.ready.lock().expect("answer lock").take();
         if let Some(sender) = sender {
             let _ = sender.send(Err(error));
         }
@@ -257,11 +277,39 @@ impl<T, E> Answer<T, E> {
 
     /// An answer whose caller is already gone, for the cancellation tests.
     #[cfg(test)]
-    pub(crate) fn forgotten() -> Self {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        drop(receiver);
+    pub(crate) fn unclaimed() -> Self {
+        let (ready, ready_rx) = tokio::sync::oneshot::channel();
+        drop(ready_rx);
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        drop(ack_tx);
         Self {
-            sender: std::sync::Mutex::new(Some(sender)),
+            ready: std::sync::Mutex::new(Some(ready)),
+            ack: std::sync::Mutex::new(Some(ack_rx)),
+        }
+    }
+}
+
+/// The caller's side: the served value and the acknowledgement the worker is waiting for.
+pub(crate) struct Served<T> {
+    value: T,
+    ack: Ack,
+}
+
+impl<T> Served<T> {
+    /// Splits the value from its acknowledgement, so the caller can publish first and ack second.
+    pub(crate) fn into_parts(self) -> (T, Ack) {
+        (self.value, self.ack)
+    }
+}
+
+/// The worker is waiting on this: sending it transfers ownership, dropping it says nobody came.
+pub(crate) struct Ack(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+
+impl Ack {
+    /// The caller owns the served value; the worker may release the store root.
+    pub(crate) fn acknowledge(self) {
+        if let Some(sender) = self.0.lock().expect("ack lock").take() {
+            let _ = sender.send(());
         }
     }
 }
@@ -272,21 +320,23 @@ impl<T, E> Answer<T, E> {
 /// classification, WAL, the migrator and the served pool — so no async entry ever blocks on any of
 /// them. That is what keeps a single-threaded executor alive: a second open waiting for the same
 /// lock off the executor cannot stop the lock holder from being polled to release it. Dropping the
-/// caller's future does not cancel the worker: `work` answers through [`Answer`], and a delivery
-/// that fails is the worker's signal to settle what it built — close the pool and wait for its
-/// connections, drop an uncommitted claim — before it releases the lock and exits. A panic is
-/// answered as `failed()`, never as its payload.
+/// caller's future does not cancel the worker: `work` hands the value over through [`Answer`] and
+/// waits for the caller's [`Ack`], so the value is not dropped implicitly when the caller is gone.
+/// A handover the caller never takes is settled by the worker before it releases the lock. A panic
+/// is answered as `failed()`, never as its payload.
 pub(crate) async fn startup_worker<T, E>(
     work: impl FnOnce(&Answer<T, E>) -> Result<(), E> + Send + 'static,
     failed: fn() -> E,
-) -> Result<T, E>
+) -> Result<Served<T>, E>
 where
     T: Send + 'static,
     E: Send + 'static,
 {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
     let answer = Answer {
-        sender: std::sync::Mutex::new(Some(sender)),
+        ready: std::sync::Mutex::new(Some(ready_tx)),
+        ack: std::sync::Mutex::new(Some(ack_rx)),
     };
     // The served pool spawns a maintenance task while it is created, and the worker is a plain
     // thread: enter the caller's runtime context when it has one.
@@ -307,7 +357,11 @@ where
         // The worker never ran, so nothing was opened, claimed or locked.
         return Err(failed());
     }
-    receiver.await.unwrap_or_else(|_| Err(failed()))
+    let value = ready_rx.await.unwrap_or_else(|_| Err(failed()))?;
+    Ok(Served {
+        value,
+        ack: Ack(std::sync::Mutex::new(Some(ack_tx))),
+    })
 }
 
 /// Opens the database at `path` for serving, serialized with every other cooperating opener.
@@ -475,24 +529,30 @@ impl MindStore {
         // `&mut SqliteConnection`, no lock wait and no SQLite work is part of it, so it stays `Send`
         // and an open that must wait for the store root's lock never blocks the executor.
         let owned = path.to_path_buf();
-        let pool = startup_worker(
+        let served = startup_worker(
             move |answer| {
                 let (pool, lock) = futures_executor::block_on(initialize(&owned))?;
-                if let Err(pool) = answer.deliver(pool) {
-                    // The caller is gone: close the pool it will never receive, wait for its
+                let handover = answer.handover(pool.clone());
+                if !(handover.queued() && handover.wait()) {
+                    // The caller took nothing: close the pool it will never own, wait for its
                     // connections, and only then release the store root's lock.
                     futures_executor::block_on(pool.close());
                 }
+                drop(pool);
                 drop(lock);
                 Ok(())
             },
             worker_failure,
         )
         .await?;
-        Ok(Self {
+        let (pool, ack) = served.into_parts();
+        let store = Self {
             pool,
             seam: Arc::new(SnapshotSeam::default()),
-        })
+        };
+        // The store exists: its owner now holds the pool, so the worker may release the root.
+        ack.acknowledge();
+        Ok(store)
     }
 
     pub async fn close(self) {

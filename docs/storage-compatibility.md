@@ -57,13 +57,21 @@ main file and `-wal` bytes are unchanged; a `-shm` is rebuildable coordination s
 The lock artifact stays beside the database after success, refusal and crash. A new, missing or empty
 file is not a refusal: it gets the migration table, the whole embedded set applies, and it is served.
 
-A migration that fails while opening leaves no handle and does not record itself: the *failing
-file's* statements roll back together with its `_sqlx_migrations` row, because SQLx's SQLite migrator
-commits each file as one unit. Files that already committed earlier in the same upgrade stay
-applied, so the store is left at a valid earlier prefix, not at its pre-open set. Reopening retries
-the remaining files, which is why a failure caused by the environment — a full disk, a lock, a
-collision the operator removes — can succeed once the cause is gone, and why the same persistent
-failure refuses again instead of serving a partially upgraded schema.
+A migration that fails while opening leaves no handle and does not record itself. For a normal file
+the *failing file's* statements roll back together with its `_sqlx_migrations` row, because SQLx's
+SQLite migrator commits each file as one unit. Files that already committed earlier in the same
+upgrade stay applied, so the store is left at a valid earlier prefix, not at its pre-open set.
+Reopening retries the remaining files, which is why a failure caused by the environment — a full
+disk, a lock, a collision the operator removes — can succeed once the cause is gone, and why the same
+persistent failure refuses again instead of serving a partially upgraded schema.
+
+One file opts out of that per-file unit: `0020_cognition_append_prior_shape.sql` declares
+`-- no-transaction`, because it must run `PRAGMA foreign_keys = OFF` outside a transaction and
+therefore brackets its own `BEGIN … COMMIT`. The migrator cannot wrap it, so only that bracket rolls
+back: a failure after its commit but before its `_sqlx_migrations` row is written leaves the schema
+applied with no row, and the next `open` reruns the file over tables that already exist — an
+execution failure, not a clean earlier prefix. Keep such a store and treat it like a refused one: a
+known-good copy or a build repaired for that history.
 
 A recorded unfinished migration is a different state: an applied `_sqlx_migrations` row with
 `success = false` refuses as `DirtySchema` on every build that checks the same row, including the
