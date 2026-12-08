@@ -317,6 +317,12 @@ cannot replace an occupied `entry_id`. `correction_round` changes the request id
 version fence — the store refuses the create and leaves the existing version alone. Changing a
 source therefore means a new id; replaying one means the original identity and bytes.
 
+A source id is refused before any envelope exists when it does not carry the reserved `spec.`
+prefix with a nonempty suffix, exceeds 200 bytes, or contains whitespace, a control character, or
+a `---` / `~~~` delimiter. The gate's own label rule is unchanged and still answers
+`DOCUMENT_LABEL_INVALID`; the envelope domain is checked first, so a stored document is never
+written for an id its envelope cannot round-trip.
+
 `read_document` re-admits the caller through the scoped history face, then verifies the envelope
 header, its canonical decimal `length`, the base64 payload and UTF-8; any other stored form answers
 `InvalidInput`. Both operations refuse a handle without the authenticated composition with the fixed
@@ -349,8 +355,14 @@ transaction, which closes the read-to-insert window. The chunk rows of a new run
 multi-row inserts inside that same transaction, so a line-dense corpus costs a statement per batch,
 not per chunk, and the run stays all-or-none. The manifest is immutable: the same run id with the
 same manifest answers the journaled run, a different manifest answers `IDEMPOTENCY_CONFLICT` without
-rewriting anything, and a duplicate pinned `(entry_id, version)` or an empty source list refuses
-before any row is written.
+rewriting anything, and a duplicate pinned `(entry_id, version)`, one document pinned at two
+versions, or an empty source list refuses before any row is written. The manifest records the
+methodology, its `prompt_version` generation, the chunk scheme, both role descriptors, the
+settlement policy, the concurrency bound and the exact pinned sources; `prompt_version` defaults to
+generation 1 and generation 1 is never serialised, so a manifest written before the field existed
+keeps its exact bytes and digest. The persisted report states the manifest's methodology, prompt and
+chunk descriptor rather than the values the running build carries, so a rebuilt report reports the
+provenance the run was actually produced under.
 
 `resume_ingest` re-reads the receipt its manifest names instead of inferring success from the run
 state, so a deleted or non-committed receipt, or a receipt whose committed list no longer matches the
