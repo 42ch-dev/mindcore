@@ -332,7 +332,9 @@ The obligations the host takes, the `ServeFaces` fields and the served-operation
   one connection's catalog snapshot, WAL setup and migration, so cooperating openers serialize. A
   database whose applied set is a prefix of the embedded set reopens and takes the appended files;
   a newer, divergent, unrecognized or unfinished schema is refused by typed name, keeping the main
-  database and any pending `-wal` byte-identical, and is never recreated or converted.
+  database and any pending `-wal` byte-identical, and is never recreated or converted. A downgrade
+  is not a recovery: a newer store needs a build that embeds its versions, a changed checksum needs a
+  build whose bytes match, and a gap or a dirty state needs a known-good copy or a repaired build.
 
 What `open` accepts and refuses is [storage compatibility](docs/storage-compatibility.md); the
 version policy behind it is [SemVer](docs/semver.md).

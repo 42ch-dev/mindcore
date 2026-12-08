@@ -89,7 +89,8 @@ A schema refusal is never recovered in place, and recreating the database is nev
 | Refusal | What the store is | Recovery |
 | --- | --- | --- |
 | `NewerSchema` | an older build meeting a store a newer one wrote | keep it; open it with a build that embeds the applied versions |
-| `DivergentSchema` | applied history this build cannot reconcile: a changed historical checksum, or a gap (a recorded version missing before a later applied version) | keep it; the refusal names the version at fault. A changed checksum opens only under the build whose exact bytes were applied; a gap is refused by every build that expects the missing row, including the one that recorded the later version, so recover it from a known-good copy or a build repaired for that history |
+| `DivergentSchema`, changed checksum | an applied version whose embedded SQL changed | keep it; the refusal names the version. Only a build embedding exactly those applied bytes can open it, so a matching producer may — an older or newer build cannot |
+| `DivergentSchema`, gap | a recorded version missing before a later applied version | keep it; the refusal names the first missing version. No build that expects that version opens the store, the one that recorded the later version included; recover from a known-good copy or a build repaired for that history |
 | `UnrecognizedSchema` | user tables and no migration table — not a file this product wrote | keep it; only a build that knows that schema can open it |
 | `DirtySchema` | a recorded unfinished migration | keep it; recover from a known-good copy or a diagnosed repair |
 
@@ -97,9 +98,10 @@ To keep a refused store — or to copy any store — preserve the database toget
 `-shm`, when present) sidecars. A WAL database's committed state can live in `-wal`, so copying only
 the main file can miss committed rows.
 
-A downgrade is not a recovery: only `NewerSchema` resolves by opening the store under a build that
-embeds the applied versions. A divergent history — a changed checksum or a gap — and a recorded dirty
-state are refused by the build that produced them too, so returning to it opens nothing.
+A downgrade is not a recovery. `NewerSchema` is the only refusal a different build resolves by opening
+the store, and only when that build embeds the applied versions. A changed checksum opens only under
+the build whose bytes match the applied one — not necessarily the newest, and not necessarily an
+older one either. A gap and a recorded dirty state open under no build that checks the same history.
 
 A busy, locked, unreadable or permission-denied database is retried after the cause is fixed; it is
 not a migration mismatch.

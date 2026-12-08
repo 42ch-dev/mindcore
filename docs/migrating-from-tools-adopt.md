@@ -95,8 +95,9 @@ refuses.
 `MindStore::open` takes the store root's open lock, classifies `_sqlx_migrations` on one connection
 and migrates forward from a known prefix. A database it cannot serve is refused by typed name —
 `schema_newer`, `schema_divergent`, `schema_unrecognized` or `schema_dirty` — and keeps its bytes,
-including a pending `-wal`. Keep a refused store (or a copy, with its sidecars): a newer store opens
-under a build that embeds its versions, while a divergent (changed checksum or gap) or dirty store
-needs a known-good copy or a diagnosed repair — returning to the build that produced it does not
-open it. Recreating it is never a recovery step. [Storage compatibility](storage-compatibility.md)
-is the full contract, including recovery per refusal kind.
+including a pending `-wal`. Keep a refused store (or a copy, with its sidecars). A newer store opens
+under a build that embeds its versions; a changed checksum opens only under a build whose bytes match
+the applied one; a gap opens under no build that expects the missing version, the producer included;
+a dirty store needs a known-good copy or a diagnosed repair. Recreating it is never a recovery step,
+and a downgrade is not one either. [Storage compatibility](storage-compatibility.md) is the full
+contract, including recovery per refusal kind.

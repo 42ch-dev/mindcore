@@ -221,17 +221,63 @@ pub(crate) fn worker_failure() -> StoreError {
     StoreError::Sqlx(sqlx::Error::Configuration(WORKER_FAILURE.into()))
 }
 
+/// The worker's side of the caller's answer: a one-shot delivery whose failure hands the value back.
+///
+/// Delivery is the worker's last chance to learn that the caller is gone. A caller that dropped its
+/// future is not a reason to abandon what the worker just built: the pool must be closed and its
+/// connections awaited, and an uncommitted claim must be allowed to drop, before the worker releases
+/// the store root's lock.
+pub(crate) struct Answer<T, E> {
+    sender: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<T, E>>>>,
+}
+
+impl<T, E> Answer<T, E> {
+    /// Delivers the served value. `Err(value)` means the caller is gone and the worker still owns
+    /// what it was about to hand over.
+    pub(crate) fn deliver(&self, value: T) -> Result<(), T> {
+        let sender = self.sender.lock().expect("answer lock").take();
+        match sender {
+            Some(sender) => match sender.send(Ok(value)) {
+                Ok(()) => Ok(()),
+                Err(Ok(value)) => Err(value),
+                Err(Err(_)) => unreachable!("the worker delivers a pool, not a failure"),
+            },
+            // Nothing was waiting: the worker keeps the value and settles it itself.
+            None => Err(value),
+        }
+    }
+
+    /// Answers a failure; a caller that already took a value, or is gone, needs nothing.
+    fn fail(&self, error: E) {
+        let sender = self.sender.lock().expect("answer lock").take();
+        if let Some(sender) = sender {
+            let _ = sender.send(Err(error));
+        }
+    }
+
+    /// An answer whose caller is already gone, for the cancellation tests.
+    #[cfg(test)]
+    pub(crate) fn forgotten() -> Self {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        drop(receiver);
+        Self {
+            sender: std::sync::Mutex::new(Some(sender)),
+        }
+    }
+}
+
 /// Runs one open to completion on a startup worker of its own and answers its result here.
 ///
 /// The worker owns the whole window — the store root's lock, a tenant's leaf and claim,
 /// classification, WAL, the migrator and the served pool — so no async entry ever blocks on any of
 /// them. That is what keeps a single-threaded executor alive: a second open waiting for the same
 /// lock off the executor cannot stop the lock holder from being polled to release it. Dropping the
-/// caller's future does not cancel the worker: it still finishes its commit or rollback, closes its
-/// connections, releases its claim and the lock, and only then exits. A panic is answered as
-/// `failed()`, never as its payload.
+/// caller's future does not cancel the worker: `work` answers through [`Answer`], and a delivery
+/// that fails is the worker's signal to settle what it built — close the pool and wait for its
+/// connections, drop an uncommitted claim — before it releases the lock and exits. A panic is
+/// answered as `failed()`, never as its payload.
 pub(crate) async fn startup_worker<T, E>(
-    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+    work: impl FnOnce(&Answer<T, E>) -> Result<(), E> + Send + 'static,
     failed: fn() -> E,
 ) -> Result<T, E>
 where
@@ -239,6 +285,9 @@ where
     E: Send + 'static,
 {
     let (sender, receiver) = tokio::sync::oneshot::channel();
+    let answer = Answer {
+        sender: std::sync::Mutex::new(Some(sender)),
+    };
     // The served pool spawns a maintenance task while it is created, and the worker is a plain
     // thread: enter the caller's runtime context when it has one.
     let context = tokio::runtime::Handle::try_current().ok();
@@ -246,13 +295,13 @@ where
         .name("mindcore-open".to_string())
         .spawn(move || {
             let _context = context.as_ref().map(|handle| handle.enter());
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-            let answer = match answer {
-                Ok(answer) => answer,
-                Err(_) => Err(failed()),
-            };
-            // A caller that dropped its future answers nothing; the window above still finished.
-            let _ = sender.send(answer);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&answer)));
+            match outcome {
+                // The worker answered through `answer` itself.
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => answer.fail(error),
+                Err(_) => answer.fail(failed()),
+            }
         });
     if started.is_err() {
         // The worker never ran, so nothing was opened, claimed or locked.
@@ -264,22 +313,28 @@ where
 /// Opens the database at `path` for serving, serialized with every other cooperating opener.
 ///
 /// The store root's open lock is taken before a connection exists and held until the returned pool
-/// is established. One read-write connection runs the whole window — classification, WAL when the
-/// file is accepted, and the migrator — so the migrator runs on the connection that classified the
-/// file. A refusal closes that connection with no-checkpoint-on-close still enabled and releases the
-/// lock only afterwards: committed frames pending in a `-wal` stay there, and the main database is
-/// not rewritten.
-pub(crate) async fn initialize(path: &Path) -> Result<SqlitePool, StoreError> {
+/// is delivered or closed. One read-write connection runs the whole window — classification, WAL
+/// when the file is accepted, and the migrator — so the migrator runs on the connection that
+/// classified the file. A refusal closes that connection with no-checkpoint-on-close still enabled
+/// and releases the lock only afterwards: committed frames pending in a `-wal` stay there, and the
+/// main database is not rewritten.
+///
+/// The answer carries the still-held lock, so the caller's worker releases it only after the pool it
+/// established is delivered or closed and torn down.
+pub(crate) async fn initialize(path: &Path) -> Result<(SqlitePool, OpenLock), StoreError> {
     let lock = OpenLock::acquire(path).map_err(|error| StoreError::Sqlx(sqlx::Error::Io(error)))?;
     initialize_locked(path, lock).await
 }
 
 /// [`initialize`] for a caller that already holds the root's lock, so it can serialize the steps
 /// that precede the connection — for a tenant, creating and claiming the authority leaf.
+///
+/// The lock comes back with the pool: the caller releases it only after the pool is delivered or
+/// closed and torn down.
 pub(crate) async fn initialize_locked(
     path: &Path,
     lock: OpenLock,
-) -> Result<SqlitePool, StoreError> {
+) -> Result<(SqlitePool, OpenLock), StoreError> {
     let mut connection = initialization_connection(path).await?;
     if let Err(error) = run_initialization(&mut connection).await {
         // The refusal is the answer; teardown of an unusable connection must not replace it.
@@ -291,8 +346,7 @@ pub(crate) async fn initialize_locked(
         .max_connections(1)
         .connect_with(base_options(path))
         .await?;
-    drop(lock);
-    Ok(pool)
+    Ok((pool, lock))
 }
 
 /// The one connection the initialization window uses: the authority options plus no checkpointing
@@ -422,7 +476,16 @@ impl MindStore {
         // and an open that must wait for the store root's lock never blocks the executor.
         let owned = path.to_path_buf();
         let pool = startup_worker(
-            move || futures_executor::block_on(initialize(&owned)),
+            move |answer| {
+                let (pool, lock) = futures_executor::block_on(initialize(&owned))?;
+                if let Err(pool) = answer.deliver(pool) {
+                    // The caller is gone: close the pool it will never receive, wait for its
+                    // connections, and only then release the store root's lock.
+                    futures_executor::block_on(pool.close());
+                }
+                drop(lock);
+                Ok(())
+            },
             worker_failure,
         )
         .await?;
