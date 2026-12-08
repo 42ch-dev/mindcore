@@ -294,7 +294,7 @@ impl Mind {
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
         }
-        let items = match document_items(import) {
+        let mut items = match document_items(import, EnvelopeFormat::Current) {
             SpokeResult::Ok(items) => items,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -303,6 +303,36 @@ impl Mind {
             family: Family::Documents,
             correction_round: import.correction_round,
         };
+        // A declaration recorded before this build wrote version 2 binds the version 1 envelope, and
+        // its digest covers those bytes. When the identity is already bound and the current
+        // encoding does not reproduce its digest, re-encode the same sources in the legacy envelope
+        // and replay only if that encoding is exactly the recorded digest: unchanged bytes then
+        // reach the retained receipt, while changed bytes still conflict instead of redefining the
+        // identity.
+        let recorded = match split.recorded_request_digest(&scope, &identity).await {
+            SpokeResult::Ok(recorded) => recorded,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let Some(recorded) = recorded {
+            let current = match batch::documents_request_digest(&scope, &identity, &items, None) {
+                SpokeResult::Ok(digest) => digest,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            if current != recorded {
+                let legacy = match document_items(import, EnvelopeFormat::Legacy) {
+                    SpokeResult::Ok(items) => items,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                let legacy_digest =
+                    match batch::documents_request_digest(&scope, &identity, &legacy, None) {
+                        SpokeResult::Ok(digest) => digest,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
+                if legacy_digest == recorded {
+                    items = legacy;
+                }
+            }
+        }
         // The batch binds the request digest itself, so the payload the gate hashed once is the
         // digest the result names. Nothing re-encodes the document items here.
         let (receipt, request_digest) = match batch::documents_with_request_digest(
@@ -2541,6 +2571,26 @@ const ENVELOPE_ENCODING: &str = " encoding=base64 length=";
 /// The envelope version this build writes. Version 2 adds the searchable prose section; version 1
 /// wrote the base64 fence and nothing else, and both still read back.
 const ENVELOPE_VERSION: &str = "2";
+/// The envelope version an earlier build wrote. A declaration recorded then replays in it.
+const ENVELOPE_VERSION_V1: &str = "1";
+
+/// Which envelope encoding a document item carries. New writes use [`EnvelopeFormat::Current`]; a
+/// retained batch declaration keeps the [`EnvelopeFormat::Legacy`] form it was bound in, so the
+/// same sources replay to the same request digest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvelopeFormat {
+    Current,
+    Legacy,
+}
+
+impl EnvelopeFormat {
+    fn version(self) -> &'static str {
+        match self {
+            EnvelopeFormat::Current => ENVELOPE_VERSION,
+            EnvelopeFormat::Legacy => ENVELOPE_VERSION_V1,
+        }
+    }
+}
 
 /// The one section the envelope offers to search. Its id is fixed, so a document has at most one.
 const ENVELOPE_SECTION: &str = "## source text {#source kind=text}";
@@ -2555,26 +2605,34 @@ const ENVELOPE_SECTION: &str = "## source text {#source kind=text}";
 /// section is a lossy projection for ranking and is never reversed. The envelope is
 /// deterministic — the same id and bytes always yield the same document — so a batch replay
 /// answers the same request digest.
-fn source_envelope(entry_id: &str, bytes: &[u8]) -> String {
-    format!(
+///
+/// `version` is explicit: version 1 wrote the base64 fence alone and version 2 appends the
+/// searchable prose section, so a retained declaration replays in the version it was written in
+/// and the same sources keep the same request digest.
+fn source_envelope_versioned(version: &str, entry_id: &str, bytes: &[u8]) -> String {
+    let base = format!(
         "---\ncanonical_path: docs/{entry_id}\nsummary: {ENVELOPE_SUMMARY}\nkind: source\n---\n\n\
          # Source document\n\n\
-         {ENVELOPE_FENCE}{ENVELOPE_VERSION}{ENVELOPE_ENCODING}{}\n{}\n~~~\n\n\
-         {ENVELOPE_SECTION}\n\n{}",
+         {ENVELOPE_FENCE}{version}{ENVELOPE_ENCODING}{}\n{}\n~~~\n",
         bytes.len(),
         BASE64.encode(bytes),
-        envelope_prose(bytes),
-    )
+    );
+    if version == ENVELOPE_VERSION_V1 {
+        return base;
+    }
+    format!("{base}\n{ENVELOPE_SECTION}\n\n{}", envelope_prose(bytes))
 }
 
 /// The source's text as one deterministic, lossy canonical section body: the projection search
 /// ranks, never the bytes a reader restores.
 ///
-/// Line breaks are normalised (`\r\n` and a lone `\r` both end a line), a trailing space or tab
-/// is dropped, `<` is escaped so no stored text is inline HTML, and a line whose container
-/// content could open a heading, a fence or a setext underline is escaped, so no source text can
-/// inject structure into the envelope. Ordinary prose keeps its words, which is what makes the
-/// encrypted copy searchable at all.
+/// Line breaks are normalised (`\r\n` and a lone `\r` both end a line), control characters are
+/// replaced before any trimming, a trailing space or tab is dropped, `<` is escaped so no stored
+/// text is inline HTML, and a line whose container content could open a heading, a fence or a
+/// setext underline is escaped, so no source text can inject structure into the envelope.
+/// Normalising first matters: a form feed at the end of a line becomes a space and is then
+/// trimmed, instead of becoming a trailing space the compiler rejects. Ordinary prose keeps its
+/// words, which is what makes the encrypted copy searchable at all.
 fn envelope_prose(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut prose = String::with_capacity(text.len());
@@ -2587,17 +2645,24 @@ fn envelope_prose(bytes: &[u8]) -> String {
         if position > 0 {
             prose.push('\n');
         }
+        let line: String = line
+            .chars()
+            .map(|character| match character {
+                // Control characters are not text the grammar or the tokenizer read.
+                control if control.is_control() && control != '\t' => ' ',
+                other => other,
+            })
+            .collect();
         let line = line.trim_end_matches([' ', '\t']);
         let marker = structural_marker(line);
         for (index, character) in line.char_indices() {
             if Some(index) == marker {
                 prose.push('\\');
             }
-            match character {
-                '<' => prose.push_str("&lt;"),
-                // Control characters are not text the grammar or the tokenizer read.
-                control if control.is_control() && control != '\t' => prose.push(' '),
-                other => prose.push(other),
+            if character == '<' {
+                prose.push_str("&lt;");
+            } else {
+                prose.push(character);
             }
         }
     }
@@ -2730,10 +2795,13 @@ fn corrupt_envelope<T>() -> SpokeResult<T> {
 /// The batch's declared items: one envelope per source, with the label rule checked before the
 /// gate's declaration so a half-labelled id refuses without pinning the identity. The caller's
 /// live grant has already been read, so this parse never runs for a revoked caller.
-fn document_items(import: &DocumentImport) -> SpokeResult<Vec<DocumentItem<'static>>> {
+fn document_items(
+    import: &DocumentImport,
+    format: EnvelopeFormat,
+) -> SpokeResult<Vec<DocumentItem<'static>>> {
     let mut items = Vec::with_capacity(import.documents.len());
     for source in &import.documents {
-        match source_item(source, None) {
+        match source_item_in(source, None, format) {
             SpokeResult::Ok(item) => items.push(item),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
@@ -2747,6 +2815,14 @@ fn document_items(import: &DocumentImport) -> SpokeResult<Vec<DocumentItem<'stat
 pub(crate) fn source_item(
     source: &SourceDocument,
     base: Option<u64>,
+) -> SpokeResult<DocumentItem<'static>> {
+    source_item_in(source, base, EnvelopeFormat::Current)
+}
+
+fn source_item_in(
+    source: &SourceDocument,
+    base: Option<u64>,
+    format: EnvelopeFormat,
 ) -> SpokeResult<DocumentItem<'static>> {
     if !source.entry_id.starts_with(DOCUMENT_PREFIX) {
         return SpokeResult::Reject(SpokeReject {
@@ -2767,7 +2843,10 @@ pub(crate) fn source_item(
         entry,
         collection: None,
         base,
-        bytes: Some(source_envelope(&source.entry_id, source.bytes.as_bytes()).into_bytes()),
+        bytes: Some(
+            source_envelope_versioned(format.version(), &source.entry_id, source.bytes.as_bytes())
+                .into_bytes(),
+        ),
     })
 }
 
@@ -3119,7 +3198,7 @@ mod envelope_tests {
     #[test]
     fn the_envelope_restores_its_bytes_and_carries_a_searchable_section() {
         let source = "Silver birch bark under snow\n银桦树的树皮在雪下\n";
-        let envelope = source_envelope("spec.notes", source.as_bytes());
+        let envelope = source_envelope_versioned(ENVELOPE_VERSION, "spec.notes", source.as_bytes());
         assert_eq!(restored("spec.notes", &envelope), source);
 
         let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
@@ -3150,7 +3229,7 @@ mod envelope_tests {
                       ## rule {#rule kind=policy}\n\n~~~\nnot a fence\n~~~\n\n\
                       <script>alert(1)</script>\r\nlone\rreturn  \n\ttab\t\n"
             .to_owned();
-        let envelope = source_envelope("spec.notes", source.as_bytes());
+        let envelope = source_envelope_versioned(ENVELOPE_VERSION, "spec.notes", source.as_bytes());
         assert_eq!(restored("spec.notes", &envelope), source);
 
         let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
@@ -3237,7 +3316,7 @@ mod envelope_tests {
     fn list_container_headings_stay_prose_in_the_envelope() {
         let source = "123. ## Ordered child\n- ## Bullet child\n1. > ## Nested child\n\
                       - [ ] ## Task child\n- item\n    ## Continued child\n- ## 桦树标题\n";
-        let envelope = source_envelope("spec.notes", source.as_bytes());
+        let envelope = source_envelope_versioned(ENVELOPE_VERSION, "spec.notes", source.as_bytes());
         assert_eq!(restored("spec.notes", &envelope), source);
         let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
         assert!(
@@ -3274,6 +3353,165 @@ mod envelope_tests {
         match restore_source("spec.old", &padded) {
             SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
             SpokeResult::Ok(_) => panic!("a version-1 envelope ends at its fence"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod legacy_replay_tests {
+    use super::*;
+    use crate::minds::{self, CreateMind};
+    use crate::TenantAuthorities;
+    use mindcore_base::boundary::CallerId;
+    use mindcore_spoke::entry::TenantRepos;
+    use mindcore_sqlite::MindStore;
+    use spoke_schemas::Principal;
+    use std::sync::Arc;
+
+    const OWNER: &str = "caller_wren";
+    const TENANT: &str = "acme";
+    const SOURCE: &str = "Page one\u{000c}\nPage two\n";
+
+    fn import() -> DocumentImport {
+        DocumentImport {
+            batch_id: "source-legacy".to_owned(),
+            correction_round: 0,
+            documents: vec![SourceDocument {
+                entry_id: "spec.legacy".to_owned(),
+                bytes: SOURCE.to_owned(),
+            }],
+        }
+    }
+
+    /// One activated tenant, one Mind owned by the caller, and its authenticated handle.
+    async fn fixture() -> (
+        tempfile::TempDir,
+        MindStore,
+        Arc<TenantRepos>,
+        Principal,
+        String,
+    ) {
+        let dir = tempfile::tempdir().expect("a temporary authority root");
+        let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("the authority root did not open: {reject:?}"),
+        };
+        let authority = match authorities.for_tenant(TENANT).await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("the tenant did not open: {reject:?}"),
+        };
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        match mindcore_spoke::entry::activation::activate(&authority.pool).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the tenant did not activate: {reject:?}"),
+        }
+        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+            .await
+            .expect("the authority store");
+        let created = match minds::create(
+            &store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("Legacy".to_owned()),
+                owner: CallerId::new(OWNER),
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(created) => created,
+            SpokeResult::Reject(reject) => panic!("the Mind was not created: {reject:?}"),
+        };
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER,
+            "extensions": {"mindcore": {"tenant": TENANT}},
+        }))
+        .expect("the host principal");
+        let mind = created.id.as_str().to_owned();
+        (dir, store, repos, principal, mind)
+    }
+
+    /// I-000311: a declaration written before the envelope upgrade keeps its own encoding. The
+    /// same sources resent through the public facade after a reopen recover the retained receipt,
+    /// while changed bytes still conflict instead of becoming a second write under the identity.
+    #[tokio::test]
+    async fn a_pre_upgrade_declaration_replays_the_same_sources_in_its_own_envelope() {
+        let (_dir, store, repos, principal, mind) = fixture().await;
+        let handle = match Mind::open_authenticated(&store, principal.clone(), &mind, &repos).await
+        {
+            SpokeResult::Ok(handle) => handle,
+            SpokeResult::Reject(reject) => panic!("the handle did not open: {reject:?}"),
+        };
+        let scope = match handle.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => panic!("the scope did not bind: {reject:?}"),
+        };
+        let split = handle
+            .documents_split()
+            .expect("the authenticated handle carries its document split");
+        let identity = BatchIdentity {
+            batch_id: "source-legacy".to_owned(),
+            family: Family::Documents,
+            correction_round: 0,
+        };
+        // The earlier build's own write: the version 1 envelope through the same gate.
+        let legacy_items = match document_items(&import(), EnvelopeFormat::Legacy) {
+            SpokeResult::Ok(items) => items,
+            SpokeResult::Reject(reject) => panic!("the legacy items were refused: {reject:?}"),
+        };
+        let (written, written_digest) = match batch::documents_with_request_digest(
+            split,
+            &scope,
+            &identity,
+            &legacy_items,
+            None,
+        )
+        .await
+        {
+            SpokeResult::Ok(bound) => bound,
+            SpokeResult::Reject(reject) => panic!("the legacy batch was refused: {reject:?}"),
+        };
+        assert_eq!(written.state, BatchState::Committed);
+        drop(handle);
+
+        // Reopen and resend the same input through the public facade: the current envelope does not
+        // reproduce the recorded digest, the legacy one does, and the retained receipt answers.
+        let reopened = match Mind::open_authenticated(&store, principal, &mind, &repos).await {
+            SpokeResult::Ok(handle) => handle,
+            SpokeResult::Reject(reject) => panic!("the reopened handle did not open: {reject:?}"),
+        };
+        let replay = match reopened.import_documents(&import()).await {
+            SpokeResult::Ok(replay) => replay,
+            SpokeResult::Reject(reject) => panic!("the same input did not replay: {reject:?}"),
+        };
+        assert_eq!(replay.receipt, written, "the retained receipt answers");
+        assert_eq!(replay.request_digest, written_digest);
+        assert_eq!(
+            replay.documents.len(),
+            1,
+            "one committed document, not a second write"
+        );
+        assert_eq!(replay.documents[0].entry_id, "spec.legacy");
+        assert_eq!(
+            replay.documents[0].version, 1,
+            "the retained version answers"
+        );
+        assert_eq!(
+            match reopened.read_document("spec.legacy", 1).await {
+                SpokeResult::Ok(read) => read.bytes,
+                SpokeResult::Reject(reject) => panic!("the version did not read: {reject:?}"),
+            },
+            SOURCE,
+            "the original bytes stay the authority"
+        );
+
+        // Changed bytes keep conflicting: the identity names one declaration, not a family.
+        let mut changed = import();
+        changed.documents[0].bytes.push_str("drift\n");
+        match reopened.import_documents(&changed).await {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict)
+            }
+            SpokeResult::Ok(_) => panic!("changed bytes must not replay the retained declaration"),
         }
     }
 }

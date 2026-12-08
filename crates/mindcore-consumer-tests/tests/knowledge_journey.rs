@@ -200,19 +200,31 @@ fn page_limit() -> NonZeroU32 {
 }
 
 /// Every id this handle's page path visits, in answer order.
+///
+/// The walk is bounded by the fixture's own page count, so a cursor that stalls or repeats fails
+/// at the offending page instead of hanging the proof before its assertions run.
 async fn walk(mind: &Mind) -> Vec<String> {
     let mut ids = Vec::new();
     let mut cursor: Option<String> = None;
-    loop {
+    for _ in 0..4 {
         let page = ok(mind
             .knowledge_list_page(page_limit(), cursor.as_deref())
             .await);
         ids.extend(page.entries.iter().map(|entry| entry.entry_id.clone()));
         match page.next_cursor {
-            Some(next) => cursor = Some(next),
+            Some(next) => {
+                assert!(!page.entries.is_empty(), "a continued page is never empty");
+                assert_ne!(
+                    cursor.as_deref(),
+                    Some(next.as_str()),
+                    "the cursor advances"
+                );
+                cursor = Some(next);
+            }
             None => return ids,
         }
     }
+    panic!("the walk did not end within its page bound");
 }
 
 /// The collection's complete live row set in ascending id order: every written row, the carrier

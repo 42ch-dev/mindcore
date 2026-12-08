@@ -1201,18 +1201,36 @@ pub async fn documents(
     }
 }
 
-/// [`documents`], carrying the gate request digest the declaration actually bound.
-///
-/// A caller that must name the operation digest its receipt was written under — the source-import
-/// facade does — reads it from here instead of folding the item payload a second time. Both answer
-/// the same receipt for the same inputs.
-pub async fn documents_with_request_digest(
-    port: &crate::entry::split::SplitKnowledgePort,
+/// The request digest `identity` binds for `items`, computed without declaring anything: exactly
+/// the digest [`documents_with_request_digest`] records, so a caller can compare a retained
+/// identity's declaration with a re-encoding of the same sources under another envelope format.
+pub fn documents_request_digest(
     scope: &Scope,
     identity: &BatchIdentity,
     items: &[DocumentItem<'_>],
     dependencies: Option<&Value>,
-) -> SpokeResult<(BatchReceipt, String)> {
+) -> SpokeResult<String> {
+    match declare_document_list(scope, identity, items, dependencies) {
+        SpokeResult::Ok((_, _, _, request_digest)) => SpokeResult::Ok(request_digest),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// One document batch's declared list: the items the receipt names, the gate targets, and the
+/// list and request digests the identity covers.
+type DeclaredDocumentList<'a> = (
+    Vec<DeclaredItem>,
+    Vec<crate::entry::split::DocumentTarget<'a>>,
+    String,
+    String,
+);
+
+fn declare_document_list<'a>(
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &'a [DocumentItem<'_>],
+    dependencies: Option<&Value>,
+) -> SpokeResult<DeclaredDocumentList<'a>> {
     if identity.family != Family::Documents {
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
     }
@@ -1279,6 +1297,26 @@ pub async fn documents_with_request_digest(
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
+    SpokeResult::Ok((declared, targets, list_digest, request_digest))
+}
+
+/// [`documents`], carrying the gate request digest the declaration actually bound.
+///
+/// A caller that must name the operation digest its receipt was written under — the source-import
+/// facade does — reads it from here instead of folding the item payload a second time. Both answer
+/// the same receipt for the same inputs.
+pub async fn documents_with_request_digest(
+    port: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &[DocumentItem<'_>],
+    dependencies: Option<&Value>,
+) -> SpokeResult<(BatchReceipt, String)> {
+    let (_, targets, list_digest, request_digest) =
+        match declare_document_list(scope, identity, items, dependencies) {
+            SpokeResult::Ok(declared_list) => declared_list,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
     // One execution per identity at a time (`wp1-design.md` §9.6): the guard spans this whole
     // call — declaration, admission, settlement — so the sequence can never decide on an identity
     // whose gate invocation is between its declaration and its admission, and a released intent

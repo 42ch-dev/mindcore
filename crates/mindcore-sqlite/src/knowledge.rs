@@ -4632,6 +4632,7 @@ mod tests {
                 scope,
                 limit,
                 after,
+                grant_revisions: &[],
             },
         )
         .await;
@@ -4647,7 +4648,10 @@ mod tests {
         let scope = scope_of("wren");
         let mut seen = Vec::new();
         let mut after: Option<String> = None;
-        loop {
+        // 513 rows at 200 a page: four pages. A stalled walk must fail here, not before the
+        // exact-once assertion below.
+        let mut ended = false;
+        for _ in 0..4 {
             let page = expect_ok(
                 page(
                     &store,
@@ -4666,11 +4670,20 @@ mod tests {
             match page.next_cursor {
                 Some(cursor) => {
                     assert_eq!(page.entries.len(), 200, "a continued page is a full page");
+                    assert_ne!(
+                        after.as_deref(),
+                        Some(cursor.as_str()),
+                        "the cursor advances"
+                    );
                     after = Some(cursor);
                 }
-                None => break,
+                None => {
+                    ended = true;
+                    break;
+                }
             }
         }
+        assert!(ended, "the walk ends within its page bound");
         let expected: Vec<String> = (0..513).map(|index| format!("ke_{index:04}")).collect();
         assert_eq!(
             seen, expected,
@@ -4698,31 +4711,41 @@ mod tests {
         }
     }
 
-    /// An owner-private row, as `knowledge_list` still lists it.
+    /// An `owner-private` row under a named owner.
     fn owner_private(entry_id: &str, owner: &str) -> KnowledgeEntry {
         let mut entry = plain_carrier(entry_id);
         entry.disclosure =
-            Some(serde_json::from_value(json!("owner_private")).expect("a disclosure"));
+            Some(serde_json::from_value(json!("owner-private")).expect("a disclosure"));
         entry.owner = Some(serde_json::from_value(json!(owner)).expect("an owner id"));
         entry
     }
 
-    /// The page enumerates `knowledge_list`'s own rows: after the caller's live `knowledge_read`
-    /// grant, the collection's live non-`spec` rows — `owner_private` included, because the bounded
-    /// list carries them too. A page adds no second visibility rule.
+    /// I-000309: the page carries the admitted disclosure set and nothing else. A foreign
+    /// `owner-private` row and any row with a disclosure other than `owner-private` are absent —
+    /// they no longer reach the digest, the count or the payload — while the caller's own
+    /// `owner-private` row under a viewpoint naming the caller is present in both list and page.
     #[tokio::test]
-    async fn knowledge_list_page_enumerates_the_lists_rows_including_owner_private() {
+    async fn knowledge_list_page_enumerates_exactly_the_admitted_set() {
         let temp = TempDir::new().expect("temp dir");
         let store = MindStore::open(&temp.path().join("page.db"))
             .await
             .expect("open store");
         let mut tx = store.pool().begin().await.expect("begin");
-        for index in 0..513u32 {
-            let entry_id = format!("ke_{index:04}");
-            let entry = if index % 3 == 0 {
-                owner_private(&entry_id, if index % 2 == 0 { "p_wren" } else { "p_else" })
-            } else {
-                plain_carrier(&entry_id)
+        for (entry_id, disclosure) in [
+            ("ke_0000", None),
+            ("ke_0001", Some(("owner-private", "p_wren"))),
+            ("ke_0002", Some(("owner-private", "p_else"))),
+            ("ke_0003", Some(("hidden", "p_wren"))),
+            ("ke_0004", None),
+            ("ke_0005", Some(("owner-private", "p_wren"))),
+        ] {
+            let entry = match disclosure {
+                None => plain_carrier(entry_id),
+                Some((value, owner)) => {
+                    let mut entry = owner_private(entry_id, owner);
+                    entry.disclosure = Some(serde_json::from_value(json!(value)).expect("a value"));
+                    entry
+                }
             };
             expect_ok(
                 write_entry(&mut tx, "wren", entry, None).await,
@@ -4731,7 +4754,13 @@ mod tests {
         }
         tx.commit().await.expect("commit");
 
-        let scope = scope_of("spc_wren");
+        // The caller's viewpoint: its own `owner-private` rows are disclosed, another caller's and
+        // a non-`owner-private` disclosure are not.
+        let scope: Scope =
+            serde_json::from_value(json!({ "scope_id": "spc_wren", "viewpoint": "p_wren" }))
+                .expect("the scoped read");
+        let expected = ["ke_0000", "ke_0001", "ke_0004", "ke_0005"];
+
         let mut seen = Vec::new();
         let mut after: Option<String> = None;
         loop {
@@ -4742,7 +4771,7 @@ mod tests {
                     "p_wren",
                     "spc_wren",
                     "wren",
-                    128,
+                    2,
                     after.as_deref(),
                 )
                 .await,
@@ -4754,26 +4783,9 @@ mod tests {
                 None => break,
             }
         }
-
-        let listed: Vec<String> = sqlx::query_scalar(
-            "SELECT entry_id FROM knowledge_entries \
-             WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
-               AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
-             ORDER BY entry_id",
-        )
-        .bind("wren")
-        .fetch_all(&store.pool())
-        .await
-        .expect("list the collection");
         assert_eq!(
-            seen, listed,
-            "a page carries exactly the rows the list carries"
-        );
-        assert_eq!(seen.len(), 513);
-        assert!(
-            seen.iter().any(|entry_id| entry_id == "ke_0000")
-                && seen.iter().any(|entry_id| entry_id == "ke_0003"),
-            "owner-private rows are paged, whoever owns them"
+            seen, expected,
+            "a page carries exactly the admitted set: the caller's own owner-private rows, and no foreign or otherwise-disclosed row"
         );
     }
 
@@ -5026,14 +5038,18 @@ pub struct KnowledgePageQuery<'a> {
     pub collection: &'a str,
     pub principal_id: &'a str,
     pub space_id: &'a str,
-    /// The caller-bound read predicate the cursor binds. Row visibility is `knowledge_list`'s own
-    /// rule — the collection's live non-`spec` rows after the caller's live `knowledge_read` grant
-    /// — so a page and the bounded list enumerate the same rows, `owner_private` included, and a
-    /// page introduces no second visibility rule.
+    /// The caller-bound read predicate the cursor binds. Row visibility is the admitted disclosure
+    /// set — [`filter_knowledge_entries_by_scope`] over the collection's live non-`spec` rows — the
+    /// same rule the bounded list applies, so a page and `knowledge_list` enumerate one set.
     pub scope: &'a Scope,
     pub limit: usize,
     /// The decoded cursor of the previous page, or `None` for the first.
     pub after: Option<&'a str>,
+    /// The `(grant_id, revision)` pairs of the caller's live grants that cover this read, taken
+    /// from the admission selection at the instant it was admitted. A cursor binds them, so a
+    /// grant that expires or is revoked between two pages leaves the digest and refuses the cursor
+    /// even though a surviving grant still admits a fresh page.
+    pub grant_revisions: &'a [(String, i64)],
 }
 
 /// The digest a cursor binds: JCS SHA-256 over the canonical read predicate, so a page refuses to
@@ -5153,28 +5169,6 @@ fn decode_page_cursor(raw: &str) -> SpokeResult<PageCursor> {
     })
 }
 
-/// The principal's live grant revisions in `space_id`, as `(grant_id, revision)`: a grant issued,
-/// revoked, expired or re-scoped between two pages moves this list, so the cursor's snapshot
-/// digest cannot match and the page refuses instead of continuing under another admission.
-async fn page_grant_revisions(
-    connection: &mut SqliteConnection,
-    space_id: &str,
-    principal_id: &str,
-) -> SpokeResult<Vec<(String, i64)>> {
-    let rows = sqlx::query_as::<_, (String, i64)>(
-        "SELECT grant_id, revision FROM memory_grants \
-         WHERE space_id = ? AND principal_id = ? ORDER BY grant_id",
-    )
-    .bind(space_id)
-    .bind(principal_id)
-    .fetch_all(&mut *connection)
-    .await;
-    match rows {
-        Ok(rows) => SpokeResult::Ok(rows),
-        Err(error) => internal_error_string(&error),
-    }
-}
-
 fn internal_error_string<T>(error: &sqlx::Error) -> SpokeResult<T> {
     internal(format!("knowledge storage is unavailable: {error}"))
 }
@@ -5184,11 +5178,13 @@ fn internal_error_string<T>(error: &sqlx::Error) -> SpokeResult<T> {
 ///
 /// The walk is one read transaction. It streams the collection's whole `(entry_id, revision)`
 /// sequence in `entry_id ASC` order — the same live/non-`spec` predicate `knowledge_list` uses —
-/// into a BLAKE3 digest, so two pages agree on the collection only when they read the same rows;
-/// the grant revisions and the predicate digest join that state. The rows a page returns are the
-/// first `limit` ids after the cursor, hydrated only for the page, so the memory a page costs
-/// follows the limit and not the collection, and the page carries exactly the rows `knowledge_list`
-/// carries (`owner_private` included) rather than a second visibility rule's subset.
+/// and only rows the caller's admitted disclosure set covers feed the BLAKE3 digest, so two pages
+/// agree on the collection only when they read the same admitted rows; the covering grant
+/// revisions and the predicate digest join that state. The rows a page returns are the first
+/// `limit` admitted ids after the cursor, kept as decoded entries, so the walk retains the limit
+/// and not the collection. List and page therefore enumerate one set: an entry withheld from the
+/// caller — another principal's `owner-private` row, any row with a disclosure other than
+/// `owner-private`, or a row outside the scope's own refinements — is absent from both.
 ///
 /// A cursor whose binding or snapshot digest differs answers `CursorInvalid`: it never restarts
 /// at the beginning and never skips to the next row of a changed collection.
@@ -5228,13 +5224,14 @@ pub async fn knowledge_entry_page(
     hasher.update(&[0]);
     hasher.update(predicate.as_bytes());
     hasher.update(&[0]);
-    // The cursor's row, then the payloads of the page that follows it. Both are decided in the
-    // one streaming pass: the whole visible sequence feeds the digest, but only the page's rows
-    // are retained, so a page over a 513+ collection costs the limit and not the collection.
+    // The cursor's row, then the admitted entries of the page that follows it. Both are decided in
+    // the one streaming pass: the whole admitted sequence feeds the digest, but only the page's
+    // entries are retained, so a page over a 513+ collection costs the limit and not the
+    // collection.
     let mut after_seen = after.is_none();
     let mut has_more = false;
     let mut last_id: Option<String> = None;
-    let mut page: Vec<String> = Vec::with_capacity(query.limit);
+    let mut page: Vec<KnowledgeEntry> = Vec::with_capacity(query.limit);
     {
         let mut rows = sqlx::query_as::<_, (String, i64, String)>(
             "SELECT entry_id, revision, payload FROM knowledge_entries \
@@ -5249,6 +5246,17 @@ pub async fn knowledge_entry_page(
                 Ok(row) => row,
                 Err(error) => return internal_error_string(&error),
             };
+            // The payload is the only place the disclosure record lives, so admission decodes it;
+            // the admitted set is the list's own predicate, never a page-local second rule.
+            let entry = match decode(&payload) {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), query.scope) {
+                SpokeResult::Ok(admitted) if admitted.is_empty() => continue,
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
             hasher.update(entry_id.as_bytes());
             hasher.update(&[0]);
             hasher.update(&revision.to_le_bytes());
@@ -5261,17 +5269,13 @@ pub async fn knowledge_entry_page(
                 continue;
             }
             last_id = Some(entry_id);
-            page.push(payload);
+            page.push(entry);
         }
     }
     if !after_seen {
         return cursor_invalid("cursor no longer names a row in this read");
     }
-    let grants = match page_grant_revisions(tx, query.space_id, query.principal_id).await {
-        SpokeResult::Ok(grants) => grants,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    };
-    for (grant_id, revision) in &grants {
+    for (grant_id, revision) in query.grant_revisions {
         hasher.update(grant_id.as_bytes());
         hasher.update(&[0]);
         hasher.update(&revision.to_le_bytes());
@@ -5284,16 +5288,8 @@ pub async fn knowledge_entry_page(
         }
     }
 
-    let mut entries = Vec::with_capacity(page.len());
-    for payload in &page {
-        match decode(payload) {
-            SpokeResult::Ok(entry) => entries.push(entry),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        }
-    }
     if let SpokeResult::Reject(reject) =
-        hydrate_cognition_records(tx, query.collection, &mut entries, &SnapshotSeam::default())
-            .await
+        hydrate_cognition_records(tx, query.collection, &mut page, &SnapshotSeam::default()).await
     {
         return SpokeResult::Reject(reject);
     }
@@ -5314,7 +5310,7 @@ pub async fn knowledge_entry_page(
         _ => None,
     };
     SpokeResult::Ok(KnowledgeEntryPage {
-        entries,
+        entries: page,
         next_cursor,
     })
 }

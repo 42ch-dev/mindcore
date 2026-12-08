@@ -220,6 +220,45 @@ impl SplitKnowledgePort {
         gate::write(&admitted.authority.pool, &store, &request).await
     }
 
+    /// The digest `identity` is already bound to on this tenant, if any. It reads the same two
+    /// records [`Self::declare_documents`] coordinates and takes the same admission, so a caller
+    /// can compare a retained declaration with a re-encoding of its sources before it declares.
+    pub async fn recorded_request_digest(
+        &self,
+        scope: &Scope,
+        identity: &BatchIdentity,
+    ) -> SpokeResult<Option<String>> {
+        if self.repos.is_none() {
+            return unpaired();
+        }
+        let admitted = match self.admitted(scope).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) =
+            activation::require_activated(&admitted.authority.pool).await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let gate_request_id = match identity.request_id(scope.scope_id.as_str(), "") {
+            SpokeResult::Ok(request_id) => request_id,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        mindcore_sqlite::batch::recorded_request_digest(
+            &admitted.authority.pool,
+            &mindcore_sqlite::batch::Declaration {
+                principal_id: &admitted.principal,
+                scope_id: &scope.scope_id,
+                batch_id: &identity.batch_id,
+                correction_round: i64::from(identity.correction_round),
+                request_digest: "",
+                mechanism: mindcore_sqlite::batch::GATE_MECHANISM,
+                gate_request_id: &gate_request_id,
+            },
+        )
+        .await
+    }
+
     /// Bind a document batch's declaration, coordinated with the gate's own record of it.
     ///
     /// Both mechanisms — the gate run, before its decision point, and the sequential fallback,

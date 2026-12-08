@@ -156,17 +156,19 @@ is re-derived and re-authorized. A revoked grant, a moved projection, a lagging 
 withheld document keeps the underlying read's own refusal, and a zero limit is the caller's
 `INVALID_INPUT` before any read; the facade invents no hit.
 
-`knowledge_list_page(limit, cursor)` pages the same live, non-document rows `knowledge_list` lists,
-in `entry_id ASC` order, through the store's one keyset helper on one read transaction. It exists
+`knowledge_list_page(limit, cursor)` pages the same live, non-document rows `knowledge_list` lists
+— both apply the caller-scoped disclosure predicate, so a withheld row is absent from both — in
+`entry_id ASC` order, through the store's one keyset helper on one read transaction. It exists
 because the bounded list keeps its own contract: over 512 live entries `knowledge_list` still
 answers `COLLECTION_OVER_CAPACITY`, while a page is `1..=512` rows and zero or more than 512 is
 `INVALID_INPUT`. The cursor is
 `{ principal_id, space_id, collection, predicate_digest, after_entry_id, snapshot_digest }`: the
 caller, the Mind, its collection and the JCS SHA-256 of the admitted `Scope` it was issued under,
 plus the collection's snapshot digest. Continuing another Mind's or another caller's page, or
-continuing after a row, a grant or the predicate moved, answers `CURSOR_INVALID` — never a silent
-restart or a skipped row. The snapshot digest is retained for exactly that: an entry-id cursor
-alone cannot see inserts, deletes or revisions between pages. Document cards are not rows; they
+continuing after a row, the predicate or the live covering grant selection moved, answers
+`CURSOR_INVALID` — never a silent restart or a skipped row. The snapshot digest is retained for
+exactly that: an entry-id cursor alone cannot see inserts, deletes or revisions between pages, and
+a grant that expires leaves the live selection even though its stored row and revision stay put. Document cards are not rows; they
 reach search and the view surface, and neither the list nor its page silently adds them.
 
 ### The `review` fold
@@ -272,7 +274,10 @@ carrier answers its records here, as `knowledge_get` returns the same carrier ve
 exact UTF-8 source as base64 in one fenced block, so ordinary text, CRLF, lone CR, trailing
 whitespace, fence text and non-ASCII never reach the document grammar. The batch is validated and
 declared before the gate's one decision point, so an invalid batch publishes nothing and the same
-identity and bytes replay from the same receipt. The batch binds `request_digest` once — it folds
+identity and bytes replay from the same receipt. A declaration recorded under the envelope's first
+version replays in that version: the facade re-encodes the same sources in the recorded format and
+reaches the retained receipt only when that encoding is exactly the recorded digest, so changed
+bytes still conflict. The batch binds `request_digest` once — it folds
 the item digests it just computed rather than re-encoding any payload — and answers that digest, so
 the result names the operation the receipt was written under.
 

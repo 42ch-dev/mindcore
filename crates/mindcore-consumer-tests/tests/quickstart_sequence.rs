@@ -731,16 +731,30 @@ async fn the_documented_step_10_sequence_runs_as_assembled() {
     }
     let mut cursor: Option<String> = None;
     let mut ids = Vec::new();
-    loop {
+    // 515 rows at 200 a page: four pages, and a stalled walk fails here rather than hanging.
+    let mut ended = false;
+    for _ in 0..4 {
         let page = ok(mind
             .knowledge_list_page(NonZeroU32::new(200).expect("page limit"), cursor.as_deref())
             .await);
         ids.extend(page.entries.iter().map(|entry| entry.entry_id.clone()));
         match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
+            Some(next) => {
+                assert!(!page.entries.is_empty(), "a continued page is never empty");
+                assert_ne!(
+                    cursor.as_deref(),
+                    Some(next.as_str()),
+                    "the cursor advances"
+                );
+                cursor = Some(next);
+            }
+            None => {
+                ended = true;
+                break;
+            }
         }
     }
+    assert!(ended, "the walk ends within its page bound");
     assert_eq!(
         ids.len(),
         515,

@@ -1221,13 +1221,18 @@ impl Mind {
         written
     }
 
-    /// Every entry of this Mind's collection, bounded: `knowledge_read` admitted on one read
-    /// transaction, then the store's `list_entries_in` on it, rolled back after the read. The
-    /// list shares the served face's 512-entry bound — a Mind holding more live entries
+    /// Every entry of this Mind's collection the caller's admitted disclosure set covers, bounded:
+    /// `knowledge_read` admitted on one read transaction, then the store's `list_entries_in` on it,
+    /// filtered by the same predicate the served scoped list applies, rolled back after the read.
+    /// The list shares the served face's 512-entry bound — a Mind holding more live entries
     /// answers the store's `COLLECTION_OVER_CAPACITY` refusal. The facade is the convenience
-    /// surface of exactly that bounded list and offers no pagination: a host whose Mind
-    /// outgrows the bound embeds the store layer directly.
+    /// surface of exactly that bounded, admitted list and offers no pagination: a host whose Mind
+    /// outgrows the bound uses [`Self::knowledge_list_page`].
     pub async fn knowledge_list(&self) -> SpokeResult<Vec<KnowledgeEntry>> {
+        // The disclosure predicate reads only the scope's refinements and viewpoint, and this
+        // convenience list carries none: filtering the rows it already fetched needs no served
+        // admission frame, so a handle opened without the authenticated composition keeps listing.
+        let scope = crate::base_scope(self.row.id.as_str().to_string());
         let mut transaction = match self.pool.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
@@ -1254,20 +1259,34 @@ impl Mind {
         }
         let entries = list_entries_in(&mut transaction, &self.row.knowledge.collection).await;
         drop(transaction);
-        entries
+        match entries {
+            SpokeResult::Ok(entries) => {
+                match spoke_operations::filter_knowledge_entries_by_scope(&entries, &scope) {
+                    SpokeResult::Ok(admitted) => SpokeResult::Ok(
+                        admitted
+                            .into_iter()
+                            .cloned()
+                            .collect::<Vec<KnowledgeEntry>>(),
+                    ),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// One keyset page of this Mind's live non-document knowledge rows, in `entry_id ASC` order:
-    /// `knowledge_read` admitted on one read transaction, then the store's page helper on it,
-    /// rolled back after the read.
+    /// `knowledge_read` admitted on one read transaction at one sampled instant, then the store's
+    /// page helper on it, rolled back after the read.
     ///
-    /// The page visits the same rows [`Self::knowledge_list`] lists, under the scope this handle
-    /// binds for every read. A cursor names the Mind, its collection, the caller and the predicate
-    /// it was issued under together with the collection's snapshot digest, so continuing another
-    /// Mind's or another caller's page, or continuing after the collection, the grants or the
-    /// predicate moved, answers `CURSOR_INVALID` — never a silent restart or skip. The bounded
-    /// list keeps its own 512-row contract and refusal; pagination is the separate path for a
-    /// collection past it.
+    /// The page visits the rows [`Self::knowledge_list`] lists — the same admitted disclosure set
+    /// under the same bound scope, so a foreign `owner-private` row is absent from both. A cursor
+    /// names the Mind, its collection, the caller and the predicate it was issued under together
+    /// with the collection's snapshot digest and the live covering grants of the instant that
+    /// admitted it, so continuing another Mind's or another caller's page, continuing after the
+    /// collection or the predicate moved, or continuing after a covering grant expired answers
+    /// `CURSOR_INVALID` — never a silent restart or skip. The bounded list keeps its own 512-row
+    /// contract and refusal; pagination is the separate path for a collection past it.
     pub async fn knowledge_list_page(
         &self,
         limit: std::num::NonZeroU32,
@@ -1285,13 +1304,15 @@ impl Mind {
                 ))
             }
         };
+        let now = Utc::now();
         if let Err(error) = self
             .adapter
-            .require_space_grants(
+            .require_space_grants_at(
                 &mut transaction,
                 &principal(&self.caller),
                 self.row.id.as_str(),
                 &["knowledge_read"],
+                now,
             )
             .await
         {
@@ -1301,6 +1322,27 @@ impl Mind {
                 other => retryable_internal(format!("knowledge admission failed: {other}")),
             };
         }
+        let grant_revisions = match self
+            .adapter
+            .covering_grant_revisions(
+                &mut transaction,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                "knowledge_read",
+                now,
+            )
+            .await
+        {
+            Ok(revisions) => revisions,
+            Err(SpiError::Settlement(reject)) => {
+                drop(transaction);
+                return SpokeResult::Reject(reject);
+            }
+            Err(_) => {
+                drop(transaction);
+                return retryable_internal("the covering grant set could not be read");
+            }
+        };
         let page = knowledge_entry_page(
             &mut transaction,
             &KnowledgePageQuery {
@@ -1310,6 +1352,7 @@ impl Mind {
                 scope: &scope,
                 limit: limit.get() as usize,
                 after: cursor,
+                grant_revisions: &grant_revisions,
             },
         )
         .await;

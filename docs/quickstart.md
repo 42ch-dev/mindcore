@@ -694,9 +694,10 @@ let written = ok(
 );
 ```
 
-A written document is not a knowledge row: `knowledge_list` and `knowledge_list_page` do not carry
+A written document is not a knowledge row: neither `knowledge_list` nor `knowledge_list_page` carries
 it. `search` ranks the documents the caller is admitted to and re-authorizes every hit on live
-authority, so a revoked grant or a withheld document keeps the read refusal.
+authority. A withheld document is simply not ranked, so the query may answer no hits; losing the
+caller's own grant refuses the search itself.
 
 ```rust
 for hit in ok(mind.search("birch", 10).await, "search") {
@@ -705,11 +706,15 @@ for hit in ok(mind.search("birch", 10).await, "search") {
 ```
 
 A collection past the bounded list's 512 live entries is walked with the keyset page: pass
-`next_cursor` back as `cursor` until it is absent. The cursor names the Mind, its collection, the
-caller and the predicate it was issued under together with the collection's snapshot — never the
+`next_cursor` back as `cursor` until it is absent. The page carries exactly the rows
+`knowledge_list` carries: an entry the caller's disclosure predicate withholds — another
+principal's `owner-private` row, or any row carrying another disclosure value — is absent from
+both. The cursor names the Mind, its collection, the caller and the predicate it was issued under
+together with the collection's snapshot and the live grants that covered the read — never the
 handle that read the page. A second handle opened on the same Mind and scope continues it, while a
-cursor presented under another Mind, collection or caller, or after a row, a grant or the predicate
-moved, answers `CursorInvalid` rather than restarting or skipping.
+cursor presented under another Mind, collection or caller, or after a row, the predicate, a grant's
+revision or a covering grant's expiry moved the bound set, answers `CursorInvalid` rather than
+restarting or skipping.
 
 ```rust
 use std::num::NonZeroU32;

@@ -6029,11 +6029,12 @@ async fn seed_mind_rows(fixture: &KnowledgeFixture, rows: u32) -> String {
     let mut tx = fixture.store.pool().begin().await.expect("begin the seed");
     for index in 0..rows {
         let mut row = entry(&format!("ke_{index:04}"), "page row");
-        // Every third row is owner-private, half of them owned by another caller: the page and
-        // `knowledge_list` carry them alike.
+        // Every third row is owner-private, half of them owned by another caller: neither the
+        // page nor `knowledge_list` discloses them, because the facade's own scope names no
+        // viewpoint.
         if index % 3 == 0 {
             row.disclosure =
-                Some(serde_json::from_value(json!("owner_private")).expect("a disclosure"));
+                Some(serde_json::from_value(json!("owner-private")).expect("a disclosure"));
             let owner = if index % 2 == 0 {
                 "caller_wren"
             } else {
@@ -6047,21 +6048,6 @@ async fn seed_mind_rows(fixture: &KnowledgeFixture, rows: u32) -> String {
     collection
 }
 
-/// Every live non-document row id of `collection`, in the order the store lists them.
-async fn listed_ids(store: &MindStore, collection: &str) -> Vec<String> {
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT entry_id FROM knowledge_entries \
-         WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
-           AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
-         ORDER BY entry_id",
-    )
-    .bind(collection)
-    .fetch_all(&store.pool())
-    .await
-    .expect("list the collection");
-    rows
-}
-
 /// S04-AC3 through the public handle: a 513+ row collection is navigated exactly once in
 /// `entry_id` order, while `knowledge_list` keeps its bounded refusal.
 #[tokio::test]
@@ -6069,8 +6055,6 @@ async fn knowledge_list_page_walks_a_513_row_mind_exactly_once() {
     let fixture = knowledge_fixture().await;
     seed_mind_rows(&fixture, 513).await;
     let handle = fixture.handle().await;
-    let collection =
-        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
 
     let mut seen = Vec::new();
     let mut cursor: Option<String> = None;
@@ -6084,20 +6068,58 @@ async fn knowledge_list_page_walks_a_513_row_mind_exactly_once() {
             None => break,
         }
     }
+    let mut expected: Vec<String> = (0..513u32)
+        .filter(|index| index % 3 != 0)
+        .map(|index| format!("ke_{index:04}"))
+        .collect();
+    // The fixture's own carrier row is a live non-document row of the collection too.
+    expected.push("ke_carrier".to_owned());
     assert_eq!(
-        seen,
-        listed_ids(&fixture.store, &collection).await,
-        "every row exactly once, in the list's own order"
+        seen, expected,
+        "every admitted row exactly once, in the list's own order"
     );
-    assert!(seen.len() >= 513, "the collection is past the list bound");
+    assert_eq!(seen.len(), 343, "the admitted rows of a 513-row collection");
     assert!(
-        seen.iter().any(|entry_id| entry_id == "ke_0003"),
-        "an owner-private row is paged: the list carries it too"
+        !seen.iter().any(|entry_id| entry_id == "ke_0003"),
+        "a foreign owner-private row is withheld from the page"
     );
     assert_eq!(
         reject_code(handle.knowledge_list().await),
         SpokeRejectCode::InternalError,
         "the bounded list keeps its refusal"
+    );
+}
+
+/// I-000309 through the public handle: `knowledge_list` and `knowledge_list_page` enumerate the
+/// same admitted set. A foreign `owner-private` row is absent from both; the bounded list keeps its
+/// own 512-row contract.
+#[tokio::test]
+async fn knowledge_list_and_page_agree_on_the_admitted_set() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 6).await;
+    let handle = fixture.handle().await;
+
+    let listed: Vec<String> = ok(handle.knowledge_list().await)
+        .into_iter()
+        .map(|entry| entry.entry_id)
+        .collect();
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = ok(handle
+            .knowledge_list_page(limit(2), cursor.as_deref())
+            .await);
+        seen.extend(page.entries.iter().map(|entry| entry.entry_id.clone()));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen, listed, "the page carries exactly the list's rows");
+    assert_eq!(
+        listed,
+        ["ke_0001", "ke_0002", "ke_0004", "ke_0005", "ke_carrier"],
+        "the caller's own and foreign owner-private rows are both withheld: the facade scope names no viewpoint"
     );
 }
 
@@ -6419,6 +6441,54 @@ async fn knowledge_list_page_refuses_a_cursor_after_the_grant_revision_moved() {
     );
 }
 
+/// I-000310: with two live covering grants, expiring one leaves a fresh page admitted through the
+/// survivor while the cursor minted under the former live set is refused. The expiry is written
+/// into the past — no sleep, no revision bump — so only liveness moves the bound selection.
+#[tokio::test]
+async fn knowledge_list_page_refuses_a_cursor_after_a_covering_grant_expires() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 6).await;
+    let handle = fixture.handle().await;
+
+    let second = "grant_second_read";
+    sqlx::query(
+        "INSERT INTO memory_grants (grant_id, space_id, subject_id, principal_id, \
+         capabilities_json, context_ids_json, shared_access, expires_at, revoked_at, revision, \
+         created_at) VALUES (?, ?, NULL, ?, ?, '[]', 0, ?, NULL, 1, ?)",
+    )
+    .bind(second)
+    .bind(&fixture.mind)
+    .bind(OWNER)
+    .bind(json!(["knowledge_read"]).to_string())
+    .bind("2100-01-01T00:00:00.000Z")
+    .bind("2026-12-03T00:00:00.000Z")
+    .execute(&fixture.store.pool())
+    .await
+    .expect("the second covering grant");
+
+    let first = ok(handle.knowledge_list_page(limit(2), None).await);
+    let cursor = first.next_cursor.clone().expect("the read continues");
+
+    // Expiry by passage of time: the row and its revision stay exactly as they were.
+    sqlx::query("UPDATE memory_grants SET expires_at = '2020-01-01T00:00:00Z' WHERE grant_id = ?")
+        .bind(second)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("the second grant expires");
+
+    let fresh = ok(handle.knowledge_list_page(limit(2), None).await);
+    assert_eq!(
+        fresh.entries.len(),
+        2,
+        "the surviving covering grant still admits a fresh page"
+    );
+    assert_eq!(
+        reject_code(handle.knowledge_list_page(limit(2), Some(&cursor)).await),
+        SpokeRejectCode::CursorInvalid,
+        "an expired covering grant moves the bound selection"
+    );
+}
+
 /// A version-1 envelope stored by an earlier build still reads back through the same facade: the
 /// reader accepts both formats and the base64 copy stays the only authority for bytes.
 #[tokio::test]
@@ -6472,4 +6542,56 @@ async fn a_version_one_envelope_still_reads_back() {
 
     let read = ok(handle.read_document("spec.old", 1).await);
     assert_eq!(read.bytes, text, "an old envelope still restores its bytes");
+}
+
+/// I-000312: a form feed (or any control) ending a line is valid UTF-8 source. Normalising
+/// controls before trimming keeps the searchable projection free of the trailing space the
+/// compiler refuses, so both source writers publish, the bytes round-trip exactly and the words
+/// stay searchable.
+#[tokio::test]
+async fn a_control_character_at_a_line_end_round_trips_and_stays_searchable() {
+    use mindcore_runtime::ingest::{DocumentImport, SourceDocument};
+    use mindcore_spoke::entry::batch::BatchState;
+
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let text = "Page one\u{000c}\nPage two\u{000b}\n";
+
+    ok(handle
+        .write_document(&source("spec.controls", text), None, "req-controls")
+        .await);
+    assert_eq!(
+        ok(handle.read_document("spec.controls", 1).await).bytes,
+        text,
+        "a control-ended line round-trips byte for byte"
+    );
+    assert!(
+        ok(handle.search("Page", 10).await)
+            .iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.controls"),
+        "the normalised projection stays searchable"
+    );
+
+    let imported = ok(handle
+        .import_documents(&DocumentImport {
+            batch_id: "source-controls".to_owned(),
+            correction_round: 0,
+            documents: vec![SourceDocument {
+                entry_id: "spec.controls-import".to_owned(),
+                bytes: text.to_owned(),
+            }],
+        })
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(
+        ok(handle.read_document("spec.controls-import", 1).await).bytes,
+        text,
+        "the import path restores the same bytes"
+    );
+    assert!(
+        ok(handle.search("Page", 10).await)
+            .iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.controls-import"),
+        "the imported source is searchable too"
+    );
 }

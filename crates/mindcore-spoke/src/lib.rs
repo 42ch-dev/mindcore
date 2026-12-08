@@ -317,9 +317,22 @@ impl MemoryAdapter {
         space_id: &str,
         capabilities: &[&str],
     ) -> Result<(), SpiError> {
+        self.require_space_grants_at(tx, principal, space_id, capabilities, Utc::now())
+            .await
+    }
+
+    /// [`Self::require_space_grants`] at an explicit instant, so a caller that also binds
+    /// pagination state samples the clock once and admits and binds on the same reading.
+    pub async fn require_space_grants_at(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        capabilities: &[&str],
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), SpiError> {
         let caller = principal_id(principal);
         let space = SpaceId::new(space_id.to_string());
-        let now = Utc::now();
         let rows = admission::grants(tx, &space)
             .await
             .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
@@ -338,6 +351,33 @@ impl MemoryAdapter {
             }
         }
         Ok(())
+    }
+
+    /// `(grant_id, revision)` of the caller's live grants that cover `capability` in `space_id` at
+    /// `now`: the authority [`Self::require_space_grants_at`] admits on, read on the same
+    /// transaction and clock, so a pagination cursor binds exactly that selection. A grant that
+    /// expires between two pages leaves the list; one that never covered the operation was never
+    /// in it.
+    pub async fn covering_grant_revisions(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        capability: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Vec<(String, i64)>, SpiError> {
+        let space = SpaceId::new(space_id.to_string());
+        let rows = admission::grants(tx, &space)
+            .await
+            .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
+        admission::covering_grant_revisions(
+            &rows,
+            principal_id(principal),
+            space.as_str(),
+            now,
+            capability,
+        )
+        .map_err(|reject| SpiError::Settlement(reject.into_spoke()))
     }
 
     /// Read one Mind's judgment over the caller's transaction: admission first, then the carrier
