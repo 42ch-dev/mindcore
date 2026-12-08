@@ -281,10 +281,21 @@ async fn the_knowledge_journey_survives_a_store_reopen() {
         seen, expected,
         "every live row exactly once, in ascending id order"
     );
+    // The bounded list refuses on its capacity, not on a storage fault hiding behind the same
+    // code: the detail names the collection over the bound.
+    let capacity = match handle.knowledge_list().await {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("the bounded list keeps its 512-row refusal"),
+    };
+    assert_eq!(capacity.code, SpokeRejectCode::InternalError);
     assert_eq!(
-        reject_code(handle.knowledge_list().await),
-        SpokeRejectCode::InternalError,
-        "the bounded list keeps its 512-row refusal"
+        capacity
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("COLLECTION_OVER_CAPACITY"),
+        "the bounded list refuses on capacity, not on a storage fault"
     );
 
     // Admitted search ranks the document this handle wrote.
