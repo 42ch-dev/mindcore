@@ -60,7 +60,7 @@ use spoke_schemas::{
     MemorySpacesFreezeResponse, MemorySpacesUnfreezeRequest, MemorySpacesUnfreezeResponse,
     MemorySubjectsEnsureRequest, MemorySubjectsEnsureResponse, MemorySubjectsFenceRequest,
     MemorySubjectsFenceResponse, MemorySubjectsGetRequest, MemorySubjectsGetResponse, Principal,
-    Scope,
+    Scope, ScopeViewpoint,
 };
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::sync::Arc;
@@ -1225,18 +1225,52 @@ impl Mind {
         written
     }
 
+    /// The scope the facade's knowledge list and page disclose under: the authenticated caller's
+    /// bound scope with `viewpoint` naming that same principal id, which is the identifier an
+    /// `owner-private` row's `owner` carries. A handle opened without the authenticated composition
+    /// has no caller, so it has no viewpoint to bind and answers the fixed `NOT_AUTHORIZED`; the
+    /// list's own bare-handle branch states its narrower, viewpoint-free read.
+    fn disclosure_scope(&self) -> SpokeResult<Scope> {
+        let mut scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let Some(frame) = self.frame.as_ref() else {
+            return not_authorized();
+        };
+        match ScopeViewpoint::try_from(frame.principal().principal_id.as_str()) {
+            Ok(viewpoint) => scope.viewpoint = Some(viewpoint),
+            Err(_) => return not_authorized(),
+        }
+        match validate_admission_scope(&scope) {
+            SpokeResult::Ok(()) => SpokeResult::Ok(scope),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
     /// Every entry of this Mind's collection the caller's admitted disclosure set covers, bounded:
     /// `knowledge_read` admitted on one read transaction, then the store's `list_entries_in` on it,
     /// filtered by the same predicate the served scoped list applies, rolled back after the read.
-    /// The list shares the served face's 512-entry bound — a Mind holding more live entries
-    /// answers the store's `COLLECTION_OVER_CAPACITY` refusal. The facade is the convenience
-    /// surface of exactly that bounded, admitted list and offers no pagination: a host whose Mind
-    /// outgrows the bound uses [`Self::knowledge_list_page`].
+    ///
+    /// The disclosure `viewpoint` is the authenticated caller's own principal id, the identifier an
+    /// `owner-private` row's `owner` names: the caller's own private rows are disclosed and every
+    /// other principal's stay absent. A handle opened without the authenticated composition carries
+    /// no caller, so it reads **viewpoint-free** and every `owner-private` row is withheld — the
+    /// admitted set is never narrowed by a guessed viewpoint.
+    ///
+    /// The bound is on the collection's live non-document rows, before disclosure: a Mind holding
+    /// more than 512 live rows answers the store's `COLLECTION_OVER_CAPACITY` refusal for every
+    /// caller, even when that caller's admitted set is much smaller. [`Self::knowledge_list_page`]
+    /// is the path for such a Mind.
     pub async fn knowledge_list(&self) -> SpokeResult<Vec<KnowledgeEntry>> {
-        // The disclosure predicate reads only the scope's refinements and viewpoint, and this
-        // convenience list carries none: filtering the rows it already fetched needs no served
-        // admission frame, so a handle opened without the authenticated composition keeps listing.
-        let scope = crate::base_scope(self.row.id.as_str().to_string());
+        let scope = if self.frame.is_none() {
+            crate::base_scope(self.row.id.as_str().to_string())
+        } else {
+            match self.disclosure_scope() {
+                SpokeResult::Ok(scope) => scope,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        };
         let mut transaction = match self.pool.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
@@ -1284,19 +1318,22 @@ impl Mind {
     /// page helper on it, rolled back after the read.
     ///
     /// The page visits the rows [`Self::knowledge_list`] lists — the same admitted disclosure set
-    /// under the same bound scope, so a foreign `owner-private` row is absent from both. A cursor
+    /// under the same bound scope with `viewpoint` naming the authenticated caller, so the caller's
+    /// own `owner-private` rows appear in both and a foreign one is absent from both. A cursor
     /// names the Mind, its collection, the caller and the predicate it was issued under together
     /// with the collection's snapshot digest and the live covering grants of the instant that
     /// admitted it, so continuing another Mind's or another caller's page, continuing after the
     /// collection or the predicate moved, or continuing after a covering grant expired answers
-    /// `CURSOR_INVALID` — never a silent restart or skip. The bounded list keeps its own 512-row
-    /// contract and refusal; pagination is the separate path for a collection past it.
+    /// `CURSOR_INVALID` — never a silent restart or skip. The page requires the authenticated
+    /// composition: a handle opened without it has no caller, so it has no cursor identity and
+    /// answers the fixed `NOT_AUTHORIZED`. The bounded list keeps its own 512-row contract and
+    /// refusal; pagination is the separate path for a collection past it.
     pub async fn knowledge_list_page(
         &self,
         limit: std::num::NonZeroU32,
         cursor: Option<&str>,
     ) -> SpokeResult<KnowledgeEntryPage> {
-        let scope = match self.authenticated_scope() {
+        let scope = match self.disclosure_scope() {
             SpokeResult::Ok(scope) => scope,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };

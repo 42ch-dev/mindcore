@@ -6029,9 +6029,8 @@ async fn seed_mind_rows(fixture: &KnowledgeFixture, rows: u32) -> String {
     let mut tx = fixture.store.pool().begin().await.expect("begin the seed");
     for index in 0..rows {
         let mut row = entry(&format!("ke_{index:04}"), "page row");
-        // Every third row is owner-private, half of them owned by another caller: neither the
-        // page nor `knowledge_list` discloses them, because the facade's own scope names no
-        // viewpoint.
+        // Every third row is owner-private, half of them owned by another caller: the facade
+        // discloses the caller's own and withholds another caller's, under one viewpoint.
         if index % 3 == 0 {
             row.disclosure =
                 Some(serde_json::from_value(json!("owner-private")).expect("a disclosure"));
@@ -6068,8 +6067,10 @@ async fn knowledge_list_page_walks_a_513_row_mind_exactly_once() {
             None => break,
         }
     }
+    // The caller's own owner-private rows (index % 6 == 0) are admitted; another caller's
+    // (index % 6 == 3) stay absent.
     let mut expected: Vec<String> = (0..513u32)
-        .filter(|index| index % 3 != 0)
+        .filter(|index| index % 6 != 3)
         .map(|index| format!("ke_{index:04}"))
         .collect();
     // The fixture's own carrier row is a live non-document row of the collection too.
@@ -6078,7 +6079,15 @@ async fn knowledge_list_page_walks_a_513_row_mind_exactly_once() {
         seen, expected,
         "every admitted row exactly once, in the list's own order"
     );
-    assert_eq!(seen.len(), 343, "the admitted rows of a 513-row collection");
+    assert_eq!(
+        seen.len(),
+        429,
+        "the admitted rows of a 513-row collection: 428 own or plain, plus the carrier"
+    );
+    assert!(
+        seen.iter().any(|entry_id| entry_id == "ke_0000"),
+        "the caller's own owner-private row is paged"
+    );
     assert!(
         !seen.iter().any(|entry_id| entry_id == "ke_0003"),
         "a foreign owner-private row is withheld from the page"
@@ -6129,8 +6138,8 @@ async fn knowledge_list_and_page_agree_on_the_admitted_set() {
     assert_eq!(seen, listed, "the page carries exactly the list's rows");
     assert_eq!(
         listed,
-        ["ke_0001", "ke_0002", "ke_0004", "ke_0005", "ke_carrier"],
-        "the caller's own and foreign owner-private rows are both withheld: the facade scope names no viewpoint"
+        ["ke_0000", "ke_0001", "ke_0002", "ke_0004", "ke_0005", "ke_carrier"],
+        "the caller's own owner-private row (ke_0000) is disclosed; another caller's (ke_0003) stays absent"
     );
 }
 
