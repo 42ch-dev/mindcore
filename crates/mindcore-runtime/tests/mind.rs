@@ -6303,6 +6303,40 @@ async fn a_written_document_with_container_headings_stays_prose() {
     }
 }
 
+/// A heading that only becomes one inside a list item — ordered, unordered, nested, blockquoted,
+/// task-list or an indented continuation — is still prose: the document writes, reads back byte
+/// for byte, and every construct's words rank, English and CJK alike.
+#[tokio::test]
+async fn a_written_document_with_list_container_headings_stays_prose() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let text = "123. ## Ordered child\n- ## Bullet child\n1. > ## Nested child\n\
+                - [ ] ## Task child\n- item\n    ## Continued child\n- ## 桦树标题\n";
+
+    let written = ok(handle
+        .write_document(&source("spec.lists", text), None, "req-1")
+        .await);
+    assert_eq!(written.revision, Some(1));
+    let read = ok(handle.read_document("spec.lists", 1).await);
+    assert_eq!(read.bytes, text, "the exact bytes come back");
+
+    for word in [
+        "ordered",
+        "bullet",
+        "nested",
+        "task",
+        "continued",
+        "桦树标题",
+    ] {
+        assert!(
+            ok(handle.search(word, 10).await)
+                .iter()
+                .any(|hit| hit.handle.document.entry_id == "spec.lists"),
+            "{word} is searchable prose"
+        );
+    }
+}
+
 /// A document written through the public handle is still ranked after the Mind is reopened from
 /// disk: the tenant authorities, repository cache, store and handle are rebuilt from the same
 /// root, so the answer is persisted projection state rather than this process's memory.

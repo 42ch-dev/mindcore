@@ -2604,33 +2604,65 @@ fn envelope_prose(bytes: &[u8]) -> String {
     prose
 }
 
-/// The byte offset where `line` could open a Markdown block, after the up to three spaces and
-/// `>` markers a container may carry: a `#`, `~` or backtick marker, or a `-`/`=` line that is a
-/// setext underline or a rule. One backslash at that offset keeps the marker literal text; a
-/// marker inside a blockquote is escaped where it sits.
+/// The byte offset where `line` could open a Markdown block, after the container markers a list
+/// item or blockquote may carry: indentation, one or more `>` quotes, unordered and ordered list
+/// markers and a task box. At the first content byte, a `#`, `~` or backtick marker is escaped,
+/// and so is a `-`/`=` line that is a setext underline or a rule. One backslash at that offset
+/// keeps the marker literal text; a marker inside a container is escaped where it sits.
 fn structural_marker(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut offset = 0;
     loop {
-        let mut spaces = 0;
-        while offset < bytes.len() && bytes[offset] == b' ' && spaces < 3 {
+        while matches!(bytes.get(offset), Some(b' ' | b'\t')) {
             offset += 1;
-            spaces += 1;
         }
-        if bytes.get(offset) == Some(&b'>') {
-            offset += 1;
-            if matches!(bytes.get(offset), Some(b' ' | b'\t')) {
+        // A line that is only `-` or `=` is a setext underline or a rule in whatever container
+        // holds it, so it must be escaped before `-` could be read as an empty list marker.
+        if matches!(bytes.get(offset), Some(b'-' | b'=')) {
+            let marker = bytes[offset];
+            if bytes[offset..].iter().all(|byte| *byte == marker) {
+                return Some(offset);
+            }
+        }
+        match bytes.get(offset) {
+            Some(b'>') => {
                 offset += 1;
             }
-            continue;
+            Some(b'-' | b'+' | b'*') if item_content(bytes, offset + 1) => {
+                offset += 1;
+            }
+            Some(b'[') if task_box(bytes, offset) => {
+                offset += 3;
+            }
+            Some(byte) if byte.is_ascii_digit() => {
+                let digits = bytes[offset..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                if digits > 9
+                    || !matches!(bytes.get(offset + digits), Some(b'.' | b')'))
+                    || !item_content(bytes, offset + digits + 1)
+                {
+                    return None;
+                }
+                offset += digits + 1;
+            }
+            Some(b'#' | b'~' | b'`') => return Some(offset),
+            _ => return None,
         }
-        let marker = *bytes.get(offset)?;
-        return match marker {
-            b'#' | b'~' | b'`' => Some(offset),
-            b'-' | b'=' if bytes[offset..].iter().all(|byte| *byte == marker) => Some(offset),
-            _ => None,
-        };
     }
+}
+
+/// Whether the byte at `at` follows a list marker: a space, a tab or the end of the line.
+fn item_content(bytes: &[u8], at: usize) -> bool {
+    matches!(bytes.get(at), None | Some(b' ' | b'\t'))
+}
+
+/// Whether `[ ]`, `[x]` or `[X]` starts at `at` and is followed by a list item's content.
+fn task_box(bytes: &[u8], at: usize) -> bool {
+    matches!(bytes.get(at + 1), Some(b' ' | b'x' | b'X'))
+        && bytes.get(at + 2) == Some(&b']')
+        && item_content(bytes, at + 3)
 }
 
 /// The exact source bytes `entry_id`'s envelope carries, or a refusal when the version is not the
@@ -3154,6 +3186,74 @@ mod envelope_tests {
             "no trailing whitespace: {prose:?}"
         );
         assert!(!envelope.contains('\r'), "no carriage return anywhere");
+    }
+
+    /// Every container a list can nest before a heading is skipped to the byte that opens the
+    /// block, so the escape lands on the marker itself. Ordinary prose keeps column zero.
+    #[test]
+    fn a_structural_marker_is_found_through_list_containers() {
+        for (line, offset) in [
+            ("# Heading", 0),
+            ("~~~", 0),
+            ("````", 0),
+            ("  ## Notes", 2),
+            ("> ## Quote", 2),
+            ("123. ## Child", 5),
+            ("- ## Child", 2),
+            ("+ ## Child", 2),
+            ("* ## Child", 2),
+            ("1. > ## Nested", 5),
+            ("- [ ] ## Task", 6),
+            ("- [x] ## Task", 6),
+            ("> 1. - [X] ## Deep", 11),
+            ("    ## Continued", 4),
+            ("        ---", 8),
+            ("  ==", 2),
+            ("###", 0),
+        ] {
+            assert_eq!(
+                structural_marker(line),
+                Some(offset),
+                "the marker in {line:?} sits at {offset}"
+            );
+        }
+        for line in [
+            "plain text",
+            "- item",
+            "- [ ] item",
+            "1. item",
+            "1234567890. not a list",
+            "1.5 is a number",
+            "    indented code",
+            "-- flag",
+        ] {
+            assert_eq!(structural_marker(line), None, "no marker in {line:?}");
+        }
+    }
+
+    /// A source whose headings live inside ordered, unordered, nested, blockquoted, task-list and
+    /// continuation containers compiles as the envelope's ordinary prose.
+    #[test]
+    fn list_container_headings_stay_prose_in_the_envelope() {
+        let source = "123. ## Ordered child\n- ## Bullet child\n1. > ## Nested child\n\
+                      - [ ] ## Task child\n- item\n    ## Continued child\n- ## 桦树标题\n";
+        let envelope = source_envelope("spec.notes", source.as_bytes());
+        assert_eq!(restored("spec.notes", &envelope), source);
+        let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
+        assert!(
+            compilation.violations.is_empty(),
+            "list-container headings stay prose: {:?}",
+            compilation
+                .violations
+                .iter()
+                .map(|violation| (violation.rule, violation.message.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            compilation.sections.len(),
+            1,
+            "the envelope owns exactly one section"
+        );
     }
 
     /// Version 1 wrote the fence and nothing after it. A document stored by that build still
