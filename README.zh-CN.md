@@ -230,15 +230,21 @@ chunk 是确定且无损的。`utf8-lines-v1` 在 4096 字节窗口内遇到第�
 内），更长的行则在上界之前最后一个 code point 边界处切分，每个 span 用 BLAKE3 计算 digest；按序拼接的 chunk
 字节可以无缝隙、无重叠地重建精确的已存源字节，每个 `chunk_id` 由文档、版本、ordinal、span 与 digest 推导。
 
-源文档旅程、material-to-Mind 生产旅程、Memory 生命周期旅程与知识旅程都由库外的 crate 断言，它只依赖
-`mindcore-runtime`，不接触其下任何一层：
+源文档旅程、material-to-Mind 生产旅程、Memory 生命周期旅程、知识旅程与整个 MVP 旅程都由库外的 crate
+断言，它只依赖 `mindcore-runtime`，不接触其下任何一层：
 
 ```sh
 cargo test --locked -p mindcore-consumer-tests --test source_ingest
 cargo test --locked -p mindcore-consumer-tests --test material_to_mind
 cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle
 cargo test --locked -p mindcore-consumer-tests --test knowledge_journey
+cargo test --locked -p mindcore-consumer-tests --test consumer_mvp
 ```
+
+`consumer_mvp` 是验收旅程：冷重开之后按顺序走完所有 owner 命名能力——registry、源文档与持久化
+report、candidate/subject/record/grant/freeze 生命周期、adoption、文档搜索、513+ entry 分页、
+`recall_context`、`absorb`（settle、pending、replay 与 revalidation）、`deliberate`，以及既有的
+capture/review/recall/cognition_read/knowledge get/put/list 表面。
 
 ## 服务对端
 

@@ -265,16 +265,23 @@ boundary at or before the bound, hashing each span with BLAKE3; the ordered chun
 exact stored source with no gap or overlap, and each `chunk_id` derives from the document, version,
 ordinal, span and digest.
 
-The source journey, the material-to-Mind production journey, the Memory lifecycle journey and the
-knowledge journey are asserted from outside the library by a crate that depends on
-`mindcore-runtime` and nothing beneath it:
+The source journey, the material-to-Mind production journey, the Memory lifecycle journey, the
+knowledge journey and the whole-MVP journey are asserted from outside the library by a crate that
+depends on `mindcore-runtime` and nothing beneath it:
 
 ```sh
 cargo test --locked -p mindcore-consumer-tests --test source_ingest
 cargo test --locked -p mindcore-consumer-tests --test material_to_mind
 cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle
 cargo test --locked -p mindcore-consumer-tests --test knowledge_journey
+cargo test --locked -p mindcore-consumer-tests --test consumer_mvp
 ```
+
+`consumer_mvp` is the acceptance journey: after a cold reopen it exercises every owner-named
+capability in order — registry, sources and the persisted report, candidate/subject/record/grant/
+freeze lifecycle, adoption, document search, 513+ entry pagination, `recall_context`, `absorb`
+(settle, pending, replay and revalidation), `deliberate`, and the existing
+capture/review/recall/cognition_read/knowledge get/put/list surface.
 
 ## Serving a peer
 
