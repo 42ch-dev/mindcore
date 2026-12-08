@@ -1201,36 +1201,32 @@ pub async fn documents(
     }
 }
 
-/// The request digest `identity` binds for `items`, computed without declaring anything: exactly
-/// the digest [`documents_with_request_digest`] records, so a caller can compare a retained
-/// identity's declaration with a re-encoding of the same sources under another envelope format.
-pub fn documents_request_digest(
+/// One document batch's computed declaration: the digests the identity binds and the gate
+/// publishes under. It owns no borrow of the items, so a caller can compare a retained digest and
+/// then hand the very same declaration to the gate without encoding the list twice.
+pub struct DeclaredDocumentBatch {
+    list_digest: String,
+    request_digest: String,
+}
+
+impl DeclaredDocumentBatch {
+    /// The operation digest this batch binds, which the gate's declaration records.
+    #[must_use]
+    pub fn request_digest(&self) -> &str {
+        &self.request_digest
+    }
+}
+
+/// Compute — validate, encode and fold — a document batch's declaration without declaring or
+/// publishing anything. It is exactly the work [`documents_with_request_digest`] does before its
+/// decision point, so a caller that must compare a retained identity's digest encodes the list
+/// once and reuses the result at the gate.
+pub fn declare_document_batch(
     scope: &Scope,
     identity: &BatchIdentity,
     items: &[DocumentItem<'_>],
     dependencies: Option<&Value>,
-) -> SpokeResult<String> {
-    match declare_document_list(scope, identity, items, dependencies) {
-        SpokeResult::Ok((_, _, _, request_digest)) => SpokeResult::Ok(request_digest),
-        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-    }
-}
-
-/// One document batch's declared list: the items the receipt names, the gate targets, and the
-/// list and request digests the identity covers.
-type DeclaredDocumentList<'a> = (
-    Vec<DeclaredItem>,
-    Vec<crate::entry::split::DocumentTarget<'a>>,
-    String,
-    String,
-);
-
-fn declare_document_list<'a>(
-    scope: &Scope,
-    identity: &BatchIdentity,
-    items: &'a [DocumentItem<'_>],
-    dependencies: Option<&Value>,
-) -> SpokeResult<DeclaredDocumentList<'a>> {
+) -> SpokeResult<DeclaredDocumentBatch> {
     if identity.family != Family::Documents {
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
     }
@@ -1262,7 +1258,6 @@ fn declare_document_list<'a>(
         }
     }
     let mut declared = Vec::with_capacity(items.len());
-    let mut targets = Vec::with_capacity(items.len());
     for (position, item) in items.iter().enumerate() {
         let digest = match document_digest(item) {
             SpokeResult::Ok(digest) => digest,
@@ -1279,12 +1274,6 @@ fn declare_document_list<'a>(
             item_digest: digest,
             skip: None,
         });
-        targets.push(crate::entry::split::DocumentTarget {
-            entry: &item.entry,
-            collection: item.collection,
-            expected_base: item.base,
-            bytes: item.bytes.as_deref(),
-        });
     }
     let list_digest = match declared_digest(identity, &declared) {
         SpokeResult::Ok(digest) => digest,
@@ -1297,7 +1286,10 @@ fn declare_document_list<'a>(
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    SpokeResult::Ok((declared, targets, list_digest, request_digest))
+    SpokeResult::Ok(DeclaredDocumentBatch {
+        list_digest,
+        request_digest,
+    })
 }
 
 /// [`documents`], carrying the gate request digest the declaration actually bound.
@@ -1312,11 +1304,37 @@ pub async fn documents_with_request_digest(
     items: &[DocumentItem<'_>],
     dependencies: Option<&Value>,
 ) -> SpokeResult<(BatchReceipt, String)> {
-    let (_, targets, list_digest, request_digest) =
-        match declare_document_list(scope, identity, items, dependencies) {
-            SpokeResult::Ok(declared_list) => declared_list,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
+    let declared = match declare_document_batch(scope, identity, items, dependencies) {
+        SpokeResult::Ok(declared) => declared,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    documents_with_declared_batch(port, scope, identity, items, dependencies, declared).await
+}
+
+/// [`documents_with_request_digest`] over a declaration already computed by
+/// [`declare_document_batch`]: the same gate and the same receipt, with the items encoded and
+/// hashed once.
+pub async fn documents_with_declared_batch(
+    port: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &[DocumentItem<'_>],
+    dependencies: Option<&Value>,
+    declared: DeclaredDocumentBatch,
+) -> SpokeResult<(BatchReceipt, String)> {
+    let DeclaredDocumentBatch {
+        list_digest,
+        request_digest,
+    } = declared;
+    let targets: Vec<crate::entry::split::DocumentTarget<'_>> = items
+        .iter()
+        .map(|item| crate::entry::split::DocumentTarget {
+            entry: &item.entry,
+            collection: item.collection,
+            expected_base: item.base,
+            bytes: item.bytes.as_deref(),
+        })
+        .collect();
     // One execution per identity at a time (`wp1-design.md` §9.6): the guard spans this whole
     // call — declaration, admission, settlement — so the sequence can never decide on an identity
     // whose gate invocation is between its declaration and its admission, and a released intent
