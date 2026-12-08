@@ -21,10 +21,12 @@ use sqlx::{AssertSqlSafe, Connection, Row, SqlitePool};
 /// The seam a unit test uses to hold one projection read between its document row and its
 /// sections, so a replacement committed in that window proves the read is one snapshot.
 ///
-/// One process-wide slot, taken by the read that fires it, so a test running beside others can
-/// never consume another's step. Production builds carry nothing at all.
+/// The slot belongs to the test thread, which is also the thread of its current-thread runtime and
+/// of the read task it spawns, so a test running beside others can never consume another's step.
+/// Production builds carry nothing at all.
 #[cfg(test)]
 pub(crate) mod read_seam {
+    use std::cell::RefCell;
     use tokio::sync::mpsc;
 
     pub(crate) type Pair = (
@@ -32,16 +34,18 @@ pub(crate) mod read_seam {
         mpsc::UnboundedReceiver<&'static str>,
     );
 
-    static SLOT: std::sync::Mutex<Option<Pair>> = std::sync::Mutex::new(None);
+    thread_local! {
+        static SLOT: RefCell<Option<Pair>> = const { RefCell::new(None) };
+    }
 
     /// Install the test's channels: the next projection read suspends at the seam.
     pub(crate) fn install(pair: Pair) {
-        *SLOT.lock().expect("read seam lock") = Some(pair);
+        SLOT.with(|slot| *slot.borrow_mut() = Some(pair));
     }
 
     /// Suspend the read until the test answers, if a test installed a seam.
     pub(crate) async fn interleave() {
-        let installed = SLOT.lock().expect("read seam lock").take();
+        let installed = SLOT.with(|slot| slot.borrow_mut().take());
         let (to_test, mut from_test) = match installed {
             Some(pair) => pair,
             None => return,

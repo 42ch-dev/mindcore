@@ -32,7 +32,15 @@ sha2 = "0.10"
 async-trait.workspace = true
 thiserror.workspace = true
 sqlx.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+# The initialization window uses one blocking executor so no `&mut SqliteConnection` is held across
+# an await in `MindStore::open`, and configures SQLite's no-checkpoint-on-close through the pinned
+# bindings behind SQLx's handle guard.
+futures-executor = "0.3"
+libsqlite3-sys = "=0.40.0"
+# `O_NOFOLLOW`/`O_NONBLOCK` on the open lock artifact: the existing-name check and the open cannot
+# observe each other atomically through the path alone.
+libc = "0.2"
 
 [dev-dependencies]
 ed25519-dalek = "3"

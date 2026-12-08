@@ -23,32 +23,105 @@ Published files are immutable.
 
 ## What `open` accepts
 
-`open` runs the embedded migrator, which compares the embedded set with the rows in the database's
-`_sqlx_migrations` table. There is no other compatibility path.
+`open` takes the store root's open lock (`<canonical database directory>/.mindcore-open.lock`)
+before it opens the database and holds it until the serving pool exists. One read-write connection
+then runs the whole initialization window: one catalog snapshot classifies the file, WAL is enabled
+only for a file this build serves, and the migrator runs on that same connection. Cooperating
+openers — direct and tenant, in one process or several — therefore serialize, and no opener can
+classify a file another is halfway through initializing. The lock is advisory: a program that writes
+the file without taking it is outside this promise. There is no other compatibility path.
 
 | Applied state, relative to the embedded set | Result |
 | --- | --- |
 | Applied set exactly the embedded one: every embedded version applied, every checksum equal | Accepted; the database reopens with its records. |
 | Prefix: an earlier release's set, later files pending | Accepted; the pending files are applied in order. |
-| Superset: an applied version the embedded set does not contain | Refused with SQLx `VersionMissing(<version>)`. |
-| Subset with a gap: the schema is present but a recorded version is not | Refused with SQLx `ExecuteMigration` — the pending file reruns against tables it already created. |
-| Divergent: an applied version is embedded but its SQL changed | Refused with SQLx `VersionMismatch(<version>)` (checksum mismatch). |
+| Superset: an applied version the embedded set does not contain, or an embedded set older than the latest applied version | Refused `SchemaRefusalKind::NewerSchema`; `version` is the first unknown or too-new version. |
+| Divergent: an applied version is embedded but its SQL changed (checksum mismatch) | Refused `SchemaRefusalKind::DivergentSchema`; `version` is the mismatched version. |
+| Subset with a gap: a recorded version is missing before a later applied version | Refused `SchemaRefusalKind::DivergentSchema`; `version` is the first missing version. |
+| Nonempty file with user tables but no `_sqlx_migrations` table | Refused `SchemaRefusalKind::UnrecognizedSchema` before the table is created. |
+| Migration table records an unfinished migration (`success = false`) | Refused `SchemaRefusalKind::DirtySchema`; `version` is the dirty version. |
 
-At the historical `0.1.0` release the embedded set was the single `0001_init.sql`, so `open` ran it
-and created a database that already had that schema and recorded `{1}` in `_sqlx_migrations`. It
-accepted a database recorded as exactly `{1}`; any other recorded row set was refused, and with no
-later file there was nothing to append either.
+Classification precedence is dirty, unknown/newer, checksum mismatch, gap. `MindStore::open` returns
+`StoreError::Schema(SchemaRefusal { kind, applied, embedded, version })` for every refusal, and
+`StoreError::Sqlx` for a connection or storage failure. `UnrecognizedSchema` carries an empty
+`applied` set and `version: None`, because no migration table was read; every other kind carries the
+observed applied versions and the first offending one. `SchemaRefusalKind::as_str` is the stable
+name: `schema_newer`, `schema_divergent`, `schema_unrecognized`, `schema_dirty`. A host that
+surfaces the addon's refusal envelope uses `SchemaRefusal::into_spoke_reject`: code
+`INVALID_STATUS`, message `"the database schema is not compatible with this build"`, and details
+`{"kind": …, "applied": [...], "embedded": [...], "version": …}`.
+
+A refusal rewrites neither the main database nor a `-wal` that still holds committed frames: the
+connection is opened without a journal mode, WAL is applied only after classification accepts the
+file, and the refusal connection closes with checkpoint-on-close turned off, so SQLite cannot fold a
+pending WAL into the main file or remove it on the way out. Once every connection is quiescent the
+main file and `-wal` bytes are unchanged; a `-shm` is rebuildable coordination state and may change.
+The lock artifact stays beside the database after success, refusal and crash. A new, missing or empty
+file is not a refusal: it gets the migration table, the whole embedded set applies, and it is served.
+
+A migration that fails while opening leaves no handle, but what it leaves behind depends on the SQLx
+path, and no single rule covers every failure:
+
+- An ordinary file's SQL and its `_sqlx_migrations` row travel in one transaction, so a failure in
+  either rolls back both: that file adds no schema change and no row, and earlier files that already
+  committed stay applied. Reopening retries the remaining files, which is why a failure caused by the
+  environment — a full disk, a lock, a collision the operator removes — can succeed once the cause is
+  gone, and why the same persistent failure refuses again instead of serving a partially upgraded
+  schema.
+- The one `-- no-transaction` file, `0020_cognition_append_prior_shape.sql`, is not wrapped by the
+  migrator: it declares `-- no-transaction` because it must run `PRAGMA foreign_keys = OFF` outside a
+  transaction, and it brackets its own `BEGIN … COMMIT`. A failure inside that bracket rolls it back
+  and records no row; a failure after its own commit but before its row is written leaves the schema
+  applied with no row, and the next `open` reruns the file over tables that already exist and fails
+  with an execution error rather than a clean earlier prefix. Keep such a store and treat it like a
+  refused one: a known-good copy or a build repaired for that history.
+- After a file and its row are committed, SQLx writes the measured `execution_time` in a separate
+  update. If that update fails, the schema and the row are already committed (`success = true`,
+  `execution_time = -1`): `open` surfaces the error, and the next `open` accepts and serves the
+  store; only the timing column stays at `-1`.
+
+A recorded unfinished migration is a different state: an applied `_sqlx_migrations` row with
+`success = false` refuses as `DirtySchema` on every build that checks the same row, including the
+one that wrote it, and retrying does not clear it. Keep the store and recover it from a known-good
+copy or a diagnosed repair of that row; `open` never rewrites it.
+
+At the historical `0.1.0` release the embedded set was the single `0001_init.sql`, so `open` ran
+the migrator directly and created a database that already had that schema and recorded `{1}` in
+`_sqlx_migrations`. That release accepted a database recorded as exactly `{1}` and answered any
+other recorded row set with SQLx's own migration error; there was no `SchemaRefusal` then, and with
+no later file there was nothing to append either. Under this build the same states classify as the
+matching `SchemaRefusalKind`.
 
 Later releases only append, so a database recorded at the set of release *N* opens under release
 *N* and under every later release — the appended files are pending there and the migrator applies
 them in order. This is the only forward movement. It does not open under an earlier release (its row
 set is a superset there), and it does not open under any release that rewrote or removed a file it
 applied. `open` never repairs, downgrades or interprets a database: the only outcomes are "reopen",
-"append the pending files", and "refused with one of the errors above".
+"append the pending files", and "refused with one of the typed refusals above".
 
-A `VersionMissing` or `VersionMismatch` refusal is not recoverable in place. Neither is a busy,
-locked, unreadable or permission-denied database — those are retried after the cause is fixed, and
-are not migration mismatches.
+A schema refusal is never recovered in place, and recreating the database is never a recovery step.
+
+| Refusal | What the store is | Recovery |
+| --- | --- | --- |
+| `NewerSchema` | an applied version this build does not embed | keep it; a build that embeds every applied version opens it |
+| `DivergentSchema`, changed checksum | an applied version whose file differs from the recorded checksum | keep it; only a build whose embedded file for that version has exactly the recorded checksum opens it — the build that applied those bytes, not an arbitrary older or newer one |
+| `DivergentSchema`, gap | a recorded version missing before a later applied version | keep it; every build whose embedded set expects the missing version refuses it, the build that recorded the later ones included. A build whose embedded set is exactly the observed applied versions, with matching checksums — a repaired build — accepts it; so does a known-good copy |
+| `UnrecognizedSchema` | user tables and no migration table — not a file this product wrote | keep it; only a build that knows that schema can open it |
+| `DirtySchema` | a recorded unfinished migration | keep it; recover from a known-good copy or a diagnosed repair |
+
+To keep a refused store — or to copy any store — preserve the database together with its `-wal` (and
+`-shm`, when present) sidecars. A WAL database's committed state can live in `-wal`, so copying only
+the main file can miss committed rows.
+
+No build switch is a general recovery. A different build opens a refused store only when its embedded
+set accepts the applied rows: it embeds every applied version, and for each of them its file's
+checksum equals the recorded checksum. That covers the `NewerSchema` case (a build embedding the extra
+version), a changed checksum (the build that applied exactly those bytes), and a gap only when the
+build's embedded set is exactly the observed applied versions with their checksums — a repaired build,
+not a downgrade, because every build that still expects the missing version refuses it.
+
+A busy, locked, unreadable or permission-denied database is retried after the cause is fixed; it is
+not a migration mismatch.
 
 ## Rules for the migration set
 
@@ -119,9 +192,10 @@ that prerelease never uploaded, so those nineteen are published only when a rele
 - There is no data-movement path. Nothing reads a database produced by another product, by a
   fork's schema, or by a pre-release checkout of this repository and converts it. A database from a
   pre-release checkout is not an accepted applied set: if its `0001_init.sql` differs from the
-  locked one, `open` refuses it with `VersionMismatch(1)` and the file must be recreated (move it
-  aside first if the records matter to you).
+  locked one, `open` refuses it with `DivergentSchema` (`version = 1`). Keep the refused file (or a
+  copy) and open it with the build whose checksum it carries; the open never rewrites or removes it.
 - There is no upgrade tool, no downgrade, no rewriting of the schema and no compatibility shim. Forward
   movement happens only by the migrator applying appended files, and only from a published set.
-- A store that refuses to open is not converted; the supported recovery is to recreate the
-  database, which loses its records.
+- A store that refuses to open is not converted, and the refusal leaves its bytes untouched.
+  Recovery is to open it with a compatible build or to keep it as a backup; recreating it is never
+  required and loses its records.

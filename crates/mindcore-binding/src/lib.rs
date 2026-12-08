@@ -37,7 +37,7 @@ use mindcore_spi::knowledge::DocumentRef;
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort, ScopedKnowledgeBoundary};
-use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, TenantAuthorities};
+use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, StoreError, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::memory_candidates_review_request::Decision as ReviewDecision;
 use spoke_schemas::{
@@ -422,9 +422,12 @@ fn store_path_refusal(path: &Path, error: &std::io::Error) -> SpokeReject {
 
 /// What a store that failed to open actually reported, as the refusal's two members.
 ///
-/// The kind is the failure's own: the io error's `ErrorKind` when sqlx hands one through, otherwise
-/// the pool, migration or database error's name, and for a database error its SQLite code — the one
-/// fact a host can act on. `"other"` is never invented in place of a real answer.
+/// The kind is the failure's own: the io error's `ErrorKind` when sqlx hands one through,
+/// otherwise the pool, migration or database error's name, and for a database error its SQLite
+/// code — the one fact a host can act on. `"other"` is never invented in place of a real answer.
+///
+/// A schema refusal never reaches this projection: it has its own envelope (`into_spoke_reject`),
+/// so this takes the storage error the schema arm leaves over.
 fn store_open_details(path: &Path, error: &sqlx::Error) -> Option<Map<String, Value>> {
     let kind = match error {
         sqlx::Error::Io(io) => io.kind().to_string(),
@@ -516,7 +519,8 @@ pub async fn open_client(options: ClientOptions) -> ClientResult {
             journal_root,
             authenticated: None,
         }),
-        Err(error) => ClientResult::refused(&SpokeReject {
+        Err(StoreError::Schema(refusal)) => ClientResult::refused(&refusal.into_spoke_reject()),
+        Err(StoreError::Sqlx(error)) => ClientResult::refused(&SpokeReject {
             code: SpokeRejectCode::InternalError,
             message: format!(
                 "storePath {} could not be opened: {error}",
@@ -602,7 +606,10 @@ pub async fn open_authenticated_client(options: AuthenticatedClientOptions) -> C
     };
     let store = match MindStore::open(&database).await {
         Ok(store) => store,
-        Err(error) => {
+        Err(StoreError::Schema(refusal)) => {
+            return ClientResult::refused(&refusal.into_spoke_reject())
+        }
+        Err(StoreError::Sqlx(error)) => {
             return ClientResult::refused(&SpokeReject {
                 code: SpokeRejectCode::InternalError,
                 message: format!(
@@ -1503,11 +1510,12 @@ fn create_concurrently(level: &Path) {
 mod tests {
     use super::{
         absolute, client_create_mind, durable_root, knowledge_entry, mind_knowledge_container_view,
-        occurred_at, open_authenticated_client, optional_budget, optional_revision, path_fault,
-        review_decision, settle, store_open_details, store_path_fault, store_path_refusal,
-        whole_budget, whole_number, AuthenticatedClientOptions, ClientResult, CreateMindOptions,
-        MindId, MindResult, MindView, MindcoreClient, SpokeResult, Value, BINDING_DEFECT,
-        CREATE_CONCURRENTLY, INJECT_SYNC_FAILURE, OPEN_FAILURE, SYNC_ATTEMPTS,
+        occurred_at, open_authenticated_client, open_client, optional_budget, optional_revision,
+        path_fault, review_decision, settle, store_open_details, store_path_fault,
+        store_path_refusal, whole_budget, whole_number, AuthenticatedClientOptions, ClientOptions,
+        ClientResult, CreateMindOptions, MindId, MindResult, MindView, MindcoreClient, SpokeResult,
+        Value, BINDING_DEFECT, CREATE_CONCURRENTLY, INJECT_SYNC_FAILURE, OPEN_FAILURE,
+        SYNC_ATTEMPTS,
     };
     use serde_json::json;
     use spoke_operations::ScopedKnowledgePort;
@@ -1943,6 +1951,155 @@ mod tests {
         assert_eq!(details["code"], serde_json::json!("INTERNAL_ERROR"));
     }
 
+    /// A schema this build does not serve is refused by name at the open boundary: the stable
+    /// kind and version sets travel in `details`, not as an opaque internal error.
+    #[test]
+    fn a_newer_store_is_refused_by_name_at_the_addon_boundary() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let scratch = tempfile::TempDir::new().expect("a scratch directory");
+        let store_path = scratch.path().join("mind.db");
+
+        runtime.block_on(async {
+            mindcore_sqlite::MindStore::open(&store_path)
+                .await
+                .expect("create the store")
+                .close()
+                .await;
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(&store_path)
+                        .create_if_missing(true),
+                )
+                .await
+                .expect("open a raw pool on the store file");
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations \
+                 (version, description, success, checksum, execution_time) \
+                 VALUES (9999, 'newer than this build', TRUE, x'00', -1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("record a version this build does not embed");
+            pool.close().await;
+        });
+
+        let result = runtime.block_on(open_client(ClientOptions {
+            store_path: store_path.display().to_string(),
+            caller_id: "caller_wren".to_string(),
+            journal_dir: None,
+        }));
+        assert!(!result.ok, "a newer schema is not served");
+        assert_eq!(result.code.as_deref(), Some("INVALID_STATUS"));
+        assert_eq!(
+            result.message.as_deref(),
+            Some("the database schema is not compatible with this build")
+        );
+        let details = result.details.expect("the refusal carries details");
+        assert_eq!(details["kind"], json!("schema_newer"));
+        assert_eq!(details["version"], json!(9999));
+        assert!(
+            details["applied"]
+                .as_array()
+                .expect("applied versions")
+                .contains(&json!(9999)),
+            "{details}"
+        );
+        assert!(
+            !details["embedded"]
+                .as_array()
+                .expect("embedded versions")
+                .is_empty(),
+            "{details}"
+        );
+    }
+
+    /// The authenticated open reaches a tenant authority through `TenantAuthorities::for_tenant`.
+    /// A newer schema there is refused by name before WAL is applied, so the non-WAL file is left
+    /// byte-identical instead of being rewritten and reported as an untyped internal error.
+    #[test]
+    fn a_newer_tenant_authority_is_refused_by_name_before_wal_rewrites_it() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let scratch = tempfile::TempDir::new().expect("a scratch directory");
+        let root = scratch.path().join("authority");
+        let tenant_dir = root.join("tenants").join("acme");
+        std::fs::create_dir_all(&tenant_dir).expect("the tenant's directory");
+        let database = tenant_dir.join("authority.sqlite3");
+
+        runtime.block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(&database)
+                        .create_if_missing(true),
+                )
+                .await
+                .expect("open a raw pool on the authority file");
+            sqlx::query(
+                "CREATE TABLE _sqlx_migrations (\
+                 version BIGINT PRIMARY KEY, description TEXT NOT NULL, \
+                 installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                 success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)",
+            )
+            .execute(&pool)
+            .await
+            .expect("the migration table a newer build writes");
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations \
+                 (version, description, success, checksum, execution_time) \
+                 VALUES (9999, 'newer than this build', TRUE, x'00', -1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("record a version this build does not embed");
+            pool.close().await;
+        });
+        let before = std::fs::read(&database).expect("read the authority file");
+        let journal_mode: String = runtime.block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
+                .await
+                .expect("read the journal mode");
+            let mode = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&pool)
+                .await
+                .expect("read the journal mode");
+            pool.close().await;
+            mode
+        });
+        assert_eq!(journal_mode, "delete", "the fixture is a non-WAL database");
+
+        let result = runtime.block_on(open_authenticated_client(AuthenticatedClientOptions {
+            authority_root: root.display().to_string(),
+            caller_id: "caller_wren".to_string(),
+            tenant: "acme".to_string(),
+            journal_dir: None,
+        }));
+        assert!(!result.ok, "a newer tenant authority is not served");
+        assert_eq!(result.code.as_deref(), Some("INVALID_STATUS"));
+        assert_eq!(
+            result.message.as_deref(),
+            Some("the database schema is not compatible with this build")
+        );
+        let details = result.details.expect("the refusal carries details");
+        assert_eq!(details["kind"], json!("schema_newer"));
+        assert_eq!(details["version"], json!(9999));
+        assert_eq!(
+            std::fs::read(&database).expect("read the authority file again"),
+            before,
+            "classification refused the file before WAL could rewrite its header"
+        );
+    }
+
     /// A store that fails after both probes report what actually failed, never a stand-in. A
     /// database another connection holds in exclusive locking mode is the cheapest real failure to
     /// produce here.
@@ -1963,7 +2120,10 @@ mod tests {
         let error = runtime.block_on(async {
             match mindcore_sqlite::MindStore::open(&store_path).await {
                 Ok(_) => panic!("garbage is not a database"),
-                Err(error) => error,
+                Err(mindcore_sqlite::StoreError::Sqlx(error)) => error,
+                Err(mindcore_sqlite::StoreError::Schema(refusal)) => {
+                    panic!("garbage is a storage failure, not a schema refusal: {refusal:?}")
+                }
             }
         });
         let details = store_open_details(&store_path, &error).expect("details");

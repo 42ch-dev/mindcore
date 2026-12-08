@@ -92,18 +92,14 @@ its records; a pre-release checkout whose `0001_init.sql` differs from the locke
 [Storage compatibility](storage-compatibility.md) is the full contract for what `open` accepts and
 refuses.
 
-`MindStore::open` runs the embedded migrator and compares it with the rows recorded in
-`_sqlx_migrations`. The embedded set is `0001_init.sql` and `0002_minds.sql`; the lock still lists
-`0001` alone, so `0002` is pending rather than published. Each recorded state resolves as follows:
-
-- **At version 1** — the published set: accepted, and `0002_minds.sql` is applied on top.
-- **At version 2, recorded by an earlier `0002`** — the version is embedded, so the differing
-  checksum is refused with SQLx's `VersionMismatch(2)`, not `VersionMissing`. A pre-release
-  checkout whose `0001_init.sql` changed hits `VersionMismatch(1)` the same way.
-- **Above the embedded maximum** — a recorded version the embedded set does not contain: refused
-  with SQLx's `VersionMissing(<version>)`.
-- **A pending file that reruns over tables already present** — refused with `ExecuteMigration`.
-
-Recreate the file only for one of those migration mismatches, or move it aside first if you want to
-keep it. A busy or locked database, an I/O error or a permissions problem is not a migration
-mismatch: fix the cause and retry `open` instead of recreating the file.
+`MindStore::open` takes the store root's open lock, classifies `_sqlx_migrations` on one connection
+and migrates forward from a known prefix. A database it cannot serve is refused by typed name —
+`schema_newer`, `schema_divergent`, `schema_unrecognized` or `schema_dirty` — and keeps its bytes,
+including a pending `-wal`. Keep a refused store (or a copy, with its sidecars). A newer store opens
+under a build that embeds every applied version; a changed checksum opens only under a build whose
+embedded file for that version has exactly the recorded checksum; a gap is refused by every build
+that still expects the missing version, the producing build included, and opens only under a build
+whose embedded set is exactly the observed applied versions with their checksums (a repaired build);
+a dirty store needs a known-good copy or a diagnosed repair. Recreating it is never a recovery step, and a
+downgrade is not one either. [Storage compatibility](storage-compatibility.md) is the full contract,
+including recovery per refusal kind.
