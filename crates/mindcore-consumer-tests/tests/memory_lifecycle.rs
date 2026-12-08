@@ -1,7 +1,13 @@
-//! The external Memory lifecycle proof over the public `mindcore-runtime` API only: one caller's
-//! handle stays open across the owner revoking its grant, and the next subject, candidate and
-//! record operation on that same handle is refused by live admission. No handle is reopened and
-//! no cached row stands in for the adapter's own per-operation grant read.
+//! The external Memory lifecycle proof over the public `mindcore-runtime` API only.
+//!
+//! One journey drives the whole owner lifecycle and reopens the store between every phase: the
+//! subject is ensured, read, fenced and unfenced; a capture's pending candidate is discovered and
+//! dismissed; a record is created, corrected, promoted and tombstoned; a grant is issued, read by
+//! its grantee and revoked; the space is frozen and thawed. Two further proofs cover what a
+//! reopened store must not change: one caller's handle stays open across the owner revoking its
+//! grant, and the next subject, candidate and record operation on that same handle is refused by
+//! live admission with no reopen and no cached row standing in for the adapter's own per-operation
+//! grant read; and a non-admin caller listing grants sees only its own.
 //!
 //! Nothing here constructs an internal DTO or opens a transaction: every request and answer is
 //! one of the SPOKE DTOs the runtime re-exports, and the store is an ordinary `MindStore`.
@@ -10,8 +16,10 @@ use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
     journal_dir, CallerId, Capture, MemoryCandidatesDismissRequest, MemoryCandidatesGetRequest,
     MemoryCandidatesListRequest, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
-    MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest, MemoryRecordsGetRequest,
-    MemoryRecordsListRequest, MemorySubjectsEnsureRequest, MemorySubjectsGetRequest, Mind,
+    MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest,
+    MemoryRecordsGetRequest, MemoryRecordsListRequest, MemoryRecordsPromoteRequest,
+    MemoryRecordsUpdateRequest, MemorySpacesFreezeRequest, MemorySpacesUnfreezeRequest,
+    MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest, MemorySubjectsGetRequest, Mind,
     MindStore, SpokeRejectCode, SpokeResult,
 };
 use serde_json::json;
@@ -50,6 +58,23 @@ fn subjects_ensure(space_id: &str) -> MemorySubjectsEnsureRequest {
 fn subjects_get(space_id: &str) -> MemorySubjectsGetRequest {
     serde_json::from_value(json!({ "space_id": space_id, "subject_id": SUBJECT }))
         .expect("a subject read request")
+}
+
+fn subjects_fence(
+    space_id: &str,
+    action: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemorySubjectsFenceRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT,
+        "action": action,
+        "target": { "type": "subject" },
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a fence request")
 }
 
 fn candidates_list(space_id: &str) -> MemoryCandidatesListRequest {
@@ -101,6 +126,87 @@ fn records_list(space_id: &str) -> MemoryRecordsListRequest {
         "selection": { "mode": "subject_all" },
     }))
     .expect("a record list request")
+}
+
+fn records_list_with(space_id: &str, include_tombstoned: bool) -> MemoryRecordsListRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT,
+        "selection": { "mode": "subject_all" },
+        "include_tombstoned": include_tombstoned,
+    }))
+    .expect("a record list request")
+}
+
+fn record_update(
+    space_id: &str,
+    record_id: &str,
+    expected_revision: u64,
+    text: &str,
+    key: &str,
+) -> MemoryRecordsUpdateRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "record_id": record_id,
+        "content": { "text": text },
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a record update request")
+}
+
+fn record_promote(
+    space_id: &str,
+    record_id: &str,
+    expected_revision: u64,
+    context_id: &str,
+    key: &str,
+) -> MemoryRecordsPromoteRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "record_id": record_id,
+        "expected_revision": expected_revision,
+        "target_scope": { "visibility": "context", "context_id": context_id },
+        "idempotency_key": key,
+    }))
+    .expect("a record promotion request")
+}
+
+fn record_delete(
+    space_id: &str,
+    record_id: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemoryRecordsDeleteRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "record_id": record_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a record deletion request")
+}
+
+fn freeze_request(space_id: &str, expected_revision: u64, key: &str) -> MemorySpacesFreezeRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a freeze request")
+}
+
+fn unfreeze_request(
+    space_id: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemorySpacesUnfreezeRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("an unfreeze request")
 }
 
 fn grants_list(space_id: &str) -> MemoryGrantsListRequest {
@@ -362,4 +468,444 @@ async fn a_revoked_grant_is_refused_by_the_next_operation_on_the_open_handle() {
         .get_record(&record_get(&space_id, &record_id))
         .await));
     assert_eq!(unchanged["record"]["revision"], 1);
+}
+
+/// The whole owner lifecycle over the public API, and the store reopened between every phase: a
+/// subject is ensured, read, fenced and unfenced; a capture's pending candidate is discovered and
+/// dismissed; a record is created, corrected, promoted and tombstoned; grants are issued, listed
+/// and revoked; the space is frozen and thawed. Every phase's observations come from a fresh
+/// `MindStore` and a fresh handle, so nothing reads a cached row.
+#[tokio::test]
+async fn the_owner_lifecycle_survives_a_store_reopen() {
+    let dir = TempDir::new().expect("temporary root");
+    let store_path = dir.path().join("minds.db");
+    std::fs::create_dir_all(dir.path().join("journal")).expect("the journal root");
+    let space_id = {
+        let store = MindStore::open(&store_path)
+            .await
+            .expect("the authority store");
+        let created = ok(minds::create(
+            &store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("Wren".to_string()),
+                owner: CallerId::new(OWNER),
+            },
+        )
+        .await);
+        let space_id = created.id.as_str().to_string();
+        store.close().await;
+        space_id
+    };
+    let caller = CallerId::new(OWNER);
+    let mind_id = mindcore_runtime::MindId::new(space_id.clone());
+    // The reopen under test: every phase opens its own store and handle from the same file.
+    let reopen = |path: &std::path::Path, caller: &CallerId, mind_id: &mindcore_runtime::MindId| {
+        let path = path.to_path_buf();
+        let caller = caller.clone();
+        let mind_id = mind_id.clone();
+        async move {
+            let store = MindStore::open(&path)
+                .await
+                .expect("the authority store reopens");
+            let handle = match Mind::open(&store, &caller, &mind_id).await {
+                SpokeResult::Ok(handle) => handle.with_journal_publisher(journal_dir(
+                    path.parent().expect("a directory").join("journal"),
+                )),
+                SpokeResult::Reject(reject) => panic!("{}: {}", reject.code, reject.message),
+            };
+            (store, handle)
+        }
+    };
+
+    // Phase 1 — subject ensure, read, fence and unfence.
+    {
+        let (store, handle) = reopen(&store_path, &caller, &mind_id).await;
+        let created = value_of!(&ok(handle
+            .ensure_subject(&subjects_ensure(&space_id))
+            .await));
+        assert_eq!(created["result"]["created"], true);
+        assert_eq!(created["result"]["status"], "active");
+        assert_eq!(created["result"]["revision"], 1);
+        let again = value_of!(&ok(handle
+            .ensure_subject(&subjects_ensure(&space_id))
+            .await));
+        assert_eq!(
+            again["result"]["created"], false,
+            "a repeated ensure preserves the subject"
+        );
+        assert_eq!(again["result"]["revision"], 1);
+        let read = value_of!(&ok(handle.get_subject(&subjects_get(&space_id)).await));
+        assert_eq!(read["subject"]["status"], "active");
+        let fenced = value_of!(&ok(handle
+            .fence_subject(&subjects_fence(&space_id, "fence", 1, "lifecycle-fence"))
+            .await));
+        assert_eq!(fenced["result"]["status"], "fenced");
+        assert_eq!(fenced["result"]["revision"], 2);
+        let unfenced = value_of!(&ok(handle
+            .fence_subject(&subjects_fence(
+                &space_id,
+                "unfence",
+                2,
+                "lifecycle-unfence",
+            ))
+            .await));
+        assert_eq!(unfenced["result"]["status"], "active");
+        assert_eq!(unfenced["result"]["revision"], 3);
+        store.close().await;
+    }
+
+    // Phase 2 — the fenced subject refuses a write, and a reopen keeps the fence.
+    {
+        let (store, handle) = reopen(&store_path, &caller, &mind_id).await;
+        let read = value_of!(&ok(handle.get_subject(&subjects_get(&space_id)).await));
+        assert_eq!(
+            read["subject"]["revision"], 3,
+            "the unfence survived the reopen"
+        );
+        ok(handle
+            .fence_subject(&subjects_fence(&space_id, "fence", 3, "lifecycle-fence-2"))
+            .await);
+        let content = json!({ "text": "a write under a fenced subject" });
+        let extensions = json!({
+            "mindcore": {
+                "source_id": "docs/lifecycle-fenced",
+                "quote_span": { "start": 0, "end": 32 },
+            }
+        });
+        assert_eq!(
+            refused_code(
+                handle
+                    .capture(&Capture {
+                        subject: SUBJECT,
+                        context: None,
+                        content: &content,
+                        occurred_at: None,
+                        kind_hint: None,
+                        idempotency_key: "cap-fenced",
+                        extensions: Some(&extensions),
+                    })
+                    .await
+            ),
+            SpokeRejectCode::SubjectFenced,
+            "a fenced subject refuses the next write on a reopened handle"
+        );
+        let unfenced = value_of!(&ok(handle
+            .fence_subject(&subjects_fence(
+                &space_id,
+                "unfence",
+                4,
+                "lifecycle-unfence-2",
+            ))
+            .await));
+        assert_eq!(unfenced["result"]["status"], "active");
+        assert_eq!(unfenced["result"]["revision"], 5);
+        store.close().await;
+    }
+
+    // Phase 3 — a capture's pending candidate is discovered after reopen and dismissed.
+    let (candidate_id, record_id) = {
+        let (store, handle) = reopen(&store_path, &caller, &mind_id).await;
+        let content = json!({ "text": "the north gate opens at dawn" });
+        let extensions = json!({
+            "mindcore": {
+                "source_id": "docs/lifecycle",
+                "quote_span": { "start": 0, "end": 27 },
+            }
+        });
+        let captured = value_of!(&ok(handle
+            .capture(&Capture {
+                subject: SUBJECT,
+                context: None,
+                content: &content,
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: "cap-lifecycle",
+                extensions: Some(&extensions),
+            })
+            .await));
+        let candidate_id = captured["result"]["candidate_ids"][0]
+            .as_str()
+            .expect("a candidate id")
+            .to_string();
+        let record = value_of!(&ok(handle
+            .create_record(&record_create(
+                &space_id,
+                "rec-lifecycle",
+                "the gate is open",
+            ))
+            .await));
+        assert_eq!(record["result"]["revision"], 1);
+        let record_id = record["result"]["record_id"]
+            .as_str()
+            .expect("a record id")
+            .to_string();
+        store.close().await;
+        (candidate_id, record_id)
+    };
+    {
+        let (store, handle) = reopen(&store_path, &caller, &mind_id).await;
+        let candidates = value_of!(&ok(handle
+            .list_candidates(&candidates_list(&space_id))
+            .await));
+        let pending = candidates["candidates"]
+            .as_array()
+            .expect("a candidate page");
+        assert_eq!(
+            pending.len(),
+            1,
+            "the pending candidate survived the reopen"
+        );
+        assert_eq!(pending[0]["candidate_id"], candidate_id.as_str());
+        let read = value_of!(&ok(handle
+            .get_candidate(&candidates_get(&space_id, &candidate_id))
+            .await));
+        assert_eq!(read["candidate"]["status"], "pending");
+        assert_eq!(read["candidate"]["revision"], 1);
+        let dismissed = value_of!(&ok(handle
+            .dismiss_candidate(&candidates_dismiss(
+                &space_id,
+                &candidate_id,
+                1,
+                "lifecycle-dismiss",
+            ))
+            .await));
+        assert_eq!(dismissed["status"], "committed");
+        assert_eq!(dismissed["result"]["outcome"], "dismissed");
+        let replayed = value_of!(&ok(handle
+            .dismiss_candidate(&candidates_dismiss(
+                &space_id,
+                &candidate_id,
+                1,
+                "lifecycle-dismiss",
+            ))
+            .await));
+        assert_eq!(
+            replayed["receipt_id"], dismissed["receipt_id"],
+            "the same key replays the dismissal"
+        );
+        assert_eq!(
+            refused_code(
+                handle
+                    .dismiss_candidate(&candidates_dismiss(
+                        &space_id,
+                        &candidate_id,
+                        1,
+                        "lifecycle-dismiss-stale",
+                    ))
+                    .await
+            ),
+            SpokeRejectCode::CandidateConsumed,
+            "a consumed candidate refuses a second dismissal"
+        );
+        let consumed = value_of!(&ok(handle
+            .get_candidate(&candidates_get(&space_id, &candidate_id))
+            .await));
+        assert_eq!(consumed["candidate"]["status"], "consumed");
+        assert_eq!(consumed["candidate"]["revision"], 2);
+        let page = value_of!(&ok(handle
+            .list_candidates(&candidates_list(&space_id))
+            .await));
+        let listed = page["candidates"].as_array().expect("a candidate page");
+        assert_eq!(
+            listed.len(),
+            1,
+            "the default selection keeps the consumed candidate"
+        );
+        assert_eq!(listed[0]["candidate_id"], candidate_id.as_str());
+        assert_eq!(listed[0]["status"], "consumed");
+        assert_eq!(
+            listed[0]["revision"], 2,
+            "the dismissal bumped the revision once"
+        );
+        store.close().await;
+    }
+
+    // Phase 4 — the record is corrected, promoted and tombstoned, its revision carried by replay.
+    {
+        let (store, handle) = reopen(&store_path, &caller, &mind_id).await;
+        let updated = value_of!(&ok(handle
+            .update_record(&record_update(
+                &space_id,
+                &record_id,
+                1,
+                "the gate is open until dusk",
+                "lifecycle-update",
+            ))
+            .await));
+        assert_eq!(updated["result"]["revision"], 2);
+        assert_eq!(
+            refused_code(
+                handle
+                    .update_record(&record_update(
+                        &space_id,
+                        &record_id,
+                        1,
+                        "a stale correction",
+                        "lifecycle-update-stale",
+                    ))
+                    .await
+            ),
+            SpokeRejectCode::RevisionConflict,
+            "a stale revision refuses"
+        );
+        let promoted = value_of!(&ok(handle
+            .promote_record(&record_promote(
+                &space_id,
+                &record_id,
+                2,
+                "ctx_room",
+                "lifecycle-promote",
+            ))
+            .await));
+        assert_eq!(promoted["result"]["revision"], 3);
+        assert_eq!(
+            promoted["result"]["scope"],
+            json!({ "visibility": "context", "context_id": "ctx_room" })
+        );
+        let listed = value_of!(&ok(handle.list_records(&records_list(&space_id)).await));
+        assert_eq!(
+            listed["records"].as_array().expect("a record page").len(),
+            1,
+            "the promoted record is still the subject's"
+        );
+        let deleted = value_of!(&ok(handle
+            .delete_record(&record_delete(&space_id, &record_id, 3, "lifecycle-delete",))
+            .await));
+        assert_eq!(deleted["result"]["tombstoned"], true);
+        let tombstone = value_of!(&ok(handle
+            .get_record(&record_get(&space_id, &record_id))
+            .await));
+        assert_eq!(tombstone["record"]["content"]["text"], "");
+        assert!(tombstone["record"]["tombstone"].is_object());
+        assert_eq!(tombstone["record"]["revision"], 4);
+        let live = value_of!(&ok(handle.list_records(&records_list(&space_id)).await));
+        assert_eq!(
+            live["records"].as_array().expect("a record page").len(),
+            0,
+            "a tombstoned record is not a live selection"
+        );
+        store.close().await;
+    }
+    {
+        let (store, handle) = reopen(&store_path, &caller, &mind_id).await;
+        let tombstone = value_of!(&ok(handle
+            .get_record(&record_get(&space_id, &record_id))
+            .await));
+        assert_eq!(
+            tombstone["record"]["revision"], 4,
+            "the tombstone survived the reopen"
+        );
+        let with_tombstones = value_of!(&ok(handle
+            .list_records(&records_list_with(&space_id, true))
+            .await));
+        assert_eq!(
+            with_tombstones["records"]
+                .as_array()
+                .expect("a record page")
+                .len(),
+            1,
+            "the administrative selection keeps the tombstone"
+        );
+        store.close().await;
+    }
+
+    // Phase 5 — grants are issued, listed by the grantee, revoked, and the revocation is live.
+    let grant_id = {
+        let (store, handle) = reopen(&store_path, &caller, &mind_id).await;
+        let issued = value_of!(&ok(handle
+            .issue_grant(&grant_request(&space_id, MIRA, "lifecycle-grant"))
+            .await));
+        assert_eq!(issued["result"]["revision"], 1);
+        let grant_id = issued["result"]["grant_id"]
+            .as_str()
+            .expect("a grant id")
+            .to_string();
+        let all = value_of!(&ok(handle.list_grants(&grants_list(&space_id)).await));
+        let ids: Vec<&str> = all["grants"]
+            .as_array()
+            .expect("a grant page")
+            .iter()
+            .map(|grant| grant["grant_id"].as_str().expect("a grant id"))
+            .collect();
+        assert!(
+            ids.contains(&grant_id.as_str()),
+            "the owner's list names the issued grant"
+        );
+        store.close().await;
+        grant_id
+    };
+    let (store, owner) = reopen(&store_path, &caller, &mind_id).await;
+    let mira = match Mind::open(&store, &CallerId::new(MIRA), &mind_id).await {
+        SpokeResult::Ok(handle) => handle,
+        SpokeResult::Reject(reject) => panic!("{}: {}", reject.code, reject.message),
+    };
+    let own = value_of!(&ok(mira.list_grants(&grants_list(&space_id)).await));
+    assert_eq!(
+        own["grants"].as_array().expect("a grant page").len(),
+        1,
+        "the grantee reads its own grant after the reopen"
+    );
+    let revoked = value_of!(&ok(owner
+        .revoke_grant(&grant_revoke(&space_id, &grant_id, 1, "lifecycle-revoke"))
+        .await));
+    assert_eq!(revoked["result"]["revoked"], true);
+    // No reopen of the grantee handle: the next operation re-reads the live grants.
+    assert_eq!(
+        refused_code(mira.get_subject(&subjects_get(&space_id)).await),
+        SpokeRejectCode::NotAuthorized,
+        "the revocation reached the already-open grantee handle"
+    );
+    store.close().await;
+
+    // Phase 6 — freeze refuses the next mutation and leaves reads answering; unfreeze resumes.
+    {
+        let (store, handle) = reopen(&store_path, &caller, &mind_id).await;
+        let frozen = value_of!(&ok(handle
+            .freeze(&freeze_request(&space_id, 1, "lifecycle-freeze"))
+            .await));
+        assert_eq!(frozen["result"]["status"], "frozen");
+        assert_eq!(frozen["result"]["revision"], 2);
+        assert_eq!(
+            refused_code(
+                handle
+                    .create_record(&record_create(&space_id, "rec-frozen", "no"))
+                    .await
+            ),
+            SpokeRejectCode::SpaceFrozen,
+            "the freeze refuses the next mutation on the open handle"
+        );
+        assert_eq!(
+            refused_code(handle.ensure_subject(&subjects_ensure(&space_id)).await),
+            SpokeRejectCode::SpaceFrozen,
+            "the freeze gate covers ensure subject"
+        );
+        let read = value_of!(&ok(handle.get_subject(&subjects_get(&space_id)).await));
+        assert_eq!(
+            read["subject"]["status"], "active",
+            "a read is not freeze gated"
+        );
+        store.close().await;
+    }
+    {
+        let (store, handle) = reopen(&store_path, &caller, &mind_id).await;
+        let frozen = value_of!(&ok(handle.get_subject(&subjects_get(&space_id)).await));
+        assert_eq!(
+            frozen["subject"]["status"], "active",
+            "the frozen status is the space's, not the subject's"
+        );
+        let unfrozen = value_of!(&ok(handle
+            .unfreeze(&unfreeze_request(&space_id, 2, "lifecycle-unfreeze"))
+            .await));
+        assert_eq!(unfrozen["result"]["status"], "active");
+        assert_eq!(unfrozen["result"]["revision"], 3);
+        let created = value_of!(&ok(handle
+            .create_record(&record_create(&space_id, "rec-thawed", "after the thaw"))
+            .await));
+        assert_eq!(
+            created["status"], "committed",
+            "the reopened handle resumes after the unfreeze"
+        );
+        store.close().await;
+    }
 }
