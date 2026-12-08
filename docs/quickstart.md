@@ -351,10 +351,13 @@ live `recall` grant, and an unsettled intent anywhere in the Mind withholds the 
 `recall_context` and `absorb` are the other two workflow operations on the same handle and the same
 `MindProviders`. `recall_context` packs the recall page and the Mind's knowledge into a
 `ContextPack` under a token budget; without an embedder or reasoner it keeps the existing lexical
-ranking. `absorb` runs one capture through the injected reasoner and optional lens and answers
-`Settled`, `Pending` or `Dropped` for each candidate; without a reasoner every fresh candidate stays
-`Pending` and that decision is durable, so a later replay reports it. Both revalidate the page their
-provider saw and refuse `RevisionConflict` when it moved.
+ranking. Its knowledge side goes through the bounded 512-row list, so a Mind with more than 512
+live knowledge rows answers `InternalError` instead of a pack, and pagination does not compose into
+the workflow yet (tracked as `I-000314`). `absorb` runs one capture through the injected reasoner
+and optional lens and answers `Settled`, `Pending` or `Dropped` for each candidate; without a
+reasoner every fresh candidate stays `Pending` and that decision is durable, so a later replay
+reports it. Both revalidate the page their provider saw and refuse `RevisionConflict` when it
+moved.
 
 ## 8. Import sources, produce a Mind and resume an interrupted run
 
@@ -750,9 +753,12 @@ a cold reopen — is
 [`crates/mindcore-consumer-tests/tests/knowledge_journey.rs`](../crates/mindcore-consumer-tests/tests/knowledge_journey.rs).
 
 The whole consumer MVP — registry, source corpus and persisted report, lifecycle, grants and
-freeze, adoption, search, 513+ pagination, `recall_context`/`absorb` and the existing consumption
-calls — runs as one journey after a cold reopen in
+freeze, adoption, search, `recall_context`/`absorb` and the existing consumption calls — runs as
+one journey after a cold reopen in
 [`crates/mindcore-consumer-tests/tests/consumer_mvp.rs`](../crates/mindcore-consumer-tests/tests/consumer_mvp.rs).
+`recall_context` runs before that journey's 513-row phase because it reads knowledge through the
+bounded 512-row list: beyond 512 live knowledge rows the workflow answers `InternalError`, and
+pagination is not composed into it (`I-000314`).
 
 ## Run the full story
 

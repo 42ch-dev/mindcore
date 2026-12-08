@@ -278,10 +278,14 @@ cargo test --locked -p mindcore-consumer-tests --test consumer_mvp
 ```
 
 `consumer_mvp` is the acceptance journey: after a cold reopen it exercises every owner-named
-capability in order — registry, sources and the persisted report, candidate/subject/record/grant/
-freeze lifecycle, adoption, document search, 513+ entry pagination, `recall_context`, `absorb`
-(settle, pending, replay and revalidation), `deliberate`, and the existing
-capture/review/recall/cognition_read/knowledge get/put/list surface.
+capability — registry, sources and the persisted report, candidate/subject/record/grant/freeze
+lifecycle, adoption, document search, `recall_context`, `absorb` (settle, pending, replay and
+revalidation), `deliberate`, and the existing
+capture/review/recall/cognition_read/knowledge get/put/list surface — and then proves exact-once
+pagination over 513+ live knowledge rows. `recall_context` reads knowledge through the bounded
+512-row list, so the journey runs it before the 513-row phase: a Mind with more than 512 live
+knowledge rows answers `InternalError`, and pagination does not compose into the workflow yet
+(tracked as `I-000314`).
 
 ## Serving a peer
 

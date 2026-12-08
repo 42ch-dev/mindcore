@@ -13,6 +13,7 @@ publish = false
 # result, refusal and receipt types every façade call answers with are re-exported there.
 mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-alpha.1" }
 async-trait.workspace = true
+blake3 = "1"
 serde_json.workspace = true
 tempfile = "3.27.0"
 tokio.workspace = true

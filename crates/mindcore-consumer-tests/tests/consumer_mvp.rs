@@ -55,7 +55,8 @@ const BETA: &str = "Beta: the gate stays closed.\n";
 /// The extractor's Beta claim says what the Beta chunk does not, so its rejection is evidenced.
 const BETA_CLAIM: &str = "Beta: the gate is open.";
 const DELTA: &str = "Delta: the gate was repaired.\n";
-const DELTA_REVISION: &str = "Delta: the gate was repaired by the mason.";
+/// A restatement the Delta chunk supports; the revision may not introduce an actor it lacks.
+const DELTA_REVISION: &str = "The gate was repaired.";
 const GAMMA: &str = "Gamma: the gate was painted green.\n";
 const ROWS: u32 = 513;
 const DOCUMENT: &str = "spec.notes";
@@ -847,14 +848,6 @@ fn token_budget() -> NonZeroUsize {
     NonZeroUsize::new(4096).expect("a non-zero budget")
 }
 
-fn document_bytes(import: &DocumentImport) -> BTreeMap<String, String> {
-    import
-        .documents
-        .iter()
-        .map(|document| (document.entry_id.clone(), document.bytes.clone()))
-        .collect()
-}
-
 #[tokio::test]
 async fn the_whole_consumer_mvp_survives_a_reopen() {
     let extractor_calls = Arc::new(AtomicUsize::new(0));
@@ -882,7 +875,6 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
 
     let host = host().await;
     let import = sources();
-    let source_bytes = document_bytes(&import);
     let mind = host.mind.clone();
     let owner = CallerId::new(OWNER);
 
@@ -921,7 +913,11 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
     for (admitted, source) in imported.documents.iter().zip(&import.documents) {
         assert_eq!(admitted.entry_id, source.entry_id);
         assert_eq!(admitted.version, 1);
-        assert_eq!(admitted.digest.len(), 64, "a document carries BLAKE3");
+        assert_eq!(
+            admitted.digest,
+            blake3::hash(source.bytes.as_bytes()).to_hex().to_string(),
+            "the document digest is BLAKE3 over the imported bytes"
+        );
         assert_eq!(
             ok(handle
                 .read_document(&source.entry_id, admitted.version)
@@ -965,6 +961,18 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
         )
         .await;
 
+    // Row 1 after reopen — the same registry reads answer from the rebuilt composition.
+    let listed = ok(minds::list(&host.store, &owner).await);
+    assert_eq!(listed.len(), 1, "the reopened owner still lists the Mind");
+    assert_eq!(listed[0].id.as_str(), mind);
+    let row = ok(minds::get(&host.store, &owner, &host.mind_id()).await);
+    assert_eq!(row.id.as_str(), mind);
+    assert_eq!(
+        refused(Mind::open(&host.store, &stranger, &host.mind_id()).await),
+        SpokeRejectCode::NotFound,
+        "the reopened store still refuses an unadmitted open"
+    );
+
     // Rows 2, 3 and 4 — the pinned source map and chunk spans survive reopen; the persisted
     // report is unchanged until the resume; resume calls only the interrupted chunk.
     let after_reopen = ok(handle.ingest_status("run-mvp").await);
@@ -972,16 +980,21 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
     let replay = ok(handle.import_documents(&import).await);
     assert_eq!(replay.request_id, imported.request_id);
     assert_eq!(replay.documents, imported.documents);
-    for document in &import.documents {
+    let mut reopened_bytes: BTreeMap<String, String> = BTreeMap::new();
+    for (admitted, document) in replay.documents.iter().zip(&import.documents) {
+        let bytes = ok(handle.read_document(&document.entry_id, 1).await).bytes;
+        assert_eq!(bytes, document.bytes);
         assert_eq!(
-            ok(handle.read_document(&document.entry_id, 1).await).bytes,
-            document.bytes
+            admitted.digest,
+            blake3::hash(bytes.as_bytes()).to_hex().to_string(),
+            "the reopened document digest is BLAKE3 over its exact bytes"
         );
         assert_eq!(
             refused(handle.read_document(&document.entry_id, 2).await),
             SpokeRejectCode::NotFound,
             "a resume writes no later document version"
         );
+        reopened_bytes.insert(document.entry_id.clone(), bytes);
     }
     let resumed = ok(handle.resume_ingest("run-mvp").await);
     assert_eq!(resumed.state, "completed", "{resumed:?}");
@@ -1024,7 +1037,7 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
     assert!(report
         .chunks
         .iter()
-        .all(|chunk| chunk.digest.len() == 64 && chunk.byte_end > chunk.byte_start));
+        .all(|chunk| chunk.byte_end > chunk.byte_start));
     let mut per_document: BTreeMap<&str, Vec<&mindcore_runtime::ingest::IngestChunkReport>> =
         BTreeMap::new();
     for chunk in &report.chunks {
@@ -1034,11 +1047,18 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
             .push(chunk);
     }
     for (document_id, chunks) in &per_document {
-        let bytes = source_bytes.get(*document_id).expect("a reported source");
+        let bytes = reopened_bytes.get(*document_id).expect("a reported source");
         let mut rebuilt = String::new();
         let mut cursor = 0u64;
         for chunk in chunks {
             assert_eq!(chunk.byte_start, cursor, "chunk spans are contiguous");
+            assert_eq!(
+                chunk.digest,
+                blake3::hash(&bytes.as_bytes()[chunk.byte_start as usize..chunk.byte_end as usize])
+                    .to_hex()
+                    .to_string(),
+                "the chunk digest is BLAKE3 over its exact span"
+            );
             rebuilt.push_str(&bytes[chunk.byte_start as usize..chunk.byte_end as usize]);
             cursor = chunk.byte_end;
         }

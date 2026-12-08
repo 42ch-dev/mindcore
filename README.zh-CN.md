@@ -241,10 +241,13 @@ cargo test --locked -p mindcore-consumer-tests --test knowledge_journey
 cargo test --locked -p mindcore-consumer-tests --test consumer_mvp
 ```
 
-`consumer_mvp` 是验收旅程：冷重开之后按顺序走完所有 owner 命名能力——registry、源文档与持久化
-report、candidate/subject/record/grant/freeze 生命周期、adoption、文档搜索、513+ entry 分页、
-`recall_context`、`absorb`（settle、pending、replay 与 revalidation）、`deliberate`，以及既有的
-capture/review/recall/cognition_read/knowledge get/put/list 表面。
+`consumer_mvp` 是验收旅程：冷重开之后走完所有 owner 命名能力——registry、源文档与持久化
+report、candidate/subject/record/grant/freeze 生命周期、adoption、文档搜索、`recall_context`、
+`absorb`（settle、pending、replay 与 revalidation）、`deliberate`，以及既有的
+capture/review/recall/cognition_read/knowledge get/put/list 表面——最后再证明 513+ 存活
+knowledge 行的 exact-once 分页。`recall_context` 的知识读取走有界的 512 行列表，因此旅程在
+513 行阶段之前执行它：存活 knowledge 行超过 512 行时 `recall_context` 返回 `InternalError`，
+分页目前不能组合进该 workflow（记录为 `I-000314`）。
 
 ## 服务对端
 
