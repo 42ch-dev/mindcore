@@ -9,17 +9,30 @@ use spoke_operations::SpokeRejectCode;
 use sqlx::SqlitePool;
 
 /// A pool on the same file without the migrator, so a test can build or doctor the database.
+///
+/// It never sets a journal mode, so a fixture it creates is a real non-WAL (rollback journal)
+/// database — the input a refusal must leave untouched.
 async fn raw_pool(path: &Path) -> SqlitePool {
     sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
                 .filename(path)
-                .create_if_missing(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+                .create_if_missing(true),
         )
         .await
         .expect("open a raw pool on the store file")
+}
+
+/// The journal mode the file persists, read without setting one.
+async fn journal_mode(path: &Path) -> String {
+    let pool = raw_pool(path).await;
+    let mode = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&pool)
+        .await
+        .expect("read the journal mode");
+    pool.close().await;
+    mode
 }
 
 /// Every version the embedded set carries, in application order.
@@ -56,14 +69,15 @@ async fn applied_versions(store: &MindStore) -> Vec<i64> {
 async fn an_unknown_newer_version_is_refused_without_touching_the_file() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
-    MindStore::open(&path)
-        .await
-        .expect("open store")
-        .close()
-        .await;
 
+    // A real non-WAL database: the migration set is written by a rollback-journal connection, so
+    // the refusal has a header to preserve.
     const NEWER: i64 = 9_999;
     let pool = raw_pool(&path).await;
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("write the embedded set without WAL");
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
          VALUES (?1, 'written by a newer build', TRUE, X'00', -1)",
@@ -73,6 +87,11 @@ async fn an_unknown_newer_version_is_refused_without_touching_the_file() {
     .await
     .expect("record the newer migration");
     pool.close().await;
+    assert_eq!(
+        journal_mode(&path).await,
+        "delete",
+        "the fixture is a real non-WAL database"
+    );
 
     let before = file_bytes(&path);
     let refused = refusal(
@@ -145,6 +164,11 @@ async fn an_unfinished_migration_is_refused_as_dirty() {
         .await
         .expect("mark the last migration unfinished");
     pool.close().await;
+    assert_eq!(
+        journal_mode(&path).await,
+        "wal",
+        "a store this build wrote is WAL"
+    );
 
     let before = file_bytes(&path);
     let refused = refusal(
@@ -176,6 +200,11 @@ async fn a_nonempty_file_without_a_migration_table_is_refused_before_one_is_crea
         .await
         .expect("write a foreign table");
     pool.close().await;
+    assert_eq!(
+        journal_mode(&path).await,
+        "delete",
+        "the fixture is a real non-WAL database"
+    );
 
     let before = file_bytes(&path);
     let refused = refusal(
@@ -242,6 +271,11 @@ async fn a_known_older_set_takes_the_remaining_migrations() {
         "the pending file was applied"
     );
     store.close().await;
+    assert_eq!(
+        journal_mode(&path).await,
+        "wal",
+        "a served file is moved to WAL after classification"
+    );
 }
 
 /// A missing or empty file is a new store, not an unrecognized schema.
@@ -256,6 +290,11 @@ async fn new_and_empty_files_open() {
         .expect("an empty file is a new store");
     assert_eq!(applied_versions(&store).await, embedded_versions());
     store.close().await;
+    assert_eq!(
+        journal_mode(&empty).await,
+        "wal",
+        "a new store is left in WAL"
+    );
 
     let absent = temp.path().join("absent.db");
     MindStore::open(&absent)

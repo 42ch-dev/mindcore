@@ -15,18 +15,25 @@ pub(crate) static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// SQLx's migration table; preflight inspects it before the migrator does.
 const MIGRATION_TABLE: &str = "_sqlx_migrations";
 
-/// The connection settings every authority database opens with.
+/// The connection settings every authority database opens with, apart from its journal mode.
 ///
 /// One connection serializes that database's writes, which is the property the dual-store
 /// boundary relies on to keep documents out of SQLite's single write connection. A tenant
 /// authority (`crate::tenants`) and a single-file store therefore open with the same policy.
-pub(crate) fn authority_options(path: &Path) -> SqliteConnectOptions {
+fn base_options(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5))
+}
+
+/// The same policy with WAL applied at connect, for the paths that open a leaf they created.
+///
+/// WAL is a permanent change to the file's header, so `MindStore::open` cannot use this: it
+/// classifies the file first and applies WAL only once the file is known to be served.
+pub(crate) fn authority_options(path: &Path) -> SqliteConnectOptions {
+    base_options(path).journal_mode(SqliteJournalMode::Wal)
 }
 
 pub struct MindStore {
@@ -185,6 +192,15 @@ fn migration_error(error: MigrateError, applied: &[i64]) -> StoreError {
     }
 }
 
+/// The journal mode every authority database ends up in, applied once the file is known to be
+/// served: switching to WAL rewrites the file header, and a refusal must not touch the bytes.
+async fn enable_wal(conn: &mut SqliteConnection) -> Result<(), StoreError> {
+    sqlx::query("PRAGMA journal_mode = WAL")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 impl MindStore {
     /// Creates the database file when absent and applies any pending embedded migration.
     ///
@@ -206,18 +222,20 @@ impl MindStore {
     /// ([`SchemaRefusalKind::NewerSchema`]), a changed historical checksum or a gap in the applied
     /// prefix ([`SchemaRefusalKind::DivergentSchema`]), an unfinished migration
     /// ([`SchemaRefusalKind::DirtySchema`]), or user tables with no migration table
-    /// ([`SchemaRefusalKind::UnrecognizedSchema`]). A refusal touches no bytes: there is no upgrade,
-    /// downgrade, recreate or data-movement path.
+    /// ([`SchemaRefusalKind::UnrecognizedSchema`]). A refusal touches no bytes: the connection is
+    /// opened without a journal mode, and WAL — a permanent header change — is applied only after
+    /// the file is classified as one this build serves. There is no upgrade, downgrade, recreate or
+    /// data-movement path.
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
-        let options = authority_options(path);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_with(options)
+            .connect_with(base_options(path))
             .await?;
         let mut conn = pool.acquire().await?;
         let applied = preflight(&mut conn).await?;
+        enable_wal(&mut conn).await?;
         MIGRATOR
-            .run(&mut *conn)
+            .run(&mut conn)
             .await
             .map_err(|error| migration_error(error, &applied))?;
         Ok(Self {
