@@ -534,3 +534,39 @@ fn the_open_future_is_send() {
     fn assert_send<T: Send>(_: T) {}
     assert_send(MindStore::open(Path::new("unused.db")));
 }
+
+/// A direct open that must wait for the store root's lock does not stall a single-threaded
+/// executor: the wait happens on the open's startup worker, so this task still runs and can release
+/// the lock the worker is waiting for.
+#[tokio::test(flavor = "current_thread")]
+async fn a_contended_direct_open_does_not_stall_a_single_executor_thread() {
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    MindStore::open(&path)
+        .await
+        .expect("open a new store")
+        .close()
+        .await;
+
+    let artifact = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(open_lock_path(&path))
+        .expect("the lock artifact");
+    artifact.lock().expect("hold the open lock");
+    let mut open = Box::pin(MindStore::open(&path));
+    tokio::select! {
+        _ = &mut open => panic!("the open finished while the lock was held"),
+        () = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+    artifact.unlock().expect("release the open lock");
+    drop(artifact);
+
+    let store = tokio::time::timeout(Duration::from_secs(30), open)
+        .await
+        .expect("the open proceeds once the lock is released")
+        .expect("a served store");
+    store.close().await;
+}

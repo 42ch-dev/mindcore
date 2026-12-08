@@ -172,3 +172,152 @@ async fn concurrent_first_opens_of_one_tenant_serialize_on_the_root_lock() {
         "the tenant directory holds the persistent open lock"
     );
 }
+
+/// One independent caller's first open of the tenant, after a shared barrier.
+async fn first_open(
+    root: PathBuf,
+    barrier: Arc<tokio::sync::Barrier>,
+) -> Result<SqlitePool, String> {
+    let authorities = match TenantAuthorities::open(root).await {
+        SpokeResult::Ok(authorities) => authorities,
+        SpokeResult::Reject(reject) => return Err(format!("{}: {}", reject.code, reject.message)),
+    };
+    barrier.wait().await;
+    match authorities.for_tenant(TENANT).await {
+        SpokeResult::Ok(db) => Ok(db.pool.clone()),
+        SpokeResult::Reject(reject) => Err(format!("{}: {}", reject.code, reject.message)),
+    }
+}
+
+/// Q08-AC13: two independent tenant caches race the first open of one authority on a
+/// single-threaded executor. Each open's whole window runs on its startup worker, so neither can
+/// hold the only executor thread while waiting for the lock the other must release.
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_first_opens_of_one_tenant_complete_on_a_single_executor_thread() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let root = temp.path().join("root");
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            first_open(root.clone(), Arc::clone(&barrier)),
+            first_open(root.clone(), Arc::clone(&barrier)),
+        )
+    })
+    .await
+    .expect("both first opens finish on one executor thread");
+    for pool in [
+        first.expect("the first caller is served"),
+        second.expect("the second caller is served"),
+    ] {
+        let applied: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .expect("read the applied set");
+        assert_eq!(applied, embedded_versions(), "one complete migration set");
+        pool.close().await;
+    }
+}
+
+/// The applied set the authority at `path` records, or `None` while it is still being created.
+async fn applied_at(path: &Path) -> Option<Vec<i64>> {
+    let pool = raw_pool(path).await;
+    let applied = sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+        .fetch_all(&pool)
+        .await
+        .ok();
+    pool.close().await;
+    applied
+}
+
+/// Waits until the lock artifact can be taken, bounded: the dropped open's worker must be done.
+async fn wait_for_release(path: &Path) {
+    let started = std::time::Instant::now();
+    loop {
+        let artifact = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("the lock artifact exists");
+        if artifact.try_lock().is_ok() {
+            return;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the dropped open's worker did not release the open lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A caller that drops its open does not cancel the startup worker: the window still commits,
+/// closes its connection and releases the lock, so the authority it migrated serves a later open.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dropped_tenant_open_still_finishes_and_releases_the_lock() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let root = temp.path().join("root");
+    let database = authority(&root);
+    let artifact_path = database
+        .parent()
+        .expect("the tenant directory")
+        .join(".mindcore-open.lock");
+    std::fs::create_dir_all(artifact_path.parent().expect("the tenant directory"))
+        .expect("the tenant directory");
+    let artifact = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&artifact_path)
+        .expect("the lock artifact");
+    artifact.lock().expect("hold the open lock");
+
+    let authorities = authorities(&root).await;
+    let dropped = tokio::spawn({
+        let authorities = Arc::clone(&authorities);
+        async move { authorities.for_tenant(TENANT).await }
+    });
+    // Let the open reach the lock wait, then drop its caller while the worker still waits.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    dropped.abort();
+    let _ = dropped.await;
+    artifact.unlock().expect("release the open lock");
+    drop(artifact);
+
+    // The worker finishes on its own: it commits the full set and releases the lock.
+    let started = std::time::Instant::now();
+    loop {
+        if applied_at(&database).await.as_deref() == Some(&embedded_versions()[..]) {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the dropped open's worker did not finish its migration"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    wait_for_release(&artifact_path).await;
+
+    let later = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        authorities.for_tenant(TENANT),
+    )
+    .await
+    .expect("the later open finishes")
+    {
+        SpokeResult::Ok(db) => db,
+        SpokeResult::Reject(reject) => {
+            panic!(
+                "the later open is served: {}: {}",
+                reject.code, reject.message
+            )
+        }
+    };
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&later.pool)
+            .await
+            .expect("read the applied set");
+    assert_eq!(applied, embedded_versions(), "the later open is served");
+    later.pool.close().await;
+}

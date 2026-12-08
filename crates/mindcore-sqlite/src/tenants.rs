@@ -33,11 +33,11 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
-use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
 
 use crate::open_lock::OpenLock;
-use crate::store::initialize_locked;
+use crate::store::{initialize_locked, startup_worker, worker_failure};
 use crate::StoreError;
 
 /// The directory under the authority root that holds one directory per tenant.
@@ -434,14 +434,13 @@ impl Drop for LeafClaim<'_> {
 
 /// Open and migrate one tenant directory's authority database.
 ///
-/// The file is created, then claimed, then initialized: the claim precedes the first statement, so
-/// a hard link into another tenant's `authority.sqlite3` is refused without that database ever
-/// being written through this handle, and a fresh file is never initialized under an identity
-/// nobody holds. Initialization is the direct store's own path, so the tenant's directory is the
-/// store root whose open lock serializes this open with every other cooperating opener: one
-/// connection classifies the file before WAL is applied, and an incompatible schema is refused
-/// without the main database or a pending `-wal` being rewritten. The claim is committed only once
-/// the pool and its migration exist, and dropped otherwise.
+/// The whole open runs on a startup worker of its own: the directory's open lock, the file's
+/// creation, its claim, the one-connection initialization window and the served pool. Because the
+/// lock is taken before the leaf is created and claimed, a cooperating opener of the same authority
+/// waits instead of racing that creation (`create_new` would refuse the opener that lost) and never
+/// classifies a file another is halfway through initializing. The worker owns the window, so a
+/// caller that waits here — or that drops its future — never stops it; the claim is committed only
+/// once the pool exists and dropped otherwise.
 async fn open_tenant(
     tenant: &str,
     directory: &Path,
@@ -455,43 +454,68 @@ async fn open_tenant(
         SpokeResult::Ok(path) => path,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    // The root's open lock is taken before anything under the tenant directory is created or
-    // claimed: a cooperating opener of the same authority then waits instead of racing that
-    // creation (`create_new` would refuse the opener that lost), and no opener classifies a file
-    // another is halfway through initializing. It stays held through the pool's establishment.
-    let open_lock = match OpenLock::acquire(&path) {
+    let worker_tenant = tenant.to_string();
+    let worker_path = path.clone();
+    // The claim shares this process's registry, so the worker holds an owned clone rather than a
+    // borrow that could not cross the thread boundary.
+    let worker_authorities = authorities.clone();
+    let outcome = startup_worker(
+        move || open_tenant_worker(&worker_tenant, &worker_path, &worker_authorities),
+        || TenantOpen::Failed(worker_failure()),
+    )
+    .await;
+    match outcome {
+        Ok(pool) => SpokeResult::Ok(TenantDb {
+            tenant: tenant.to_string(),
+            pool,
+            directory: directory.to_path_buf(),
+            repo_path,
+        }),
+        Err(TenantOpen::Refused(reject)) => SpokeResult::Reject(reject),
+        Err(TenantOpen::Failed(error)) => open_failure(&path, error),
+    }
+}
+
+/// What one tenant's startup worker answers when it could not serve the tenant.
+enum TenantOpen {
+    /// A refusal already in the tenant envelope: a leaf that is not a regular file, or a claim
+    /// another tenant holds.
+    Refused(SpokeReject),
+    /// A store failure the async caller maps with [`open_failure`].
+    Failed(StoreError),
+}
+
+/// One tenant's whole open, run on its startup worker.
+fn open_tenant_worker(
+    tenant: &str,
+    path: &Path,
+    authorities: &TenantAuthorities,
+) -> Result<SqlitePool, TenantOpen> {
+    let open_lock = match OpenLock::acquire(path) {
         Ok(lock) => lock,
-        Err(error) => return unopenable(&path, &error.to_string()),
+        Err(error) => return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error)))),
     };
     // The file is created here, before the claim: the pool below writes to the file, so a fresh
     // leaf would otherwise be claimed only after SQLite's first statement had already run on it.
     // An existing leaf is judged by its type and never opened here, so a FIFO or a device at this
     // path cannot stall the open on a blocking write.
-    if let SpokeResult::Reject(reject) = regular_file_leaf(&path) {
-        return SpokeResult::Reject(reject);
+    if let SpokeResult::Reject(reject) = regular_file_leaf(path) {
+        return Err(TenantOpen::Refused(reject));
     }
     // The claim drops — and so releases the identity — on every path that fails before the handle
     // is cached, so a failed open never keeps a claim that could refuse a later tenant.
-    let claim = match authorities.claim_leaf(tenant, &path) {
+    let claim = match authorities.claim_leaf(tenant, path) {
         SpokeResult::Ok(claim) => claim,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        SpokeResult::Reject(reject) => return Err(TenantOpen::Refused(reject)),
     };
     #[cfg(test)]
-    note_claim_at_connect(authorities, tenant, &path);
-    let pool = match initialize_locked(&path, open_lock).await {
+    note_claim_at_connect(authorities, tenant, path);
+    let pool = match futures_executor::block_on(initialize_locked(path, open_lock)) {
         Ok(pool) => pool,
-        Err(error) => return open_failure(&path, error),
+        Err(error) => return Err(TenantOpen::Failed(error)),
     };
     claim.commit();
-    // `crate::entry::activate` is the seed transaction; starting it here rather than at
-    // `for_tenant`'s return keeps this module to the open policy and leaves the call site to the
-    // activation task, which owns the marker's gate.
-    SpokeResult::Ok(TenantDb {
-        tenant: tenant.to_string(),
-        pool,
-        directory: directory.to_path_buf(),
-        repo_path,
-    })
+    Ok(pool)
 }
 
 /// A schema this build cannot serve is named in the rejection; every other open failure keeps the

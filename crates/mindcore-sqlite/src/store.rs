@@ -214,6 +214,53 @@ pub(crate) async fn enable_wal(conn: &mut SqliteConnection) -> Result<(), StoreE
     Ok(())
 }
 
+/// The fixed failure a startup worker answers when it panics or cannot be started.
+const WORKER_FAILURE: &str = "the store initialization worker failed";
+
+pub(crate) fn worker_failure() -> StoreError {
+    StoreError::Sqlx(sqlx::Error::Configuration(WORKER_FAILURE.into()))
+}
+
+/// Runs one open to completion on a startup worker of its own and answers its result here.
+///
+/// The worker owns the whole window — the store root's lock, a tenant's leaf and claim,
+/// classification, WAL, the migrator and the served pool — so no async entry ever blocks on any of
+/// them. That is what keeps a single-threaded executor alive: a second open waiting for the same
+/// lock off the executor cannot stop the lock holder from being polled to release it. Dropping the
+/// caller's future does not cancel the worker: it still finishes its commit or rollback, closes its
+/// connections, releases its claim and the lock, and only then exits. A panic is answered as
+/// `failed()`, never as its payload.
+pub(crate) async fn startup_worker<T, E>(
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+    failed: fn() -> E,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    // The served pool spawns a maintenance task while it is created, and the worker is a plain
+    // thread: enter the caller's runtime context when it has one.
+    let context = tokio::runtime::Handle::try_current().ok();
+    let started = std::thread::Builder::new()
+        .name("mindcore-open".to_string())
+        .spawn(move || {
+            let _context = context.as_ref().map(|handle| handle.enter());
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let answer = match answer {
+                Ok(answer) => answer,
+                Err(_) => Err(failed()),
+            };
+            // A caller that dropped its future answers nothing; the window above still finished.
+            let _ = sender.send(answer);
+        });
+    if started.is_err() {
+        // The worker never ran, so nothing was opened, claimed or locked.
+        return Err(failed());
+    }
+    receiver.await.unwrap_or_else(|_| Err(failed()))
+}
+
 /// Opens the database at `path` for serving, serialized with every other cooperating opener.
 ///
 /// The store root's open lock is taken before a connection exists and held until the returned pool
@@ -311,21 +358,34 @@ async fn run_migrator(connection: &mut SqliteConnection) -> Result<(), StoreErro
 
 #[cfg(test)]
 thread_local! {
-    /// The raw handles the initialization window used, in order: the no-checkpoint configuration,
-    /// then the migrator. A unit test asserts both are the same connection.
-    static INITIALIZATION_HANDLES: std::cell::RefCell<Vec<usize>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// The raw handle the no-checkpoint configuration ran on, for the migrator to compare against.
+    static CLASSIFIED_HANDLE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
+
+#[cfg(test)]
+static IDENTITY_VIOLATION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+static CHECKED_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 fn note_initialization_handle(handle: usize) {
-    INITIALIZATION_HANDLES.with(|handles| handles.borrow_mut().push(handle));
+    CLASSIFIED_HANDLE.with(|slot| slot.set(Some(handle)));
 }
 
+/// Compares the handle the migrator runs on with the one classified, for the same-connection test.
 #[cfg(test)]
 async fn note_migration_connection(connection: &mut SqliteConnection) {
+    use std::sync::atomic::Ordering;
+
+    let classified = CLASSIFIED_HANDLE.with(std::cell::Cell::get);
     if let Ok(mut locked) = connection.lock_handle().await {
-        note_initialization_handle(locked.as_raw_handle().as_ptr() as usize);
+        let running = locked.as_raw_handle().as_ptr() as usize;
+        if classified.is_some_and(|handle| handle != running) {
+            IDENTITY_VIOLATION.store(true, Ordering::SeqCst);
+        }
+        CHECKED_WINDOWS.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -357,10 +417,15 @@ impl MindStore {
     /// as one this build serves, and the refusal connection closes with checkpoint-on-close turned
     /// off. There is no upgrade, downgrade, recreate or data-movement path.
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
-        // The whole initialization runs on one connection inside the lock. Blocking on it keeps
-        // `&mut SqliteConnection` out of this future's state: the addon polls `open` without a
-        // reactor, and a borrow held across an await would make the future non-`Send`.
-        let pool = futures_executor::block_on(initialize(path))?;
+        // The window runs on its own startup worker and this future only awaits the answer: no
+        // `&mut SqliteConnection`, no lock wait and no SQLite work is part of it, so it stays `Send`
+        // and an open that must wait for the store root's lock never blocks the executor.
+        let owned = path.to_path_buf();
+        let pool = startup_worker(
+            move || futures_executor::block_on(initialize(&owned)),
+            worker_failure,
+        )
+        .await?;
         Ok(Self {
             pool,
             seam: Arc::new(SnapshotSeam::default()),
@@ -384,14 +449,12 @@ mod tests {
     /// A version this build does not embed, committed by a writer that never takes the open lock.
     const NEWER: i64 = 9_999;
 
-    fn recorded_handles() -> Vec<usize> {
-        INITIALIZATION_HANDLES.with(|handles| handles.borrow().clone())
-    }
-
     /// Classification, WAL setup and the migrator run on the one connection the window opened.
     #[tokio::test]
     async fn the_initialization_window_uses_one_physical_connection() {
-        INITIALIZATION_HANDLES.with(|handles| handles.borrow_mut().clear());
+        use std::sync::atomic::Ordering;
+
+        let checked_before = CHECKED_WINDOWS.load(Ordering::SeqCst);
         let temp = tempfile::tempdir().expect("private temporary root");
         let path = temp.path().join("mindcore.db");
         MindStore::open(&path)
@@ -400,15 +463,13 @@ mod tests {
             .close()
             .await;
 
-        let recorded = recorded_handles();
-        assert_eq!(
-            recorded.len(),
-            2,
-            "the no-checkpoint configuration and the migrator both ran"
+        assert!(
+            CHECKED_WINDOWS.load(Ordering::SeqCst) > checked_before,
+            "the window compared the classified connection with the migrator's"
         );
-        assert_eq!(
-            recorded[0], recorded[1],
-            "the migrator ran on the connection that classified the file"
+        assert!(
+            !IDENTITY_VIOLATION.load(Ordering::SeqCst),
+            "every window ran the migrator on the connection that classified the file"
         );
     }
 
