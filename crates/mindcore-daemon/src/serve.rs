@@ -1652,10 +1652,31 @@ mod tests {
 
         /// The serving side over this fixture's store. `surface` reads the store, so one fixture
         /// answers as many assemblies as a test needs.
-        fn serve(self) -> MindcoreServe {
+        ///
+        /// The temporary root travels with the surface: the served pool attaches the database's
+        /// WAL on its first statement, and a root removed first turns that statement into a storage
+        /// failure.
+        fn serve(self) -> Served {
             let tenants = self.tenants();
             let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-            MindcoreServe::new(self.store, tenants, repos, false, |_| Ok(()))
+            Served {
+                _dir: self._dir,
+                surface: MindcoreServe::new(self.store, tenants, repos, false, |_| Ok(())),
+            }
+        }
+    }
+
+    /// The serving side plus the fixture's temporary root, kept alive while the surface is used.
+    struct Served {
+        _dir: TempDir,
+        surface: MindcoreServe,
+    }
+
+    impl std::ops::Deref for Served {
+        type Target = MindcoreServe;
+
+        fn deref(&self) -> &MindcoreServe {
+            &self.surface
         }
     }
 
@@ -1701,8 +1722,9 @@ mod tests {
     async fn the_default_surface_advertises_the_knowledge_faces_and_the_tools() {
         let fixture = Fixture::open().await;
         let config = fixture.config.clone();
+        let served = fixture.serve();
         let surface = expect_ok(
-            fixture.serve().surface(faces(&config)).await,
+            served.surface(faces(&config)).await,
             "assemble the default surface",
         );
         assert_eq!(capabilities(&surface.manifest), default_capabilities());
@@ -1767,6 +1789,32 @@ mod tests {
                 .is_some(),
             "the face is served"
         );
+    }
+
+    /// The fixture's store root outlives the served surface: the served pool attaches the database's
+    /// WAL on its first statement, so an assembly that reads the registry must still find the root.
+    /// The module once dropped the root with the fixture, and that read failed as
+    /// "mind storage is unavailable".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_store_root_outlives_the_served_surface() {
+        let fixture = Fixture::open().await;
+        let root = fixture.config.store_path.clone();
+        let enabled = DaemonConfig {
+            adoption: Some(AdoptionConfig {
+                scope_id: "spoke-source".to_string(),
+                source: AdoptionSource {
+                    collection: "shared-source".to_string(),
+                },
+            }),
+            ..fixture.config.clone()
+        };
+        let served = fixture.serve();
+        assert!(root.is_dir(), "the root travels with the surface");
+        expect_ok(
+            served.surface(faces(&enabled)).await,
+            "the adoption assembly reads the registry",
+        );
+        assert!(root.is_dir(), "the root is still there after the read");
     }
 
     /// No config composes a memory face or an ownership conjunct, so neither family may ever be
@@ -1837,7 +1885,8 @@ mod tests {
             }),
             ..fixture.config.clone()
         };
-        match fixture.serve().surface(faces(&config)).await {
+        let served = fixture.serve();
+        match served.surface(faces(&config)).await {
             SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
             SpokeResult::Ok(_) => panic!("a taken adoption collection must not assemble"),
         }
