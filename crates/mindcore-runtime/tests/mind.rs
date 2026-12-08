@@ -857,6 +857,49 @@ async fn the_public_publisher_refuses_to_replace_bytes_that_moved_past_its_prior
     .expect("a retained retry of bytes that already landed is not a stale overwrite");
 }
 
+/// A `prior`-bearing target whose final component is a symlink is refused before the read: the
+/// referent outside the root is never digested, its existence cannot decide the swap, and neither
+/// the referent nor the link is written through.
+#[tokio::test]
+async fn the_public_publisher_refuses_a_prior_bearing_target_symlink() {
+    let dir = TempDir::new().expect("temporary directory");
+    let root = dir.path().join("journal");
+    std::fs::create_dir_all(root.join("records")).expect("the host creates the root");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("create the escape destination");
+    let victim = outside.join("victim.md");
+    std::fs::write(&victim, "bytes outside the journal root").expect("the outside referent");
+    let publisher = mindcore_runtime::journal_dir(&root);
+    let path = "records/rec_escape.md";
+    let link = root.join(path);
+    std::os::unix::fs::symlink(&victim, &link).expect("swap in the target symlink");
+    let prior = mindcore_spoke::content_digest("bytes outside the journal root")
+        .expect("the referent digests");
+
+    // The prior matches the referent exactly, so only the symlink itself can refuse the read.
+    let refused = publisher(&[json!({
+        "path": path,
+        "content": "publication bytes",
+        "prior": prior,
+    })]);
+    assert!(
+        format!("{refused:?}").contains("is not a regular file"),
+        "a prior-bearing target symlink is refused: {refused:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("the untouched referent"),
+        "bytes outside the journal root",
+        "the referent outside the root was never replaced"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("the target entry")
+            .file_type()
+            .is_symlink(),
+        "the refusal left the target entry as the symlink it was"
+    );
+}
+
 /// One plain entry the test writes; the store assigns and checks the revision.
 fn entry(entry_id: &str, name: &str) -> KnowledgeEntry {
     KnowledgeEntry {

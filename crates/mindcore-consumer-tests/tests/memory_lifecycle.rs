@@ -909,3 +909,70 @@ async fn the_owner_lifecycle_survives_a_store_reopen() {
         store.close().await;
     }
 }
+
+/// Without the subject's `admin` grant the three read forms answer differently: a tombstone is
+/// hidden from `get_record` as `NotFound`, omitted by a normal list, and refused as
+/// `NOT_AUTHORIZED` when a list asks for it explicitly.
+#[tokio::test]
+async fn a_non_admin_reader_sees_the_tombstone_three_ways() {
+    let dir = TempDir::new().expect("temporary root");
+    std::fs::create_dir_all(dir.path().join("journal")).expect("the journal root");
+    let store = MindStore::open(&dir.path().join("minds.db"))
+        .await
+        .expect("the authority store");
+    let created = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Wren".to_string()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let space_id = created.id.as_str().to_string();
+    let owner = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path().join("journal")));
+    ok(owner.ensure_subject(&subjects_ensure(&space_id)).await);
+    let record_id = value_of!(&ok(owner
+        .create_record(&record_create(&space_id, "rec-tombstone-read", "the gate"))
+        .await))["result"]["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_string();
+
+    // A read-only grant, deliberately without `admin`.
+    let grant: MemoryGrantsGrantRequest = serde_json::from_value(json!({
+        "space_id": space_id,
+        "principal_id": MIRA,
+        "capabilities": ["records_read"],
+        "context_ids": [],
+        "shared_access": false,
+        "idempotency_key": "grant-mira-read",
+    }))
+    .expect("a read-only grant request");
+    ok(owner.issue_grant(&grant).await);
+    let deleted = value_of!(&ok(owner
+        .delete_record(&record_delete(&space_id, &record_id, 1, "tombstone-read"))
+        .await));
+    assert_eq!(deleted["result"]["tombstoned"], true);
+
+    let mira = ok(Mind::open(&store, &CallerId::new(MIRA), &created.id).await);
+    assert_eq!(
+        refused_code(mira.get_record(&record_get(&space_id, &record_id)).await),
+        SpokeRejectCode::NotFound,
+        "get_record hides the tombstone as an unknown record"
+    );
+    let live = value_of!(&ok(mira.list_records(&records_list(&space_id)).await));
+    assert_eq!(
+        live["records"].as_array().expect("a record page").len(),
+        0,
+        "a normal list omits the tombstone without refusing"
+    );
+    assert_eq!(
+        refused_code(mira.list_records(&records_list_with(&space_id, true)).await),
+        SpokeRejectCode::NotAuthorized,
+        "an explicit include_tombstoned list refuses without the admin grant"
+    );
+
+    store.close().await;
+}

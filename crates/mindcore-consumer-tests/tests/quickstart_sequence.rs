@@ -5,14 +5,22 @@
 //! is that assembly — one import list, the documented request shapes and order — so a snippet that
 //! would not compile or whose order is refused fails here instead of at a reader's keyboard.
 
+use std::sync::Arc;
+
+use mindcore_runtime::ingest::{
+    methodology, DocumentImport, IngestProviders, PolicyBinding, PolicyDescriptor, ProviderBinding,
+    RoleBindingDescriptor, SourceDocument, StartIngest,
+};
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
-    journal_dir, CallerId, Capture, MemoryCandidatesDismissRequest, MemoryCandidatesListRequest,
-    MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest,
-    MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest, MemorySubjectsGetRequest, Mind,
-    MindStore, SpokeRejectCode, SpokeResult,
+    activation, authority_database, journal_dir, BatchState, CallerId, Capture,
+    MemoryCandidatesDismissRequest, MemoryCandidatesListRequest, MemoryRecordsCreateRequest,
+    MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest,
+    MemorySubjectsFenceRequest, MemorySubjectsGetRequest, Mind, MindStore, PolicyDecision,
+    PolicyHook, Principal, Reasoner, SettlementDraft, SpiError, SpokeRejectCode, SpokeResult,
+    StructuredReasonRequest, TenantAuthorities, TenantRepos,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 const OWNER: &str = "caller_wren";
@@ -325,5 +333,256 @@ async fn a_record_correction_under_a_fenced_subject_is_refused() {
         SpokeResult::Ok(_) => panic!("a fenced subject must refuse the correction"),
     }
 
+    store.close().await;
+}
+
+/// The step 8 composition built beside the step 1–2 bindings in one scope: its own authority
+/// cache, tenant, repositories, principal, store and journal root under `ingest_*` names, then its
+/// own Mind. The import commits, and the run refuses before any model call until a publisher is
+/// bound — then it executes and completes.
+struct Extractor;
+
+#[async_trait::async_trait]
+impl Reasoner for Extractor {
+    async fn reason_structured(
+        &self,
+        request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        let payload: Value =
+            serde_json::from_str(request.user_payload).expect("the role payload is JSON");
+        let document = &payload["document"];
+        let text = payload["chunk_text"].as_str().unwrap_or_default().trim();
+        if text.is_empty() {
+            // The documented bytes leave a blank line; a chunk with nothing to claim claims
+            // nothing rather than an empty claim the reviewer must refuse.
+            return Ok(json!({ "claims": [] }));
+        }
+        Ok(json!({
+            "claims": [{
+                "kind": "note",
+                "content": { "text": text },
+                "anchor": {
+                    "chunk_id": document["chunk_id"],
+                    "byte_start": document["byte_start"],
+                    "byte_end": document["byte_end"],
+                },
+            }],
+        }))
+    }
+}
+
+struct Reviewer;
+
+#[async_trait::async_trait]
+impl Reasoner for Reviewer {
+    async fn reason_structured(
+        &self,
+        request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        let payload: Value =
+            serde_json::from_str(request.user_payload).expect("the role payload is JSON");
+        let decisions: Vec<Value> = payload["claims"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "the chunk states the claim",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    }
+}
+
+struct AutoPolicy;
+
+#[async_trait::async_trait]
+impl PolicyHook for AutoPolicy {
+    async fn evaluate_settlement(
+        &self,
+        _draft: SettlementDraft<'_>,
+    ) -> Result<PolicyDecision, SpiError> {
+        Ok(PolicyDecision::AutoSettle)
+    }
+}
+
+fn ingest_providers() -> IngestProviders {
+    IngestProviders {
+        extractor: ProviderBinding {
+            descriptor: RoleBindingDescriptor {
+                binding_id: "extractor".to_owned(),
+                implementation: "reasoner.a".to_owned(),
+            },
+            reasoner: Arc::new(Extractor),
+        },
+        reviewer: ProviderBinding {
+            descriptor: RoleBindingDescriptor {
+                binding_id: "reviewer".to_owned(),
+                implementation: "reasoner.b".to_owned(),
+            },
+            reasoner: Arc::new(Reviewer),
+        },
+        policy: PolicyBinding {
+            descriptor: PolicyDescriptor {
+                policy_id: "policy.default".to_owned(),
+                mode: "auto_settle".to_owned(),
+            },
+            hook: Arc::new(AutoPolicy),
+        },
+    }
+}
+
+#[tokio::test]
+async fn the_documented_step_8_composition_runs_beside_step_1_and_2() {
+    let dir = TempDir::new().expect("temporary root");
+
+    // Steps 1–2 exactly as the page binds them.
+    let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
+    let tenant = ok(authorities.for_tenant("acme").await);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    ok(repos.for_tenant("acme").await);
+    ok(activation::activate(&tenant.pool).await);
+    let store = MindStore::open(&authority_database(&tenant))
+        .await
+        .expect("the tenant authority store");
+    let created = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Wren".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    std::fs::create_dir_all(dir.path().join("journal")).expect("the journal root");
+    let principal: Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {"mindcore": {"tenant": "acme"}},
+    }))
+    .expect("the host principal");
+    let mind = ok(Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await)
+        .with_journal_publisher(journal_dir(dir.path().join("journal")));
+
+    // Step 8: its own composition under its own names, in the same scope.
+    let ingest_authorities =
+        Arc::new(ok(TenantAuthorities::open(dir.path().join("tenants")).await));
+    let ingest_tenant = ok(ingest_authorities.for_tenant("acme").await);
+    let ingest_repos = Arc::new(TenantRepos::new(Arc::clone(&ingest_authorities)));
+    ok(ingest_repos.for_tenant("acme").await);
+    ok(activation::activate(&ingest_tenant.pool).await);
+    let ingest_store = MindStore::open(&authority_database(&ingest_tenant))
+        .await
+        .expect("the tenant authority store");
+    let ingest_created = ok(minds::create(
+        &ingest_store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Wren".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let ingest_principal: Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {"mindcore": {"tenant": "acme"}},
+    }))
+    .expect("the host principal");
+    let ingest_mind = ok(Mind::open_authenticated(
+        &ingest_store,
+        ingest_principal.clone(),
+        ingest_created.id.as_str(),
+        &ingest_repos,
+    )
+    .await);
+    assert_ne!(
+        ingest_created.id.as_str(),
+        created.id.as_str(),
+        "step 8's Mind is its own, and both ids are live in one scope"
+    );
+
+    let import = DocumentImport {
+        batch_id: "source-1".to_owned(),
+        correction_round: 0,
+        documents: vec![SourceDocument {
+            entry_id: "spec.notes".to_owned(),
+            bytes: "# Notes\n\n- one\n- two\n".to_owned(),
+        }],
+    };
+    let imported = ok(ingest_mind.import_documents(&import).await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    let start = StartIngest {
+        run_id: "run-1".to_owned(),
+        import: imported.clone(),
+        intent: "Summarize the corpus.".to_owned(),
+        methodology_version: methodology::METHODOLOGY_VERSION.to_owned(),
+        subject_id: "subject_wren".to_owned(),
+        extractor: RoleBindingDescriptor {
+            binding_id: "extractor".to_owned(),
+            implementation: "reasoner.a".to_owned(),
+        },
+        reviewer: RoleBindingDescriptor {
+            binding_id: "reviewer".to_owned(),
+            implementation: "reasoner.b".to_owned(),
+        },
+        settlement_policy: PolicyDescriptor {
+            policy_id: "policy.default".to_owned(),
+            mode: "auto_settle".to_owned(),
+        },
+        concurrency: std::num::NonZeroUsize::new(2).expect("two workers"),
+    };
+
+    // Providers alone are not enough: without the publisher the run is journaled and then
+    // refused before the first model call, which is why the page binds it before starting.
+    let unbound = ok(Mind::open_authenticated(
+        &ingest_store,
+        ingest_principal,
+        ingest_created.id.as_str(),
+        &ingest_repos,
+    )
+    .await)
+    .with_ingest_providers(ingest_providers());
+    match unbound.start_ingest(&start).await {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+            assert!(
+                reject.message.contains("journal publisher"),
+                "the refusal names the missing publisher: {}",
+                reject.message
+            );
+        }
+        SpokeResult::Ok(_) => panic!("a handle without a publisher must refuse the run"),
+    }
+    assert_eq!(ok(unbound.ingest_status("run-1").await).state, "declared");
+
+    // With the publisher bound before starting, the same call executes and completes.
+    std::fs::create_dir_all(dir.path().join("ingest-journal")).expect("the journal root");
+    let ingest_mind = ingest_mind
+        .with_journal_publisher(journal_dir(dir.path().join("ingest-journal")))
+        .with_ingest_providers(ingest_providers());
+    let started = ok(ingest_mind.start_ingest(&start).await);
+    assert_eq!(started.state, "completed", "{started:?}");
+    let report = started.report.as_ref().expect("a completed run reports");
+    assert_eq!(report.proposals.len(), 3, "{report:#?}");
+    assert!(report
+        .proposals
+        .iter()
+        .all(|proposal| proposal.record_ids.len() == 1));
+
+    // The step 2 handle is untouched by step 8 and still names its own Mind only.
+    let foreign: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": ingest_created.id.as_str(),
+        "subject_id": SUBJECT,
+    }))
+    .expect("an ensure request");
+    match mind.ensure_subject(&foreign).await {
+        SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
+        SpokeResult::Ok(_) => panic!("the step 2 handle accepted step 8's Mind id"),
+    }
+
+    ingest_store.close().await;
     store.close().await;
 }

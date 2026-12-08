@@ -366,10 +366,15 @@ host that needs it embeds the adapter or the served surface directly.
   rather than accumulated. A target naming `prior` is compare-and-swap: the current bytes' digest
   must equal it (or already be the target's own bytes, for a retained retry) before the temporary
   file is written and renamed, so a recovered intent cannot republish older bytes over a newer
-  projection such as a tombstone. A missing file under a required `prior` is refused too.
+  projection such as a tombstone. A target under a required `prior` whose final component is
+  absent, a symlink or any other non-regular entry is refused before it is read, so a predecessor
+  digest always describes a file the publisher confined to the root; a target published without a
+  `prior` keeps the rename's symlink protection.
 - A tombstone is visible only to a caller the subject's `admin` grant and the applicable read
-  coverage both admit, with `include_tombstoned` naming it in a list; a candidate or grant list
-  answers one page and continues through `next_cursor`.
+  coverage both admit. Without that admin grant the three read forms differ: `get_record` answers
+  `NotFound`, a normal `list_records` omits the row, and `include_tombstoned: true` refuses the
+  whole list `NOT_AUTHORIZED`. A candidate or grant list answers one page and continues through
+  `next_cursor`.
 - `capture` never journals: a non-Ready stage is a composition defect answered before any state
   changes — nothing has committed, so the retry class holds.
 - A candidate with no row defaults to revision 1; `review_candidate` answers its own `NotFound` for
@@ -403,7 +408,8 @@ host that needs it embeds the adapter or the served surface directly.
   outside the library, live grant revocation on an open handle included:
   `cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle`.
 - `crates/mindcore-consumer-tests/tests/quickstart_sequence.rs` — the quickstart's step 9 snippets
-  assembled in one scope and executed in their documented order:
+  assembled in one scope and executed in their documented order, plus the step 8 composition run
+  beside the step 1–2 bindings with and without its journal publisher:
   `cargo test --locked -p mindcore-consumer-tests --test quickstart_sequence`.
 - `crates/mindcore-runtime/examples/mind_facade.rs` — the documented end-to-end example:
 

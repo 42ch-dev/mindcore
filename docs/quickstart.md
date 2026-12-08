@@ -351,26 +351,25 @@ live `recall` grant, and an unsettled intent anywhere in the Mind withholds the 
 Source import and the run journal need the **authenticated composition** bound to a document store,
 not the bare handle steps 1–7 opened: a bare handle answers `NOT_AUTHORIZED` before it interprets
 the request. This section builds its own second Mind — the names below are `ingest_*` and `import`,
-not the step 2 `mind`, so the earlier bindings stay in scope for step 9. The order is the one
+not the step 2 `mind` and `created`, so the earlier bindings stay in scope for step 9. Its only new
+import is the `ingest` module below; every other type is one steps 1–2 already imported, so these
+snippets assemble in that one scope without a duplicate binding. The order is the one
 [`crates/mindcore-consumer-tests/tests/source_ingest.rs`](../crates/mindcore-consumer-tests/tests/source_ingest.rs)
-runs as a test:
+and [`crates/mindcore-consumer-tests/tests/material_to_mind.rs`](../crates/mindcore-consumer-tests/tests/material_to_mind.rs)
+run as tests:
 
 ```rust
-use std::sync::Arc;
-use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{
-    activation, authority_database, CallerId, Mind, MindStore, Principal, TenantAuthorities,
-    TenantRepos,
-};
-
 // The authority cache, the tenant's document store, the activation seed the document gate
 // requires, then the store and the handle bound to that composition.
-let authorities = Arc::new(ok(TenantAuthorities::open("tenants".into()).await, "authorities"));
-let tenant = ok(authorities.for_tenant("acme").await, "tenant");
-let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
-ok(repos.for_tenant("acme").await, "documents");
-ok(activation::activate(&tenant.pool).await, "activate");
-let ingest_store = MindStore::open(&authority_database(&tenant))
+let ingest_authorities = Arc::new(ok(
+    TenantAuthorities::open("tenants".into()).await,
+    "authorities",
+));
+let ingest_tenant = ok(ingest_authorities.for_tenant("acme").await, "tenant");
+let ingest_repos = Arc::new(TenantRepos::new(Arc::clone(&ingest_authorities)));
+ok(ingest_repos.for_tenant("acme").await, "documents");
+ok(activation::activate(&ingest_tenant.pool).await, "activate");
+let ingest_store = MindStore::open(&authority_database(&ingest_tenant))
     .await
     .expect("the tenant authority store");
 // Create the Mind in this store: step 1's id and its grant do not exist here, and the registry
@@ -387,20 +386,39 @@ let ingest_created = ok(
     .await,
     "create",
 );
-let principal: Principal = serde_json::from_value(serde_json::json!({
+// Step 2's `principal` went to the first handle, so this composition builds its own.
+let ingest_principal: Principal = serde_json::from_value(serde_json::json!({
     "principal_id": "caller_wren",
     "extensions": {"mindcore": {"tenant": "acme"}},
 }))
 .expect("the host principal");
 let ingest_mind = ok(
-    Mind::open_authenticated(&ingest_store, principal, ingest_created.id.as_str(), &repos).await,
+    Mind::open_authenticated(
+        &ingest_store,
+        ingest_principal,
+        ingest_created.id.as_str(),
+        &ingest_repos,
+    )
+    .await,
     "open authenticated",
 );
 ```
 
-That handle is this section's own; give it a journal publisher the same way if it also reviews
-candidates. The import is create-only: a batch writes new ids, and `correction_round` changes the
-request identity rather than overwriting an occupied id.
+A run settles accepted and revised claims through the memory and review boundaries, so this handle
+publishes too: bind the journal root before any run, exactly as step 2 did. A handle that binds
+providers but no publisher journals the run and then refuses it before the first model call, leaving
+the journaled run as it was.
+
+```rust
+std::fs::create_dir_all("ingest-journal").expect("create the journal root");
+std::fs::File::open(".")
+    .and_then(|parent| parent.sync_all())
+    .expect("sync the journal root's creation entry");
+let ingest_mind = ingest_mind.with_journal_publisher(journal_dir("ingest-journal"));
+```
+
+The import is create-only: a batch writes new ids, and `correction_round` changes the request
+identity rather than overwriting an occupied id.
 
 ```rust
 use mindcore_runtime::ingest::{
@@ -488,8 +506,8 @@ settlement reuses its receipt identity, so no Memory is duplicated. Read the rep
 ## 9. Drive the rest of the memory lifecycle
 
 Steps 3–5 compose one write path; the same handle also carries the rest of a subject's lifecycle.
-This section continues on the step 2 `mind` and the step 4 `created` and `record_id`, not on the
-step 8 `ingest_mind`: step 8 opened a different Mind in a different store, so its ids name
+This section continues on the step 2 `mind`, the step 1 `created` and the step 4 `record_id`, not on
+the step 8 `ingest_mind`: step 8 opened a different Mind in a different store, so its ids name
 nothing here. Assembled in one scope, the names below are the ones steps 3–5 already bound.
 Each call takes an existing SPOKE request DTO re-exported by `mindcore-runtime`, and the handle
 forces its own id as `space_id`, so a request names only what it is about — a `space_id` naming
@@ -609,11 +627,18 @@ let tombstone: MemoryRecordsDeleteRequest = serde_json::from_value(serde_json::j
 ok(mind.delete_record(&tombstone).await, "delete");
 ```
 
-Deletion tombstones the row: the content empties, the record leaves a live list, and a read of it
-still answers its tombstone. A tombstoned row is only found by a caller the subject's `admin` grant
-and the applicable read coverage both admit, and `include_tombstoned` asks for it in a list; without
-that admin coverage the tombstone is simply absent. The other calls in the set are `create_record`,
-`get_record` and `promote_record`, which moves a record to a context scope.
+Deletion tombstones the row: the content empties, the record leaves a live list, and the row stays
+as its tombstone. Each way of looking at it refuses differently without the subject's `admin` grant,
+and the two read calls are not the same refusal:
+
+- `get_record` answers `NotFound`, the same answer an unknown record id gets.
+- A normal `list_records` omits the tombstone rather than refusing.
+- `include_tombstoned: true` refuses the whole request with `NotAuthorized`, because the flag asks
+  for rows the caller's admin grant does not cover.
+
+With the subject's `admin` grant and the applicable `records_read` or `recall` coverage all three
+answer the tombstone. The other calls in the set are `create_record`, `get_record` and
+`promote_record`, which moves a record to a context scope.
 
 Sharing is a grant, and it is live: `issue_grant`, `list_grants` and `revoke_grant` take the same
 DTOs; an admin caller sees every grant while any other caller sees only its own; and `list_grants`
