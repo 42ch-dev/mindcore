@@ -124,6 +124,17 @@ pub trait Completion: Send + Sync {
         task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
     ) -> Result<(), BlockingJoin>;
 
+    /// Run `task` on the host's executor and answer the value it produced.
+    ///
+    /// This is the channel for work that must run where the runtime lives yet must hand a value
+    /// back to the worker that waits for it — an async SQL release whose outcome decides the
+    /// worker's next step. A task that panicked is a host contract failure and answers its join
+    /// payload.
+    fn complete_erased(
+        &self,
+        task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+    ) -> Result<Box<dyn Any + Send>, BlockingJoin>;
+
     /// Schedule `cleanup` on the host's executor and return without waiting.
     ///
     /// This is the path of a submission the host never accepted: the guard a job would have owned
@@ -145,6 +156,16 @@ impl Completion for InlineCompletion {
         &self,
         task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
     ) -> Result<(), BlockingJoin> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_executor::block_on(task)
+        }))
+        .map_err(BlockingJoin::new)
+    }
+
+    fn complete_erased(
+        &self,
+        task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+    ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             futures_executor::block_on(task)
         }))

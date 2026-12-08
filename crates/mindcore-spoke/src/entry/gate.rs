@@ -1933,6 +1933,15 @@ mod tests {
             ) -> Result<(), BlockingJoin> {
                 Err(BlockingJoin::new(Box::new("unused")))
             }
+            fn complete_erased(
+                &self,
+                _task: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Box<dyn Any + Send>> + Send + 'static>,
+                >,
+            ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+                Err(BlockingJoin::new(Box::new("unused")))
+            }
+
             fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
                 self.abandoned.fetch_add(1, Ordering::SeqCst);
                 // The host's blocking pool carries the runtime context the pooled connection
