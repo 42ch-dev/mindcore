@@ -48,6 +48,17 @@ pub use workflows::{
     admitted_carrier_entry, admitted_mind, admitted_mind_at, AdmittedMind, MemoryWorkflowBinding,
 };
 
+/// Decode one rendered request body through the adapter's own wire admission, for a caller
+/// that hands the workflow engine a pinned DTO instead of the raw body: a body its schema
+/// cannot satisfy is the adapter's terminal invalid-input refusal, byte for byte, so the
+/// facade and the adapter answer the same caller mistake the same way.
+pub fn decode_request<T: DeserializeOwned>(raw: &Value, what: &str) -> SpokeResult<T> {
+    match wire::decode(raw, what) {
+        Ok(request) => SpokeResult::Ok(request),
+        Err(reject) => SpokeResult::Reject(reject.into_spoke()),
+    }
+}
+
 pub(crate) use mindcore_base::ids::mint;
 
 use chrono::Utc;

@@ -348,6 +348,25 @@ The providers are the host's, as on the served surface: without a reasoner, `del
 `InternalError` with `details.kind = "reasoner_unavailable"`. It settles only under a space-wide
 live `recall` grant, and an unsettled intent anywhere in the Mind withholds the commit.
 
+`recall_context` and `absorb` are the other two workflow operations on the same handle and the same
+`MindProviders`. `recall_context` packs the recall page and the Mind's knowledge into a
+`ContextPack` under a token budget. Ranking follows the providers bound: without an embedder it
+keeps the existing lexical ranking; an embedder alone still vector-ranks the page and only skips
+the reasoner's rerank permutation; with both, the reasoner reranks. Its knowledge side goes
+through the bounded 512-row list: a caller admitted to read Knowledge gets `InternalError` instead
+of a pack once the Mind holds more than 512 live knowledge rows, while a caller without that
+admission still receives the pack with an empty knowledge slot, and pagination does not compose
+into the workflow yet (tracked as `I-000314`). `absorb` runs one capture through the injected
+reasoner and optional lens and answers `Settled`, `Pending` or `Dropped` for each candidate;
+without a reasoner every fresh candidate stays `Pending` and that decision is durable, so a later
+replay reports it. `absorb` commits its capture before any provider or policy work, so it promises
+a capture receipt, pending and replay rather than an engine deadline: a stalled provider leaves
+the durable capture to replay. Revalidation differs by workflow: `recall_context` refuses
+`RevisionConflict` when the page or knowledge set it planned over moved, while `absorb` rechecks
+the revisions its decision cites and its settlement's own admission/CAS — a change to an uncited
+record does not refuse it, and a cited record that lost admission refuses it with that admission's
+code.
+
 ## 8. Import sources, produce a Mind and resume an interrupted run
 
 Source import and the run journal need the **authenticated composition** steps 1–2 opened, not a
@@ -743,6 +762,15 @@ The whole journey — the document, 513 ordinary rows written through `knowledge
 rows with the carrier and the adopted copy), the search, the exact-once walk, the cursor refusals and
 a cold reopen — is
 [`crates/mindcore-consumer-tests/tests/knowledge_journey.rs`](../crates/mindcore-consumer-tests/tests/knowledge_journey.rs).
+
+The whole consumer MVP — registry, source corpus and persisted report, lifecycle, grants and
+freeze, adoption, search, `recall_context`/`absorb` and the existing consumption calls — runs as
+one journey after a cold reopen in
+[`crates/mindcore-consumer-tests/tests/consumer_mvp.rs`](../crates/mindcore-consumer-tests/tests/consumer_mvp.rs).
+`recall_context` runs before that journey's 513-row phase because it reads knowledge through the
+bounded 512-row list: a caller admitted to read Knowledge gets `InternalError` beyond 512 live
+knowledge rows, a recall-only caller instead gets the pack with an empty knowledge slot, and
+pagination is not composed into it (`I-000314`).
 
 ## Run the full story
 
