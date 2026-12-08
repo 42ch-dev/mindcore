@@ -40,7 +40,7 @@ use serde_json::Value;
 
 use mindcore_base::cognition::LastCommitted;
 use mindcore_base::ids::SpaceId;
-use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiMindWorkflows};
+use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
 use mindcore_spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort,
     is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
@@ -117,6 +117,12 @@ pub use spoke_schemas::{KnowledgeAdoptRequest, KnowledgeAdoptResponse, Knowledge
 pub use mindcore_spi::{
     DocumentRef, PolicyDecision, PolicyHook, Reasoner, SearchHit, SectionHandle, SettlementDraft,
     SpiError, StructuredReasonRequest,
+};
+// The workflow facade's return types and the provider traits a host builds its mocks with: a
+// consumer that links only this crate reads a pack and an absorb outcome, and implements its
+// embedder, reasoner and lens without naming `mindcore-spi` or the workflow binding.
+pub use mindcore_spi::{
+    AbsorbCandidateOutcome, ContextPack, DomainLens, Embedder, EmbeddingIdentity,
 };
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 pub use tools::MindProviders;

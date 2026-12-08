@@ -29,7 +29,8 @@ use mindcore_base::knowledge::{
 };
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
-    DeliberateOutcome, DeliberateRequest, MindWorkflows, SpiError, SpiMindWorkflows,
+    AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, MindWorkflows,
+    SpiError, SpiMindWorkflows,
 };
 use mindcore_spoke::carrier::ViewLayer;
 use mindcore_spoke::{
@@ -50,19 +51,20 @@ use spoke_schemas::{
     KnowledgeViewLayer, KnowledgeViewRequest, MemoryCandidatesDismissRequest,
     MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest, MemoryCandidatesGetResponse,
     MemoryCandidatesListRequest, MemoryCandidatesListResponse, MemoryCandidatesReviewResponse,
-    MemoryCaptureResponse, MemoryGrantsGrantRequest, MemoryGrantsGrantResponse,
-    MemoryGrantsListRequest, MemoryGrantsListResponse, MemoryGrantsRevokeRequest,
-    MemoryGrantsRevokeResponse, MemoryRecallResponse, MemoryRecordsCreateRequest,
-    MemoryRecordsCreateResponse, MemoryRecordsDeleteRequest, MemoryRecordsDeleteResponse,
-    MemoryRecordsGetRequest, MemoryRecordsGetResponse, MemoryRecordsListRequest,
-    MemoryRecordsListResponse, MemoryRecordsPromoteRequest, MemoryRecordsPromoteResponse,
-    MemoryRecordsUpdateRequest, MemoryRecordsUpdateResponse, MemorySpacesFreezeRequest,
-    MemorySpacesFreezeResponse, MemorySpacesUnfreezeRequest, MemorySpacesUnfreezeResponse,
-    MemorySubjectsEnsureRequest, MemorySubjectsEnsureResponse, MemorySubjectsFenceRequest,
-    MemorySubjectsFenceResponse, MemorySubjectsGetRequest, MemorySubjectsGetResponse, Principal,
-    Scope,
+    MemoryCaptureRequest, MemoryCaptureResponse, MemoryGrantsGrantRequest,
+    MemoryGrantsGrantResponse, MemoryGrantsListRequest, MemoryGrantsListResponse,
+    MemoryGrantsRevokeRequest, MemoryGrantsRevokeResponse, MemoryRecallRequest,
+    MemoryRecallResponse, MemoryRecordsCreateRequest, MemoryRecordsCreateResponse,
+    MemoryRecordsDeleteRequest, MemoryRecordsDeleteResponse, MemoryRecordsGetRequest,
+    MemoryRecordsGetResponse, MemoryRecordsListRequest, MemoryRecordsListResponse,
+    MemoryRecordsPromoteRequest, MemoryRecordsPromoteResponse, MemoryRecordsUpdateRequest,
+    MemoryRecordsUpdateResponse, MemorySpacesFreezeRequest, MemorySpacesFreezeResponse,
+    MemorySpacesUnfreezeRequest, MemorySpacesUnfreezeResponse, MemorySubjectsEnsureRequest,
+    MemorySubjectsEnsureResponse, MemorySubjectsFenceRequest, MemorySubjectsFenceResponse,
+    MemorySubjectsGetRequest, MemorySubjectsGetResponse, Principal, Scope,
 };
 use sqlx::{Sqlite, SqlitePool, Transaction};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crate::frame::FrameComposition;
@@ -490,9 +492,10 @@ impl Mind {
         &self.row
     }
 
-    /// Capture one memory into this Mind: the adapter's `capture` over one immediate-write
-    /// transaction, with the Mind's id as `space_id`.
-    pub async fn capture(&self, capture: &Capture<'_>) -> SpokeResult<MemoryCaptureResponse> {
+    /// The wire body of one capture with this Mind's id as `space_id`: `capture` sends it to the
+    /// adapter and `absorb` to the workflow engine, so subject, placement, idempotency and
+    /// source-anchor shape cannot drift between the two paths.
+    fn capture_request(&self, capture: &Capture<'_>) -> Value {
         let mut request = json!({
             "space_id": self.row.id.as_str(),
             "subject_id": capture.subject,
@@ -513,6 +516,54 @@ impl Mind {
         if let Some(extensions) = capture.extensions {
             object.insert("extensions".to_string(), extensions.clone());
         }
+        request
+    }
+
+    /// The wire body of one recall with this Mind's id as `space_id`, shared by `recall` and
+    /// `recall_context` for the same reason.
+    fn recall_request(&self, recall: &Recall<'_>) -> Value {
+        let mut budget = Map::new();
+        budget.insert("max_items".to_string(), json!(recall.max_items));
+        if let Some(max_bytes) = recall.max_bytes {
+            budget.insert("max_bytes".to_string(), json!(max_bytes));
+        }
+        let mut request = json!({
+            "space_id": self.row.id.as_str(),
+            "subject_id": recall.subject,
+            "selection": recall.selection,
+            "budget": Value::Object(budget),
+        });
+        let object = request.as_object_mut().expect("the request is an object");
+        if let Some(query) = recall.query {
+            object.insert("query".to_string(), json!(query));
+        }
+        if let Some(cursor) = recall.cursor {
+            object.insert("cursor".to_string(), json!(cursor));
+        }
+        request
+    }
+
+    /// The workflow binding these facade calls compose: the handle's pool and carrier collection,
+    /// plus the host's publisher when one was set. No workflow state is cached on the handle.
+    fn workflow_binding(&self) -> MemoryWorkflowBinding {
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false).with_carrier_collection(
+            self.row.id.as_str(),
+            &self.row.knowledge.collection,
+            &self.row.carrier_entry_id,
+        );
+        match &self.publisher {
+            Some(publisher) => {
+                let publisher = Arc::clone(publisher);
+                binding.with_publisher(move |targets| publisher(targets))
+            }
+            None => binding,
+        }
+    }
+
+    /// Capture one memory into this Mind: the adapter's `capture` over one immediate-write
+    /// transaction, with the Mind's id as `space_id`.
+    pub async fn capture(&self, capture: &Capture<'_>) -> SpokeResult<MemoryCaptureResponse> {
+        let request = self.capture_request(capture);
 
         let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
@@ -551,24 +602,7 @@ impl Mind {
     /// Recall this Mind's live records: the adapter's `recall` over one read transaction,
     /// rolled back after the read.
     pub async fn recall(&self, recall: &Recall<'_>) -> SpokeResult<MemoryRecallResponse> {
-        let mut budget = Map::new();
-        budget.insert("max_items".to_string(), json!(recall.max_items));
-        if let Some(max_bytes) = recall.max_bytes {
-            budget.insert("max_bytes".to_string(), json!(max_bytes));
-        }
-        let mut request = json!({
-            "space_id": self.row.id.as_str(),
-            "subject_id": recall.subject,
-            "selection": recall.selection,
-            "budget": Value::Object(budget),
-        });
-        let object = request.as_object_mut().expect("the request is an object");
-        if let Some(query) = recall.query {
-            object.insert("query".to_string(), json!(query));
-        }
-        if let Some(cursor) = recall.cursor {
-            object.insert("cursor".to_string(), json!(cursor));
-        }
+        let request = self.recall_request(recall);
 
         let mut transaction = match self.pool.begin().await {
             Ok(transaction) => transaction,
@@ -582,6 +616,69 @@ impl Mind {
             .await;
         drop(transaction);
         ready(stage)
+    }
+
+    /// Pack a context pack for this Mind: `SpiMindWorkflows::recall_context` over the same
+    /// `MemoryRecallRequest` `recall` sends, with the Mind's id as `space_id`, the handle's
+    /// caller as principal and the host's providers. Without an embedder or reasoner the
+    /// workflow's existing lexical path stands; provider work runs outside any transaction and
+    /// the release revalidates the snapshot.
+    pub async fn recall_context(
+        &self,
+        recall: &Recall<'_>,
+        max_tokens: NonZeroUsize,
+    ) -> SpokeResult<ContextPack> {
+        let request: MemoryRecallRequest = match serde_json::from_value(self.recall_request(recall))
+        {
+            Ok(request) => request,
+            Err(error) => {
+                return retryable_internal(format!("the recall request does not decode: {error}"))
+            }
+        };
+        let workflows = SpiMindWorkflows::new(self.workflow_binding());
+        let caps = self.providers.capabilities();
+        match MindWorkflows::recall_context(
+            &workflows,
+            &principal(&self.caller),
+            &request,
+            max_tokens,
+            &caps,
+        )
+        .await
+        {
+            Ok(pack) => SpokeResult::Ok(pack),
+            Err(error) => SpokeResult::Reject(workflow_reject(error)),
+        }
+    }
+
+    /// Decide and settle one capture through this Mind: `SpiMindWorkflows::absorb` over the same
+    /// `MemoryCaptureRequest` `capture` sends. Without a reasoner every fresh candidate stays
+    /// pending and its durable decision marker records that outcome; a replay reports it again.
+    /// The engine owns replay, pending, deadline and revalidation; the handle only binds.
+    pub async fn absorb(&self, capture: &Capture<'_>) -> SpokeResult<Vec<AbsorbCandidateOutcome>> {
+        let request: MemoryCaptureRequest =
+            match serde_json::from_value(self.capture_request(capture)) {
+                Ok(request) => request,
+                Err(error) => {
+                    return retryable_internal(format!(
+                        "the capture request does not decode: {error}"
+                    ))
+                }
+            };
+        let workflows = SpiMindWorkflows::new(self.workflow_binding());
+        let caps = self.providers.capabilities();
+        match MindWorkflows::absorb(
+            &workflows,
+            &principal(&self.caller),
+            &request,
+            self.providers.lens.as_deref(),
+            &caps,
+        )
+        .await
+        {
+            Ok(outcomes) => SpokeResult::Ok(outcomes),
+            Err(error) => SpokeResult::Reject(workflow_reject(error)),
+        }
     }
 
     /// Register the caller-named subject in this Mind's space: the adapter's `ensure_subject`
