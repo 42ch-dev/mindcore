@@ -161,9 +161,16 @@ so it is omitted from ranking and the query may answer no hits. A zero limit is 
 
 `knowledge_list_page(limit, cursor)` pages the same live, non-document rows `knowledge_list` lists
 — both apply the caller-scoped disclosure predicate, so a withheld row is absent from both — in
-`entry_id ASC` order, through the store's one keyset helper on one read transaction. It exists
-because the bounded list keeps its own contract: over 512 live entries `knowledge_list` still
-answers `COLLECTION_OVER_CAPACITY`, while a page is `1..=512` rows and zero or more than 512 is
+`entry_id ASC` order, through the store's one keyset helper on one read transaction. The predicate's
+`viewpoint` is the authenticated caller's own principal id, the identifier an `owner-private` row's
+`owner` names: the caller's own private rows are disclosed and every other principal's stay absent.
+A handle opened without the authenticated composition has no caller, so its list reads
+viewpoint-free and withholds every `owner-private` row — the one place the facade's admitted set is
+explicitly narrower, never a guessed viewpoint — and the page itself answers `NOT_AUTHORIZED`, since
+a bare handle has no cursor identity. It exists because the bounded list keeps its own
+contract: the bound counts the collection's live non-document rows before disclosure, so a Mind
+holding more than 512 live rows answers `COLLECTION_OVER_CAPACITY` for every caller even when that
+caller's admitted set is far smaller; a page is `1..=512` rows and zero or more than 512 is
 `INVALID_INPUT`. The cursor is
 `{ principal_id, space_id, collection, predicate_digest, after_entry_id, snapshot_digest }`: the
 caller, the Mind, its collection and the JCS SHA-256 of the admitted `Scope` it was issued under,
@@ -388,21 +395,24 @@ second run reproduces the same chunk identities.
 ### Admission decisions the spec records
 
 **The facade is convenience, not a sandbox.** An in-process caller already holds the store and
-can read any row through it, so the facade deliberately does not reproduce the served path's
-per-principal routing and disclosure predicates: a space-wide `knowledge_read` /
-`knowledge_write` grant reaches the whole Mind collection, whatever `owner` an entry carries.
-The boundary the facade composes is the store's own — `read_entry`, `write_entry` and
-`list_entries_in`, the validation and revision checks inside them — not the adoption port
-`put_knowledge_entry`, which is a different surface.
+can read any row through it, so the facade does not reproduce the served path's per-principal
+routing: a space-wide `knowledge_read` / `knowledge_write` grant reaches the whole Mind collection.
+The one disclosure rule the facade does apply is the knowledge list and page's admitted set, under
+the authenticated caller's own `viewpoint` (above); `knowledge_get`, the revision read and the
+store-level `read_entry`/`write_entry`/`list_entries_in` boundary remain raw, so an entry a
+disclosure predicate would withhold is still reachable by id through them. The boundary the facade
+composes is the store's own — `read_entry`, `write_entry` and `list_entries_in`, the validation and
+revision checks inside them — not the adoption port `put_knowledge_entry`, which is a different
+surface.
 
 The same rule binds `cognition_read`. It is a read of the admitted Mind's carrier and applies no
 disclosure predicate: an `owner`-private carrier answers its records to a caller the space-wide
 `knowledge_read` grant admits, exactly as `knowledge_get` on the same handle returns that carrier
-verbatim. Disclosure is the served surface's duty, where a peer's viewpoint exists and
-`MemoryAdapter::read_cognition` filters the carrier through
-`knowledge_entry_visible_to_viewpoint`; the facade does not duplicate that filter, because a
-predicate on one read of the carrier while its sibling read returns the same carrier in full
-would be a claim the facade cannot keep.
+verbatim. The served surface filters the same carrier through
+`knowledge_entry_visible_to_viewpoint`; the facade does not, because a predicate on one read of the
+carrier while its sibling read returns the same carrier in full would be a claim the facade cannot
+keep. Only the list and page bind a viewpoint, and they bind it from the authenticated caller —
+never from a request.
 
 **Reflections are off.** Every handle builds its adapter and workflow binding with
 `reflections: false` and offers no switch: the reflection surface (§7.25–§7.27 of the SPOKE
@@ -425,7 +435,8 @@ host that needs it embeds the adapter or the served surface directly.
   its own transaction, so a no-op promotion's receipt is durable before it answers.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
   durable staging answers `OUTCOME_UNCERTAIN`.
-- No facade operation accepts or derives a caller-supplied collection, owner or viewpoint.
+- No facade operation accepts a caller-supplied collection, owner or viewpoint; the knowledge list
+  and page derive the disclosure `viewpoint` from the authenticated caller's own principal id.
 - No facade operation selects an adoption route, source or destination: `adopt` compares the
   request's source and destination for equality with the host-bound route and the opened Mind, and
   a request naming either other value is the one fixed `NOT_AUTHORIZED`.
