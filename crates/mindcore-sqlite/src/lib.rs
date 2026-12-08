@@ -2,6 +2,7 @@
 
 mod knowledge;
 mod repository;
+mod schema;
 mod store;
 
 pub mod batch;
@@ -36,4 +37,5 @@ pub use repository::{
     decodable_grants, MemoryExportRow, MemoryImportRow, MemoryReceiptSummary,
     SqliteMemoryRepository, SqliteRepositoryError,
 };
+pub use schema::{SchemaRefusal, SchemaRefusalKind, StoreError};
 pub use store::MindStore;

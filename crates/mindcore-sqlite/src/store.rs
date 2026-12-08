@@ -4,11 +4,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migrate, MigrateError, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
+
+use crate::schema::{classify, SchemaRefusal, SchemaRefusalKind, StoreError};
 
 pub(crate) static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// SQLx's migration table; preflight inspects it before the migrator does.
+const MIGRATION_TABLE: &str = "_sqlx_migrations";
 
 /// The connection settings every authority database opens with.
 ///
@@ -80,6 +85,106 @@ impl SnapshotSeam {
     pub(crate) async fn interleave(&self) {}
 }
 
+/// Every version the embedded set carries, ascending.
+fn embedded_versions() -> Vec<i64> {
+    MIGRATOR.iter().map(|migration| migration.version).collect()
+}
+
+/// Classifies the database on the connection the migrator will use, before anything is applied.
+///
+/// A new or empty file gets its migration table here and continues; a file that carries user tables
+/// but no migration table is a schema this build did not write, so it is refused before SQLx would
+/// create the table over it. The returned versions are what preflight observed, for the refusal
+/// raised if a concurrent change still reaches SQLx.
+async fn preflight(conn: &mut SqliteConnection) -> Result<Vec<i64>, StoreError> {
+    let has_migration_table: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+    )
+    .bind(MIGRATION_TABLE)
+    .fetch_one(&mut *conn)
+    .await?
+        > 0;
+    let has_user_tables: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' AND name <> ?1",
+    )
+    .bind(MIGRATION_TABLE)
+    .fetch_one(&mut *conn)
+    .await?
+        > 0;
+
+    if !has_migration_table {
+        if has_user_tables {
+            return Err(SchemaRefusal {
+                kind: SchemaRefusalKind::UnrecognizedSchema,
+                applied: Vec::new(),
+                embedded: embedded_versions(),
+                version: None,
+            }
+            .into());
+        }
+        conn.ensure_migrations_table(MIGRATION_TABLE)
+            .await
+            .map_err(|error| migration_error(error, &[]))?;
+    }
+
+    if let Some(version) = conn
+        .dirty_version(MIGRATION_TABLE)
+        .await
+        .map_err(|error| migration_error(error, &[]))?
+    {
+        let applied = conn
+            .list_applied_migrations(MIGRATION_TABLE)
+            .await
+            .map_err(|error| migration_error(error, &[]))?
+            .into_iter()
+            .map(|migration| migration.version)
+            .collect();
+        return Err(SchemaRefusal {
+            kind: SchemaRefusalKind::DirtySchema,
+            applied,
+            embedded: embedded_versions(),
+            version: Some(version),
+        }
+        .into());
+    }
+
+    let applied = conn
+        .list_applied_migrations(MIGRATION_TABLE)
+        .await
+        .map_err(|error| migration_error(error, &[]))?;
+    classify(&applied, MIGRATOR.migrations.as_ref())?;
+    Ok(applied
+        .into_iter()
+        .map(|migration| migration.version)
+        .collect())
+}
+
+/// Maps a SQLx migration error to the stable taxonomy, so a concurrent change that slipped past
+/// preflight still refuses by name instead of exposing a rendered SQLx message.
+fn migration_error(error: MigrateError, applied: &[i64]) -> StoreError {
+    let refusal = |kind, version| SchemaRefusal {
+        kind,
+        applied: applied.to_vec(),
+        embedded: embedded_versions(),
+        version,
+    };
+    match error {
+        MigrateError::VersionMissing(version)
+        | MigrateError::VersionNotPresent(version)
+        | MigrateError::VersionTooNew(version, _) => {
+            refusal(SchemaRefusalKind::NewerSchema, Some(version)).into()
+        }
+        MigrateError::VersionMismatch(version) | MigrateError::VersionTooOld(version, _) => {
+            refusal(SchemaRefusalKind::DivergentSchema, Some(version)).into()
+        }
+        MigrateError::Dirty(version) => {
+            refusal(SchemaRefusalKind::DirtySchema, Some(version)).into()
+        }
+        other => StoreError::Sqlx(sqlx::Error::Migrate(Box::new(other))),
+    }
+}
+
 impl MindStore {
     /// Creates the database file when absent and applies any pending embedded migration.
     ///
@@ -94,19 +199,27 @@ impl MindStore {
     /// checks lock this set by content, so editing a published file fails the release rather than
     /// silently diverging from it.
     ///
-    /// `open` accepts an applied set that is a subset of the embedded one — the remaining files are
-    /// then applied — and refuses a database that diverges from it: SQLx's `VersionMissing` when an
-    /// applied version is not embedded, `VersionMismatch` when an applied version's SQL has since
-    /// changed, and `ExecuteMigration` when a pending file reruns over tables that already exist.
-    /// There is no upgrade, downgrade or data-movement path: a refused database is recreated, not
-    /// converted.
-    pub async fn open(path: &Path) -> Result<Self, sqlx::Error> {
+    /// Before anything is applied, `open` classifies `_sqlx_migrations` against the embedded set on
+    /// the connection the migrator uses. An applied set that is the known prefix of the embedded one
+    /// is served — the remaining files are pending forward work. A database this build cannot serve
+    /// is refused with a named [`SchemaRefusal`]: an applied version it does not embed
+    /// ([`SchemaRefusalKind::NewerSchema`]), a changed historical checksum or a gap in the applied
+    /// prefix ([`SchemaRefusalKind::DivergentSchema`]), an unfinished migration
+    /// ([`SchemaRefusalKind::DirtySchema`]), or user tables with no migration table
+    /// ([`SchemaRefusalKind::UnrecognizedSchema`]). A refusal touches no bytes: there is no upgrade,
+    /// downgrade, recreate or data-movement path.
+    pub async fn open(path: &Path) -> Result<Self, StoreError> {
         let options = authority_options(path);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await?;
-        MIGRATOR.run(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        let applied = preflight(&mut conn).await?;
+        MIGRATOR
+            .run(&mut *conn)
+            .await
+            .map_err(|error| migration_error(error, &applied))?;
         Ok(Self {
             pool,
             seam: Arc::new(SnapshotSeam::default()),

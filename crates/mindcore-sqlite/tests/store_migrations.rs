@@ -1,12 +1,11 @@
 //! The storage contract `docs/storage-compatibility.md` states, proven against `MindStore::open`:
 //! a database the embedded set produced reopens, and a database whose `_sqlx_migrations` row set
-//! does not match the embedded set is refused by the migrator rather than served.
+//! does not match the embedded set is refused by name rather than served.
 
 use std::path::Path;
 
-use mindcore_sqlite::MindStore;
-use sqlx::migrate::MigrateError;
-use sqlx::{Error, SqlitePool};
+use mindcore_sqlite::{MindStore, SchemaRefusal, SchemaRefusalKind, StoreError};
+use sqlx::SqlitePool;
 
 /// A pool on the same file without the migrator, so a test can inspect or doctor the applied rows.
 async fn raw_pool(path: &Path) -> SqlitePool {
@@ -21,11 +20,11 @@ async fn raw_pool(path: &Path) -> SqlitePool {
         .expect("open a raw pool on the store file")
 }
 
-/// The refusal path is SQLx's: `open` returns `Error::Migrate` carrying the `MigrateError`.
-fn migrate_error(error: Error) -> MigrateError {
+/// `open` refuses a schema it cannot serve with a named, typed refusal.
+fn refusal(error: StoreError) -> SchemaRefusal {
     match error {
-        Error::Migrate(error) => *error,
-        other => panic!("expected a migration refusal, got {other:?}"),
+        StoreError::Schema(refusal) => refusal,
+        StoreError::Sqlx(error) => panic!("expected a schema refusal, got {error:?}"),
     }
 }
 
@@ -80,14 +79,14 @@ async fn applied_version_outside_the_embedded_set_is_refused() {
     .expect("record the foreign migration");
     pool.close().await;
 
-    let error = MindStore::open(&path)
-        .await
-        .err()
-        .expect("an applied version outside the embedded set is refused");
-    match migrate_error(error) {
-        MigrateError::VersionMissing(version) => assert_eq!(version, ABSENT),
-        other => panic!("expected VersionMissing({ABSENT}), got {other:?}"),
-    }
+    let refused = refusal(
+        MindStore::open(&path)
+            .await
+            .err()
+            .expect("an applied version outside the embedded set is refused"),
+    );
+    assert_eq!(refused.kind, SchemaRefusalKind::NewerSchema);
+    assert_eq!(refused.version, Some(ABSENT));
 }
 
 #[tokio::test]
@@ -107,14 +106,14 @@ async fn applied_migration_with_a_changed_checksum_is_refused() {
         .expect("diverge the recorded checksum");
     pool.close().await;
 
-    let error = MindStore::open(&path)
-        .await
-        .err()
-        .expect("an edited migration is refused");
-    match migrate_error(error) {
-        MigrateError::VersionMismatch(version) => assert_eq!(version, 1),
-        other => panic!("expected VersionMismatch(1), got {other:?}"),
-    }
+    let refused = refusal(
+        MindStore::open(&path)
+            .await
+            .err()
+            .expect("an edited migration is refused"),
+    );
+    assert_eq!(refused.kind, SchemaRefusalKind::DivergentSchema);
+    assert_eq!(refused.version, Some(1));
 }
 
 #[tokio::test]
@@ -134,14 +133,16 @@ async fn applied_set_missing_a_recorded_version_is_refused() {
         .expect("drop the applied record");
     pool.close().await;
 
-    let error = MindStore::open(&path)
-        .await
-        .err()
-        .expect("an applied set that lost a version is refused");
-    match migrate_error(error) {
-        MigrateError::ExecuteMigration(_, version) => assert_eq!(version, 1),
-        other => panic!("expected ExecuteMigration for version 1, got {other:?}"),
-    }
+    let refused = refusal(
+        MindStore::open(&path)
+            .await
+            .err()
+            .expect("an applied set that lost a version is refused"),
+    );
+    // The remaining applied rows are all embedded, so the set is a divergent prefix: version 1 is
+    // the first missing one.
+    assert_eq!(refused.kind, SchemaRefusalKind::DivergentSchema);
+    assert_eq!(refused.version, Some(1));
 }
 
 #[tokio::test]
@@ -325,7 +326,7 @@ fn assert_published_bytes(embedded: &sqlx::migrate::Migrator) {
 /// unopenable — the failure this test exists to catch.
 ///
 /// Mutation: append the pending table to `0006` again, and either the pinned checksum above fails
-/// or the `MindStore::open` below refuses with `VersionMismatch`.
+/// or the `MindStore::open` below refuses with a `DivergentSchema` refusal.
 #[tokio::test]
 async fn a_database_that_applied_0006_takes_0007_and_0008() {
     let temp = tempfile::tempdir().expect("private temporary root");
