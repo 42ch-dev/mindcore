@@ -55,6 +55,47 @@ pub(crate) mod probe {
     pub(crate) fn opens(leaf: &Path) -> usize {
         with(|init| init.get(leaf).map_or(0, |(_, opens)| *opens))
     }
+
+    /// The next cache publication parks here until the test releases it.
+    ///
+    /// The publication itself is cancellation-atomic (one synchronous section), so this seam is
+    /// the deterministic way to cancel a caller *before* that section commits: the owner still
+    /// holds the store, and nothing has been published.
+    static PUBLISH: Mutex<
+        Option<(
+            tokio::sync::watch::Sender<bool>,
+            tokio::sync::watch::Receiver<bool>,
+        )>,
+    > = Mutex::new(None);
+
+    /// Arm the seam: answer the "parked" signal and the "release" switch.
+    pub(crate) fn arm_cache_publish() -> (
+        tokio::sync::watch::Receiver<bool>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let (entered, entered_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        *PUBLISH.lock().expect("the cache publish gate") = Some((entered, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    /// Disarm the seam, so a later open never parks.
+    pub(crate) fn disarm_cache_publish() {
+        let _ = PUBLISH.lock().expect("the cache publish gate").take();
+    }
+
+    /// The seam an armed test parks at, before the cache section commits.
+    pub(crate) async fn cache_publish() {
+        let (entered, mut release) = {
+            let mut gate = PUBLISH.lock().expect("the cache publish gate");
+            match gate.as_mut() {
+                Some((entered, release)) => (entered.clone(), release.clone()),
+                None => return,
+            }
+        };
+        entered.send_replace(true);
+        let _ = release.wait_for(|released| *released).await;
+    }
 }
 
 /// Record, at the instant `init` runs, whether the repository is already in the registry.
@@ -118,7 +159,9 @@ impl InFlight {
             }
         }
         drop(openings);
-        let _ = self.finished.send(true);
+        // Sticky: a waiter that subscribes after this point must still see the completion, so the
+        // value is replaced even when nobody is listening yet.
+        self.finished.send_replace(true);
     }
 }
 
@@ -181,8 +224,14 @@ impl TenantRepos {
             let (in_flight, owner) = self.claim_open(tenant);
             let Some(owner) = owner else {
                 // Another caller owns this tenant's open: wait for it, with no cache lock held.
+                // The completion is sticky — check it before sleeping (the owner may have
+                // finished before this subscribe) and recheck after every wake.
                 let mut done = in_flight.finished.subscribe();
-                let _ = done.wait_for(|finished| *finished).await;
+                while !*done.borrow_and_update() {
+                    if done.changed().await.is_err() {
+                        break;
+                    }
+                }
                 if let Some(store) = in_flight.published() {
                     return SpokeResult::Ok(store);
                 }
@@ -272,13 +321,18 @@ impl TenantRepos {
                 return spoke_reject(SpokeRejectCode::InternalError, reason, None);
             }
         };
-        // Publish once, then end the open: a waiter that wakes up sees this store rather than
-        // starting a recovery of its own.
-        in_flight.publish(Arc::clone(&store));
+        #[cfg(test)]
+        probe::cache_publish().await;
+        // The cache insertion is the only await left, and it happens before the store is visible
+        // to waiters: a caller cancelled while waiting for the cache lock has published nothing,
+        // so no waiter can receive a handle the cache does not hold. Once the lock is taken,
+        // insertion, publish and completion are one synchronous section — no cancellation point
+        // sits between them.
         self.opened
             .lock()
             .await
             .insert(tenant.to_owned(), Arc::clone(&store));
+        in_flight.publish(Arc::clone(&store));
         drop(owner);
         SpokeResult::Ok(store)
     }
@@ -466,6 +520,118 @@ mod tests {
         assert!(
             acme.repo_path.join("HEAD").is_file(),
             "the cancelled open's job still initialized the repository"
+        );
+    }
+
+    /// Q01-AC19: a caller cancelled before the cache-publication section commits publishes nothing,
+    /// so no waiter can receive an uncached handle; the next open recovers and publishes the store
+    /// once, and only then is it visible in the cache.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_cache_publish_leaves_no_uncached_store() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+
+        let (entered, release) = probe::arm_cache_publish();
+        let opener = {
+            let repos = Arc::clone(&repos);
+            tokio::spawn(async move { repos.for_tenant("acme").await })
+        };
+        let mut entered = entered;
+        let _ = entered.wait_for(|parked| *parked).await;
+        assert!(
+            repos.opened.lock().await.get("acme").is_none(),
+            "an uncached handle was published before the cache entry existed"
+        );
+        // At the seam the store must not be visible to waiters either: publication and cache
+        // insertion commit together, after this point.
+        let owner = repos
+            .opening
+            .lock()
+            .expect("the in-flight owners")
+            .get("acme")
+            .cloned()
+            .expect("the in-flight owner");
+        assert!(
+            owner.published().is_none(),
+            "the store is visible to waiters before its cache entry exists"
+        );
+
+        // Cancel exactly at the publication seam: the owner still holds the store and has
+        // published nothing.
+        opener.abort();
+        let _ = opener.await;
+        probe::disarm_cache_publish();
+        release.send_replace(true);
+        assert!(
+            repos.opened.lock().await.get("acme").is_none(),
+            "a cancelled publication left a cache entry"
+        );
+
+        // The next open recovers and publishes: what a caller receives is what the cache holds.
+        match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => {
+                assert!(
+                    repos.opened.lock().await.get("acme").is_some(),
+                    "the published store is cached"
+                );
+                drop(store);
+            }
+            SpokeResult::Reject(reject) => panic!("the open after the cancellation: {reject:?}"),
+        }
+        assert!(
+            acme.repo_path.join("HEAD").is_file(),
+            "the repository is initialized"
+        );
+    }
+
+    /// Q01-AC20: completion is sticky. A waiter that subscribes after the owner finished observes
+    /// it immediately — with the published store when there was one, and without a store when the
+    /// open failed — instead of waiting for a notification that already happened.
+    #[tokio::test]
+    async fn a_waiter_that_subscribes_after_completion_does_not_hang() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = TenantRepos::new(Arc::clone(&authorities));
+
+        // Failure: the owner finished without publishing a store.
+        let (in_flight, owner) = repos.claim_open("acme");
+        drop(owner.expect("the owner"));
+        let mut done = in_flight.finished.subscribe();
+        assert!(
+            *done.borrow_and_update(),
+            "a late waiter must see the completed owner"
+        );
+        assert!(in_flight.published().is_none());
+
+        // Success: the owner published its store before finishing.
+        let store =
+            Arc::new(GitDocumentStore::init(temp.path().join("knowledge.git")).expect("a store"));
+        let (in_flight, owner) = repos.claim_open("beta");
+        in_flight.publish(Arc::clone(&store));
+        drop(owner.expect("the owner"));
+        let mut done = in_flight.finished.subscribe();
+        assert!(
+            *done.borrow_and_update(),
+            "a late waiter must see the completed owner"
+        );
+        assert!(
+            in_flight.published().is_some(),
+            "the published store survives the completion"
         );
     }
 

@@ -147,6 +147,9 @@ pub async fn check_dependencies(store: &GitDocumentStore, intent: &WriteIntent) 
     if let Some(attempt) = &intent.attempt {
         let attempt = AttemptCredential(attempt.clone());
         if let Err(error) = store.discard(&attempt).await {
+            if let Some(reject) = error.host_blocking_refusal() {
+                return SpokeResult::Reject(reject);
+            }
             return internal(format!(
                 "the staged candidates could not be discarded after a dependency move: {error}"
             ));
@@ -540,6 +543,44 @@ mod tests {
         assert_eq!(
             stored,
             r#"[{"collection":"mind_wren","entry_id":"spec.a","version":1},{"collection":"mind_wren","entry_id":"spec.b","version":2}]"#
+        );
+    }
+
+    /// Q01-AC21: the dependency moved, so the staged set is discarded — and that later job fails.
+    /// The discard's context must not overwrite the host's own refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_discard_keeps_the_hosts_refusal() {
+        let fixture = fixture().await;
+        publish(&fixture.store, "spec.a", "# a v1\n").await;
+        let declared = dependencies(&[("spec.a", 1)]);
+        let admitted = admit(&fixture, &declared).await;
+        fence_and_stage(&fixture, &admitted).await;
+        // The dependency moves after the stage: the check must discard the staged set.
+        publish(&fixture.store, "spec.a", "# a v2\n").await;
+
+        // One job passes (the head read), the next (the discard) refuses.
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(crate::entry::host_fixture::fail_after(1));
+        let reject = expect_reject(
+            check_dependencies(&store, &reload(&fixture).await).await,
+            "the failed discard",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
         );
     }
 

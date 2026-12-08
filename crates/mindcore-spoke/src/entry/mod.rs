@@ -79,6 +79,7 @@ fn host_failure(error: mindcore_spi::SpiError) -> spoke_operations::SpokeReject 
 #[cfg(test)]
 pub(crate) mod host_fixture {
     use std::any::Any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -254,6 +255,41 @@ pub(crate) mod host_fixture {
                 Box::new(()),
             )))))
         }
+    }
+
+    /// A worker that runs its first `pass` jobs and refuses every later one: the deterministic way
+    /// to fail a *later* job of one call rather than its first read.
+    pub(crate) fn fail_after(pass: usize) -> HostServices {
+        struct FailsAfter {
+            pass: usize,
+            seen: Arc<AtomicUsize>,
+        }
+
+        impl Blocking for FailsAfter {
+            fn call(
+                &self,
+                job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                let seen = self.seen.fetch_add(1, Ordering::SeqCst);
+                let outcome = if seen < self.pass {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        .map_err(BlockingJoin::new)
+                } else {
+                    drop(job);
+                    Err(BlockingJoin::new(Box::new(())))
+                };
+                BlockingOutcome::new(Box::pin(std::future::ready(outcome)))
+            }
+        }
+
+        HostServices::new(
+            Arc::new(NeverTimer),
+            Arc::new(FailsAfter {
+                pass,
+                seen: Arc::default(),
+            }),
+        )
+        .with_completion(host_completion())
     }
 
     /// The composed value whose every job answers a join failure.
