@@ -93,13 +93,6 @@ impl AdoptionPort for AdoptionService {
         if request.destination_scope_id.as_str() != scope.scope_id.as_str() {
             return not_authorized();
         }
-        if request.source_revision == 0 {
-            return spoke_reject(
-                SpokeRejectCode::InvalidInput,
-                "an adoption anchors a positive source revision",
-                None,
-            );
-        }
         let Some(tenant) = mindcore_sqlite::principal_tenant(principal) else {
             return not_authorized();
         };
@@ -135,8 +128,10 @@ impl AdoptionPort for AdoptionService {
     }
 }
 
-/// The one transaction's work, in step order: the grant first, then the destination, then the
-/// source's terminal, then the copy rules over the two scoped handles.
+/// The one transaction's work, in step order: the grant first, then the request's own revision,
+/// then the destination, then the source's terminal, then the copy rules over the two scoped
+/// handles. The revision is request interpretation, so a caller whose live grant is gone answers
+/// the fixed refusal whatever revision it sent; only an admitted caller learns its input was bad.
 async fn adopt_in(
     transaction: &mut Transaction<'_, Sqlite>,
     source: &AdoptionRoute,
@@ -154,6 +149,13 @@ async fn adopt_in(
     .await
     {
         return SpokeResult::Reject(reject);
+    }
+    if request.source_revision == 0 {
+        return spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            "an adoption anchors a positive source revision",
+            None,
+        );
     }
     let destination = match registered_collection(&mut **transaction, &admitted.scope_id).await {
         SpokeResult::Ok(Some(collection)) => collection,

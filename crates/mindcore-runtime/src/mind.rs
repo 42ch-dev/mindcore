@@ -27,7 +27,7 @@ use mindcore_base::knowledge::{
     adoption_anchor_introduced, adoption_anchor_reserved, fact_put_needs_anchor,
     source_anchor_required,
 };
-use mindcore_spi::knowledge::DocumentRef;
+use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
     DeliberateOutcome, DeliberateRequest, MindWorkflows, SpiError, SpiMindWorkflows,
 };
@@ -38,8 +38,9 @@ use mindcore_spoke::{
 };
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::{
-    bind_caller, list_entries_in, principal_tenant, read_entry, read_entry_at_revision,
-    validate_admission_scope, write_entry, MindStore, RoutedKnowledgeStore, SqliteMemoryRepository,
+    bind_caller, knowledge_entry_page, list_entries_in, principal_tenant, read_entry,
+    read_entry_at_revision, validate_admission_scope, write_entry, KnowledgeEntryPage,
+    KnowledgePageQuery, MindStore, RoutedKnowledgeStore, SqliteMemoryRepository,
 };
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -94,6 +95,9 @@ pub struct Mind {
     /// One run's extractor, reviewer and settlement policy. The handle never invents them; a run
     /// that still has work refuses before its first model call without them.
     ingest: Option<crate::ingest::IngestProviders>,
+    /// The host-configured shared adoption source. `None` refuses every adoption before a read:
+    /// the handle never invents a source, and no request value selects one.
+    adoption: Option<crate::AdoptionRoute>,
 }
 
 /// The attribution an in-process facade write carries: the form has no connection, so the write
@@ -229,6 +233,7 @@ impl Mind {
                 scoped: None,
                 port: None,
                 ingest: None,
+                adoption: None,
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
@@ -374,6 +379,104 @@ impl Mind {
     pub fn with_scoped_knowledge(mut self, scoped: Arc<ScopedKnowledge>) -> Self {
         self.scoped = Some(scoped);
         self
+    }
+
+    /// Bind the host-configured shared adoption source this handle adopts from.
+    ///
+    /// The route describes the source only: the destination of every call is the collection this
+    /// Mind registered, resolved inside the call's transaction. A handle without a route refuses
+    /// every adoption with the fixed `NOT_AUTHORIZED` before any read, and no request value ever
+    /// selects, overrides or replaces the route.
+    #[must_use]
+    pub fn with_adoption_route(mut self, route: crate::AdoptionRoute) -> Self {
+        self.adoption = Some(route);
+        self
+    }
+
+    /// Adopt one shared knowledge entry into this Mind through the existing adoption port.
+    ///
+    /// Composition over [`crate::adoption::AdoptionService`], not a second copy path: the call's
+    /// request must name the handle's configured route as its source and this Mind as its
+    /// destination, and the service then runs the one immediate-write transaction that covers the
+    /// grant check, destination resolution, retirement-chain resolution, destination read and
+    /// create-only write. Source identity, the adoption anchor, the retirement terminal and the
+    /// occupancy rules are the port's own; nothing here re-derives them.
+    ///
+    /// A handle without the authenticated composition or without a bound route answers the one
+    /// fixed `NOT_AUTHORIZED`. A request naming another source or another destination is answered
+    /// here with that same fixed `NOT_AUTHORIZED` before dispatch — including the mismatched-source
+    /// case the direct port alone answers `NOT_FOUND` — so the caller learns nothing about the
+    /// route; every other refusal is the port's own.
+    pub async fn adopt(
+        &self,
+        request: &spoke_schemas::KnowledgeAdoptRequest,
+    ) -> SpokeResult<spoke_schemas::KnowledgeAdoptResponse> {
+        let Some(route) = self.adoption.clone() else {
+            return not_authorized();
+        };
+        let Some(port) = self.knowledge_port() else {
+            return not_authorized();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if request.destination_scope_id.as_str() != self.row.id.as_str() {
+            return not_authorized();
+        }
+        if request.source_scope_id.as_str() != route.scope_id {
+            return not_authorized();
+        }
+        let Some(frame) = self.frame.as_ref() else {
+            return not_authorized();
+        };
+        let service = crate::adoption::AdoptionService::new(Arc::clone(port.authorities()), route);
+        spoke_operations::AdoptionPort::adopt_knowledge_entry(
+            &service,
+            frame.principal(),
+            &scope,
+            request,
+        )
+        .await
+    }
+
+    /// Write one UTF-8 source document into this Mind's registered collection through the existing
+    /// document gate.
+    ///
+    /// The source is shaped exactly as [`Mind::import_documents`] shapes a batch item — the reserved
+    /// `spec.` label checked, the exact text carried in the canonical source envelope — and then
+    /// reaches the same single-put gate on the split the retained port holds. A create with no
+    /// `expected_base_revision` cannot replace an occupied id; a named base must be the live
+    /// version. The answer is the gate's, `entry.extensions.mindcore.write_receipt` included, so a
+    /// replay resolves from the receipt the request id already holds.
+    ///
+    /// A handle without the authenticated composition, or one whose live grant is gone, answers the
+    /// fixed `NOT_AUTHORIZED` before the source is interpreted.
+    pub async fn write_document(
+        &self,
+        document: &crate::ingest::SourceDocument,
+        expected_base_revision: Option<u64>,
+        request_id: &str,
+    ) -> SpokeResult<KnowledgeEntry> {
+        let Some(port) = self.knowledge_port() else {
+            return not_authorized();
+        };
+        let Some(split) = self.documents_split() else {
+            return not_authorized();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The live grant is read before any source byte is interpreted, exactly as the batch does.
+        if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
+            return SpokeResult::Reject(reject);
+        }
+        let item = match crate::ingest::source_item(document, expected_base_revision) {
+            SpokeResult::Ok(item) => item,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        mindcore_spoke::entry::batch::document(split, &scope, &item, request_id, None).await
     }
 
     /// The entry in the Mind's collection that holds its current judgment, as the row named it
@@ -1120,13 +1223,18 @@ impl Mind {
         written
     }
 
-    /// Every entry of this Mind's collection, bounded: `knowledge_read` admitted on one read
-    /// transaction, then the store's `list_entries_in` on it, rolled back after the read. The
-    /// list shares the served face's 512-entry bound — a Mind holding more live entries
+    /// Every entry of this Mind's collection the caller's admitted disclosure set covers, bounded:
+    /// `knowledge_read` admitted on one read transaction, then the store's `list_entries_in` on it,
+    /// filtered by the same predicate the served scoped list applies, rolled back after the read.
+    /// The list shares the served face's 512-entry bound — a Mind holding more live entries
     /// answers the store's `COLLECTION_OVER_CAPACITY` refusal. The facade is the convenience
-    /// surface of exactly that bounded list and offers no pagination: a host whose Mind
-    /// outgrows the bound embeds the store layer directly.
+    /// surface of exactly that bounded, admitted list and offers no pagination: a host whose Mind
+    /// outgrows the bound uses [`Self::knowledge_list_page`].
     pub async fn knowledge_list(&self) -> SpokeResult<Vec<KnowledgeEntry>> {
+        // The disclosure predicate reads only the scope's refinements and viewpoint, and this
+        // convenience list carries none: filtering the rows it already fetched needs no served
+        // admission frame, so a handle opened without the authenticated composition keeps listing.
+        let scope = crate::base_scope(self.row.id.as_str().to_string());
         let mut transaction = match self.pool.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
@@ -1153,7 +1261,152 @@ impl Mind {
         }
         let entries = list_entries_in(&mut transaction, &self.row.knowledge.collection).await;
         drop(transaction);
-        entries
+        match entries {
+            SpokeResult::Ok(entries) => {
+                match spoke_operations::filter_knowledge_entries_by_scope(&entries, &scope) {
+                    SpokeResult::Ok(admitted) => SpokeResult::Ok(
+                        admitted
+                            .into_iter()
+                            .cloned()
+                            .collect::<Vec<KnowledgeEntry>>(),
+                    ),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// One keyset page of this Mind's live non-document knowledge rows, in `entry_id ASC` order:
+    /// `knowledge_read` admitted on one read transaction at one sampled instant, then the store's
+    /// page helper on it, rolled back after the read.
+    ///
+    /// The page visits the rows [`Self::knowledge_list`] lists — the same admitted disclosure set
+    /// under the same bound scope, so a foreign `owner-private` row is absent from both. A cursor
+    /// names the Mind, its collection, the caller and the predicate it was issued under together
+    /// with the collection's snapshot digest and the live covering grants of the instant that
+    /// admitted it, so continuing another Mind's or another caller's page, continuing after the
+    /// collection or the predicate moved, or continuing after a covering grant expired answers
+    /// `CURSOR_INVALID` — never a silent restart or skip. The bounded list keeps its own 512-row
+    /// contract and refusal; pagination is the separate path for a collection past it.
+    pub async fn knowledge_list_page(
+        &self,
+        limit: std::num::NonZeroU32,
+        cursor: Option<&str>,
+    ) -> SpokeResult<KnowledgeEntryPage> {
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match self.pool.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge list transaction could not begin: {error}"
+                ))
+            }
+        };
+        let now = Utc::now();
+        if let Err(error) = self
+            .adapter
+            .require_space_grants_at(
+                &mut transaction,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                &["knowledge_read"],
+                now,
+            )
+            .await
+        {
+            drop(transaction);
+            return match error {
+                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                other => retryable_internal(format!("knowledge admission failed: {other}")),
+            };
+        }
+        let grant_revisions = match self
+            .adapter
+            .covering_grant_revisions(
+                &mut transaction,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                "knowledge_read",
+                now,
+            )
+            .await
+        {
+            Ok(revisions) => revisions,
+            Err(SpiError::Settlement(reject)) => {
+                drop(transaction);
+                return SpokeResult::Reject(reject);
+            }
+            Err(_) => {
+                drop(transaction);
+                return retryable_internal("the covering grant set could not be read");
+            }
+        };
+        let page = knowledge_entry_page(
+            &mut transaction,
+            &KnowledgePageQuery {
+                collection: &self.row.knowledge.collection,
+                principal_id: self.caller.as_str(),
+                space_id: self.row.id.as_str(),
+                scope: &scope,
+                limit: limit.get() as usize,
+                after: cursor,
+                grant_revisions: &grant_revisions,
+            },
+        )
+        .await;
+        drop(transaction);
+        page
+    }
+
+    /// Rank the documents this caller is currently admitted to and return the highest-scoring
+    /// sections.
+    ///
+    /// The handle resolves its registered collection and delegates to the served layered read's
+    /// own admitted search: discovery and every hit are re-authorized on live authority, the
+    /// candidate set is pinned before ranking and re-derived at the ranking boundary, and only
+    /// admitted sections are ranked. The facade adds no lexical or vector implementation. A
+    /// revoked grant, an unregistered Mind, a moved projection and a lagging document keep the
+    /// underlying read refusals.
+    pub async fn search(&self, query: &str, limit: usize) -> SpokeResult<Vec<SearchHit>> {
+        if limit == 0 {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                "search needs a positive limit",
+                "terminal",
+            );
+        }
+        let Some(port) = self.knowledge_port() else {
+            return not_authorized();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let layered = match port.layered_read(&scope).await {
+            SpokeResult::Ok(layered) => layered,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let collection = match layered.registered_collection().await {
+            Ok(collection) => collection,
+            Err(error) => return mindcore_spoke::layer_refusal(error, &scope.scope_id),
+        };
+        // The search discipline: adopt published heads and ensure every lagging document before
+        // anything ranks it.
+        if let SpokeResult::Reject(reject) = port.ensure(&scope, &collection).await {
+            return SpokeResult::Reject(reject);
+        }
+        match layered
+            .reader()
+            .search(Some(&layered.scope(&collection)), query, limit)
+            .await
+        {
+            Ok(hits) => SpokeResult::Ok(hits),
+            Err(error) => mindcore_spoke::layer_refusal(error, &collection),
+        }
     }
 
     /// The standard view of one primary-collection entry named by its opaque v1 id. The Mind is
