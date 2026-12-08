@@ -152,8 +152,9 @@ port's `layered_read`, resolves the Mind's registered collection, runs the port'
 published heads are adopted and every lagging document is brought current before anything ranks it
 — and calls the served reader's own `search` under the handle-bound scope. Discovery admits the
 candidate set, the set is pinned before ranking, only admitted sections are ranked, and every hit
-is re-derived and re-authorized. A revoked grant, a moved projection, a lagging document or a
-withheld document keeps the underlying read's own refusal, and a zero limit is the caller's
+is re-derived and re-authorized. Loss of the caller's own grant, a moved projection or a lagging
+document keeps the underlying read's own refusal; an already-withheld document is never admitted,
+so it is omitted from ranking and the query may answer no hits. A zero limit is the caller's
 `INVALID_INPUT` before any read; the facade invents no hit.
 
 `knowledge_list_page(limit, cursor)` pages the same live, non-document rows `knowledge_list` lists

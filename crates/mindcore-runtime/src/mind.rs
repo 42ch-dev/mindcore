@@ -403,8 +403,10 @@ impl Mind {
     /// occupancy rules are the port's own; nothing here re-derives them.
     ///
     /// A handle without the authenticated composition or without a bound route answers the one
-    /// fixed `NOT_AUTHORIZED`. A request naming another source or another destination answers the
-    /// port's existing refusals unchanged, so the caller learns nothing about the route.
+    /// fixed `NOT_AUTHORIZED`. A request naming another source or another destination is answered
+    /// here with that same fixed `NOT_AUTHORIZED` before dispatch — including the mismatched-source
+    /// case the direct port alone answers `NOT_FOUND` — so the caller learns nothing about the
+    /// route; every other refusal is the port's own.
     pub async fn adopt(
         &self,
         request: &spoke_schemas::KnowledgeAdoptRequest,
