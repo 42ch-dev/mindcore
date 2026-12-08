@@ -11,6 +11,7 @@ use mindcore_base::ir::{MemoryGrantRow, MemoryJournalRow};
 use mindcore_base::knowledge::{KnowledgeScope, SOURCE_ANCHOR_REQUIRED};
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
+use mindcore_runtime::{AbsorbCandidateOutcome, ContextPack, Embedder, EmbeddingIdentity};
 use mindcore_runtime::{
     Capture, Deliberation, MemoryCandidatesDismissRequest, MemoryCandidatesGetRequest,
     MemoryCandidatesListRequest, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
@@ -27,6 +28,8 @@ use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::KnowledgeEntry;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use tempfile::TempDir;
 
@@ -6614,4 +6617,592 @@ async fn a_control_character_at_a_line_end_round_trips_and_stays_searchable() {
             .any(|hit| hit.handle.document.entry_id == "spec.controls-import"),
         "the imported source is searchable too"
     );
+}
+
+/// A stable two-dimension embedding identity: the workflow reads a vector per text and refuses a
+/// zero vector, so the mock answers `[1.0, len]`.
+struct FixedEmbedder {
+    identity: EmbeddingIdentity,
+}
+
+impl FixedEmbedder {
+    fn new() -> Self {
+        Self {
+            identity: EmbeddingIdentity {
+                provider_id: "test".to_string(),
+                model_id: "fixed".to_string(),
+                model_version: "1".to_string(),
+                dim: 2,
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Embedder for FixedEmbedder {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        Some(&self.identity)
+    }
+
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        Ok(texts
+            .iter()
+            .map(|text| vec![1.0, text.len() as f32])
+            .collect())
+    }
+}
+
+/// Reranks the prompted page in the order it was served, optionally moving every record's
+/// revision first: the release must then refuse the snapshot the recall started from.
+struct RerankReasoner {
+    move_records: Option<sqlx::SqlitePool>,
+    asked: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for RerankReasoner {
+    async fn reason_structured(
+        &self,
+        request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        assert_eq!(request.task_kind, mindcore_spi::CognitiveTaskKind::Rerank);
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let payload: Value = serde_json::from_str(request.user_payload).expect("rerank payload");
+        let ids: Vec<Value> = payload["records"]
+            .as_array()
+            .expect("the prompted page")
+            .iter()
+            .map(|record| record["record_id"].clone())
+            .collect();
+        if let Some(pool) = &self.move_records {
+            sqlx::query("UPDATE memory_records SET revision = revision + 1")
+                .execute(pool)
+                .await
+                .expect("move the page during rerank");
+        }
+        Ok(json!({ "record_ids": ids }))
+    }
+}
+
+/// Promotes the candidate citing the first prompted record, optionally moving that page first.
+struct PromoteReasoner {
+    move_records: Option<sqlx::SqlitePool>,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for PromoteReasoner {
+    async fn reason_structured(
+        &self,
+        request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        assert_eq!(request.task_kind, mindcore_spi::CognitiveTaskKind::Absorb);
+        let payload: Value = serde_json::from_str(request.user_payload).expect("absorb payload");
+        let record_id = payload["records"][0]["record_id"]
+            .as_str()
+            .expect("the absorb page carries the evidence record")
+            .to_string();
+        if let Some(pool) = &self.move_records {
+            sqlx::query("UPDATE memory_records SET revision = revision + 1")
+                .execute(pool)
+                .await
+                .expect("move the cited page during absorb");
+        }
+        Ok(json!({ "action": "promote", "evidence_ids": [record_id] }))
+    }
+}
+
+/// The record ids a context pack carries, in pack order.
+fn packed_ids(pack: &ContextPack) -> Vec<&str> {
+    pack.records
+        .iter()
+        .map(|record| match record {
+            spoke_schemas::RetainedRecord::LiveRecord(live) => live.record_id.as_str(),
+            spoke_schemas::RetainedRecord::TombstonedRecord(row) => row.record_id.as_str(),
+        })
+        .collect()
+}
+
+fn recall_query<'a>(selection: &'a Value) -> Recall<'a> {
+    Recall {
+        subject: SUBJECT,
+        selection,
+        max_items: 10,
+        max_bytes: None,
+        query: Some("north gate"),
+        cursor: None,
+    }
+}
+
+fn token_budget() -> NonZeroUsize {
+    NonZeroUsize::new(4096).expect("a non-zero token budget")
+}
+
+#[tokio::test]
+async fn workflow_recall_context_packs_the_open_minds_page_and_carrier_collection() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+
+    // A second Mind of the same owner and subject: its record must never enter this pack.
+    let other = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, other.id.as_str()).await;
+    let other_handle = ok(Mind::open(&store, &owner, &other.id).await)
+        .with_journal_publisher(journal_dir(_dir.path()));
+    let _ = ok(other_handle
+        .create_record(&record_create(
+            other.id.as_str(),
+            "rec-wf-other",
+            "another mind's record",
+        ))
+        .await);
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let providers = MindProviders {
+        embedder: Some(Arc::new(FixedEmbedder::new())),
+        reasoner: Some(Arc::new(RerankReasoner {
+            move_records: None,
+            asked: Arc::clone(&asked),
+        })),
+        ..MindProviders::default()
+    };
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(_dir.path()))
+        .with_providers(providers);
+    let served = value_of(&ok(handle
+        .create_record(&record_create(
+            created.id.as_str(),
+            "rec-wf-recall",
+            "the north gate is shut",
+        ))
+        .await));
+    let record_id = served["result"]["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_string();
+
+    let selection = json!({ "mode": "subject_all" });
+    let pack = ok(handle
+        .recall_context(&recall_query(&selection), token_budget())
+        .await);
+
+    assert_eq!(
+        packed_ids(&pack),
+        [record_id.as_str()],
+        "the pack serves the opened Mind's page only"
+    );
+    assert!(
+        pack.tokens_used > 0,
+        "the pack reports the tokens it used: {}",
+        pack.tokens_used
+    );
+    assert!(
+        pack.knowledge
+            .iter()
+            .any(|entry| entry.entry_id.as_str() == handle.carrier_entry_id()),
+        "the binding serves the handle's carrier collection: {:?}",
+        pack.knowledge
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "the injected reasoner reranked the page"
+    );
+}
+
+#[tokio::test]
+async fn workflow_recall_context_without_providers_keeps_the_lexical_path() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(_dir.path()));
+    let served = value_of(&ok(handle
+        .create_record(&record_create(
+            created.id.as_str(),
+            "rec-wf-lexical",
+            "the north gate is shut",
+        ))
+        .await));
+    let record_id = served["result"]["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_string();
+
+    let selection = json!({ "mode": "subject_all" });
+    let pack = ok(handle
+        .recall_context(&recall_query(&selection), token_budget())
+        .await);
+
+    assert_eq!(
+        packed_ids(&pack),
+        [record_id.as_str()],
+        "without an embedder or reasoner the workflow keeps the adapter's lexical order"
+    );
+    assert!(
+        pack.knowledge
+            .iter()
+            .any(|entry| entry.entry_id.as_str() == handle.carrier_entry_id()),
+        "the knowledge slot is served without providers too"
+    );
+}
+
+#[tokio::test]
+async fn workflow_recall_context_refuses_a_page_that_moved_during_rerank() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let providers = MindProviders {
+        embedder: Some(Arc::new(FixedEmbedder::new())),
+        reasoner: Some(Arc::new(RerankReasoner {
+            move_records: Some(store.pool()),
+            asked: Arc::new(AtomicUsize::new(0)),
+        })),
+        ..MindProviders::default()
+    };
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(_dir.path()))
+        .with_providers(providers);
+    let _ = ok(handle
+        .create_record(&record_create(
+            created.id.as_str(),
+            "rec-wf-moved",
+            "the north gate is shut",
+        ))
+        .await);
+
+    let selection = json!({ "mode": "subject_all" });
+    let refusal = reject_of(
+        handle
+            .recall_context(&recall_query(&selection), token_budget())
+            .await,
+    );
+
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::RevisionConflict,
+        "the release refuses the snapshot provider work moved: {refusal:?}"
+    );
+}
+
+#[tokio::test]
+async fn workflow_absorb_keeps_pending_and_replays_the_recorded_decision_after_reopen() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let key = "cap-wf-absorb-pending";
+
+    let outcomes = ok(handle
+        .absorb(&capture(key, "the gate is shut at dusk"))
+        .await);
+    let AbsorbCandidateOutcome::Pending { candidate_id } = &outcomes[0] else {
+        panic!("a missing reasoner holds the candidate: {outcomes:?}");
+    };
+    let markers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_journal \
+         WHERE op = 'mindcore.absorb.decision' AND idempotency_key = ?",
+    )
+    .bind(key)
+    .fetch_one(&store.pool())
+    .await
+    .expect("count the absorb decision markers");
+    assert_eq!(markers, 1, "the pending decision is durable");
+
+    // Resolve the candidate elsewhere: the replay must report the recorded decision, not this.
+    let reviewed = ok(handle
+        .review(candidate_id, &promote(), "rev-wf-absorb-pending")
+        .await);
+    let receipt = value_of(&reviewed);
+    assert_eq!(receipt["status"], "committed");
+
+    let reopened = ok(Mind::open(&store, &owner, &created.id).await);
+    let replay = ok(reopened
+        .absorb(&capture(key, "the gate is shut at dusk"))
+        .await);
+
+    assert_eq!(
+        replay,
+        vec![AbsorbCandidateOutcome::Pending {
+            candidate_id: candidate_id.clone()
+        }],
+        "a reopened handle replays the durable decision over the candidate's consumed state"
+    );
+}
+
+#[tokio::test]
+async fn workflow_absorb_settles_and_replays_after_reopen() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let providers = MindProviders {
+        reasoner: Some(Arc::new(PromoteReasoner { move_records: None })),
+        policy_hook: Some(Arc::new(AutoPolicy)),
+        ..MindProviders::default()
+    };
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()))
+        .with_providers(providers);
+    let _ = ok(handle
+        .create_record(&record_create(
+            created.id.as_str(),
+            "rec-wf-evidence",
+            "the north gate is shut",
+        ))
+        .await);
+    let key = "cap-wf-absorb-settled";
+
+    let outcomes = ok(handle
+        .absorb(&capture(key, "the gate is shut at dusk"))
+        .await);
+    let AbsorbCandidateOutcome::Settled {
+        candidate_id,
+        record_ids,
+    } = &outcomes[0]
+    else {
+        panic!("the injected reasoner settles the candidate: {outcomes:?}");
+    };
+    assert_eq!(record_ids.len(), 1);
+
+    let reopened = ok(Mind::open(&store, &owner, &created.id).await);
+    let (recall, _) = recall_all();
+    let page = value_of(&ok(reopened.recall(&recall).await));
+    assert!(
+        page["records"]
+            .as_array()
+            .expect("a records page")
+            .iter()
+            .any(|record| record["record_id"] == json!(record_ids[0])),
+        "the settled record is durable after reopen: {page}"
+    );
+
+    let replay = ok(reopened
+        .absorb(&capture(key, "the gate is shut at dusk"))
+        .await);
+    assert_eq!(
+        replay,
+        vec![AbsorbCandidateOutcome::Settled {
+            candidate_id: candidate_id.clone(),
+            record_ids: record_ids.clone(),
+        }],
+        "a replay reports the run that consumed the candidate"
+    );
+    assert_eq!(
+        count_records(&store.pool()).await,
+        2,
+        "the replay settles no second record"
+    );
+}
+
+#[tokio::test]
+async fn workflow_absorb_replays_the_capture_receipt_of_the_identical_body() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    // A member only the wire body carries: the typed request drops `structured: null`, so the
+    // receipt identity must come from the rendered body both paths share.
+    let text = "the gate is shut at dusk";
+    let content = json!({ "text": text, "structured": null });
+    let extensions = json!({
+        "mindcore": {
+            "source_id": "docs/cap-wf-body",
+            "quote_span": { "start": 0, "end": text.len() },
+        }
+    });
+    let capture = Capture {
+        subject: SUBJECT,
+        context: None,
+        content: &content,
+        occurred_at: None,
+        kind_hint: None,
+        idempotency_key: "cap-wf-body",
+        extensions: Some(&extensions),
+    };
+
+    let committed = ok(handle.capture(&capture).await);
+    let candidate_id = value_of(&committed)["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("a captured candidate")
+        .to_owned();
+
+    let outcomes = ok(handle.absorb(&capture).await);
+    assert_eq!(
+        outcomes,
+        vec![AbsorbCandidateOutcome::Pending {
+            candidate_id: candidate_id.clone()
+        }],
+        "absorb replays the capture receipt of the identical body"
+    );
+    let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
+        .fetch_one(&store.pool())
+        .await
+        .expect("count candidate rows");
+    assert_eq!(candidates, 1, "the replay captured nothing new");
+}
+
+#[tokio::test]
+async fn workflow_absorb_conflicts_a_distinct_body_under_the_same_key() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let text = "the gate is shut";
+    let captured_content = json!({ "text": text, "structured": null });
+    let omitted_content = json!({ "text": text });
+    let extensions = json!({
+        "mindcore": {
+            "source_id": "docs/cap-wf-body-conflict",
+            "quote_span": { "start": 0, "end": text.len() },
+        }
+    });
+    let captured_body = Capture {
+        subject: SUBJECT,
+        context: None,
+        content: &captured_content,
+        occurred_at: None,
+        kind_hint: None,
+        idempotency_key: "cap-wf-body-conflict",
+        extensions: Some(&extensions),
+    };
+    let omitted_body = Capture {
+        content: &omitted_content,
+        ..captured_body
+    };
+
+    ok(handle.capture(&captured_body).await);
+    let refusal = reject_of(handle.absorb(&omitted_body).await);
+
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::IdempotencyConflict,
+        "a body that differs only by the dropped nullable member is not the captured one: {refusal:?}"
+    );
+}
+
+#[tokio::test]
+async fn workflow_absorb_refuses_a_cited_page_that_moved_during_reasoning() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let providers = MindProviders {
+        reasoner: Some(Arc::new(PromoteReasoner {
+            move_records: Some(store.pool()),
+        })),
+        policy_hook: Some(Arc::new(AutoPolicy)),
+        ..MindProviders::default()
+    };
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()))
+        .with_providers(providers);
+    let _ = ok(handle
+        .create_record(&record_create(
+            created.id.as_str(),
+            "rec-wf-cited",
+            "the north gate is shut",
+        ))
+        .await);
+
+    let refusal = reject_of(
+        handle
+            .absorb(&capture("cap-wf-absorb-moved", "the gate is shut"))
+            .await,
+    );
+
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::RevisionConflict,
+        "the review revalidates the cited page: {refusal:?}"
+    );
+    assert_eq!(
+        count_records(&store.pool()).await,
+        1,
+        "a refused absorb settles nothing"
+    );
+}
+
+/// A caller's malformed body is terminal invalid input naming the request, never the retryable
+/// internal failure a decode error used to be classified as.
+fn assert_invalid_request(reject: &SpokeReject, what: &str) {
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{reject:?}");
+    assert_eq!(
+        retry_class(reject),
+        "terminal",
+        "repeating the same body cannot succeed: {reject:?}"
+    );
+    assert!(reject.message.starts_with(what), "{reject:?}");
+}
+
+#[tokio::test]
+async fn workflow_recall_context_refuses_a_malformed_selection_like_recall_does() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    for selection in [json!(null), json!({ "mode": "no_such_mode" })] {
+        let recall = Recall {
+            subject: SUBJECT,
+            selection: &selection,
+            max_items: 10,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        };
+        let refusal = reject_of(handle.recall_context(&recall, token_budget()).await);
+        assert_invalid_request(&refusal, "memory.recall request");
+        assert_eq!(
+            reject_of(handle.recall(&recall).await),
+            refusal,
+            "the workflow facade answers the adapter's refusal for the same body: {selection}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workflow_absorb_refuses_malformed_content_and_extensions_like_capture_does() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let null_content = json!(null);
+    let content = json!({ "text": "the north gate is shut" });
+    let not_a_map = json!("not an extensions map");
+    for (key, content, extensions) in [
+        ("cap-malformed-content", &null_content, None),
+        ("cap-malformed-extensions", &content, Some(&not_a_map)),
+    ] {
+        let capture = Capture {
+            subject: SUBJECT,
+            context: None,
+            content,
+            occurred_at: None,
+            kind_hint: None,
+            idempotency_key: key,
+            extensions,
+        };
+        let refusal = reject_of(handle.absorb(&capture).await);
+        assert_invalid_request(&refusal, "memory.capture request");
+        assert_eq!(
+            reject_of(handle.capture(&capture).await),
+            refusal,
+            "the workflow facade answers the adapter's refusal for the same body: {key}"
+        );
+    }
 }

@@ -755,6 +755,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         &self,
         principal: &Principal,
         request: &MemoryCaptureRequest,
+        rendered: &Value,
     ) -> Result<CaptureOutcome, SpiError> {
         let mut transaction =
             self.pool.begin().await.map_err(|error| {
@@ -762,7 +763,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             })?;
         let (body, replayed) = match self
             .adapter
-            .capture_with_replay(&mut transaction, principal, render(request, "capture")?)
+            .capture_with_replay(&mut transaction, principal, rendered.clone())
             .await
         {
             SpokeResult::Ok((MemoryStage::Ready(body), replayed)) => (body, replayed),
@@ -823,6 +824,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         &self,
         principal: &Principal,
         request: &MemoryCaptureRequest,
+        body: &Value,
         pending_candidate_ids: &[&str],
     ) -> Result<(), SpiError> {
         if pending_candidate_ids.is_empty() {
@@ -833,7 +835,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             principal_id(principal),
             "memory.capture",
             Some(request.idempotency_key.as_str()),
-            &render(request, "capture")?,
+            body,
         )
         .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
         let space = SpaceId::new(request.space_id.to_string());
