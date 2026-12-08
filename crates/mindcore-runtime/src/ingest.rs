@@ -14,7 +14,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use mindcore_base::boundary::CallerId;
@@ -613,19 +612,26 @@ enum Role {
     Reviewer,
 }
 
-/// The in-process execution guard: one run of one authority and Mind executes at a time.
+/// The in-process execution guard: one run of one authority, Mind and requester executes at a time.
 ///
 /// A tenant's pool is one connection and the daemon holds a single-instance lock, so one process is
-/// the supported writer per authority. A crashed process leaves no guard behind, and the next call
-/// resumes through the durable checkpoints. Cross-process executor leases are Durable Jobs scope.
+/// the supported writer per authority. The key is the journal's own [`RunKey`], so two requesters
+/// with the same run id never block each other. A crashed process leaves no guard behind, and the
+/// next call resumes through the durable checkpoints. Cross-process executor leases are Durable
+/// Jobs scope.
 static IN_FLIGHT: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(|| Mutex::new(BTreeSet::new()));
 
 struct IngestGuard(Option<String>);
 
 impl IngestGuard {
-    fn take(authority: &TenantDb, space_id: &str, run_id: &str) -> SpokeResult<Self> {
+    fn take(
+        authority: &TenantDb,
+        space_id: &str,
+        requester: &str,
+        run_id: &str,
+    ) -> SpokeResult<Self> {
         let key = format!(
-            "{}\u{0}{space_id}\u{0}{run_id}",
+            "{}\u{0}{space_id}\u{0}{requester}\u{0}{run_id}",
             authority.directory.display()
         );
         let mut in_flight = IN_FLIGHT
@@ -717,7 +723,7 @@ impl Mind {
                 run.run_id
             ));
         }
-        let _guard = match IngestGuard::take(authority, space_id, run.run_id.as_str()) {
+        let _guard = match IngestGuard::take(authority, space_id, requester, run.run_id.as_str()) {
             SpokeResult::Ok(guard) => guard,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1988,9 +1994,9 @@ fn run_state(chunks: &[IngestChunk], proposals: &[ProposalRow]) -> &'static str 
     }
 }
 
-/// The most role calls one pass keeps in flight: the permit ceiling the tokio semaphore documents,
-/// which is the bound the executor's bounded working set is sized to.
-const MAX_CONCURRENCY: usize = Semaphore::MAX_PERMITS;
+/// The most role calls one pass keeps in flight. The MVP serves synchronous, bounded concurrency,
+/// so a manifest may ask for at most this many: a larger bound is refused before it is journaled.
+const MAX_CONCURRENCY: usize = 64;
 
 /// Refuse a concurrency bound the executor cannot honour, before a run is journaled or advanced.
 fn validate_concurrency(concurrency: usize) -> SpokeResult<()> {
@@ -2906,4 +2912,49 @@ fn internal<T>(message: impl Into<String>) -> SpokeResult<T> {
 
 fn invalid<T>(message: impl Into<String>) -> SpokeResult<T> {
     spoke_reject(SpokeRejectCode::InvalidInput, message, None)
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::{IngestGuard, SpokeRejectCode, SpokeResult};
+    use crate::TenantAuthorities;
+
+    /// The guard is keyed by the journal's own identity: the same run id under two requesters is
+    /// two different runs, and only a repeated call of one requester's run is refused.
+    #[tokio::test]
+    async fn the_execution_guard_keeps_one_run_per_requester() {
+        let dir = tempfile::tempdir().expect("a temporary authority root");
+        let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => panic!("the authority root did not open: {reject:?}"),
+        };
+        let tenant = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(tenant) => tenant,
+            SpokeResult::Reject(reject) => panic!("the tenant did not open: {reject:?}"),
+        };
+
+        let alice = match IngestGuard::take(&tenant, "space-1", "alice", "run-1") {
+            SpokeResult::Ok(guard) => guard,
+            SpokeResult::Reject(reject) => panic!("alice's first run was refused: {reject:?}"),
+        };
+        let bob = match IngestGuard::take(&tenant, "space-1", "bob", "run-1") {
+            SpokeResult::Ok(guard) => guard,
+            SpokeResult::Reject(reject) => {
+                panic!("bob's run id is not alice's run: {reject:?}")
+            }
+        };
+        match IngestGuard::take(&tenant, "space-1", "alice", "run-1") {
+            SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
+            SpokeResult::Ok(_) => panic!("the same run of the same requester executed twice"),
+        }
+        drop(alice);
+        assert!(
+            matches!(
+                IngestGuard::take(&tenant, "space-1", "alice", "run-1"),
+                SpokeResult::Ok(_)
+            ),
+            "a finished run is no longer in flight"
+        );
+        drop(bob);
+    }
 }
