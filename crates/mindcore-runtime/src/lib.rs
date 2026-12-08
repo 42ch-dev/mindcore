@@ -238,21 +238,43 @@ impl MindcoreServe {
     fn workflows(&self) -> Arc<SpiMindWorkflows> {
         let publish = Arc::clone(&self.publish);
         let binding = MemoryWorkflowBinding::new(self.store.pool(), self.reflections)
-            .with_publisher(move |targets| publish(targets));
+            .with_publisher(move |targets| publish(targets))
+            .with_host_services(self.store.services().clone());
         Arc::new(SpiMindWorkflows::with_host_services(
             binding,
             self.store.services().clone(),
         ))
     }
 
-    /// Compose the host's timer and worker seams for this surface.
+    /// Compose the host's one execution composition for this surface.
     ///
-    /// The store hands them to every handle it opens and the surface's workflows
-    /// and tool providers use the same value, so one served call never mixes two
-    /// hosts' execution ownership.
-    pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
-        self.store = self.store.with_host_services(services);
-        self
+    /// The value reaches the store (and every handle it opens), the document-store cache the
+    /// gate and projection read, and — through the store — the workflow binding. A cache that
+    /// already published a store, or that is shared with another owner, cannot be re-composed:
+    /// serving two compositions from one surface is refused instead of mixed.
+    pub fn with_host_services(
+        mut self,
+        services: mindcore_spi::HostServices,
+    ) -> Result<Self, SpokeReject> {
+        self.store = self.store.with_host_services(services.clone());
+        // The cache may already compose this exact value (the daemon installs it at construction
+        // and passes the shared cache here): that is the one consistent assembly. A different
+        // composition is installed only while the cache is still uniquely ours and cold; anything
+        // else is refused instead of serving two compositions.
+        if self.repos.services().same_composition(&services) {
+            return Ok(self);
+        }
+        let cache = std::sync::Arc::get_mut(&mut self.repos).ok_or_else(|| SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message:
+                "the document cache composes another host, so one composition cannot be served"
+                    .to_owned(),
+            details: None,
+        })?;
+        match cache.install_services(services) {
+            spoke_operations::SpokeResult::Ok(()) => Ok(self),
+            spoke_operations::SpokeResult::Reject(reject) => Err(reject),
+        }
     }
 
     #[cfg(test)]

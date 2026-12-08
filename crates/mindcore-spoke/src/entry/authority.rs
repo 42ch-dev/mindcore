@@ -201,6 +201,35 @@ impl TenantRepos {
         &self.services
     }
 
+    /// Install the host's one composition before this cache opens anything.
+    ///
+    /// A cache that already published a store, or has an open in flight, cannot be re-composed:
+    /// serving two compositions from one cache is refused rather than mixed.
+    pub fn install_services(&mut self, services: HostServices) -> SpokeResult<()> {
+        // `try_lock`: an assembly running inside a runtime must not block on the cache, and a
+        // cache currently held is by definition already in use.
+        let empty = match self.opened.try_lock() {
+            Ok(opened) => opened.is_empty(),
+            Err(_) => false,
+        };
+        let warm = !empty
+            || !self
+                .opening
+                .lock()
+                .expect("the in-flight owners")
+                .is_empty();
+        if warm {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                "the document cache already composes a host, so a second composition is refused"
+                    .to_owned(),
+                None,
+            );
+        }
+        self.services = services;
+        SpokeResult::Ok(())
+    }
+
     /// The authority set this cache opens tenants under.
     ///
     /// The cache is the one handle a caller needs: it carries both halves of the tenant selection,

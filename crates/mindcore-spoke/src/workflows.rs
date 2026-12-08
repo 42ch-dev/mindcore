@@ -5,6 +5,8 @@
 //! call reads and returns, so an embedder, reasoner or policy hook runs with no
 //! transaction open and the workflow can revalidate afterwards.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{json, Map, Value};
@@ -229,7 +231,9 @@ async fn registry_carrier(
 pub struct MemoryWorkflowBinding {
     adapter: MemoryAdapter,
     pool: SqlitePool,
-    publisher: Option<Box<JournalPublisher>>,
+    publisher: Option<Arc<JournalPublisher>>,
+    /// The host's execution seams: the journal publication leg runs on this worker, never inline.
+    services: mindcore_spi::HostServices,
     /// The one carrier a facade handle binds: `(space_id, collection, carrier_entry_id)`.
     /// The served surface binds none; its carrier access resolves the registry
     /// row of the request's `space_id` instead.
@@ -246,6 +250,7 @@ impl MemoryWorkflowBinding {
             adapter: MemoryAdapter::new(reflections),
             pool,
             publisher: None,
+            services: mindcore_spi::HostServices::single_threaded(),
             carrier_binding: None,
             frame_authorization_time: None,
         }
@@ -267,7 +272,14 @@ impl MemoryWorkflowBinding {
         mut self,
         publish: impl Fn(&[Value]) -> Result<(), SpiError> + Send + Sync + 'static,
     ) -> Self {
-        self.publisher = Some(Box::new(publish));
+        self.publisher = Some(Arc::new(publish));
+        self
+    }
+
+    /// Install the host's execution seams: the journal publication leg runs on this worker.
+    #[must_use]
+    pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
+        self.services = services;
         self
     }
 
@@ -332,8 +344,8 @@ impl MemoryWorkflowBinding {
 
     /// The host publisher, or the typed refusal a settlement leg owes before it
     /// stages anything: a binding that cannot publish must not commit an intent.
-    fn publisher(&self) -> Result<&JournalPublisher, SpiError> {
-        self.publisher.as_deref().ok_or_else(|| {
+    fn publisher(&self) -> Result<&Arc<JournalPublisher>, SpiError> {
+        self.publisher.as_ref().ok_or_else(|| {
             SpiError::InvalidInput(
                 "this workflow binding has no publisher, so it cannot settle a journal intent"
                     .to_string(),
@@ -398,7 +410,7 @@ impl MemoryWorkflowBinding {
     /// refusal the caller could retry as if nothing were durable.
     async fn settle_staged(
         &self,
-        publisher: &JournalPublisher,
+        publisher: &Arc<JournalPublisher>,
         space: &SpaceId,
         intents: &[(String, Vec<Value>)],
     ) -> Result<Option<Value>, SpiError> {
@@ -410,8 +422,34 @@ impl MemoryWorkflowBinding {
             .iter()
             .map(|(receipt_id, _)| receipt_id.as_str())
             .collect();
-        publisher(&targets)
-            .map_err(|error| unresolved(&receipts, "publication", format!("{error}")))?;
+        // The publication is finite blocking work on the host's medium: it runs on the host's
+        // worker, after the staging commit, never inline on the async caller.
+        let publication = {
+            let publisher = Arc::clone(publisher);
+            mindcore_spi::off_caller(&self.services, move || publisher(&targets)).await
+        };
+        match publication {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(unresolved(&receipts, "publication", format!("{error}")));
+            }
+            // A worker that did not finish keeps the seam's exact cause: the uncertain class says
+            // the receipt is durable, the details say why the job did not finish and how to retry.
+            Err(SpiError::Settlement(reject)) if joins_are_unfinished(&reject) => {
+                let mut uncertain = Reject::uncertain(format!(
+                    "publication failed after receipts {} were staged: {}: {}",
+                    receipts.join(", "),
+                    reject.code,
+                    reject.message
+                ))
+                .into_spoke();
+                uncertain.details = reject.details;
+                return Err(SpiError::Settlement(uncertain));
+            }
+            Err(error) => {
+                return Err(unresolved(&receipts, "publication", format!("{error}")));
+            }
+        }
         let mut transaction = self.pool.begin().await.map_err(|error| {
             unresolved(&receipts, "settlement transaction begin", error.to_string())
         })?;
@@ -1698,6 +1736,17 @@ fn internal(message: String) -> SpiError {
 /// A failure after the staging commit: the journal intent is durable and its
 /// publication or settlement is unconfirmed, so the outcome is unknown. The
 /// cause is preserved and the receipts name the recovery path.
+/// Whether a settlement refusal is the seam's fixed join failure.
+fn joins_are_unfinished(reject: &spoke_operations::SpokeReject) -> bool {
+    reject.message == "the host blocking service failed to finish a job"
+        && reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("kind"))
+            .and_then(Value::as_str)
+            == Some("blocking_join_failed")
+}
+
 fn unresolved(receipts: &[&str], stage: &str, cause: String) -> SpiError {
     SpiError::Settlement(
         Reject::uncertain(format!(

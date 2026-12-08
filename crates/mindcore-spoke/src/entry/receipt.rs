@@ -680,11 +680,16 @@ async fn document_job<T: Send + 'static>(
 fn document<T>(result: Result<T, KnowledgeError>) -> SpokeResult<T> {
     match result {
         Ok(value) => SpokeResult::Ok(value),
-        Err(error) => spoke_reject(
-            SpokeRejectCode::InternalError,
-            format!("the document store could not answer the write receipt: {error}"),
-            None,
-        ),
+        // A blocking job that did not finish keeps the host's own refusal: a replay decision must
+        // never read it as "no decision" or as a plain storage sentence.
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => SpokeResult::Reject(reject),
+            None => spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the document store could not answer the write receipt: {error}"),
+                None,
+            ),
+        },
     }
 }
 
@@ -759,6 +764,38 @@ pub(crate) mod gate {
 
 #[cfg(test)]
 mod tests {
+    /// Q01-AC26: a replay decision whose probe job did not finish answers the host's own refusal;
+    /// it is never read as "no decision" and never flattened into a storage sentence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_decision_join_failure_is_not_swallowed() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let store = GitDocumentStore::init(temp.path().join("knowledge.git"))
+            .expect("a store")
+            .with_host_services(crate::entry::host_fixture::failing());
+        let scoped = mindcore_knowledge::store::operation_id("peer.acme", "req-replay")
+            .expect("the scoped operation id");
+        let legacy = mindcore_knowledge::store::operation_id("peer.acme", "req-replay")
+            .expect("the legacy operation id");
+        let reject = match decided_operation(&store, scoped, legacy, "mind").await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(operation) => panic!("a failed probe cannot decide: {operation:?}"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+
     use super::*;
     use mindcore_knowledge::store::Attribution;
     use mindcore_spi::knowledge::{DocumentStore, StageRequest, StagedCandidate};

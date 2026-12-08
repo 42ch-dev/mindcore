@@ -981,7 +981,27 @@ impl DocumentStore for GitDocumentStore {
     }
 
     async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError> {
-        stage::stage(&self.repo, request, &Attribution::none())
+        // The public async write runs on the host's worker too: the request is copied into an
+        // owned job, because a blocking job cannot borrow the caller's stack.
+        let document = request.document.clone();
+        let path = request.path.to_owned();
+        let bytes = request.bytes.to_vec();
+        let expected_base = request.expected_base;
+        let attempt = request.attempt.clone();
+        self.offloaded(move |store| {
+            stage::stage(
+                &store.repo,
+                StageRequest {
+                    document: &document,
+                    path: &path,
+                    bytes: &bytes,
+                    expected_base,
+                    attempt: &attempt,
+                },
+                &Attribution::none(),
+            )
+        })
+        .await
     }
 
     async fn publish(
@@ -989,7 +1009,10 @@ impl DocumentStore for GitDocumentStore {
         attempt: &AttemptCredential,
         candidate: &StagedCandidate,
     ) -> Result<DocumentVersion, KnowledgeError> {
-        self.publish_sync(attempt, candidate)
+        let attempt = attempt.clone();
+        let candidate = candidate.clone();
+        self.offloaded(move |store| store.publish_sync(&attempt, &candidate))
+            .await
     }
 
     async fn publish_batch(
@@ -1004,14 +1027,21 @@ impl DocumentStore for GitDocumentStore {
         // "Strings are bare; only typed values are qualified"). `batch::publish_batch` converts it
         // after the attempt check; a qualified operation reaches the store through
         // `publish_batch_typed`.
-        batch::publish_batch(
-            &self.repo,
-            operation_id,
-            attempt,
-            candidates,
-            lineage,
-            require_atomic,
-        )
+        let operation_id = operation_id.to_owned();
+        let attempt = attempt.clone();
+        let candidates = candidates.to_vec();
+        let lineage = lineage.cloned();
+        self.offloaded(move |store| {
+            batch::publish_batch(
+                &store.repo,
+                &operation_id,
+                &attempt,
+                &candidates,
+                lineage.as_ref(),
+                require_atomic,
+            )
+        })
+        .await
     }
 
     async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {

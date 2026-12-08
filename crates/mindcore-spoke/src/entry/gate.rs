@@ -1892,6 +1892,110 @@ mod tests {
         drop(fence);
     }
 
+    /// Q01-AC22: a host that refuses a protected fence before running it releases the fence
+    /// through `Completion::abandon` on its own executor, never on the submitting thread, and the
+    /// connection is usable afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejected_protected_fence_uses_nonblocking_abandon() {
+        use std::any::Any;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Waker};
+
+        use mindcore_spi::{
+            Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices, Timer,
+        };
+
+        struct Pending;
+        impl Timer for Pending {
+            fn sleep(&self, _duration: std::time::Duration) -> DeadlineTimer {
+                DeadlineTimer::new(Box::pin(std::future::pending()))
+            }
+        }
+        /// Refuses submission the way a lazy host must: loudly, before accepting the job.
+        struct Rejecting;
+        impl Blocking for Rejecting {
+            fn call(
+                &self,
+                _job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                panic!("this host refuses the submission");
+            }
+        }
+        struct Recording {
+            abandoned: Arc<AtomicUsize>,
+            handle: tokio::runtime::Handle,
+        }
+        impl Completion for Recording {
+            fn complete(
+                &self,
+                _task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>,
+            ) -> Result<(), BlockingJoin> {
+                Err(BlockingJoin::new(Box::new("unused")))
+            }
+            fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+                self.abandoned.fetch_add(1, Ordering::SeqCst);
+                // The host's blocking pool carries the runtime context the pooled connection
+                // return needs, exactly as the daemon's executor does.
+                self.handle.spawn_blocking(cleanup);
+            }
+        }
+
+        let fixture = fixture().await;
+        let pool = fixture.db.pool.clone();
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let services = HostServices::new(Arc::new(Pending), Arc::new(Rejecting)).with_completion(
+            Arc::new(Recording {
+                abandoned: Arc::clone(&abandoned),
+                handle: tokio::runtime::Handle::current(),
+            }),
+        );
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let mut future = Box::pin(crate::entry::fenced_job(&services, fence, || {
+            Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
+        }));
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let refused = loop {
+            match std::future::Future::poll(future.as_mut(), &mut context) {
+                std::task::Poll::Ready(outcome) => break outcome,
+                std::task::Poll::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        };
+        let reject = match refused {
+            Err(reject) => reject,
+            Ok(_) => panic!("a rejected submission cannot be accepted"),
+        };
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        assert_eq!(
+            abandoned.load(Ordering::SeqCst),
+            1,
+            "the rejected fence was handed to the host's executor"
+        );
+
+        // The abandoned cleanup rolls the transaction back, so the tenant's one connection is
+        // acquirable again.
+        let mut recovered = None;
+        for _ in 0..500 {
+            match super::publish_fence(&pool).await {
+                SpokeResult::Ok(fence) => {
+                    recovered = Some(fence);
+                    break;
+                }
+                SpokeResult::Reject(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+            }
+        }
+        assert!(
+            recovered.is_some(),
+            "the rejected fence left the connection unusable"
+        );
+    }
+
     /// A distinct 64-hex digest per request, so two requests are two payloads.
     fn digest(seed: u8) -> String {
         format!("{seed:02x}").repeat(32)

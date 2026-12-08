@@ -51,13 +51,33 @@ where
     T: Send + 'static,
     E: Send + 'static,
 {
-    let fence = mindcore_sqlite::Fence::new(fence, services.clone());
-    mindcore_spi::off_caller_owned(services, move |cancelled: mindcore_spi::Cancelled| {
-        let mut fence = fence;
-        let answer = job();
-        let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
-        (answer, completion)
-    })
+    let job_services = services.clone();
+    let release_services = services.clone();
+    mindcore_spi::off_caller_guarded(
+        services,
+        fence,
+        move |transaction| {
+            // The host refused the job: the pooled transaction is released on the host's executor,
+            // never on the thread that made the submission.
+            mindcore_sqlite::Fence::new(transaction, release_services).abandon();
+        },
+        move |cancelled: mindcore_spi::Cancelled, transaction| {
+            let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
+            // The accepted job owns the panic path too: it rolls back before the panic leaves this
+            // worker, so `Fence::drop` stays the rejected-submission path only.
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            match answer {
+                Ok(answer) => {
+                    let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
+                    (answer, completion)
+                }
+                Err(payload) => {
+                    let _ = fence.complete(false);
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        },
+    )
     .await
     .map_err(host_failure)
 }
@@ -125,6 +145,12 @@ pub(crate) mod host_fixture {
                     "the completion executor vanished",
                 ))),
             }
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            // The host's blocking pool carries the runtime context the pooled connection return
+            // needs; this call never waits for the cleanup.
+            self.handle.spawn_blocking(cleanup);
         }
     }
 

@@ -320,7 +320,7 @@ pub async fn run(
         pool.close().await;
         return Err(error);
     }
-    let surface = match MindcoreServe::new(
+    let serve = match MindcoreServe::new(
         store,
         Arc::clone(&tenants),
         Arc::clone(&repos),
@@ -328,9 +328,17 @@ pub async fn run(
         journal_dir(config.journal.dir.clone()),
     )
     .with_host_services(services)
-    .surface(faces(&config))
-    .await
     {
+        Ok(serve) => serve,
+        Err(reject) => {
+            pool.close().await;
+            return Err(DaemonError::Surface(format!(
+                "one host composition could not be installed: {}: {}",
+                reject.code, reject.message
+            )));
+        }
+    };
+    let surface = match serve.surface(faces(&config)).await {
         SpokeResult::Ok(surface) => {
             #[cfg(test)]
             trace::record(&store_path, "surface");
