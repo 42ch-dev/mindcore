@@ -254,6 +254,67 @@ fn a_cancelled_acquisition_leaves_the_queue() {
     LocalExecutor::run(store.close());
 }
 
+/// Re-polling a pending future replaces its waker: an idle wait keeps one registration, and the
+/// wake reaches the current waker only.
+#[test]
+fn repeated_pending_polls_keep_one_waker_per_future() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    let held = futures_executor::block_on(handle.acquire()).expect("the first lease");
+
+    let (replaced, replaced_waker) = counting_waker();
+    let (current, current_waker) = counting_waker();
+    let mut waiter = Box::pin(handle.acquire_with_timeout(Duration::from_secs(30)));
+    for _ in 0..32 {
+        assert!(poll_once(&mut waiter, &replaced_waker).is_pending());
+    }
+    for _ in 0..32 {
+        assert!(poll_once(&mut waiter, &current_waker).is_pending());
+    }
+
+    // The lease return wakes on this thread, so the count is settled when the drop returns.
+    drop(held);
+    assert_eq!(
+        replaced.0.load(Ordering::SeqCst),
+        0,
+        "a replaced waker is never woken"
+    );
+    assert_eq!(
+        current.0.load(Ordering::SeqCst),
+        1,
+        "one pending future holds one registration"
+    );
+    let lease = futures_executor::block_on(waiter).expect("the woken waiter takes the connection");
+    drop(lease);
+    LocalExecutor::run(store.close());
+}
+
+/// A cancelled poller takes its waker with it, so a later state change wakes nobody for it.
+#[test]
+fn a_cancelled_poller_leaves_no_waker_behind() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    let held = futures_executor::block_on(handle.acquire()).expect("the first lease");
+
+    let (wakes, waker) = counting_waker();
+    let mut waiter = Box::pin(handle.acquire_with_timeout(Duration::from_secs(30)));
+    assert!(poll_once(&mut waiter, &waker).is_pending());
+    drop(waiter);
+
+    drop(held);
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "a cancelled poller is not woken"
+    );
+    let lease = futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(2)))
+        .expect("the connection is free");
+    drop(lease);
+    LocalExecutor::run(store.close());
+}
+
 /// Close waits for the outstanding lease and resolves only once the worker acknowledged the exit.
 #[test]
 fn close_waits_for_the_lease_and_ends_the_worker() {
@@ -311,11 +372,10 @@ fn close_wakes_a_queued_waiter_with_the_closed_error() {
         let handle = handle.clone();
         std::thread::spawn(move || futures_executor::block_on(handle.close()))
     };
-    wait_until(|| handle.is_closed());
-    assert!(
-        wakes.0.load(Ordering::SeqCst) > 0,
-        "close wakes the queued waiter"
-    );
+    // Close records the request and then wakes the queued waiter; wait for the wake itself, not
+    // for the flag that is published just before it.
+    wait_until(|| wakes.0.load(Ordering::SeqCst) > 0);
+    assert!(handle.is_closed(), "the close request is visible");
     assert!(
         matches!(
             poll_once(&mut waiter, &waker),

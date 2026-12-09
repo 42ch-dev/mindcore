@@ -9,7 +9,7 @@
 //! the connection out of the state, closes it, and only then marks the handle exited — and wakes
 //! waiters whose deadline elapsed, so a caller parked without a wake still observes its timeout.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -97,11 +97,11 @@ impl Drop for ConnectionLease {
         let wakers = {
             let mut state = self.inner.lock();
             state.parked = Some(connection);
-            std::mem::take(&mut state.waiters)
+            // A close whose future was cancelled still ends the worker once this lease returns.
+            ConnectionInner::request_close(&mut state);
+            state.take_wakers()
         };
-        for waker in wakers {
-            waker.wake();
-        }
+        wake(wakers);
     }
 }
 
@@ -131,6 +131,7 @@ impl ConnectionHandle {
             inner: Arc::clone(&self.inner),
             deadline: Instant::now() + timeout,
             ticket: None,
+            registration: None,
         }
         .await
     }
@@ -184,7 +185,8 @@ impl ConnectionHandle {
                 next_ticket: 0,
                 queue: VecDeque::new(),
                 parked: Some(connection),
-                waiters: Vec::new(),
+                registrations: HashMap::new(),
+                next_registration: 0,
                 closed: false,
                 close_sent: false,
                 exited: false,
@@ -237,11 +239,20 @@ struct State {
     queue: VecDeque<Queued>,
     /// The connection is free and parked here; taken while a lease holds it or the close ends.
     parked: Option<SqliteConnection>,
-    /// Wakers of the futures currently pending on this state, drained when it changes.
-    waiters: Vec<Waker>,
+    /// Wakers of the futures pending on this state, one per future, drained when it changes.
+    registrations: HashMap<u64, Waker>,
+    /// The next key handed to a pending future, so its re-polls replace one registration.
+    next_registration: u64,
     closed: bool,
     close_sent: bool,
     exited: bool,
+}
+
+impl State {
+    /// Takes the pending futures' wakers, so they are woken outside the lock.
+    fn take_wakers(&mut self) -> impl Iterator<Item = Waker> {
+        std::mem::take(&mut self.registrations).into_values()
+    }
 }
 
 impl ConnectionInner {
@@ -254,39 +265,81 @@ impl ConnectionInner {
     }
 
     /// Marks the handle closed and waits, without parking the polling thread, for the worker's
-    /// exit acknowledgement. Any close caller may send the one close command.
-    async fn close(&self) -> Result<(), StoreError> {
+    /// exit acknowledgement.
+    ///
+    /// The request is recorded in the state before the first `Pending`, so it outlives this
+    /// future: the lease return or the first poll sends the one close command, and cancelling the
+    /// waiter strands neither the worker nor the connection. Any close caller may send it, and
+    /// later callers wait for that same acknowledgement.
+    async fn close(self: &Arc<Self>) -> Result<(), StoreError> {
         {
             let mut state = self.lock();
             state.closed = true;
+            Self::request_close(&mut state);
         }
         self.wake_all();
-        std::future::poll_fn(|context| {
-            let mut state = self.lock();
+        let mut registration = Registration {
+            inner: Arc::clone(self),
+            id: None,
+        };
+        std::future::poll_fn(move |context: &mut Context<'_>| {
+            let mut state = registration.inner.lock();
             if state.exited {
                 return Poll::Ready(Ok(()));
             }
-            if !state.close_sent && state.parked.is_some() {
-                state.close_sent = true;
-                if state.commands.send(Command::Close).is_err() {
-                    // The worker is gone, so there is nothing left to acknowledge.
-                    state.exited = true;
-                    let wakers = std::mem::take(&mut state.waiters);
-                    drop(state);
-                    wake(wakers);
-                    return Poll::Ready(Ok(()));
-                }
+            Self::request_close(&mut state);
+            if state.exited {
+                // The worker is gone, so there is nothing left to acknowledge.
+                let wakers = state.take_wakers();
+                drop(state);
+                wake(wakers);
+                return Poll::Ready(Ok(()));
             }
-            state.waiters.push(context.waker().clone());
+            Self::register(&mut state, &mut registration.id, context.waker());
             Poll::Pending
         })
         .await
     }
 
+    /// Sends the one close command once the connection is parked and close was requested, so the
+    /// request survives the future that made it: a later lease return still ends the worker.
+    fn request_close(state: &mut State) {
+        if !state.closed || state.close_sent || state.parked.is_none() {
+            return;
+        }
+        state.close_sent = true;
+        if state.commands.send(Command::Close).is_err() {
+            // The worker is gone, so there is nothing left to acknowledge.
+            state.exited = true;
+        }
+    }
+
+    /// Keeps at most one waker per pending future: a re-poll replaces the one that future
+    /// registered before, so an executor that re-polls an idle future never grows this list.
+    fn register(state: &mut State, registration: &mut Option<u64>, waker: &Waker) {
+        let id = match *registration {
+            Some(id) => id,
+            None => {
+                let id = state.next_registration;
+                state.next_registration += 1;
+                *registration = Some(id);
+                id
+            }
+        };
+        state.registrations.insert(id, waker.clone());
+    }
+
+    /// Removes the future's registration, so a completed or cancelled waiter is never woken.
+    fn deregister(state: &mut State, registration: &mut Option<u64>) {
+        if let Some(id) = registration.take() {
+            state.registrations.remove(&id);
+        }
+    }
+
     fn wake_all(&self) {
         let wakers = {
             let mut state = self.lock();
-            std::mem::take(&mut state.waiters)
+            state.take_wakers()
         };
         wake(wakers);
     }
@@ -295,7 +348,7 @@ impl ConnectionInner {
         let wakers = {
             let mut state = self.lock();
             state.exited = true;
-            std::mem::take(&mut state.waiters)
+            state.take_wakers()
         };
         wake(wakers);
     }
@@ -307,7 +360,7 @@ impl ConnectionInner {
         let wakers = {
             let mut state = self.lock();
             state.queue.retain(|queued| queued.deadline > now);
-            std::mem::take(&mut state.waiters)
+            state.take_wakers()
         };
         wake(wakers);
     }
@@ -329,6 +382,7 @@ struct Acquire {
     inner: Arc<ConnectionInner>,
     deadline: Instant,
     ticket: Option<u64>,
+    registration: Option<u64>,
 }
 
 impl Future for Acquire {
@@ -367,6 +421,7 @@ impl Future for Acquire {
                 Some(connection) => {
                     state.queue.pop_front();
                     this.ticket = None;
+                    ConnectionInner::deregister(&mut state, &mut this.registration);
                     return Poll::Ready(Ok(ConnectionLease {
                         connection: Some(connection),
                         inner: Arc::clone(&this.inner),
@@ -380,18 +435,20 @@ impl Future for Acquire {
         if let Some(refusal) = refusal {
             ConnectionInner::leave(&mut state, ticket);
             this.ticket = None;
-            let wakers = std::mem::take(&mut state.waiters);
+            ConnectionInner::deregister(&mut state, &mut this.registration);
+            let wakers = state.take_wakers();
             drop(state);
             wake(wakers);
             return Poll::Ready(Err(refusal));
         }
-        state.waiters.push(context.waker().clone());
+        ConnectionInner::register(&mut state, &mut this.registration, context.waker());
         Poll::Pending
     }
 }
 
 impl Drop for Acquire {
-    /// A dropped acquisition leaves the queue, so a cancelled caller never stalls the next waiter.
+    /// A dropped acquisition leaves the queue and its registration, so a cancelled caller neither
+    /// stalls the next waiter nor leaves a waker behind.
     fn drop(&mut self) {
         let Some(ticket) = self.ticket.take() else {
             return;
@@ -399,14 +456,32 @@ impl Drop for Acquire {
         let wakers = {
             let mut state = self.inner.lock();
             ConnectionInner::leave(&mut state, ticket);
-            std::mem::take(&mut state.waiters)
+            ConnectionInner::deregister(&mut state, &mut self.registration);
+            state.take_wakers()
         };
         wake(wakers);
     }
 }
 
+/// One pending future's registration, removed when the future is dropped, so a cancelled waiter
+/// leaves neither a stale waker nor an entry behind.
+struct Registration {
+    inner: Arc<ConnectionInner>,
+    id: Option<u64>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if self.id.is_none() {
+            return;
+        }
+        let mut state = self.inner.lock();
+        ConnectionInner::deregister(&mut state, &mut self.id);
+    }
+}
+
 /// Wakes each future outside the state lock: a waker may run executor or harness code.
-fn wake(wakers: Vec<Waker>) {
+fn wake(wakers: impl IntoIterator<Item = Waker>) {
     for waker in wakers {
         waker.wake();
     }
@@ -621,6 +696,35 @@ mod tests {
         );
     }
 
+    /// Cancelling the only pending close must not strand the worker or the connection: the lease
+    /// return alone sends the close command, and the worker releases the connection.
+    #[test]
+    fn a_cancelled_close_ends_the_worker_when_the_lease_returns() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let held = futures_executor::block_on(handle.acquire()).expect("the outstanding lease");
+
+        let mut close = Box::pin(handle.close());
+        assert!(
+            close
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "close waits for the lease"
+        );
+        // Cancelled like an outer deadline would: no future is left to poll it again.
+        drop(close);
+        assert!(
+            !handle.inner.lock().exited,
+            "the worker is still waiting for the lease"
+        );
+
+        drop(held);
+        wait_until(|| {
+            let state = handle.inner.lock();
+            state.exited && state.parked.is_none()
+        });
+    }
+
     #[test]
     fn a_lease_is_send_and_carries_a_send_transaction() {
         fn assert_send<T: Send>(_: &T) {}
@@ -655,14 +759,28 @@ mod tests {
             handle.set_acquire_timeout(Duration::ZERO),
             Err(StoreError::InvalidAcquireTimeout)
         ));
-        assert_eq!(
-            handle.acquire_timeout(),
-            ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT
+
+        // A refused deadline leaves the handle open and serving.
+        drop(
+            futures_executor::block_on(handle.acquire()).expect("the handle still serves a lease"),
         );
+
+        // The deadline the handle carries is the one a plain acquisition waits with.
         handle
-            .set_acquire_timeout(Duration::from_millis(250))
+            .set_acquire_timeout(Duration::from_millis(25))
             .expect("a nonzero deadline");
-        assert_eq!(handle.acquire_timeout(), Duration::from_millis(250));
+        let held = futures_executor::block_on(handle.acquire()).expect("the held lease");
+        let started = Instant::now();
+        assert!(matches!(
+            futures_executor::block_on(handle.acquire()),
+            Err(StoreError::AcquireTimeout)
+        ));
+        assert!(
+            started.elapsed() >= Duration::from_millis(25),
+            "the handle's own deadline bounds the wait"
+        );
+        drop(held);
+        futures_executor::block_on(handle.close()).expect("close the handle");
     }
 
     #[test]

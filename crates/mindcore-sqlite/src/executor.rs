@@ -112,6 +112,7 @@ mod tests {
             }
             done_tx.send(()).expect("answer the wake");
         });
+
         let waker = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the driver thread started");
@@ -119,5 +120,56 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the external wake released the parked thread");
+    }
+
+    /// The driver hands the future a waker that works from another thread: an untimed pending
+    /// future finishes only when that waker is woken from outside `run`.
+    ///
+    /// The quantum can also re-poll the future, so this proves the wake path releases an untimed
+    /// future through `run` itself, not that the driver idles between wakes.
+    #[test]
+    fn an_external_wake_releases_an_untimed_future_through_the_driver() {
+        let release = Arc::new(AtomicBool::new(false));
+        let (waker_tx, waker_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let driver = std::thread::spawn({
+            let release = Arc::clone(&release);
+            move || {
+                let mut handed = false;
+                LocalExecutor::run(poll_fn(move |context| {
+                    if !handed {
+                        handed = true;
+                        waker_tx
+                            .send(context.waker().clone())
+                            .expect("hand the driver's waker out");
+                    }
+                    if release.load(Ordering::SeqCst) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }));
+                done_tx.send(()).expect("report the completion");
+            }
+        });
+
+        let waker = waker_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("run started the future and handed its own waker out");
+        // Nothing inside `run` completes the future: it stays pending until it is woken.
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "an untimed future stays pending without a wake"
+        );
+        release.store(true, Ordering::SeqCst);
+        waker.wake();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the external wake released the untimed future");
+        driver.join().expect("the driver thread");
     }
 }
