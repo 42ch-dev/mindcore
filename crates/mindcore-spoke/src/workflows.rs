@@ -506,11 +506,14 @@ impl MemoryWorkflowBinding {
         let mut lease = match self.connection.acquire().await {
             Ok(lease) => lease,
             Err(error) => {
+                // The staged receipts are durable, so an unavailable connection is the same
+                // uncertain outcome an unopened settlement transaction is: the caller resolves the
+                // receipts, it never retries as if nothing were staged.
                 return Err(unresolved(
                     &receipts,
-                    "settlement connection",
+                    "settlement transaction begin",
                     error.to_string(),
-                ))
+                ));
             }
         };
         let mut transaction = match lease.begin_with("BEGIN").await {
@@ -1140,6 +1143,10 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                         error,
                     ));
                 }
+                // The handle owns one connection and the settlement leg takes its own lease: the
+                // staging lease goes back before that acquisition, or settlement would wait on the
+                // connection this call still holds.
+                drop(lease);
                 staged
             }
             Err(error) => {
@@ -1205,6 +1212,8 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                         error,
                     ));
                 }
+                // The settlement leg takes its own lease of this handle's only connection.
+                drop(lease);
                 (staged.0, staged.1)
             }
             Err(error) => {
