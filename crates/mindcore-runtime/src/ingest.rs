@@ -4438,6 +4438,17 @@ mod role_call_tests {
         );
     }
 
+    /// Releases a held admission window on every path, including a failing assertion.
+    struct ReleaseProbe(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for ReleaseProbe {
+        fn drop(&mut self) {
+            let (lock, wake) = &*self.0;
+            *lock.lock().expect("the admission probe") = true;
+            wake.notify_all();
+        }
+    }
+
     /// A cancellation must start while the poll is admitted and the provider is not yet polled —
     /// the test-only pause holds exactly that window — and must then wait for the admitted poll to
     /// exit before returning. No new poll starts after it returns.
@@ -4459,17 +4470,21 @@ mod role_call_tests {
         let cancellation = Arc::new(RoleCancellation::default());
         let polls = Arc::new(AtomicUsize::new(0));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
+        // Releases the pause on a failing assertion too, so the call and cancel threads end.
+        let _release_on_failure = ReleaseProbe(Arc::clone(&release));
         let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (done, done_rx) = std::sync::mpsc::channel();
         let call = {
             let cancellation = Arc::clone(&cancellation);
             let polls = Arc::clone(&polls);
             let release = Arc::clone(&release);
             std::thread::spawn(move || {
                 admission_probe::arm((entered, Arc::clone(&release)));
-                futures_executor::block_on(poll_cancellable(
+                let answer = futures_executor::block_on(poll_cancellable(
                     CountingPending { polls },
                     cancellation,
-                ))
+                ));
+                let _ = done.send(answer);
             })
         };
         entered_rx
@@ -4489,16 +4504,26 @@ mod role_call_tests {
                 let _ = cancelled.send(());
             })
         };
+        // Bounded wait on the mark itself: the cancellation has started, its flag is raised, and
+        // it is waiting for the paused admitted poll.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancellation.cancelled() {
+            assert!(
+                Instant::now() < deadline,
+                "the cancellation mark was never raised"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "the provider is not polled while the cancellation waits"
+        );
         assert!(
             cancelled_rx
                 .recv_timeout(Duration::from_millis(100))
                 .is_err(),
             "the cancellation returned while the admitted poll was still paused"
-        );
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            0,
-            "the admitted poll has still not polled the provider"
         );
 
         {
@@ -4511,13 +4536,16 @@ mod role_call_tests {
             .expect("the cancellation returned once the admitted poll exited");
         cancel.join().expect("the cancellation thread");
 
-        let answer = call.join().expect("the call thread");
+        let answer = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the call thread reported its answer");
         assert!(answer.is_none(), "the cancelled phase reads nothing back");
         assert_eq!(
             polls.load(Ordering::SeqCst),
             1,
             "the admitted poll ran once; no poll starts after the cancellation returned"
         );
+        call.join().expect("the call thread");
     }
 
     /// A host executor for the test: one plain thread per task, with the host context set on it.
