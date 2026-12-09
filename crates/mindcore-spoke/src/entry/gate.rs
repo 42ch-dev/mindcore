@@ -6185,6 +6185,110 @@ mod tests {
         assert_eq!(row(&fixture, "req-busy").await.state, IntentState::Settled);
     }
 
+    /// Q01-AC63: a same-request replay of a decided batch settles it, and the I2 is submitted by the
+    /// settlement owner: cancelling the replay at the I2 seam still leaves the durable receipt.
+    ///
+    /// The busy-batch fixture is the deterministic producer: a locked target keeps the batch decided
+    /// and proves nothing, so the replay reaches `settle_own_batch` exactly as production does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replay_cancelled_before_its_i2_still_settles_the_decided_batch() {
+        let fixture = fixture().await;
+        let guard = lock_head(&fixture, "spec.b");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-busy-replay",
+            request_digest: &digest(30),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        assert_eq!(
+            expect_ok(gate(&fixture, &request).await, "the busy batch"),
+            Receipt::InFlight,
+            "a target that stays busy leaves the batch decided"
+        );
+        let operation = operation_id(
+            PRINCIPAL,
+            &intent::operation_request_id(COLLECTION, "req-busy-replay"),
+        )
+        .expect("the scoped operation");
+        assert!(
+            fixture.store.has_batch(&operation).expect("decision"),
+            "the decision ref is retained"
+        );
+        assert!(row(&fixture, "req-busy-replay").await.receipt.is_none());
+
+        std::fs::remove_file(&guard).expect("release the head");
+        let i2_key = format!("settle-i2:{PRINCIPAL}/req-busy-replay");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&i2_key);
+        let services = bare_services().clone();
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(services.clone());
+        let pool = fixture.db.pool.clone();
+        let replay = {
+            let services = services.clone();
+            tokio::spawn(async move {
+                let digest = digest(30);
+                let request = GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-busy-replay",
+                    request_digest: &digest,
+                    tool: "knowledge-port",
+                    targets: vec![
+                        target("spec.a", None, &document(PATH_A, "part", "A.")),
+                        target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+                    ],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                };
+                super::write(&pool, &store, &request, &services).await
+            })
+        };
+        let root_for_wait = fixture.store.repository_path().to_path_buf();
+        let key_for_wait = i2_key.clone();
+        tokio::task::spawn_blocking(move || {
+            receipt::gate::wait_until_parked(&root_for_wait, &key_for_wait)
+        })
+        .await
+        .expect("the replay's I2 seam");
+        assert!(
+            row(&fixture, "req-busy-replay").await.receipt.is_none(),
+            "the replay's I2 has not been written yet"
+        );
+        replay.abort();
+        root_gate.release(&i2_key);
+        let _ = replay.await;
+
+        let mut receipt = None;
+        for _ in 0..500 {
+            let observed = row(&fixture, "req-busy-replay").await;
+            if observed.receipt.is_some() {
+                receipt = Some(observed.receipt);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            receipt.is_some(),
+            "the settlement owner wrote the replay's I2 after the caller was cancelled"
+        );
+        assert_eq!(
+            row(&fixture, "req-busy-replay").await.state,
+            IntentState::Settled,
+            "the decided batch settled exactly once"
+        );
+    }
+
     // §2.3 step 1, semantic: a dependency naming one of the write's own targets.
     #[tokio::test]
     async fn a_self_dependency_refuses_before_any_reservation() {
