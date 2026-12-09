@@ -20,7 +20,7 @@ pub mod retrieval;
 pub mod tenants;
 pub mod vectors;
 
-pub use connection::{ConnectionHandle, ConnectionLease, StoreError};
+pub use connection::{ConnectionHandle, ConnectionLease, StoreError, TransactionGuard};
 #[doc(hidden)]
 pub use executor::{LocalExecutor, LOCAL_EXECUTOR_POLL_QUANTUM};
 pub use fence::Fence;

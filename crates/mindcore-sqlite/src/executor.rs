@@ -5,6 +5,7 @@
 //! an idle future is re-polled once per [`LOCAL_EXECUTOR_POLL_QUANTUM`], which is what lets a timer
 //! that never wakes the caller (the single-threaded host services) still complete.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -19,33 +20,81 @@ pub const LOCAL_EXECUTOR_POLL_QUANTUM: Duration = Duration::from_millis(1);
 /// The synchronous entry's driver: run one top-level future to completion here.
 ///
 /// It is public so the runtime crate can drive synchronous entries without an ambient runtime, but
-/// it is not supported consumer API: a future must not hand its waker to work that outlives it, and
-/// the driver must never be called while the same thread's driver is already running.
+/// it is not supported consumer API: a future must not hand its waker to work that outlives it. A
+/// call made from inside a driven future — an inline host's synchronous seam — drives that future
+/// itself instead of starting a second driver.
 #[doc(hidden)]
 pub struct LocalExecutor;
 
 impl LocalExecutor {
     /// Polls `future` until it is ready, parking the calling thread between polls.
     pub fn run<F: Future>(future: F) -> F::Output {
-        let parker = Arc::new(Parker {
-            wake: AtomicBool::new(false),
-            thread: std::thread::current(),
-        });
-        let waker = Waker::from(Arc::clone(&parker));
-        let mut context = Context::from_waker(&waker);
-        let mut future = std::pin::pin!(future);
-        loop {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-                return output;
-            }
-            // A wake that raced before this swap is not lost: the flag still reads `true`, so the
-            // future is polled again before the thread parks.
-            if parker.wake.swap(false, Ordering::SeqCst) {
-                continue;
-            }
-            std::thread::park_timeout(LOCAL_EXECUTOR_POLL_QUANTUM);
+        // The thread is already driven, so this call is a synchronous seam inside a driven future.
+        // It is driven in place by the same standard-library machinery, never by a second
+        // invocation of this entry: the depth stays as the outer driver set it, and no runtime,
+        // thread or other executor (whose own entry could refuse a nested call) is involved.
+        if DRIVER_DEPTH.with(Cell::get) != 0 {
+            return drive(future);
         }
+        DRIVER_DEPTH.with(|depth| {
+            depth.set(1);
+            #[cfg(test)]
+            DRIVER_MAX.with(|max| max.set(max.get().max(depth.get())));
+        });
+        let _restore = DriverScope;
+        drive(future)
     }
+}
+
+/// Polls one future to completion on the calling thread, parking between polls.
+fn drive<F: Future>(future: F) -> F::Output {
+    let parker = Arc::new(Parker {
+        wake: AtomicBool::new(false),
+        thread: std::thread::current(),
+    });
+    let waker = Waker::from(Arc::clone(&parker));
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        // A wake that raced before this swap is not lost: the flag still reads `true`, so the
+        // future is polled again before the thread parks.
+        if parker.wake.swap(false, Ordering::SeqCst) {
+            continue;
+        }
+        std::thread::park_timeout(LOCAL_EXECUTOR_POLL_QUANTUM);
+    }
+}
+
+thread_local! {
+    /// How deep this thread is inside [`LocalExecutor::run`]; zero means no driver is running.
+    static DRIVER_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Deepest nesting this thread reached, for the composition regression.
+    #[cfg(test)]
+    static DRIVER_MAX: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Restores the thread's driver depth on return and on unwind.
+struct DriverScope;
+
+impl Drop for DriverScope {
+    fn drop(&mut self) {
+        DRIVER_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+/// How many drivers this thread is inside, for the composition regression.
+#[cfg(test)]
+pub(crate) fn driver_depth() -> usize {
+    DRIVER_DEPTH.with(Cell::get)
+}
+
+/// The deepest driver nesting this thread reached, for the composition regression.
+#[cfg(test)]
+pub(crate) fn max_driver_depth() -> usize {
+    DRIVER_MAX.with(Cell::get)
 }
 
 /// The parking waker: a wake flag and the thread it must unpark.
@@ -171,5 +220,24 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the external wake released the untimed future");
         driver.join().expect("the driver thread");
+    }
+
+    /// A panic from a nested drive unwinds through both drivers and restores the thread's depth,
+    /// so the next top-level run still drives instead of taking the nested path.
+    #[test]
+    fn a_nested_panic_restores_the_driver_depth() {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            LocalExecutor::run(async {
+                // The outer driver is running, so this call takes the nested path.
+                LocalExecutor::run(async { panic!("the nested future panics") });
+            });
+        }));
+        assert!(outcome.is_err(), "the nested panic reaches its caller");
+        assert_eq!(driver_depth(), 0, "the depth guard restored the thread");
+        assert_eq!(
+            LocalExecutor::run(async { 7 }),
+            7,
+            "the next top-level run still drives"
+        );
     }
 }
