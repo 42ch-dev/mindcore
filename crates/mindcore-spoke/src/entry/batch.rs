@@ -1527,6 +1527,23 @@ fn declared_request_digest(
     }))
 }
 
+/// A minimal `std::io::Write` that feeds every written byte into a [`Digest`], so
+/// `serde_jcs::to_writer` streams canonical bytes straight into the hasher. sha2 0.11's digest 0.11 no longer
+/// implements `std::io::Write` for hashers, so this adapter carries the hasher through
+/// [`canonical_into`].
+struct DigestWriter<'a, D>(&'a mut D);
+
+impl<D: Digest> std::io::Write for DigestWriter<'_, D> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// One document's operation digest: what the boundary is asked to write, without the caller's
 /// host namespace (`wp1-design.md` §5.2).
 ///
@@ -1545,7 +1562,9 @@ fn document_digest(item: &DocumentItem<'_>) -> SpokeResult<String> {
     }
     let mut hasher = Sha256::new();
     hasher.update(br#"{"base":"#);
-    if let SpokeResult::Reject(reject) = canonical_into(&mut hasher, &json!(item.base)) {
+    if let SpokeResult::Reject(reject) =
+        canonical_into(DigestWriter(&mut hasher), &json!(item.base))
+    {
         return SpokeResult::Reject(reject);
     }
     hasher.update(br#","bytes":"#);
@@ -1567,15 +1586,24 @@ fn document_digest(item: &DocumentItem<'_>) -> SpokeResult<String> {
         }
     }
     hasher.update(br#","collection":"#);
-    if let SpokeResult::Reject(reject) = canonical_into(&mut hasher, &json!(item.collection)) {
+    if let SpokeResult::Reject(reject) =
+        canonical_into(DigestWriter(&mut hasher), &json!(item.collection))
+    {
         return SpokeResult::Reject(reject);
     }
     hasher.update(br#","entry":"#);
-    if let SpokeResult::Reject(reject) = canonical_into(&mut hasher, &entry) {
+    if let SpokeResult::Reject(reject) = canonical_into(DigestWriter(&mut hasher), &entry) {
         return SpokeResult::Reject(reject);
     }
     hasher.update(b"}");
-    SpokeResult::Ok(format!("{:x}", hasher.finalize()))
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    SpokeResult::Ok(out)
 }
 
 /// Write `value`'s RFC 8785 canonical bytes into `writer`, the same bytes [`jcs_sha256_hex`]
