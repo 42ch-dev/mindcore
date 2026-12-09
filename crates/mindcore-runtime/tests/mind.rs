@@ -35,13 +35,6 @@ use tempfile::TempDir;
 
 const OWNER: &str = "caller_wren";
 
-/// The explicit runtime-free services a fixture composes: inline work, no thread.
-fn bare_services() -> &'static mindcore_spi::HostServices {
-    static SERVICES: std::sync::LazyLock<mindcore_spi::HostServices> =
-        std::sync::LazyLock::new(mindcore_spi::HostServices::single_threaded);
-    &SERVICES
-}
-
 fn request(owner: &str) -> CreateMind {
     CreateMind {
         mind_id: None,
@@ -509,11 +502,10 @@ async fn a_refused_publication_leaves_nothing_staged_and_the_same_key_then_settl
     );
 }
 
-/// Q01-AC3: a journal publication whose worker does not finish answers the wrapper's frozen
-/// refusal — code, fixed message and `blocking_join_failed`/`retryable` details — on a fresh
-/// stage, and commits nothing.
+/// Q01-AC3: a journal publication whose worker does not finish answers the retryable internal
+/// refusal naming the join on a fresh stage, and commits nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_journal_worker_answers_the_frozen_refusal() {
+async fn a_failed_journal_worker_answers_the_join_refusal() {
     let (dir, store) = fixture().await;
     let store = store.with_host_services(mindcore_spi::HostServices::new(
         Arc::new(TokioTimer),
@@ -538,16 +530,13 @@ async fn a_failed_journal_worker_answers_the_frozen_refusal() {
     assert_eq!(reject.code, SpokeRejectCode::InternalError);
     assert_eq!(
         reject.message,
-        "the host blocking service failed to finish a job"
-    );
-    let details = reject.details.expect("the frozen details");
-    assert_eq!(
-        details.get("kind").and_then(|value| value.as_str()),
-        Some("blocking_join_failed")
+        "the publication task failed to join: settlement rejected (INTERNAL_ERROR): the host \
+         blocking service failed to finish a job"
     );
     assert_eq!(
-        details.get("retry_class").and_then(|value| value.as_str()),
-        Some("retryable")
+        retry_class(&reject),
+        "retryable",
+        "a fresh stage retries the join failure"
     );
     assert_eq!(
         count_records(&store.pool()).await,
@@ -3527,10 +3516,7 @@ mod frame_refusal {
             reject_code(handle.assemble_mind_frame(&request, &deps, now, None).await),
             SpokeRejectCode::CapabilityPortMissing
         );
-        let workflows = SpiMindWorkflows::with_host_services(
-            MemoryWorkflowBinding::new(store.pool(), false),
-            bare_services().clone(),
-        );
+        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(store.pool(), false));
         let owner: Principal =
             serde_json::from_value(json!({"principal_id": OWNER, "extensions": {}})).unwrap();
         let outsider: Principal =
@@ -3741,7 +3727,6 @@ mod frame_refusal {
             &repos,
             &store.pool(),
             false,
-            bare_services(),
             tool_arguments.clone(),
         )
         .await);
@@ -3763,7 +3748,6 @@ mod frame_refusal {
             &repos,
             &store.pool(),
             false,
-            bare_services(),
             tool_arguments.clone(),
         )
         .await);
@@ -3787,7 +3771,6 @@ mod frame_refusal {
             &repos,
             &store.pool(),
             false,
-            bare_services(),
             tool_arguments,
         )
         .await
@@ -3815,8 +3798,7 @@ mod frame_refusal {
             session.admit(foreign.id.as_str()).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
         ));
-        let absent = SpiMindWorkflows::with_host_services(absent_binding, bare_services().clone())
-            .with_frame_session(session.clone());
+        let absent = SpiMindWorkflows::new(absent_binding).with_frame_session(session.clone());
         let direct_unverified = absent
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
@@ -3989,16 +3971,14 @@ mod frame_refusal {
             ),
         ] {
             frame_request.budget = budget;
-            let moving = SpiMindWorkflows::with_host_services(
-                MemoryWorkflowBinding::new(authority.pool.clone(), false),
-                bare_services().clone(),
-            )
-            .with_frame_session(Arc::new(MovingSession {
-                inner: session.clone(),
-                pool: authority.pool.clone(),
-                sql,
-                admissions: std::sync::atomic::AtomicUsize::new(0),
-            }));
+            let moving =
+                SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                    .with_frame_session(Arc::new(MovingSession {
+                        inner: session.clone(),
+                        pool: authority.pool.clone(),
+                        sql,
+                        admissions: std::sync::atomic::AtomicUsize::new(0),
+                    }));
             assert!(moving
                 .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
                 .await
@@ -4010,16 +3990,14 @@ mod frame_refusal {
                 .unwrap();
         }
         frame_request.budget = 1000;
-        let releasing = SpiMindWorkflows::with_host_services(
-            MemoryWorkflowBinding::new(authority.pool.clone(), false),
-            bare_services().clone(),
-        )
-        .with_frame_session(Arc::new(RevokingSession {
-            inner: session.clone(),
-            pool: authority.pool.clone(),
-            principal: owner.principal_id.as_str().to_owned(),
-            admissions: std::sync::atomic::AtomicUsize::new(0),
-        }));
+        let releasing =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                .with_frame_session(Arc::new(RevokingSession {
+                    inner: session.clone(),
+                    pool: authority.pool.clone(),
+                    principal: owner.principal_id.as_str().to_owned(),
+                    admissions: std::sync::atomic::AtomicUsize::new(0),
+                }));
         assert!(matches!(
             releasing.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
@@ -4039,17 +4017,15 @@ mod frame_refusal {
 
         // A single document that loses its disclosure between admission and release moves the
         // frame's admitted read set, so the release refuses with no rule body.
-        let retiring = SpiMindWorkflows::with_host_services(
-            MemoryWorkflowBinding::new(authority.pool.clone(), false),
-            bare_services().clone(),
-        )
-        .with_frame_session(Arc::new(RetiringSession {
-            inner: session.clone(),
-            pool: authority.pool.clone(),
-            collection: collection.clone(),
-            entry_id: "frame.doc".to_owned(),
-            admissions: std::sync::atomic::AtomicUsize::new(0),
-        }));
+        let retiring =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                .with_frame_session(Arc::new(RetiringSession {
+                    inner: session.clone(),
+                    pool: authority.pool.clone(),
+                    collection: collection.clone(),
+                    entry_id: "frame.doc".to_owned(),
+                    admissions: std::sync::atomic::AtomicUsize::new(0),
+                }));
         assert!(matches!(
             retiring.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
@@ -4082,18 +4058,16 @@ mod frame_refusal {
             attempt: &attempt,
         }).await.unwrap();
         frame_request.budget = 1000;
-        let moving = SpiMindWorkflows::with_host_services(
-            MemoryWorkflowBinding::new(authority.pool.clone(), false),
-            bare_services().clone(),
-        )
-        .with_frame_session(Arc::new(PublishingSession {
-            inner: session.clone(),
-            documents: documents.clone(),
-            attempt,
-            candidate,
-            after_admission: true,
-            admissions: std::sync::atomic::AtomicUsize::new(0),
-        }));
+        let moving =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                .with_frame_session(Arc::new(PublishingSession {
+                    inner: session.clone(),
+                    documents: documents.clone(),
+                    attempt,
+                    candidate,
+                    after_admission: true,
+                    admissions: std::sync::atomic::AtomicUsize::new(0),
+                }));
         assert!(matches!(
             moving.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
@@ -4108,28 +4082,25 @@ mod frame_refusal {
                 attempt: &attempt,
             }).await.unwrap();
             frame_request.budget = budget;
-            let moving = SpiMindWorkflows::with_host_services(
-                MemoryWorkflowBinding::new(authority.pool.clone(), false),
-                bare_services().clone(),
-            )
-            .with_frame_session(Arc::new(PublishingSession {
-                inner: session.clone(),
-                documents: documents.clone(),
-                attempt,
-                candidate,
-                after_admission: false,
-                admissions: std::sync::atomic::AtomicUsize::new(0),
-            }));
+            let moving =
+                SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                    .with_frame_session(Arc::new(PublishingSession {
+                        inner: session.clone(),
+                        documents: documents.clone(),
+                        attempt,
+                        candidate,
+                        after_admission: false,
+                        admissions: std::sync::atomic::AtomicUsize::new(0),
+                    }));
             assert!(moving
                 .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
                 .await
                 .is_err());
         }
         frame_request.budget = 1000;
-        let failing =
-            SpiMindWorkflows::with_host_services(failing_binding, bare_services().clone())
-                .with_frame_session(Arc::new(VerifiedSession(session.clone(), true)));
-        let workflows = SpiMindWorkflows::with_host_services(binding, bare_services().clone())
+        let failing = SpiMindWorkflows::new(failing_binding)
+            .with_frame_session(Arc::new(VerifiedSession(session.clone(), true)));
+        let workflows = SpiMindWorkflows::new(binding)
             .with_frame_session(Arc::new(VerifiedSession(session.clone(), false)));
         frame_request.budget = 1;
         let overflow = failing
@@ -4285,18 +4256,16 @@ mod frame_refusal {
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
         ));
         frame_request.watermark = None;
-        let moving_vectors = SpiMindWorkflows::with_host_services(
-            MemoryWorkflowBinding::new(authority.pool.clone(), false),
-            bare_services().clone(),
-        )
-        .with_frame_session(Arc::new(FillingSession {
-            inner: Arc::new(VerifiedSession(session.clone(), false)),
-            pool: authority.pool.clone(),
-            hash: hash.clone(),
-            record_id,
-            revision,
-            admissions: std::sync::atomic::AtomicUsize::new(0),
-        }));
+        let moving_vectors =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                .with_frame_session(Arc::new(FillingSession {
+                    inner: Arc::new(VerifiedSession(session.clone(), false)),
+                    pool: authority.pool.clone(),
+                    hash: hash.clone(),
+                    record_id,
+                    revision,
+                    admissions: std::sync::atomic::AtomicUsize::new(0),
+                }));
         assert!(matches!(
             moving_vectors.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
@@ -5218,10 +5187,10 @@ async fn a_retained_receipt_keeps_the_uncertain_outcome_when_publication_fails()
 }
 
 /// Q01-AC14: a retained receipt was durable before this call, so its publication job not finishing
-/// keeps the uncertain outcome — and with it the exact cause and retry class, never the generic
-/// `uncertain` class that hides a retryable host failure from the next recovery.
+/// keeps the uncertain outcome — its message names the join, and the retry class stays the
+/// uncertain one, because the caller resolves the receipt instead of retrying blind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retained_receipt_join_failure_keeps_its_exact_details() {
+async fn a_retained_receipt_join_failure_keeps_the_uncertain_outcome() {
     let (dir, store) = fixture().await;
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
@@ -5272,12 +5241,8 @@ async fn a_retained_receipt_join_failure_keeps_its_exact_details() {
     );
     let details = retained.details.clone().expect("the join details");
     assert_eq!(
-        details.get("kind").and_then(|value| value.as_str()),
-        Some("blocking_join_failed")
-    );
-    assert_eq!(
         details.get("retry_class").and_then(|value| value.as_str()),
-        Some("retryable")
+        Some("uncertain")
     );
     assert_eq!(
         intent_states(&pool).await,

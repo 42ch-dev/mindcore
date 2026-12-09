@@ -372,7 +372,13 @@ async fn tools(fake: Arc<Fake>) -> WorkflowTools {
 }
 
 async fn tools_over(fake: Arc<Fake>, pool: SqlitePool) -> WorkflowTools {
-    WorkflowTools::new(fake, admission(), MindProviders::default(), pool)
+    WorkflowTools::new(
+        fake,
+        admission(),
+        MindProviders::default(),
+        mindcore_spi::HostServices::single_threaded(),
+        pool,
+    )
 }
 
 fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
