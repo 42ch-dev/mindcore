@@ -353,7 +353,7 @@ impl Sweeper {
                 let _registration = store
                     .mutating_work_registry()
                     .map(|registry| registry.register());
-                match release(&db.pool, &store, &observed).await {
+                match release_background(&db.pool, &store, &observed).await {
                     SpokeResult::Ok(Release::Released) => {
                         report.released.push(request_id);
                         handled += 1;
@@ -644,7 +644,18 @@ pub async fn release(
     store: &GitDocumentStore,
     observed: &WriteIntent,
 ) -> SpokeResult<Release> {
-    release_holding(pool, store, observed, None).await
+    release_holding(pool, store, observed, None, FenceWait::Wait).await
+}
+
+/// The background pass's release: it waits for the tenant exclusion with the same bounded patience
+/// a settlement uses, and answers [`Release::Skipped`] when it cannot have it, so one held writer
+/// never stalls a sweep or its shutdown.
+pub(crate) async fn release_background(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+) -> SpokeResult<Release> {
+    release_holding(pool, store, observed, None, FenceWait::Skip).await
 }
 
 /// The same release for a caller that already holds the tenant ownership.
@@ -657,6 +668,7 @@ pub(crate) async fn release_holding(
     store: &GitDocumentStore,
     observed: &WriteIntent,
     held: Option<mindcore_knowledge::store::StoreOwnership>,
+    wait: FenceWait,
 ) -> SpokeResult<Release> {
     if let Some(answer) = ReleaseCleanup::terminal(observed) {
         return SpokeResult::Ok(answer);
@@ -667,12 +679,30 @@ pub(crate) async fn release_holding(
     // while a queued Git job still mutates the repository.
     let ownership = match held {
         Some(ownership) => ownership,
-        None => CleanupOwnership {
-            registration: store
-                .mutating_work_registry()
-                .map(|registry| registry.register()),
-            exclusion: store.acquire_writer_exclusion().await,
-        },
+        None => {
+            let exclusion = match wait {
+                FenceWait::Wait => store.acquire_writer_exclusion().await,
+                FenceWait::Skip => {
+                    match tokio::time::timeout(
+                        SETTLEMENT_FENCE_WAIT,
+                        store.acquire_writer_exclusion(),
+                    )
+                    .await
+                    {
+                        Ok(exclusion) => exclusion,
+                        // A held exclusion is the same contention a held fence is: the row waits
+                        // for the next pass rather than stalling this one.
+                        Err(_) => return SpokeResult::Ok(Release::Skipped),
+                    }
+                }
+            };
+            CleanupOwnership {
+                registration: store
+                    .mutating_work_registry()
+                    .map(|registry| registry.register()),
+                exclusion,
+            }
+        }
     };
     let preparation = match ReleaseCleanup::prepare(pool, observed).await {
         SpokeResult::Ok(preparation) => preparation,
