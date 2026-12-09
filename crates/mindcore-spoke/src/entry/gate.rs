@@ -411,29 +411,19 @@ async fn publish_guarded<T: Send + 'static>(
     let job_services = services.clone();
     let abandon_services = services.clone();
     let release_pool = pool.clone();
-    let abandon_pool = pool.clone();
     let release_store = store.clone();
-    let abandon_store = store.clone();
     let release_observed = observed.clone();
-    let abandon_observed = observed.clone();
     let job_registration = registration.clone();
     mindcore_spi::off_caller_guarded(
         services,
         guard,
         move |guard| {
-            // The host refused the job: roll the pooled transaction back on the host's executor
-            // and run the same ordered cleanup, never on the submitting thread.
+            // The host refused the job: release the pooled transaction on the host's executor,
+            // never on the submitting thread, and let the caller's unwind release the intent the
+            // way every other post-I1 refusal does.
             let PublicationGuard { fence, exclusion } = guard;
-            let mut fence = mindcore_sqlite::Fence::new(fence, abandon_services.clone());
-            let _ = fence.complete(false);
-            let _ = release_on_host(
-                &abandon_services,
-                &abandon_pool,
-                &abandon_store,
-                &abandon_observed,
-                registration,
-                exclusion,
-            );
+            mindcore_sqlite::Fence::new(fence, abandon_services).abandon_with(registration);
+            drop(exclusion);
         },
         move |cancelled: mindcore_spi::Cancelled, guard: PublicationGuard| {
             let _job_registration = job_registration;
@@ -893,6 +883,12 @@ async fn steps(
     // fence is completed before any of them runs. The fence itself moves into the worker's job:
     // a cancelled request cannot release it while the publication still moves the head, and the
     // worker commits it before the post-fence settlement below.
+    //
+    // A host that does not answer the job is carried as this call's own refusal, never returned
+    // from here: I1 installed the intent row and its claims, and only the release below takes them
+    // back. That release is not blind — it settles a publication its receipt proves and leaves a
+    // head nothing explains protected — which is what makes it safe when the dead job had already
+    // moved the head.
     // The tenant's writer exclusion is taken **before** the fence and travels with it: the fence
     // is a pooled transaction that returns its connection before cleanup starts, so only this
     // guard can keep a competing writer out until the release's last SQL statement.
@@ -912,6 +908,13 @@ async fn steps(
             }
         };
         let owned = store.clone();
+        // A host that refuses every job refuses the earlier steps too, so the case that needs a
+        // publication-time join failure arms one here.
+        #[cfg(test)]
+        let panic_key = format!(
+            "gate-publish-panic:{}/{}",
+            request.principal_id, request.request_id
+        );
         let registration = store
             .mutating_work_registry()
             .map(|registry| registry.register());
@@ -925,12 +928,23 @@ async fn steps(
                 observed.clone(),
                 PublicationGuard { fence, exclusion },
                 registration,
-                move || owned.publish_sync(&attempt, &candidate),
+                move || {
+                    #[cfg(test)]
+                    if faults::fires(&panic_key) {
+                        panic!("the publication job panicked");
+                    }
+                    owned.publish_sync(&attempt, &candidate)
+                },
             )
             .await
             {
                 Ok(result) => result,
-                Err(reject) => return SpokeResult::Reject(reject),
+                // The host did not answer the job: I1's row and claims are released through the
+                // same post-I1 path every other refusal after them takes.
+                Err(reject) => {
+                    ok!(unwind(pool, store, &observed).await);
+                    return SpokeResult::Reject(reject);
+                }
             };
             (
                 Published::Single(result.answer),
@@ -950,13 +964,22 @@ async fn steps(
                 PublicationGuard { fence, exclusion },
                 registration,
                 move || {
+                    #[cfg(test)]
+                    if faults::fires(&panic_key) {
+                        panic!("the publication job panicked");
+                    }
                     owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
                 },
             )
             .await
             {
                 Ok(result) => result,
-                Err(reject) => return SpokeResult::Reject(reject),
+                // The host did not answer the job: I1's row and claims are released through the
+                // same post-I1 path every other refusal after them takes.
+                Err(reject) => {
+                    ok!(unwind(pool, store, &observed).await);
+                    return SpokeResult::Reject(reject);
+                }
             };
             (
                 Published::Batch(result.answer),
@@ -974,8 +997,8 @@ async fn steps(
         None => release,
     };
     if let Err(error) = completion {
-        // The head may already have moved, so this is not an unwind: the caller gets the failure
-        // and the next read repairs itself, exactly as a join failure of the publication is.
+        // The job answered but its fence could not be completed: the head may already have moved,
+        // so the caller gets the failure and the next read repairs itself.
         return internal(format!(
             "the publication fence could not be completed: {error}"
         ));
@@ -2602,134 +2625,6 @@ mod tests {
         );
     }
 
-    /// Q01-AC34/AC38: a rejected submission runs the same ordered cleanup through `abandon`.
-    ///
-    /// The host refuses the job before running it; the fence, the installed intent and the tenant's
-    /// writer exclusion travel to the host's executor, which rolls the fence back, prepares the
-    /// release, runs its Git segment and finishes in SQL. Nothing is left reserved.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rejected_cleanup_owns_exclusion_until_sql_finish() {
-        use std::any::Any;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        use mindcore_spi::{
-            Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
-        };
-
-        struct Pending;
-        impl Timer for Pending {
-            fn sleep(&self, _duration: std::time::Duration) -> DeadlineTimer {
-                DeadlineTimer::new(Box::pin(std::future::pending()))
-            }
-        }
-        /// Serves the write's earlier jobs, then refuses the publication submission.
-        struct Switched {
-            refuse: Arc<AtomicBool>,
-        }
-        impl Blocking for Switched {
-            fn call(
-                &self,
-                job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
-            ) -> BlockingOutcome<Box<dyn Any + Send>> {
-                if self.refuse.load(Ordering::SeqCst) {
-                    panic!("this host refuses the submission");
-                }
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
-                    .map_err(BlockingJoin::new);
-                BlockingOutcome::new(Box::pin(std::future::ready(outcome)))
-            }
-        }
-
-        let fixture = fixture().await;
-        let refuse = Arc::new(AtomicBool::new(false));
-        let services = HostServices::new(
-            Arc::new(Pending),
-            Arc::new(Switched {
-                refuse: Arc::clone(&refuse),
-            }),
-        )
-        .with_completion(crate::entry::host_fixture::current_completion());
-        let store = (*fixture.store)
-            .clone()
-            .with_host_services(services.clone());
-        let request_id = "req-rejected-cleanup";
-        let park = format!("gate-fence:{PRINCIPAL}/{request_id}");
-        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
-        root_gate.arm(&park);
-
-        let pool = fixture.db.pool.clone();
-        let write_store = store.clone();
-        let write_services = services.clone();
-        let writing = tokio::spawn(async move {
-            let bytes = document("spec.a", "first", "rejected");
-            super::write(
-                &pool,
-                &write_store,
-                &GateRequest {
-                    principal_id: PRINCIPAL,
-                    session_id: SESSION,
-                    request_id,
-                    request_digest: &digest(33),
-                    tool: "knowledge-port",
-                    targets: vec![target("spec.a", None, &bytes)],
-                    dependencies: None,
-                    lease_expires_at: LEASE,
-                },
-                &write_services,
-            )
-            .await
-        });
-        let root_for_wait = fixture.store.repository_path().to_path_buf();
-        let park_for_wait = park.clone();
-        tokio::task::spawn_blocking(move || {
-            receipt::gate::wait_until_parked(&root_for_wait, &park_for_wait)
-        })
-        .await
-        .expect("the park waiter");
-        refuse.store(true, Ordering::SeqCst);
-        root_gate.release(&park);
-
-        let refused = writing.await.expect("the refused write task");
-        let reject = expect_reject(refused, "the refused submission");
-        assert_eq!(
-            reject.message,
-            "the host blocking service failed to finish a job"
-        );
-
-        let mut observed = None;
-        for _ in 0..500 {
-            if let Some(row) = read_intent(&fixture, request_id).await {
-                if row.state == IntentState::Released {
-                    observed = Some(row);
-                    break;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let row = observed.expect("the abandoned cleanup released the intent");
-        let attempt = row
-            .attempt
-            .clone()
-            .expect("the refused job installed an attempt");
-        assert_eq!(
-            fixture
-                .store
-                .attempt_state(&attempt)
-                .expect("attempt state"),
-            Some(mindcore_knowledge::store::AttemptState::Revoked),
-            "the abandoned cleanup revoked the attempt it installed"
-        );
-        let claim = expect_ok(
-            mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, "spec.a").await,
-            "the claim",
-        );
-        assert!(claim.is_none(), "the reservation was released by I3");
-        assert!(
-            head(&fixture, "spec.a").await.is_none(),
-            "the refused publication moved no head"
-        );
-    }
-
     /// Q01-AC28: an attempt whose caller disappears before installation is revoked by the worker.
     /// The typed observer carries the real id, so the regression never parses Git refs or predicts
     /// the credential.
@@ -2889,6 +2784,68 @@ mod tests {
             recovered.is_some(),
             "the rejected fence left the connection unusable"
         );
+    }
+
+    /// A composition whose completion is the inline driver has no executor of its own: the
+    /// publication still goes through the host's worker seam, and the fence's rollback is queued
+    /// on the connection instead of being driven by a blocking wait here. No thread blocks on the
+    /// tenant's one connection, so a current-thread runtime cannot deadlock on it.
+    #[tokio::test]
+    async fn an_inline_composition_completes_its_fence_without_an_executor() {
+        let fixture = fixture().await;
+        let pool = fixture.db.pool.clone();
+        let services = HostServices::single_threaded();
+        assert!(services.completion_is_inline(), "the bare composition");
+
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let (answer, completion) = crate::entry::fenced_job(&services, fence, None, || {
+            Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
+        })
+        .await
+        .unwrap_or_else(|reject| panic!("the inline publication: {reject:?}"));
+        assert!(answer.is_ok(), "the publication stood");
+        assert!(
+            completion.is_ok(),
+            "the fence committed without an executor: {completion:?}"
+        );
+
+        // The committed fence returned the tenant's one connection.
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence after the job");
+        drop(fence);
+    }
+
+    /// A refused publication on an inline composition completes its rollback through the
+    /// composition's own worker thread and observes the result: the fence answers what the
+    /// database said, and the tenant's one connection is acquirable again.
+    #[tokio::test]
+    async fn an_inline_composition_rolls_its_fence_back_and_reports_the_result() {
+        let fixture = fixture().await;
+        let pool = fixture.db.pool.clone();
+        let services = HostServices::single_threaded();
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let (answer, completion) = crate::entry::fenced_job(&services, fence, None, || {
+            Err::<(), _>(mindcore_spi::knowledge::KnowledgeError::AlreadyExists(
+                "the publication was refused".to_owned(),
+            ))
+        })
+        .await
+        .unwrap_or_else(|reject| panic!("the refused publication: {reject:?}"));
+        assert!(answer.is_err(), "the publication was refused");
+        assert!(
+            completion.is_ok(),
+            "the observed rollback is a completed fence: {completion:?}"
+        );
+
+        let fence = expect_ok(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                super::publish_fence(&pool),
+            )
+            .await
+            .expect("the inline rollback did not strand the connection"),
+            "the fence after the refused publication",
+        );
+        drop(fence);
     }
 
     /// A distinct 64-hex digest per request, so two requests are two payloads.
@@ -3813,6 +3770,43 @@ mod tests {
         assert_eq!(
             row(&fixture, "req-fenced-refusal").await.state,
             IntentState::Released
+        );
+    }
+
+    // A host that does not answer the publication job is this call's refusal like any other, and
+    // it releases through the same post-I1 path: the intent row and its reserved claims do not wait
+    // for the lease, and the same key is admitted again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publication_the_host_never_answers_releases_its_claim() {
+        let fixture = fixture().await;
+        faults::arm(&format!(
+            "gate-publish-panic:{PRINCIPAL}/req-lost-publication"
+        ));
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-lost-publication",
+            request_digest: &digest(60),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the host failure");
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert!(head(&fixture, "spec.a").await.is_none(), "no head moved");
+        assert_eq!(
+            row(&fixture, "req-lost-publication").await.state,
+            IntentState::Released,
+            "I1's claims are released, not left for the lease"
+        );
+
+        // A reserved row would refuse this write; the released one publishes it.
+        let published = expect_ok(gate(&fixture, &request).await, "the retry");
+        assert!(matches!(published, Receipt::Committed(_)), "{published:?}");
+        assert!(
+            head(&fixture, "spec.a").await.is_some(),
+            "the retry published"
         );
     }
 

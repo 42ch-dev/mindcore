@@ -94,13 +94,14 @@ impl<T> BlockingOutcome<T> {
 /// back. A job must own everything it reads — it cannot borrow the caller's
 /// stack — and the host resolves a caught panic as [`BlockingJoin`].
 pub trait Blocking: Send + Sync {
-    /// Submit one job. It starts before this call returns and runs off the
+    /// Submit one job. It must start before this call returns and run off the
     /// awaiting caller's thread; the returned future only reports completion.
     ///
-    /// Eager submission is part of the contract: a host that keeps the job until
-    /// its returned future is polled is unsupported, and must refuse loudly — a
-    /// panic with a fixed diagnostic — instead of letting protected work wait for
-    /// a poll. The future resolves to the job's value or its join failure.
+    /// Eager submission is the host's own obligation: nothing in
+    /// [`off_caller`] or [`off_caller_owned`] can observe a job an adapter keeps
+    /// until its returned future is polled, so an adapter that does that is
+    /// unsupported and must refuse loudly instead of letting protected work wait
+    /// for a poll. The future resolves to the job's value or its join failure.
     fn call(
         &self,
         job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
@@ -140,15 +141,19 @@ pub trait Completion: Send + Sync {
     /// This is the path of a submission the host never accepted: the guard a job would have owned
     /// must still be released, but the thread that submitted it may be the executor's own runtime
     /// thread, so the cleanup is moved there instead of run here. A host that has no executor runs
-    /// it where it stands; that is the runtime-free composition, which never holds a pooled fence.
+    /// it where it stands, so a cleanup must never wait on the database: a fence's release only
+    /// hands its transaction over.
     fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>);
 }
 
-/// The inline completion: a standard-library driver for a host with no runtime of its own.
+/// The inline completion: a standard-library driver for a host that installs no executor.
 ///
-/// It runs the task on the calling thread. That is enough for a bare or owned driver; a pooled
-/// transaction's connection returns through the driver's runtime, which this driver does not own,
-/// so a pooled fence that reaches it fails loudly in the driver rather than stranding silently.
+/// It runs the task on the calling thread, which is enough for a composition whose worker is that
+/// same thread — a single-threaded host running finite work inline. A pooled fence can complete
+/// here, but only while nothing else needs the calling thread: when that thread is the only driver
+/// of the pool's runtime, blocking it stalls the connection return the completion waits for. An
+/// async host therefore installs its own executor ([`HostServices::with_completion`]), and a worker
+/// thread completes its fence there instead of on the caller's runtime thread.
 struct InlineCompletion;
 
 impl Completion for InlineCompletion {
@@ -188,7 +193,7 @@ pub struct HostServices {
     timer: Arc<dyn Timer>,
     blocking: Arc<dyn Blocking>,
     completion: Arc<dyn Completion>,
-    /// Whether `completion` is the inline driver below. Derived from how the value was composed,
+    /// Whether `completion` is the inline driver above. Derived from how the value was composed,
     /// never from the seam's behavior: only [`HostServices::with_completion`] installs an executor.
     inline_completion: bool,
 }
@@ -326,9 +331,11 @@ pub async fn off_caller_owned<T: Send + 'static>(
 ///
 /// The job receives the cancellation mark and the guard; the guard travels into the job, which
 /// completes it before returning. A worker that refuses the job before its first statement — a
-/// panic in `Blocking::call`, a host that drops the callback, an answer that never ran it — leaves
-/// the guard in this frame's shared slot, and `release` runs it through [`Completion::abandon`] on
-/// the host's executor: the thread that made the submission never drives a pooled transaction.
+/// panic in `Blocking::call`, a host that drops the queued callback, or an answer that never ran
+/// it — leaves the guard in a shared owner whose `Drop` is the one ownership transfer: it moves the
+/// guard into [`Completion::abandon`] on the host's executor exactly once, whichever of the frame
+/// and the callback is destroyed last. The thread that made the submission never drives a pooled
+/// transaction.
 pub async fn off_caller_guarded<T, G>(
     services: &HostServices,
     guard: G,
@@ -341,15 +348,11 @@ where
 {
     let cancelled = Cancelled(Arc::new(AtomicBool::new(false)));
     let marker = cancelled.clone();
-    let slot = Arc::new(Mutex::new(Some(guard)));
-    let job_slot = Arc::clone(&slot);
+    let owner = Arc::new(GuardOwner::new(guard, Box::new(release), services.clone()));
+    let job_owner = Arc::clone(&owner);
     let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         services.blocking().call(Box::new(move || {
-            let guard = job_slot
-                .lock()
-                .expect("the guarded job slot")
-                .take()
-                .expect("a guarded job runs once");
+            let guard = job_owner.take().expect("a guarded job runs once");
             Box::new(job(marker, guard)) as Box<dyn Any + Send>
         }))
     }));
@@ -361,33 +364,64 @@ where
             }
             .await
         }
-        Err(_) => {
-            let _ = abandon_guard(services, &slot, release);
-            return Err(join_failed());
-        }
+        // A submission that panicked never took the guard: this frame's owner abandons it as it
+        // drops, on the host's executor.
+        Err(_) => return Err(join_failed()),
     };
-    // A host answers only once its job returned or its callback was dropped, so a guard still in
-    // the slot here was never taken: the submission was refused before it started.
-    if slot.lock().expect("the guarded job slot").is_some() {
-        let _ = abandon_guard(services, &slot, release);
+    // A host answers only once its job returned or its callback was dropped. A guard still held
+    // here was never claimed, and the owner hands it to `abandon` as this call returns.
+    if owner.is_held() {
         return Err(join_failed());
     }
     into_result(outcome)
 }
 
-/// Hand an unclaimed guard to the host's executor, and say whether there was one.
-fn abandon_guard<G: Send + 'static>(
-    services: &HostServices,
-    slot: &Arc<Mutex<Option<G>>>,
-    release: impl FnOnce(G) + Send + 'static,
-) -> bool {
-    let Some(guard) = slot.lock().expect("the guarded job slot").take() else {
-        return false;
-    };
-    services
-        .completion()
-        .abandon(Box::new(move || release(guard)));
-    true
+/// The shared guard slot: its `Drop` is the one transfer of an unclaimed guard to the host.
+///
+/// The awaiting frame and the queued callback each hold one `Arc`; whichever drops last runs this
+/// `Drop`. A job that took the guard empties the slot, so the transfer happens exactly once.
+type Guarded<G> = Option<(G, Box<dyn FnOnce(G) + Send>)>;
+
+struct GuardOwner<G: Send + 'static> {
+    slot: Mutex<Guarded<G>>,
+    services: HostServices,
+}
+
+impl<G: Send + 'static> GuardOwner<G> {
+    fn new(guard: G, release: Box<dyn FnOnce(G) + Send>, services: HostServices) -> Self {
+        Self {
+            slot: Mutex::new(Some((guard, release))),
+            services,
+        }
+    }
+
+    /// Take the guard for the job that owns it from now on.
+    fn take(&self) -> Option<G> {
+        self.slot
+            .lock()
+            .expect("the guarded job slot")
+            .take()
+            .map(|(guard, _release)| guard)
+    }
+
+    fn is_held(&self) -> bool {
+        self.slot.lock().expect("the guarded job slot").is_some()
+    }
+}
+
+impl<G: Send + 'static> Drop for GuardOwner<G> {
+    fn drop(&mut self) {
+        let slot = match self.slot.get_mut() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some((guard, release)) = slot.take() else {
+            return;
+        };
+        self.services
+            .completion()
+            .abandon(Box::new(move || release(guard)));
+    }
 }
 
 /// The downcast back to the job's own type.

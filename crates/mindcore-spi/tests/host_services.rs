@@ -387,29 +387,64 @@ fn a_dropped_awaiting_future_marks_the_job_cancelled_without_waiting() {
     );
 }
 
-/// Q01-AC12: eager submission is the host contract. An adapter that would keep the
-/// job until the returned future is polled refuses loudly at the boundary instead
-/// of letting protected work wait for a poll.
+/// Q01-AC12: the seam submits the job inside the awaiting future's first poll — the job has
+/// started before that poll returns, and no second poll is needed to make it run. Eager
+/// submission itself is the host's obligation (see `Blocking::call`); what this pins is that
+/// the seam never defers the submission into the returned future.
 #[test]
-fn a_lazy_host_is_refused_at_submission() {
-    struct Lazy;
+fn a_submitted_job_starts_inside_the_awaiting_future_s_first_poll() {
+    /// Records each submission and starts the job on its own thread before `call` returns.
+    struct RecordingWorker {
+        started: Arc<AtomicUsize>,
+    }
 
-    impl Blocking for Lazy {
+    impl Blocking for RecordingWorker {
         fn call(
             &self,
-            _job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
         ) -> BlockingOutcome<Box<dyn Any + Send>> {
-            panic!("a lazy host must refuse submission instead of waiting for a poll");
+            let (sender, receiver) = mpsc::channel();
+            let started = Arc::clone(&self.started);
+            let worker = Arc::clone(&self.started);
+            thread::spawn(move || {
+                worker.fetch_add(1, Ordering::SeqCst);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                let _ = sender.send(outcome.map_err(BlockingJoin::new));
+            });
+            // `call` returns only once the job runs, so the flag is the submission's own fact.
+            for _ in 0..2000 {
+                if started.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            BlockingOutcome::new(Box::pin(std::future::poll_fn(move |_| {
+                match receiver.try_recv() {
+                    Ok(outcome) => Poll::Ready(outcome),
+                    Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+                    Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(Err(BlockingJoin::new(
+                        Box::new("the worker thread vanished"),
+                    ))),
+                }
+            })))
         }
     }
 
-    let services = HostServices::new(Arc::new(PendingTimer), Arc::new(Lazy));
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        drive(off_caller_owned(&services, |_cancelled: Cancelled| ()))
-    }));
-    assert!(
-        refused.is_err(),
-        "a host that does not submit before returning fails loudly"
+    let started = Arc::new(AtomicUsize::new(0));
+    let services = HostServices::new(
+        Arc::new(PendingTimer),
+        Arc::new(RecordingWorker {
+            started: Arc::clone(&started),
+        }),
+    );
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut future = Box::pin(off_caller_owned(&services, |_cancelled: Cancelled| ()));
+    let _ = future.as_mut().poll(&mut context);
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        1,
+        "the seam submitted the job in its first poll, not in a later one"
     );
 }
 
@@ -448,9 +483,8 @@ fn complete_erased_returns_the_task_value() {
         "the unit completion path is unchanged"
     );
 }
-
-/// The capability a release routes on: the inline driver has no executor of its own, and only an
-/// explicitly installed completion changes that.
+/// Q01-AC33: the capability a release routes on — the inline driver has no executor of its own,
+/// and only an explicitly installed completion changes that.
 #[test]
 fn the_completion_capability_names_the_inline_driver() {
     struct Unused;
