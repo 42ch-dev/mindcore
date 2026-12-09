@@ -19,14 +19,14 @@ use mindcore_base::knowledge::{adoption_anchor, AdoptionWritePort, KnowledgeScop
 use mindcore_spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::cognition::{read_carrier, write_carrier};
 use mindcore_sqlite::minds::{CreateMind, Mind, CARRIER_ENTRY_ID};
-use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
+use mindcore_sqlite::{ConnectionHandle, MindStore, SqliteMemoryRepository};
 use serde_json::{json, Map, Value};
 use spoke_operations::{validate_mind_state, KnowledgeEntryPort, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{
     ExtensionKey, KnowledgeEntryBody, KnowledgeEntryCanonicalName, KnowledgeEntryOwner,
 };
 use spoke_schemas::{KnowledgeEntry, Principal};
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -223,8 +223,13 @@ fn entry_ids(entries: &[KnowledgeEntry]) -> Vec<&str> {
 }
 
 /// One adapter subject registration: the story's Wren and the race tests' shared subject.
-pub async fn ensure_subject(pool: &SqlitePool, adapter: &MemoryAdapter, caller: &Principal) {
-    let mut tx = pool.begin().await.expect("begin the subject");
+pub async fn ensure_subject(
+    connection: &ConnectionHandle,
+    adapter: &MemoryAdapter,
+    caller: &Principal,
+) {
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the subject");
     ready(
         adapter
             .ensure_subject(
@@ -240,12 +245,13 @@ pub async fn ensure_subject(pool: &SqlitePool, adapter: &MemoryAdapter, caller: 
 
 /// One adapter capture over a caller transaction; reports the pending candidate's identity.
 pub async fn capture(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     adapter: &MemoryAdapter,
     caller: &Principal,
     request: Value,
 ) -> String {
-    let mut tx = pool.begin().await.expect("begin the capture");
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the capture");
     let body = ready(adapter.capture(&mut tx, caller, request).await, "capture");
     tx.commit().await.expect("commit the capture");
     body["result"]["candidate_ids"][0]
@@ -256,14 +262,15 @@ pub async fn capture(
 
 /// One adapter recall over a caller transaction; the selection is the §6.12 wire member.
 pub async fn recalled_by(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     adapter: &MemoryAdapter,
     caller: &Principal,
     space: &str,
     subject: &str,
     selection: Value,
 ) -> Vec<Value> {
-    let mut tx = pool.begin().await.expect("begin the recall");
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the recall");
     let body = ready(
         adapter
             .recall(
@@ -285,13 +292,13 @@ pub async fn recalled_by(
 
 /// Wren's recall in one space: the story's own subject, other spaces included.
 pub async fn recalled(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     adapter: &MemoryAdapter,
     caller: &Principal,
     space: &str,
     selection: Value,
 ) -> Vec<Value> {
-    recalled_by(pool, adapter, caller, space, "wren", selection).await
+    recalled_by(connection, adapter, caller, space, "wren", selection).await
 }
 
 fn in_context(context: &str) -> Value {
@@ -311,14 +318,15 @@ fn review_request(candidate_id: &str, key: &str) -> Value {
 /// Wren's review round: promote the candidate, commit the staged intent and publish every owed
 /// target into the caller's scratch root; the receipt stays pending for settlement.
 pub async fn stage_review(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     adapter: &MemoryAdapter,
     caller: &Principal,
     root: &Path,
     candidate_id: &str,
     key: &str,
 ) -> SpokeResult<String> {
-    let mut tx = pool.begin().await.expect("begin the review");
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the review");
     let stage = adapter
         .review_candidate(&mut tx, caller, review_request(candidate_id, key))
         .await;
@@ -332,7 +340,7 @@ pub async fn stage_review(
     };
     tx.commit().await.expect("commit the review");
 
-    let mut tx = pool.begin().await.expect("begin the journal read");
+    let mut tx = lease.begin().await.expect("begin the journal read");
     let intent = SqliteMemoryRepository
         .journal_intent(&mut tx, &SpaceId::new("wren"), &receipt_id)
         .await
@@ -358,12 +366,13 @@ pub async fn stage_review(
 
 /// Settle one staged receipt in its own caller transaction and report the receipt body.
 pub async fn settle_receipt(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     adapter: &MemoryAdapter,
     space: &str,
     receipt_id: &str,
 ) -> SpokeResult<Value> {
-    let mut tx = pool.begin().await.expect("begin the settlement");
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the settlement");
     let settled = adapter
         .settle_journal(&mut tx, &SpaceId::new(space), receipt_id)
         .await;
@@ -384,18 +393,19 @@ pub async fn settle_receipt(
 /// One full retain attempt: stage, publish, settle. A refusal is returned instead of panicking so
 /// competing callers can report which side lost.
 pub async fn attempt_retain(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     adapter: &MemoryAdapter,
     caller: &Principal,
     root: &Path,
     candidate_id: &str,
     key: &str,
 ) -> SpokeResult<(String, String)> {
-    let receipt_id = match stage_review(pool, adapter, caller, root, candidate_id, key).await {
+    let receipt_id = match stage_review(connection, adapter, caller, root, candidate_id, key).await
+    {
         SpokeResult::Ok(receipt_id) => receipt_id,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    let receipt = match settle_receipt(pool, adapter, "wren", &receipt_id).await {
+    let receipt = match settle_receipt(connection, adapter, "wren", &receipt_id).await {
         SpokeResult::Ok(receipt) => receipt,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -409,14 +419,14 @@ pub async fn attempt_retain(
 
 /// The story's single-threaded retain: an unexpected refusal fails the run.
 async fn retain(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     adapter: &MemoryAdapter,
     caller: &Principal,
     root: &Path,
     candidate_id: &str,
     key: &str,
 ) -> (String, String) {
-    match attempt_retain(pool, adapter, caller, root, candidate_id, key).await {
+    match attempt_retain(connection, adapter, caller, root, candidate_id, key).await {
         SpokeResult::Ok(identities) => identities,
         SpokeResult::Reject(reject) => {
             panic!("review the candidate: unexpectedly rejected with {reject:?}")
@@ -451,11 +461,11 @@ pub async fn run_story(label: &str) {
 
     let wren_caller = principal("caller_wren");
     let studio_caller = principal("caller_studio");
-    let pool = store.pool();
+    let connection = store.connection();
     let adapter = MemoryAdapter::new(false);
     let wren_mind = create(&store, "wren", "caller_wren").await;
     let studio_mind = create(&store, "studio", "caller_studio").await;
-    ensure_subject(&pool, &adapter, &wren_caller).await;
+    ensure_subject(&connection, &adapter, &wren_caller).await;
 
     let wren = store.knowledge(wren_mind.knowledge.clone());
     let studio = store.knowledge(studio_mind.knowledge.clone());
@@ -479,7 +489,7 @@ pub async fn run_story(label: &str) {
     );
 
     let hearing = capture(
-        &pool,
+        &connection,
         &adapter,
         &wren_caller,
         json!({
@@ -493,13 +503,17 @@ pub async fn run_story(label: &str) {
         }),
     )
     .await;
-    assert!(
-        recalled(&pool, &adapter, &wren_caller, "wren", in_context("tavern"))
-            .await
-            .is_empty()
-    );
     assert!(recalled(
-        &pool,
+        &connection,
+        &adapter,
+        &wren_caller,
+        "wren",
+        in_context("tavern")
+    )
+    .await
+    .is_empty());
+    assert!(recalled(
+        &connection,
         &adapter,
         &studio_caller,
         "studio",
@@ -570,7 +584,7 @@ pub async fn run_story(label: &str) {
     assert_eq!(anchor.source_revision, 1);
 
     let (hearsay_receipt, hearsay) = retain(
-        &pool,
+        &connection,
         &adapter,
         &wren_caller,
         temp.root(),
@@ -579,7 +593,8 @@ pub async fn run_story(label: &str) {
     )
     .await;
 
-    let mut tx = pool.begin().await.expect("begin the review replay");
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the review replay");
     let replay = ready(
         adapter
             .review_candidate(
@@ -594,7 +609,7 @@ pub async fn run_story(label: &str) {
     assert_eq!(replay["receipt_id"], json!(hearsay_receipt));
     assert_eq!(replay["result"]["record_ids"], json!([hearsay.clone()]));
 
-    let mut tx = pool.begin().await.expect("begin the second review");
+    let mut tx = lease.begin().await.expect("begin the second review");
     assert_eq!(
         expect_reject(
             adapter
@@ -609,15 +624,23 @@ pub async fn run_story(label: &str) {
         SpokeRejectCode::CandidateConsumed
     );
     tx.rollback().await.expect("rollback the second review");
+    drop(lease);
 
-    let own_scope = recalled(&pool, &adapter, &wren_caller, "wren", in_context("tavern")).await;
+    let own_scope = recalled(
+        &connection,
+        &adapter,
+        &wren_caller,
+        "wren",
+        in_context("tavern"),
+    )
+    .await;
     assert_eq!(
         record_ids(&own_scope),
         vec![hearsay.as_str()],
         "positive control: the retained record is recallable in Wren's own scope"
     );
     let other_space = recalled(
-        &pool,
+        &connection,
         &adapter,
         &studio_caller,
         "studio",
@@ -629,7 +652,7 @@ pub async fn run_story(label: &str) {
         "a Wren record must not cross into Studio's space: {other_space:?}"
     );
     let other_subject = recalled_by(
-        &pool,
+        &connection,
         &adapter,
         &wren_caller,
         "wren",
@@ -695,7 +718,7 @@ pub async fn run_story(label: &str) {
 
     let gate_observed_at = "2026-11-19T19:30:00Z";
     let observation = capture(
-        &pool,
+        &connection,
         &adapter,
         &wren_caller,
         json!({
@@ -710,7 +733,7 @@ pub async fn run_story(label: &str) {
     )
     .await;
     let (_, observed) = retain(
-        &pool,
+        &connection,
         &adapter,
         &wren_caller,
         temp.root(),
@@ -718,7 +741,14 @@ pub async fn run_story(label: &str) {
         "rev-wren-gate",
     )
     .await;
-    let at_the_gate = recalled(&pool, &adapter, &wren_caller, "wren", in_context("gate")).await;
+    let at_the_gate = recalled(
+        &connection,
+        &adapter,
+        &wren_caller,
+        "wren",
+        in_context("gate"),
+    )
+    .await;
     assert_eq!(record_ids(&at_the_gate), vec![observed.as_str()]);
     assert_eq!(
         at_the_gate[0]["scope"],
@@ -823,7 +853,14 @@ pub async fn run_story(label: &str) {
         "read the adopted entry after the revision",
     );
     assert_eq!(json_of(&personal_after_revision), json_of(&adopted));
-    let tavern = recalled(&pool, &adapter, &wren_caller, "wren", in_context("tavern")).await;
+    let tavern = recalled(
+        &connection,
+        &adapter,
+        &wren_caller,
+        "wren",
+        in_context("tavern"),
+    )
+    .await;
     assert_eq!(record_ids(&tavern), vec![hearsay.as_str()]);
     step(
         5,
@@ -891,7 +928,7 @@ pub async fn run_story(label: &str) {
     store.close().await;
 
     let store = MindStore::open(&path).await.expect("reopen the store");
-    let pool = store.pool();
+    let connection = store.connection();
     let adapter = MemoryAdapter::new(false);
     let wren_reopened = expect_ok(
         store
@@ -928,8 +965,14 @@ pub async fn run_story(label: &str) {
         )),
         vec![CARRIER_ENTRY_ID]
     );
-    let reopened_tavern =
-        recalled(&pool, &adapter, &wren_caller, "wren", in_context("tavern")).await;
+    let reopened_tavern = recalled(
+        &connection,
+        &adapter,
+        &wren_caller,
+        "wren",
+        in_context("tavern"),
+    )
+    .await;
     assert_eq!(record_ids(&reopened_tavern), vec![hearsay.as_str()]);
     step(
         7,

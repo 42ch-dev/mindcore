@@ -3772,9 +3772,22 @@ async fn disclosed_head_on(
 
 #[cfg(test)]
 mod tests {
+    /// Holds the store's one connection for the fixture statements that run on it.
+    async fn hold(store: &MindStore) -> crate::ConnectionLease {
+        store
+            .connection()
+            .acquire()
+            .await
+            .expect("the store's connection")
+    }
+
     /// The admitted read set as a test reads it: one transaction, discarded after the read.
-    async fn admitted_read_set(pool: &SqlitePool, mind: &str) -> SpokeResult<Vec<String>> {
-        let mut tx = pool.begin().await.expect("a transaction");
+    async fn admitted_read_set(
+        connection: &ConnectionHandle,
+        mind: &str,
+    ) -> SpokeResult<Vec<String>> {
+        let mut lease = connection.acquire().await.expect("the store's connection");
+        let mut tx = lease.begin().await.expect("a transaction");
         let result = admitted_collections_in(&mut tx, mind).await;
         let _ = tx.rollback().await;
         result
@@ -3782,11 +3795,12 @@ mod tests {
 
     /// The candidate set as a test reads it: one transaction, discarded after the read.
     async fn candidate_read_set(
-        pool: &SqlitePool,
+        connection: &ConnectionHandle,
         collections: &[String],
         principal: &str,
     ) -> SpokeResult<Vec<mindcore_spi::knowledge::DocumentVersion>> {
-        let mut tx = pool.begin().await.expect("a transaction");
+        let mut lease = connection.acquire().await.expect("the store's connection");
+        let mut tx = lease.begin().await.expect("a transaction");
         let result = candidate_versions_in(&mut tx, collections, principal).await;
         let _ = tx.rollback().await;
         result
@@ -3804,7 +3818,8 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::ConnectOptions as _;
 
     fn scope_of(scope_id: &str) -> Scope {
         serde_json::from_value(json!({ "scope_id": scope_id })).expect("scope JSON matches schema")
@@ -4108,7 +4123,7 @@ mod tests {
                 SpokeResult::Reject(reject) => panic!("{tenant}: {reject:?}"),
             };
             let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries")
-                .fetch_one(&db.pool)
+                .fetch_one(&mut *db.connection.acquire().await.expect("a lease"))
                 .await
                 .expect("count the tenant's rows");
             assert_eq!(rows, 0, "tenant {tenant} holds no row the forgery wrote");
@@ -4268,14 +4283,12 @@ mod tests {
         }
     }
 
-    async fn second_pool(path: &std::path::Path) -> SqlitePool {
-        SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(path)
-                    .foreign_keys(true),
-            )
+    /// A second, test-owned connection on the same file: the test commits while the store reads.
+    async fn second_connection(path: &std::path::Path) -> SqliteConnection {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .foreign_keys(true)
+            .connect()
             .await
             .expect("open second connection")
     }
@@ -4302,7 +4315,7 @@ mod tests {
         let path = temp.path().join("mindcore.db");
         let store = MindStore::open(&path).await.expect("open store");
         let port = store.knowledge(KnowledgeScope::new("wren"));
-        let second = second_pool(&path).await;
+        let mut second = second_connection(&path).await;
 
         expect_ok(
             port.write_carrier_entry(cognition_carrier("ke_wren"), None)
@@ -4402,7 +4415,7 @@ mod tests {
         assert_eq!(fresh.revision, Some(3));
         assert_eq!(record_ids(&fresh), vec!["cog_hearsay", "cog_newer"]);
 
-        second.close().await;
+        second.close().await.expect("close the second connection");
         store.close().await;
     }
 
@@ -4470,9 +4483,10 @@ mod tests {
         let store = MindStore::open(&temp.path().join("mindcore.db"))
             .await
             .expect("a migrated store");
-        let pool = store.pool();
+        let connection = store.connection();
         {
-            let mut tx = pool.begin().await.expect("begin");
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
             match crate::minds::create(
                 &mut tx,
                 &crate::minds::CreateMind {
@@ -4489,12 +4503,12 @@ mod tests {
             tx.commit().await.expect("commit mind");
         }
         sqlx::query("INSERT INTO shared_collection_access (collection, space_id) VALUES ('shared:design', 'spc_wren')")
-            .execute(&pool)
+            .execute(&mut *hold(&store).await)
             .await
             .expect("seed shared row");
 
         let admitted = expect_ok(
-            admitted_read_set(&pool, "spc_wren").await,
+            admitted_read_set(&connection, "spc_wren").await,
             "the registered Mind's read set",
         );
         assert_eq!(
@@ -4507,14 +4521,14 @@ mod tests {
         );
         assert!(
             expect_ok(
-                admitted_read_set(&pool, "spc_other").await,
+                admitted_read_set(&connection, "spc_other").await,
                 "another Mind's read set"
             )
             .is_empty(),
             "a Mind with no registry row and no shared row admits nothing"
         );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shared_collection_access")
-            .fetch_one(&pool)
+            .fetch_one(&mut *hold(&store).await)
             .await
             .expect("count rows");
         assert_eq!(rows, 1, "a Mind with no shared row grants no container");
@@ -4525,12 +4539,12 @@ mod tests {
             "INSERT INTO shared_collection_access (collection, space_id) \
              VALUES ('shared:stale', 'spc_ghost')",
         )
-        .execute(&pool)
+        .execute(&mut *hold(&store).await)
         .await
         .expect("seed a stale shared row");
         assert!(
             expect_ok(
-                admitted_read_set(&pool, "spc_ghost").await,
+                admitted_read_set(&connection, "spc_ghost").await,
                 "the unregistered Mind's read set"
             )
             .is_empty(),
@@ -4553,7 +4567,7 @@ mod tests {
         let store = MindStore::open(&temp.path().join("mindcore.db"))
             .await
             .expect("a migrated store");
-        let pool = store.pool();
+        let connection = store.connection();
         for (collection, entry_id) in [
             ("mind:spc_wren", "spec.rules"),
             ("mind:spc_wren", "spec.policy"),
@@ -4565,7 +4579,7 @@ mod tests {
                 .bind(entry_id)
                 .bind("a".repeat(40))
                 .bind("b".repeat(32))
-                .execute(&pool)
+                .execute(&mut *hold(&store).await)
                 .await
                 .expect("seed document row");
         }
@@ -4610,7 +4624,7 @@ mod tests {
             .bind(serde_json::to_string(&entry).expect("the entry payload"))
             .bind("2026-12-03T00:00:00.000Z")
             .bind("2026-12-03T00:00:00.000Z")
-            .execute(&pool)
+            .execute(&mut *hold(&store).await)
             .await
             .expect("seed the entry row");
         };
@@ -4621,7 +4635,7 @@ mod tests {
         // neither its head nor its hydration can be reached.
         assert_eq!(
             named(expect_ok(
-                candidate_read_set(&pool, &collections, "p_reader").await,
+                candidate_read_set(&connection, &collections, "p_reader").await,
                 "the candidate set"
             )),
             vec![
@@ -4630,16 +4644,19 @@ mod tests {
             ],
             "a document with no entry row is absent-like, not admitted by its collection"
         );
-        let mut tx = pool.begin().await.expect("begin");
-        assert_eq!(
-            expect_ok(
-                disclosed_head_in(&mut tx, "shared:design", "spec.brief", "p_reader").await,
-                "a rowless document's head"
-            ),
-            None,
-            "a missing disclosure record discloses nothing"
-        );
-        tx.rollback().await.expect("rollback");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            assert_eq!(
+                expect_ok(
+                    disclosed_head_in(&mut tx, "shared:design", "spec.brief", "p_reader").await,
+                    "a rowless document's head"
+                ),
+                None,
+                "a missing disclosure record discloses nothing"
+            );
+            tx.rollback().await.expect("rollback");
+        }
 
         // The same container, one child owner-private to another principal.
         let mut private = plain("spec.brief");
@@ -4649,7 +4666,7 @@ mod tests {
 
         assert_eq!(
             named(expect_ok(
-                candidate_read_set(&pool, &collections, "p_reader").await,
+                candidate_read_set(&connection, &collections, "p_reader").await,
                 "another principal's candidate set"
             )),
             vec![
@@ -4660,7 +4677,7 @@ mod tests {
         );
         assert_eq!(
             named(expect_ok(
-                candidate_read_set(&pool, &collections, "p_wren").await,
+                candidate_read_set(&connection, &collections, "p_wren").await,
                 "the owner's candidate set"
             ))
             .len(),
@@ -4668,7 +4685,8 @@ mod tests {
             "the owner still ranks the private child"
         );
         for (principal, expected) in [("p_wren", Some(3u64)), ("p_reader", None)] {
-            let mut tx = pool.begin().await.expect("begin");
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
             let head = expect_ok(
                 disclosed_head_in(&mut tx, "shared:design", "spec.brief", principal).await,
                 "the disclosed head",
@@ -4680,28 +4698,31 @@ mod tests {
         // A retired row hides the document from its owner too.
         sqlx::query("UPDATE knowledge_entries SET revoked_at = ? WHERE entry_id = 'spec.brief'")
             .bind("2026-12-03T12:00:00.000Z")
-            .execute(&pool)
+            .execute(&mut *hold(&store).await)
             .await
             .expect("revoke the row");
         assert_eq!(
             named(expect_ok(
-                candidate_read_set(&pool, &collections, "p_wren").await,
+                candidate_read_set(&connection, &collections, "p_wren").await,
                 "the owner's set after revocation"
             ))
             .len(),
             2,
             "a revoked entry row removes the document from its owner's set"
         );
-        let mut tx = pool.begin().await.expect("begin");
-        assert_eq!(
-            expect_ok(
-                disclosed_head_in(&mut tx, "shared:design", "spec.brief", "p_wren").await,
-                "a revoked row's head"
-            ),
-            None,
-            "a revoked row discloses nothing"
-        );
-        tx.rollback().await.expect("rollback");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            assert_eq!(
+                expect_ok(
+                    disclosed_head_in(&mut tx, "shared:design", "spec.brief", "p_wren").await,
+                    "a revoked row's head"
+                ),
+                None,
+                "a revoked row discloses nothing"
+            );
+            tx.rollback().await.expect("rollback");
+        }
 
         store.close().await;
     }
@@ -4714,7 +4735,8 @@ mod tests {
         let store = MindStore::open(&temp.path().join("page.db"))
             .await
             .expect("open store");
-        let mut tx = store.pool().begin().await.expect("begin");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
         for index in 0..rows {
             let mut entry = plain_carrier(&format!("ke_{index:04}"));
             entry.entry_type = entry_type.to_string();
@@ -4736,7 +4758,8 @@ mod tests {
         limit: usize,
         after: Option<&str>,
     ) -> SpokeResult<KnowledgeEntryPage> {
-        let mut tx = store.pool().begin().await.expect("begin");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
         let page = knowledge_entry_page(
             &mut tx,
             &KnowledgePageQuery {
@@ -4844,7 +4867,8 @@ mod tests {
         let store = MindStore::open(&temp.path().join("page.db"))
             .await
             .expect("open store");
-        let mut tx = store.pool().begin().await.expect("begin");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
         for (entry_id, disclosure) in [
             ("ke_0000", None),
             ("ke_0001", Some(("owner-private", "p_wren"))),
@@ -4867,6 +4891,7 @@ mod tests {
             );
         }
         tx.commit().await.expect("commit");
+        drop(lease);
 
         // The caller's viewpoint: its own `owner-private` rows are disclosed, another caller's and
         // a non-`owner-private` disclosure are not.
@@ -4912,7 +4937,8 @@ mod tests {
         // The other collection carries the same ids and revisions as `wren`, so the cursor's row
         // still exists there and only the bound collection changes between the two reads.
         {
-            let mut tx = store.pool().begin().await.expect("begin");
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
             for index in 0..5u32 {
                 expect_ok(
                     write_entry(
@@ -4931,7 +4957,7 @@ mod tests {
             "SELECT entry_id FROM knowledge_entries WHERE collection = 'other' \
              ORDER BY entry_id",
         )
-        .fetch_all(&store.pool())
+        .fetch_all(&mut *hold(&store).await)
         .await
         .expect("list the other collection");
         assert_eq!(
@@ -5026,7 +5052,8 @@ mod tests {
 
         // One insert past the page.
         {
-            let mut tx = store.pool().begin().await.expect("begin");
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
             expect_ok(
                 write_entry(&mut tx, "wren", plain_carrier("ke_9999"), None).await,
                 "a row arrives",
@@ -5057,7 +5084,8 @@ mod tests {
         );
         let cursor = first.next_cursor.clone().expect("the read continues");
         {
-            let mut tx = store.pool().begin().await.expect("begin");
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
             let mut bumped = plain_carrier("ke_0000");
             bumped.revision = Some(2);
             expect_ok(

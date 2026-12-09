@@ -32,7 +32,7 @@ use mindcore_spoke::MemoryAdapter;
 use mindcore_sqlite::MindStore;
 use serde_json::{json, Value};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::{Sqlite, Transaction};
+use sqlx::{Connection as _, Sqlite, Transaction};
 
 use embedded_story::{
     attempt_retain, capture, create, ensure_subject, expect_ok, principal, recalled, record_ids,
@@ -91,18 +91,18 @@ async fn competing_handles_retain_one_candidate() {
     let temp = TempDb::new("retain-race");
     let path = temp.database_path();
     let left = MindStore::open(&path).await.expect("open the left handle");
-    let left_pool = left.pool();
+    let left_connection = left.connection();
     create(&left, "wren", "caller_wren").await;
     let right = MindStore::open(&path).await.expect("open the right handle");
-    let right_pool = right.pool();
+    let right_connection = right.connection();
     let caller = principal("caller_wren");
     let adapter = MemoryAdapter::new(false);
-    ensure_subject(&left_pool, &adapter, &caller).await;
-    let candidate = capture(&left_pool, &adapter, &caller, hearing("cap-race")).await;
+    ensure_subject(&left_connection, &adapter, &caller).await;
+    let candidate = capture(&left_connection, &adapter, &caller, hearing("cap-race")).await;
 
     let (left_result, right_result) = tokio::join!(
         attempt_retain(
-            &left_pool,
+            &left_connection,
             &adapter,
             &caller,
             temp.root(),
@@ -110,7 +110,7 @@ async fn competing_handles_retain_one_candidate() {
             "race-left"
         ),
         attempt_retain(
-            &right_pool,
+            &right_connection,
             &adapter,
             &caller,
             temp.root(),
@@ -136,9 +136,9 @@ async fn competing_handles_retain_one_candidate() {
         _ => panic!("exactly one concurrent retention must win"),
     };
 
-    for pool in [left_pool.clone(), right_pool.clone()] {
+    for connection in [left_connection.clone(), right_connection.clone()] {
         let records = recalled(
-            &pool,
+            &connection,
             &adapter,
             &caller,
             "wren",
@@ -150,15 +150,16 @@ async fn competing_handles_retain_one_candidate() {
             vec![winner.as_str()],
             "the race must leave exactly the winner's record"
         );
+        let mut lease = connection.acquire().await.expect("the handle's connection");
         let applied: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM memory_journal WHERE state = 'applied'")
-                .fetch_one(&pool)
+                .fetch_one(&mut *lease)
                 .await
                 .expect("count applied intents");
         assert_eq!(applied, 1, "exactly one journal intent is applied");
         let pending: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM memory_receipts WHERE status = 'pending'")
-                .fetch_one(&pool)
+                .fetch_one(&mut *lease)
                 .await
                 .expect("count pending receipts");
         assert_eq!(pending, 0, "no receipt is left pending");
@@ -173,18 +174,18 @@ async fn competing_settlements_keep_the_pending_pair_atomic() {
     let temp = TempDb::new("settle-race");
     let path = temp.database_path();
     let left = MindStore::open(&path).await.expect("open the left handle");
-    let left_pool = left.pool();
+    let left_connection = left.connection();
     create(&left, "wren", "caller_wren").await;
     let right = MindStore::open(&path).await.expect("open the right handle");
-    let right_pool = right.pool();
+    let right_connection = right.connection();
     let caller = principal("caller_wren");
     let adapter = MemoryAdapter::new(false);
-    ensure_subject(&left_pool, &adapter, &caller).await;
-    let candidate = capture(&left_pool, &adapter, &caller, hearing("cap-settle")).await;
+    ensure_subject(&left_connection, &adapter, &caller).await;
+    let candidate = capture(&left_connection, &adapter, &caller, hearing("cap-settle")).await;
 
     let receipt = expect_ok(
         stage_review(
-            &left_pool,
+            &left_connection,
             &adapter,
             &caller,
             temp.root(),
@@ -194,62 +195,75 @@ async fn competing_settlements_keep_the_pending_pair_atomic() {
         .await,
         "stage the review",
     );
-    let mut winner_tx = left_pool.begin().await.expect("begin the left settlement");
-    let mut loser_tx = right_pool
-        .begin()
-        .await
-        .expect("begin the right settlement");
-    for tx in [&mut winner_tx, &mut loser_tx] {
-        assert_pending_pair(tx, &receipt).await;
-    }
-    let space = SpaceId::new("wren");
-
-    let settled = expect_ok(
-        adapter
-            .settle_journal(&mut winner_tx, &space, &receipt)
-            .await,
-        "settle on the left handle",
-    );
-    assert_eq!(settled["status"], json!("committed"));
-    assert_eq!(settled["receipt_id"], json!(receipt));
-    winner_tx
-        .commit()
-        .await
-        .expect("commit the winning settlement");
-
-    match adapter
-        .settle_journal(&mut loser_tx, &space, &receipt)
-        .await
     {
-        SpokeResult::Reject(reject) => {
-            assert_eq!(
-                reject.code,
-                SpokeRejectCode::OutcomeUncertain,
-                "a contended settlement loses without a terminal second outcome: {reject:?}"
-            );
-            assert_eq!(
-                retry_class(&reject),
-                "uncertain",
-                "the pending pair is already durable, so this is a resolve-before-retry outcome, \
-                 not the retryable pre-commit class a failure before any commit reports: {reject:?}"
-            );
-            assert_eq!(
-                reject.message, REFUSED_BEFORE_COMMIT,
-                "the write lock answered, not the settlement's row predicate: {reject:?}"
-            );
+        let mut winner_lease = left_connection
+            .acquire()
+            .await
+            .expect("the left handle's connection");
+        let mut loser_lease = right_connection
+            .acquire()
+            .await
+            .expect("the right handle's connection");
+        let mut winner_tx = winner_lease
+            .begin()
+            .await
+            .expect("begin the left settlement");
+        let mut loser_tx = loser_lease
+            .begin()
+            .await
+            .expect("begin the right settlement");
+        for tx in [&mut winner_tx, &mut loser_tx] {
+            assert_pending_pair(tx, &receipt).await;
         }
-        SpokeResult::Ok(body) => panic!(
-            "a settlement that observed the pending pair must not replay the winner's commit: \
+        let space = SpaceId::new("wren");
+
+        let settled = expect_ok(
+            adapter
+                .settle_journal(&mut winner_tx, &space, &receipt)
+                .await,
+            "settle on the left handle",
+        );
+        assert_eq!(settled["status"], json!("committed"));
+        assert_eq!(settled["receipt_id"], json!(receipt));
+        winner_tx
+            .commit()
+            .await
+            .expect("commit the winning settlement");
+
+        match adapter
+            .settle_journal(&mut loser_tx, &space, &receipt)
+            .await
+        {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(
+                    reject.code,
+                    SpokeRejectCode::OutcomeUncertain,
+                    "a contended settlement loses without a terminal second outcome: {reject:?}"
+                );
+                assert_eq!(
+                    retry_class(&reject),
+                    "uncertain",
+                    "the pending pair is already durable, so this is a resolve-before-retry outcome, \
+                 not the retryable pre-commit class a failure before any commit reports: {reject:?}"
+                );
+                assert_eq!(
+                    reject.message, REFUSED_BEFORE_COMMIT,
+                    "the write lock answered, not the settlement's row predicate: {reject:?}"
+                );
+            }
+            SpokeResult::Ok(body) => panic!(
+                "a settlement that observed the pending pair must not replay the winner's commit: \
              {body}"
-        ),
+            ),
+        }
+        loser_tx
+            .rollback()
+            .await
+            .expect("rollback the losing settlement");
     }
-    loser_tx
-        .rollback()
-        .await
-        .expect("rollback the losing settlement");
 
     let replay = expect_ok(
-        settle_receipt(&left_pool, &adapter, "wren", &receipt).await,
+        settle_receipt(&left_connection, &adapter, "wren", &receipt).await,
         "replay the settlement",
     );
     assert_eq!(replay["status"], json!("committed"));
@@ -260,14 +274,19 @@ async fn competing_settlements_keep_the_pending_pair_atomic() {
          JOIN memory_receipts r ON r.receipt_id = j.receipt_id WHERE j.receipt_id = ?",
     )
     .bind(&receipt)
-    .fetch_one(&left_pool)
+    .fetch_one(
+        &mut *left_connection
+            .acquire()
+            .await
+            .expect("the left handle's connection"),
+    )
     .await
     .expect("settled pair");
     assert_eq!(state, "applied");
     assert_eq!(targets, "[]");
     assert_eq!(status, "committed");
     let records = recalled(
-        &left_pool,
+        &left_connection,
         &adapter,
         &caller,
         "wren",
