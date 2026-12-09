@@ -72,6 +72,10 @@ pub struct ConnectionLease {
     /// Set while a transaction [`Self::begin_transaction`] opened is still owed its terminal. The
     /// lease's return is the last place that can be decided, so it drives the rollback itself.
     transaction_owed: bool,
+    /// Set from the moment a `BEGIN` is issued until its answer arrives. An unobserved answer may
+    /// still open a transaction on the worker, so the lease's return closes the handle instead of
+    /// serving the connection or driving a statement that would wait on that worker.
+    begin_unproven: bool,
     /// Counts terminal statements driven to their answer; test-only, so a regression can tell an
     /// observed terminal from SQLx's destructor-queued rollback.
     #[cfg(test)]
@@ -309,30 +313,28 @@ impl ConnectionLease {
     /// leaves the rollback to the lease's own return, which drives it before the connection can be
     /// served again.
     ///
-    /// The terminal is recorded before the statement is issued: `BEGIN` can sit in flight on the
-    /// worker while the calling future is cancelled or panics, and only a lease that already owes
-    /// the terminal rolls the transaction the worker then opens back — or closes the handle when
-    /// that rollback is not observed — instead of parking a connection inside it.
+    /// Only the statement's answer proves whether it opened a transaction. Until that answer
+    /// arrives the lease records the begin as unproven: a caller cancelled or panicking in that
+    /// interval returns a connection the worker may still open a transaction on, so [`Drop`]
+    /// closes the handle instead of serving or waiting on it.
     ///
     /// A `BEGIN` the database answered with a refusal left no transaction open, so the lease stays
     /// unretired and usable, exactly as [`Self::fenced_until`]'s failed begin does.
     #[doc(hidden)]
     pub async fn begin_transaction(&mut self, mode: &'static str) -> Result<(), sqlx::Error> {
-        // Set before the first await: there is no cancellation point between taking the
-        // transaction and owing its terminal.
-        let owed = self.transaction_owed;
-        self.transaction_owed = true;
+        self.begin_unproven = true;
         let begun = sqlx::query(sqlx::AssertSqlSafe(mode))
             .execute(self.as_connection())
             .await;
+        // The answer is in hand, so the state is proven from here on: either the transaction is
+        // owed or the database refused it and nothing is open.
+        self.begin_unproven = false;
         match begun {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                // A returned refusal is the database's answer that this statement opened nothing;
-                // an obligation the caller already had before this call is untouched.
-                self.transaction_owed = owed;
-                Err(error)
+            Ok(_) => {
+                self.transaction_owed = true;
+                Ok(())
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -440,34 +442,45 @@ impl Drop for ConnectionLease {
         let Some(mut connection) = self.connection.take() else {
             return;
         };
-        // A transaction its caller opened and never ended is this function's: an early refusal, a
-        // failed statement or a cancelled future leaves it owed, and only a driven rollback makes
-        // the connection provable again. When even that does not answer, the handle closes.
-        if self.transaction_owed {
-            self.transaction_owed = false;
-            if LocalExecutor::run(sqlx::query("ROLLBACK").execute(&mut connection)).is_err() {
-                self.retired = true;
+        // A `BEGIN` whose answer this lease never observed may still be queued on the worker: it
+        // can open its transaction after this return, and no statement driven from here could
+        // settle that without parking this thread behind the worker's own wait. Closing needs no
+        // answer from it — the worker rolls a transaction a late `BEGIN` opens back as it closes —
+        // so the connection is closed instead of served or driven.
+        if std::mem::take(&mut self.begin_unproven) {
+            self.retired = true;
+        } else {
+            // A transaction its caller opened and never ended is this function's: an early refusal,
+            // a failed statement or a cancelled future leaves it owed, and only a driven rollback
+            // makes the connection provable again. When even that does not answer, the handle
+            // closes. The transaction holds the write lock, so this rollback waits for no writer.
+            if self.transaction_owed {
+                self.transaction_owed = false;
+                if LocalExecutor::run(sqlx::query("ROLLBACK").execute(&mut connection)).is_err() {
+                    self.retired = true;
+                }
             }
-        }
-        // A fence the deadline stopped leaves the connection on the deadline's own policy: the
-        // configured one goes back before it can be served again.
-        if let Some(configured) = self.bounded_busy.take() {
-            let refused = std::mem::take(&mut self.restore_failure);
-            let restored: Result<(), ()> = if refused {
-                Err(())
-            } else {
-                LocalExecutor::run(
-                    sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "PRAGMA busy_timeout = {configured}"
-                    )))
-                    .execute(&mut connection),
-                )
-                .map(|_| ())
-                .map_err(|_| ())
-            };
-            if restored.is_err() {
-                // The connection's own policy is not provable either: it must not be served again.
-                self.retired = true;
+            // A fence the deadline stopped leaves the connection on the deadline's own policy: the
+            // configured one goes back before it can be served again.
+            if let Some(configured) = self.bounded_busy.take() {
+                let refused = std::mem::take(&mut self.restore_failure);
+                let restored: Result<(), ()> = if refused {
+                    Err(())
+                } else {
+                    LocalExecutor::run(
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "PRAGMA busy_timeout = {configured}"
+                        )))
+                        .execute(&mut connection),
+                    )
+                    .map(|_| ())
+                    .map_err(|_| ())
+                };
+                if restored.is_err() {
+                    // The connection's own policy is not provable either: it must not be served
+                    // again.
+                    self.retired = true;
+                }
             }
         }
         let wakers = {
@@ -831,6 +844,7 @@ impl Future for Acquire {
                         retired: false,
                         bounded_busy: None,
                         transaction_owed: false,
+                        begin_unproven: false,
                         #[cfg(test)]
                         observed_terminals: AtomicUsize::new(0),
                         #[cfg(test)]
