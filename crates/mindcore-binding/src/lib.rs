@@ -797,11 +797,17 @@ pub async fn client_ensure_subject(
     let mut lease = match client.store.connection().acquire().await {
         Ok(lease) => lease,
         Err(error) => {
+            // Legacy refusal text: a host matching the old pool timeout still reads "pool timed out"
+            // here, although the deadline is the lease's now and no pool exists.
+            let tail = match error {
+                StoreError::AcquireTimeout => "pool timed out".to_string(),
+                other => other.to_string(),
+            };
             return settle::<()>(spoke_reject(
                 SpokeRejectCode::InternalError,
-                format!("the subject write cannot start: {error}"),
+                format!("the subject write cannot start: {tail}"),
                 None,
-            ))
+            ));
         }
     };
     let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
