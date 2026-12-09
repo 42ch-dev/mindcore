@@ -1003,6 +1003,7 @@ async fn a_bypassed_gate_admits_the_second_invoke_into_the_provider() {
 #[tokio::test]
 async fn a_newer_host_store_names_its_schema_kind_and_version() {
     use mindcore_daemon::lock::StoreLock;
+    use sqlx::Connection as _;
 
     let dir = TempDir::new().expect("a scratch directory");
     let root = dir.path().join(STORE_FILE);
@@ -1013,19 +1014,21 @@ async fn a_newer_host_store_names_its_schema_kind_and_version() {
         .expect("create the host store")
         .close()
         .await;
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
-        .await
-        .expect("open a raw pool on the host store");
+    // An outside writer's own connection: a pool would need a SQLx runtime feature the libraries
+    // no longer enable, and one connection is all this seed needs.
+    let mut writer = sqlx::sqlite::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&database),
+    )
+    .await
+    .expect("open a raw connection on the host store");
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
          VALUES (9999, 'newer than this build', TRUE, X'00', -1)",
     )
-    .execute(&pool)
+    .execute(&mut writer)
     .await
     .expect("record a version this build does not embed");
-    pool.close().await;
+    writer.close().await.expect("close the outside writer");
 
     write_seed(dir.path());
     let socket = dir.path().join(SOCKET_FILE);
