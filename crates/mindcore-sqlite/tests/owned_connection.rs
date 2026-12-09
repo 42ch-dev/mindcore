@@ -1508,3 +1508,205 @@ fn an_unended_transaction_is_rolled_back_before_the_connection_is_served_again()
     });
     LocalExecutor::run(store.close());
 }
+
+/// An independent writer holding the database's write fence, so the handle's `BEGIN IMMEDIATE`
+/// stays in flight on the worker instead of answering at once.
+fn hold_write_fence(path: &std::path::Path) -> SqliteConnection {
+    futures_executor::block_on(async {
+        let mut connection =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path))
+                .await
+                .expect("open the blocking connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut connection)
+            .await
+            .expect("the blocker takes the write fence");
+        connection
+    })
+}
+
+/// Releases the blocker's fence and closes it, so the handle's queued `BEGIN` can finish.
+fn release_write_fence(mut blocker: SqliteConnection) {
+    futures_executor::block_on(async {
+        sqlx::query("ROLLBACK")
+            .execute(&mut blocker)
+            .await
+            .expect("release the write fence");
+        blocker.close().await.expect("close the blocker");
+    });
+}
+
+/// Proves the connection is never served again after the lease return.
+fn assert_refused_after_return(handle: &ConnectionHandle) {
+    assert!(handle.is_closed(), "the returned lease closed the handle");
+    assert!(
+        matches!(
+            futures_executor::block_on(handle.acquire()),
+            Err(StoreError::ConnectionClosed)
+        ),
+        "no acquisition is served after an unread BEGIN answer"
+    );
+}
+
+/// A helper future cancelled while `BEGIN` is in flight hands back a connection whose transaction
+/// state nobody proved. The writer keeps the fence through the return, so a statement driven from
+/// `Drop` would have to wait out the handle's own busy policy for the worker to answer it: the
+/// lease closes the handle instead, and no later acquisition is served.
+#[test]
+fn a_cancelled_begin_closes_the_connection_without_waiting_on_the_worker() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open(&path);
+    let handle = store.connection();
+
+    // The independent writer holds the write fence for the whole cancellation and return, so the
+    // worker cannot answer the queued statement until this case is over.
+    let blocker = hold_write_fence(&path);
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(sqlx::query("PRAGMA busy_timeout = 10000").execute(&mut *lease))
+        .expect("the busy BEGIN waits the whole fence");
+
+    let (_counter, waker) = counting_waker();
+    let mut begin = Box::pin(lease.begin_transaction("BEGIN IMMEDIATE"));
+    assert!(
+        poll_once(&mut begin, &waker).is_pending(),
+        "the fence holds the BEGIN on the worker, its answer unread"
+    );
+    // Wait for the library's own stage record instead of inferring it from the poll. The `PRAGMA`
+    // above ran to completion, so the connection's command stream is drained in this case and the
+    // first suspension is the handoff; the counter itself only counts suspensions.
+    wait_until(|| handle.begin_suspensions() >= 1);
+    // Cancelled like an outer deadline would, with the fence still held.
+    drop(begin);
+
+    let returning = Instant::now();
+    drop(lease);
+    let waited = returning.elapsed();
+    assert!(
+        waited < Duration::from_secs(2),
+        "the lease return waited on the worker instead of closing the connection: {waited:?}"
+    );
+    assert_refused_after_return(&handle);
+
+    release_write_fence(blocker);
+    LocalExecutor::run(store.close());
+}
+
+/// A panic takes the same policy: the unwind, not the caller, returns the lease while the fence
+/// still holds the statement, so the return must close the connection rather than wait on the
+/// worker, and no later acquisition is served.
+#[test]
+fn a_panic_while_begin_is_in_flight_closes_the_connection_without_waiting_on_the_worker() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open(&path);
+    let handle = store.connection();
+
+    let blocker = hold_write_fence(&path);
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(sqlx::query("PRAGMA busy_timeout = 10000").execute(&mut *lease))
+        .expect("the busy BEGIN waits the whole fence");
+
+    let (_counter, waker) = counting_waker();
+    let probe = handle.clone();
+    let returning = Instant::now();
+    let outcome = catch_unwind(AssertUnwindSafe(move || {
+        let mut lease = lease;
+        let mut begin = Box::pin(lease.begin_transaction("BEGIN IMMEDIATE"));
+        assert!(
+            poll_once(&mut begin, &waker).is_pending(),
+            "the fence holds the BEGIN on the worker, its answer unread"
+        );
+        // The `PRAGMA` before this scope ran to completion, so the command stream is drained here
+        // and the first suspension is the handoff; the counter itself only counts suspensions.
+        wait_until(|| probe.begin_suspensions() >= 1);
+        panic!("the helper panicked while BEGIN was in flight");
+    }));
+    let waited = returning.elapsed();
+    assert!(outcome.is_err(), "the helper panic reaches its caller");
+    assert!(
+        waited < Duration::from_secs(2),
+        "the unwind waited on the worker instead of closing the connection: {waited:?}"
+    );
+    assert_refused_after_return(&handle);
+
+    release_write_fence(blocker);
+    LocalExecutor::run(store.close());
+}
+
+/// The cancellation lands while the worker still holds the queued `BEGIN`, so its answer is never
+/// read. Clearing the fence with the lease still held proves the worker runs it anyway: the next
+/// statement in that queue finds the connection inside the transaction nobody observed. Returning
+/// that connection must never serve it again.
+#[test]
+fn the_worker_runs_an_unobserved_begin_and_the_connection_is_never_served_again() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open(&path);
+    let handle = store.connection();
+
+    let blocker = hold_write_fence(&path);
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(sqlx::query("PRAGMA busy_timeout = 10000").execute(&mut *lease))
+        .expect("the busy BEGIN waits the whole fence");
+
+    let (_counter, waker) = counting_waker();
+    let mut begin = Box::pin(lease.begin_transaction("BEGIN IMMEDIATE"));
+    assert!(
+        poll_once(&mut begin, &waker).is_pending(),
+        "the fence holds the BEGIN on the worker, its answer unread"
+    );
+    drop(begin);
+
+    // The queue keeps its order, so these statements answer only after the worker ran the
+    // unobserved BEGIN: a rollback that applies is the transaction it opened.
+    release_write_fence(blocker);
+    let ran = futures_executor::block_on(sqlx::query("ROLLBACK").execute(&mut *lease));
+    assert!(
+        ran.is_ok(),
+        "the worker ran the unobserved BEGIN: the connection was inside its transaction"
+    );
+
+    drop(lease);
+    assert_refused_after_return(&handle);
+    LocalExecutor::run(store.close());
+}
+
+/// An unproven begin outlives the cancelled caller: a second `begin_transaction` on that lease
+/// cannot answer inside the transaction the first one left, and must not forget that it exists. It
+/// quarantines the lease, and returning it closes the handle instead of serving it.
+#[test]
+fn a_second_begin_on_an_unproven_lease_quarantines_it() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open(&path);
+    let handle = store.connection();
+
+    let blocker = hold_write_fence(&path);
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(sqlx::query("PRAGMA busy_timeout = 10000").execute(&mut *lease))
+        .expect("the busy BEGIN waits the whole fence");
+
+    let (_counter, waker) = counting_waker();
+    let mut begin = Box::pin(lease.begin_transaction("BEGIN IMMEDIATE"));
+    assert!(
+        poll_once(&mut begin, &waker).is_pending(),
+        "the fence holds the BEGIN on the worker, its answer unread"
+    );
+    // The `PRAGMA` above drained the command stream, so the first suspension is the handoff here.
+    wait_until(|| handle.begin_suspensions() >= 1);
+    drop(begin);
+
+    // The fence clears with the lease still held, so the worker opens the transaction whose answer
+    // nobody read: the second call must refuse instead of answering inside it.
+    release_write_fence(blocker);
+    let second = futures_executor::block_on(lease.begin_transaction("BEGIN IMMEDIATE"));
+    assert!(
+        matches!(&second, Err(sqlx::Error::Protocol(_))),
+        "the second BEGIN is refused, not run: {second:?}"
+    );
+
+    drop(lease);
+    assert_refused_after_return(&handle);
+    LocalExecutor::run(store.close());
+}
