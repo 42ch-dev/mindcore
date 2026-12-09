@@ -684,9 +684,17 @@ async fn steps(
         installed
     };
     let Some(sequence) = installed else {
-        // The guard revokes the uninstalled attempt nonblockingly when it drops here; releasing its
-        // exclusion first keeps the settlement below from waiting on a guard this call still holds.
-        drop(attempt);
+        // The row moved under this call, so nothing will ever release this attempt: revoke it here,
+        // before the settlement below, and never hand it to a detached abandon that settlement
+        // would then wait on. `revoke` holds the exclusion until the marker is rewritten and
+        // releases it before this call's next statement.
+        match super::git_job(store, move |_| attempt.revoke()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return SpokeResult::Reject(store_refusal(error, "the uninstalled attempt"))
+            }
+            Err(reject) => return SpokeResult::Reject(reject),
+        }
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
         // so its receipt is the answer. `unknown` says no durable record proves this request
         // published — the put boundary refuses it rather than echo the submitted entry.
@@ -4725,6 +4733,92 @@ mod tests {
             "no row names the attempt"
         );
         assert!(head(&fixture, "spec.a").await.is_none());
+    }
+
+    // A lost I1′ install leaves nothing that will ever release its attempt: the gate revokes it
+    // before the settlement, so the guards come back synchronously instead of through a detached
+    // abandon the settlement would wait on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_install_revokes_its_attempt_before_settling() {
+        use std::any::Any;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use mindcore_spi::{BlockingJoin, Completion};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        /// A host whose executor never runs an abandoned cleanup: the gate cannot rely on it.
+        struct Deferred {
+            abandoned: Arc<AtomicUsize>,
+        }
+        impl Completion for Deferred {
+            fn complete(
+                &self,
+                _task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+            ) -> Result<(), BlockingJoin> {
+                Err(BlockingJoin::new(Box::new(())))
+            }
+
+            fn complete_erased(
+                &self,
+                _task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+            ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+                Err(BlockingJoin::new(Box::new(())))
+            }
+
+            fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+                self.abandoned.fetch_add(1, Ordering::SeqCst);
+                std::mem::forget(cleanup);
+            }
+        }
+
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let (worker, _ran_on) = crate::entry::host_fixture::threaded();
+        let services = worker.with_completion(Arc::new(Deferred {
+            abandoned: Arc::clone(&abandoned),
+        }));
+        let fixture = fixture_with_services(services.clone()).await;
+        faults::arm("gate-lost-install:peer.acme/req-lost-sync");
+        let request_digest = digest(35);
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-lost-sync",
+            request_digest: &request_digest,
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(
+            super::write(&fixture.db.pool, &fixture.store, &request, &services).await,
+            "the lost install",
+        );
+        assert_eq!(
+            refusal_reason(&reject),
+            Some(WRITE_UNSETTLED),
+            "the row's receipt is the answer: {reject:?}"
+        );
+        assert_eq!(
+            abandoned.load(Ordering::SeqCst),
+            0,
+            "the gate revoked the attempt itself instead of handing it to the host"
+        );
+        let markers = attempt_refs(&fixture);
+        assert_eq!(markers.len(), 1, "the gate minted exactly one attempt");
+        let marker = markers[0]
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the attempt name");
+        assert_eq!(
+            fixture.store.attempt_state(marker).expect("the marker"),
+            Some(mindcore_knowledge::store::AttemptState::Revoked),
+            "the attempt is already revoked when the refusal returns"
+        );
+        assert!(
+            head(&fixture, "spec.a").await.is_none(),
+            "nothing published"
+        );
     }
 
     // F1 + R2-1: a busy target that the batch's own settlement publishes before step 6b reads it

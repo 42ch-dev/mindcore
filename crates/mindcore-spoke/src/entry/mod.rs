@@ -562,6 +562,19 @@ pub(crate) mod host_fixture {
         })
     }
 
+    /// The same worker with the inline completion driver still installed: a host that runs jobs on
+    /// its own threads but supplies no executor of its own.
+    pub(crate) fn threaded_inline() -> (HostServices, Arc<Mutex<Vec<std::thread::ThreadId>>>) {
+        let ran_on = Arc::new(Mutex::new(Vec::new()));
+        let worker = ThreadWorker {
+            ran_on: Arc::clone(&ran_on),
+        };
+        (
+            HostServices::new(Arc::new(NeverTimer), Arc::new(worker)),
+            ran_on,
+        )
+    }
+
     /// The composed value and the threads its jobs ran on, in submission order.
     pub(crate) fn threaded() -> (HostServices, Arc<Mutex<Vec<std::thread::ThreadId>>>) {
         let ran_on = Arc::new(Mutex::new(Vec::new()));
