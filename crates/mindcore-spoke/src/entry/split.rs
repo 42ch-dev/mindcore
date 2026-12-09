@@ -33,7 +33,7 @@ use async_trait::async_trait;
 use chrono::{Duration, SecondsFormat, Utc};
 use serde_json::{Map, Value};
 
-use crate::served_knowledge::ScopedKnowledgeBoundary;
+use crate::served_knowledge::{storage_unavailable, ScopedKnowledgeBoundary};
 use mindcore_sqlite::entry::{DOCUMENT_REF_MISMATCH, REQUEST_ID_REQUIRED};
 use mindcore_sqlite::minds::registered_collection;
 use mindcore_sqlite::{
@@ -167,9 +167,12 @@ impl SplitKnowledgePort {
             return SpokeResult::Reject(reject);
         }
         let registered = {
+            // Only a missing registration is an authorization answer: a connection this caller
+            // could not acquire is a storage refusal, exactly as the registered-collection read
+            // reports it everywhere else.
             let mut lease = match admitted.authority.connection.acquire().await {
                 Ok(lease) => lease,
-                Err(_) => return not_authorized(),
+                Err(_) => return storage_unavailable(),
             };
             match registered_collection(&mut *lease, &scope.scope_id).await {
                 SpokeResult::Ok(Some(collection)) => collection,
@@ -467,9 +470,12 @@ impl SplitKnowledgePort {
             return SpokeResult::Reject(reject);
         }
         let registered = {
+            // Only a missing registration is an authorization answer: a connection this caller
+            // could not acquire is a storage refusal, exactly as the registered-collection read
+            // reports it everywhere else.
             let mut lease = match admitted.authority.connection.acquire().await {
                 Ok(lease) => lease,
-                Err(_) => return not_authorized(),
+                Err(_) => return storage_unavailable(),
             };
             match registered_collection(&mut *lease, &scope.scope_id).await {
                 SpokeResult::Ok(Some(collection)) => collection,
