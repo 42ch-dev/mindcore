@@ -288,7 +288,7 @@ impl MindcoreServe {
             Arc::clone(&principals),
             faces.providers,
             self.store.host_services().clone(),
-            self.store.pool(),
+            self.store.connection(),
         )
         .registrations();
         if let Some(port) = &knowledge_port {
@@ -309,7 +309,7 @@ impl MindcoreServe {
                         Arc::clone(&self.repos),
                     )),
                     Arc::clone(&self.repos),
-                    self.store.pool(),
+                    self.store.connection(),
                     Arc::clone(&principals),
                     Arc::clone(&faces.principal_tenants),
                     self.reflections,
