@@ -47,20 +47,35 @@ fn located_identifiers(source: &str) -> Vec<(&str, usize)> {
     located
 }
 
-/// The type of the `impl` block that encloses the declaration at `offset`.
+/// The type of the innermost `impl` block that encloses the declaration at `offset`.
 ///
-/// Only a top-level header counts: `cargo fmt` puts `impl …` and the block's closing brace at
-/// column 0, so the innermost one above the declaration is the one it belongs to.
+/// Tracked through brace depth, so an `impl` nested in a `mod` counts and one that merely shares a
+/// line range with a declaration never does.
 fn enclosing_type(code: &str, offset: usize) -> Option<&str> {
-    let mut owner = None;
-    for line in code[..offset].lines() {
-        if let Some(header) = line.strip_prefix("impl") {
-            owner = impl_type(header);
-        } else if line.starts_with('}') {
-            owner = None;
+    // The type of each open block: `Some` for an `impl` block, `None` for anything else.
+    let mut blocks: Vec<Option<&str>> = Vec::new();
+    let mut header = None;
+    let mut token = None;
+    for (index, character) in code[..offset].char_indices() {
+        if character.is_ascii_alphanumeric() || character == '_' {
+            token.get_or_insert(index);
+            continue;
+        }
+        if let Some(from) = token.take() {
+            if &code[from..index] == "impl" {
+                header = Some(from + "impl".len());
+            }
+        }
+        match character {
+            '{' => blocks.push(header.take().and_then(|from| impl_type(&code[from..index]))),
+            '}' => {
+                blocks.pop();
+            }
+            ';' => header = None,
+            _ => {}
         }
     }
-    owner
+    blocks.into_iter().rev().find_map(|owner| owner)
 }
 
 /// The implemented type's name from one `impl` header: the type after `for` when a trait is
@@ -97,10 +112,18 @@ fn skip_generics(header: &str) -> &str {
 }
 
 /// The owned connection's guard owns one transaction's terminal; exactly its own `commit` and
-/// `rollback` in `impl TransactionGuard` are exempt. A same-named declaration on any other type —
-/// the same file included — stays a violation.
-fn sanctioned_guard_terminal(relative: &str, code: &str, offset: usize, declaration: &str) -> bool {
-    relative.ends_with("mindcore-sqlite/src/connection.rs")
+/// `rollback` *functions* in `impl TransactionGuard` are exempt. A same-named declaration on any
+/// other type — the same file included — stays a violation, and so does any field, whatever type
+/// it sits in.
+fn sanctioned_guard_terminal(
+    relative: &str,
+    code: &str,
+    offset: usize,
+    declaration: &str,
+    is_function: bool,
+) -> bool {
+    is_function
+        && relative.ends_with("mindcore-sqlite/src/connection.rs")
         && matches!(declaration, "commit" | "rollback")
         && enclosing_type(code, offset) == Some("TransactionGuard")
 }
@@ -261,8 +284,13 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
                 }
                 if !allowed.iter().any(|(file, names)| {
                     *file == relative && names.split_whitespace().any(|name| name == declaration)
-                }) && !sanctioned_guard_terminal(relative, &code, at, declaration)
-                {
+                }) && !sanctioned_guard_terminal(
+                    relative,
+                    &code,
+                    at,
+                    declaration,
+                    !is_store_type,
+                ) {
                     violations.push(format!("{relative}: {declaration}"));
                 }
             }
@@ -358,37 +386,80 @@ fn seeded_violation_is_detected() {
     );
 }
 
-/// The guard's exemption is its own type, not its file and a name: a `commit` declared by another
-/// type in the same file is still a write declaration.
+/// The exemption follows the innermost `impl`, so a stray type nested beside the guard in one
+/// module is still a write declaration while the guard's own terminal stays exempt.
 #[test]
-fn a_same_named_terminal_outside_the_guard_is_a_seeded_violation() {
+fn a_nested_terminal_outside_the_guard_is_a_seeded_violation() {
+    let source = "mod nested {\n    impl<'a> TransactionGuard<'a> {\n        \
+                  pub async fn commit(self) -> Result<(), Error> {}\n    }\n\n    \
+                  impl StrayWriter {\n        pub async fn commit(self) -> Result<(), Error> {}\n    }\n}\n";
+    let guard = source.find("pub async fn commit").unwrap();
+    let stray = source.rfind("pub async fn commit").unwrap();
+    let relative = "mindcore-sqlite/src/connection.rs";
+    assert_eq!(
+        enclosing_type(source, guard),
+        Some("TransactionGuard"),
+        "the guard's own nested terminal is attributed to it"
+    );
+    assert_eq!(
+        enclosing_type(source, stray),
+        Some("StrayWriter"),
+        "the nested stray terminal is attributed to its own type"
+    );
+    assert!(sanctioned_guard_terminal(
+        relative, source, guard, "commit", true
+    ));
+    assert!(!sanctioned_guard_terminal(
+        relative, source, stray, "commit", true
+    ));
+
     let temp = tempfile::tempdir().unwrap();
     for name in CRATES {
         fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
     }
     fs::write(
         temp.path().join("mindcore-sqlite/src/connection.rs"),
-        "impl<'a> TransactionGuard<'a> {\n    pub async fn commit(self) -> Result<(), Error> {}\n\
-         }\n\nimpl StrayWriter {\n    pub async fn commit(self) -> Result<(), Error> {}\n}\n",
+        source,
     )
     .unwrap();
-    let path = temp.path().join("mindcore-sqlite/src/connection.rs");
-    let source = fs::read_to_string(&path).unwrap();
-    let guard = source.find("pub async fn commit").unwrap();
-    let stray = source.rfind("pub async fn commit").unwrap();
-    let relative = "mindcore-sqlite/src/connection.rs";
-    assert!(
-        sanctioned_guard_terminal(relative, &source, guard, "commit"),
-        "the guard's own terminal is exempt"
-    );
-    assert!(
-        !sanctioned_guard_terminal(relative, &source, stray, "commit"),
-        "the same declaration on another type is not"
-    );
     assert_eq!(
         unexpected_write_declarations(temp.path()),
         ["mindcore-sqlite/src/connection.rs: commit"],
-        "the stray terminal stays a violation"
+        "only the stray terminal is reported"
+    );
+}
+
+/// A field is never a transaction terminal, wherever it sits: a `commit` field that the store-type
+/// scan finds inside `impl TransactionGuard` is still a violation. The fixture is source text, not
+/// a compiling impl, because the rule is about the declaration the scan sees.
+#[test]
+fn a_field_named_like_the_terminal_is_never_exempt() {
+    let source = "impl<'a> TransactionGuard<'a> {\n    pub commit: SqliteConnection,\n}\n";
+    let field = source.find("pub commit").unwrap();
+    let relative = "mindcore-sqlite/src/connection.rs";
+    assert_eq!(
+        enclosing_type(source, field),
+        Some("TransactionGuard"),
+        "the field sits in the guard's own impl"
+    );
+    assert!(
+        !sanctioned_guard_terminal(relative, source, field, "commit", false),
+        "a field is never the guard's terminal"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    for name in CRATES {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+    }
+    fs::write(
+        temp.path().join("mindcore-sqlite/src/connection.rs"),
+        source,
+    )
+    .unwrap();
+    assert_eq!(
+        unexpected_write_declarations(temp.path()),
+        ["mindcore-sqlite/src/connection.rs: commit"],
+        "the field is reported"
     );
 }
 

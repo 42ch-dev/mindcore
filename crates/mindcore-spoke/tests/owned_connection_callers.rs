@@ -406,7 +406,7 @@ async fn a_refused_admission_returns_the_tenants_connection_instead_of_closing_i
         .expect("the returned connection serves");
 }
 
-/// A covered operation's own begin, cancelled while it waits for the write lock, leaves the lease
+/// A covered operation's own begin, cancelled while the seam holds it unanswered, leaves the lease
 /// unproven: the connection closes instead of being parked with a transaction nobody saw open.
 #[cfg(feature = "serving")]
 #[tokio::test]
@@ -430,22 +430,9 @@ async fn a_cancelled_begin_closes_the_connection_instead_of_parking_it() {
     let fence = TransactionGuard::begin(&mut blocker, "BEGIN IMMEDIATE")
         .await
         .expect("the competing write lock");
-    // The victim's wait is the test's to end, not SQLite's: a busy timeout longer than this case
-    // keeps the blocked `BEGIN` unanswered until the caller below is cancelled, so the suspension
-    // counter never has to win a race against an expiring wait.
-    {
-        let mut lease = harness
-            .connection
-            .acquire()
-            .await
-            .expect("the victim's connection");
-        sqlx::query("PRAGMA busy_timeout = 60000")
-            .execute(&mut *lease)
-            .await
-            .expect("a wait this case alone ends");
-    }
-
-    let before = harness.connection.begin_suspensions();
+    // The seam's own pause: the operation's `BEGIN` is polled and its answer withheld until this
+    // case releases it, so the caller below is cancelled while the begin is provably in flight.
+    let hold = harness.connection.hold_next_begin();
     let service = Arc::new(mindcore_spoke::TransferService::new(
         harness.connection.clone(),
         Arc::new(|_: &str| SpokeResult::Ok(principal())),
@@ -456,21 +443,10 @@ async fn a_cancelled_begin_closes_the_connection_instead_of_parking_it() {
             .await
     });
 
-    // The counter says the begin reached the worker; the held fence and the longer wait say it is
-    // still unanswered now.
-    for _ in 0..200 {
-        if harness.connection.begin_suspensions() > before {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(
-        harness.connection.begin_suspensions() > before,
-        "the operation's begin reached the worker"
-    );
+    hold.entered().await;
     assert!(
         !running.is_finished(),
-        "the begin is still waiting on the held write lock"
+        "the held begin has not answered yet"
     );
 
     // Cancelled like a caller whose deadline expired: the begin's answer is never read.
@@ -482,6 +458,7 @@ async fn a_cancelled_begin_closes_the_connection_instead_of_parking_it() {
         cancelled.is_cancelled(),
         "the caller was cancelled while its begin waited: {cancelled:?}"
     );
+    hold.release();
     drop(fence);
     drop(blocker);
 
