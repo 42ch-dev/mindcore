@@ -301,8 +301,11 @@ fn release_on_host(
         },
         Err(_) => SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InternalError,
-            message: "the host completion service failed to finish the unwind".to_owned(),
-            details: None,
+            message: "the host blocking service failed to finish a job".to_owned(),
+            details: Some(serde_json::Map::from_iter([
+                ("kind".to_owned(), serde_json::json!("blocking_join_failed")),
+                ("retry_class".to_owned(), serde_json::json!("retryable")),
+            ])),
         }),
     }
 }
