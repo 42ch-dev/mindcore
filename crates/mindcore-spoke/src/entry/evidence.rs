@@ -282,7 +282,7 @@ pub(crate) async fn findings_of_owner(
     if anchors.is_empty() {
         return SpokeResult::Ok(Vec::new());
     }
-    let lineage = ok!(retained(store));
+    let lineage = ok!(retained(store).await);
     let computed = ok!(computed_of(store, document, head.version, &anchors, &lineage).await);
     SpokeResult::Ok(computed.rows)
 }
@@ -385,12 +385,13 @@ pub async fn rebuild(
 /// Discovery is the namespace listing, never a commit trailer (compass D20). The name is carried
 /// through: `settled_for_ref` recovers the bare/qualified shape from the ref's segment count, so a
 /// record passed with `reference: None` loses a principal-qualified operation's declarations.
-pub fn retained(store: &GitDocumentStore) -> SpokeResult<Vec<Retained>> {
-    let records = match store.retained_lineage() {
-        Ok(records) => records,
-        Err(error) => {
+pub async fn retained(store: &GitDocumentStore) -> SpokeResult<Vec<Retained>> {
+    let records = match super::git_job(store, |store| store.retained_lineage()).await {
+        Ok(Ok(records)) => records,
+        Ok(Err(error)) => {
             return store_refusal("the retained lineage records could not be listed", &error)
         }
+        Err(reject) => return SpokeResult::Reject(reject),
     };
     let mut retained = Vec::with_capacity(records.len());
     for (reference, record) in records {
@@ -561,7 +562,7 @@ where
     if owed.is_empty() {
         return SpokeResult::Ok(Vec::new());
     }
-    let records = ok!(retained(store));
+    let records = ok!(retained(store).await);
     let index = ok!(write_index(pool, store, &records).await);
     let moved: BTreeSet<&DocumentRef> = owed.keys().collect();
     let mut sources: BTreeSet<DocumentRef> = BTreeSet::new();
@@ -632,7 +633,7 @@ where
     F: Fn(&DocumentRef) -> Fut,
     Fut: Future<Output = SpokeResult<()>>,
 {
-    let records = ok!(retained(store));
+    let records = ok!(retained(store).await);
     let index = ok!(write_index(pool, store, &records).await);
     let mut targets: BTreeSet<DocumentRef> = BTreeSet::new();
     for row in &index {
@@ -1291,9 +1292,25 @@ async fn settled_records<'a>(
     store: &GitDocumentStore,
     lineage: &'a [Retained],
 ) -> SpokeResult<Vec<&'a Retained>> {
+    // One job for the whole set: the records are read on the worker, never one submission each.
+    let references: Vec<String> = lineage
+        .iter()
+        .map(|retained| retained.reference.clone())
+        .collect();
+    let answers = match super::git_job(store, move |store| {
+        references
+            .iter()
+            .map(|reference| store.settled_for_ref(reference))
+            .collect::<Vec<_>>()
+    })
+    .await
+    {
+        Ok(answers) => answers,
+        Err(reject) => return SpokeResult::Reject(reject),
+    };
     let mut settled = Vec::with_capacity(lineage.len());
-    for retained in lineage {
-        match store.settled_for_ref(&retained.reference) {
+    for (retained, answer) in lineage.iter().zip(answers) {
+        match answer {
             Ok(true) => settled.push(retained),
             Ok(false) => {}
             Err(error) => {
@@ -1679,6 +1696,11 @@ fn text(row: &sqlx::sqlite::SqliteRow, name: &str) -> SpokeResult<String> {
 }
 
 fn store_refusal<T>(context: &str, error: &KnowledgeError) -> SpokeResult<T> {
+    // A blocking job that did not finish keeps its cause: the host's fixed message and its
+    // retryable details reach the caller instead of a flattened storage sentence.
+    if let Some(reject) = error.host_blocking_refusal() {
+        return SpokeResult::Reject(reject);
+    }
     spoke_reject(
         SpokeRejectCode::InternalError,
         format!("{context}: {error}"),
@@ -1930,6 +1952,68 @@ mod tests {
         assert!(
             kinds.all(|kind| Some(kind) != first),
             "no two findings of one section share a kind, so their keys cannot collide"
+        );
+    }
+}
+
+/// Q01-AC15: the retained lineage enumeration is a Git read, so it runs on the host's worker.
+#[cfg(test)]
+mod offload_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_retained_records_are_read_on_the_host_worker() {
+        let temp = TempDir::new().expect("temporary root");
+        let store =
+            GitDocumentStore::init(temp.path().join("knowledge.git")).expect("a bare repository");
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let watched = store.with_host_services(services);
+        let awaiting = std::thread::current().id();
+        let records = match retained(&watched).await {
+            SpokeResult::Ok(records) => records,
+            SpokeResult::Reject(reject) => panic!("the retained records: {reject:?}"),
+        };
+        assert!(records.is_empty(), "a fresh repository retains nothing");
+        let ran = ran_on.lock().expect("worker record");
+        assert!(!ran.is_empty(), "the lineage read ran on the host's worker");
+        assert!(
+            ran.iter().all(|id| *id != awaiting),
+            "the lineage was read off the awaiting task: {ran:?}"
+        );
+    }
+}
+
+/// Q01-AC18: the retained-lineage read is a Git job; a job that did not finish answers the host's
+/// own refusal, details included.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn a_join_failure_keeps_the_hosts_refusal() {
+        let temp = TempDir::new().expect("temporary root");
+        let store = GitDocumentStore::init(temp.path().join("knowledge.git"))
+            .expect("a store")
+            .with_host_services(crate::entry::host_fixture::failing());
+        let reject = match retained(&store).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(records) => panic!("a failed worker cannot answer: {records:?}"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
         );
     }
 }

@@ -13,8 +13,10 @@
 //! caller) to [`Reasoner`].
 
 pub mod adoption;
+pub mod drain;
 pub mod frame;
 pub mod frame_binding;
+pub mod host;
 pub mod judgment;
 pub mod knowledge;
 pub mod retrieval;
@@ -24,7 +26,12 @@ pub mod workflows;
 pub use adoption::{
     adopt_knowledge_entry, adopt_knowledge_entry_typed, AdoptionDestinationPort, AdoptionOutcome,
 };
+pub use drain::{MutatingWorkRegistry, WorkerRegistration};
 pub use frame::{FrameDeps, FrameRequest, MindFrame, RetrievalMod};
+pub use host::{
+    off_caller, off_caller_guarded, off_caller_owned, Blocking, BlockingJoin, BlockingOutcome,
+    Cancelled, Completion, DeadlineTimer, HostServices, Timer,
+};
 pub use knowledge::{
     AdmittedReadBinding, AnchoredEntry, AttemptCredential, BatchCredential, BatchOutcome,
     ChangeEntry, CommitRef, Compilation, Compiler, CurrentView, DocumentDiff, DocumentHead,
@@ -430,8 +437,9 @@ pub trait DomainLens: Send + Sync {
 /// An absent embedder or [`SpiError::EmbeddingsUnavailable`] selects lexical
 /// recall; other provider errors are never silently downgraded. `absorb`
 /// without a reasoner keeps the deterministic classifier path; `deliberate`
-/// without one returns [`SpiError::ReasonerUnavailable`].
-#[derive(Default)]
+/// without one returns [`SpiError::ReasonerUnavailable`]. `services` is the
+/// host's own timer and worker seam: it is passed in, never looked up, so one
+/// call never mixes two hosts' execution ownership.
 pub struct MindCapabilities<'a> {
     /// Embedding capability, when the host provides one.
     pub embedder: Option<&'a dyn Embedder>,
@@ -442,6 +450,8 @@ pub struct MindCapabilities<'a> {
     pub router: Option<&'a dyn ActiveRecallRouter>,
     /// Settlement policy hook; [`DefaultPolicy`] when `None`.
     pub policy_hook: Option<&'a dyn PolicyHook>,
+    /// The host's timer and blocking seams, composed at the host boundary.
+    pub services: &'a HostServices,
 }
 
 /// An authorized context pack for one recall.

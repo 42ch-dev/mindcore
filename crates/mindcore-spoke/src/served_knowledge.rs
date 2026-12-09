@@ -28,10 +28,11 @@ use mindcore_base::knowledge::KnowledgeRevocation;
 use mindcore_knowledge::store::{open_contained, Attribution};
 use mindcore_knowledge::CanonicalCompiler;
 use mindcore_spi::knowledge::{
-    AdmittedReadBinding, AnchoredEntry, Compiler, CurrentView, DocumentRef, DocumentStore,
-    DocumentVersion, Finding, HydratedSpan, KnowledgeError, MemoryReadBinding, ReadAdmission,
-    ReadBinding, ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
+    AdmittedReadBinding, AnchoredEntry, CurrentView, DocumentRef, DocumentStore, DocumentVersion,
+    Finding, HydratedSpan, KnowledgeError, MemoryReadBinding, ReadAdmission, ReadBinding,
+    ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
 };
+use mindcore_spi::{off_caller, HostServices, SpiError};
 use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VisibleSet};
 use mindcore_sqlite::entry::{read_claim, read_intent_in, Claim, ClaimTarget};
 use mindcore_sqlite::retrieval::SqliteRetrieval;
@@ -245,6 +246,10 @@ pub struct MindKnowledgePort {
     /// the pair is judged once, at construction, and a cache over another root leaves no store to
     /// project through rather than two roots to read across (`entry/split.rs`, QC1-R2-01).
     repos: Option<Arc<TenantRepos>>,
+    /// The execution seams this face's blocking reads run under: the document cache's value, kept
+    /// even when the cache itself was refused for a root mismatch, so a read that never touches the
+    /// cache still runs where the host said work runs.
+    services: HostServices,
     store: Arc<dyn ScopedKnowledgeBoundary>,
     /// The document write split this port's boundary is, when its composition retained it. The
     /// batch driver writes through it instead of constructing a second split over the same caches.
@@ -269,10 +274,12 @@ impl MindKnowledgePort {
         store: Arc<dyn ScopedKnowledgeBoundary>,
         revocation: Arc<dyn KnowledgeRevocation + Send + Sync>,
     ) -> Self {
+        let services = repos.services().clone();
         let repos = Arc::ptr_eq(&authorities, repos.authorities()).then_some(repos);
         Self {
             authorities,
             repos,
+            services,
             store,
             split: None,
             revocation,
@@ -441,7 +448,7 @@ impl MindKnowledgePort {
                     // nothing to serve, and answering that is better than a storage refusal.
                     None => return absent(entry_id),
                 };
-                let document = match served_document(&head, entry_id).await {
+                let document = match served_document(&self.services, &head, entry_id).await {
                     SpokeResult::Ok(document) => document,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
@@ -538,7 +545,7 @@ impl MindKnowledgePort {
             SpokeResult::Ok(None) => return absent(&reference.entry_id),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let entry = match served_document(&head, &reference.entry_id).await {
+        let entry = match served_document(&self.services, &head, &reference.entry_id).await {
             SpokeResult::Ok(entry) => entry,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -569,7 +576,7 @@ impl MindKnowledgePort {
     /// writes nothing.
     ///
     /// The whole probe — the metadata and containment checks, the repository open and the one
-    /// commit read — runs on the blocking pool: it is synchronous filesystem and object work, and
+    /// commit read — runs on the host's worker: it is synchronous filesystem and object work, and
     /// the responder pays it on every claimed get and every put pre-read. Only the leaf and the
     /// tenant directory cross the boundary, and the leaf is re-validated there, so a leaf swapped
     /// while the read is in flight is still refused.
@@ -585,19 +592,20 @@ impl MindKnowledgePort {
         let directory = PathBuf::from(&admitted.authority.directory);
         let repository = directory.join(crate::entry::authority::REPOSITORY);
         let key = document(collection, entry_id);
-        let read = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle
-                    .spawn_blocking(move || read_head(&repository, &directory, &key))
-                    .await
-            }
-            // No runtime here means no async executor to protect, and the read is the same read:
-            // it is done inline rather than refusing a caller that has no pool to offload to.
-            Err(_) => return read_head(&repository, &directory, &key),
-        };
-        match read {
+        match off_caller(&self.services, move || {
+            read_head(&repository, &directory, &key)
+        })
+        .await
+        {
             Ok(answer) => answer,
-            Err(_) => storage_unavailable(),
+            // A worker that did not finish answers the wrapper's frozen refusal — code, message and
+            // details unchanged — so a consumer reads a retryable host failure, not an absent head.
+            Err(SpiError::Settlement(reject)) => SpokeResult::Reject(reject),
+            Err(error) => spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the document store could not answer the head: {error}"),
+                None,
+            ),
         }
     }
 
@@ -643,7 +651,14 @@ impl MindKnowledgePort {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let document = document(collection, entry_id);
-        match catchup::catch_up(&admitted.authority.pool, store.as_ref(), &document).await {
+        match catchup::catch_up(
+            &admitted.authority.pool,
+            store.as_ref(),
+            store.services(),
+            &document,
+        )
+        .await
+        {
             SpokeResult::Ok(CatchUpOutcome::Applied { advanced }) => SpokeResult::Ok(advanced),
             SpokeResult::Ok(CatchUpOutcome::Desync {
                 cursor_commit,
@@ -695,7 +710,7 @@ impl MindKnowledgePort {
             let target = target.clone();
             let advanced = Arc::clone(&advanced_tally);
             async move {
-                match catchup::catch_up(&pool, store.as_ref(), &target).await {
+                match catchup::catch_up(&pool, store.as_ref(), store.services(), &target).await {
                     SpokeResult::Ok(CatchUpOutcome::Applied { advanced: moved }) => {
                         advanced
                             .lock()
@@ -1803,6 +1818,8 @@ pub struct ServedLayeredRead {
     mind: String,
     /// The tenant's document store, for a pinned version the projection no longer holds.
     documents: Arc<dyn DocumentStore>,
+    /// The host composition the tenant's store was opened with: the pinned compile runs on it.
+    services: HostServices,
 }
 
 impl ServedLayeredRead {
@@ -2245,7 +2262,7 @@ impl ServedLayeredRead {
                     version,
                 })
                 .await?;
-            let compiled = mindcore_knowledge::CanonicalCompiler.compile(&bytes)?;
+            let (compiled, _) = crate::entry::compile_on_host(&self.services, bytes).await?;
             let document = compiled.metadata.as_ref().map(|metadata| OutlineDocument {
                 canonical_name: metadata.canonical_path.clone(),
                 summary: metadata.summary.clone(),
@@ -2449,7 +2466,7 @@ impl ServedLayeredRead {
             Ok(bytes) => bytes,
             Err(error) => return entry_refusal(error, entry_id),
         };
-        let compiled = match CanonicalCompiler.compile(&bytes) {
+        let (compiled, bytes) = match crate::entry::compile_on_host(&self.services, bytes).await {
             Ok(compiled) => compiled,
             Err(error) => return entry_refusal(error, entry_id),
         };
@@ -2592,6 +2609,7 @@ impl MindKnowledgePort {
             ),
             mind: scope.scope_id.clone(),
             documents: store as Arc<dyn DocumentStore>,
+            services: self.services.clone(),
         })
     }
 
@@ -2699,9 +2717,15 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let head = match store.head(document).await {
-            Ok(head) => head,
-            Err(_) => return storage_unavailable(),
+        let head = match crate::entry::git_job(&store, {
+            let document = document.clone();
+            move |store| store.head_sync(&document)
+        })
+        .await
+        {
+            Ok(Ok(head)) => head,
+            Ok(Err(_)) => return storage_unavailable(),
+            Err(reject) => return SpokeResult::Reject(reject),
         };
         // A retry that observes the tombstone (or no head at all) reconciles the request's intent
         // instead of answering the uniform absence: the first call recorded the intent before it
@@ -2764,7 +2788,9 @@ impl MindKnowledgePort {
             dependencies: None,
             lease_expires_at: &lease,
         };
-        match crate::entry::gate::write(&admitted.authority.pool, &store, &request).await {
+        match crate::entry::gate::write(&admitted.authority.pool, &store, &request, &self.services)
+            .await
+        {
             SpokeResult::Ok(receipt) => deleted_from(&store, receipt, document).await,
             SpokeResult::Reject(reject) if delete_target_race(&reject) => {
                 // Another request may have deleted the target between the pre-read and the gate.
@@ -2784,10 +2810,15 @@ impl MindKnowledgePort {
                     .await
                 {
                     SpokeResult::Ok(Some(deleted)) => SpokeResult::Ok(deleted),
-                    SpokeResult::Ok(None) => match store.head(document).await {
-                        Ok(Some(head)) if !head.deleted => SpokeResult::Reject(reject),
-                        Ok(_) => document_not_found(document),
-                        Err(_) => SpokeResult::Reject(reject),
+                    SpokeResult::Ok(None) => match crate::entry::git_job(&store, {
+                        let document = document.clone();
+                        move |store| store.head_sync(&document)
+                    })
+                    .await
+                    {
+                        Ok(Ok(Some(head))) if !head.deleted => SpokeResult::Reject(reject),
+                        Ok(Ok(_)) => document_not_found(document),
+                        Ok(Err(_)) | Err(_) => SpokeResult::Reject(reject),
                     },
                     SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
                 }
@@ -3137,13 +3168,20 @@ impl ServedHead {
 /// its bytes are empty and it names nothing to serve. `revision` is the immutable document version,
 /// the fence the write side checks, and the compiled card supplies the name, the summary and the
 /// tags.
-async fn served_document(head: &ServedHead, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+async fn served_document(
+    services: &HostServices,
+    head: &ServedHead,
+    entry_id: &str,
+) -> SpokeResult<KnowledgeEntry> {
     if head.deleted {
         return absent(entry_id);
     }
-    let compilation = match CanonicalCompiler.compile(&head.bytes) {
+    let (compilation, _) = match crate::entry::compile_on_host(services, head.bytes.clone()).await {
         Ok(compilation) => compilation,
-        Err(_) => return storage_unavailable(),
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => return SpokeResult::Reject(reject),
+            None => return storage_unavailable(),
+        },
     };
     let card = compilation.metadata;
     let canonical_name = card
@@ -3578,6 +3616,11 @@ pub fn layer_refusal<T>(error: KnowledgeError, entry_id: &str) -> SpokeResult<T>
 /// no-detail refusal, a vanished document answers absent-like, a named budget rule keeps its
 /// reason, and a moved projection is the protocol's stale fence.
 fn entry_refusal<T>(error: KnowledgeError, entry_id: &str) -> SpokeResult<T> {
+    // A blocking job that did not finish keeps the host's own refusal: its message and retryable
+    // details are what a caller can act on, not the served face's fixed storage sentence.
+    if let Some(reject) = error.host_blocking_refusal() {
+        return SpokeResult::Reject(reject);
+    }
     match error {
         KnowledgeError::CapabilityUnavailable(_) => refuse(),
         KnowledgeError::NotFound(_) => absent(entry_id),
@@ -3949,6 +3992,47 @@ impl ScopedKnowledgePort for MindKnowledgePort {
     }
 }
 
+/// Q01-AC18: the served knowledge face keeps a host blocking failure's own refusal.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_join_failure_keeps_the_hosts_refusal() {
+        let mut details = serde_json::Map::new();
+        details.insert(
+            "kind".to_owned(),
+            serde_json::Value::String("blocking_join_failed".to_owned()),
+        );
+        details.insert(
+            "retry_class".to_owned(),
+            serde_json::Value::String("retryable".to_owned()),
+        );
+        let error = KnowledgeError::HostBlockingFailed {
+            message: "the host blocking service failed to finish a job".to_owned(),
+            details,
+        };
+        let reject = match entry_refusal::<()>(error, "spec.a") {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("a failed worker cannot answer"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4047,14 +4131,11 @@ mod tests {
         assert_eq!(windows, 2, "forty children take two bounded windows");
     }
 
-    /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the blocking pool,    /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the blocking pool,
-    /// not on the responder's async worker.
-    ///
-    /// The observation is the thread `read_head` actually ran on: the probe records it, and the
-    /// awaiting worker's own id is read in the test. A read that ran inline would record the
-    /// worker's id — the mutation this case catches is `served_head` calling `read_head` directly.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_claimed_head_read_runs_on_the_blocking_pool() {
+    /// Q01-AC3: a served-head probe whose worker does not finish answers the wrapper's frozen
+    /// refusal — code, fixed message and `blocking_join_failed`/`retryable` details — never an
+    /// invented storage fault and never an absent head.
+    #[tokio::test]
+    async fn a_failed_head_worker_answers_the_frozen_refusal() {
         let dir = tempfile::TempDir::new().expect("temporary root");
         let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
             SpokeResult::Ok(authorities) => Arc::new(authorities),
@@ -4064,7 +4145,66 @@ mod tests {
             SpokeResult::Ok(authority) => authority,
             SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
         };
-        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities))
+                .with_host_services(crate::entry::host_fixture::failing()),
+        );
+        let port = MindKnowledgePort::new(
+            Arc::clone(&authorities),
+            repos,
+            Arc::new(UnusedStore),
+            Arc::new(UnusedStore),
+        );
+        let admitted = Admitted {
+            principal: "p_wren".to_string(),
+            authority,
+        };
+
+        let reject = match port
+            .served_head(&admitted, "mind_wren", "spec.policy")
+            .await
+        {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("a failed worker answered a head"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the host's worker,
+    /// not on the async task that awaits it.
+    ///
+    /// The observation is the thread `read_head` actually ran on: the probe records it, and the
+    /// awaiting task's own id is read in the test. A read that ran inline would record the
+    /// awaiting thread's id — the mutation this case catches is `served_head` calling `read_head`
+    /// directly, or composing the bare inline worker.
+    async fn the_claimed_head_read_runs_on_the_host_worker() {
+        let dir = tempfile::TempDir::new().expect("temporary root");
+        let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        let authority = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities))
+                .with_host_services(crate::entry::host_fixture::threaded().0),
+        );
         let port = MindKnowledgePort::new(
             Arc::clone(&authorities),
             repos,
@@ -4575,6 +4715,7 @@ mod tests {
             admission,
             mind: "spc_wren".to_owned(),
             documents: store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
+            services: HostServices::single_threaded(),
         };
 
         // The outline holds the fixture pool's only connection inside its read transaction, so the
@@ -5229,6 +5370,7 @@ mod tests {
             admission: SqliteReadAdmission::new(pool, "p_reader"),
             mind: "spc_wren".to_owned(),
             documents: counting.clone() as Arc<dyn DocumentStore>,
+            services: HostServices::single_threaded(),
         };
         let sections = match served.view_catalog(&collection, entry_id, 1).await {
             SpokeResult::Ok(sections) => sections,

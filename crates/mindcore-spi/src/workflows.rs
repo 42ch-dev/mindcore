@@ -31,7 +31,7 @@ use spoke_schemas::{
 use crate::judgment::deliberate_judgment;
 use crate::{
     AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DefaultPolicy, DeliberateOutcome,
-    DeliberateRequest, DomainLens, Embedder, EmbeddingIdentity, Evidence, LensOutput,
+    DeliberateRequest, DomainLens, Embedder, EmbeddingIdentity, Evidence, HostServices, LensOutput,
     MindCapabilities, MindWorkflows, PolicyDecision, PolicyHook, ProposalDraft, Reasoner,
     Recommendation, SettlementDraft, SpiError, StructuredReasonRequest,
 };
@@ -451,6 +451,10 @@ struct QuerySlot {
 
 impl SpiMindWorkflows {
     /// Build the engine over `binding`.
+    ///
+    /// The engine owns no execution seams: every call is bounded by the
+    /// [`MindCapabilities::services`] it is handed, so one call never mixes two
+    /// hosts' execution ownership.
     pub fn new(binding: impl WorkflowBinding + 'static) -> Self {
         Self {
             binding: Box::new(binding),
@@ -567,7 +571,7 @@ impl SpiMindWorkflows {
         let session = self
             .authenticated_session(principal, &request.frame)
             .await?;
-        crate::routing::route_session(session, request, lens, router).await
+        crate::routing::route_session(session, request, lens, router, caps.services).await
     }
 
     /// Pack an authorized context pack under `max_tokens`.
@@ -1107,6 +1111,7 @@ impl SpiMindWorkflows {
         let schema = deliberate_schema();
         let prompt = task_prompt(DELIBERATE_PROMPT, CognitiveTaskKind::Deliberate, lens);
         let verdict = before_deadline(
+            caps.services,
             deadline,
             reasoner.reason_structured(StructuredReasonRequest {
                 task_kind: CognitiveTaskKind::Deliberate,
@@ -1145,6 +1150,7 @@ impl SpiMindWorkflows {
         let fallback = DefaultPolicy;
         let policy: &dyn PolicyHook = caps.policy_hook.unwrap_or(&fallback);
         let decision = before_deadline(
+            caps.services,
             deadline,
             policy.evaluate_settlement(SettlementDraft::Cognition { proposed: &record }),
         )
@@ -1292,19 +1298,23 @@ fn ensure_time_left(deadline: Instant) -> Result<(), SpiError> {
 /// so a hung or late reasoner or policy surfaces as a deadline refusal instead
 /// of blocking the caller forever. A provider result that is already ready is
 /// kept; only a write that already began is never cancelled.
+///
+/// The waiting clock is the host's: `services` decides when the deadline ends,
+/// and the provider future is dropped the moment it does.
 pub(crate) async fn before_deadline<T>(
+    services: &HostServices,
     deadline: Instant,
     work: impl Future<Output = Result<T, SpiError>>,
 ) -> Result<T, SpiError> {
     let mut work = Box::pin(work);
-    let mut delay = Box::pin(futures_timer::Delay::new(
-        deadline.saturating_duration_since(Instant::now()),
-    ));
+    let mut delay = services
+        .timer()
+        .sleep(deadline.saturating_duration_since(Instant::now()));
     poll_fn(move |cx| {
         if let Poll::Ready(outcome) = work.as_mut().poll(cx) {
             return Poll::Ready(outcome);
         }
-        if delay.as_mut().poll(cx).is_ready() {
+        if delay.poll(cx).is_ready() {
             return Poll::Ready(Err(SpiError::DeadlineExceeded));
         }
         Poll::Pending
@@ -2616,6 +2626,23 @@ fn record_carries_anchor(record: &RetainedRecord) -> bool {
 mod tests {
     use super::*;
 
+    /// The explicit runtime-free services a fixture composes: inline work, no thread.
+    fn bare_services() -> &'static HostServices {
+        static SERVICES: std::sync::LazyLock<HostServices> =
+            std::sync::LazyLock::new(HostServices::single_threaded);
+        &SERVICES
+    }
+
+    fn bare_caps() -> MindCapabilities<'static> {
+        MindCapabilities {
+            embedder: None,
+            reasoner: None,
+            router: None,
+            policy_hook: None,
+            services: bare_services(),
+        }
+    }
+
     /// An absurd timeout is clamped, never dropped: the deadline stays a real
     /// future instant, so every phase keeps its bound.
     #[test]
@@ -2807,9 +2834,10 @@ mod tests {
         });
         let embedder = StubEmbedder(identity);
         let caps = MindCapabilities {
+            services: bare_services(),
             router: None,
             embedder: Some(&embedder),
-            ..MindCapabilities::default()
+            ..bare_caps()
         };
         let principal: Principal =
             serde_json::from_value(json!({ "principal_id": "prn_1", "extensions": {} }))

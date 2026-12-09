@@ -12,6 +12,23 @@ use mindcore_spoke::ScopedKnowledgeBoundary;
 use serde_json::Value;
 use spoke_operations::{SpokeReject, SpokeResult};
 
+/// The explicit runtime-free services a fixture composes: inline work, no thread.
+fn bare_services() -> &'static mindcore_spi::HostServices {
+    static SERVICES: std::sync::LazyLock<mindcore_spi::HostServices> =
+        std::sync::LazyLock::new(mindcore_spi::HostServices::single_threaded);
+    &SERVICES
+}
+
+fn bare_caps() -> mindcore_spi::MindCapabilities<'static> {
+    mindcore_spi::MindCapabilities {
+        embedder: None,
+        reasoner: None,
+        router: None,
+        policy_hook: None,
+        services: bare_services(),
+    }
+}
+
 fn identity(batch_id: &str, family: Family, round: u32) -> BatchIdentity {
     BatchIdentity {
         batch_id: batch_id.to_owned(),
@@ -3738,10 +3755,11 @@ mod cognition {
         let reasoner = FixedReasoner(verdict());
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            services: bare_services(),
             router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
-            ..Default::default()
+            ..bare_caps()
         };
         let authority = fixture_authority(fixture);
         cognition(
@@ -4275,10 +4293,11 @@ mod cross {
         let reasoner = Reasoner0;
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            services: bare_services(),
             router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
-            ..Default::default()
+            ..bare_caps()
         };
         let cognition = expect_ok(
             cognition(

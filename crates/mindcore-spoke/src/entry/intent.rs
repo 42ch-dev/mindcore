@@ -117,6 +117,9 @@ pub async fn retry(
     lease_expires_at: &str,
     targets: &[AdmittedTarget<'_>],
 ) -> SpokeResult<Option<i64>> {
+    // Test evidence for the cancellation window: the retry has entered its statement.
+    #[cfg(test)]
+    retry_probe::enter(&observed.request_id);
     advance_intent(
         pool,
         &observed.principal_id,
@@ -127,6 +130,60 @@ pub async fn retry(
         targets,
     )
     .await
+}
+
+/// Test-visible evidence that one install retry entered its statement.
+///
+/// The cancellation fixture needs to cancel a real `gate::write` *inside* `intent::retry`, not at a
+/// seam before it. A test holds the authority database's write lock, waits for this signal, and only
+/// then aborts the caller.
+#[cfg(test)]
+pub(crate) mod retry_probe {
+    use std::collections::HashSet;
+    use std::sync::{Condvar, LazyLock, Mutex};
+
+    /// Every request whose retry has entered its statement and has not yet been observed. A keyed
+    /// set, not one global slot: tests run in parallel and must never observe each other's retry.
+    static STATE: LazyLock<(Mutex<HashSet<String>>, Condvar)> =
+        LazyLock::new(|| (Mutex::new(HashSet::new()), Condvar::new()));
+
+    pub(crate) fn enter(request_id: &str) {
+        let (state, signal) = &*STATE;
+        state
+            .lock()
+            .expect("the retry probe")
+            .insert(request_id.to_owned());
+        signal.notify_all();
+    }
+
+    /// Wait (bounded) until **that** request's retry entered its statement.
+    pub(crate) fn wait_entered(request_id: &str, timeout: std::time::Duration) -> bool {
+        let (state, signal) = &*STATE;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut seen = state.lock().expect("the retry probe");
+        loop {
+            if seen.contains(request_id) {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, outcome) = signal
+                .wait_timeout(seen, deadline - now)
+                .expect("the retry probe");
+            seen = guard;
+            if outcome.timed_out() && !seen.contains(request_id) {
+                return false;
+            }
+        }
+    }
+
+    /// Forget the observed entry, so a later test with a reused id starts clean.
+    pub(crate) fn take(request_id: &str) {
+        let (state, _) = &*STATE;
+        state.lock().expect("the retry probe").remove(request_id);
+    }
 }
 
 /// Transaction I3: release the observed intent and delete this request's reservations.

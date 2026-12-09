@@ -2,7 +2,7 @@
 //!
 //! [`declare`] reads `entry.extensions.mindcore.dependencies` (§4.1) into the typed triples the
 //! intent stores, in the canonical order `(collection, entry_id, version)`; the value is rebuilt
-//! from the parsed members, never copied from the request bytes. [`check_dependencies`] is §4.2:
+//! from the parsed members, never copied from the request bytes. [`check_dependencies_sync`] is §4.2:
 //! one read of every named head after the last stage and before the decision point, `discard` on a
 //! mismatch, and a refusal naming every mismatch in declaration order. [`observe_dependency_moves`]
 //! is §4.3's Git half: the heads are re-read **before** I2 opens, and its answer is plain data.
@@ -15,7 +15,7 @@
 //! **The caller is a later plan.** [`observe_dependency_moves`] is called from the receipt's
 //! settlement path in this crate; what no caller does yet is the write gate itself — parsing
 //! `entry.extensions.mindcore.dependencies`, calling [`declare`] when the intent is built and
-//! [`check_dependencies`] after the last stage — because that gate is
+//! [`check_dependencies_sync`] after the last stage — because that gate is
 //! `knowledge-write-admission` tasks 2–3, which owns the per-tenant selection and the wire split the
 //! gate needs. Until it lands, a write through today's daemon declares nothing and is checked
 //! against nothing. The gap is visible here rather than silent, and the plan that closes it is
@@ -132,21 +132,28 @@ pub fn declare(
     SpokeResult::Ok(dependencies)
 }
 
-/// The post-staging check (§4.2).
+/// The post-staging check (§4.2), for the worker that already holds the tenant's ownership.
 ///
 /// Reads every declared head once, and on the first mismatch — after the whole set has been read,
 /// so one refusal names all of them — discards the attempt's staged candidates and refuses
-/// `DEPENDENCY_MOVED`. `discard` runs before the refusal leaves this function, so a caller that
-/// receives it cannot publish this attempt's candidates: the marker is revoked and the staging set
-/// is swept. An intent that never recorded an attempt has no staging set to discard.
-pub async fn check_dependencies(store: &GitDocumentStore, intent: &WriteIntent) -> SpokeResult<()> {
-    let moved = ok!(moved_dependencies(store, &intent.dependencies).await);
+/// `DEPENDENCY_MOVED`. The revocation uses the synchronous body because the calling write already
+/// holds the tenant exclusion: taking it again here would deadlock the publication against itself.
+/// It runs before the refusal leaves this function, so a caller that receives it cannot publish
+/// this attempt's candidates. An intent that never recorded an attempt has no staging set.
+pub fn check_dependencies_sync(store: &GitDocumentStore, intent: &WriteIntent) -> SpokeResult<()> {
+    if intent.dependencies.is_empty() {
+        return SpokeResult::Ok(());
+    }
+    let moved = ok!(moved_dependencies_sync(store, &intent.dependencies));
     if moved.is_empty() {
         return SpokeResult::Ok(());
     }
     if let Some(attempt) = &intent.attempt {
         let attempt = AttemptCredential(attempt.clone());
-        if let Err(error) = store.discard(&attempt).await {
+        if let Err(error) = store.discard_sync(&attempt) {
+            if let Some(reject) = error.host_blocking_refusal() {
+                return SpokeResult::Reject(reject);
+            }
             return internal(format!(
                 "the staged candidates could not be discarded after a dependency move: {error}"
             ));
@@ -173,6 +180,57 @@ pub async fn observe_dependency_moves(
     moved_dependencies(store, &intent.dependencies).await
 }
 
+/// The same observation for a worker that already owns the Git cleanup.
+///
+/// The release's direct Git segment runs on the publication worker, so it reads the heads with the
+/// store's synchronous primitive instead of submitting to the queue it is occupying.
+pub(crate) fn observe_dependency_moves_sync(
+    store: &GitDocumentStore,
+    intent: &WriteIntent,
+) -> SpokeResult<Vec<DependencyMove>> {
+    if intent.dependencies.is_empty() {
+        return SpokeResult::Ok(Vec::new());
+    }
+    moved_dependencies_sync(store, &intent.dependencies)
+}
+
+/// Every declared dependency whose head version differs from the declared one, read with the
+/// synchronous primitive of a worker that already owns the Git queue.
+fn moved_dependencies_sync(
+    store: &GitDocumentStore,
+    dependencies: &[Dependency],
+) -> SpokeResult<Vec<DependencyMove>> {
+    let mut moved = Vec::new();
+    for dependency in dependencies {
+        let document = DocumentRef {
+            collection: dependency.collection.clone(),
+            entry_id: dependency.entry_id.clone(),
+        };
+        let observed = match store.head_sync(&document) {
+            Ok(Some(head)) => head.version,
+            Ok(None) => 0,
+            Err(error) => {
+                if let Some(reject) = error.host_blocking_refusal() {
+                    return SpokeResult::Reject(reject);
+                }
+                return internal(format!(
+                    "the head of dependency {}/{} could not be read: {error}",
+                    dependency.collection, dependency.entry_id
+                ));
+            }
+        };
+        if observed != dependency.version {
+            moved.push(DependencyMove {
+                collection: dependency.collection.clone(),
+                entry_id: dependency.entry_id.clone(),
+                declared_version: dependency.version,
+                observed_version: observed,
+            });
+        }
+    }
+    SpokeResult::Ok(moved)
+}
+
 /// Every declared dependency whose head version differs from the declared one, in declaration
 /// order. An absent head counts as version 0, which no declaration may name.
 async fn moved_dependencies(
@@ -189,10 +247,13 @@ async fn moved_dependencies(
             Ok(Some(head)) => head.version,
             Ok(None) => 0,
             Err(error) => {
+                if let Some(reject) = error.host_blocking_refusal() {
+                    return SpokeResult::Reject(reject);
+                }
                 return internal(format!(
                     "the head of dependency {}/{} could not be read: {error}",
                     dependency.collection, dependency.entry_id
-                ))
+                ));
             }
         };
         if observed != dependency.version {
@@ -540,6 +601,108 @@ mod tests {
         );
     }
 
+    /// Q01-AC21: the dependency check is one job on the host's worker, so a worker that refuses
+    /// the job keeps the host's own refusal; the check's own cause never overwrites it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_discard_keeps_the_hosts_refusal() {
+        let fixture = fixture().await;
+        publish(&fixture.store, "spec.a", "# a v1\n").await;
+        let declared = dependencies(&[("spec.a", 1)]);
+        let admitted = admit(&fixture, &declared).await;
+        fence_and_stage(&fixture, &admitted).await;
+        // The dependency moves after the stage: the check must discard the staged set.
+        publish(&fixture.store, "spec.a", "# a v2\n").await;
+
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(crate::entry::host_fixture::failing());
+        let intent = reload(&fixture).await;
+        let reject = match crate::entry::git_job(&store, move |store| {
+            check_dependencies_sync(store, &intent)
+        })
+        .await
+        {
+            Ok(_) => panic!("the host refused the job, so it cannot answer"),
+            Err(reject) => reject,
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+
+    /// Q01-AC18: a dependency head whose blocking job did not finish answers the host's own
+    /// refusal instead of a flattened storage sentence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_failure_keeps_the_hosts_refusal() {
+        let fixture = fixture().await;
+        let observed = admit(&fixture, &dependencies(&[("spec.a", 1)])).await;
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(crate::entry::host_fixture::failing());
+        let reject = expect_reject(
+            observe_dependency_moves(&store, &observed).await,
+            "the failed dependency read",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+
+    /// Q01-AC15: the declared-dependency heads are Git reads, so they run on the host's worker and
+    /// never on the task that awaits the write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_dependency_heads_are_read_on_the_host_worker() {
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture().await;
+        let observed = admit(&fixture, &dependencies(&[("spec.a", 1)])).await;
+        let store = fixture.store.as_ref().clone().with_host_services(services);
+        let awaiting = std::thread::current().id();
+        let moved = expect_ok(
+            observe_dependency_moves(&store, &observed).await,
+            "the moved dependencies",
+        );
+        assert_eq!(
+            moved.len(),
+            1,
+            "the absent head moved under the declaration"
+        );
+        let ran = ran_on.lock().expect("worker record");
+        assert!(
+            !ran.is_empty(),
+            "the dependency read ran on the host's worker"
+        );
+        assert!(
+            ran.iter().all(|id| *id != awaiting),
+            "every dependency head was read off the awaiting task: {ran:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_dependency_that_moves_during_staging_refuses_every_mismatch_and_discards() {
         let fixture = fixture().await;
@@ -553,7 +716,7 @@ mod tests {
         publish(&fixture.store, "spec.a", "# a v2\n").await;
 
         let reject = expect_reject(
-            check_dependencies(&fixture.store, &reload(&fixture).await).await,
+            check_dependencies_sync(&fixture.store, &reload(&fixture).await),
             "the moved dependency",
         );
         assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
@@ -684,7 +847,7 @@ mod tests {
 
         let intent = reload(&fixture).await;
         expect_ok(
-            check_dependencies(&fixture.store, &intent).await,
+            check_dependencies_sync(&fixture.store, &intent),
             "the passing check",
         );
 
@@ -768,7 +931,7 @@ mod tests {
         let (attempt, candidate) = fence_and_stage(&fixture, &admitted).await;
         let intent = reload(&fixture).await;
         expect_ok(
-            check_dependencies(&fixture.store, &intent).await,
+            check_dependencies_sync(&fixture.store, &intent),
             "the passing check",
         );
         let version = fixture
@@ -846,7 +1009,7 @@ mod tests {
         let (attempt, candidate) = fence_and_stage(&fixture, &admitted).await;
         let intent = reload(&fixture).await;
         expect_ok(
-            check_dependencies(&fixture.store, &intent).await,
+            check_dependencies_sync(&fixture.store, &intent),
             "the passing check",
         );
         let version = fixture

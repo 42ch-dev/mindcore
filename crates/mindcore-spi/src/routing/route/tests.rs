@@ -20,6 +20,23 @@ use crate::retrieval::{
 use crate::routing::{RecallSelectionBudget, CONTRACT_DIGEST};
 use crate::{PageVectors, VectorQuery};
 
+/// The explicit runtime-free services a fixture composes: inline work, no thread.
+fn bare_services() -> &'static HostServices {
+    static SERVICES: std::sync::LazyLock<HostServices> =
+        std::sync::LazyLock::new(HostServices::single_threaded);
+    &SERVICES
+}
+
+fn bare_caps() -> MindCapabilities<'static> {
+    MindCapabilities {
+        embedder: None,
+        reasoner: None,
+        router: None,
+        policy_hook: None,
+        services: bare_services(),
+    }
+}
+
 fn content() -> FrameContent {
     FrameContent {
         collection: "collection".into(),
@@ -340,7 +357,7 @@ async fn unpack(
     session: &Session,
     request: &RouteRecallRequest<'_>,
 ) -> RoutedPack {
-    route_session(session, request, None, router)
+    route_session(session, request, None, router, bare_services())
         .await
         .expect("the operation answers a pack")
 }
@@ -361,7 +378,7 @@ fn prompt_tokens() -> usize {
 
 #[tokio::test]
 async fn the_default_installs_no_router_and_refuses() {
-    let caps = MindCapabilities::default();
+    let caps = bare_caps();
     assert!(caps.router.is_none(), "the default installs no router");
     assert_eq!(
         required_router(&caps).err(),
@@ -560,6 +577,7 @@ async fn a_revocation_during_the_router_call_refuses_the_release() {
         &route_request(frame_request(100_000), Duration::from_secs(1)),
         None,
         &router,
+        bare_services(),
     )
     .await
     .expect_err("the revoked release refuses");
@@ -585,6 +603,7 @@ async fn a_revocation_during_a_failed_router_call_refuses_the_release() {
         &route_request(frame_request(100_000), Duration::from_secs(1)),
         None,
         &router,
+        bare_services(),
     )
     .await
     .expect_err("a degraded route is still a release, and it was revoked");

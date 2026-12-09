@@ -38,6 +38,13 @@ pub(crate) fn request_identity() -> (String, String) {
     (format!("req-{ordinal}"), format!("{ordinal:064x}"))
 }
 
+/// The bare composition: a fixture's gate settlements run on the test's own polling.
+pub(crate) fn bare_services() -> &'static mindcore_spi::HostServices {
+    static SERVICES: std::sync::LazyLock<mindcore_spi::HostServices> =
+        std::sync::LazyLock::new(mindcore_spi::HostServices::single_threaded);
+    &SERVICES
+}
+
 pub(crate) fn bytes(entry_id: &str, alpha: &str) -> Vec<u8> {
     format!(
         "---\ncanonical_path: docs/{entry_id}\nsummary: Fence fixture\n---\n\n\
@@ -247,7 +254,7 @@ impl Fixture {
             dependencies: None,
             lease_expires_at: LEASE,
         };
-        crate::entry::gate::write(&self.pool, &self.store, &request).await
+        crate::entry::gate::write(&self.pool, &self.store, &request, bare_services()).await
     }
 
     /// The tenant's root, the identity every park in this fixture is keyed by.

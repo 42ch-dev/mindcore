@@ -26,10 +26,15 @@ use std::collections::BTreeMap;
 
 use mindcore_knowledge::projection::{self as planner, Cursor as ClassifiedCursor, Plan, Step};
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_knowledge::{CanonicalCompiler, VERSION};
+#[cfg(test)]
+use mindcore_knowledge::CanonicalCompiler;
+use mindcore_knowledge::VERSION;
+#[cfg(test)]
+use mindcore_spi::knowledge::Compiler;
 use mindcore_spi::knowledge::{
-    ChangeEntry, Compilation, Compiler, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
+    ChangeEntry, Compilation, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
 };
+use mindcore_spi::HostServices;
 use mindcore_sqlite::projection::{
     self, CursorFence, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow,
 };
@@ -59,6 +64,16 @@ pub enum CatchUpOutcome {
     },
 }
 
+/// The walk over a bare host, for the crate's own tests: the compiler runs where it is submitted.
+#[cfg(test)]
+async fn catch_up_bare(
+    pool: &SqlitePool,
+    store: &dyn DocumentStore,
+    document: &DocumentRef,
+) -> SpokeResult<CatchUpOutcome> {
+    catch_up(pool, store, &HostServices::single_threaded(), document).await
+}
+
 /// How many times one invocation re-reads the chain and the cursor before it gives up.
 ///
 /// Four passes carry the legitimate reasons to re-plan — a lost fence (§2.1), a competing writer's
@@ -79,6 +94,7 @@ const PASSES: u8 = 4;
 pub async fn catch_up(
     pool: &SqlitePool,
     store: &dyn DocumentStore,
+    services: &HostServices,
     document: &DocumentRef,
 ) -> SpokeResult<CatchUpOutcome> {
     let mut advanced = Vec::new();
@@ -140,7 +156,7 @@ pub async fn catch_up(
                         ),
                     );
                 }
-                match rebuild(pool, store, document, cursor).await {
+                match rebuild(pool, store, services, document, cursor).await {
                     SpokeResult::Ok(true) => {
                         rebuilt = true;
                         rebuilt_at = Some((cursor.version, cursor.commit.clone()));
@@ -193,16 +209,17 @@ pub async fn catch_up(
                 });
             }
             Plan::Reindex { version, commit } => {
-                let rows = match reindex_rows(pool, store, document, version, &commit).await {
-                    SpokeResult::Ok(Some(rows)) => rows,
-                    SpokeResult::Ok(None) => {
-                        if !retry(&mut losses) {
-                            return lost_twice(document);
+                let rows =
+                    match reindex_rows(pool, store, services, document, version, &commit).await {
+                        SpokeResult::Ok(Some(rows)) => rows,
+                        SpokeResult::Ok(None) => {
+                            if !retry(&mut losses) {
+                                return lost_twice(document);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
                 let predecessor = stored.as_ref().map(|cursor| cursor.fence());
                 let held = match projection::replace_index(pool, predecessor.as_ref(), &rows).await
                 {
@@ -225,7 +242,7 @@ pub async fn catch_up(
                 let mut predecessor = stored.as_ref().map(|cursor| cursor.fence());
                 let mut lost = false;
                 for step in &steps {
-                    let rows = match step_rows(store, document, step).await {
+                    let rows = match step_rows(store, services, document, step).await {
                         SpokeResult::Ok(Some(rows)) => rows,
                         // The history moved under the read: none of it is applied, and the plan
                         // is re-run against the chain as it now stands.
@@ -300,19 +317,21 @@ pub async fn catch_up_collection(
     store: &GitDocumentStore,
     collection: &str,
 ) -> SpokeResult<CollectionOutcome> {
-    let heads = match store.heads(collection) {
-        Ok(heads) => heads,
-        Err(error) => {
+    let name = collection.to_owned();
+    let heads = match super::git_job(store, move |store| store.heads(&name)).await {
+        Ok(Ok(heads)) => heads,
+        Ok(Err(error)) => {
             return spoke_reject(
                 SpokeRejectCode::InternalError,
                 format!("the head inventory of {collection} could not be listed: {error}"),
                 None,
             );
         }
+        Err(reject) => return SpokeResult::Reject(reject),
     };
     let mut documents = Vec::with_capacity(heads.len());
     for head in &heads {
-        match catch_up(pool, store, &head.document).await {
+        match catch_up(pool, store, store.services(), &head.document).await {
             SpokeResult::Ok(outcome) => documents.push((head.document.clone(), outcome)),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
@@ -357,6 +376,7 @@ async fn decided_on(
 async fn rebuild(
     pool: &SqlitePool,
     store: &dyn DocumentStore,
+    services: &HostServices,
     document: &DocumentRef,
     cursor: &projection::Cursor,
 ) -> SpokeResult<bool> {
@@ -364,7 +384,7 @@ async fn rebuild(
         version: cursor.version,
         commit: cursor.commit.clone(),
     };
-    let rows = match step_rows(store, document, &at_cursor).await {
+    let rows = match step_rows(store, services, document, &at_cursor).await {
         SpokeResult::Ok(Some(rows)) => rows,
         SpokeResult::Ok(None) => return SpokeResult::Ok(false),
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -432,11 +452,14 @@ fn chain(read: Result<Vec<ChangeEntry>, KnowledgeError>) -> SpokeResult<Vec<Chan
     match read {
         Ok(chain) => SpokeResult::Ok(chain),
         Err(KnowledgeError::NotFound(_)) => SpokeResult::Ok(Vec::new()),
-        Err(error) => spoke_reject(
-            SpokeRejectCode::InternalError,
-            format!("the document chain could not be read: {error}"),
-            None,
-        ),
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => SpokeResult::Reject(reject),
+            None => spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the document chain could not be read: {error}"),
+                None,
+            ),
+        },
     }
 }
 
@@ -475,14 +498,17 @@ async fn names_the_commit(
                 && entries[0].commit.0 == step.commit,
         ),
         Err(KnowledgeError::NotFound(_)) => SpokeResult::Ok(false),
-        Err(error) => spoke_reject(
-            SpokeRejectCode::InternalError,
-            format!(
-                "version {}'s commit could not be confirmed against the chain: {error}",
-                step.version
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => SpokeResult::Reject(reject),
+            None => spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!(
+                    "version {}'s commit could not be confirmed against the chain: {error}",
+                    step.version
+                ),
+                None,
             ),
-            None,
-        ),
+        },
     }
 }
 
@@ -493,6 +519,7 @@ async fn names_the_commit(
 /// re-plans against the chain as it now stands.
 async fn step_rows(
     store: &dyn DocumentStore,
+    services: &HostServices,
     document: &DocumentRef,
     step: &Step,
 ) -> SpokeResult<Option<ProjectionRows>> {
@@ -504,16 +531,19 @@ async fn step_rows(
         .await
     {
         Ok(bytes) => bytes,
-        Err(error) => {
-            return spoke_reject(
-                SpokeRejectCode::InternalError,
-                format!(
-                    "version {}'s bytes could not be read: {error}",
-                    step.version
-                ),
-                None,
-            );
-        }
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => return SpokeResult::Reject(reject),
+            None => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!(
+                        "version {}'s bytes could not be read: {error}",
+                        step.version
+                    ),
+                    None,
+                );
+            }
+        },
     };
     let agrees = match names_the_commit(store, document, step).await {
         SpokeResult::Ok(agrees) => agrees,
@@ -522,18 +552,23 @@ async fn step_rows(
     if !agrees {
         return SpokeResult::Ok(None);
     }
-    let compilation = match CanonicalCompiler.compile(&bytes) {
-        Ok(compilation) => compilation,
-        Err(error) => {
-            return spoke_reject(
-                SpokeRejectCode::InternalError,
-                format!(
-                    "version {}'s bytes could not be compiled: {error}",
-                    step.version
-                ),
-                None,
-            );
-        }
+    // The compiler is pure work over bytes this call already owns: it runs on the host's worker,
+    // like every other finite job, and a worker that did not finish keeps its typed refusal.
+    let (compilation, bytes) = match super::compile_on_host(services, bytes).await {
+        Ok(compiled) => compiled,
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => return SpokeResult::Reject(reject),
+            None => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!(
+                        "version {}'s bytes could not be compiled: {error}",
+                        step.version
+                    ),
+                    None,
+                )
+            }
+        },
     };
     SpokeResult::Ok(Some(rows(document, step, &bytes, &compilation)))
 }
@@ -547,6 +582,7 @@ async fn step_rows(
 async fn reindex_rows(
     pool: &SqlitePool,
     store: &dyn DocumentStore,
+    services: &HostServices,
     document: &DocumentRef,
     version: u64,
     commit: &str,
@@ -563,13 +599,16 @@ async fn reindex_rows(
         .await
     {
         Ok(bytes) => bytes,
-        Err(error) => {
-            return spoke_reject(
-                SpokeRejectCode::InternalError,
-                format!("version {version}'s bytes could not be read: {error}"),
-                None,
-            );
-        }
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => return SpokeResult::Reject(reject),
+            None => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!("version {version}'s bytes could not be read: {error}"),
+                    None,
+                );
+            }
+        },
     };
     let agrees = match names_the_commit(store, document, &step).await {
         SpokeResult::Ok(agrees) => agrees,
@@ -578,15 +617,18 @@ async fn reindex_rows(
     if !agrees {
         return SpokeResult::Ok(None);
     }
-    let compiled = match CanonicalCompiler.compile(&bytes) {
-        Ok(compilation) => compilation,
-        Err(error) => {
-            return spoke_reject(
-                SpokeRejectCode::InternalError,
-                format!("version {version}'s bytes could not be compiled: {error}"),
-                None,
-            );
-        }
+    let (compiled, bytes) = match super::compile_on_host(services, bytes).await {
+        Ok(compiled) => compiled,
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => return SpokeResult::Reject(reject),
+            None => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!("version {version}'s bytes could not be compiled: {error}"),
+                    None,
+                )
+            }
+        },
     };
     // Readiness is coverage of the sections the stored step wrote, and the content rows the cursor
     // names are carried through untouched: only the two index tables are rewritten.
@@ -900,7 +942,7 @@ mod tests {
 
         publish(&store, &document, 1, 1).await;
         let outcome = expect_ok(
-            catch_up(
+            catch_up_bare(
                 pool_on(&temp.path().join("lag.sqlite3")).await.as_ref(),
                 store.as_ref(),
                 &document,
@@ -918,7 +960,7 @@ mod tests {
         publish(&store, &document, 2, 3).await;
         let lag_pool = pool_on(&temp.path().join("lag.sqlite3")).await;
         let outcome = expect_ok(
-            catch_up(&lag_pool, store.as_ref(), &document).await,
+            catch_up_bare(&lag_pool, store.as_ref(), &document).await,
             "catch-up",
         );
         assert_eq!(
@@ -936,7 +978,10 @@ mod tests {
 
         // A replay from root, into a database the walk has never touched, over the same commits.
         let fresh = pool_on(&temp.path().join("replay.sqlite3")).await;
-        let outcome = expect_ok(catch_up(&fresh, store.as_ref(), &document).await, "replay");
+        let outcome = expect_ok(
+            catch_up_bare(&fresh, store.as_ref(), &document).await,
+            "replay",
+        );
         assert_eq!(
             outcome,
             CatchUpOutcome::Applied {
@@ -966,7 +1011,7 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 1).await;
         expect_ok(
-            catch_up(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&pool, store.as_ref(), &document).await,
             "project v1",
         );
 
@@ -1014,7 +1059,10 @@ mod tests {
         }
         let before = expect_ok(read_document(&pool, &document).await, "before").expect("projected");
 
-        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "reindex");
+        let outcome = expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "reindex",
+        );
         assert_eq!(outcome, CatchUpOutcome::Reindexed);
         let after = expect_ok(read_document(&pool, &document).await, "after").expect("projected");
 
@@ -1088,7 +1136,7 @@ mod tests {
             resolved: BTreeMap::from([(2, id("b2"))]),
         };
 
-        let rejected = expect_rejected(catch_up(&pool, &scripted, &document).await, "moved");
+        let rejected = expect_rejected(catch_up_bare(&pool, &scripted, &document).await, "moved");
         assert_eq!(rejected.code, SpokeRejectCode::InternalError,);
         assert!(
             rejected.message.starts_with("provider failed:"),
@@ -1107,7 +1155,7 @@ mod tests {
 
         // The agreeing history applies: the pairing check must not over-refuse.
         scripted.resolved.insert(2, commits[1].clone());
-        let outcome = expect_ok(catch_up(&pool, &scripted, &document).await, "agreeing");
+        let outcome = expect_ok(catch_up_bare(&pool, &scripted, &document).await, "agreeing");
         assert_eq!(
             outcome,
             CatchUpOutcome::Applied {
@@ -1128,7 +1176,7 @@ mod tests {
         let winner = pool_on(&shared).await;
         let loser = pool_on(&shared).await;
         expect_ok(
-            catch_up(&winner, store.as_ref(), &document).await,
+            catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
         );
         publish(&store, &document, 2, 3).await;
@@ -1139,7 +1187,7 @@ mod tests {
         let (resume, resume_rx) = tokio::sync::mpsc::unbounded_channel();
         step_seam::install(&loser, (to_test, resume_rx));
 
-        let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
+        let (walked, _) = tokio::join!(catch_up_bare(&loser, store.as_ref(), &document), async {
             next_seam(&mut at_seam).await;
             let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
                 .expect("a cursor")
@@ -1169,7 +1217,7 @@ mod tests {
         let winner = pool_on(&shared).await;
         let loser = pool_on(&shared).await;
         expect_ok(
-            catch_up(&winner, store.as_ref(), &document).await,
+            catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
         );
         publish(&store, &document, 2, 3).await;
@@ -1179,27 +1227,29 @@ mod tests {
         let (resume_two, resume_two_rx) = tokio::sync::mpsc::unbounded_channel();
         step_seam::install(&loser, (to_test.clone(), resume_one_rx));
 
-        let (walked, settled) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
-            // First loss: the winner lands v2 while the driver holds v1's cursor.
-            next_seam(&mut at_seam).await;
-            let fence1 = expect_ok(read_cursor(&winner, &document).await, "the cursor")
-                .expect("a cursor")
-                .fence();
-            apply_version(store.as_ref(), &winner, &document, 2, Some(&fence1)).await;
-            step_seam::install(&loser, (to_test, resume_two_rx));
-            resume_one.send("resume").expect("the driver is waiting");
+        let (walked, settled) =
+            tokio::join!(catch_up_bare(&loser, store.as_ref(), &document), async {
+                // First loss: the winner lands v2 while the driver holds v1's cursor.
+                next_seam(&mut at_seam).await;
+                let fence1 = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                    .expect("a cursor")
+                    .fence();
+                apply_version(store.as_ref(), &winner, &document, 2, Some(&fence1)).await;
+                step_seam::install(&loser, (to_test, resume_two_rx));
+                resume_one.send("resume").expect("the driver is waiting");
 
-            // Second loss: the winner lands v3 while the driver replans against v2.
-            next_seam(&mut at_seam).await;
-            let fence2 = expect_ok(read_cursor(&winner, &document).await, "the cursor")
-                .expect("a cursor")
-                .fence();
-            apply_version(store.as_ref(), &winner, &document, 3, Some(&fence2)).await;
-            let settled = expect_ok(read_document(&winner, &document).await, "the winner's rows")
-                .expect("projected");
-            resume_two.send("resume").expect("the driver is waiting");
-            settled
-        },);
+                // Second loss: the winner lands v3 while the driver replans against v2.
+                next_seam(&mut at_seam).await;
+                let fence2 = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                    .expect("a cursor")
+                    .fence();
+                apply_version(store.as_ref(), &winner, &document, 3, Some(&fence2)).await;
+                let settled =
+                    expect_ok(read_document(&winner, &document).await, "the winner's rows")
+                        .expect("projected");
+                resume_two.send("resume").expect("the driver is waiting");
+                settled
+            },);
         let rejected = expect_rejected(walked, "the second loss");
         assert_eq!(rejected.code, SpokeRejectCode::InternalError);
         assert!(
@@ -1389,7 +1439,7 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 2).await;
         expect_ok(
-            catch_up(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&pool, store.as_ref(), &document).await,
             "project v2",
         );
 
@@ -1407,7 +1457,10 @@ mod tests {
         .expect("the cursor rewritten");
         let before = expect_ok(read_document(&pool, &document).await, "before").expect("projected");
 
-        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "refused");
+        let outcome = expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "refused",
+        );
         let after = expect_ok(read_document(&pool, &document).await, "after").expect("projected");
         assert_eq!(
             outcome,
@@ -1470,7 +1523,7 @@ mod tests {
             resolved: BTreeMap::from([(2, commits[1].clone()), (3, commits[2].clone())]),
         };
         expect_rejected(
-            catch_up(&pool, &scripted, &document).await,
+            catch_up_bare(&pool, &scripted, &document).await,
             "the refused second step",
         );
 
@@ -1512,7 +1565,10 @@ mod tests {
         .await
         .expect("the failing obligation write");
 
-        expect_rejected(catch_up(&pool, store.as_ref(), &document).await, "the walk");
+        expect_rejected(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "the walk",
+        );
 
         assert!(
             expect_ok(read_cursor(&pool, &document).await, "the cursor read").is_none(),
@@ -1528,7 +1584,10 @@ mod tests {
             .execute(pool.as_ref())
             .await
             .expect("the obligation writes again");
-        expect_ok(catch_up(&pool, store.as_ref(), &document).await, "the walk");
+        expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "the walk",
+        );
         assert_eq!(
             expect_ok(read_cursor(&pool, &document).await, "the cursor read")
                 .map(|cursor| cursor.version),
@@ -1613,31 +1672,33 @@ mod tests {
             // `release` parks the walk at its seam; dropping it lets the pass go on. It is owned by
             // this scope, so the walk is never left parked by a handler that has already finished.
             let mut release = arm(&loser, &to_test);
-            let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
-                // Pass 1: the loser has read the old-compiler cursor and is about to rebuild.
-                // Arm the next pass and let it go, so the walk parks again only after the
-                // rebuild committed.
-                next_seam(&mut at_seam).await;
-                release = arm(&loser, &to_test);
-                // Pass 2: the rebuild is on the cursor now. The competitor rebuilds the
-                // document back onto the old compiler through the fence the loser just wrote,
-                // then releases the walk to the refusal the no-progress state earns.
-                next_seam(&mut at_seam).await;
-                let fence = expect_ok(read_cursor(&winner, &document).await, "the winner's cursor")
-                    .expect("a cursor")
-                    .fence();
-                assert_eq!(fence.compiler, VERSION, "the loser's rebuild landed first");
-                apply_at_compiler(
-                    store.as_ref(),
-                    &winner,
-                    &document,
-                    1,
-                    OLD_COMPILER,
-                    Some(&fence),
-                )
-                .await;
-                release = tokio::sync::mpsc::unbounded_channel().0;
-            });
+            let (walked, _) =
+                tokio::join!(catch_up_bare(&loser, store.as_ref(), &document), async {
+                    // Pass 1: the loser has read the old-compiler cursor and is about to rebuild.
+                    // Arm the next pass and let it go, so the walk parks again only after the
+                    // rebuild committed.
+                    next_seam(&mut at_seam).await;
+                    release = arm(&loser, &to_test);
+                    // Pass 2: the rebuild is on the cursor now. The competitor rebuilds the
+                    // document back onto the old compiler through the fence the loser just wrote,
+                    // then releases the walk to the refusal the no-progress state earns.
+                    next_seam(&mut at_seam).await;
+                    let fence =
+                        expect_ok(read_cursor(&winner, &document).await, "the winner's cursor")
+                            .expect("a cursor")
+                            .fence();
+                    assert_eq!(fence.compiler, VERSION, "the loser's rebuild landed first");
+                    apply_at_compiler(
+                        store.as_ref(),
+                        &winner,
+                        &document,
+                        1,
+                        OLD_COMPILER,
+                        Some(&fence),
+                    )
+                    .await;
+                    release = tokio::sync::mpsc::unbounded_channel().0;
+                });
             walked
         };
 
@@ -1683,29 +1744,31 @@ mod tests {
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
         let walked = {
             let mut release = arm(&loser, &to_test);
-            let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
-                // Pass 1: park the walk on the cursor its rebuild wrote.
-                next_seam(&mut at_seam).await;
-                release = arm(&loser, &to_test);
-                // Pass 2: the competitor moves the cursor — an older build publishes v2 and
-                // rebuilds it onto the old compiler through the fence the loser wrote — then
-                // releases the walk to rebuild the moved cursor and walk to the head unseamed.
-                next_seam(&mut at_seam).await;
-                let fence = expect_ok(read_cursor(&winner, &document).await, "the winner's cursor")
-                    .expect("a cursor")
-                    .fence();
-                assert_eq!(fence.compiler, VERSION, "the rebuild landed first");
-                apply_at_compiler(
-                    store.as_ref(),
-                    &winner,
-                    &document,
-                    2,
-                    OLD_COMPILER,
-                    Some(&fence),
-                )
-                .await;
-                release = tokio::sync::mpsc::unbounded_channel().0;
-            });
+            let (walked, _) =
+                tokio::join!(catch_up_bare(&loser, store.as_ref(), &document), async {
+                    // Pass 1: park the walk on the cursor its rebuild wrote.
+                    next_seam(&mut at_seam).await;
+                    release = arm(&loser, &to_test);
+                    // Pass 2: the competitor moves the cursor — an older build publishes v2 and
+                    // rebuilds it onto the old compiler through the fence the loser wrote — then
+                    // releases the walk to rebuild the moved cursor and walk to the head unseamed.
+                    next_seam(&mut at_seam).await;
+                    let fence =
+                        expect_ok(read_cursor(&winner, &document).await, "the winner's cursor")
+                            .expect("a cursor")
+                            .fence();
+                    assert_eq!(fence.compiler, VERSION, "the rebuild landed first");
+                    apply_at_compiler(
+                        store.as_ref(),
+                        &winner,
+                        &document,
+                        2,
+                        OLD_COMPILER,
+                        Some(&fence),
+                    )
+                    .await;
+                    release = tokio::sync::mpsc::unbounded_channel().0;
+                });
             walked
         };
 
@@ -1736,7 +1799,7 @@ mod tests {
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
         let mut release = arm(&loser, &to_test);
-        let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
+        let (walked, _) = tokio::join!(catch_up_bare(&loser, store.as_ref(), &document), async {
             // One round per pass: a rebuild onto the old compiler at a version the pass had not
             // read, so the pass's decision read differs from its snapshot and reclassifies.
             // Alternating versions keeps every decision read fresh.
@@ -1797,13 +1860,13 @@ mod tests {
         let winner = pool_on(&shared).await;
         let loser = pool_on(&shared).await;
         expect_ok(
-            catch_up(&winner, store.as_ref(), &document).await,
+            catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
         );
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
         let release = arm(&loser, &to_test);
-        let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
+        let (walked, _) = tokio::join!(catch_up_bare(&loser, store.as_ref(), &document), async {
             // Pass 1: the walk reads a current cursor; the competitor un-readies it inside the
             // window, so the decision read differs in `index_ready` alone.
             next_seam(&mut at_seam).await;
@@ -1854,48 +1917,49 @@ mod tests {
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
         let mut release = arm(&loser, &to_test);
         let walked = {
-            let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
-                // Pass 1: this call rebuilds v1 onto the active compiler.
-                next_seam(&mut at_seam).await;
-                release = arm(&loser, &to_test);
+            let (walked, _) =
+                tokio::join!(catch_up_bare(&loser, store.as_ref(), &document), async {
+                    // Pass 1: this call rebuilds v1 onto the active compiler.
+                    next_seam(&mut at_seam).await;
+                    release = arm(&loser, &to_test);
 
-                // Pass 2's decision window: the competitor puts v1 back onto the old compiler, and
-                // the walk's `Plan::None` decision read sees the move and reclassifies.
-                next_seam(&mut at_seam).await;
-                let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
-                    .expect("a cursor")
-                    .fence();
-                assert_eq!(fence.compiler, VERSION, "the rebuild landed first");
-                apply_at_compiler(
-                    store.as_ref(),
-                    &winner,
-                    &document,
-                    1,
-                    OLD_COMPILER,
-                    Some(&fence),
-                )
-                .await;
-                release = arm(&loser, &to_test);
-
-                // Pass 3's mismatch decision window: the cursor reads v1 on the old compiler, and
-                // the competitor moves the document to v2 on the active compiler — publishing the
-                // version first, so the head the next pass classifies against carries it.
-                next_seam(&mut at_seam).await;
-                publish(&store, &document, 2, 2).await;
-                let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
-                    .expect("a cursor")
-                    .fence();
-                assert_eq!(
-                    fence.compiler, OLD_COMPILER,
-                    "the rebuild-back is what reads"
-                );
-                apply_at_compiler(store.as_ref(), &winner, &document, 2, VERSION, Some(&fence))
+                    // Pass 2's decision window: the competitor puts v1 back onto the old compiler, and
+                    // the walk's `Plan::None` decision read sees the move and reclassifies.
+                    next_seam(&mut at_seam).await;
+                    let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                        .expect("a cursor")
+                        .fence();
+                    assert_eq!(fence.compiler, VERSION, "the rebuild landed first");
+                    apply_at_compiler(
+                        store.as_ref(),
+                        &winner,
+                        &document,
+                        1,
+                        OLD_COMPILER,
+                        Some(&fence),
+                    )
                     .await;
-                // Released with no seam armed behind it: the walk classifies v2 as current and
-                // answers, unseamed. The release is the assignment — the sender it held drops
-                // here, and the scope cannot drop it for the walk before the join completes.
-                release = tokio::sync::mpsc::unbounded_channel().0;
-            });
+                    release = arm(&loser, &to_test);
+
+                    // Pass 3's mismatch decision window: the cursor reads v1 on the old compiler, and
+                    // the competitor moves the document to v2 on the active compiler — publishing the
+                    // version first, so the head the next pass classifies against carries it.
+                    next_seam(&mut at_seam).await;
+                    publish(&store, &document, 2, 2).await;
+                    let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                        .expect("a cursor")
+                        .fence();
+                    assert_eq!(
+                        fence.compiler, OLD_COMPILER,
+                        "the rebuild-back is what reads"
+                    );
+                    apply_at_compiler(store.as_ref(), &winner, &document, 2, VERSION, Some(&fence))
+                        .await;
+                    // Released with no seam armed behind it: the walk classifies v2 as current and
+                    // answers, unseamed. The release is the assignment — the sender it held drops
+                    // here, and the scope cannot drop it for the walk before the join completes.
+                    release = tokio::sync::mpsc::unbounded_channel().0;
+                });
             walked
         };
 
@@ -1930,20 +1994,21 @@ mod tests {
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
         let walked = {
             let mut release = arm(&loser, &to_test);
-            let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
-                // Pass 1: the rebuild's pass. Park the walk on the cursor it wrote.
-                next_seam(&mut at_seam).await;
-                release = arm(&loser, &to_test);
-                // Pass 2: the rebuild has landed; the winner takes v2 before the loser's step
-                // does, then releases the walk to lose that fence and re-plan.
-                next_seam(&mut at_seam).await;
-                let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
-                    .expect("a cursor")
-                    .fence();
-                assert_eq!(fence.compiler, VERSION, "the rebuild already landed");
-                apply_version(store.as_ref(), &winner, &document, 2, Some(&fence)).await;
-                release = tokio::sync::mpsc::unbounded_channel().0;
-            });
+            let (walked, _) =
+                tokio::join!(catch_up_bare(&loser, store.as_ref(), &document), async {
+                    // Pass 1: the rebuild's pass. Park the walk on the cursor it wrote.
+                    next_seam(&mut at_seam).await;
+                    release = arm(&loser, &to_test);
+                    // Pass 2: the rebuild has landed; the winner takes v2 before the loser's step
+                    // does, then releases the walk to lose that fence and re-plan.
+                    next_seam(&mut at_seam).await;
+                    let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                        .expect("a cursor")
+                        .fence();
+                    assert_eq!(fence.compiler, VERSION, "the rebuild already landed");
+                    apply_version(store.as_ref(), &winner, &document, 2, Some(&fence)).await;
+                    release = tokio::sync::mpsc::unbounded_channel().0;
+                });
             walked
         };
 
@@ -1975,7 +2040,7 @@ mod tests {
         // v1 is projected at the active compiler and the head is two versions on, so the loser's
         // first pass is a plain walk — the pass that will lose its fence.
         expect_ok(
-            catch_up(&winner, store.as_ref(), &document).await,
+            catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
         );
         publish(&store, &document, 2, 3).await;
@@ -1983,26 +2048,27 @@ mod tests {
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
         let walked = {
             let mut release = arm(&loser, &to_test);
-            let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
-                // Pass 1: the walk's step is about to lose its fence — the winner rebuilds v1
-                // onto the old compiler, so the loser's next pass sees a compiler mismatch, not
-                // a step. No seam is armed for the walk's later passes: it rebuilds on the next
-                // one and walks to the head on the one after.
-                next_seam(&mut at_seam).await;
-                let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
-                    .expect("a cursor")
-                    .fence();
-                apply_at_compiler(
-                    store.as_ref(),
-                    &winner,
-                    &document,
-                    1,
-                    OLD_COMPILER,
-                    Some(&fence),
-                )
-                .await;
-                release = tokio::sync::mpsc::unbounded_channel().0;
-            });
+            let (walked, _) =
+                tokio::join!(catch_up_bare(&loser, store.as_ref(), &document), async {
+                    // Pass 1: the walk's step is about to lose its fence — the winner rebuilds v1
+                    // onto the old compiler, so the loser's next pass sees a compiler mismatch, not
+                    // a step. No seam is armed for the walk's later passes: it rebuilds on the next
+                    // one and walks to the head on the one after.
+                    next_seam(&mut at_seam).await;
+                    let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                        .expect("a cursor")
+                        .fence();
+                    apply_at_compiler(
+                        store.as_ref(),
+                        &winner,
+                        &document,
+                        1,
+                        OLD_COMPILER,
+                        Some(&fence),
+                    )
+                    .await;
+                    release = tokio::sync::mpsc::unbounded_channel().0;
+                });
             walked
         };
 
@@ -2033,7 +2099,7 @@ mod tests {
             collection: COLLECTION.to_owned(),
             entry_id: "spec.b".to_owned(),
         };
-        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &other).await, "absent");
+        let outcome = expect_ok(catch_up_bare(&pool, store.as_ref(), &other).await, "absent");
         assert_eq!(outcome, CatchUpOutcome::Current);
         assert!(
             expect_ok(read_cursor(&pool, &other).await, "the cursor").is_none(),
@@ -2054,7 +2120,10 @@ mod tests {
         let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
-        expect_ok(catch_up(&pool, store.as_ref(), &document).await, "project");
+        expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "project",
+        );
         let before = expect_ok(read_document(&pool, &document).await, "before").expect("projected");
 
         const GUARDED: &[&str] = &[
@@ -2066,7 +2135,10 @@ mod tests {
             "projection_cursors",
         ];
         guard(&pool, GUARDED).await;
-        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "again");
+        let outcome = expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "again",
+        );
         unguard(&pool, GUARDED).await;
 
         assert_eq!(outcome, CatchUpOutcome::Current);
@@ -2190,8 +2262,14 @@ mod tests {
             publish(&store, document, 1, 1).await;
         }
         // One head projected to its head, one behind its head, one with no cursor at all.
-        expect_ok(catch_up(&pool, store.as_ref(), &current).await, "current");
-        expect_ok(catch_up(&pool, store.as_ref(), &lagging).await, "lag one");
+        expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &current).await,
+            "current",
+        );
+        expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &lagging).await,
+            "lag one",
+        );
         publish(&store, &lagging, 2, 2).await;
 
         let outcome = expect_ok(
@@ -2302,7 +2380,7 @@ mod tests {
         publish(&store, &good, 1, 1).await;
         publish(&store, &broken, 1, 2).await;
         expect_ok(
-            catch_up(&pool, &*store, &broken).await,
+            catch_up_bare(&pool, &*store, &broken).await,
             "project the future desync",
         );
 
@@ -2663,7 +2741,10 @@ mod tests {
         );
         log_writes(&pool).await;
 
-        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "catch up");
+        let outcome = expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "catch up",
+        );
         assert_eq!(
             outcome,
             CatchUpOutcome::Applied {
@@ -2729,7 +2810,10 @@ mod tests {
 
         // The walk's result equals a replay from root at the active version.
         let fresh = pool_on(&temp.path().join("replay.sqlite3")).await;
-        expect_ok(catch_up(&fresh, store.as_ref(), &document).await, "replay");
+        expect_ok(
+            catch_up_bare(&fresh, store.as_ref(), &document).await,
+            "replay",
+        );
         assert_eq!(
             stored,
             expect_ok(read_document(&fresh, &document).await, "the replay").expect("projected"),
@@ -2754,7 +2838,10 @@ mod tests {
         seed_older_compiler(&pool, store.as_ref(), &document, 1).await;
         log_writes(&pool).await;
 
-        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "rebuild");
+        let outcome = expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "rebuild",
+        );
         assert_eq!(outcome, CatchUpOutcome::Rebuilt, "no version advanced");
         let rebuilt =
             expect_ok(read_document(&pool, &document).await, "the rows").expect("projected");
@@ -2780,7 +2867,10 @@ mod tests {
         // A document already at the active version is never rebuilt: every write to the derived
         // rows and to the stamp aborts, and the invocation still answers current.
         guard(&pool, &["documents", "sections", "projection_meta"]).await;
-        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "current");
+        let outcome = expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "current",
+        );
         assert_eq!(
             outcome,
             CatchUpOutcome::Current,
@@ -2805,7 +2895,10 @@ mod tests {
         // The rebuild writes `sections` after it advances the fence, so aborting there is a failure
         // inside the rebuild's transaction — the crash window §6's second row names.
         guard(&pool, &["sections"]).await;
-        let rejected = expect_rejected(catch_up(&pool, store.as_ref(), &document).await, "aborted");
+        let rejected = expect_rejected(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "aborted",
+        );
         assert_eq!(
             rejected.code,
             SpokeRejectCode::InternalError,
@@ -2824,12 +2917,268 @@ mod tests {
             "the stamp did not move with the rolled-back transaction"
         );
 
-        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "retry");
+        let outcome = expect_ok(
+            catch_up_bare(&pool, store.as_ref(), &document).await,
+            "retry",
+        );
         assert_eq!(outcome, CatchUpOutcome::Rebuilt, "the next access rebuilds");
         assert_eq!(
             stamp_value(&pool).await.as_deref(),
             Some(VERSION),
             "the retried rebuild stamped the active version"
+        );
+    }
+}
+
+/// Q01-AC15: the catch-up walk's chain and history reads are Git jobs, so they run on the host's
+/// worker and never on the task that awaits the read.
+#[cfg(test)]
+mod offload_tests {
+    use super::*;
+    use mindcore_spi::knowledge::{StageRequest, StagedCandidate};
+    use tempfile::TempDir;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_catch_up_reads_its_chain_on_the_host_worker() {
+        let temp = TempDir::new().expect("temporary root");
+        let path = temp.path().join("knowledge.git");
+        let store = GitDocumentStore::init(&path).expect("a bare repository");
+        let document = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.a".to_owned(),
+        };
+        let bytes = b"---\ncanonical_path: docs/spec.a.md\nsummary: one\n---\n\n# spec.a\n\n## rule {#rule kind=policy}\n\nkeep one days.\n";
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let staged: StagedCandidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.a.md",
+                bytes,
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged candidate");
+        store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published version");
+
+        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+            .await
+            .expect("a migrated store")
+            .pool();
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let watched = store.with_host_services(services);
+        let awaiting = std::thread::current().id();
+        let outcome = match catch_up_bare(&pool, &watched, &document).await {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => panic!("the catch-up: {reject:?}"),
+        };
+        assert!(
+            matches!(outcome, CatchUpOutcome::Applied { .. }),
+            "the published head is walked: {outcome:?}"
+        );
+        let ran = ran_on.lock().expect("worker record");
+        assert!(!ran.is_empty(), "the chain read ran on the host's worker");
+        assert!(
+            ran.iter().all(|id| *id != awaiting),
+            "the chain was read off the awaiting task: {ran:?}"
+        );
+    }
+}
+
+/// Q01-AC39: the compiler runs as finite host work too — it is pure over bytes the walk already
+/// owns — and a worker that did not finish keeps its typed refusal through the walk.
+#[cfg(test)]
+mod compile_tests {
+    use super::*;
+    use mindcore_spi::knowledge::{StageRequest, StagedCandidate};
+    use tempfile::TempDir;
+
+    async fn published(
+        store: &GitDocumentStore,
+    ) -> (DocumentRef, StagedCandidate, tokio::task::JoinHandle<()>) {
+        let document = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.a".to_owned(),
+        };
+        let bytes = b"---\ncanonical_path: docs/spec.a.md\nsummary: one\n---\n\n# spec.a\n\n## rule {#rule kind=policy}\n\nkeep one days.\n";
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let staged: StagedCandidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.a.md",
+                bytes,
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged candidate");
+        store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published version");
+        (document, staged, tokio::spawn(async move { drop(attempt) }))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_catch_up_compiles_on_the_host_worker() {
+        let temp = TempDir::new().expect("temporary root");
+        let path = temp.path().join("knowledge.git");
+        let store = GitDocumentStore::init(&path).expect("a bare repository");
+        let (document, _staged, _attempt) = published(&store).await;
+        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+            .await
+            .expect("a migrated store")
+            .pool();
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let watched = store.with_host_services(services.clone());
+        let awaiting = std::thread::current().id();
+        let _ = crate::entry::compile_probe::take();
+        let outcome = match catch_up(&pool, &watched, &services, &document).await {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => panic!("the catch-up: {reject:?}"),
+        };
+        assert!(
+            matches!(outcome, CatchUpOutcome::Applied { .. }),
+            "the published head is walked: {outcome:?}"
+        );
+        let compiled_on = crate::entry::compile_probe::take();
+        assert!(!compiled_on.is_empty(), "the walk compiled the version");
+        assert!(
+            compiled_on.iter().all(|id| *id != awaiting),
+            "the compile ran off the awaiting task: {compiled_on:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compile_worker_failure_keeps_its_typed_refusal() {
+        let temp = TempDir::new().expect("temporary root");
+        let path = temp.path().join("knowledge.git");
+        let store = GitDocumentStore::init(&path).expect("a bare repository");
+        let (document, _staged, _attempt) = published(&store).await;
+        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+            .await
+            .expect("a migrated store")
+            .pool();
+        // The chain reads pass and the compile does not: the walk's own read count is what this
+        // composition fails after.
+        let services = crate::entry::host_fixture::fail_after(2);
+        let watched = store.with_host_services(services.clone());
+        let reject = match catch_up(&pool, &watched, &services, &document).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(outcome) => panic!("the walk must refuse: {outcome:?}"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the fixed details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+}
+
+/// Q01-AC18: a Git read whose blocking job did not finish keeps the host's own refusal — the exact
+/// message and the `blocking_join_failed`/`retryable` details — through the catch-up boundary.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use mindcore_spi::StageRequest;
+    use tempfile::TempDir;
+
+    /// Q01-AC21: the chain read succeeds and the *blob* job then fails; the blob's context must not
+    /// overwrite the host's own refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_blob_failure_keeps_the_hosts_refusal() {
+        let temp = TempDir::new().expect("temporary root");
+        let store = GitDocumentStore::init(temp.path().join("knowledge.git")).expect("a store");
+        let document = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.a".to_owned(),
+        };
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let bytes = b"---\ncanonical_path: docs/spec.a.md\nsummary: one\n---\n\n# spec.a\n\n## rule {#rule kind=policy}\n\nkeep one days.\n";
+        let staged = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.a.md",
+                bytes,
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged candidate");
+        store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published version");
+        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+            .await
+            .expect("a migrated store")
+            .pool();
+
+        // One job passes (the chain), the next (the blob) refuses.
+        let watched = store.with_host_services(crate::entry::host_fixture::fail_after(1));
+        let reject = match catch_up_bare(&pool, &watched, &document).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(outcome) => panic!("a failed blob cannot answer: {outcome:?}"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_failure_keeps_the_hosts_refusal() {
+        let temp = TempDir::new().expect("temporary root");
+        let store = GitDocumentStore::init(temp.path().join("knowledge.git"))
+            .expect("a store")
+            .with_host_services(crate::entry::host_fixture::failing());
+        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+            .await
+            .expect("a migrated store")
+            .pool();
+        let document = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.a".to_owned(),
+        };
+        let reject = match catch_up_bare(&pool, &store, &document).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(outcome) => panic!("a failed worker cannot answer: {outcome:?}"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
         );
     }
 }

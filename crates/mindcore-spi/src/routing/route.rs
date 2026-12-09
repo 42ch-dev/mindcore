@@ -37,7 +37,7 @@ use super::{
 use crate::frame::{assemble_session_releasing, FrameRequest, FrameSession, MindFrame};
 use crate::frame_binding::FrameItem;
 use crate::workflows::{before_deadline, deadline_after, task_prompt};
-use crate::{CognitiveTaskKind, DomainLens, MindCapabilities, SpiError};
+use crate::{CognitiveTaskKind, DomainLens, HostServices, MindCapabilities, SpiError};
 
 /// The serving identity of one router.
 ///
@@ -229,6 +229,7 @@ pub(crate) async fn route_session(
     request: &RouteRecallRequest<'_>,
     lens: Option<&dyn DomainLens>,
     router: &dyn ActiveRecallRouter,
+    services: &HostServices,
 ) -> Result<RoutedPack, SpiError> {
     let (frame, release) =
         assemble_session_releasing(session, &request.frame, request.now, None).await?;
@@ -241,7 +242,7 @@ pub(crate) async fn route_session(
             route_degrade: None,
         });
     }
-    let pack = routed(frame, request, lens, router).await?;
+    let pack = routed(frame, request, lens, router, services).await?;
     release.revalidate(session, &request.frame).await?;
     Ok(pack)
 }
@@ -252,6 +253,7 @@ async fn routed(
     request: &RouteRecallRequest<'_>,
     lens: Option<&dyn DomainLens>,
     router: &dyn ActiveRecallRouter,
+    services: &HostServices,
 ) -> Result<RoutedPack, SpiError> {
     let identity = router.identity().clone();
     let capabilities = router.capabilities();
@@ -336,7 +338,7 @@ async fn routed(
     if Instant::now() >= deadline {
         return Ok(dropped(frame, RouteDegrade::DeadlineExceeded));
     }
-    let output = before_deadline(deadline, router.route(prompt)).await;
+    let output = before_deadline(services, deadline, router.route(prompt)).await;
     if Instant::now() >= deadline {
         return Ok(dropped(frame, RouteDegrade::DeadlineExceeded));
     }

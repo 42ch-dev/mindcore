@@ -2153,7 +2153,7 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
             &fixture.pool,
             &fixture.store,
             &document(),
-            &expect_ok(retained(&fixture.store), "the retained records"),
+            &expect_ok(retained(&fixture.store).await, "the retained records"),
         )
         .await,
         "the source's projection",
@@ -2295,7 +2295,7 @@ async fn a_split_with_a_same_document_target_compiles_no_source() {
             &fixture.pool,
             &fixture.store,
             &document(),
-            &expect_ok(retained(&fixture.store), "the retained records"),
+            &expect_ok(retained(&fixture.store).await, "the retained records"),
         )
         .await,
         "the source's projection",
@@ -2389,7 +2389,7 @@ async fn a_split_keeps_every_successor_across_two_advances() {
             &fixture.pool,
             &fixture.store,
             &document(),
-            &expect_ok(retained(&fixture.store), "the retained records"),
+            &expect_ok(retained(&fixture.store).await, "the retained records"),
         )
         .await,
         "the source's projection",
@@ -2512,7 +2512,7 @@ async fn a_present_section_keeps_its_modified_finding_across_a_target_advance() 
     .await;
     let mut projection = Projection::default();
     projection.record(&fixture, &document(), 2).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     let first = expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
@@ -2591,7 +2591,7 @@ async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
     let target = moved_out(&fixture).await;
     let mut projection = Projection::default();
     projection.record(&fixture, &document(), 2).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's first projection",
@@ -2677,7 +2677,7 @@ async fn an_ensure_refusal_still_recomputes_the_source_before_it_is_answered() {
     let target = moved_out(&fixture).await;
     let mut projection = Projection::default();
     projection.record(&fixture, &document(), 2).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's first projection",
@@ -2774,7 +2774,7 @@ async fn an_ensure_refusal_still_recomputes_the_source_before_it_is_answered() {
 async fn a_compiler_only_rebuild_writes_no_index_row() {
     let fixture = fixture().await;
     moved_out(&fixture).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
@@ -2872,7 +2872,7 @@ async fn two_anchors_citing_one_old_version_both_classify() {
     }
     let mut projection = Projection::default();
     projection.record(&fixture, &document(), 2).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     let first = expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
@@ -2959,7 +2959,7 @@ async fn an_anchor_with_no_recorded_cited_shape_is_reported_not_compiled() {
     let target = moved_out(&fixture).await;
     let mut projection = Projection::default();
     projection.record(&fixture, &document(), 2).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
@@ -3128,7 +3128,7 @@ async fn the_successor_resolves_after_ref_removal_and_garbage_collection() {
             &fixture.pool,
             &fixture.store,
             &document(),
-            &expect_ok(retained(&fixture.store), "the retained records"),
+            &expect_ok(retained(&fixture.store).await, "the retained records"),
         )
         .await,
         "the source's projection",
@@ -3174,7 +3174,7 @@ async fn the_successor_resolves_after_ref_removal_and_garbage_collection() {
     assert!(pruned.status.success(), "git gc: {pruned:?}");
 
     // The index is still derived from the retained records, and the enumerated ref is the shape.
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     assert_eq!(records.len(), 1, "the record survived the surgery");
     let reference = records[0].reference();
     assert!(
@@ -3237,7 +3237,7 @@ async fn an_anchor_whose_section_the_version_lacks_is_reported() {
     }
     let mut projection = Projection::default();
     projection.record(&fixture, &document(), 2).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
@@ -3298,7 +3298,7 @@ async fn a_whole_document_anchor_without_a_cited_digest_is_reported() {
     .await;
     let mut projection = Projection::default();
     projection.record(&fixture, &document(), 2).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
@@ -3367,7 +3367,7 @@ async fn a_disappearing_target_restores_the_unpublished_field_set() {
             &fixture.pool,
             &fixture.store,
             &document(),
-            &expect_ok(retained(&fixture.store), "the retained records"),
+            &expect_ok(retained(&fixture.store).await, "the retained records"),
         )
         .await,
         "the source's projection",
@@ -3508,7 +3508,7 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
         projection.record(&fixture, &other(entry_id), 1).await;
         projection.record(&fixture, &other(entry_id), 2).await;
     }
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     for entry_id in ["spec.source", "spec.aaa", "spec.zzz"] {
         let source = other(entry_id);
         expect_ok(
@@ -3529,8 +3529,13 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
     // refresh below is called with **no** caller-supplied advance at all: the row is the only
     // thing that can tell it what it owes.
     expect_ok(
-        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
-            .await,
+        mindcore_spoke::entry::catchup::catch_up(
+            &fixture.pool,
+            fixture.store.as_ref(),
+            fixture.store.services(),
+            &target,
+        )
+        .await,
         "the target's walk",
     );
 
@@ -3630,7 +3635,7 @@ async fn a_section_missing_from_a_partial_shape_is_recoverable_not_invalid() {
     let target = moved_out(&fixture).await;
     let mut projection = Projection::default();
     projection.record(&fixture, &document(), 2).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     // `alpha` is anchored at v1 and classified, so only `alpha`'s fingerprint is stored for v1.
     expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
@@ -3653,8 +3658,13 @@ async fn a_section_missing_from_a_partial_shape_is_recoverable_not_invalid() {
     .await;
     projection.record(&fixture, &target, 1).await;
     expect_ok(
-        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
-            .await,
+        mindcore_spoke::entry::catchup::catch_up(
+            &fixture.pool,
+            fixture.store.as_ref(),
+            fixture.store.services(),
+            &target,
+        )
+        .await,
         "the target's walk",
     );
 
@@ -3716,7 +3726,7 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
     let target = moved_out(&fixture).await;
     let mut projection = Projection::default();
     projection.record(&fixture, &document(), 2).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
@@ -3731,8 +3741,13 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
     projection.record(&fixture, &target, 1).await;
     // The target's walk to v1 records the obligation the pass below observes.
     expect_ok(
-        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
-            .await,
+        mindcore_spoke::entry::catchup::catch_up(
+            &fixture.pool,
+            fixture.store.as_ref(),
+            fixture.store.services(),
+            &target,
+        )
+        .await,
         "the target's first advance",
     );
 
@@ -3751,8 +3766,13 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
                    # Target\n\n## Beta {#beta kind=note}\n\nshared body, revised\n";
     publish_document(&fixture, &target, second).await;
     expect_ok(
-        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
-            .await,
+        mindcore_spoke::entry::catchup::catch_up(
+            &fixture.pool,
+            fixture.store.as_ref(),
+            fixture.store.services(),
+            &target,
+        )
+        .await,
         "the newer advance",
     );
     let owed = expect_ok(
@@ -3796,7 +3816,7 @@ async fn a_target_advance_deletes_and_rewrites_the_sources_evidence() {
             &fixture.pool,
             &fixture.store,
             &document(),
-            &expect_ok(retained(&fixture.store), "the retained records"),
+            &expect_ok(retained(&fixture.store).await, "the retained records"),
         )
         .await,
         "the source's projection",
@@ -3882,7 +3902,7 @@ async fn a_full_rebuild_reports_an_anchor_whose_version_lacks_its_section() {
             &fixture.pool,
             &fixture.store,
             &document(),
-            &expect_ok(retained(&fixture.store), "the retained records"),
+            &expect_ok(retained(&fixture.store).await, "the retained records"),
         )
         .await,
         "the full rebuild",
@@ -3929,7 +3949,7 @@ async fn a_full_rebuild_reports_an_anchor_whose_version_lacks_its_section() {
 async fn a_restored_head_keeps_the_shape_classifiable_across_recomputes() {
     let fixture = fixture().await;
     publish(&fixture, &bytes("shared body", "beta body")).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
     insert_entry(
         &fixture.pool,
         "ke_a",
@@ -4040,7 +4060,7 @@ async fn a_cited_version_off_the_chain_is_reported_and_the_rebuild_goes_on() {
         &entry_payload("ke_lost", &anchor(9, Some("alpha")), false),
     )
     .await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let records = expect_ok(retained(&fixture.store).await, "the retained records");
 
     let computed = expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,

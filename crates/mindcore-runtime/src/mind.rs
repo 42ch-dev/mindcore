@@ -29,8 +29,8 @@ use mindcore_base::knowledge::{
 };
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
-    AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, MindWorkflows,
-    SpiError, SpiMindWorkflows,
+    AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, HostServices,
+    MindWorkflows, SpiError, SpiMindWorkflows,
 };
 use mindcore_spoke::carrier::ViewLayer;
 use mindcore_spoke::{
@@ -87,6 +87,9 @@ pub struct Mind {
     adapter: MemoryAdapter,
     publisher: Option<Arc<JournalPublisher>>,
     providers: crate::MindProviders,
+    /// The store's timer and worker seams, or the value `with_host_services` installed. The sole
+    /// execution ownership this handle's calls and tools run on.
+    services: HostServices,
     frame: Option<Arc<FrameComposition>>,
     /// The session's scoped knowledge entry, handed in by the host. `None` on a handle composed
     /// without one, which answers the same fixed refusal as an unauthenticated `Mind`.
@@ -239,6 +242,7 @@ impl Mind {
                 publisher: None,
                 frame: None,
                 providers: crate::MindProviders::default(),
+                services: store.services().clone(),
                 scoped: None,
                 port: None,
                 ingest: None,
@@ -275,6 +279,14 @@ impl Mind {
         repos: &Arc<mindcore_spoke::entry::TenantRepos>,
         clock: Arc<dyn mindcore_spi::frame::FrameClock>,
     ) -> SpokeResult<Self> {
+        // One authority for the whole handle: the store it opened and the cache it serves must
+        // name the same composition, or the frame and the port would run on another host than the
+        // provider calls. A mismatch never builds a handle.
+        if let SpokeResult::Reject(reject) =
+            mindcore_spoke::ensure_same_composition(store.services(), repos.services())
+        {
+            return SpokeResult::Reject(reject);
+        }
         let composition = match FrameComposition::for_authenticated_principal_with_clock(
             principal.clone(),
             repos,
@@ -347,10 +359,39 @@ impl Mind {
     /// The providers `deliberate` reasons with: the host's own embedder, reasoner,
     /// settlement policy and lens. The handle never invents them; `deliberate`
     /// without a reasoner is refused with the workflow's own unavailability.
+    ///
+    /// Providers carry no execution seams: the handle keeps the ones its store
+    /// carried at [`Mind::open`] or [`Mind::with_host_services`] installed, so
+    /// attaching providers never changes the composition the host chose.
     #[must_use]
     pub fn with_providers(mut self, providers: crate::MindProviders) -> Self {
         self.providers = providers;
         self
+    }
+
+    /// Compose the host's timer and worker seams for this handle: the same value
+    /// every workflow call, its nested provider calls and its tools run on.
+    ///
+    /// A handle opened without an authenticated frame or knowledge port has no component that
+    /// outlives this value, so the override aligns it. An authenticated handle retains a frame and
+    /// a port over the cache it was opened from; realigning those from here is impossible, so the
+    /// override is refused rather than mixing two compositions inside one handle.
+    pub fn with_host_services(
+        mut self,
+        services: mindcore_spi::HostServices,
+    ) -> Result<Self, SpokeReject> {
+        if self.services.same_composition(&services) {
+            return Ok(self);
+        }
+        if self.frame.is_some() || self.port.is_some() {
+            return Err(SpokeReject {
+                code: SpokeRejectCode::InternalError,
+                message: "this handle cannot realign an authenticated composition".into(),
+                details: None,
+            });
+        }
+        self.services = services;
+        Ok(self)
     }
 
     /// One production run's extractor, reviewer and settlement policy. A run whose work is
@@ -555,13 +596,16 @@ impl Mind {
     }
 
     /// The workflow binding these facade calls compose: the handle's pool and carrier collection,
-    /// plus the host's publisher when one was set. No workflow state is cached on the handle.
+    /// plus the host's publisher and composition when one was set. No workflow state is cached on
+    /// the handle.
     fn workflow_binding(&self) -> MemoryWorkflowBinding {
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false).with_carrier_collection(
-            self.row.id.as_str(),
-            &self.row.knowledge.collection,
-            &self.row.carrier_entry_id,
-        );
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+            .with_carrier_collection(
+                self.row.id.as_str(),
+                &self.row.knowledge.collection,
+                &self.row.carrier_entry_id,
+            )
+            .with_host_services(self.services.clone());
         match &self.publisher {
             Some(publisher) => {
                 let publisher = Arc::clone(publisher);
@@ -647,7 +691,7 @@ impl Mind {
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
         let workflows = SpiMindWorkflows::new(self.workflow_binding());
-        let caps = self.providers.capabilities();
+        let caps = self.providers.capabilities(&self.services);
         match MindWorkflows::recall_context(
             &workflows,
             &principal(&self.caller),
@@ -680,7 +724,7 @@ impl Mind {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let workflows = SpiMindWorkflows::new(self.workflow_binding());
-        let caps = self.providers.capabilities();
+        let caps = self.providers.capabilities(&self.services);
         match workflows
             .absorb_with_body(
                 &principal(&self.caller),
@@ -1959,20 +2003,69 @@ impl Mind {
         let publish_targets = intent.targets.clone();
         let publish = {
             let publisher = Arc::clone(publisher);
-            tokio::task::spawn_blocking(move || {
-                let result = publisher(&publish_targets);
-                (result, transaction)
-            })
+            let services = self.services.clone();
+            let job_services = services.clone();
+            let release_services = services.clone();
+            mindcore_spi::off_caller_guarded(
+                &services,
+                transaction,
+                move |transaction| {
+                    // The host refused the publication before it took the staging transaction:
+                    // release it on the host's executor, never on this thread.
+                    mindcore_sqlite::Fence::new(transaction, release_services).abandon();
+                },
+                move |cancelled: mindcore_spi::Cancelled, transaction| {
+                    let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
+                    // The accepted job owns the staging transaction and its panic path: it releases
+                    // the transaction before the panic leaves, so `Fence::drop` stays the
+                    // rejected-submission path only. A retained receipt was already durable, so its
+                    // staging is released exactly as the old drop did.
+                    let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        publisher(&publish_targets)
+                    }));
+                    let result = match published {
+                        Ok(result) => result,
+                        Err(payload) => {
+                            let _ = fence.complete(false);
+                            std::panic::resume_unwind(payload);
+                        }
+                    };
+                    let completion =
+                        fence.complete(fresh && result.is_ok() && !cancelled.is_cancelled());
+                    (result, completion)
+                },
+            )
+            .await
         };
-        let (published, back) = match publish.await {
+        let (published, completion) = match publish {
             Ok(pair) => pair,
+            // The host never answered the publication. A submission it refused before running the
+            // job left the fence to `Fence::drop`, which handed its rollback to the host's executor;
+            // an accepted job that panicked rolled the transaction back on the worker before the
+            // seam answered. A fresh stage has nothing durable to protect, so the host seam's own
+            // refusal travels unchanged — code, fixed message and `blocking_join_failed`/retryable
+            // details included. A retained receipt was durable before this call, so the caller
+            // resolves that outcome instead; it keeps the same exact details as the cause.
             Err(error) => {
-                return recovery_fault(format!("the publication task failed to join: {error}"));
+                let message = format!("the publication task failed to join: {error}");
+                return match error {
+                    SpiError::Settlement(reject) if fresh => SpokeResult::Reject(reject),
+                    SpiError::Settlement(reject) => SpokeResult::Reject(SpokeReject {
+                        code: SpokeRejectCode::OutcomeUncertain,
+                        message,
+                        details: reject.details,
+                    }),
+                    _ => recovery_fault(message),
+                };
             }
         };
-        let transaction = back;
+        if let Err(error) = completion {
+            return uncertain(format!(
+                "publication of receipt {receipt_id} could not complete its staging transaction: \
+                 {error}"
+            ));
+        }
         if let Err(error) = published {
-            drop(transaction);
             return match error {
                 // A fresh stage has not committed, so the refusal travels as it is; a retained
                 // receipt already has, so the failure answers the uncertain outcome instead.
@@ -1983,16 +2076,6 @@ impl Mind {
                 )),
                 other => recovery_fault(format!("publication failed: {other}")),
             };
-        }
-
-        if fresh {
-            if let Err(error) = transaction.commit().await {
-                return uncertain(format!(
-                    "{operation} staging for receipt {receipt_id} committed an unknown outcome: {error}"
-                ));
-            }
-        } else {
-            drop(transaction);
         }
         let mut settlement = match self.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
@@ -2286,7 +2369,8 @@ impl Mind {
                 "not_retryable",
             );
         }
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false);
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+            .with_host_services(self.services.clone());
         let mut workflows = SpiMindWorkflows::new(binding);
         let authenticated = if let Some(frame) = &self.frame {
             workflows = workflows.with_frame_session(frame.clone());
@@ -2324,11 +2408,13 @@ impl Mind {
                 ))
             }
         };
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false).with_carrier_collection(
-            self.row.id.as_str(),
-            &self.row.knowledge.collection,
-            &self.row.carrier_entry_id,
-        );
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+            .with_carrier_collection(
+                self.row.id.as_str(),
+                &self.row.knowledge.collection,
+                &self.row.carrier_entry_id,
+            )
+            .with_host_services(self.services.clone());
         let workflows = SpiMindWorkflows::new(binding);
         let request = DeliberateRequest {
             space_id: self.row.id.as_str(),
@@ -2339,7 +2425,7 @@ impl Mind {
             evidence: deliberation.evidence,
             timeout: deliberation.timeout,
         };
-        let caps = self.providers.capabilities();
+        let caps = self.providers.capabilities(&self.services);
         let outcome = MindWorkflows::deliberate(
             &workflows,
             &principal(&self.caller),

@@ -79,8 +79,11 @@ pub use refs::{operation_id, operation_of, OperationId};
 pub use recovery::SettledRecord;
 pub use stage::AttemptState;
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use gix::hash::ObjectId;
@@ -413,6 +416,10 @@ fn read_ref(repo: &gix::Repository, name: &str) -> Result<Option<ObjectId>, Know
 /// after a restart. `publish_batch` answers the seam's capability name until the
 /// batch task takes it over; every other member is implemented, which is what the
 /// read and write-refusal groups of the S1 contract suite exercise.
+///
+/// A clone is one more handle to the same repository and the same counters: every cache already
+/// shares the store through an `Arc`, and a blocking job has to own its handle, not borrow one.
+#[derive(Clone)]
 pub struct GitDocumentStore {
     repo: Arc<Repo>,
     /// Reachability walks this store has run: diagnostic state a test reads, never a decision
@@ -423,6 +430,95 @@ pub struct GitDocumentStore {
     /// prove a path compiled nothing, never a decision input. Per handle for the same reason as the
     /// tally above. A lock is affordable here because a blob read is one object read, not a hot path.
     blob_reads: Arc<std::sync::Mutex<std::collections::BTreeMap<(String, String), usize>>>,
+    /// The execution seams this handle was composed with.
+    ///
+    /// The async [`DocumentStore`] methods this store implements — [`DocumentStore::stage`],
+    /// [`DocumentStore::publish`] and [`DocumentStore::publish_batch`] — run their body inline on
+    /// the calling thread today; this value does not offload them by itself. The async composition
+    /// that owns the handle runs the `*_sync` forms (`stage_attributed_sync`, `publish_sync`,
+    /// `publish_batch_typed_sync`) through these seams — `git_job`/`off_caller` for a plain Git
+    /// job, `fenced_job`/`off_caller_guarded` when a publication fence travels with it. Where that
+    /// work runs is the worker seam's answer: the default `HostServices::single_threaded()` worker
+    /// runs it inline on the awaiting caller, and only a host that injects a worker-backed
+    /// `Blocking` implementation moves it to another thread. A clone keeps the same value.
+    services: mindcore_spi::HostServices,
+    /// The host's drain registry, when this store was opened by a mutating host.
+    mutating_work: Option<Arc<dyn mindcore_spi::MutatingWorkRegistry>>,
+    /// This tenant's writer exclusion: no connection, no runtime, shared by every clone.
+    writer: Arc<WriterGate>,
+}
+
+/// The per-tenant writer exclusion one publication holds from its fence through SQL cleanup.
+///
+/// It is connection-free and runtime-free on purpose: the publication fence is a pooled
+/// transaction that must return its connection before cleanup starts, so a competitor cannot be
+/// kept out by the fence itself. The gate acquires it before the fence and holds it, through the
+/// intent's recovery path, until the release's last SQL statement, so a competing writer waits for
+/// the whole unwind. Every public async mutation takes it inside
+/// [`GitDocumentStore::excluded`] for that one job — those paths serialize per operation instead
+/// of across a publication — and the synchronous bodies belong to jobs that already hold it.
+pub struct WriterExclusion {
+    gate: Arc<WriterGate>,
+}
+
+impl Drop for WriterExclusion {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+/// One waiter for a tenant's writer exclusion.
+pub struct WriterWait {
+    gate: Arc<WriterGate>,
+}
+
+impl Future for WriterWait {
+    type Output = WriterExclusion;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.gate.state.lock().expect("the writer gate");
+        if state.held {
+            if !state
+                .waiters
+                .iter()
+                .any(|waker| waker.will_wake(cx.waker()))
+            {
+                state.waiters.push(cx.waker().clone());
+            }
+            return std::task::Poll::Pending;
+        }
+        state.held = true;
+        std::task::Poll::Ready(WriterExclusion {
+            gate: Arc::clone(&self.gate),
+        })
+    }
+}
+
+#[derive(Default)]
+struct WriterGate {
+    state: std::sync::Mutex<WriterGateState>,
+}
+
+#[derive(Default)]
+struct WriterGateState {
+    held: bool,
+    waiters: Vec<std::task::Waker>,
+}
+
+impl WriterGate {
+    fn acquire(self: &Arc<Self>) -> WriterWait {
+        WriterWait {
+            gate: Arc::clone(self),
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().expect("the writer gate");
+        state.held = false;
+        for waker in state.waiters.drain(..) {
+            waker.wake();
+        }
+    }
 }
 
 /// A document's head commit and the write attribution that commit carries.
@@ -434,6 +530,103 @@ pub struct HeadAttribution {
     pub head: DocumentHead,
     pub commit: String,
     pub attribution: Option<Attribution>,
+}
+
+/// One minted attempt whose ownership has not been transferred to an intent.
+///
+/// Dropping it hands the uninstalled credential's revocation to the host's executor without
+/// blocking or submitting to the `Blocking` queue; a confirmed installation disarms it. A caller
+/// that settles as soon as it returns uses [`Self::revoke`] instead, so the guards are released
+/// before the settlement rather than by a detached job it would wait on.
+pub struct PendingAttempt {
+    store: GitDocumentStore,
+    credential: Option<AttemptCredential>,
+    /// The tenant exclusion and drain registration the mint job held; they travel with the attempt
+    /// until it is installed or revoked, so no window leaves a mutating job unregistered.
+    ownership: Option<StoreOwnership>,
+}
+
+impl PendingAttempt {
+    /// The credential, while this guard still owns it.
+    pub fn credential(&self) -> &AttemptCredential {
+        self.credential
+            .as_ref()
+            .expect("the attempt is installed exactly once")
+    }
+
+    /// Confirmed installation: ownership moves to the intent's recovery path.
+    ///
+    /// The guards come back with the credential so the caller can keep them through the publication
+    /// it is about to make; dropping them here would release the exclusion before the fence.
+    #[must_use]
+    pub fn install(mut self) -> (AttemptCredential, StoreOwnership) {
+        let credential = self
+            .credential
+            .take()
+            .expect("the attempt is installed exactly once");
+        let ownership = self
+            .ownership
+            .take()
+            .expect("a live attempt holds its cleanup ownership");
+        (credential, ownership)
+    }
+
+    /// Revoke the uninstalled attempt here, before the guards go.
+    ///
+    /// This is the synchronous body for a caller that will settle immediately: unlike [`Drop`], it
+    /// holds the exclusion until the marker is rewritten and releases it before returning, so a
+    /// settlement that follows takes it without waiting on the host's executor. A blocking job
+    /// calls it; it is Git work, never the awaiting task's.
+    pub fn revoke(mut self) -> Result<(), KnowledgeError> {
+        let credential = self
+            .credential
+            .take()
+            .expect("the attempt is installed exactly once");
+        let ownership = self.ownership.take();
+        let answer = self.store.discard_sync(&credential);
+        // The guards outlive the revocation and go before the caller's next statement.
+        drop(ownership);
+        answer
+    }
+}
+
+impl Drop for PendingAttempt {
+    fn drop(&mut self) {
+        let Some(credential) = self.credential.take() else {
+            return;
+        };
+        let store = self.store.clone();
+        let ownership = self.ownership.take();
+        self.store
+            .services()
+            .completion()
+            .abandon(Box::new(move || {
+                // The guards outlive the revocation: a drain cannot empty, and a competing writer
+                // cannot enter, while this attempt's marker is still being revoked.
+                let _ownership = ownership;
+                let _ = store.discard_sync(&credential);
+            }));
+    }
+}
+
+/// The guards one mutating job holds from its first Git mutation to its last SQL statement.
+///
+/// The tenant's writer exclusion is the ordering primitive; the drain registration keeps the host
+/// from releasing its store lock while a mutating job is still running. Both travel into the
+/// surviving job, so a cancelled caller cannot drop them out from under it.
+#[allow(dead_code)] // a holder: its fields exist to stay alive, not to be read
+pub struct StoreOwnership {
+    pub registration: Option<mindcore_spi::WorkerRegistration>,
+    pub exclusion: WriterExclusion,
+}
+
+/// One attempt's typed state, without exposing the repository or its refs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptObservation {
+    /// The credential's opaque id, exactly as the store issued it.
+    pub attempt_id: String,
+    /// Whether the attempt is still live or was revoked.
+    pub state: AttemptState,
 }
 
 impl GitDocumentStore {
@@ -479,7 +672,10 @@ impl GitDocumentStore {
         let store = Self {
             repo: Arc::new(Repo::init(path)?),
             ancestry_queries: Arc::default(),
+            writer: Arc::default(),
             blob_reads: Arc::default(),
+            services: mindcore_spi::HostServices::single_threaded(),
+            mutating_work: None,
         };
         recovery::recover(store.repo())?;
         Ok(store)
@@ -498,8 +694,19 @@ impl GitDocumentStore {
         Ok(Self {
             repo: Arc::new(Repo::open(path)?),
             ancestry_queries: Arc::default(),
+            writer: Arc::default(),
             blob_reads: Arc::default(),
+            services: mindcore_spi::HostServices::single_threaded(),
+            mutating_work: None,
         })
+    }
+
+    /// The canonical repository root this store owns.
+    ///
+    /// A host uses this identity to scope its own bookkeeping (for example, a test-only drain or
+    /// park registry); it exposes no Git handle and cannot mutate the repository.
+    pub fn repository_path(&self) -> &Path {
+        self.repo.path()
     }
 
     /// The repository handle this store owns.
@@ -509,6 +716,209 @@ impl GitDocumentStore {
     /// methods on this type (QC1-03).
     pub(crate) fn repo(&self) -> &Repo {
         &self.repo
+    }
+
+    /// Compose the execution seams this handle runs its Git jobs through.
+    ///
+    /// It installs the value; it does not change where the async [`DocumentStore`] methods run.
+    /// The async composition that owns the handle is what submits the `*_sync` forms through these
+    /// seams (`git_job`/`off_caller`, or `fenced_job`/`off_caller_guarded` for a fenced
+    /// publication). Whether that leaves the awaiting caller is the worker seam's decision: the
+    /// default `HostServices::single_threaded()` worker runs inline on the caller, and only an
+    /// injected worker-backed `Blocking` runs it elsewhere.
+    #[must_use]
+    pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
+        self.services = services;
+        self
+    }
+
+    /// The worker seam this handle was composed with.
+    pub fn services(&self) -> &mindcore_spi::HostServices {
+        &self.services
+    }
+
+    /// Install the host's drain registry for detached mutating workers.
+    #[must_use]
+    pub fn with_mutating_work_registry(
+        mut self,
+        registry: Arc<dyn mindcore_spi::MutatingWorkRegistry>,
+    ) -> Self {
+        self.mutating_work = Some(registry);
+        self
+    }
+
+    /// The host's drain registry, when this store belongs to a mutating host.
+    pub fn mutating_work_registry(&self) -> Option<&Arc<dyn mindcore_spi::MutatingWorkRegistry>> {
+        self.mutating_work.as_ref()
+    }
+
+    /// Wait for this tenant's writer exclusion.
+    ///
+    /// The guard holds no connection and no runtime. The gate takes it **before** its pooled fence
+    /// and its worker keeps it until the release's last SQL statement, so a competing writer waits
+    /// for the whole unwind rather than for the rollback that frees the connection. The seam's
+    /// single-operation mutations take it through [`Self::excluded`] instead.
+    pub fn acquire_writer_exclusion(&self) -> WriterWait {
+        self.writer.acquire()
+    }
+
+    /// Run one synchronous store body on the host's worker.
+    ///
+    /// The seam's own answer is the body's; a worker that did not finish is the provider failure
+    /// that names it, never a silent inline retry on the awaiting thread.
+    async fn offloaded<U: Send + 'static>(
+        &self,
+        job: impl FnOnce(&GitDocumentStore) -> Result<U, KnowledgeError> + Send + 'static,
+    ) -> Result<U, KnowledgeError> {
+        let owned = self.clone();
+        match mindcore_spi::off_caller(self.services(), move || job(&owned)).await {
+            Ok(answer) => answer,
+            // A job that did not finish keeps its cause: the seam's message and its retry class
+            // travel to the consumer boundary instead of a flattened provider failure.
+            Err(mindcore_spi::SpiError::Settlement(reject)) => {
+                Err(KnowledgeError::HostBlockingFailed {
+                    message: reject.message,
+                    details: reject.details.unwrap_or_default(),
+                })
+            }
+            Err(error) => Err(KnowledgeError::ProviderFailed(error.to_string())),
+        }
+    }
+
+    /// Run one mutating store body on the host's worker with the tenant's writer exclusion held.
+    ///
+    /// This is the seam every public async mutation enters through: a mint, stage, publish or
+    /// discard is serialized against every other writer of the tenant for its own duration, so the
+    /// gate's ownership-carrying path — which calls the `_sync` bodies with the guards already in
+    /// hand — is the only one that can hold it longer than one job.
+    async fn excluded<U: Send + 'static>(
+        &self,
+        job: impl FnOnce(&GitDocumentStore) -> Result<U, KnowledgeError> + Send + 'static,
+    ) -> Result<U, KnowledgeError> {
+        let exclusion = self.acquire_writer_exclusion().await;
+        self.offloaded(move |store| {
+            let _exclusion = exclusion;
+            job(store)
+        })
+        .await
+    }
+
+    /// The synchronous body behind [`DocumentStore::begin_attempt`], for a blocking job.
+    pub fn begin_attempt_sync(&self) -> Result<AttemptCredential, KnowledgeError> {
+        stage::begin_attempt(&self.repo)
+    }
+
+    /// Every attempt this store has issued, with its live/revoked state.
+    pub fn attempt_states(&self) -> Result<Vec<AttemptObservation>, KnowledgeError> {
+        let prefix = format!("{}/attempts/", refs::ROOT);
+        let mut observations = Vec::new();
+        for (name, _) in self.repo.list_refs(&prefix)? {
+            let encoded = name.strip_prefix(&prefix).ok_or_else(|| {
+                KnowledgeError::ProviderFailed(format!("unexpected attempt ref {name}"))
+            })?;
+            let attempt_id = String::from_utf8(refs::dec(encoded)).map_err(|_| {
+                KnowledgeError::ProviderFailed(format!(
+                    "attempt ref {name} does not name a utf-8 id"
+                ))
+            })?;
+            let state = stage::state(&self.repo, &AttemptCredential(attempt_id.clone()))?
+                .ok_or_else(|| {
+                    KnowledgeError::ProviderFailed(format!("attempt ref {name} has no state"))
+                })?;
+            observations.push(AttemptObservation { attempt_id, state });
+        }
+        observations.sort_by(|left, right| left.attempt_id.cmp(&right.attempt_id));
+        Ok(observations)
+    }
+
+    /// Create an attempt on the host's worker and keep revocation ownership until installation.
+    ///
+    /// The returned [`PendingAttempt`] revokes the uninstalled credential nonblockingly when it is
+    /// dropped — a ready-but-unconsumed mint result or a cancellation during the install await.
+    /// Only a confirmed installation transfers ownership to the intent's recovery path.
+    pub async fn begin_attempt_owned(
+        &self,
+    ) -> Result<Result<PendingAttempt, KnowledgeError>, mindcore_spi::SpiError> {
+        // The mint is a mutating job: the tenant exclusion and the drain registration are taken
+        // first and travel into it, so a revocation this window needs is never unregistered and a
+        // competing writer cannot publish under an attempt that is still being minted or revoked.
+        // The seam's own mint takes the same exclusion through `excluded`, for its one job.
+        let exclusion = self.acquire_writer_exclusion().await;
+        let registration = self
+            .mutating_work_registry()
+            .map(|registry| registry.register());
+        let owned = self.clone();
+        mindcore_spi::off_caller_owned(self.services(), move |cancelled| {
+            let ownership = StoreOwnership {
+                registration,
+                exclusion,
+            };
+            match owned.begin_attempt_sync() {
+                Ok(credential) => {
+                    if cancelled.is_cancelled() {
+                        // The caller is gone: revoke here, with the guards still held, and answer
+                        // the worker's own handoff of nothing so no guard fires a second revocation.
+                        let _ownership = ownership;
+                        let _ = owned.discard_sync(&credential);
+                        Ok(PendingAttempt {
+                            store: owned,
+                            credential: None,
+                            ownership: None,
+                        })
+                    } else {
+                        Ok(PendingAttempt {
+                            store: owned,
+                            credential: Some(credential),
+                            ownership: Some(ownership),
+                        })
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        })
+        .await
+    }
+
+    /// The synchronous body behind [`DocumentStore::head`], for a blocking job.
+    pub fn head_sync(
+        &self,
+        document: &DocumentRef,
+    ) -> Result<Option<DocumentHead>, KnowledgeError> {
+        history::head(&self.repo, document)
+    }
+
+    /// The synchronous body behind [`DocumentStore::blob`], for a blocking job.
+    pub fn blob_sync(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
+        let bytes = history::blob(&self.repo, version)?;
+        *self
+            .blob_reads
+            .lock()
+            .expect("the blob tally")
+            .entry((
+                version.document.collection.clone(),
+                version.document.entry_id.clone(),
+            ))
+            .or_insert(0) += 1;
+        Ok(bytes)
+    }
+
+    /// The synchronous body behind [`DocumentStore::changes`], for a blocking job.
+    pub fn changes_sync(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+        history::changes(&self.repo, document)
+    }
+
+    /// The synchronous body behind [`DocumentStore::discard`], for a blocking job.
+    pub fn discard_sync(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+        stage::discard(&self.repo, attempt)
+    }
+
+    /// The synchronous body behind [`DocumentStore::publish`], for a blocking job.
+    pub fn publish_sync(
+        &self,
+        attempt: &AttemptCredential,
+        candidate: &StagedCandidate,
+    ) -> Result<DocumentVersion, KnowledgeError> {
+        publish::publish(&self.repo, attempt, candidate)
     }
 
     /// Stage with the host-attested attribution the candidate commit carries.
@@ -522,7 +932,37 @@ impl GitDocumentStore {
         request: StageRequest<'_>,
         attribution: &Attribution,
     ) -> Result<StagedCandidate, KnowledgeError> {
-        stage::stage(&self.repo, request, attribution).await
+        // The stage is finite Git work that owns every byte it writes, so it runs on the host's
+        // worker: an awaiting task never runs it inline. The `_sync` twin stays the body for gate
+        // and cleanup jobs that already own the worker, and never resubmits.
+        let document = request.document.clone();
+        let path = request.path.to_owned();
+        let bytes = request.bytes.to_vec();
+        let expected_base = request.expected_base;
+        let attempt = request.attempt.clone();
+        let attribution = attribution.clone();
+        self.excluded(move |store| {
+            store.stage_attributed_sync(
+                StageRequest {
+                    document: &document,
+                    path: &path,
+                    bytes: &bytes,
+                    expected_base,
+                    attempt: &attempt,
+                },
+                &attribution,
+            )
+        })
+        .await
+    }
+
+    /// [`Self::stage_attributed`]'s synchronous body: a blocking job calls this directly.
+    pub fn stage_attributed_sync(
+        &self,
+        request: StageRequest<'_>,
+        attribution: &Attribution,
+    ) -> Result<StagedCandidate, KnowledgeError> {
+        stage::stage(&self.repo, request, attribution)
     }
 
     /// Publish a decided batch under a shape-carrying operation id.
@@ -539,6 +979,33 @@ impl GitDocumentStore {
         lineage: Option<&LineageRecord>,
         require_atomic: bool,
     ) -> Result<BatchOutcome, KnowledgeError> {
+        // One compare-and-swap per target, all owned by the job: the async adapter never moves a
+        // head on the caller's thread. The `_sync` twin is the body for jobs that already own it.
+        let operation = operation.clone();
+        let attempt = attempt.clone();
+        let candidates = candidates.to_vec();
+        let lineage = lineage.cloned();
+        self.excluded(move |store| {
+            store.publish_batch_typed_sync(
+                &operation,
+                &attempt,
+                &candidates,
+                lineage.as_ref(),
+                require_atomic,
+            )
+        })
+        .await
+    }
+
+    /// [`Self::publish_batch_typed`]'s synchronous body: a blocking job calls this directly.
+    pub fn publish_batch_typed_sync(
+        &self,
+        operation: &OperationId,
+        attempt: &AttemptCredential,
+        candidates: &[StagedCandidate],
+        lineage: Option<&LineageRecord>,
+        require_atomic: bool,
+    ) -> Result<BatchOutcome, KnowledgeError> {
         batch::publish_batch_typed(
             &self.repo,
             operation,
@@ -547,7 +1014,6 @@ impl GitDocumentStore {
             lineage,
             require_atomic,
         )
-        .await
     }
 
     /// Settle every decided batch that has no settled record, in ascending ref order.
@@ -854,29 +1320,42 @@ impl DocumentStore for GitDocumentStore {
     }
 
     async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
-        stage::begin_attempt(&self.repo).await
+        self.excluded(|store| store.begin_attempt_sync()).await
     }
 
     async fn head(&self, document: &DocumentRef) -> Result<Option<DocumentHead>, KnowledgeError> {
-        history::head(&self.repo, document).await
+        let document = document.clone();
+        self.offloaded(move |store| store.head_sync(&document))
+            .await
     }
 
     async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
-        let bytes = history::blob(&self.repo, version).await?;
-        *self
-            .blob_reads
-            .lock()
-            .expect("the blob tally")
-            .entry((
-                version.document.collection.clone(),
-                version.document.entry_id.clone(),
-            ))
-            .or_insert(0) += 1;
-        Ok(bytes)
+        let version = version.clone();
+        self.offloaded(move |store| store.blob_sync(&version)).await
     }
 
     async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError> {
-        stage::stage(&self.repo, request, &Attribution::none()).await
+        // The public async write runs on the host's worker too: the request is copied into an
+        // owned job, because a blocking job cannot borrow the caller's stack.
+        let document = request.document.clone();
+        let path = request.path.to_owned();
+        let bytes = request.bytes.to_vec();
+        let expected_base = request.expected_base;
+        let attempt = request.attempt.clone();
+        self.excluded(move |store| {
+            stage::stage(
+                &store.repo,
+                StageRequest {
+                    document: &document,
+                    path: &path,
+                    bytes: &bytes,
+                    expected_base,
+                    attempt: &attempt,
+                },
+                &Attribution::none(),
+            )
+        })
+        .await
     }
 
     async fn publish(
@@ -884,7 +1363,10 @@ impl DocumentStore for GitDocumentStore {
         attempt: &AttemptCredential,
         candidate: &StagedCandidate,
     ) -> Result<DocumentVersion, KnowledgeError> {
-        publish::publish(&self.repo, attempt, candidate).await
+        let attempt = attempt.clone();
+        let candidate = candidate.clone();
+        self.excluded(move |store| store.publish_sync(&attempt, &candidate))
+            .await
     }
 
     async fn publish_batch(
@@ -899,31 +1381,45 @@ impl DocumentStore for GitDocumentStore {
         // "Strings are bare; only typed values are qualified"). `batch::publish_batch` converts it
         // after the attempt check; a qualified operation reaches the store through
         // `publish_batch_typed`.
-        batch::publish_batch(
-            &self.repo,
-            operation_id,
-            attempt,
-            candidates,
-            lineage,
-            require_atomic,
-        )
+        let operation_id = operation_id.to_owned();
+        let attempt = attempt.clone();
+        let candidates = candidates.to_vec();
+        let lineage = lineage.cloned();
+        self.excluded(move |store| {
+            batch::publish_batch(
+                &store.repo,
+                &operation_id,
+                &attempt,
+                &candidates,
+                lineage.as_ref(),
+                require_atomic,
+            )
+        })
         .await
     }
 
     async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
-        stage::discard(&self.repo, attempt).await
+        let attempt = attempt.clone();
+        self.excluded(move |store| store.discard_sync(&attempt))
+            .await
     }
 
     async fn lineage(&self, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError> {
-        lineage::read(&self.repo, operation_id).await
+        let operation_id = operation_id.to_owned();
+        self.offloaded(move |store| lineage::read(&store.repo, &operation_id))
+            .await
     }
 
     async fn write_lineage(&self, record: &LineageRecord) -> Result<(), KnowledgeError> {
-        lineage::write(&self.repo, record).await
+        let record = record.clone();
+        self.offloaded(move |store| lineage::write(&store.repo, &record))
+            .await
     }
 
     async fn changes(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
-        history::changes(&self.repo, document).await
+        let document = document.clone();
+        self.offloaded(move |store| store.changes_sync(&document))
+            .await
     }
 
     async fn log(
@@ -931,7 +1427,10 @@ impl DocumentStore for GitDocumentStore {
         from: &DocumentVersion,
         to: &DocumentVersion,
     ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
-        history::log(&self.repo, from, to).await
+        let from = from.clone();
+        let to = to.clone();
+        self.offloaded(move |store| history::log(&store.repo, &from, &to))
+            .await
     }
 
     async fn diff(
@@ -939,7 +1438,10 @@ impl DocumentStore for GitDocumentStore {
         from: &DocumentVersion,
         to: &DocumentVersion,
     ) -> Result<DocumentDiff, KnowledgeError> {
-        history::diff(&self.repo, from, to).await
+        let from = from.clone();
+        let to = to.clone();
+        self.offloaded(move |store| history::diff(&store.repo, &from, &to))
+            .await
     }
 }
 
@@ -2392,5 +2894,181 @@ mod tests {
             collection: "mind:contract".to_owned(),
             entry_id: entry_id.to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod host_offload_tests {
+    use super::*;
+    use std::any::Any;
+    use std::sync::Mutex;
+
+    use mindcore_spi::{
+        Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+    };
+
+    struct Pending;
+    impl Timer for Pending {
+        fn sleep(&self, _duration: std::time::Duration) -> DeadlineTimer {
+            DeadlineTimer::new(Box::pin(std::future::pending()))
+        }
+    }
+
+    /// One thread per job, and the thread each job ran on.
+    struct Recorded {
+        ran_on: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+    }
+    impl Blocking for Recorded {
+        fn call(
+            &self,
+            job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            let ran_on = Arc::clone(&self.ran_on);
+            let (send, recv) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                ran_on
+                    .lock()
+                    .expect("worker record")
+                    .push(std::thread::current().id());
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .map_err(BlockingJoin::new);
+                let _ = send.send(outcome);
+            });
+            BlockingOutcome::new(Box::pin(async move {
+                match recv.recv() {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(BlockingJoin::new(Box::new(()))),
+                }
+            }))
+        }
+    }
+
+    fn attribution() -> Attribution {
+        Attribution {
+            principal: "peer.acme".to_owned(),
+            session: "session-7".to_owned(),
+            request_id: "req-async".to_owned(),
+            digest: "0".repeat(64),
+            tool: "knowledge-port".to_owned(),
+            compiler: "canonical-knowledge/2".to_owned(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    /// Q01-AC45: the public async write adapters own their work and run it on the host's worker;
+    /// the `_sync` twins are the same bodies for a job that already owns the worker, so they submit
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_async_wrappers_offload_and_the_sync_twins_do_not() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let ran_on = Arc::new(Mutex::new(Vec::new()));
+        let services = HostServices::new(
+            Arc::new(Pending),
+            Arc::new(Recorded {
+                ran_on: Arc::clone(&ran_on),
+            }),
+        );
+        let store = GitDocumentStore::init(temp.path().join("knowledge.git"))
+            .expect("a bare repository")
+            .with_host_services(services);
+        let document = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.a".to_owned(),
+        };
+        let awaiting = std::thread::current().id();
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let staged = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/spec.a",
+                    bytes: b"# spec.a\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &attribution(),
+            )
+            .await
+            .expect("a staged candidate");
+        let submitted = ran_on.lock().expect("worker record").len();
+        assert!(
+            submitted >= 2,
+            "the attempt and the stage are host jobs: {submitted}"
+        );
+        assert!(
+            ran_on
+                .lock()
+                .expect("worker record")
+                .iter()
+                .all(|id| *id != awaiting),
+            "the async stage ran off the awaiting task"
+        );
+
+        // The sync twins are the same bodies, not a second submission.
+        let other = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.b".to_owned(),
+        };
+        let attempt = store.begin_attempt_sync().expect("a synchronous attempt");
+        let staged_other = store
+            .stage_attributed_sync(
+                StageRequest {
+                    document: &other,
+                    path: "docs/spec.b",
+                    bytes: b"# spec.b\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &attribution(),
+            )
+            .expect("a synchronous stage");
+        assert_eq!(
+            ran_on.lock().expect("worker record").len(),
+            submitted,
+            "the synchronous twins submit nothing"
+        );
+
+        let operation = operation_id("peer.acme", "req-async").expect("an operation id");
+        let published = store
+            .publish_batch_typed(&operation, &attempt, &[staged_other], None, false)
+            .await
+            .expect("the batch published");
+        assert!(
+            published.is_committed(),
+            "the async batch publish moved its head: {published:?}"
+        );
+        assert_eq!(
+            ran_on.lock().expect("worker record").len(),
+            submitted + 1,
+            "the async batch publish is one host job"
+        );
+        assert!(
+            !staged.commit.0.is_empty(),
+            "the async stage answered a commit"
+        );
+    }
+
+    /// The frozen seam's mint is a writer like any other: it takes the tenant exclusion for its
+    /// own job, so it cannot interleave with a publication that holds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_seam_mint_waits_for_the_tenant_exclusion() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let store =
+            GitDocumentStore::init(temp.path().join("knowledge.git")).expect("a bare repository");
+        let held = store.acquire_writer_exclusion().await;
+        let mut mint = std::pin::pin!(DocumentStore::begin_attempt(&store));
+        assert!(
+            Future::poll(mint.as_mut(), &mut Context::from_waker(Waker::noop())).is_pending(),
+            "the seam's mint entered beside a held publication"
+        );
+        drop(held);
+        let credential = mint.await.expect("the mint");
+        assert_eq!(
+            store.attempt_state(&credential.0).expect("the marker"),
+            Some(AttemptState::Live)
+        );
     }
 }

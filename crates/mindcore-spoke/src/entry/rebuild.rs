@@ -71,7 +71,7 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
             )
         }
     };
-    let retained = match evidence::retained(store) {
+    let retained = match evidence::retained(store).await {
         SpokeResult::Ok(retained) => retained,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };

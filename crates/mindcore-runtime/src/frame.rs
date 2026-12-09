@@ -479,10 +479,11 @@ impl MemoryAnchorKey {
 
 /// What one Memory anchor resolved to: the verification answer, or the storage fault that kept one
 /// from being answered.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum MemoryAnchorOutcome {
     Verified(bool),
-    StorageFault,
+    /// A storage fault; the host's own refusal rides along when the seam named one.
+    StorageFault(Option<SpokeReject>),
 }
 
 /// The per-admission Memory verification results the synchronous verifier reads. Filled by this
@@ -506,8 +507,8 @@ impl AdmittedMemoryVerifier {
         self.insert(key, MemoryAnchorOutcome::Verified(verified));
     }
 
-    fn record_fault(&self, key: MemoryAnchorKey) {
-        self.insert(key, MemoryAnchorOutcome::StorageFault);
+    fn record_fault(&self, key: MemoryAnchorKey, refusal: Option<SpokeReject>) {
+        self.insert(key, MemoryAnchorOutcome::StorageFault(refusal));
     }
 
     fn insert(&self, key: MemoryAnchorKey, outcome: MemoryAnchorOutcome) {
@@ -534,7 +535,10 @@ impl mindcore_spi::frame::MemoryAnchorVerifier for AdmittedMemoryVerifier {
             .unwrap_or_else(|poison| poison.into_inner());
         match resolved.get(&key) {
             Some(MemoryAnchorOutcome::Verified(verified)) => Ok(*verified),
-            Some(MemoryAnchorOutcome::StorageFault) => Err(frame_spi_error()),
+            Some(MemoryAnchorOutcome::StorageFault(refusal)) => match refusal {
+                Some(refusal) => Err(mindcore_spi::SpiError::Settlement(refusal.clone())),
+                None => Err(frame_spi_error()),
+            },
             // A key this admission never resolved is a miss: refuse, never default-allow.
             None => Ok(false),
         }
@@ -725,23 +729,28 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
     }
 
     async fn document_heads(&self) -> Result<Vec<(String, String)>, mindcore_spi::SpiError> {
-        let mut heads = Vec::new();
-        for head in self
-            .session
-            .documents
-            .heads(&self.decision.collection)
-            .map_err(|_| frame_spi_error())?
-        {
-            let current = self
-                .session
-                .documents
-                .head_attribution(&head.document)
-                .map_err(|_| frame_spi_error())?
-                .ok_or_else(frame_spi_error)?;
-            heads.push((head.document.entry_id, current.commit));
-        }
-        heads.sort();
-        Ok(heads)
+        // The head inventory and the attribution walk are one owned Git snapshot: they are finite
+        // work on the host's worker, so the task that awaits a frame never runs them itself. A
+        // worker that did not finish keeps its typed refusal instead of a storage sentence.
+        let documents = Arc::clone(&self.session.documents);
+        let services = documents.services().clone();
+        let collection = self.decision.collection.clone();
+        let heads = mindcore_spi::off_caller(&services, move || {
+            let mut heads = Vec::new();
+            for head in documents.heads(&collection)? {
+                let current = documents.head_attribution(&head.document)?.ok_or_else(|| {
+                    KnowledgeError::ProviderFailed(format!(
+                        "{}/{} names no head commit",
+                        head.document.collection, head.document.entry_id
+                    ))
+                })?;
+                heads.push((head.document.entry_id, current.commit));
+            }
+            heads.sort();
+            Ok::<_, KnowledgeError>(heads)
+        })
+        .await?;
+        heads.map_err(knowledge_refusal)
     }
 
     async fn read_rules(&self) -> Result<RuleSet, mindcore_spi::SpiError> {
@@ -938,20 +947,20 @@ impl AdmittedFrame<'_> {
                     .await
                 {
                     if storage_failure(&error) {
-                        return Err(frame_spi_error());
+                        return Err(storage_refusal(&error));
                     }
                     self.facts.record(&fact.entry_id, false);
                     continue;
                 }
                 match self.session.documents.blob(&version).await {
                     Ok(bytes) => whole_document_span_verifies(&bytes, &anchor),
-                    Err(error) if storage_failure(&error) => return Err(frame_spi_error()),
+                    Err(error) if storage_failure(&error) => return Err(storage_refusal(&error)),
                     Err(_) => false,
                 }
             } else {
                 match reader.hydrate(Some(&scope), &anchor.handle()).await {
                     Ok(_) => true,
-                    Err(error) if storage_failure(&error) => return Err(frame_spi_error()),
+                    Err(error) if storage_failure(&error) => return Err(storage_refusal(&error)),
                     Err(_) => false,
                 }
             };
@@ -992,6 +1001,9 @@ impl AdmittedFrame<'_> {
             let spoke_schemas::RetainedRecord::LiveRecord(record) = row else {
                 continue;
             };
+            // A storage fault on this record poisons every anchor of it; a host refusal keeps its
+            // own cause so the verifier answers what a caller can act on.
+            let mut fault: Option<Option<SpokeReject>> = None;
             let body = record.content.text.as_str();
             let revision = record.revision.get();
             // Every anchor this record resolved to: `Some(answer)`, or `None` for a storage
@@ -1041,14 +1053,20 @@ impl AdmittedFrame<'_> {
                         .admit(&scope, ReadTarget::Version(&version))
                         .await
                     {
-                        Err(error) if storage_failure(&error) => None,
+                        Err(error) if storage_failure(&error) => {
+                            fault = Some(error.host_blocking_refusal());
+                            None
+                        }
                         Err(_) => Some(false),
                         Ok(_) => match self.session.documents.blob(&version).await {
                             Ok(bytes) => Some(
                                 whole_document_span_verifies(&bytes, &carrier.0)
                                     && std::str::from_utf8(&bytes[handle.span.clone()]) == Ok(body),
                             ),
-                            Err(error) if storage_failure(&error) => None,
+                            Err(error) if storage_failure(&error) => {
+                                fault = Some(error.host_blocking_refusal());
+                                None
+                            }
                             Err(_) => Some(false),
                         },
                     }
@@ -1057,7 +1075,10 @@ impl AdmittedFrame<'_> {
                         Ok(hydrated) => {
                             Some(String::from_utf8(hydrated.bytes).as_deref() == Ok(body))
                         }
-                        Err(error) if storage_failure(&error) => None,
+                        Err(error) if storage_failure(&error) => {
+                            fault = Some(error.host_blocking_refusal());
+                            None
+                        }
                         Err(_) => Some(false),
                     }
                 };
@@ -1065,7 +1086,7 @@ impl AdmittedFrame<'_> {
             }
             if outcomes.iter().any(|(_, outcome)| outcome.is_none()) {
                 for (key, _) in outcomes {
-                    self.memory.record_fault(key);
+                    self.memory.record_fault(key, fault.clone().flatten());
                 }
             } else {
                 for (key, outcome) in outcomes {
@@ -1079,7 +1100,19 @@ impl AdmittedFrame<'_> {
 
 /// Whether a source-resolution error is a storage failure rather than a failed anchor: only a
 fn storage_failure(error: &KnowledgeError) -> bool {
-    matches!(error, KnowledgeError::ProviderFailed(_))
+    matches!(
+        error,
+        KnowledgeError::ProviderFailed(_) | KnowledgeError::HostBlockingFailed { .. }
+    )
+}
+
+/// The refusal a storage fault travels as: the host's own when the seam named it, the fixed storage
+/// sentence otherwise. A host that did not finish a job is not evidence about a source.
+fn storage_refusal(error: &KnowledgeError) -> mindcore_spi::SpiError {
+    match error.host_blocking_refusal() {
+        Some(reject) => mindcore_spi::SpiError::Settlement(reject),
+        None => frame_spi_error(),
+    }
 }
 
 /// A whole-document anchor names no section, so it proves the whole pinned artefact: the range
@@ -1173,12 +1206,254 @@ mod tests {
     };
     use mindcore_sqlite::TenantAuthorities;
 
+    fn ok<T>(answer: SpokeResult<T>) -> T {
+        match answer {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        }
+    }
+
     fn principal(tenant: &str) -> Principal {
         serde_json::from_value(serde_json::json!({
             "principal_id": "test",
             "extensions": { "mindcore": { "tenant": tenant } }
         }))
         .unwrap()
+    }
+
+    /// Q01-AC46: the serve assembly validates one composition even when no override builder runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_serve_assembly_refuses_two_host_compositions() {
+        use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, HostServices};
+
+        struct Pending;
+        impl mindcore_spi::Timer for Pending {
+            fn sleep(&self, _duration: std::time::Duration) -> mindcore_spi::DeadlineTimer {
+                mindcore_spi::DeadlineTimer::new(Box::pin(std::future::pending()))
+            }
+        }
+        struct Inline;
+        impl Blocking for Inline {
+            fn call(
+                &self,
+                job: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn std::any::Any + Send>> {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .map_err(BlockingJoin::new);
+                BlockingOutcome::new(Box::pin(std::future::ready(outcome)))
+            }
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(ok(TenantAuthorities::open(temp.path().join("root")).await));
+        let store = mindcore_sqlite::MindStore::open(&temp.path().join("host.db"))
+            .await
+            .unwrap();
+        let repos = Arc::new(
+            mindcore_spoke::entry::TenantRepos::new(Arc::clone(&authorities))
+                .with_host_services(HostServices::new(Arc::new(Pending), Arc::new(Inline))),
+        );
+        let refused = crate::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
+        match refused {
+            SpokeResult::Reject(refusal) => {
+                assert_eq!(refusal.code, SpokeRejectCode::InternalError);
+                assert_eq!(
+                    refusal.message,
+                    "the assembly cannot serve two host compositions"
+                );
+            }
+            SpokeResult::Ok(_) => panic!("a mixed serve assembly must never be built"),
+        }
+    }
+
+    /// Q01-AC39: the frame's head inventory and attribution walk are one owned job, so they run on
+    /// the host's worker and a worker that did not finish keeps its typed refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn document_heads_runs_its_git_snapshot_on_the_host_worker() {
+        use std::any::Any;
+        use std::sync::Mutex;
+
+        use mindcore_knowledge::store::GitDocumentStore;
+        use mindcore_spi::knowledge::DocumentStore;
+        use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, HostServices};
+
+        struct Pending;
+        impl mindcore_spi::Timer for Pending {
+            fn sleep(&self, _duration: std::time::Duration) -> mindcore_spi::DeadlineTimer {
+                mindcore_spi::DeadlineTimer::new(Box::pin(std::future::pending()))
+            }
+        }
+        struct Recorded {
+            ran_on: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+        }
+        impl Blocking for Recorded {
+            fn call(
+                &self,
+                job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                let ran_on = Arc::clone(&self.ran_on);
+                let (send, recv) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    ran_on.lock().unwrap().push(std::thread::current().id());
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        .map_err(BlockingJoin::new);
+                    let _ = send.send(outcome);
+                });
+                BlockingOutcome::new(Box::pin(async move {
+                    match recv.await {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(BlockingJoin::new(Box::new(()))),
+                    }
+                }))
+            }
+        }
+        struct Refusing;
+        impl Blocking for Refusing {
+            fn call(
+                &self,
+                _job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                BlockingOutcome::new(Box::pin(std::future::ready(Err(BlockingJoin::new(
+                    Box::new(()),
+                )))))
+            }
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            },
+        );
+        let db = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        let ran_on = Arc::new(Mutex::new(Vec::new()));
+        let services = HostServices::new(
+            Arc::new(Pending),
+            Arc::new(Recorded {
+                ran_on: Arc::clone(&ran_on),
+            }),
+        );
+        let repos = Arc::new(
+            mindcore_spoke::entry::TenantRepos::new(Arc::clone(&authorities))
+                .with_host_services(services),
+        );
+        let store: Arc<GitDocumentStore> = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        let document = DocumentRef {
+            collection: "c1".to_string(),
+            entry_id: "spec.a".to_string(),
+        };
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let staged = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.a.md",
+                bytes: b"# spec.a\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged candidate");
+        store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published version");
+        ran_on.lock().unwrap().clear();
+        let awaiting = std::thread::current().id();
+
+        let composition = FrameComposition {
+            principal: principal("acme"),
+            authority: Arc::clone(&db),
+            documents: Arc::clone(&store),
+            retrieval: mindcore_sqlite::retrieval::SqliteRetrieval::new(db.pool.clone()),
+            clock: Arc::new(mindcore_spi::frame::SystemFrameClock),
+        };
+        let frame = admitted_for(&composition, "c1");
+        let heads = mindcore_spi::frame::FrameSnapshot::document_heads(&frame)
+            .await
+            .expect("the head snapshot");
+        assert_eq!(
+            heads,
+            vec![("spec.a".to_string(), staged.commit.0.clone())],
+            "the snapshot names the published head"
+        );
+        {
+            let ran = ran_on.lock().unwrap();
+            assert!(!ran.is_empty(), "the head scan ran as a host job");
+            assert!(
+                ran.iter().all(|id| *id != awaiting),
+                "the head scan ran off the awaiting task: {ran:?}"
+            );
+        }
+
+        // The same open store, composed with a worker that refuses: the snapshot is the only job
+        // here, so the refusal can only be the head scan's.
+        let refusing_store = Arc::new(
+            (*store)
+                .clone()
+                .with_host_services(HostServices::new(Arc::new(Pending), Arc::new(Refusing))),
+        );
+        let refusing_composition = FrameComposition {
+            principal: principal("acme"),
+            authority: Arc::clone(&db),
+            documents: Arc::clone(&refusing_store),
+            retrieval: mindcore_sqlite::retrieval::SqliteRetrieval::new(db.pool.clone()),
+            clock: Arc::new(mindcore_spi::frame::SystemFrameClock),
+        };
+        let frame = admitted_for(&refusing_composition, "c1");
+        let refused = mindcore_spi::frame::FrameSnapshot::document_heads(&frame).await;
+        let mindcore_spi::SpiError::Settlement(reject) = refused.expect_err("the worker refuses")
+        else {
+            panic!("a failed head scan is a settlement refusal");
+        };
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the fixed details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+
+    /// An admitted frame over one composition, with only the fields the head snapshot reads.
+    fn admitted_for<'a>(session: &'a FrameComposition, collection: &str) -> AdmittedFrame<'a> {
+        AdmittedFrame {
+            session,
+            decision: FrameAdmissionDecision {
+                collection: collection.to_string(),
+                admission: FrameAdmission::default(),
+                visible: VisibleSet::new(),
+                suppressed: Vec::new(),
+                suppressed_facts: Vec::new(),
+                unanchored_facts: Vec::new(),
+                fact_conflicts: Vec::new(),
+            },
+            content: mindcore_spi::frame::FrameContent {
+                collection: collection.to_string(),
+                grant_snapshot: String::new(),
+                knowledge_rev: 0,
+                projection: Vec::new(),
+                suppressed: Vec::new(),
+                conflicts: Vec::new(),
+                unanchored: Vec::new(),
+                read_set: Vec::new(),
+            },
+            mind: "m".to_string(),
+            facts: AdmittedFactVerifier::new(collection.to_string()),
+            memory: AdmittedMemoryVerifier::new(),
+        }
     }
 
     #[tokio::test]
@@ -1194,7 +1469,13 @@ mod tests {
         let store = mindcore_sqlite::MindStore::open(&temp.path().join("host.db"))
             .await
             .unwrap();
-        let serve = crate::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
+        let serve = ok(crate::MindcoreServe::new(
+            store,
+            authorities,
+            repos,
+            false,
+            |_| Ok(()),
+        ));
         let composition = match serve
             .frame_composition_for_authenticated_principal(principal("acme"))
             .await
@@ -1973,14 +2254,19 @@ mod tests {
         ));
     }
 
-    /// A source-resolution error is a storage failure only when the provider failed: an absent or
-    /// undisclosed source, an uncovered caller and a stale view all stay the fail-closed anchor
-    /// refusal, which is the same distinction the live admission check makes.
+    /// A source-resolution error is a storage failure when the provider failed or the host's worker
+    /// did not finish: an absent or undisclosed source, an uncovered caller and a stale view all
+    /// stay the fail-closed anchor refusal, which is the same distinction the live admission check
+    /// makes. A failed worker is never evidence about a source.
     #[test]
-    fn only_a_provider_failure_is_a_storage_failure() {
+    fn only_a_provider_or_host_failure_is_a_storage_failure() {
         assert!(storage_failure(&KnowledgeError::ProviderFailed(
             "knowledge storage is unavailable".into()
         )));
+        assert!(storage_failure(&KnowledgeError::HostBlockingFailed {
+            message: "the host blocking service failed to finish a job".into(),
+            details: serde_json::Map::new(),
+        }));
         assert!(!storage_failure(&KnowledgeError::NotFound(
             "spec.doc".into()
         )));

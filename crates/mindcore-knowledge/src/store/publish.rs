@@ -21,7 +21,7 @@ use super::stage::{self, resolve};
 use super::{refs, Cas, Precondition, Repo};
 
 /// `publish` for one document.
-pub async fn publish(
+pub fn publish(
     repo: &Repo,
     attempt: &AttemptCredential,
     candidate: &Candidate,
@@ -543,6 +543,11 @@ mod tests {
         let loser = store.begin_attempt().await.expect("attempt");
         let first = stage_one(&store, &winner, &document, None, b"# First\n").await;
         let second = stage_one(&store, &loser, &document, None, b"# Second\n").await;
+        // A second handle over the same repository is the competing writer this handle's tenant
+        // exclusion cannot see. It is opened before the race: recovery takes the attempt fences
+        // the parked publish will hold.
+        let winner_store =
+            GitDocumentStore::open(store.repository_path()).expect("a second handle");
 
         let handle = crate::store::stage::gate::arm(&crate::store::stage::head_cas_gate_key(
             store.repo(),
@@ -556,7 +561,9 @@ mod tests {
             tokio::spawn(async move { store.publish(&loser, &second).await })
         };
         handle.arrived().expect("the publish reached the gate");
-        store
+        // The loser is parked between its pre-check and its swap, so the head still moves there
+        // and only the create compare-and-swap decides.
+        winner_store
             .publish(&winner, &first)
             .await
             .expect("winner publishes");
