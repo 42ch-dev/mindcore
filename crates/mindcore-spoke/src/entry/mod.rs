@@ -146,8 +146,11 @@ where
         },
         Err(_) => spoke_operations::SpokeResult::Reject(spoke_operations::SpokeReject {
             code: spoke_operations::SpokeRejectCode::InternalError,
-            message: "the host completion service failed to finish the cleanup".to_owned(),
-            details: None,
+            message: "the host blocking service failed to finish a job".to_owned(),
+            details: Some(serde_json::Map::from_iter([
+                ("kind".to_owned(), serde_json::json!("blocking_join_failed")),
+                ("retry_class".to_owned(), serde_json::json!("retryable")),
+            ])),
         }),
     }
 }
