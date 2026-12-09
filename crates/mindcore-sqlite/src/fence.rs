@@ -1,59 +1,92 @@
 //! The publication fence a host worker completes itself.
 //!
-//! A fence is the tenant's one `BEGIN IMMEDIATE`, and it travels into the job that uses
-//! it. Completion belongs to the blocking worker that runs the job, because only a worker
-//! may block on the database: it takes the fence through [`Fence::owned`], commits it when
-//! the work stands and rolls it back otherwise, before it lets the connection go. Completion
-//! is driven with `futures_executor::block_on`, because a dropped transaction there would
-//! otherwise defer its rollback to an async runtime the worker's own thread may not run.
+//! A fence is the tenant's one `BEGIN IMMEDIATE`, and it is moved into the job that uses it: the
+//! worker asks the host's completion executor to commit it when the work stands, or to roll it
+//! back when the work was refused or its caller was cancelled, and only then lets the claim go.
+//! Completion runs on the host's executor because a pooled transaction's connection returns
+//! through the driver's runtime; a worker thread with no such runtime would strand it.
 //!
-//! A host that never starts the job leaves the unowned [`Fence`] to the side that submitted
-//! it, whose drop is the driver's own: the transaction queues its rollback on the connection
-//! and returns it to the pool without blocking the awaiting task.
+//! A submission the host never accepted still owns a live fence, and the thread that made the
+//! submission may be the executor's own runtime thread. Such a fence is abandoned through
+//! [`Completion::abandon`] — the rollback is moved to the host's executor instead of running
+//! there, and the transaction is never dropped back to the pool live.
 
-use futures_executor::block_on;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use mindcore_spi::HostServices;
 use sqlx::{Sqlite, Transaction};
 
-/// One held transaction, before the worker that runs the job owns its completion.
-pub struct Fence(Option<Transaction<'static, Sqlite>>);
-
-impl Fence {
-    /// Own `transaction` as this job's fence, not yet owned by a worker.
-    pub fn new(transaction: Transaction<'static, Sqlite>) -> Self {
-        Self(Some(transaction))
-    }
-
-    /// Hand completion to the blocking worker that runs the job.
-    pub fn owned(mut self) -> OwnedFence {
-        OwnedFence(self.0.take())
-    }
+/// One held transaction, completed by the host's executor on behalf of the thread that owns it.
+pub struct Fence {
+    transaction: Option<Transaction<'static, Sqlite>>,
+    services: HostServices,
 }
 
-/// A fence whose completion belongs to the blocking worker running the job.
-pub struct OwnedFence(Option<Transaction<'static, Sqlite>>);
+impl Fence {
+    /// Own `transaction` as this job's fence, completed through `services`.
+    pub fn new(transaction: Transaction<'static, Sqlite>, services: HostServices) -> Self {
+        Self {
+            transaction: Some(transaction),
+            services,
+        }
+    }
 
-impl OwnedFence {
-    /// Commit when the work stands, roll back otherwise, on the calling thread.
+    /// Hand a live fence to the host's executor for rollback, without blocking this thread.
     ///
-    /// The transaction is consumed either way, so a later drop cannot complete it a
-    /// second time. A failure leaves the connection unusable; the caller surfaces it
-    /// rather than reporting cleanup that did not happen.
-    pub fn complete(&mut self, commit: bool) -> Result<(), sqlx::Error> {
-        let Some(transaction) = self.0.take() else {
+    /// This is the rejected-submission path: the host refused the job, so the thread that made the
+    /// submission must not drive the pooled transaction itself.
+    pub fn abandon(self) {
+        let mut fence = self;
+        fence.hand_off();
+    }
+
+    /// The one nonblocking release: the transaction travels to the host's executor.
+    fn hand_off(&mut self) {
+        let Some(transaction) = self.transaction.take() else {
+            return;
+        };
+        self.services.completion().abandon(Box::new(move || {
+            let _ = futures_executor::block_on(transaction.rollback());
+        }));
+    }
+
+    /// Commit when the work stands, roll back otherwise, on the host's completion executor.
+    ///
+    /// The transaction is consumed either way, so a later drop cannot complete it a second time.
+    /// A failure leaves the connection unusable; the caller surfaces it rather than reporting
+    /// cleanup that did not happen. A fence is never completed by `Drop`: its owner completes it,
+    /// and a submission the host refused is released through [`Completion::abandon`].
+    pub fn complete(&mut self, commit: bool) -> Result<(), String> {
+        let Some(transaction) = self.transaction.take() else {
             return Ok(());
         };
-        if commit {
-            block_on(transaction.commit())
-        } else {
-            block_on(transaction.rollback())
+        let outcome = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&outcome);
+        let task: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+            let result = if commit {
+                transaction.commit().await
+            } else {
+                transaction.rollback().await
+            };
+            *slot.lock().expect("the fence outcome slot") = Some(result);
+        });
+        match self.services.completion().complete(task) {
+            Ok(()) => match outcome.lock().expect("the fence outcome slot").take() {
+                Some(Ok(())) => Ok(()),
+                Some(Err(error)) => Err(format!("its transaction failed to complete: {error}")),
+                None => Err("its transaction did not complete".to_owned()),
+            },
+            Err(_) => Err("the host completion service failed to finish the fence".to_owned()),
         }
     }
 }
 
-impl Drop for OwnedFence {
+impl Drop for Fence {
     fn drop(&mut self) {
-        // A panic or an early return still rolls back here: the worker owns the
-        // connection, and a plain drop would defer the rollback to a runtime it lacks.
-        let _ = self.complete(false);
+        // A fence that reaches drop was never completed by its owner: hand the rollback to the
+        // host's executor rather than leaving a transaction to a plain drop on this thread.
+        self.hand_off();
     }
 }

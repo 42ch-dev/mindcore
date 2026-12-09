@@ -530,14 +530,14 @@ pub(crate) async fn settle_tenant(
 ) -> Result<Settlement, SpokeReject> {
     let fence = match wait {
         FenceWait::Wait => match super::gate::publish_fence(pool).await {
-            SpokeResult::Ok(fence) => mindcore_sqlite::Fence::new(fence),
+            SpokeResult::Ok(fence) => mindcore_sqlite::Fence::new(fence, services.clone()),
             SpokeResult::Reject(reject) => return Err(reject),
         },
         FenceWait::Skip => {
             match tokio::time::timeout(SETTLEMENT_FENCE_WAIT, super::gate::publish_fence(pool))
                 .await
             {
-                Ok(SpokeResult::Ok(fence)) => mindcore_sqlite::Fence::new(fence),
+                Ok(SpokeResult::Ok(fence)) => mindcore_sqlite::Fence::new(fence, services.clone()),
                 Ok(SpokeResult::Reject(reject)) => return Err(reject),
                 Err(_) => return Ok(Settlement::Busy),
             }

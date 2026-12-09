@@ -27,8 +27,8 @@ pub use adoption::{
 };
 pub use frame::{FrameDeps, FrameRequest, MindFrame, RetrievalMod};
 pub use host::{
-    off_caller, off_caller_owned, Blocking, BlockingJoin, BlockingOutcome, Cancelled,
-    DeadlineTimer, HostServices, Timer,
+    blocking_failure, off_caller, off_caller_guarded, off_caller_owned, Blocking, BlockingJoin,
+    BlockingOutcome, Cancelled, Completion, DeadlineTimer, HostServices, Timer,
 };
 pub use knowledge::{
     AdmittedReadBinding, AnchoredEntry, AttemptCredential, BatchCredential, BatchOutcome,

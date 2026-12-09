@@ -12,7 +12,7 @@ use std::any::Any;
 use std::future::{poll_fn, ready, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -108,20 +108,100 @@ pub trait Blocking: Send + Sync {
     ) -> BlockingOutcome<Box<dyn Any + Send>>;
 }
 
-/// The timer and worker seams one host boundary owns.
+/// The host's async executor, for the one kind of job that must finish on a runtime.
 ///
-/// Cloning keeps the same two implementations: the value names no service it
+/// A pooled database transaction is that kind: its driver returns the connection through the
+/// runtime that owns the pool, so completing it on a worker thread without that runtime would
+/// strand the connection. The completion seam hands the host's runtime to the worker without the
+/// library ever looking one up.
+pub trait Completion: Send + Sync {
+    /// Run `task` on the host's executor and wait here for it.
+    ///
+    /// The caller is a worker thread — never the executor's own runtime thread — so blocking here
+    /// is safe and the caller's cancellation never reaches this wait. A task that panicked is a
+    /// host contract failure and answers its join payload.
+    fn complete(
+        &self,
+        task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> Result<(), BlockingJoin>;
+
+    /// Schedule `cleanup` on the host's executor and return without waiting.
+    ///
+    /// This is the path of a submission the host never accepted: the guard a job would have owned
+    /// must still be released, but the thread that submitted it may be the executor's own runtime
+    /// thread, so the cleanup is moved there instead of run here. A host that has no executor runs
+    /// it where it stands; that is the runtime-free composition, which never holds a pooled fence.
+    fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>);
+}
+
+/// The inline completion: a standard-library driver for a host with no runtime of its own.
+///
+/// It runs the task on the calling thread. That is enough for a bare or owned driver; a pooled
+/// transaction's connection returns through the driver's runtime, which this driver does not own,
+/// so a pooled fence that reaches it fails loudly in the driver rather than stranding silently.
+struct InlineCompletion;
+
+impl Completion for InlineCompletion {
+    fn complete(
+        &self,
+        task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> Result<(), BlockingJoin> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_executor::block_on(task)
+        }))
+        .map_err(BlockingJoin::new)
+    }
+
+    fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+        // The inline driver has no executor of its own: it runs the cleanup here, which is the
+        // same thread the host already accepted for its blocking work.
+        cleanup();
+    }
+}
+
+/// The timer, worker and completion seams one host boundary owns.
+///
+/// Cloning keeps the same implementations: the value names no service it
 /// did not receive, so two clones cannot disagree about where work runs.
 #[derive(Clone)]
 pub struct HostServices {
     timer: Arc<dyn Timer>,
     blocking: Arc<dyn Blocking>,
+    completion: Arc<dyn Completion>,
+    /// Whether `completion` is the inline driver below. Derived from how the value was composed,
+    /// never from the seam's behavior: only [`HostServices::with_completion`] installs an executor.
+    inline_completion: bool,
 }
 
 impl HostServices {
-    /// Compose the host's own seams.
+    /// Compose the host's timer and worker; completion stays the inline driver.
     pub fn new(timer: Arc<dyn Timer>, blocking: Arc<dyn Blocking>) -> Self {
-        Self { timer, blocking }
+        Self {
+            timer,
+            blocking,
+            completion: Arc::new(InlineCompletion),
+            inline_completion: true,
+        }
+    }
+
+    /// Install the host's async executor: the one seam that completes a pooled transaction.
+    ///
+    /// A host whose pool belongs to a runtime must supply it here; a host with no runtime keeps the
+    /// inline driver, which can complete a bare driver only.
+    #[must_use]
+    pub fn with_completion(mut self, completion: Arc<dyn Completion>) -> Self {
+        self.completion = completion;
+        self.inline_completion = false;
+        self
+    }
+
+    /// Whether completion is the inline driver that has no executor of its own.
+    ///
+    /// A task it is handed runs on the calling thread, so a caller that owns a runtime must await
+    /// its pooled SQL there instead of routing it through this seam. A host that installed its own
+    /// executor with [`Self::with_completion`] answers `false`.
+    pub fn completion_is_inline(&self) -> bool {
+        self.inline_completion
     }
 
     /// The explicit runtime-free composition for bare synchronous hosts.
@@ -143,6 +223,11 @@ impl HostServices {
     /// The composed worker seam.
     pub fn blocking(&self) -> &dyn Blocking {
         self.blocking.as_ref()
+    }
+
+    /// The composed async executor.
+    pub fn completion(&self) -> &dyn Completion {
+        self.completion.as_ref()
     }
 }
 
@@ -206,6 +291,104 @@ pub async fn off_caller_owned<T: Send + 'static>(
     into_result(outcome)
 }
 
+/// Run one finite blocking job whose guard is released by the host when it is never accepted.
+///
+/// The job receives the cancellation mark and the guard; the guard travels into the job, which
+/// completes it before returning. A worker that refuses the job before its first statement — a
+/// host that drops the queued callback, or an answer that never ran it — leaves the guard in a
+/// shared owner whose `Drop` is the one ownership transfer: it moves the guard into
+/// [`Completion::abandon`] on the host's executor exactly once, whichever of the frame and the
+/// callback is destroyed last. The thread that made the submission never drives a pooled
+/// transaction, so the host must have installed its own executor: a composition whose completion
+/// is the inline driver must run the job on its caller instead.
+pub async fn off_caller_guarded<T, G>(
+    services: &HostServices,
+    guard: G,
+    release: impl FnOnce(G) + Send + 'static,
+    job: impl FnOnce(Cancelled, G) -> T + Send + 'static,
+) -> Result<T, SpiError>
+where
+    T: Send + 'static,
+    G: Send + 'static,
+{
+    let cancelled = Cancelled(Arc::new(AtomicBool::new(false)));
+    let marker = cancelled.clone();
+    let owner = Arc::new(GuardOwner::new(guard, Box::new(release), services.clone()));
+    let job_owner = Arc::clone(&owner);
+    let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        services.blocking().call(Box::new(move || {
+            let guard = job_owner.take().expect("a guarded job runs once");
+            Box::new(job(marker, guard)) as Box<dyn Any + Send>
+        }))
+    }));
+    let outcome = match submission {
+        Ok(outcome) => {
+            Marking {
+                future: outcome.into_future(),
+                cancelled,
+            }
+            .await
+        }
+        // A submission that panicked never took the guard: this frame's owner abandons it as it
+        // drops, on the host's executor.
+        Err(_) => return Err(blocking_failure()),
+    };
+    // A host answers only once its job returned or its callback was dropped. A guard still held
+    // here was never claimed, and the owner hands it to `abandon` as this call returns.
+    if owner.is_held() {
+        return Err(blocking_failure());
+    }
+    into_result(outcome)
+}
+
+/// The shared guard slot: its `Drop` is the one transfer of an unclaimed guard to the host.
+///
+/// The awaiting frame and the queued callback each hold one `Arc`; whichever drops last runs this
+/// `Drop`. A job that took the guard empties the slot, so the transfer happens exactly once.
+type Guarded<G> = Option<(G, Box<dyn FnOnce(G) + Send>)>;
+
+struct GuardOwner<G: Send + 'static> {
+    slot: Mutex<Guarded<G>>,
+    services: HostServices,
+}
+
+impl<G: Send + 'static> GuardOwner<G> {
+    fn new(guard: G, release: Box<dyn FnOnce(G) + Send>, services: HostServices) -> Self {
+        Self {
+            slot: Mutex::new(Some((guard, release))),
+            services,
+        }
+    }
+
+    /// Take the guard for the job that owns it from now on.
+    fn take(&self) -> Option<G> {
+        self.slot
+            .lock()
+            .expect("the guarded job slot")
+            .take()
+            .map(|(guard, _release)| guard)
+    }
+
+    fn is_held(&self) -> bool {
+        self.slot.lock().expect("the guarded job slot").is_some()
+    }
+}
+
+impl<G: Send + 'static> Drop for GuardOwner<G> {
+    fn drop(&mut self) {
+        let slot = match self.slot.get_mut() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some((guard, release)) = slot.take() else {
+            return;
+        };
+        self.services
+            .completion()
+            .abandon(Box::new(move || release(guard)));
+    }
+}
+
 /// The downcast back to the job's own type.
 fn into_result<T: 'static>(
     outcome: Result<Box<dyn Any + Send>, BlockingJoin>,
@@ -217,7 +400,7 @@ fn into_result<T: 'static>(
                 panic!("the host blocking service answered another type than its job returned")
             }
         },
-        Err(_) => Err(join_failed()),
+        Err(_) => Err(blocking_failure()),
     }
 }
 
@@ -252,8 +435,10 @@ impl Drop for Marking {
 /// The one refusal a blocking job that did not finish answers.
 ///
 /// Fixed message and details on purpose: nothing from the worker's internals — the
-/// panic payload included — may reach the caller's refusal.
-fn join_failed() -> SpiError {
+/// panic payload included — may reach the caller's refusal. A host composition that runs a
+/// job on its caller instead of a worker answers this same refusal when the job panicked, so
+/// one fact has one shape wherever it is observed.
+pub fn blocking_failure() -> SpiError {
     let mut details = Map::new();
     details.insert("kind".to_string(), json!("blocking_join_failed"));
     details.insert("retry_class".to_string(), json!("retryable"));

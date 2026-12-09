@@ -600,7 +600,7 @@ async fn steps(
     // moved the head.
     let (published, completion) = {
         let fence = match publish_fence(pool).await {
-            SpokeResult::Ok(fence) => mindcore_sqlite::Fence::new(fence),
+            SpokeResult::Ok(fence) => mindcore_sqlite::Fence::new(fence, store.services().clone()),
             SpokeResult::Reject(reject) => {
                 ok!(unwind(pool, store, &observed).await);
                 return SpokeResult::Reject(reject);
@@ -1841,9 +1841,11 @@ mod tests {
         let (services, gate) = crate::entry::host_fixture::gated();
         let fence = expect_ok(super::publish_fence(&pool).await, "the publication fence");
         let awaiting = tokio::spawn(async move {
-            crate::entry::fenced_job(&services, mindcore_sqlite::Fence::new(fence), || {
-                Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
-            })
+            crate::entry::fenced_job(
+                &services,
+                mindcore_sqlite::Fence::new(fence, services.clone()),
+                || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
+            )
             .await
         });
         assert!(
@@ -1869,6 +1871,137 @@ mod tests {
                 .expect("the worker ended and released the connection"),
             "the fence after the job",
         );
+        drop(fence);
+    }
+
+    /// A host that refuses the submission before running it abandons the live fence through
+    /// `Completion::abandon` on its own executor, never by dropping a `BEGIN IMMEDIATE` transaction
+    /// back to the pool on the submitting thread, and the connection is usable afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rejected_publication_fence_is_abandoned_through_the_host() {
+        use std::any::Any;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        use mindcore_spi::{
+            Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices, Timer,
+        };
+
+        struct Pending;
+        impl Timer for Pending {
+            fn sleep(&self, _duration: Duration) -> DeadlineTimer {
+                DeadlineTimer::new(Box::pin(std::future::pending()))
+            }
+        }
+        /// Refuses the submission and drops the job unrun, exactly as a failing host does.
+        struct Rejecting;
+        impl Blocking for Rejecting {
+            fn call(
+                &self,
+                _job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                BlockingOutcome::new(Box::pin(std::future::ready(Err(BlockingJoin::new(
+                    Box::new(()),
+                )))))
+            }
+        }
+        struct Recording {
+            abandoned: Arc<AtomicUsize>,
+            handle: tokio::runtime::Handle,
+        }
+        impl Completion for Recording {
+            fn complete(
+                &self,
+                _task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+            ) -> Result<(), BlockingJoin> {
+                Err(BlockingJoin::new(Box::new("unused")))
+            }
+
+            fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+                self.abandoned.fetch_add(1, Ordering::SeqCst);
+                // The host's blocking pool carries the runtime context the pooled connection
+                // return needs, exactly as the daemon's executor does.
+                self.handle.spawn_blocking(cleanup);
+            }
+        }
+
+        let fixture = fixture().await;
+        let pool = fixture.db.pool.clone();
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let services = HostServices::new(Arc::new(Pending), Arc::new(Rejecting)).with_completion(
+            Arc::new(Recording {
+                abandoned: Arc::clone(&abandoned),
+                handle: tokio::runtime::Handle::current(),
+            }),
+        );
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let mut future = Box::pin(crate::entry::fenced_job(
+            &services,
+            mindcore_sqlite::Fence::new(fence, services.clone()),
+            || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
+        ));
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let outcome = loop {
+            match std::future::Future::poll(future.as_mut(), &mut context) {
+                std::task::Poll::Ready(outcome) => break outcome,
+                std::task::Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        let reject = match outcome {
+            Err(reject) => reject,
+            Ok(_) => panic!("a rejected submission cannot be accepted"),
+        };
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        assert!(
+            abandoned.load(Ordering::SeqCst) >= 1,
+            "the rejected fence was handed to the host's executor"
+        );
+
+        // The abandoned cleanup rolls the transaction back, so the tenant's one connection is
+        // acquirable again.
+        let recovered = expect_ok(
+            tokio::time::timeout(Duration::from_secs(5), super::publish_fence(&pool))
+                .await
+                .expect("the abandoned fence must not strand the connection"),
+            "the fence after the abandonment",
+        );
+        drop(recovered);
+    }
+
+    /// A composition whose completion is the inline driver has no executor: the publication runs
+    /// on the caller that awaits it and its fence is completed there. A current-thread runtime
+    /// cannot poll a driver only its own blocked task can reach, so this is the no-deadlock case
+    /// for the tenant's one connection.
+    #[tokio::test]
+    async fn an_inline_composition_completes_the_publication_on_the_caller() {
+        let fixture = fixture().await;
+        let pool = fixture.db.pool.clone();
+        let services = HostServices::single_threaded();
+        assert!(services.completion_is_inline(), "the bare composition");
+
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let (answer, completion) = crate::entry::fenced_job(
+            &services,
+            mindcore_sqlite::Fence::new(fence, services.clone()),
+            || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
+        )
+        .await
+        .unwrap_or_else(|reject| panic!("the inline publication: {reject:?}"));
+        assert!(answer.is_ok(), "the publication stood");
+        assert!(
+            completion.is_ok(),
+            "the fence committed on the caller: {completion:?}"
+        );
+
+        // The committed fence returned the tenant's one connection.
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence after the job");
         drop(fence);
     }
 

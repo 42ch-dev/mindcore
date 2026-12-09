@@ -38,28 +38,61 @@ pub(crate) async fn git_job<T: Send + 'static>(
 
 /// Run `job` under the tenant's publication fence on the host's worker.
 ///
-/// The fence travels into the job, where the worker takes completion over: it commits the fence
-/// when the work stands and rolls it back otherwise — before the connection is let go — so
-/// cancelling the waiting call neither releases the fence under a running job nor leaves the
-/// connection stranded. A host that never starts the job leaves the unowned fence to the awaiting
-/// side, whose drop queues the rollback on the connection's own runtime instead of blocking the
-/// caller. The answer carries the work's own result and the completion's, so the caller reports
+/// The fence travels into the job, where the accepted worker owns completion: it commits the fence
+/// when the work stands and rolls it back otherwise before letting the connection go, and it owns
+/// the panic path too, so cancelling the waiting call cannot release the fence under a running job.
+/// A submission the host never starts abandons the fence through `Completion::abandon`, so the
+/// rollback is moved to the host's executor instead of being driven by the submitting thread.
+///
+/// A composition whose completion is the inline driver has no executor of its own: the caller owns
+/// the runtime, so the job and the fence completion run here. Submitting them through that driver
+/// would park this very task on a driver only it can poll, which a single-connection tenant cannot
+/// survive. The answer carries the work's own result and the completion's, so the caller reports
 /// each in its own words.
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     fence: mindcore_sqlite::Fence,
     job: impl FnOnce() -> Result<T, E> + Send + 'static,
-) -> Result<(Result<T, E>, Result<(), sqlx::Error>), spoke_operations::SpokeReject>
+) -> Result<(Result<T, E>, Result<(), String>), spoke_operations::SpokeReject>
 where
     T: Send + 'static,
     E: Send + 'static,
 {
-    mindcore_spi::off_caller_owned(services, move |cancelled: mindcore_spi::Cancelled| {
-        let mut fence = fence.owned();
-        let answer = job();
-        let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
-        (answer, completion)
-    })
+    if services.completion_is_inline() {
+        let mut fence = fence;
+        return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+            Ok(answer) => {
+                let completion = fence.complete(answer.is_ok());
+                Ok((answer, completion))
+            }
+            Err(_) => {
+                // A publication that panicked is this call's own refusal, never a silent success:
+                // the fence is rolled back here and the caller releases the intent it installed.
+                let _ = fence.complete(false);
+                Err(host_failure(mindcore_spi::blocking_failure()))
+            }
+        };
+    }
+    mindcore_spi::off_caller_guarded(
+        services,
+        fence,
+        |fence| fence.abandon(),
+        move |cancelled: mindcore_spi::Cancelled, fence: mindcore_sqlite::Fence| {
+            let mut fence = fence;
+            // The accepted job owns the panic path: it rolls back before the panic leaves this
+            // worker, so `Fence::drop` stays the rejected-submission path only.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                Ok(answer) => {
+                    let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
+                    (answer, completion)
+                }
+                Err(payload) => {
+                    let _ = fence.complete(false);
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        },
+    )
     .await
     .map_err(host_failure)
 }
@@ -81,11 +114,13 @@ fn host_failure(error: mindcore_spi::SpiError) -> spoke_operations::SpokeReject 
 #[cfg(test)]
 pub(crate) mod host_fixture {
     use std::any::Any;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use mindcore_spi::{
-        Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+        Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices, Timer,
     };
 
     /// A timer no deadline in these cases waits on.
@@ -97,21 +132,54 @@ pub(crate) mod host_fixture {
         }
     }
 
-    /// The runtime a host worker runs under.
+    /// The async executor a test host composes: its own runtime, captured at composition.
     ///
-    /// A pooled SQLite fence returns its connection through the driver's runtime when the worker
-    /// completes it — exactly what the daemon's blocking pool provides — so a test host's own
-    /// thread enters one too.
-    fn host_worker_context() -> tokio::runtime::EnterGuard<'static> {
+    /// A pooled SQLite fence returns its connection through the pool's runtime, so the worker that
+    /// owns the fence drives the completion there instead of looking a runtime up. The worker
+    /// threads below are plain `std::thread`s with no runtime context of their own.
+    struct HostCompletion {
+        handle: tokio::runtime::Handle,
+    }
+
+    impl Completion for HostCompletion {
+        fn complete(
+            &self,
+            task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            let (send, recv) = std::sync::mpsc::channel();
+            self.handle.spawn(async move {
+                let joined = tokio::spawn(task);
+                let _ = send.send(joined.await.is_ok());
+            });
+            match recv.recv() {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(BlockingJoin::new(Box::new("the completion task panicked"))),
+                Err(_) => Err(BlockingJoin::new(Box::new(
+                    "the completion executor vanished",
+                ))),
+            }
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            // The host's blocking pool carries the runtime context the pooled connection return
+            // needs; this call never waits for the cleanup.
+            self.handle.spawn_blocking(cleanup);
+        }
+    }
+
+    /// The host's executor: one runtime for every case, kept for the process.
+    fn host_completion() -> Arc<dyn Completion> {
         static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
             std::sync::LazyLock::new(|| {
                 tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
+                    .worker_threads(2)
                     .enable_all()
                     .build()
-                    .expect("the host worker runtime")
+                    .expect("the host completion runtime")
             });
-        RUNTIME.enter()
+        Arc::new(HostCompletion {
+            handle: RUNTIME.handle().clone(),
+        })
     }
 
     /// One thread per job, and the thread each job ran on.
@@ -127,7 +195,6 @@ pub(crate) mod host_fixture {
             let ran_on = Arc::clone(&self.ran_on);
             let (send, recv) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
-                let _context = host_worker_context();
                 ran_on
                     .lock()
                     .expect("worker record")
@@ -185,7 +252,6 @@ pub(crate) mod host_fixture {
             let released = Arc::clone(&self.released);
             let (send, recv) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
-                let _context = host_worker_context();
                 let _ = started.send(());
                 {
                     let (lock, wake) = &*released;
@@ -235,7 +301,8 @@ pub(crate) mod host_fixture {
             released: Arc::clone(&released),
         };
         (
-            HostServices::new(Arc::new(NeverTimer), Arc::new(worker)),
+            HostServices::new(Arc::new(NeverTimer), Arc::new(worker))
+                .with_completion(host_completion()),
             Gate {
                 started: Arc::new(Mutex::new(receiver)),
                 released,
@@ -250,7 +317,8 @@ pub(crate) mod host_fixture {
             ran_on: Arc::clone(&ran_on),
         };
         (
-            HostServices::new(Arc::new(NeverTimer), Arc::new(worker)),
+            HostServices::new(Arc::new(NeverTimer), Arc::new(worker))
+                .with_completion(host_completion()),
             ran_on,
         )
     }
