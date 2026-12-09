@@ -2,7 +2,7 @@
 //!
 //! [`declare`] reads `entry.extensions.mindcore.dependencies` (§4.1) into the typed triples the
 //! intent stores, in the canonical order `(collection, entry_id, version)`; the value is rebuilt
-//! from the parsed members, never copied from the request bytes. [`check_dependencies`] is §4.2:
+//! from the parsed members, never copied from the request bytes. [`check_dependencies_sync`] is §4.2:
 //! one read of every named head after the last stage and before the decision point, `discard` on a
 //! mismatch, and a refusal naming every mismatch in declaration order. [`observe_dependency_moves`]
 //! is §4.3's Git half: the heads are re-read **before** I2 opens, and its answer is plain data.
@@ -15,7 +15,7 @@
 //! **The caller is a later plan.** [`observe_dependency_moves`] is called from the receipt's
 //! settlement path in this crate; what no caller does yet is the write gate itself — parsing
 //! `entry.extensions.mindcore.dependencies`, calling [`declare`] when the intent is built and
-//! [`check_dependencies`] after the last stage — because that gate is
+//! [`check_dependencies_sync`] after the last stage — because that gate is
 //! `knowledge-write-admission` tasks 2–3, which owns the per-tenant selection and the wire split the
 //! gate needs. Until it lands, a write through today's daemon declares nothing and is checked
 //! against nothing. The gap is visible here rather than silent, and the plan that closes it is
@@ -140,7 +140,7 @@ pub fn declare(
 /// holds the tenant exclusion: taking it again here would deadlock the publication against itself.
 /// It runs before the refusal leaves this function, so a caller that receives it cannot publish
 /// this attempt's candidates. An intent that never recorded an attempt has no staging set.
-pub fn check_dependencies(store: &GitDocumentStore, intent: &WriteIntent) -> SpokeResult<()> {
+pub fn check_dependencies_sync(store: &GitDocumentStore, intent: &WriteIntent) -> SpokeResult<()> {
     if intent.dependencies.is_empty() {
         return SpokeResult::Ok(());
     }
@@ -619,13 +619,14 @@ mod tests {
             .clone()
             .with_host_services(crate::entry::host_fixture::failing());
         let intent = reload(&fixture).await;
-        let reject =
-            match crate::entry::git_job(&store, move |store| check_dependencies(store, &intent))
-                .await
-            {
-                Ok(_) => panic!("the host refused the job, so it cannot answer"),
-                Err(reject) => reject,
-            };
+        let reject = match crate::entry::git_job(&store, move |store| {
+            check_dependencies_sync(store, &intent)
+        })
+        .await
+        {
+            Ok(_) => panic!("the host refused the job, so it cannot answer"),
+            Err(reject) => reject,
+        };
         assert_eq!(reject.code, SpokeRejectCode::InternalError);
         assert_eq!(
             reject.message,
@@ -715,7 +716,7 @@ mod tests {
         publish(&fixture.store, "spec.a", "# a v2\n").await;
 
         let reject = expect_reject(
-            check_dependencies(&fixture.store, &reload(&fixture).await),
+            check_dependencies_sync(&fixture.store, &reload(&fixture).await),
             "the moved dependency",
         );
         assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
@@ -846,7 +847,7 @@ mod tests {
 
         let intent = reload(&fixture).await;
         expect_ok(
-            check_dependencies(&fixture.store, &intent),
+            check_dependencies_sync(&fixture.store, &intent),
             "the passing check",
         );
 
@@ -930,7 +931,7 @@ mod tests {
         let (attempt, candidate) = fence_and_stage(&fixture, &admitted).await;
         let intent = reload(&fixture).await;
         expect_ok(
-            check_dependencies(&fixture.store, &intent),
+            check_dependencies_sync(&fixture.store, &intent),
             "the passing check",
         );
         let version = fixture
@@ -1008,7 +1009,7 @@ mod tests {
         let (attempt, candidate) = fence_and_stage(&fixture, &admitted).await;
         let intent = reload(&fixture).await;
         expect_ok(
-            check_dependencies(&fixture.store, &intent),
+            check_dependencies_sync(&fixture.store, &intent),
             "the passing check",
         );
         let version = fixture

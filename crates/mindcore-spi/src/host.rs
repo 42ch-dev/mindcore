@@ -349,12 +349,11 @@ pub async fn off_caller_owned<T: Send + 'static>(
 ///
 /// The job receives the cancellation mark and the guard; the guard travels into the job, which
 /// completes it before returning. A worker that refuses the job before its first statement — a
-/// panic in `Blocking::call`, a host that drops the queued callback, or an answer that never ran it
-/// — leaves the guard in a shared owner whose `Drop` is the one ownership transfer: it moves the
+/// panic in `Blocking::call`, a host that drops the queued callback, an answer that never ran it —
+/// leaves the guard in a shared owner whose `Drop` is the one ownership transfer: it moves the
 /// guard into [`Completion::abandon`] on the host's executor exactly once, whichever of the frame
 /// and the callback is destroyed last. The thread that made the submission never drives a pooled
-/// transaction, so the host must have installed its own executor: a composition whose completion
-/// is the inline driver must run the job on its caller instead.
+/// transaction, and no eager host is required.
 pub async fn off_caller_guarded<T, G>(
     services: &HostServices,
     guard: G,

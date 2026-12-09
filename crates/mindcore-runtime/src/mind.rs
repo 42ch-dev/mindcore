@@ -371,9 +371,27 @@ impl Mind {
 
     /// Compose the host's timer and worker seams for this handle: the same value
     /// every workflow call, its nested provider calls and its tools run on.
-    pub fn with_host_services(mut self, services: HostServices) -> Self {
+    ///
+    /// A handle opened without an authenticated frame or knowledge port has no component that
+    /// outlives this value, so the override aligns it. An authenticated handle retains a frame and
+    /// a port over the cache it was opened from; realigning those from here is impossible, so the
+    /// override is refused rather than mixing two compositions inside one handle.
+    pub fn with_host_services(
+        mut self,
+        services: mindcore_spi::HostServices,
+    ) -> Result<Self, SpokeReject> {
+        if self.services.same_composition(&services) {
+            return Ok(self);
+        }
+        if self.frame.is_some() || self.port.is_some() {
+            return Err(SpokeReject {
+                code: SpokeRejectCode::InternalError,
+                message: "this handle cannot realign an authenticated composition".into(),
+                details: None,
+            });
+        }
         self.services = services;
-        self
+        Ok(self)
     }
 
     /// One production run's extractor, reviewer and settlement policy. A run whose work is
@@ -578,7 +596,8 @@ impl Mind {
     }
 
     /// The workflow binding these facade calls compose: the handle's pool and carrier collection,
-    /// plus the host's publisher when one was set. No workflow state is cached on the handle.
+    /// plus the host's publisher and composition when one was set. No workflow state is cached on
+    /// the handle.
     fn workflow_binding(&self) -> MemoryWorkflowBinding {
         let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
             .with_carrier_collection(
@@ -1997,8 +2016,10 @@ impl Mind {
                 },
                 move |cancelled: mindcore_spi::Cancelled, transaction| {
                     let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
-                    // The accepted job owns the panic path: it rolls back here, on the worker,
-                    // before the panic leaves, so `Fence::drop` is only the rejected path.
+                    // The accepted job owns the staging transaction and its panic path: it releases
+                    // the transaction before the panic leaves, so `Fence::drop` stays the
+                    // rejected-submission path only. A retained receipt was already durable, so its
+                    // staging is released exactly as the old drop did.
                     let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         publisher(&publish_targets)
                     }));
@@ -2009,10 +2030,6 @@ impl Mind {
                             std::panic::resume_unwind(payload);
                         }
                     };
-                    // The worker owns the staging transaction: it commits on a fresh publication
-                    // that stands and was not cancelled, and rolls back on every other path before
-                    // the connection is let go. A retained receipt was already durable, so its
-                    // staging is released exactly as the old drop did.
                     let completion =
                         fence.complete(fresh && result.is_ok() && !cancelled.is_cancelled());
                     (result, completion)
@@ -2042,11 +2059,10 @@ impl Mind {
                 };
             }
         };
-        // The worker owned the staging transaction: it committed before returning on a fresh
-        // publication, and the fence's own completion failure leaves the outcome unknown.
         if let Err(error) = completion {
             return uncertain(format!(
-                "the staging fence of receipt {receipt_id} did not complete: {error}"
+                "publication of receipt {receipt_id} could not complete its staging transaction: \
+                 {error}"
             ));
         }
         if let Err(error) = published {

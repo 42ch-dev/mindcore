@@ -8,7 +8,7 @@
 //!
 //! A submission the host never accepted still owns a live fence, and the thread that made the
 //! submission may be the executor's own runtime thread. Such a fence is abandoned through
-//! [`Completion::abandon`]: the transaction is dropped by the host's executor, which queues its
+//! `Completion::abandon`: the transaction is dropped by the host's executor, which queues its
 //! rollback on the connection's own runtime, so no thread blocks on the database and no live
 //! transaction is handed back to the pool.
 
@@ -16,7 +16,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use mindcore_spi::{HostServices, WorkerRegistration};
+use mindcore_spi::HostServices;
 use sqlx::{Sqlite, Transaction};
 
 /// One held transaction, completed by the host's executor on behalf of the thread that owns it.
@@ -43,31 +43,17 @@ impl Fence {
         fence.hand_off();
     }
 
-    /// Hand a live fence and its worker registration to the host's executor for rollback.
-    ///
-    /// The registration drops only after the transaction is handed on, so a drain cannot empty
-    /// while an abandoned fence still holds its pooled connection here.
-    pub fn abandon_with(self, registration: Option<WorkerRegistration>) {
-        let mut fence = self;
-        fence.hand_off_with(registration);
-    }
-
     /// The one nonblocking release: the transaction travels to the host's executor and is dropped
     /// there, which queues its rollback on the connection's own runtime. Nothing — the abandoning
     /// worker and an awaiting caller included — blocks on the database, and the transaction is
     /// never returned to the pool live.
     fn hand_off(&mut self) {
-        self.hand_off_with(None);
-    }
-
-    fn hand_off_with(&mut self, registration: Option<WorkerRegistration>) {
         let Some(transaction) = self.transaction.take() else {
             return;
         };
-        self.services.completion().abandon(Box::new(move || {
-            let _registration = registration;
-            drop(transaction);
-        }));
+        self.services
+            .completion()
+            .abandon(Box::new(move || drop(transaction)));
     }
 
     /// Commit when the work stands, roll back otherwise, and report what the database answered.
