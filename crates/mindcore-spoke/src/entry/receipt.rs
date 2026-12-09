@@ -853,7 +853,7 @@ fn document<T>(result: Result<T, KnowledgeError>) -> SpokeResult<T> {
     }
 }
 
-fn internal_reject(message: &str) -> SpokeReject {
+pub(crate) fn internal_reject(message: &str) -> SpokeReject {
     SpokeReject {
         code: SpokeRejectCode::InternalError,
         message: message.to_string(),

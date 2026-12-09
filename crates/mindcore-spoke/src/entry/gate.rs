@@ -704,26 +704,40 @@ async fn steps(
         &format!("gate-stage:{}", request.request_id),
     );
 
-    // Step 4b: the candidates, then the witness that outlives a crash before I2.
+    // Step 4b: the candidates. Each stage job also records that candidate's witness before it
+    // returns: the Git write and the SQL witness of the same target are one surviving step, so a
+    // cancelled caller can never leave a staged ref without the row that outlives a crash before I2.
     let attribution = attribution(request, &declared);
     let mut candidates = Vec::with_capacity(resolved.len());
-    let mut witness = Vec::with_capacity(resolved.len());
     for target in &resolved {
         let document = target.document.clone();
         let path = target.path.clone();
         let bytes = request.targets[target.index].bytes.clone();
         let expected_base = target.base;
+        let witness = StagedCommit {
+            collection: target.document.collection.clone(),
+            entry_id: target.document.entry_id.clone(),
+            base: target.head.clone(),
+            commit: String::new(),
+        };
         // The stage mutates refs, so the tenant ownership travels into the job and comes back with
         // it: a caller that disappears mid-stage cannot empty the drain registry or release the
-        // exclusion while the worker still writes the candidate.
+        // exclusion while the worker still writes the candidate — or its witness.
         let ownership = held
             .take()
             .expect("an installed attempt holds the write's ownership");
-        let (staged, ownership) = match super::git_job(store, {
+        let worker_pool = pool.clone();
+        let bare = store
+            .services()
+            .same_composition(&mindcore_spi::HostServices::single_threaded());
+        let (staged, witness_written, ownership) = match super::git_job(store, {
             let attribution = attribution.clone();
             let attempt = attempt.clone();
+            let principal = request.principal_id.to_owned();
+            let request_id = request.request_id.to_owned();
+            let attempt_seq = observed.attempt_seq;
             move |store| {
-                let answer = store.stage_attributed_sync(
+                let staged = match store.stage_attributed_sync(
                     StageRequest {
                         document: &document,
                         path: &path,
@@ -732,8 +746,44 @@ async fn steps(
                         attempt: &attempt,
                     },
                     &attribution,
+                ) {
+                    Ok(candidate) => candidate,
+                    Err(error) => {
+                        return (SpokeResult::Reject(stage_refusal(error)), true, ownership)
+                    }
+                };
+                #[cfg(test)]
+                super::receipt::gate::park_armed(
+                    store.repository_path(),
+                    &format!("stage-witness:{principal}/{request_id}"),
                 );
-                (answer, ownership)
+                // The runtime-free composition has no separate worker — the caller is the host —
+                // so its witness is awaited by the caller with the guards still held, rather than
+                // driven through an inline completion that would block the runtime it needs.
+                if bare {
+                    return (SpokeResult::Ok(staged), false, ownership);
+                }
+                let row = StagedCommit {
+                    commit: staged.commit.0.clone(),
+                    ..witness.clone()
+                };
+                // The witness is SQL, so it finishes on the host's executor while this job still
+                // owns the tenant guards; the candidate is only answerable once the row is durable.
+                let written = super::on_host(store.services(), {
+                    let pool = worker_pool;
+                    async move {
+                        record_staged_commits(&pool, &principal, &request_id, attempt_seq, &[row])
+                            .await
+                    }
+                });
+                let answer = match written {
+                    SpokeResult::Ok(true) => SpokeResult::Ok(staged),
+                    SpokeResult::Ok(false) => SpokeResult::Reject(receipt::internal_reject(
+                        "this attempt no longer owns the witness of its own staging",
+                    )),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                };
+                (answer, true, ownership)
             }
         })
         .await
@@ -745,32 +795,34 @@ async fn steps(
             }
         };
         held = Some(ownership);
-        let staged = match staged {
-            Ok(candidate) => candidate,
-            Err(error) => {
+        let candidate = match staged {
+            SpokeResult::Ok(candidate) => candidate,
+            SpokeResult::Reject(reject) => {
                 ok!(unwind(pool, store, &observed, held.take()).await);
-                return SpokeResult::Reject(stage_refusal(error));
+                return SpokeResult::Reject(reject);
             }
         };
-        witness.push(StagedCommit {
-            collection: target.document.collection.clone(),
-            entry_id: target.document.entry_id.clone(),
-            base: target.head.clone(),
-            commit: staged.commit.0.clone(),
-        });
-        candidates.push(staged);
-    }
-    if !ok!(record_staged_commits(
-        pool,
-        request.principal_id,
-        request.request_id,
-        observed.attempt_seq,
-        &witness,
-    )
-    .await)
-    {
-        ok!(unwind(pool, store, &observed, held.take()).await);
-        return internal("this attempt no longer owns the witness of its own staging");
+        if !witness_written {
+            let row = StagedCommit {
+                collection: target.document.collection.clone(),
+                entry_id: target.document.entry_id.clone(),
+                base: target.head.clone(),
+                commit: candidate.commit.0.clone(),
+            };
+            if !ok!(record_staged_commits(
+                pool,
+                request.principal_id,
+                request.request_id,
+                observed.attempt_seq,
+                &[row],
+            )
+            .await)
+            {
+                ok!(unwind(pool, store, &observed, held.take()).await);
+                return internal("this attempt no longer owns the witness of its own staging");
+            }
+        }
+        candidates.push(candidate);
     }
 
     // Step 5: the declared dependencies, once, after the last stage.
@@ -931,7 +983,15 @@ async fn steps(
             // the **authoritative** outcome: settlement can publish a target this call's pass
             // reported busy, and carrying the stale candidate outcome into I2 would record
             // `incomplete` for a document that has a head — and delete its claim.
-            ok!(settle_own_batch(pool, store, &operation, services).await);
+            // The settled batch's own row, so the settlement worker submits its I2 itself.
+            let decided =
+                match read_intent_in(pool, collection, request.principal_id, request.request_id)
+                    .await
+                {
+                    SpokeResult::Ok(row) => row,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+            ok!(settle_own_batch(pool, store, &operation, services, decided.as_ref()).await);
             match super::git_job(store, {
                 let operation = operation.clone();
                 move |store| store.has_batch(&operation)
@@ -1548,7 +1608,19 @@ async fn settle_receipt(
             }
             Err(_) => operation,
         };
-        ok!(settle_own_batch(pool, store, &operation, services).await);
+        // The replay's own row, so the settlement worker submits its I2 itself.
+        let decided = match read_intent_in(
+            pool,
+            collection,
+            request.principal_id,
+            request.request_id,
+        )
+        .await
+        {
+            SpokeResult::Ok(row) => row,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        ok!(settle_own_batch(pool, store, &operation, services, decided.as_ref()).await);
     }
     // The settlement this replay may run registers itself, together with the tenant's writer
     // exclusion, inside the surviving cleanup job (`settle_tenant`/`sweep::release`); no entry is
@@ -1588,6 +1660,7 @@ async fn settle_own_batch(
     store: &GitDocumentStore,
     operation: &OperationId,
     services: &HostServices,
+    decided: Option<&WriteIntent>,
 ) -> SpokeResult<()> {
     // The second replay probe: a worker that did not finish keeps its own refusal. Only the
     // authoritative `Ok(false)` means "this operation owns no decision"; a refusal is never read as
@@ -1606,7 +1679,15 @@ async fn settle_own_batch(
     // A settlement failure is this call's answer: the decision's I2 row did not stand, so a
     // success receipt here would hide a failed durable write from the caller. The settled Git
     // record is not an answer either — the next read repairs the row.
-    match super::sweep::settle_tenant(pool, store, super::sweep::FenceWait::Wait, services).await {
+    match super::sweep::settle_tenant(
+        pool,
+        store,
+        super::sweep::FenceWait::Wait,
+        services,
+        decided.map(|row| (operation.clone(), row.clone())),
+    )
+    .await
+    {
         Ok(_) => SpokeResult::Ok(()),
         Err(reject) => SpokeResult::Reject(reject),
     }
@@ -2151,9 +2232,12 @@ mod tests {
             },
         };
         let awaiting = tokio::spawn(async move {
-            crate::entry::fenced_job(&services, guard, || {
-                Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
-            })
+            crate::entry::fenced_job(
+                &services,
+                guard,
+                || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
+                None,
+            )
             .await
         });
         assert!(
@@ -2568,23 +2652,41 @@ mod tests {
                 job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
             ) -> BlockingOutcome<Box<dyn Any + Send>> {
                 if self.refuse.load(Ordering::SeqCst) {
-                    panic!("this host refuses the submission");
+                    // The host refuses the submission: the job never runs and its guard is
+                    // abandoned through the completion seam.
+                    return BlockingOutcome::new(Box::pin(std::future::ready(Err(
+                        BlockingJoin::new(Box::new(())),
+                    ))));
                 }
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
-                    .map_err(BlockingJoin::new);
-                BlockingOutcome::new(Box::pin(std::future::ready(outcome)))
+                let (send, recv) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        .map_err(BlockingJoin::new);
+                    let _ = send.send(outcome);
+                });
+                // The outcome is awaited, never `recv`-blocked: the awaiting task must yield while
+                // the worker runs, or a job that hands SQL to this runtime could never be served.
+                BlockingOutcome::new(Box::pin(async move {
+                    match recv.await {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(BlockingJoin::new(Box::new(()))),
+                    }
+                }))
             }
         }
 
         let fixture = fixture().await;
         let refuse = Arc::new(AtomicBool::new(false));
+        // A host composed the way production is: a worker that is not a runtime thread, and a
+        // completion executor of its own (an inline job on the caller's runtime would make the
+        // worker's SQL hand-off wait on the very runtime it is blocking).
         let services = HostServices::new(
             Arc::new(Pending),
             Arc::new(Switched {
                 refuse: Arc::clone(&refuse),
             }),
         )
-        .with_completion(crate::entry::host_fixture::current_completion());
+        .with_completion(crate::entry::host_fixture::host_completion());
         let store = (*fixture.store)
             .clone()
             .with_host_services(services.clone());
@@ -2817,7 +2919,7 @@ mod tests {
             .with_host_services(services.clone());
         let operation = operation_id(PRINCIPAL, "req-second-probe").expect("an operation id");
         let refusal = expect_reject(
-            settle_own_batch(&fixture.db.pool, &store, &operation, &services).await,
+            settle_own_batch(&fixture.db.pool, &store, &operation, &services, None).await,
             "the second probe",
         );
         assert_eq!(refusal.code, SpokeRejectCode::InternalError);
@@ -2932,10 +3034,15 @@ mod tests {
                 exclusion,
             },
         };
-        let refused = crate::entry::fenced_job(&services, guard, move || {
-            job_ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok::<(), KnowledgeError>(())
-        })
+        let refused = crate::entry::fenced_job(
+            &services,
+            guard,
+            move || {
+                job_ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok::<(), KnowledgeError>(())
+            },
+            None,
+        )
         .await;
         assert!(refused.is_err(), "the host refused the settlement");
         assert_eq!(
@@ -3021,66 +3128,57 @@ mod tests {
         );
     }
 
-    /// Q01-AC37/AC52 window one: the mint result is ready and unconsumed, and the requesting future
-    /// is dropped before the install. The attempt is revoked, the row keeps no attempt, and the
-    /// tenant ownership is released only after the revocation.
+    /// Q01-AC37/AC52 window one: the mint's answer becomes **ready but is never polled** — the
+    /// requesting future is dropped while the completed value still sits in the channel. The
+    /// `PendingAttempt` travelling in that value revokes itself, and the tenant ownership is
+    /// released only after the revocation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_ready_but_unconsumed_mint_is_revoked_when_the_caller_disappears() {
         let fixture = fixture().await;
         let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        // The fixture's own composition: a direct gate call validates it (AC46).
-        let services = bare_services().clone();
+        let (services, gate) = crate::entry::host_fixture::gated();
         let store = fixture
             .store
             .as_ref()
             .clone()
-            .with_host_services(services.clone())
+            .with_host_services(services)
             .with_mutating_work_registry(Arc::new(CountingRegistry {
                 live: Arc::clone(&live),
             }));
-        let key = format!("gate-install:{PRINCIPAL}/req-ready");
-        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
-        root_gate.arm(&key);
-        let pool = fixture.db.pool.clone();
-        let write_store = store.clone();
-        let write_services = services.clone();
-        let writing = tokio::spawn(async move {
-            let bytes = document(PATH_A, "part", "A.");
-            super::write(
-                &pool,
-                &write_store,
-                &GateRequest {
-                    principal_id: PRINCIPAL,
-                    session_id: SESSION,
-                    request_id: "req-ready",
-                    request_digest: &digest(61),
-                    tool: "knowledge-port",
-                    targets: vec![target("spec.a", None, &bytes)],
-                    dependencies: None,
-                    lease_expires_at: LEASE,
-                },
-                &write_services,
-            )
-            .await
-        });
-        let root_for_wait = fixture.store.repository_path().to_path_buf();
-        let key_for_wait = key.clone();
-        tokio::task::spawn_blocking(move || {
-            receipt::gate::wait_until_parked(&root_for_wait, &key_for_wait)
-        })
-        .await
-        .expect("the park waiter");
-        let before = row(&fixture, "req-ready").await;
-        writing.abort();
-        // The park blocks a worker poll; releasing it lets the aborted future reach its next await
-        // point, where the runtime drops it — before the install.
-        root_gate.release(&key);
-        let _ = writing.await;
+
+        let mut beginning = Box::pin(crate::entry::begin_attempt_owned(&store));
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        assert!(
+            matches!(
+                std::future::Future::poll(beginning.as_mut(), &mut context),
+                std::task::Poll::Pending
+            ),
+            "the mint is in flight"
+        );
+        assert!(
+            gate.wait_started(std::time::Duration::from_secs(5)),
+            "the mint job was submitted"
+        );
+        let markers_before = attempt_refs(&fixture).len();
+        // The job runs and its answer — a `PendingAttempt` — lands in the channel. The future is
+        // never polled again, so the value stays unconsumed until it is dropped with the future.
+        gate.release();
+        let mut ready = false;
+        for _ in 0..500 {
+            if attempt_refs(&fixture).len() > markers_before {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(ready, "the mint finished and its value is ready");
+        drop(beginning);
 
         let mut revoked = false;
         for _ in 0..500 {
             let markers = attempt_refs(&fixture);
-            if let Some(marker) = markers.first().and_then(|path| path.file_name()) {
+            if let Some(marker) = markers.last().and_then(|path| path.file_name()) {
                 let marker = marker.to_str().expect("the attempt name");
                 if fixture.store.attempt_state(marker).expect("the marker")
                     == Some(mindcore_knowledge::store::AttemptState::Revoked)
@@ -3091,18 +3189,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(revoked, "the ready mint was revoked");
-        let after = row(&fixture, "req-ready").await;
-        assert!(
-            after.attempt.is_none(),
-            "the unconsumed mint was never installed: {:?}",
-            after.attempt
-        );
-        assert_eq!(after.attempt_seq, before.attempt_seq);
-        assert!(
-            head(&fixture, "spec.a").await.is_none(),
-            "nothing published"
-        );
+        assert!(revoked, "the unconsumed mint result was revoked on drop");
         let mut drained = false;
         for _ in 0..500 {
             if live.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -3115,8 +3202,8 @@ mod tests {
     }
 
     /// Q01-AC37/AC52 window two: a real `gate::write` is cancelled while its `intent::retry` is
-    /// pending. The mint is revoked, the row keeps no attempt, and the ownership is released only
-    /// after that revocation.
+    /// **pending**. A second connection holds the authority write lock; the retry signals that it
+    /// entered its statement and blocks there; only then is the caller aborted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_cancelled_during_its_install_retry_revokes_the_attempt() {
         let fixture = fixture().await;
@@ -3166,8 +3253,6 @@ mod tests {
         .expect("the park waiter");
         let before = row(&fixture, "req-retry-cancel").await;
 
-        // A second connection to the authority database holds the write lock, so the parked call's
-        // `intent::retry` cannot commit: releasing the park parks it *inside* that await.
         let authority: String =
             sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
                 .fetch_one(&fixture.db.pool)
@@ -3182,10 +3267,16 @@ mod tests {
             .await
             .expect("the competing write lock");
         root_gate.release(&key);
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            intent::retry_probe::wait_entered(
+                "req-retry-cancel",
+                std::time::Duration::from_secs(5)
+            ),
+            "the write entered intent::retry"
+        );
         assert!(
             !writing.is_finished(),
-            "the write is parked inside its install retry"
+            "the retry is pending on the held write lock"
         );
         writing.abort();
         let _ = locked.rollback().await;
@@ -3194,7 +3285,7 @@ mod tests {
         let mut revoked = false;
         for _ in 0..500 {
             let markers = attempt_refs(&fixture);
-            if let Some(marker) = markers.first().and_then(|path| path.file_name()) {
+            if let Some(marker) = markers.last().and_then(|path| path.file_name()) {
                 let marker = marker.to_str().expect("the attempt name");
                 if fixture.store.attempt_state(marker).expect("the marker")
                     == Some(mindcore_knowledge::store::AttemptState::Revoked)
@@ -3205,7 +3296,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(revoked, "the cancelled install revoked its attempt");
+        assert!(revoked, "the cancelled retry revoked its attempt");
         let after = row(&fixture, "req-retry-cancel").await;
         assert!(
             after.attempt.is_none(),
@@ -3226,6 +3317,171 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(drained, "the ownership released after the revocation");
+    }
+
+    /// Q01-AC57: a caller cancelled after the stage's Git write still gets its witness row, because
+    /// the witness SQL runs inside the same surviving stage job while the guards are held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stage_cancelled_before_the_witness_still_records_it() {
+        let fixture = fixture().await;
+        let services = bare_services().clone();
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(services.clone());
+        let key = format!("stage-witness:{PRINCIPAL}/req-witness");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&key);
+
+        let pool = fixture.db.pool.clone();
+        let write_store = store.clone();
+        let write_services = services.clone();
+        let writing = tokio::spawn(async move {
+            let bytes = document(PATH_A, "part", "A.");
+            super::write(
+                &pool,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-witness",
+                    request_digest: &digest(71),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+        let root_for_wait = fixture.store.repository_path().to_path_buf();
+        let key_for_wait = key.clone();
+        tokio::task::spawn_blocking(move || {
+            receipt::gate::wait_until_parked(&root_for_wait, &key_for_wait)
+        })
+        .await
+        .expect("the park waiter");
+        // The Git stage has landed; the witness row has not been written yet.
+        let staged_before: Vec<_> = expect_ok(
+            mindcore_sqlite::entry::read_staged_commits(
+                &fixture.db.pool,
+                PRINCIPAL,
+                "req-witness",
+                COLLECTION,
+                "spec.a",
+            )
+            .await,
+            "the witness",
+        );
+        assert!(
+            staged_before.is_empty(),
+            "the witness is written by the job, after this seam"
+        );
+        writing.abort();
+        root_gate.release(&key);
+        let _ = writing.await;
+
+        let mut recorded = Vec::new();
+        for _ in 0..500 {
+            if let SpokeResult::Ok(rows) = mindcore_sqlite::entry::read_staged_commits(
+                &fixture.db.pool,
+                PRINCIPAL,
+                "req-witness",
+                COLLECTION,
+                "spec.a",
+            )
+            .await
+            {
+                if !rows.is_empty() {
+                    recorded = rows;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !recorded.is_empty(),
+            "the surviving stage job wrote the witness after the caller disappeared"
+        );
+    }
+
+    /// Q01-AC58: a decided batch's I2 is submitted by the settlement worker after its fence, so a
+    /// caller cancelled once the Git settlement returned still gets the durable receipt.
+    ///
+    /// The batch write takes the settlement path a replay of a decided batch takes (`settle_own_batch`
+    /// -> `settle_tenant` -> worker after-commit); the caller is aborted at the I2 seam inside that
+    /// worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_settled_batch_still_writes_its_i2_when_the_caller_is_cancelled() {
+        let fixture = fixture().await;
+        let services = bare_services().clone();
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(services.clone());
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        let i2_key = format!("settle-i2:{PRINCIPAL}/req-batch");
+        root_gate.arm(&i2_key);
+
+        let pool = fixture.db.pool.clone();
+        let write_store = store.clone();
+        let write_services = services.clone();
+        let writing = tokio::spawn(async move {
+            let first = document(PATH_A, "part", "A.");
+            let second = document("docs/spec.b", "part", "B.");
+            super::write(
+                &pool,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-batch",
+                    request_digest: &digest(72),
+                    tool: "knowledge-port",
+                    targets: vec![
+                        target("spec.a", None, &first),
+                        target("spec.b", None, &second),
+                    ],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+        let root_for_wait = fixture.store.repository_path().to_path_buf();
+        let key_for_wait = i2_key.clone();
+        tokio::task::spawn_blocking(move || {
+            receipt::gate::wait_until_parked(&root_for_wait, &key_for_wait)
+        })
+        .await
+        .expect("the I2 seam waiter");
+        let before = row(&fixture, "req-batch").await;
+        assert!(
+            before.receipt.is_none(),
+            "the I2 has not been written yet: {:?}",
+            before.receipt
+        );
+        writing.abort();
+        root_gate.release(&i2_key);
+        let _ = writing.await;
+
+        let mut receipt = None;
+        for _ in 0..500 {
+            let row = row(&fixture, "req-batch").await;
+            if row.receipt.is_some() {
+                receipt = Some(row.receipt);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            receipt.is_some(),
+            "the settlement owner wrote the decided row's I2 after the caller was cancelled"
+        );
     }
 
     /// Q01-AC22: a host that refuses a protected fence before running it releases the fence
@@ -3303,9 +3559,12 @@ mod tests {
                 exclusion: fixture.store.acquire_writer_exclusion().await,
             },
         };
-        let mut future = Box::pin(crate::entry::fenced_job(&services, guard, || {
-            Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
-        }));
+        let mut future = Box::pin(crate::entry::fenced_job(
+            &services,
+            guard,
+            || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
+            None,
+        ));
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
         let refused = loop {
