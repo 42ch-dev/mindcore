@@ -237,40 +237,45 @@ async fn publish_document(store: &MindStore, root: &Path, mind: &MindId) {
         .publish(&attempt, &staged)
         .await
         .expect("a published head");
-    let mut tx = store
-        .pool()
-        .begin()
-        .await
-        .expect("begin the disclosure row");
+    {
+        let mut lease = store
+            .connection()
+            .acquire()
+            .await
+            .expect("the store's connection");
+        let mut guard = mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+            .await
+            .expect("begin the disclosure row");
+        ok(
+            write_entry(
+                &mut guard,
+                &collection,
+                KnowledgeEntry {
+                    adoption_anchor: None,
+                    body: Default::default(),
+                    canonical_name: DOC_ENTRY.try_into().expect("a non-empty canonical name"),
+                    created_at: None,
+                    disclosure: None,
+                    entry_id: DOC_ENTRY.to_owned(),
+                    entry_type: "spec".to_owned(),
+                    extensions: Default::default(),
+                    modules: Default::default(),
+                    owner: None,
+                    revision: None,
+                    schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
+                    source_anchor: None,
+                    status: "confirmed".to_owned(),
+                    updated_at: None,
+                },
+                None,
+            )
+            .await,
+            "the document's disclosure row",
+        );
+        guard.commit().await.expect("commit the disclosure row");
+    }
     ok(
-        write_entry(
-            &mut tx,
-            &collection,
-            KnowledgeEntry {
-                adoption_anchor: None,
-                body: Default::default(),
-                canonical_name: DOC_ENTRY.try_into().expect("a non-empty canonical name"),
-                created_at: None,
-                disclosure: None,
-                entry_id: DOC_ENTRY.to_owned(),
-                entry_type: "spec".to_owned(),
-                extensions: Default::default(),
-                modules: Default::default(),
-                owner: None,
-                revision: None,
-                schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
-                source_anchor: None,
-                status: "confirmed".to_owned(),
-                updated_at: None,
-            },
-            None,
-        )
-        .await,
-        "the document's disclosure row",
-    );
-    tx.commit().await.expect("commit the disclosure row");
-    ok(
-        catch_up_collection(&store.pool(), documents.as_ref(), &collection).await,
+        catch_up_collection(&store.connection(), documents.as_ref(), &collection).await,
         "the projection walk",
     );
 }
