@@ -168,8 +168,8 @@ async fn registry_connection() -> ConnectionHandle {
         .expect("a migrated store");
     let connection = store.connection();
     let mut lease = connection.acquire().await.expect("the store's connection");
-    // The lease's transaction seam is pending: the shared guard replaces this
-    // `begin_with`/`commit` sequence.
+    // The seed is an independent writer: it opens SQLx's own begin on the lease and commits it
+    // before the handler runs.
     let mut transaction = lease
         .begin_with("BEGIN")
         .await

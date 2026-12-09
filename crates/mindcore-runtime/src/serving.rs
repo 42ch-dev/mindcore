@@ -35,7 +35,7 @@ use mindcore_spoke::{
 };
 use mindcore_sqlite::{
     bind_caller, principal_tenant, validate_admission_scope, vectors, ConnectionHandle, MindStore,
-    RoutedKnowledgeStore, TenantAuthorities, TenantDb,
+    RoutedKnowledgeStore, TenantAuthorities, TenantDb, TransactionGuard,
 };
 use spoke_connect::core::{
     CAPABILITY_SPOKE_HISTORY, CAPABILITY_SPOKE_JUDGMENT, CAPABILITY_SPOKE_KNOWLEDGE,
@@ -56,7 +56,6 @@ use spoke_operations::{
 };
 use spoke_schemas::host_capability_manifest::{ExtensionKey, ToolDescriptor};
 use spoke_schemas::{HostCapabilityManifest, Principal, Scope};
-use sqlx::Connection as _;
 use tokio::runtime::Handle;
 
 use crate::adoption::AdoptionRoute;
@@ -613,7 +612,7 @@ fn admit_adoption_grant(
             Ok(lease) => lease,
             Err(_) => return admission_storage_unavailable(),
         };
-        let mut transaction = match lease.begin_with("BEGIN").await {
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(transaction) => transaction,
             Err(_) => return admission_storage_unavailable(),
         };
@@ -624,9 +623,7 @@ fn admit_adoption_grant(
             &crate::adoption::ADOPTION_CAPABILITIES,
         )
         .await;
-        if transaction.rollback().await.is_err() {
-            lease.retire();
-        }
+        let _ = transaction.rollback().await;
         decided
     })
 }

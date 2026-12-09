@@ -13,7 +13,6 @@ use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
 use serde_json::json;
-use sqlx::Connection as _;
 use sqlx::{Sqlite, Transaction};
 use tokio::sync::Mutex;
 
@@ -26,6 +25,7 @@ use mindcore_spoke::authorize_knowledge;
 use mindcore_sqlite::minds::registered_collection;
 use mindcore_sqlite::{
     load_retirement_entry, read_entry, retirement_successors_of, write_entry, TenantAuthorities,
+    TransactionGuard,
 };
 use spoke_operations::{
     filter_knowledge_entries_by_scope, resolve_retirement_chain, spoke_reject, AdoptionPort,
@@ -101,19 +101,21 @@ impl AdoptionPort for AdoptionService {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        // Pending the approved Q02 transaction seam: this entry is still SQLx's own transaction.
         let mut lease = match selected.connection.acquire().await {
             Ok(lease) => lease,
             Err(error) => return SpokeResult::Reject(adoption_fault("begin", error)),
         };
-        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return SpokeResult::Reject(adoption_fault("begin", error)),
         };
         let outcome = adopt_in(&mut transaction, &self.source, principal, scope, request).await;
         let outcome = match outcome {
             SpokeResult::Ok(outcome) => outcome,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(adoption_refusal(reject)),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(adoption_refusal(reject));
+            }
         };
         let created = matches!(&outcome, AdoptionOutcome::Created(_));
         let response = match adopted(outcome) {

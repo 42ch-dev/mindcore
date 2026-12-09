@@ -3278,6 +3278,95 @@ async fn a_staged_review_rechecks_the_live_review_grant() {
     );
 }
 
+/// A capture refusal inside `settle_proposal` ends its own transaction before anything else uses
+/// the handle: the run still persists its report, and a later capture commits on the same lease.
+#[tokio::test]
+async fn a_refused_capture_ends_its_transaction_before_the_handle_serves_again() {
+    let fixture = fixture().await;
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let handle = reopen_with(
+        &fixture,
+        bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    // The first run creates the run's subject and captures under it.
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.settled", "settled line\n"))
+        .await);
+    let completed = ok(handle
+        .start_ingest(&run_request("run-settled", imported, "Record it."))
+        .await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+
+    // A fenced subject still passes the run's own subject step; the capture, which gates its write
+    // on the subject, refuses inside its transaction.
+    sqlx::query(
+        "UPDATE memory_subjects SET status = 'fenced' \
+         WHERE space_id = ? AND subject_id = 'subject_wren'",
+    )
+    .bind(&fixture.mind)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("fence the run's subject");
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.fenced", "fenced line\n"))
+        .await);
+    let refused = ok(handle
+        .start_ingest(&run_request("run-fenced", imported, "Record it."))
+        .await);
+    let report = refused.report.as_ref().expect("the refused run's report");
+    assert_eq!(report.proposals.len(), 1, "{report:?}");
+    assert_eq!(
+        report.proposals[0].outcome,
+        ProposalOutcome::Failed,
+        "{report:?}"
+    );
+    assert!(
+        report.proposals[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("the capture refused"),
+        "the refusal is the capture's own: {:?}",
+        report.proposals[0]
+    );
+
+    // The refused capture left no transaction open on the handle: a restored subject commits.
+    sqlx::query(
+        "UPDATE memory_subjects SET status = 'active' \
+         WHERE space_id = ? AND subject_id = 'subject_wren'",
+    )
+    .bind(&fixture.mind)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("restore the run's subject");
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.restored", "restored line\n"))
+        .await);
+    let completed = ok(handle
+        .start_ingest(&run_request("run-restored", imported, "Record it."))
+        .await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+}
+
 #[tokio::test]
 async fn a_stale_terminal_report_is_rebuilt_without_replaying_roles() {
     let attempts = Arc::new(AtomicUsize::new(0));
