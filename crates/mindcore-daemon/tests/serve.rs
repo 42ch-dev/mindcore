@@ -992,3 +992,64 @@ async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
 async fn a_bypassed_gate_admits_the_second_invoke_into_the_provider() {
     assert_overlap(false).await;
 }
+
+/// A host database this build cannot serve fails the start with its typed schema facts: the
+/// operator learns the kind and the offending version, not only the generic incompatibility text.
+#[tokio::test]
+async fn a_newer_host_store_names_its_schema_kind_and_version() {
+    use mindcore_daemon::lock::StoreLock;
+
+    let dir = TempDir::new().expect("a scratch directory");
+    let root = dir.path().join(STORE_FILE);
+    std::fs::create_dir_all(&root).expect("create the authority root");
+    let database = mindcore_daemon::lock::host_database(&root);
+    MindStore::open(&database)
+        .await
+        .expect("create the host store")
+        .close()
+        .await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
+        .await
+        .expect("open a raw pool on the host store");
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (9999, 'newer than this build', TRUE, X'00', -1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("record a version this build does not embed");
+    pool.close().await;
+
+    write_seed(dir.path());
+    let socket = dir.path().join(SOCKET_FILE);
+    let config = mindcore_daemon::config::load(&write(
+        dir.path(),
+        "daemon.toml",
+        &config_text(dir.path(), &socket),
+    ))
+    .expect("the config loads");
+    let store_path = mindcore_daemon::lock::canonical_store_path(&config.store_path)
+        .expect("the canonical root");
+    let lock = StoreLock::acquire(&store_path).expect("the start's lock");
+
+    let error = mindcore_daemon::serve::run(config, store_path, lock)
+        .await
+        .expect_err("a newer host store must not serve");
+    let mindcore_daemon::DaemonError::Store(message) = error else {
+        panic!("expected a store failure, got {error:?}");
+    };
+    assert!(
+        message.contains("schema_newer"),
+        "the typed kind is named: {message}"
+    );
+    assert!(
+        message.contains("9999"),
+        "the offending version is named: {message}"
+    );
+    assert!(
+        message.contains("applied") && message.contains("embedded"),
+        "the compared sets are named: {message}"
+    );
+}

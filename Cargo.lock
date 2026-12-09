@@ -3143,6 +3143,8 @@ dependencies = [
  "chrono",
  "ed25519-dalek 3.0.0",
  "futures-executor",
+ "libc",
+ "libsqlite3-sys",
  "log",
  "mindcore-base",
  "mindcore-spi",

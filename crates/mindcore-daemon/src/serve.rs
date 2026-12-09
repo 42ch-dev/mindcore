@@ -31,13 +31,13 @@ use mindcore_runtime::{
 use mindcore_spoke::entry::activation;
 use mindcore_spoke::entry::sweep::{SweepReport, Sweeper};
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_sqlite::{MindStore, TenantAuthorities};
+use mindcore_sqlite::{MindStore, StoreError, TenantAuthorities};
 use serde_json::json;
 use spoke_connect::remote::{
     connect_responder, ConnectResponder, ConnectResponderOptions, MemoryAdmission, RemoteIdentity,
     RemoteServePorts, Transport,
 };
-use spoke_operations::{spoke_ok, spoke_reject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{spoke_ok, spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{HostCapabilityManifest, Principal};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
@@ -293,7 +293,9 @@ pub async fn run(
     let drain = DrainRegistry::new();
     let store = MindStore::open(&database)
         .await
-        .map_err(|error| DaemonError::Store(format!("{}: {error}", database.display())))?
+        .map_err(|error| {
+            DaemonError::Store(format!("{}: {}", database.display(), store_reason(&error)))
+        })?
         .with_host_services(services.clone());
     let pool = store.pool();
     let tenants = match TenantAuthorities::open(store_path.clone()).await {
@@ -511,6 +513,51 @@ pub(crate) mod trace {
     }
 }
 
+/// The operator-facing reason an open failed, keeping a schema refusal's discriminating facts.
+///
+/// The addon's refusal envelope is unchanged; this is what a startup or rebuild message carries
+/// instead of the generic incompatibility text, so a downgrade names the schema class, the
+/// offending version and the sets that were compared.
+pub(crate) fn open_reason(reject: &SpokeReject) -> String {
+    let Some(details) = reject.details.as_ref() else {
+        return format!("{}: {}", reject.code, reject.message);
+    };
+    let Some(kind) = details.get("kind").and_then(|value| value.as_str()) else {
+        return format!("{}: {}", reject.code, reject.message);
+    };
+    let versions = |key: &str| {
+        details
+            .get(key)
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_i64())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let version = match details.get("version").and_then(|value| value.as_i64()) {
+        Some(version) => format!("version {version}"),
+        None => "version none".to_string(),
+    };
+    format!(
+        "{}: {} ({kind}, {version}, applied {:?}, embedded {:?})",
+        reject.code,
+        reject.message,
+        versions("applied"),
+        versions("embedded"),
+    )
+}
+
+/// [`open_reason`] for a direct store open, whose typed error is not a wire rejection.
+pub(crate) fn store_reason(error: &StoreError) -> String {
+    match error {
+        StoreError::Schema(refusal) => open_reason(&refusal.clone().into_spoke_reject()),
+        StoreError::Sqlx(error) => error.to_string(),
+    }
+}
+
 /// Warms and activates every tenant the daemon is configured to serve, before the surface exists.
 ///
 /// The set is the configured peer set plus whatever tenant directories already exist under the
@@ -555,8 +602,8 @@ async fn activate_tenants(
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => {
                 return Err(DaemonError::Store(format!(
-                    "tenant {tenant}: {}: {}",
-                    reject.code, reject.message
+                    "tenant {tenant}: {}",
+                    open_reason(&reject)
                 )))
             }
         };
@@ -1761,13 +1808,34 @@ mod tests {
 
         /// The serving side over this fixture's store. `surface` reads the store, so one fixture
         /// answers as many assemblies as a test needs.
-        fn serve(self) -> MindcoreServe {
+        ///
+        /// The temporary root travels with the surface: the served pool attaches the database's
+        /// WAL on its first statement, and a root removed first turns that statement into a storage
+        /// failure.
+        fn serve(self) -> Served {
             let tenants = self.tenants();
             let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-            expect_ok(
-                MindcoreServe::new(self.store, tenants, repos, false, |_| Ok(())),
-                "the serve assembly",
-            )
+            Served {
+                _dir: self._dir,
+                surface: expect_ok(
+                    MindcoreServe::new(self.store, tenants, repos, false, |_| Ok(())),
+                    "the serve assembly",
+                ),
+            }
+        }
+    }
+
+    /// The serving side plus the fixture's temporary root, kept alive while the surface is used.
+    struct Served {
+        _dir: TempDir,
+        surface: MindcoreServe,
+    }
+
+    impl std::ops::Deref for Served {
+        type Target = MindcoreServe;
+
+        fn deref(&self) -> &MindcoreServe {
+            &self.surface
         }
     }
 
@@ -1813,8 +1881,9 @@ mod tests {
     async fn the_default_surface_advertises_the_knowledge_faces_and_the_tools() {
         let fixture = Fixture::open().await;
         let config = fixture.config.clone();
+        let served = fixture.serve();
         let surface = expect_ok(
-            fixture.serve().surface(faces(&config)).await,
+            served.surface(faces(&config)).await,
             "assemble the default surface",
         );
         assert_eq!(capabilities(&surface.manifest), default_capabilities());
@@ -1879,6 +1948,70 @@ mod tests {
                 .is_some(),
             "the face is served"
         );
+    }
+
+    /// The operator-facing reason names the facts, never Rust's `Some`/`None` wrappers.
+    #[test]
+    fn a_schema_refusal_reason_prints_its_version_without_debug_wrappers() {
+        let reject = SpokeReject {
+            code: SpokeRejectCode::InvalidStatus,
+            message: "the database schema is not compatible with this build".to_string(),
+            details: serde_json::json!({
+                "kind": "schema_unrecognized",
+                "applied": [],
+                "embedded": [1, 2],
+                "version": null,
+            })
+            .as_object()
+            .cloned(),
+        };
+        let reason = super::open_reason(&reject);
+        assert!(reason.contains("version none"), "{reason}");
+        assert!(
+            !reason.contains("Some(") && !reason.contains("None"),
+            "no Debug wrapper reaches the operator: {reason}"
+        );
+
+        let newer = SpokeReject {
+            code: SpokeRejectCode::InvalidStatus,
+            message: "the database schema is not compatible with this build".to_string(),
+            details: serde_json::json!({
+                "kind": "schema_newer",
+                "applied": [1, 2, 9999],
+                "embedded": [1, 2],
+                "version": 9999,
+            })
+            .as_object()
+            .cloned(),
+        };
+        let reason = super::open_reason(&newer);
+        assert!(reason.contains("version 9999"), "{reason}");
+    }
+
+    /// The fixture's store root outlives the served surface: the served pool attaches the database's
+    /// WAL on its first statement, so an assembly that reads the registry must still find the root.
+    /// The module once dropped the root with the fixture, and that read failed as
+    /// "mind storage is unavailable".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_store_root_outlives_the_served_surface() {
+        let fixture = Fixture::open().await;
+        let root = fixture.config.store_path.clone();
+        let enabled = DaemonConfig {
+            adoption: Some(AdoptionConfig {
+                scope_id: "spoke-source".to_string(),
+                source: AdoptionSource {
+                    collection: "shared-source".to_string(),
+                },
+            }),
+            ..fixture.config.clone()
+        };
+        let served = fixture.serve();
+        assert!(root.is_dir(), "the root travels with the surface");
+        expect_ok(
+            served.surface(faces(&enabled)).await,
+            "the adoption assembly reads the registry",
+        );
+        assert!(root.is_dir(), "the root is still there after the read");
     }
 
     /// No config composes a memory face or an ownership conjunct, so neither family may ever be
@@ -1949,7 +2082,8 @@ mod tests {
             }),
             ..fixture.config.clone()
         };
-        match fixture.serve().surface(faces(&config)).await {
+        let served = fixture.serve();
+        match served.surface(faces(&config)).await {
             SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
             SpokeResult::Ok(_) => panic!("a taken adoption collection must not assemble"),
         }

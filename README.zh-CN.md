@@ -284,9 +284,12 @@ transport、身份、准入与 journal publisher。提供同样东西的嵌入�
 - **可解析的 provenance。** 被采纳的副本锚定到来源的 scope、entry 与 revision，并沿来源的
   retirement chain 解析，因此它命名的是存活终端，而不是已退休的中间跳。
 - **不可变的 migration。** 已发布的 migration 文件永不改变——lock 记录其 sha256——新 schema 以新增
-  文件追加。已应用集合是内嵌集合前缀的数据库可以重开，追加的文件会被应用；内嵌集合不含的版本
-  （`VersionMissing`）、校验和发生变化的文件（`VersionMismatch`），以及会在已存在表上重跑的待应用
-  文件（`ExecuteMigration`），都会被拒绝，而不是被转换。
+  文件追加。打开时会取 store 根目录的锁，并在同一条连接上完成 catalog 快照、WAL 与 migration，协作的
+  打开者因此串行。已应用集合是内嵌集合前缀的数据库可以重开并应用追加文件；更新、分叉、无法识别或
+  未完成的 schema 会按类型拒绝，主数据库与仍待检查点的 `-wal` 字节保持不变，绝不重建或转换。降级不是
+  恢复手段：更新的 store 需要内嵌全部已应用版本号的构建；checksum 冲突只在某构建内嵌该版本文件的校验和
+  与记录完全一致时才能打开；gap 会被内嵌集合仍包含该缺失版本的构建拒绝（含仍包含它的 producer）；内嵌集合以
+  已观测已应用版本为前缀且校验和一致的构建可以打开；dirty 状态同样需要已知良好副本或修复。
 
 `open` 接受与拒绝哪些数据库见[存储兼容性](docs/storage-compatibility.md)；其背后的版本策略见
 [SemVer](docs/semver.md)。

@@ -1,12 +1,11 @@
 //! The storage contract `docs/storage-compatibility.md` states, proven against `MindStore::open`:
 //! a database the embedded set produced reopens, and a database whose `_sqlx_migrations` row set
-//! does not match the embedded set is refused by the migrator rather than served.
+//! does not match the embedded set is refused by name rather than served.
 
 use std::path::Path;
 
-use mindcore_sqlite::MindStore;
-use sqlx::migrate::MigrateError;
-use sqlx::{Error, SqlitePool};
+use mindcore_sqlite::{MindStore, SchemaRefusal, SchemaRefusalKind, StoreError};
+use sqlx::SqlitePool;
 
 /// A pool on the same file without the migrator, so a test can inspect or doctor the applied rows.
 async fn raw_pool(path: &Path) -> SqlitePool {
@@ -21,11 +20,11 @@ async fn raw_pool(path: &Path) -> SqlitePool {
         .expect("open a raw pool on the store file")
 }
 
-/// The refusal path is SQLx's: `open` returns `Error::Migrate` carrying the `MigrateError`.
-fn migrate_error(error: Error) -> MigrateError {
+/// `open` refuses a schema it cannot serve with a named, typed refusal.
+fn refusal(error: StoreError) -> SchemaRefusal {
     match error {
-        Error::Migrate(error) => *error,
-        other => panic!("expected a migration refusal, got {other:?}"),
+        StoreError::Schema(refusal) => refusal,
+        StoreError::Sqlx(error) => panic!("expected a schema refusal, got {error:?}"),
     }
 }
 
@@ -40,6 +39,194 @@ fn embedded_versions(embedded: &sqlx::migrate::Migrator) -> Vec<i64> {
     versions.sort_unstable();
     versions
 }
+
+/// The seeded rows, as (table, columns present in the oldest published set, primary-key order).
+/// The same query runs before and after the migration, so a column added later is compared only
+/// through the values that were already there.
+const PRESERVED_TABLES: [(&str, &[&str], &str); 7] = [
+    (
+        "memory_spaces",
+        &[
+            "space_id",
+            "display_name",
+            "authority_host_id",
+            "authority_generation",
+            "status",
+            "revision",
+            "created_at",
+        ],
+        "space_id",
+    ),
+    (
+        "memory_subjects",
+        &[
+            "space_id",
+            "subject_id",
+            "kind_ns",
+            "kind_id",
+            "status",
+            "fenced_contexts_json",
+            "revision",
+            "created_at",
+        ],
+        "space_id, subject_id",
+    ),
+    (
+        "memory_grants",
+        &[
+            "grant_id",
+            "space_id",
+            "subject_id",
+            "principal_id",
+            "capabilities_json",
+            "context_ids_json",
+            "shared_access",
+            "expires_at",
+            "revoked_at",
+            "revision",
+            "created_at",
+        ],
+        "grant_id",
+    ),
+    (
+        "memory_records",
+        &[
+            "record_id",
+            "space_id",
+            "subject_id",
+            "kind",
+            "content_json",
+            "scope_visibility",
+            "scope_context_id",
+            "provenance_json",
+            "import_ref_json",
+            "occurred_at",
+            "tombstone_json",
+            "revision",
+            "created_at",
+            "updated_at",
+        ],
+        "record_id",
+    ),
+    (
+        "memory_receipts",
+        &[
+            "receipt_id",
+            "space_id",
+            "requester_principal_id",
+            "op",
+            "idempotency_key",
+            "payload_digest",
+            "status",
+            "result_json",
+            "error_json",
+            "created_at",
+            "completed_at",
+            "owner_id",
+            "lease_expires_at",
+        ],
+        "receipt_id",
+    ),
+    (
+        "knowledge_entries",
+        &[
+            "collection",
+            "entry_id",
+            "revision",
+            "history_floor_revision",
+            "payload",
+            "cognition_head_seq",
+            "superseded_by",
+            "created_at",
+            "updated_at",
+        ],
+        "collection, entry_id",
+    ),
+    (
+        "knowledge_entry_revisions",
+        &[
+            "collection",
+            "entry_id",
+            "revision",
+            "payload",
+            "cognition_head_seq",
+            "recorded_at",
+        ],
+        "collection, entry_id, revision",
+    ),
+];
+
+/// The rows above plus the prune-dedup history, as canonical JSON so one comparison covers every
+/// column without a per-table tuple that has to be edited when a migration appends one.
+async fn preserved_rows(pool: &SqlitePool) -> Vec<String> {
+    let mut snapshot = Vec::new();
+    for (table, columns, order) in PRESERVED_TABLES {
+        snapshot.push(rows_json(pool, table, columns, order).await);
+    }
+    snapshot.push(
+        rows_json(
+            pool,
+            "history_dedup",
+            &[
+                "namespace",
+                "key",
+                "principal",
+                "payload_digest",
+                "outcome_json",
+            ],
+            "namespace, key",
+        )
+        .await,
+    );
+    snapshot
+}
+
+async fn rows_json(pool: &SqlitePool, table: &str, columns: &[&str], order: &str) -> String {
+    let columns = columns.join(", ");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT json_group_array(json_array({columns})) \
+         FROM (SELECT * FROM {table} ORDER BY {order})"
+    )))
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| panic!("read {table}: {error}"))
+}
+
+/// One row in each preserved plane, written into the oldest published set.
+const SEED_ROWS: [&str; 8] = [
+    "INSERT INTO memory_spaces \
+     (space_id, display_name, authority_host_id, authority_generation, status, revision, created_at) \
+     VALUES ('spc_wren', 'Wren', 'host-1', 1, 'active', 1, '2026-11-20T09:20:01.123Z')",
+    "INSERT INTO memory_subjects \
+     (space_id, subject_id, status, revision, created_at) \
+     VALUES ('spc_wren', 'wren', 'active', 1, '2026-11-20T09:20:02.123Z')",
+    "INSERT INTO memory_grants \
+     (grant_id, space_id, subject_id, principal_id, capabilities_json, revision, created_at) \
+     VALUES ('grant_wren', 'spc_wren', 'wren', 'caller_wren', '[\"memory.recall\"]', 1, \
+             '2026-11-20T09:20:03.123Z')",
+    "INSERT INTO memory_records \
+     (record_id, space_id, subject_id, kind, content_json, scope_visibility, provenance_json, \
+      revision, created_at, updated_at) \
+     VALUES ('rec_wren', 'spc_wren', 'wren', 'note', \
+             '{\"text\":\"the ferry leaves at first light\"}', 'shared', '{}', 1, \
+             '2026-11-20T09:20:04.123Z', '2026-11-20T09:20:04.123Z')",
+    "INSERT INTO memory_receipts \
+     (receipt_id, space_id, requester_principal_id, op, idempotency_key, payload_digest, status, \
+      result_json, created_at, completed_at) \
+     VALUES ('rcpt_wren', 'spc_wren', 'caller_wren', 'memory.records.capture', 'idem_wren', \
+             'digest_wren', 'committed', '{\"ok\":true}', '2026-11-20T09:20:05.123Z', \
+             '2026-11-20T09:20:05.123Z')",
+    "INSERT INTO knowledge_entries \
+     (collection, entry_id, revision, payload, created_at, updated_at) \
+     VALUES ('mind:spc_wren', 'entry_wren', 2, '{\"title\":\"Wren\"}', \
+             '2026-11-20T09:20:06.123Z', '2026-11-20T09:20:07.123Z')",
+    "INSERT INTO knowledge_entry_revisions \
+     (collection, entry_id, revision, payload, cognition_head_seq, recorded_at) \
+     VALUES ('mind:spc_wren', 'entry_wren', 1, '{\"title\":\"Wren, draft\"}', NULL, \
+             '2026-11-20T09:20:06.123Z')",
+    "INSERT INTO history_dedup (namespace, key, principal, payload_digest, outcome_json) \
+     VALUES ('mind:spc_wren', 'retry_wren', 'caller_wren', 'digest_wren', '{\"ok\":true}')",
+];
 
 #[tokio::test]
 async fn embedded_set_reopens() {
@@ -80,14 +267,14 @@ async fn applied_version_outside_the_embedded_set_is_refused() {
     .expect("record the foreign migration");
     pool.close().await;
 
-    let error = MindStore::open(&path)
-        .await
-        .err()
-        .expect("an applied version outside the embedded set is refused");
-    match migrate_error(error) {
-        MigrateError::VersionMissing(version) => assert_eq!(version, ABSENT),
-        other => panic!("expected VersionMissing({ABSENT}), got {other:?}"),
-    }
+    let refused = refusal(
+        MindStore::open(&path)
+            .await
+            .err()
+            .expect("an applied version outside the embedded set is refused"),
+    );
+    assert_eq!(refused.kind, SchemaRefusalKind::NewerSchema);
+    assert_eq!(refused.version, Some(ABSENT));
 }
 
 #[tokio::test]
@@ -107,14 +294,14 @@ async fn applied_migration_with_a_changed_checksum_is_refused() {
         .expect("diverge the recorded checksum");
     pool.close().await;
 
-    let error = MindStore::open(&path)
-        .await
-        .err()
-        .expect("an edited migration is refused");
-    match migrate_error(error) {
-        MigrateError::VersionMismatch(version) => assert_eq!(version, 1),
-        other => panic!("expected VersionMismatch(1), got {other:?}"),
-    }
+    let refused = refusal(
+        MindStore::open(&path)
+            .await
+            .err()
+            .expect("an edited migration is refused"),
+    );
+    assert_eq!(refused.kind, SchemaRefusalKind::DivergentSchema);
+    assert_eq!(refused.version, Some(1));
 }
 
 #[tokio::test]
@@ -134,14 +321,16 @@ async fn applied_set_missing_a_recorded_version_is_refused() {
         .expect("drop the applied record");
     pool.close().await;
 
-    let error = MindStore::open(&path)
-        .await
-        .err()
-        .expect("an applied set that lost a version is refused");
-    match migrate_error(error) {
-        MigrateError::ExecuteMigration(_, version) => assert_eq!(version, 1),
-        other => panic!("expected ExecuteMigration for version 1, got {other:?}"),
-    }
+    let refused = refusal(
+        MindStore::open(&path)
+            .await
+            .err()
+            .expect("an applied set that lost a version is refused"),
+    );
+    // The remaining applied rows are all embedded, so the set is a divergent prefix: version 1 is
+    // the first missing one.
+    assert_eq!(refused.kind, SchemaRefusalKind::DivergentSchema);
+    assert_eq!(refused.version, Some(1));
 }
 
 #[tokio::test]
@@ -325,7 +514,7 @@ fn assert_published_bytes(embedded: &sqlx::migrate::Migrator) {
 /// unopenable — the failure this test exists to catch.
 ///
 /// Mutation: append the pending table to `0006` again, and either the pinned checksum above fails
-/// or the `MindStore::open` below refuses with `VersionMismatch`.
+/// or the `MindStore::open` below refuses with a `DivergentSchema` refusal.
 #[tokio::test]
 async fn a_database_that_applied_0006_takes_0007_and_0008() {
     let temp = tempfile::tempdir().expect("private temporary root");
@@ -603,6 +792,202 @@ async fn a_projection_current_before_0014_is_marked_for_reindex() {
     assert!(
         kind.is_none(),
         "the old row keeps its values until the reindex rewrites it"
+    );
+    store.close().await;
+}
+
+/// A database at the oldest published set keeps its Memory, Knowledge, grants, receipts and
+/// history rows across every appended migration, row for row.
+///
+/// The "old" set is built from the live `0001_init.sql` after the published-bytes pin runs, so an
+/// edit to that file fails here instead of defining a new "old" database that reopens cleanly.
+#[tokio::test]
+async fn an_older_store_keeps_every_row_while_it_migrates_forward() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+
+    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
+    let expected = embedded_versions(&embedded);
+    let oldest = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version == 1)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let pool = raw_pool(&path).await;
+    oldest.run(&pool).await.expect("write a 0.1.0 database");
+    for statement in SEED_ROWS {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("seed a row the migration must keep");
+    }
+    let before = preserved_rows(&pool).await;
+    pool.close().await;
+
+    let store = MindStore::open(&path)
+        .await
+        .expect("a 0.1.0 database migrates forward");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&store.pool())
+            .await
+            .expect("read the applied set");
+    assert_eq!(applied, expected, "every appended file applied");
+    assert_eq!(
+        preserved_rows(&store.pool()).await,
+        before,
+        "Memory, Knowledge, grants, receipts and history rows are unchanged"
+    );
+    let revoked: Option<String> = sqlx::query_scalar(
+        "SELECT revoked_at FROM knowledge_entries \
+         WHERE collection = 'mind:spc_wren' AND entry_id = 'entry_wren'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .expect("read the appended column");
+    assert_eq!(
+        revoked, None,
+        "a column appended after the row still defaults for it"
+    );
+    store.close().await;
+}
+
+/// A migration that fails after earlier statements in the same file already ran leaves none of
+/// them behind: the file rolls back, no handle is served, and a reopen fails the same way.
+///
+/// The failure is injected into the database, never into a published file: `0008` alters
+/// `knowledge_entries`, rebuilds the live index, then creates `knowledge_rev`. The fixture creates
+/// that last table first, so the file fails at its fourth statement after the first three wrote.
+#[tokio::test]
+async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+
+    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
+    let versions = embedded_versions(&embedded);
+    let older = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version <= 7)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let pool = raw_pool(&path).await;
+    older.run(&pool).await.expect("write a 0007 database");
+    // The rows a failed upgrade must not lose: one in each Memory plane, the Knowledge entry and
+    // its revision, and the prune-dedup history. The snapshot below compares them value by value.
+    for statement in SEED_ROWS {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("seed user data the failing migration must keep");
+    }
+    let before = preserved_rows(&pool).await;
+    sqlx::query("CREATE TABLE knowledge_rev (marker TEXT NOT NULL)")
+        .execute(&pool)
+        .await
+        .expect("pre-create the table 0008 creates last");
+    sqlx::query("INSERT INTO knowledge_rev (marker) VALUES ('injected')")
+        .execute(&pool)
+        .await
+        .expect("mark the injected table");
+    pool.close().await;
+
+    let error = MindStore::open(&path)
+        .await
+        .err()
+        .expect("the appended migration fails");
+    assert!(
+        matches!(error, StoreError::Sqlx(_)),
+        "a failed migration is a storage failure, not a schema refusal: {error:?}"
+    );
+
+    let pool = raw_pool(&path).await;
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .expect("read the applied set after the failure");
+    assert_eq!(
+        applied,
+        versions[..7].to_vec(),
+        "the failed file is not recorded as applied"
+    );
+    let revoked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('knowledge_entries') WHERE name = 'revoked_at'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the preserved table's columns");
+    assert_eq!(
+        revoked, 0,
+        "the ALTER that ran before the failure rolled back"
+    );
+    let live_index: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_knowledge_entries_live'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the live index");
+    assert!(
+        !live_index.contains("revoked_at"),
+        "the index rebuild that ran before the failure rolled back: {live_index}"
+    );
+    let marker: String = sqlx::query_scalar("SELECT marker FROM knowledge_rev")
+        .fetch_one(&pool)
+        .await
+        .expect("the injected table is still the fixture's");
+    let after_failure = preserved_rows(&pool).await;
+    pool.close().await;
+    assert_eq!(marker, "injected", "the failing migration wrote nothing");
+    assert_eq!(
+        after_failure, before,
+        "every seeded Memory and Knowledge row survives the failed migration unchanged"
+    );
+
+    assert!(
+        MindStore::open(&path).await.is_err(),
+        "a store with a failing pending file is never served half-upgraded"
+    );
+
+    // Removing the injection lets the same file take the rest: the failed attempt left no
+    // partial state behind, only the records it did not touch.
+    let pool = raw_pool(&path).await;
+    sqlx::query("DROP TABLE knowledge_rev")
+        .execute(&pool)
+        .await
+        .expect("remove the injected table");
+    pool.close().await;
+    let store = MindStore::open(&path)
+        .await
+        .expect("the rolled-back file takes the remaining migrations");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&store.pool())
+            .await
+            .expect("read the applied set after the retry");
+    assert_eq!(
+        applied, versions,
+        "the retry applies the whole embedded set"
+    );
+    assert_eq!(
+        preserved_rows(&store.pool()).await,
+        before,
+        "the retry keeps every seeded row value-for-value"
     );
     store.close().await;
 }
