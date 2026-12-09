@@ -56,27 +56,28 @@ impl Fence {
             .abandon(Box::new(move || drop(transaction)));
     }
 
-    /// Commit when the work stands, roll back otherwise.
+    /// Commit when the work stands, roll back otherwise, and report what the database answered.
     ///
-    /// A commit must stand before its caller continues, so it is driven on the host's completion
-    /// executor; the transaction is consumed either way, so a later drop cannot complete it a
-    /// second time. A rollback needs nothing from the caller: the transaction is abandoned, which
-    /// queues it on the connection instead of blocking any thread — an awaiting caller's runtime
-    /// included. A failure leaves the connection unusable; the caller surfaces it rather than
-    /// reporting cleanup that did not happen. A fence is never completed by `Drop`: its owner
-    /// completes it, and a submission the host refused is released through `Completion::abandon`.
+    /// Both outcomes are driven on the host's completion executor and observed here: a rollback
+    /// failure is the caller's to surface exactly as a commit failure is, never a silent success.
+    /// The executor is where a worker should complete a fence — only a composition with no
+    /// executor of its own, whose worker is the thread already holding the pool, completes it
+    /// inline. The transaction is consumed either way, so a later drop cannot complete it a second
+    /// time. A failure leaves the connection unusable. A fence is never completed by `Drop`: its
+    /// owner completes it, and a submission the host refused is released through
+    /// [`Completion::abandon`].
     pub fn complete(&mut self, commit: bool) -> Result<(), String> {
-        if !commit {
-            self.hand_off();
-            return Ok(());
-        }
         let Some(transaction) = self.transaction.take() else {
             return Ok(());
         };
         let outcome = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&outcome);
         let task: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
-            let result = transaction.commit().await;
+            let result = if commit {
+                transaction.commit().await
+            } else {
+                transaction.rollback().await
+            };
             *slot.lock().expect("the fence outcome slot") = Some(result);
         });
         match self.services.completion().complete(task) {
