@@ -396,13 +396,13 @@ impl Fixture {
         let store = MindStore::open(&self.host_db)
             .await
             .expect("the fixture's store reopens");
-        mindcore_runtime::MindcoreServe::new(
+        ok(mindcore_runtime::MindcoreServe::new(
             store,
             self.repos.authorities().clone(),
             self.repos.clone(),
             false,
             |_| Ok(()),
-        )
+        ))
     }
 
     /// The production facade handle over this fixture: the same composition both entry paths read.
@@ -2583,7 +2583,7 @@ async fn an_authenticated_open_refuses_two_host_compositions() {
             message,
             ..
         }) => assert_eq!(
-            message, "the authenticated handle cannot serve two host compositions",
+            message, "the assembly cannot serve two host compositions",
             "the refusal names the composition contract"
         ),
         SpokeResult::Reject(other) => panic!("unexpected refusal: {other:?}"),

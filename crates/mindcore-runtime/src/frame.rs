@@ -1206,12 +1206,64 @@ mod tests {
     };
     use mindcore_sqlite::TenantAuthorities;
 
+    fn ok<T>(answer: SpokeResult<T>) -> T {
+        match answer {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        }
+    }
+
     fn principal(tenant: &str) -> Principal {
         serde_json::from_value(serde_json::json!({
             "principal_id": "test",
             "extensions": { "mindcore": { "tenant": tenant } }
         }))
         .unwrap()
+    }
+
+    /// Q01-AC46: the serve assembly validates one composition even when no override builder runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_serve_assembly_refuses_two_host_compositions() {
+        use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, HostServices};
+
+        struct Pending;
+        impl mindcore_spi::Timer for Pending {
+            fn sleep(&self, _duration: std::time::Duration) -> mindcore_spi::DeadlineTimer {
+                mindcore_spi::DeadlineTimer::new(Box::pin(std::future::pending()))
+            }
+        }
+        struct Inline;
+        impl Blocking for Inline {
+            fn call(
+                &self,
+                job: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn std::any::Any + Send>> {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .map_err(BlockingJoin::new);
+                BlockingOutcome::new(Box::pin(std::future::ready(outcome)))
+            }
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(ok(TenantAuthorities::open(temp.path().join("root")).await));
+        let store = mindcore_sqlite::MindStore::open(&temp.path().join("host.db"))
+            .await
+            .unwrap();
+        let repos = Arc::new(
+            mindcore_spoke::entry::TenantRepos::new(Arc::clone(&authorities))
+                .with_host_services(HostServices::new(Arc::new(Pending), Arc::new(Inline))),
+        );
+        let refused = crate::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
+        match refused {
+            SpokeResult::Reject(refusal) => {
+                assert_eq!(refusal.code, SpokeRejectCode::InternalError);
+                assert_eq!(
+                    refusal.message,
+                    "the assembly cannot serve two host compositions"
+                );
+            }
+            SpokeResult::Ok(_) => panic!("a mixed serve assembly must never be built"),
+        }
     }
 
     /// Q01-AC39: the frame's head inventory and attribution walk are one owned job, so they run on
@@ -1417,7 +1469,13 @@ mod tests {
         let store = mindcore_sqlite::MindStore::open(&temp.path().join("host.db"))
             .await
             .unwrap();
-        let serve = crate::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
+        let serve = ok(crate::MindcoreServe::new(
+            store,
+            authorities,
+            repos,
+            false,
+            |_| Ok(()),
+        ));
         let composition = match serve
             .frame_composition_for_authenticated_principal(principal("acme"))
             .await

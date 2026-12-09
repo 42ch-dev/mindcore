@@ -224,6 +224,11 @@ pub async fn write(
     request: &GateRequest<'_>,
     services: &HostServices,
 ) -> SpokeResult<Receipt> {
+    // A direct gate call is an assembly point too: the store it mutates and the seams it was handed
+    // must name one composition, or the same write would run deadlines and Git jobs on two hosts.
+    if !store.services().same_composition(services) {
+        return SpokeResult::Reject(super::composition_refusal());
+    }
     match steps(pool, store, request, services).await {
         SpokeResult::Ok(Receipt::Unknown) => unsettled(),
         other => other,
@@ -275,7 +280,8 @@ struct PublishedJob<T> {
 /// same order: the fence's rollback first, then the cleanup, then the exclusion.
 struct PublicationGuard {
     fence: sqlx::Transaction<'static, sqlx::Sqlite>,
-    exclusion: mindcore_knowledge::store::WriterExclusion,
+    /// The tenant exclusion and drain registration this write already holds.
+    ownership: mindcore_knowledge::store::StoreOwnership,
 }
 
 /// Run the three-segment release: SQL preparation, direct Git cleanup on this worker, SQL finish.
@@ -289,7 +295,7 @@ fn release_on_host(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     observed: &WriteIntent,
-    ownership: sweep::CleanupOwnership,
+    ownership: mindcore_knowledge::store::StoreOwnership,
 ) -> SpokeResult<sweep::Release> {
     let _ownership = ownership;
     if let Some(answer) = sweep::ReleaseCleanup::terminal(observed) {
@@ -332,7 +338,6 @@ async fn publish_guarded<T: Send + 'static>(
     store: GitDocumentStore,
     observed: WriteIntent,
     guard: PublicationGuard,
-    registration: Option<mindcore_spi::WorkerRegistration>,
     job: impl FnOnce() -> Result<T, KnowledgeError> + Send + 'static,
 ) -> Result<PublishedJob<T>, SpokeReject> {
     let completion_services = services.clone();
@@ -344,14 +349,13 @@ async fn publish_guarded<T: Send + 'static>(
     let abandon_store = store.clone();
     let release_observed = observed.clone();
     let abandon_observed = observed.clone();
-    let job_registration = registration.clone();
     mindcore_spi::off_caller_guarded(
         services,
         guard,
         move |guard| {
             // The host refused the job: roll the pooled transaction back on the host's executor
             // and run the same ordered cleanup, never on the submitting thread.
-            let PublicationGuard { fence, exclusion } = guard;
+            let PublicationGuard { fence, ownership } = guard;
             let mut fence = mindcore_sqlite::Fence::new(fence, abandon_services.clone());
             let _ = fence.complete(false);
             let _ = release_on_host(
@@ -359,15 +363,12 @@ async fn publish_guarded<T: Send + 'static>(
                 &abandon_pool,
                 &abandon_store,
                 &abandon_observed,
-                sweep::CleanupOwnership {
-                    registration,
-                    exclusion,
-                },
+                ownership,
             );
         },
         move |cancelled: mindcore_spi::Cancelled, guard: PublicationGuard| {
-            let _job_registration = job_registration;
-            let PublicationGuard { fence, exclusion } = guard;
+            let PublicationGuard { fence, ownership } = guard;
+            let _job_ownership = &ownership;
             let mut fence = mindcore_sqlite::Fence::new(fence, job_services);
             #[cfg(test)]
             receipt::gate::park_armed(
@@ -384,10 +385,7 @@ async fn publish_guarded<T: Send + 'static>(
                         &release_pool,
                         &release_store,
                         &release_observed,
-                        sweep::CleanupOwnership {
-                            registration: None,
-                            exclusion,
-                        },
+                        ownership,
                     );
                     std::panic::resume_unwind(payload);
                 }
@@ -405,10 +403,7 @@ async fn publish_guarded<T: Send + 'static>(
                         &release_pool,
                         &release_store,
                         &release_observed,
-                        sweep::CleanupOwnership {
-                            registration: None,
-                            exclusion,
-                        },
+                        ownership,
                     ))
                 }
             } else {
@@ -602,6 +597,11 @@ async fn steps(
         }
     }
 
+    // The guards one write holds from the attempt it installs to the SQL cleanup that releases it.
+    // They are passed to `unwind` when it runs, and to the publication job when one is submitted, so
+    // no path re-acquires (and self-deadlocks) or drops them before the cleanup needs them.
+    let mut held: Option<mindcore_knowledge::store::StoreOwnership> = None;
+
     // Steps 2 and 3. §2.1 allocates one fence for **every** target before validation runs, so the
     // two are separate passes: a malformed candidate on target A can never report itself in place
     // of target B's version conflict, and the refusal class does not depend on the input order.
@@ -612,7 +612,7 @@ async fn steps(
         match fence(store, target).await {
             SpokeResult::Ok(fence) => fenced.push(fence),
             SpokeResult::Reject(reject) => {
-                ok!(unwind(pool, store, &observed).await);
+                ok!(unwind(pool, store, &observed, held.take()).await);
                 return SpokeResult::Reject(reject);
             }
         }
@@ -622,7 +622,7 @@ async fn steps(
         let resolution = match validate(store, index, target, &fenced[index]).await {
             SpokeResult::Ok(resolution) => resolution,
             SpokeResult::Reject(reject) => {
-                ok!(unwind(pool, store, &observed).await);
+                ok!(unwind(pool, store, &observed, held.take()).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -633,11 +633,11 @@ async fn steps(
     let attempt = match super::begin_attempt_owned(store).await {
         Ok(Ok(attempt)) => attempt,
         Ok(Err(error)) => {
-            ok!(unwind(pool, store, &observed).await);
+            ok!(unwind(pool, store, &observed, held.take()).await);
             return SpokeResult::Reject(store_refusal(error, "the attempt"));
         }
         Err(reject) => {
-            ok!(unwind(pool, store, &observed).await);
+            ok!(unwind(pool, store, &observed, held.take()).await);
             return SpokeResult::Reject(reject);
         }
     };
@@ -684,18 +684,18 @@ async fn steps(
         installed
     };
     let Some(sequence) = installed else {
-        // The replay discard mutates Git before its settlement: register it too.
-        let _registration = store
-            .mutating_work_registry()
-            .map(|registry| registry.register());
-        // The guard revokes the uninstalled attempt nonblockingly when this call returns.
+        // The guard revokes the uninstalled attempt nonblockingly when it drops here; releasing its
+        // exclusion first keeps the settlement below from waiting on a guard this call still holds.
+        drop(attempt);
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
         // so its receipt is the answer. `unknown` says no durable record proves this request
         // published — the put boundary refuses it rather than echo the submitted entry.
         return settle_receipt(pool, store, request, services).await;
     };
-    // Confirmed installation: ownership moves from the guard to the row's recovery path.
-    let attempt = attempt.install();
+    // Confirmed installation: ownership moves from the guard to the row's recovery path, and the
+    // guards the mint job held stay with this write through its publication cleanup.
+    let (attempt, ownership) = attempt.install();
+    held = Some(ownership);
     observed = advanced(observed, &attempt, sequence);
 
     #[cfg(test)]
@@ -733,11 +733,11 @@ async fn steps(
         {
             Ok(Ok(candidate)) => candidate,
             Ok(Err(error)) => {
-                ok!(unwind(pool, store, &observed).await);
+                ok!(unwind(pool, store, &observed, held.take()).await);
                 return SpokeResult::Reject(stage_refusal(error));
             }
             Err(reject) => {
-                ok!(unwind(pool, store, &observed).await);
+                ok!(unwind(pool, store, &observed, held.take()).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -758,13 +758,13 @@ async fn steps(
     )
     .await)
     {
-        ok!(unwind(pool, store, &observed).await);
+        ok!(unwind(pool, store, &observed, held.take()).await);
         return internal("this attempt no longer owns the witness of its own staging");
     }
 
     // Step 5: the declared dependencies, once, after the last stage.
     if let SpokeResult::Reject(reject) = deps::check_dependencies(store, &observed).await {
-        ok!(unwind(pool, store, &observed).await);
+        ok!(unwind(pool, store, &observed, held.take()).await);
         return SpokeResult::Reject(reject);
     }
 
@@ -784,7 +784,7 @@ async fn steps(
     let operation = match operation_id_of(request) {
         SpokeResult::Ok(operation) => operation,
         SpokeResult::Reject(reject) => {
-            ok!(unwind(pool, store, &observed).await);
+            ok!(unwind(pool, store, &observed, held.take()).await);
             return SpokeResult::Reject(reject);
         }
     };
@@ -794,7 +794,7 @@ async fn steps(
     let legacy_operation = match operation_id(request.principal_id, request.request_id) {
         Ok(operation) => operation,
         Err(error) => {
-            ok!(unwind(pool, store, &observed).await);
+            ok!(unwind(pool, store, &observed, held.take()).await);
             return SpokeResult::Reject(store_refusal(error, "the legacy operation id"));
         }
     };
@@ -803,7 +803,7 @@ async fn steps(
         match receipt::decided_operation(&reads, operation, legacy_operation, collection).await {
             SpokeResult::Ok(operation) => operation,
             SpokeResult::Reject(reject) => {
-                ok!(unwind(pool, store, &observed).await);
+                ok!(unwind(pool, store, &observed, held.take()).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -812,10 +812,9 @@ async fn steps(
     // fence is completed before any of them runs. The fence itself moves into the worker's job:
     // a cancelled request cannot release it while the publication still moves the head, and the
     // worker commits it before the post-fence settlement below.
-    // The tenant's writer exclusion is taken **before** the fence and travels with it: the fence
-    // is a pooled transaction that returns its connection before cleanup starts, so only this
-    // guard can keep a competing writer out until the release's last SQL statement.
-    let exclusion = store.acquire_writer_exclusion().await;
+    // The tenant's writer exclusion was taken before the attempt was minted and travels with it:
+    // the fence is a pooled transaction that returns its connection before cleanup starts, so only
+    // that guard can keep a competing writer out until the release's last SQL statement.
     #[cfg(test)]
     receipt::gate::park_armed(
         store.repository_path(),
@@ -825,15 +824,16 @@ async fn steps(
         let fence = match publish_fence(pool).await {
             SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => {
-                drop(exclusion);
-                ok!(unwind(pool, store, &observed).await);
+                // Nothing was submitted: the ownership is still this frame's, and the fence it
+                // guards was never taken, so the unwind reuses it.
+                ok!(unwind(pool, store, &observed, held.take()).await);
                 return SpokeResult::Reject(reject);
             }
         };
         let owned = store.clone();
-        let registration = store
-            .mutating_work_registry()
-            .map(|registry| registry.register());
+        let ownership = held
+            .take()
+            .expect("an installed attempt holds the write's ownership");
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
             let candidate = candidate.clone();
@@ -842,8 +842,7 @@ async fn steps(
                 pool.clone(),
                 store.clone(),
                 observed.clone(),
-                PublicationGuard { fence, exclusion },
-                registration,
+                PublicationGuard { fence, ownership },
                 move || owned.publish_sync(&attempt, &candidate),
             )
             .await
@@ -865,8 +864,7 @@ async fn steps(
                 pool.clone(),
                 store.clone(),
                 observed.clone(),
-                PublicationGuard { fence, exclusion },
-                registration,
+                PublicationGuard { fence, ownership },
                 move || {
                     owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
                 },
@@ -1469,8 +1467,9 @@ async fn unwind(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     observed: &WriteIntent,
+    held: Option<mindcore_knowledge::store::StoreOwnership>,
 ) -> SpokeResult<()> {
-    match sweep::release(pool, store, observed).await {
+    match sweep::release_holding(pool, store, observed, held).await {
         SpokeResult::Ok(_) => SpokeResult::Ok(()),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
@@ -1579,13 +1578,19 @@ async fn settle_own_batch(
     operation: &OperationId,
     services: &HostServices,
 ) -> SpokeResult<()> {
+    // The second replay probe: a worker that did not finish keeps its own refusal. Only the
+    // authoritative `Ok(false)` means "this operation owns no decision"; a refusal is never read as
+    // one, and its exact message/details travel unchanged.
     let has_decision = super::git_job(store, {
         let operation = operation.clone();
         move |store| store.has_batch(&operation)
     })
     .await;
-    if !matches!(has_decision, Ok(Ok(true))) {
-        return SpokeResult::Ok(());
+    match has_decision {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return SpokeResult::Ok(()),
+        Ok(Err(error)) => return SpokeResult::Reject(store_refusal(error, "the decision")),
+        Err(reject) => return SpokeResult::Reject(reject),
     }
     // A settlement failure is this call's answer: the decision's I2 row did not stand, so a
     // success receipt here would hide a failed durable write from the caller. The settled Git
@@ -1982,7 +1987,12 @@ mod tests {
             "the authority root",
         ));
         let db = expect_ok(authorities.for_tenant("acme").await, "acme");
-        let repos = Arc::new(crate::entry::TenantRepos::new(Arc::clone(&authorities)));
+        // The fixture composes the one host its calls are made with: the store, the cache and the
+        // services a test passes to `write` must be the same composition.
+        let repos = Arc::new(
+            crate::entry::TenantRepos::new(Arc::clone(&authorities))
+                .with_host_services(bare_services().clone()),
+        );
         let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
         expect_ok(activation::activate(&db.pool).await, "activation");
         Fixture {
@@ -2122,9 +2132,15 @@ mod tests {
         let pool = fixture.db.pool.clone();
         let (services, gate) = crate::entry::host_fixture::gated();
         let fence = expect_ok(super::publish_fence(&pool).await, "the publication fence");
-        let exclusion = fixture.store.acquire_writer_exclusion().await;
+        let guard = crate::entry::SettlementGuard {
+            fence,
+            ownership: mindcore_knowledge::store::StoreOwnership {
+                registration: None,
+                exclusion: fixture.store.acquire_writer_exclusion().await,
+            },
+        };
         let awaiting = tokio::spawn(async move {
-            crate::entry::fenced_job(&services, fence, None, exclusion, || {
+            crate::entry::fenced_job(&services, guard, || {
                 Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
             })
             .await
@@ -2652,8 +2668,16 @@ mod tests {
             .into_iter()
             .map(|observation| observation.attempt_id)
             .collect();
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (services, gate) = crate::entry::host_fixture::gated();
-        let store = fixture.store.as_ref().clone().with_host_services(services);
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(services)
+            .with_mutating_work_registry(Arc::new(CountingRegistry {
+                live: Arc::clone(&live),
+            }));
         let worker_store = store.clone();
         let beginning =
             tokio::spawn(async move { crate::entry::begin_attempt_owned(&worker_store).await });
@@ -2661,8 +2685,18 @@ mod tests {
             gate.wait_started(std::time::Duration::from_secs(5)),
             "the begin-attempt job was submitted"
         );
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the mint job registers before it runs"
+        );
         beginning.abort();
         let _ = beginning.await;
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "cancelling the caller leaves the mint job's registration"
+        );
         gate.release();
 
         let mut observed = None;
@@ -2684,6 +2718,205 @@ mod tests {
                 observation.state == mindcore_knowledge::store::AttemptState::Revoked
             }),
             "the cancelled attempt stayed live: {added:?}"
+        );
+        let mut drained = false;
+        for _ in 0..500 {
+            if live.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            drained,
+            "the registration outlived the revocation and then drained"
+        );
+    }
+
+    /// A registry that counts live mutating workers, for the attempt/cleanup ownership fixtures.
+    struct CountingRegistry {
+        live: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl mindcore_spi::MutatingWorkRegistry for CountingRegistry {
+        fn register(&self) -> mindcore_spi::WorkerRegistration {
+            let live = Arc::clone(&self.live);
+            live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            mindcore_spi::WorkerRegistration::new(Box::new(move || {
+                live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }))
+        }
+    }
+
+    /// Q01-AC48/AC52: a mint result that is never installed (the ready/install cancellation window)
+    /// revokes its credential with the tenant ownership still held, then releases both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_uninstalled_ready_attempt_is_revoked_and_releases_its_ownership() {
+        let fixture = fixture().await;
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (services, _gate) = crate::entry::host_fixture::threaded();
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(services)
+            .with_mutating_work_registry(Arc::new(CountingRegistry {
+                live: Arc::clone(&live),
+            }));
+        let attempt = match crate::entry::begin_attempt_owned(&store).await {
+            Ok(Ok(attempt)) => attempt,
+            Ok(Err(error)) => panic!("the attempt: {error}"),
+            Err(reject) => panic!("the attempt: {reject:?}"),
+        };
+        let id = attempt.credential().0.clone();
+        // The caller keeps the ready result and never installs it.
+        drop(attempt);
+        let mut revoked = false;
+        for _ in 0..500 {
+            if store.attempt_state(&id).expect("marker")
+                == Some(mindcore_knowledge::store::AttemptState::Revoked)
+            {
+                revoked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(revoked, "the uninstalled attempt was revoked");
+        let mut drained = false;
+        for _ in 0..500 {
+            if live.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(drained, "the ownership released after the revocation");
+    }
+
+    /// Q01-AC47: the second replay probe — the `has_batch` read `settle_own_batch` makes after the
+    /// receipt decider — keeps a host refusal instead of reading it as "no decision".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_second_replay_probe_keeps_a_host_refusal() {
+        let fixture = fixture().await;
+        let services = crate::entry::host_fixture::failing();
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(services.clone());
+        let operation = operation_id(PRINCIPAL, "req-second-probe").expect("an operation id");
+        let refusal = expect_reject(
+            settle_own_batch(&fixture.db.pool, &store, &operation, &services).await,
+            "the second probe",
+        );
+        assert_eq!(refusal.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            refusal.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = refusal.details.expect("the fixed details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+
+    /// Q01-AC49/AC52: a settlement bundle the host never starts is abandoned whole — rollback
+    /// first, ownership after — so the exclusion is never released before the fence is rolled back,
+    /// and the tenant stays writable afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rejected_settlement_bundle_rolls_back_before_releasing_its_ownership() {
+        let fixture = fixture().await;
+        let services = crate::entry::host_fixture::failing();
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(services.clone());
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let job_ran = Arc::clone(&ran);
+        let exclusion = store.acquire_writer_exclusion().await;
+        let fence = expect_ok(
+            super::publish_fence(&fixture.db.pool).await,
+            "the settlement fence",
+        );
+        let guard = crate::entry::SettlementGuard {
+            fence,
+            ownership: mindcore_knowledge::store::StoreOwnership {
+                registration: None,
+                exclusion,
+            },
+        };
+        let refused = crate::entry::fenced_job(&services, guard, move || {
+            job_ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok::<(), KnowledgeError>(())
+        })
+        .await;
+        assert!(refused.is_err(), "the host refused the settlement");
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the work never ran"
+        );
+        // The abandonment rolled the fence back first and then released the exclusion: both are
+        // usable, and the connection the fence held came back.
+        let mut recovered = None;
+        for _ in 0..500 {
+            match super::publish_fence(&fixture.db.pool).await {
+                SpokeResult::Ok(fence) => {
+                    recovered = Some(fence);
+                    break;
+                }
+                SpokeResult::Reject(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+            }
+        }
+        assert!(
+            recovered.is_some(),
+            "the abandoned fence returned its connection"
+        );
+        let exclusion = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.acquire_writer_exclusion(),
+        )
+        .await
+        .expect("the abandoned bundle released the exclusion");
+        drop(exclusion);
+    }
+
+    /// Q01-AC46: a direct gate call validates its own composition before it writes anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_direct_gate_call_refuses_two_host_compositions() {
+        let fixture = fixture().await;
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        // The store keeps the fixture's bare composition; the caller names another one.
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-mixed-gate",
+            request_digest: &digest(51),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let refusal = expect_reject(
+            super::write(&fixture.db.pool, &fixture.store, &request, &services).await,
+            "the mixed gate",
+        );
+        assert_eq!(refusal.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            refusal.message,
+            "the assembly cannot serve two host compositions"
+        );
+        assert!(
+            head(&fixture, "spec.a").await.is_none(),
+            "a refused assembly writes nothing"
         );
     }
 
@@ -2755,14 +2988,16 @@ mod tests {
             }),
         );
         let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
-        let exclusion = fixture.store.acquire_writer_exclusion().await;
-        let mut future = Box::pin(crate::entry::fenced_job(
-            &services,
+        let guard = crate::entry::SettlementGuard {
             fence,
-            None,
-            exclusion,
-            || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
-        ));
+            ownership: mindcore_knowledge::store::StoreOwnership {
+                registration: None,
+                exclusion: fixture.store.acquire_writer_exclusion().await,
+            },
+        };
+        let mut future = Box::pin(crate::entry::fenced_job(&services, guard, || {
+            Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
+        }));
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
         let refused = loop {
@@ -4471,11 +4706,19 @@ mod tests {
             .file_name()
             .and_then(|name| name.to_str())
             .expect("the attempt name");
-        assert_eq!(
-            fixture.store.attempt_state(marker).expect("the marker"),
-            Some(mindcore_knowledge::store::AttemptState::Revoked),
-            "the unreferenced attempt was revoked"
-        );
+        // The revocation is the guard's, and this fixture's host revokes on its own worker: wait
+        // for the terminal marker instead of assuming the drop ran inline.
+        let mut revoked = false;
+        for _ in 0..500 {
+            if fixture.store.attempt_state(marker).expect("the marker")
+                == Some(mindcore_knowledge::store::AttemptState::Revoked)
+            {
+                revoked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(revoked, "the unreferenced attempt was revoked");
         assert_eq!(
             row(&fixture, "req-mismatch").await.attempt,
             None,
@@ -5358,9 +5601,17 @@ mod tests {
             intent::retry(&fixture.db.pool, &observed, &winner.0, LEASE, &admitted).await,
             "the winner's install",
         );
+        // The winner's release, through the two production primitives the gate's unwind uses
+        // (revoke the attempt, then transaction I3). `sweep::release` would take the tenant writer
+        // exclusion this parked loser's mint guard still holds, and that is the fixture's own
+        // ordering, not the race under test.
+        fixture
+            .store
+            .discard_sync(&winner)
+            .expect("the winner revokes its attempt");
         let winning = row(&fixture, "req-lost").await;
-        let release = expect_ok(
-            sweep::release(&fixture.db.pool, &fixture.store, &winning).await,
+        let released_row_is_winner = expect_ok(
+            intent::release(&fixture.db.pool, &winning).await,
             "the winner's release",
         );
         let released = row(&fixture, "req-lost").await;
@@ -5377,8 +5628,8 @@ mod tests {
         );
         assert_eq!(installed, Some(observed.attempt_seq + 1));
         assert!(
-            matches!(release, sweep::Release::Released),
-            "the winner left its generation released: {release:?}"
+            released_row_is_winner,
+            "the winner left its generation released"
         );
         assert_eq!(
             reject.code,

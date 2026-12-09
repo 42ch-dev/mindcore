@@ -67,7 +67,7 @@ impl Fixture {
         let published = Arc::new(Mutex::new(Vec::new()));
         let tenants = self.tenants();
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-        MindcoreServe::new(
+        match MindcoreServe::new(
             self.store,
             tenants,
             repos,
@@ -79,7 +79,10 @@ impl Fixture {
                     .push(targets.to_vec());
                 Ok(())
             },
-        )
+        ) {
+            SpokeResult::Ok(serve) => serve,
+            SpokeResult::Reject(reject) => panic!("the serve assembly: {reject:?}"),
+        }
     }
 }
 
@@ -202,7 +205,10 @@ async fn surface_does_not_resolve_a_principal_or_open_a_tenant() {
         tenants,
     } = Fixture::open().await;
     let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-    let serve = MindcoreServe::new(store, tenants, repos, false, |_| Ok(()));
+    let serve = match MindcoreServe::new(store, tenants, repos, false, |_| Ok(())) {
+        SpokeResult::Ok(serve) => serve,
+        SpokeResult::Reject(reject) => panic!("the serve assembly: {reject:?}"),
+    };
     let mut options = faces(metadata("runtime"));
     options.principals = Arc::new(|_| panic!("surface must not resolve a peer"));
     expect_ok(serve.surface(options).await, "assemble surface");

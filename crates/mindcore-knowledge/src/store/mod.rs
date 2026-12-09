@@ -528,6 +528,9 @@ pub struct HeadAttribution {
 pub struct PendingAttempt {
     store: GitDocumentStore,
     credential: Option<AttemptCredential>,
+    /// The tenant exclusion and drain registration the mint job held; they travel with the attempt
+    /// until it is installed or revoked, so no window leaves a mutating job unregistered.
+    ownership: Option<StoreOwnership>,
 }
 
 impl PendingAttempt {
@@ -539,10 +542,19 @@ impl PendingAttempt {
     }
 
     /// Confirmed installation: ownership moves to the intent's recovery path.
-    pub fn install(mut self) -> AttemptCredential {
-        self.credential
+    ///
+    /// The guards come back with the credential so the caller can keep them through the publication
+    /// it is about to make; dropping them here would release the exclusion before the fence.
+    pub fn install(mut self) -> (AttemptCredential, StoreOwnership) {
+        let credential = self
+            .credential
             .take()
-            .expect("the attempt is installed exactly once")
+            .expect("the attempt is installed exactly once");
+        let ownership = self
+            .ownership
+            .take()
+            .expect("a live attempt holds its cleanup ownership");
+        (credential, ownership)
     }
 }
 
@@ -552,13 +564,28 @@ impl Drop for PendingAttempt {
             return;
         };
         let store = self.store.clone();
+        let ownership = self.ownership.take();
         self.store
             .services()
             .completion()
             .abandon(Box::new(move || {
+                // The guards outlive the revocation: a drain cannot empty, and a competing writer
+                // cannot enter, while this attempt's marker is still being revoked.
+                let _ownership = ownership;
                 let _ = store.discard_sync(&credential);
             }));
     }
+}
+
+/// The guards one mutating job holds from its first Git mutation to its last SQL statement.
+///
+/// The tenant's writer exclusion is the ordering primitive; the drain registration keeps the host
+/// from releasing its store lock while a mutating job is still running. Both travel into the
+/// surviving job, so a cancelled caller cannot drop them out from under it.
+#[allow(dead_code)] // a holder: its fields exist to stay alive, not to be read
+pub struct StoreOwnership {
+    pub registration: Option<mindcore_spi::WorkerRegistration>,
+    pub exclusion: WriterExclusion,
 }
 
 /// One attempt's typed state, without exposing the repository or its refs.
@@ -755,22 +782,36 @@ impl GitDocumentStore {
     pub async fn begin_attempt_owned(
         &self,
     ) -> Result<Result<PendingAttempt, KnowledgeError>, mindcore_spi::SpiError> {
+        // The mint is a mutating job: the tenant exclusion and the drain registration are taken
+        // first and travel into it, so a revocation this window needs is never unregistered and a
+        // competing writer cannot publish under an attempt that is still being minted or revoked.
+        let exclusion = self.acquire_writer_exclusion().await;
+        let registration = self
+            .mutating_work_registry()
+            .map(|registry| registry.register());
         let owned = self.clone();
         mindcore_spi::off_caller_owned(self.services(), move |cancelled| {
+            let ownership = StoreOwnership {
+                registration,
+                exclusion,
+            };
             match owned.begin_attempt_sync() {
                 Ok(credential) => {
                     if cancelled.is_cancelled() {
-                        // The caller is gone: revoke here and answer the worker's own handoff of
-                        // nothing, so no guard can fire a second revocation.
+                        // The caller is gone: revoke here, with the guards still held, and answer
+                        // the worker's own handoff of nothing so no guard fires a second revocation.
+                        let _ownership = ownership;
                         let _ = owned.discard_sync(&credential);
                         Ok(PendingAttempt {
                             store: owned,
                             credential: None,
+                            ownership: None,
                         })
                     } else {
                         Ok(PendingAttempt {
                             store: owned,
                             credential: Some(credential),
+                            ownership: Some(ownership),
                         })
                     }
                 }

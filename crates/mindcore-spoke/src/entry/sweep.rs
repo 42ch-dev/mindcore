@@ -549,18 +549,36 @@ pub(crate) async fn settle_tenant(
     wait: FenceWait,
     services: &HostServices,
 ) -> Result<Settlement, SpokeReject> {
-    // The same exclusion every writer takes, acquired before the fence: a settlement moves heads,
-    // so a competing publication must not enter between its rollback and its SQL bookkeeping.
-    let exclusion = store.acquire_writer_exclusion().await;
+    // One acquisition window for a background pass: the writer exclusion and the fence share one
+    // `SETTLEMENT_FENCE_WAIT` deadline, so a held exclusion cannot stall a pass — it answers
+    // `Busy` without ever touching the fence or the Git work behind it. The order stays exclusion
+    // before fence for both callers.
+    let deadline = std::time::Instant::now() + SETTLEMENT_FENCE_WAIT;
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let exclusion = match wait {
+        FenceWait::Wait => store.acquire_writer_exclusion().await,
+        FenceWait::Skip => {
+            let left = remaining();
+            if left.is_zero() {
+                return Ok(Settlement::Busy);
+            }
+            match tokio::time::timeout(left, store.acquire_writer_exclusion()).await {
+                Ok(exclusion) => exclusion,
+                Err(_) => return Ok(Settlement::Busy),
+            }
+        }
+    };
     let fence = match wait {
         FenceWait::Wait => match super::gate::publish_fence(pool).await {
             SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => return Err(reject),
         },
         FenceWait::Skip => {
-            match tokio::time::timeout(SETTLEMENT_FENCE_WAIT, super::gate::publish_fence(pool))
-                .await
-            {
+            let left = remaining();
+            if left.is_zero() {
+                return Ok(Settlement::Busy);
+            }
+            match tokio::time::timeout(left, super::gate::publish_fence(pool)).await {
                 Ok(SpokeResult::Ok(fence)) => fence,
                 Ok(SpokeResult::Reject(reject)) => return Err(reject),
                 Err(_) => return Ok(Settlement::Busy),
@@ -576,12 +594,17 @@ pub(crate) async fn settle_tenant(
     let registration = store
         .mutating_work_registry()
         .map(|registry| registry.register());
+    // One bundle: the transaction and the ownership travel together into the worker or the
+    // abandonment owner, so a dropped callback cannot release the exclusion before the rollback.
+    let guard = super::SettlementGuard {
+        fence,
+        ownership: mindcore_knowledge::store::StoreOwnership {
+            registration,
+            exclusion,
+        },
+    };
     let (settled, completion) =
-        match super::fenced_job(services, fence, registration, exclusion, move || {
-            settling.settle_pending()
-        })
-        .await
-        {
+        match super::fenced_job(services, guard, move || settling.settle_pending()).await {
             Ok(pair) => pair,
             Err(reject) => return Err(reject),
         };
@@ -621,6 +644,20 @@ pub async fn release(
     store: &GitDocumentStore,
     observed: &WriteIntent,
 ) -> SpokeResult<Release> {
+    release_holding(pool, store, observed, None).await
+}
+
+/// The same release for a caller that already holds the tenant ownership.
+///
+/// A publication that refused after it installed its attempt still holds the exclusion and the
+/// registration: re-acquiring the exclusion here would deadlock the tenant against itself, and
+/// dropping it first would open the rollback-to-I3 window the exclusion exists for.
+pub(crate) async fn release_holding(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+    held: Option<mindcore_knowledge::store::StoreOwnership>,
+) -> SpokeResult<Release> {
     if let Some(answer) = ReleaseCleanup::terminal(observed) {
         return SpokeResult::Ok(answer);
     }
@@ -628,21 +665,62 @@ pub async fn release(
     // publication or settlement out from the first Git read to I3. It is acquired first, and the
     // drain registration is taken with it so the caller's cancellation cannot empty the registry
     // while a queued Git job still mutates the repository.
-    let exclusion = store.acquire_writer_exclusion().await;
+    let ownership = match held {
+        Some(ownership) => ownership,
+        None => CleanupOwnership {
+            registration: store
+                .mutating_work_registry()
+                .map(|registry| registry.register()),
+            exclusion: store.acquire_writer_exclusion().await,
+        },
+    };
     let preparation = match ReleaseCleanup::prepare(pool, observed).await {
         SpokeResult::Ok(preparation) => preparation,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        SpokeResult::Reject(reject) => {
+            drop(ownership);
+            return SpokeResult::Reject(reject);
+        }
     };
-    let ownership = CleanupOwnership {
-        registration: store
-            .mutating_work_registry()
-            .map(|registry| registry.register()),
-        exclusion,
-    };
-    // The proof job owns both until it returns them: a caller that disappears cannot drop them
-    // while the worker is still revoking an attempt or collecting staging refs.
-    let (proof, _ownership) = match super::git_job(store, move |store| {
-        let answer = ReleaseCleanup::proof(store, &preparation);
+    // With a thread-owning host, the cleanup job owns both guards until it returns them and runs
+    // the settlement/final transaction through the host's completion seam: a caller that disappears
+    // cannot drop the registration while the surviving job still owes SQL, nor release the
+    // exclusion before I2/I3. The runtime-free composition has no separate worker — the caller *is*
+    // the host — so its SQL is awaited on the caller's own runtime instead of being driven through
+    // an inline completion that would block it.
+    if store
+        .services()
+        .same_composition(&mindcore_spi::HostServices::single_threaded())
+    {
+        let (proof, _ownership) = match super::git_job(store, move |store| {
+            let answer = ReleaseCleanup::proof(store, &preparation);
+            (answer, ownership)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(reject) => return SpokeResult::Reject(reject),
+        };
+        return match proof {
+            SpokeResult::Ok(Proof::Terminal(answer)) => SpokeResult::Ok(answer),
+            SpokeResult::Ok(Proof::Proven { state, outcomes }) => {
+                let moves = match super::deps::observe_dependency_moves(store, observed).await {
+                    SpokeResult::Ok(moves) => moves,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                match receipt::settle_proven(pool, observed, state, &outcomes, &moves).await {
+                    SpokeResult::Ok(true) => SpokeResult::Ok(Release::Settled),
+                    SpokeResult::Ok(false) => SpokeResult::Ok(Release::NotReleased),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
+            SpokeResult::Ok(Proof::Continue(Some(answer))) => SpokeResult::Ok(answer),
+            SpokeResult::Ok(Proof::Continue(None)) => ReleaseCleanup::finish(pool, observed).await,
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        };
+    }
+    let worker_pool = pool.clone();
+    let (answer, _ownership) = match super::git_job(store, move |store| {
+        let answer = ReleaseCleanup::git(store, &worker_pool, preparation);
         (answer, ownership)
     })
     .await
@@ -650,23 +728,9 @@ pub async fn release(
         Ok(pair) => pair,
         Err(reject) => return SpokeResult::Reject(reject),
     };
-    match proof {
-        SpokeResult::Ok(Proof::Terminal(answer)) => SpokeResult::Ok(answer),
-        // The I2 half is SQL: on this path it runs on the caller's own runtime, which already
-        // owns the pool, so it needs no completion hand-off.
-        SpokeResult::Ok(Proof::Proven { state, outcomes }) => {
-            let moves = match super::deps::observe_dependency_moves(store, observed).await {
-                SpokeResult::Ok(moves) => moves,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            match receipt::settle_proven(pool, observed, state, &outcomes, &moves).await {
-                SpokeResult::Ok(true) => SpokeResult::Ok(Release::Settled),
-                SpokeResult::Ok(false) => SpokeResult::Ok(Release::NotReleased),
-                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-            }
-        }
-        SpokeResult::Ok(Proof::Continue(Some(answer))) => SpokeResult::Ok(answer),
-        SpokeResult::Ok(Proof::Continue(None)) => ReleaseCleanup::finish(pool, observed).await,
+    match answer {
+        SpokeResult::Ok(Some(answer)) => SpokeResult::Ok(answer),
+        SpokeResult::Ok(None) => SpokeResult::Ok(Release::NotReleased),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }
@@ -685,15 +749,7 @@ pub(crate) enum Proof {
 }
 
 /// The guards a cleanup holds from its first Git read to its last SQL statement.
-///
-/// The tenant's writer exclusion is the ordering primitive; the drain registration keeps the
-/// daemon from releasing its store lock while a mutating job is still running. Both travel into the
-/// surviving job, so a cancelled caller cannot drop them out from under it.
-#[allow(dead_code)] // a holder: its fields exist to stay alive, not to be read
-pub(crate) struct CleanupOwnership {
-    pub(crate) registration: Option<mindcore_spi::WorkerRegistration>,
-    pub(crate) exclusion: mindcore_knowledge::store::WriterExclusion,
-}
+pub(crate) use mindcore_knowledge::store::StoreOwnership as CleanupOwnership;
 
 /// One release's SQL-only preparation: the facts Git proof and the final transaction need.
 ///
@@ -779,10 +835,19 @@ impl ReleaseCleanup {
     ) -> SpokeResult<Option<Release>> {
         match Self::proof(store, &preparation) {
             SpokeResult::Ok(Proof::Terminal(answer)) => SpokeResult::Ok(Some(answer)),
+            // I2: the proven publication settles before the guards go.
             SpokeResult::Ok(Proof::Proven { state, outcomes }) => {
                 settle_on_worker(store, pool, &preparation.observed, state, &outcomes)
             }
-            SpokeResult::Ok(Proof::Continue(answer)) => SpokeResult::Ok(answer),
+            SpokeResult::Ok(Proof::Continue(Some(answer))) => SpokeResult::Ok(Some(answer)),
+            // I3: the final transaction runs here too, so the surviving job — not a caller that
+            // may already be gone — is the owner that finishes the cleanup.
+            SpokeResult::Ok(Proof::Continue(None)) => {
+                match finish_on_worker(store, pool, &preparation.observed) {
+                    SpokeResult::Ok(answer) => SpokeResult::Ok(Some(answer)),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
@@ -926,6 +991,21 @@ fn reserved_head(store: &GitDocumentStore, preparation: &ReleasePreparation) -> 
     SpokeResult::Ok(false)
 }
 
+/// The final transaction on the host's executor: I3 is SQL, so it runs where the pool's runtime
+/// lives, after the worker's Git segment and before the cleanup guards are released.
+fn finish_on_worker(
+    store: &GitDocumentStore,
+    pool: &SqlitePool,
+    observed: &WriteIntent,
+) -> SpokeResult<Release> {
+    let service = store.services().clone();
+    let pool = pool.clone();
+    let observed = observed.clone();
+    super::on_host(&service, async move {
+        ReleaseCleanup::finish(&pool, &observed).await
+    })
+}
+
 /// R1 and R2: revoke the attempt marker, then collect whatever staging set it left.
 fn revoke(store: &GitDocumentStore, observed: &WriteIntent) -> SpokeResult<Option<Release>> {
     let Some(attempt) = &observed.attempt else {
@@ -1019,7 +1099,13 @@ mod tests {
             TenantAuthorities::open(temp.path().join("root")).await,
             "the authority root",
         ));
-        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        // The pass runs on an async driver and its cleanup moves SQL through the host completion
+        // seam, so the fixture composes the threaded host production uses — never the runtime-free
+        // default, whose inline driver cannot drive a pooled transaction from a ready task.
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities))
+                .with_host_services(crate::entry::host_fixture::threaded().0),
+        );
         let mut tenants = BTreeMap::new();
         for name in names {
             let db = expect_ok(authorities.for_tenant(name).await, name);
@@ -2480,10 +2566,45 @@ mod tests {
         }
     }
 
-    /// Q01-AC42: a release's drain registration lives in the surviving cleanup job, so cancelling
-    /// the waiting caller cannot empty the registry while R1/R2 still mutate Git.
+    /// Q01-AC51/AC52: a background settlement that cannot take the tenant exclusion inside its
+    /// patience answers `Busy` without touching the fence or submitting any Git work.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_cancelled_release_keeps_its_drain_registration_through_finish() {
+    async fn a_held_exclusion_answers_busy_within_the_settlement_patience() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let store = (*tenant.store).clone().with_host_services(services.clone());
+        let held = store.acquire_writer_exclusion().await;
+
+        let began = std::time::Instant::now();
+        let settled = settle_tenant(&tenant.db.pool, &store, FenceWait::Skip, &services).await;
+        let elapsed = began.elapsed();
+        assert!(
+            matches!(settled, Ok(Settlement::Busy)),
+            "a held exclusion bounds the background pass"
+        );
+        assert!(
+            elapsed <= SETTLEMENT_FENCE_WAIT + std::time::Duration::from_millis(400),
+            "the whole acquisition window is one bounded deadline: {elapsed:?}"
+        );
+        assert!(
+            ran_on.lock().expect("worker record").is_empty(),
+            "a busy pass starts no Git work"
+        );
+        // The fence was never taken either: it is free while the exclusion is held.
+        let fence = expect_ok(
+            crate::entry::gate::publish_fence(&tenant.db.pool).await,
+            "the fence after a busy pass",
+        );
+        drop(fence);
+        drop(held);
+    }
+
+    /// Q01-AC42/AC50/AC52: a release's drain registration and exclusion live in the surviving
+    /// cleanup job, and the SQL finish runs there too, so cancelling the waiting caller neither
+    /// empties the registry while R1/R2 mutate Git nor skips I2/I3.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_release_finishes_its_sql_in_the_surviving_job() {
         let world = world(&["acme"]).await;
         let tenant = &world.tenants["acme"];
         admit(&tenant.db, PRINCIPAL, "req-drain", &["alpha"], EXPIRED).await;
@@ -2535,15 +2656,19 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(drained, "the surviving job released its registration");
-        // R1/R2 ran inside the job; I3 belongs to the caller it lost, so the row stays a retryable
-        // staging row with its claims reserved rather than a half-released one.
+        // R1/R2 ran inside the job and so did I3: the surviving owner finishes the cleanup even
+        // though the caller is gone.
         assert_eq!(
             tenant.store.attempt_state(&attempt.0).expect("marker"),
             Some(AttemptState::Revoked),
             "the worker revoked the attempt before the caller disappeared"
         );
         let row = read_row(&tenant.db, PRINCIPAL, "req-drain").await;
-        assert_eq!(row.state, IntentState::Staging);
+        assert_eq!(
+            row.state,
+            IntentState::Released,
+            "the surviving owner finished the SQL release"
+        );
     }
 
     /// Q01-AC43: gate publication and a sweep release share one per-tenant exclusion, so a

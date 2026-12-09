@@ -281,12 +281,10 @@ impl Mind {
         // One authority for the whole handle: the store it opened and the cache it serves must
         // name the same composition, or the frame and the port would run on another host than the
         // provider calls. A mismatch never builds a handle.
-        if !store.services().same_composition(repos.services()) {
-            return SpokeResult::Reject(SpokeReject {
-                code: SpokeRejectCode::InternalError,
-                message: "the authenticated handle cannot serve two host compositions".into(),
-                details: None,
-            });
+        if let SpokeResult::Reject(reject) =
+            mindcore_spoke::ensure_same_composition(store.services(), repos.services())
+        {
+            return SpokeResult::Reject(reject);
         }
         let composition = match FrameComposition::for_authenticated_principal_with_clock(
             principal.clone(),
