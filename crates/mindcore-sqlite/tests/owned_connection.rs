@@ -1953,11 +1953,15 @@ fn a_cancelled_guard_begin_closes_the_connection_without_waiting_on_the_worker()
 
     let (_counter, waker) = counting_waker();
     let mut begin = Box::pin(TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE"));
-    assert!(
-        poll_once(&mut begin, &waker).is_pending(),
-        "the fence holds the BEGIN on the worker, its answer unread"
-    );
-    wait_until(|| handle.begin_suspensions() >= 1);
+    // The guard drains the command channel before it builds the transaction, so the BEGIN reaches
+    // the worker on a later poll; the held fence keeps it there.
+    wait_until(|| {
+        assert!(
+            poll_once(&mut begin, &waker).is_pending(),
+            "the fence holds the BEGIN on the worker, its answer unread"
+        );
+        handle.begin_suspensions() >= 1
+    });
     // Cancelled like an outer deadline would, with the fence still held.
     drop(begin);
 
@@ -2191,10 +2195,16 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
     } else {
         Box::pin(guard.commit())
     };
-    assert!(
-        poll_once(&mut terminal, &waker).is_pending(),
-        "the reader holds the terminal's answer, so this is a cancellation mid-await"
-    );
+    // The terminal drains the command channel first, so it only reaches the worker on a later poll;
+    // the reader keeps its answer owed from there. The recorded suspension proves the cancel below
+    // lands while the terminal is in flight.
+    wait_until(|| {
+        assert!(
+            poll_once(&mut terminal, &waker).is_pending(),
+            "the reader holds the terminal's answer"
+        );
+        handle.terminal_suspensions() >= 1
+    });
     // Cancelled like an outer deadline would, with the terminal already dispatched.
     drop(terminal);
     assert!(
@@ -2240,4 +2250,240 @@ fn a_cancelled_guard_commit_across_its_await_quarantines_the_connection() {
 #[test]
 fn a_cancelled_guard_rollback_across_its_await_quarantines_the_connection() {
     assert_a_pending_terminal_quarantines(true);
+}
+
+/// A `BEGIN` cancelled on the legacy entry leaves the state unproven. The guard entry must refuse
+/// before issuing anything: a second `BEGIN` would be answered inside the transaction the first one
+/// may still open, and its own answer would erase the only record of that.
+#[test]
+fn a_guard_begin_refuses_a_cancelled_legacy_begin_instead_of_erasing_it() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open(&path);
+    let handle = store.connection();
+
+    let blocker = hold_write_fence(&path);
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(sqlx::query("PRAGMA busy_timeout = 10000").execute(&mut *lease))
+        .expect("the busy BEGIN waits the whole fence");
+
+    let (_counter, waker) = counting_waker();
+    let mut begin = Box::pin(lease.begin_transaction("BEGIN IMMEDIATE"));
+    assert!(
+        poll_once(&mut begin, &waker).is_pending(),
+        "the fence holds the BEGIN on the worker, its answer unread"
+    );
+    wait_until(|| handle.begin_suspensions() >= 1);
+    // Cancelled like an outer deadline would: the answer is never read.
+    drop(begin);
+
+    let refused =
+        futures_executor::block_on(TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE"))
+            .map(|_guard| ());
+    assert!(
+        matches!(refused, Err(sqlx::Error::Protocol(_))),
+        "the guard refuses the unproven state instead of issuing a BEGIN inside it"
+    );
+    assert!(
+        lease.is_retired(),
+        "the unproven state is quarantined, never cleared by a second entry"
+    );
+    let again = futures_executor::block_on(lease.begin_transaction("BEGIN IMMEDIATE"));
+    assert!(
+        matches!(again, Err(sqlx::Error::Protocol(_))),
+        "the legacy entry still sees the unproven state after the guard's refusal"
+    );
+    assert_eq!(
+        handle.begin_suspensions(),
+        1,
+        "no second BEGIN was issued on the unproven state"
+    );
+
+    drop(lease);
+    assert_refused_after_return(&handle);
+    release_write_fence(blocker);
+    LocalExecutor::run(store.close());
+}
+
+/// A legacy transaction whose terminal is still owed blocks the guard entry: a new `BEGIN` would be
+/// answered inside it, so the lease is quarantined instead.
+#[test]
+fn a_guard_begin_on_an_owed_legacy_transaction_is_refused() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(lease.begin_transaction("BEGIN IMMEDIATE"))
+        .expect("the legacy transaction opens and is owed its terminal");
+
+    let refused =
+        futures_executor::block_on(TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE"))
+            .map(|_guard| ());
+    assert!(
+        matches!(refused, Err(sqlx::Error::Protocol(_))),
+        "the guard refuses to open a transaction the lease already owes"
+    );
+    assert!(
+        lease.is_retired(),
+        "the owed transaction quarantines the lease instead of nesting"
+    );
+
+    drop(lease);
+    assert_refused_after_return(&handle);
+    LocalExecutor::run(store.close());
+}
+
+/// The reverse order: a lease the guard entry quarantined refuses every other begin entry before a
+/// statement, so the dropped transaction's state can never be reused.
+#[test]
+fn a_lease_quarantined_through_the_guard_refuses_every_begin_entry() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    execute(&handle, "CREATE TABLE guard_cross (v INTEGER NOT NULL)");
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    {
+        let mut guard =
+            futures_executor::block_on(TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE"))
+                .expect("the guard opens");
+        futures_executor::block_on(
+            sqlx::query("INSERT INTO guard_cross (v) VALUES (7)").execute(&mut **guard),
+        )
+        .expect("stage the row");
+        // Ends without a terminal, as an early refusal or a cancelled caller does.
+    }
+    assert!(
+        lease.is_retired(),
+        "the dropped guard quarantines the lease"
+    );
+
+    let legacy = futures_executor::block_on(lease.begin_transaction("BEGIN IMMEDIATE"));
+    assert!(
+        matches!(legacy, Err(sqlx::Error::Protocol(_))),
+        "the legacy begin refuses a quarantined lease"
+    );
+    let raw = futures_executor::block_on(lease.transaction()).map(|_| ());
+    assert!(
+        matches!(raw, Err(sqlx::Error::Protocol(_))),
+        "the raw transaction entry refuses a quarantined lease"
+    );
+    let fenced = lease.fenced_until(Instant::now() + Duration::from_secs(1), |_| (), |_| true);
+    assert!(
+        matches!(fenced, Err(StoreError::Sqlx(sqlx::Error::Protocol(_)))),
+        "the fence refuses a quarantined lease before any statement: {fenced:?}"
+    );
+
+    drop(lease);
+    assert_refused_after_return(&handle);
+    LocalExecutor::run(store.close());
+}
+
+/// Fills the handle's bounded SQLx command queue behind a worker that waits on SQLite's write lock.
+///
+/// Every statement future here is cancelled after its first poll, and a command already sent stays
+/// queued. Past the queue's 50 slots no further send completes, so a synchronous SQLx rollback send
+/// from the dropping thread would park it until the worker is released.
+fn fill_command_queue(connection: &mut SqliteConnection) {
+    let (_counter, waker) = counting_waker();
+    {
+        let mut blocked = Box::pin(
+            sqlx::query("INSERT INTO guard_saturated (v) VALUES (7)").execute(&mut *connection),
+        );
+        assert!(
+            poll_once(&mut blocked, &waker).is_pending(),
+            "the independent writer holds the write on the worker"
+        );
+    }
+    // 64 cancelled statements fill the 50-slot queue; later polls stay pending on the send.
+    for _ in 0..64 {
+        let mut queued = Box::pin(
+            sqlx::query("INSERT INTO guard_saturated (v) VALUES (8)").execute(&mut *connection),
+        );
+        assert!(
+            poll_once(&mut queued, &waker).is_pending(),
+            "the blocked worker cannot answer while the queue fills"
+        );
+    }
+}
+
+/// A guard dropped while the command queue is full quarantines without a synchronous rollback send:
+/// the drop runs no statement and no worker answer is awaited.
+#[test]
+fn a_guard_dropped_behind_a_saturated_command_queue_does_not_block() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open(&path);
+    let handle = store.connection();
+    execute(&handle, "CREATE TABLE guard_saturated (v INTEGER NOT NULL)");
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(sqlx::query("PRAGMA busy_timeout = 5000").execute(&mut *lease))
+        .expect("the blocked write waits five seconds");
+    let mut guard =
+        futures_executor::block_on(TransactionGuard::begin(&mut lease, "BEGIN DEFERRED"))
+            .expect("the deferred guard opens without the write lock");
+    let blocker = hold_write_fence(&path);
+    fill_command_queue(&mut guard);
+
+    let dropped = Instant::now();
+    drop(guard);
+    let elapsed = dropped.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the guard drop parked on a full command queue: {elapsed:?}"
+    );
+    assert!(
+        lease.is_retired(),
+        "the dropped guard quarantines the lease behind the saturated queue"
+    );
+
+    drop(lease);
+    assert_refused_after_return(&handle);
+    release_write_fence(blocker);
+    LocalExecutor::run(store.close());
+}
+
+/// A terminal cancelled while the command queue is full drops the guard instead of sending into it:
+/// no SQLx terminal and no SQLx rollback runs on the dropping thread.
+#[test]
+fn a_terminal_cancelled_behind_a_saturated_command_queue_does_not_block() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open(&path);
+    let handle = store.connection();
+    execute(&handle, "CREATE TABLE guard_saturated (v INTEGER NOT NULL)");
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(sqlx::query("PRAGMA busy_timeout = 5000").execute(&mut *lease))
+        .expect("the blocked write waits five seconds");
+    let mut guard =
+        futures_executor::block_on(TransactionGuard::begin(&mut lease, "BEGIN DEFERRED"))
+            .expect("the deferred guard opens without the write lock");
+    let blocker = hold_write_fence(&path);
+    fill_command_queue(&mut guard);
+
+    let (_counter, waker) = counting_waker();
+    let mut terminal = Box::pin(guard.commit());
+    assert!(
+        poll_once(&mut terminal, &waker).is_pending(),
+        "the terminal cannot even be sent into the full queue"
+    );
+    let dropped = Instant::now();
+    drop(terminal);
+    let elapsed = dropped.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the cancelled terminal parked on a full command queue: {elapsed:?}"
+    );
+    assert!(
+        lease.is_retired(),
+        "the cancelled terminal quarantines the lease behind the saturated queue"
+    );
+
+    drop(lease);
+    assert_refused_after_return(&handle);
+    release_write_fence(blocker);
+    LocalExecutor::run(store.close());
 }

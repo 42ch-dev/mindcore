@@ -115,9 +115,65 @@ impl ConnectionLease {
     /// Starts a transaction borrowing this lease.
     ///
     /// The transaction's lifetime is the lease's, so callers that took
-    /// `&mut Transaction<'_, Sqlite>` keep their signatures unchanged.
+    /// `&mut Transaction<'_, Sqlite>` keep their signatures unchanged. This is the raw path: SQLx
+    /// builds the transaction itself, so this lease's unproven record does not cover its `BEGIN`
+    /// and its terminal is never observed here. It refuses to start at all on a lease that cannot
+    /// prove its transaction state, exactly like the other begin entries.
     pub async fn transaction(&mut self) -> Result<sqlx::Transaction<'_, Sqlite>, sqlx::Error> {
+        self.refuse_unprovable_begin()?;
+        self.drain_command_channel().await?;
         self.as_connection().begin().await
+    }
+
+    /// Drives one cheap statement to its answer, so the worker has consumed every command queued
+    /// before it.
+    ///
+    /// SQLx queues commands on a bounded channel and parks the sending thread while it is full.
+    /// With the lease exclusive, an observed statement leaves that channel empty, so the single
+    /// command SQLx itself sends while building a transaction cannot block; a cancellation here
+    /// owns no transaction, so its drop queues nothing either.
+    async fn drain_command_channel(&mut self) -> Result<(), sqlx::Error> {
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("a live lease holds its connection");
+        sqlx::query("SELECT 1")
+            .execute(connection)
+            .await
+            .map(|_| ())
+    }
+
+    /// Refuses to issue a `BEGIN` from a lease whose transaction state it cannot prove.
+    ///
+    /// A retired lease is already quarantined; an earlier `BEGIN` whose answer was cancelled may
+    /// still open a transaction on the worker; and a transaction this lease opened and never ended
+    /// still owes its terminal. In the last two cases a new `BEGIN` would be answered inside that
+    /// state and its own answer would erase the only record of it, so this quarantines the lease
+    /// instead. Nothing is issued and no state is cleared on the refusal path; the caller has to
+    /// acquire the handle again, which the closed handle refuses.
+    fn refuse_unprovable_begin(&mut self) -> Result<(), sqlx::Error> {
+        if self.terminal.retired {
+            return Err(sqlx::Error::Protocol(
+                "the lease is quarantined, so no transaction can be opened on it".into(),
+            ));
+        }
+        if self.terminal.begin_unproven {
+            self.terminal.retired = true;
+            return Err(sqlx::Error::Protocol(
+                "the lease's earlier BEGIN was cancelled before its answer, so its transaction \
+                 state is unknown; the lease is quarantined"
+                    .into(),
+            ));
+        }
+        if self.terminal.transaction_owed {
+            self.terminal.retired = true;
+            return Err(sqlx::Error::Protocol(
+                "the lease's earlier transaction still owes its terminal, so a new BEGIN would \
+                 run inside it; the lease is quarantined"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Quarantines this connection: returning the lease closes the handle instead of parking the
@@ -181,6 +237,10 @@ impl ConnectionLease {
     ///
     /// A failed `BEGIN` leaves no open transaction and does not retire the lease. Must not run on a
     /// thread already inside [`LocalExecutor::run`].
+    ///
+    /// Refuses before any statement, with [`StoreError::Sqlx`] carrying
+    /// [`sqlx::Error::Protocol`], when the lease cannot prove its transaction state; see
+    /// [`Self::refuse_unprovable_begin`].
     #[doc(hidden)]
     pub fn fenced_until<T>(
         &mut self,
@@ -188,6 +248,11 @@ impl ConnectionLease {
         work: impl FnOnce(&mut Transaction<'_, Sqlite>) -> T,
         commit: impl FnOnce(&T) -> bool,
     ) -> Result<T, StoreError> {
+        self.refuse_unprovable_begin()?;
+        // SQLx sends one command to build the transaction below, and its destructor sends another on
+        // a failure; an observed statement leaves the exclusive lease's command channel empty, so
+        // neither send can park this thread behind a full queue.
+        LocalExecutor::run(self.drain_command_channel())?;
         // `BEGIN IMMEDIATE` takes the writer lock before `work` reads anything it protects, so a
         // second connection or process cannot commit a conflicting write inside the fence.
         #[cfg(test)]
@@ -343,22 +408,14 @@ impl ConnectionLease {
     /// An unproven begin outlives its cancelled caller: a later call on the same lease cannot know
     /// what the first statement left behind, so it quarantines the lease and answers
     /// [`sqlx::Error::Protocol`] without touching the connection. Only the connection closing ends
-    /// that state.
+    /// that state. A transaction this lease opened and never ended refuses the same way: a new
+    /// `BEGIN` would be answered inside it.
     ///
     /// A `BEGIN` the database answered with a refusal left no transaction open, so the lease stays
     /// unretired and usable, exactly as [`Self::fenced_until`]'s failed begin does.
     #[doc(hidden)]
     pub async fn begin_transaction(&mut self, mode: &'static str) -> Result<(), sqlx::Error> {
-        if self.terminal.begin_unproven {
-            // A second statement here would answer inside the transaction the first one may have
-            // left open, and its own refusal would clear the only record of that. Close instead.
-            self.terminal.retired = true;
-            return Err(sqlx::Error::Protocol(
-                "the lease's earlier BEGIN was cancelled before its answer, so its transaction \
-                 state is unknown; the lease is quarantined"
-                    .into(),
-            ));
-        }
+        self.refuse_unprovable_begin()?;
         self.terminal.begin_unproven = true;
         let connection = self
             .connection
@@ -445,11 +502,18 @@ impl ConnectionLease {
 /// busy policy is worth SQL on a connection that is closing. A terminal that was already dispatched
 /// may still run on the worker before the close, so quarantine guarantees that no later acquisition
 /// is served, never that the statement's outcome is undone.
+///
+/// The guard drives SQLx's own terminal after emptying the connection's command channel, so the
+/// terminal and any rollback SQLx queues when it fails cannot meet a full queue. Only a guard that
+/// ends without a terminal suppresses SQLx's destructor, and it does so on a connection that is
+/// closing.
 #[doc(hidden)]
 pub struct TransactionGuard<'a> {
     transaction: Option<Transaction<'a, Sqlite>>,
     /// The lease's transaction record, borrowed apart from the connection the transaction owns.
     terminal: &'a mut LeaseTerminalState,
+    /// The handle's counters, so the terminal's suspension is observable to the regressions.
+    inner: &'a Arc<ConnectionInner>,
     /// True once a terminal statement answered success; only then does the guard owe nothing.
     ended: bool,
 }
@@ -460,6 +524,13 @@ impl<'a> TransactionGuard<'a> {
         lease: &'a mut ConnectionLease,
         mode: &'static str,
     ) -> Result<Self, sqlx::Error> {
+        // Every begin entry refuses the same unprovable states before issuing anything, so a
+        // cancelled `BEGIN` or an owed transaction from another entry cannot be erased here.
+        lease.refuse_unprovable_begin()?;
+        // An observed statement leaves the exclusive lease's command channel empty, so the one
+        // command SQLx sends to build the transaction below cannot park this thread behind a full
+        // queue; a cancellation here owns no transaction, so its drop queues nothing either.
+        lease.drain_command_channel().await?;
         let ConnectionLease {
             connection,
             terminal,
@@ -483,39 +554,78 @@ impl<'a> TransactionGuard<'a> {
         Ok(Self {
             transaction: Some(transaction),
             terminal,
+            inner,
             ended: false,
         })
     }
 
-    /// Commits and consumes the guard, observing the terminal statement's answer.
+    /// Commits and consumes the guard, observing SQLx's terminal answer.
     ///
     /// A refusal or a cancellation quarantines the lease: the connection closes instead of serving
     /// a transaction nobody ended.
-    pub async fn commit(mut self) -> Result<(), sqlx::Error> {
+    pub async fn commit(self) -> Result<(), sqlx::Error> {
+        self.finish(true).await
+    }
+
+    /// Rolls the transaction back and consumes the guard, observing the answer.
+    pub async fn rollback(self) -> Result<(), sqlx::Error> {
+        self.finish(false).await
+    }
+
+    /// Drives SQLx's own terminal and ends the guard.
+    ///
+    /// One cheap statement runs first: the worker answers it only after consuming every command
+    /// queued before it, and this lease is exclusive, so SQLx's bounded command channel is empty
+    /// when the terminal sends. Neither the terminal's own command nor the rollback SQLx queues
+    /// when the terminal fails can therefore park this thread behind a full queue. The quarantine
+    /// is marked before the terminal, so no exit from it can leave the connection looking reusable;
+    /// an observed success clears it again, and SQLx clears its own transaction depth on the way.
+    async fn finish(mut self, commit: bool) -> Result<(), sqlx::Error> {
+        let transaction = self
+            .transaction
+            .as_mut()
+            .expect("a live guard holds its transaction");
+        if let Err(error) = sqlx::query("SELECT 1").execute(&mut **transaction).await {
+            // Nothing could be proven about the terminal, so the connection closes instead.
+            self.terminal.quarantine_owed_transaction();
+            self.ended = true;
+            self.forget_transaction();
+            return Err(error);
+        }
+        // Marked before the terminal, so an error or a cancellation inside SQLx cannot leave this
+        // connection looking reusable.
+        self.terminal.quarantine_owed_transaction();
         let transaction = self
             .transaction
             .take()
             .expect("a live guard holds its transaction");
-        let answer = transaction.commit().await;
+        // The wrapper only records the statement's first suspension, so a regression can cancel it
+        // while it is in flight instead of racing a fast worker.
+        let answer = if commit {
+            observe_first_suspension(transaction.commit(), &self.inner.terminal_suspensions).await
+        } else {
+            observe_first_suspension(transaction.rollback(), &self.inner.terminal_suspensions).await
+        };
         if answer.is_ok() {
-            self.terminal.transaction_owed = false;
+            // The observed terminal ended the transaction and cleared SQLx's depth, so the lease is
+            // serving again.
+            self.terminal.retired = false;
             self.ended = true;
         }
         answer
     }
 
-    /// Rolls the transaction back and consumes the guard, observing the answer.
-    pub async fn rollback(mut self) -> Result<(), sqlx::Error> {
-        let transaction = self
-            .transaction
-            .take()
-            .expect("a live guard holds its transaction");
-        let answer = transaction.rollback().await;
-        if answer.is_ok() {
-            self.terminal.transaction_owed = false;
-            self.ended = true;
+    /// Takes the transaction out of the guard and suppresses SQLx's destructor.
+    ///
+    /// This runs only where the lease is closing: an unended guard, a cancelled begin, or a drain
+    /// that could not be answered. The forgotten value owns a borrow and one flag, no allocation;
+    /// the worker holds no reference to it, and the rollback SQLx would queue from its destructor is
+    /// redundant because closing rolls the native transaction back and the worker's depth record
+    /// dies with the connection.
+    fn forget_transaction(&mut self) {
+        if let Some(transaction) = self.transaction.take() {
+            std::mem::forget(transaction);
         }
-        answer
     }
 }
 
@@ -539,9 +649,12 @@ impl<'a> DerefMut for TransactionGuard<'a> {
 
 impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
+        // The quarantine is decided before anything else, so no later step can contradict it, and
+        // no statement or SQLx send runs from a thread that only returns the lease.
         if !self.ended {
             self.terminal.quarantine_owed_transaction();
         }
+        self.forget_transaction();
     }
 }
 
@@ -781,6 +894,7 @@ impl ConnectionHandle {
         let inner = Arc::new(ConnectionInner {
             begin_suspensions: AtomicUsize::new(0),
             policy_restores: AtomicUsize::new(0),
+            terminal_suspensions: AtomicUsize::new(0),
             state: Mutex::new(State {
                 commands,
                 acquire_timeout,
@@ -831,6 +945,15 @@ impl ConnectionHandle {
     pub fn policy_restores(&self) -> usize {
         self.inner.policy_restores.load(Ordering::SeqCst)
     }
+
+    /// How many terminal statement futures on this handle reached their first suspension.
+    ///
+    /// Test seam. A terminal that has suspended is in flight: its command was sent and its answer
+    /// is still owed, which is the cancellation window the regressions drive.
+    #[doc(hidden)]
+    pub fn terminal_suspensions(&self) -> usize {
+        self.inner.terminal_suspensions.load(Ordering::SeqCst)
+    }
 }
 
 /// The shared control block: one connection, one queue, one worker.
@@ -844,6 +967,9 @@ struct ConnectionInner {
     /// How many drop-time busy-policy restores were driven. Test seam: a lease that returns retired
     /// runs no statement before closing, so such a restore would show up here.
     policy_restores: AtomicUsize,
+    /// How many terminal statement futures reached their first suspension. Test seam, so a
+    /// cancellation case can prove it cancelled the terminal while it was in flight.
+    terminal_suspensions: AtomicUsize,
 }
 
 /// What one worker command asks for.
