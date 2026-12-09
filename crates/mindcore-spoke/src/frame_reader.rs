@@ -52,7 +52,9 @@ use mindcore_spi::retrieval::{
 };
 use serde_json::Value;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::{Row, SqlitePool};
+use sqlx::Row;
+
+use mindcore_sqlite::ConnectionHandle;
 
 /// Reads the published version and commit from one document history snapshot.
 pub struct StoreRuleVersionFence<'a> {
@@ -134,15 +136,27 @@ ORDER BY s.entry_id, s.byte_start, s.section_id";
 /// The store is read outside any transaction and once per `(entry_id, version)`, so a document
 /// with several rule sections costs one blob read. Nothing here ranks, tokenises or scores.
 pub async fn load_hard_rules(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &dyn DocumentStore,
     collection: &str,
     admission: &FrameAdmission,
     fence: &dyn RuleVersionFence,
 ) -> SpokeResult<RuleSet> {
+    // One lease for the whole load: the three reads below interleave with the caller's admission
+    // decisions, and a collection read on two different leases could see two commits.
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(error) => {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the rule sections could not be read: {error}"),
+                None,
+            )
+        }
+    };
     let rows = match sqlx::query(RULE_SECTIONS)
         .bind(collection)
-        .fetch_all(pool)
+        .fetch_all(&mut *lease)
         .await
     {
         Ok(rows) => rows,
@@ -298,7 +312,7 @@ pub async fn load_hard_rules(
     let rows = match sqlx::query(RULE_FACTS)
         .bind(collection)
         .bind(HARD_RULE_ENTRY_TYPE)
-        .fetch_all(pool)
+        .fetch_all(&mut *lease)
         .await
     {
         Ok(rows) => rows,
@@ -357,7 +371,7 @@ pub async fn load_hard_rules(
 
     let rows = match sqlx::query(PROCEDURE_SECTIONS)
         .bind(collection)
-        .fetch_all(pool)
+        .fetch_all(&mut *lease)
         .await
     {
         Ok(rows) => rows,

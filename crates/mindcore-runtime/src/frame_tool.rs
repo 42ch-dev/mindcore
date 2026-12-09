@@ -14,9 +14,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use mindcore_sqlite::ConnectionHandle;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
 
 use mindcore_spi::frame::{
     FrameAdmission, FrameDeps, FrameRequest, FrameSession, SystemFrameClock, Watermark,
@@ -104,7 +104,7 @@ struct FrameInput {
 pub async fn assemble(
     principal: &Principal,
     repos: &Arc<TenantRepos>,
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     reflections: bool,
     arguments: Value,
 ) -> SpokeResult<Value> {
@@ -122,14 +122,14 @@ pub async fn assemble(
         SpokeResult::Ok(composition) => Arc::new(composition),
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    assemble_decoded(composition, pool, reflections, input).await
+    assemble_decoded(composition, connection, reflections, input).await
 }
 
 /// Decode the request and assemble through the authenticated composition the handle opened with.
 /// The facade keeps the host's trusted clock; the SPOKE tool above keeps its system-clock one.
 pub(crate) async fn assemble_in_composition(
     composition: &Arc<FrameComposition>,
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     reflections: bool,
     arguments: Value,
 ) -> SpokeResult<Value> {
@@ -137,7 +137,7 @@ pub(crate) async fn assemble_in_composition(
         SpokeResult::Ok(input) => input,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    assemble_decoded(Arc::clone(composition), pool, reflections, input).await
+    assemble_decoded(Arc::clone(composition), connection, reflections, input).await
 }
 
 /// The one request decode: every wire member becomes the in-process input it names.
@@ -196,7 +196,7 @@ fn decode(arguments: Value) -> SpokeResult<FrameInput> {
 /// The one assembly body: the decoded request over the authenticated composition.
 async fn assemble_decoded(
     composition: Arc<FrameComposition>,
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     reflections: bool,
     input: FrameInput,
 ) -> SpokeResult<Value> {
@@ -226,8 +226,9 @@ async fn assemble_decoded(
         freshness: &freshness,
         documents: composition.documents(),
     };
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(pool.clone(), reflections))
-        .with_frame_session(session);
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(connection.clone(), reflections))
+            .with_frame_session(session);
     match workflows
         .assemble_mind_frame(principal, &request, &deps, input.now, None)
         .await
