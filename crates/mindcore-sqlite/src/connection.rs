@@ -309,19 +309,30 @@ impl ConnectionLease {
     /// leaves the rollback to the lease's own return, which drives it before the connection can be
     /// served again.
     ///
-    /// A `BEGIN` the database refused left no transaction open, so the lease stays unretired and
-    /// usable, exactly as [`Self::fenced_until`]'s failed begin does.
+    /// The terminal is recorded before the statement is issued: `BEGIN` can sit in flight on the
+    /// worker while the calling future is cancelled or panics, and only a lease that already owes
+    /// the terminal rolls the transaction the worker then opens back — or closes the handle when
+    /// that rollback is not observed — instead of parking a connection inside it.
+    ///
+    /// A `BEGIN` the database answered with a refusal left no transaction open, so the lease stays
+    /// unretired and usable, exactly as [`Self::fenced_until`]'s failed begin does.
     #[doc(hidden)]
     pub async fn begin_transaction(&mut self, mode: &'static str) -> Result<(), sqlx::Error> {
+        // Set before the first await: there is no cancellation point between taking the
+        // transaction and owing its terminal.
+        let owed = self.transaction_owed;
+        self.transaction_owed = true;
         let begun = sqlx::query(sqlx::AssertSqlSafe(mode))
             .execute(self.as_connection())
             .await;
         match begun {
-            Ok(_) => {
-                self.transaction_owed = true;
-                Ok(())
+            Ok(_) => Ok(()),
+            Err(error) => {
+                // A returned refusal is the database's answer that this statement opened nothing;
+                // an obligation the caller already had before this call is untouched.
+                self.transaction_owed = owed;
+                Err(error)
             }
-            Err(error) => Err(error),
         }
     }
 
