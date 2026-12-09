@@ -64,8 +64,17 @@ fn drive<F: Future>(future: F) -> F::Output {
         if parker.wake.swap(false, Ordering::SeqCst) {
             continue;
         }
-        std::thread::park_timeout(LOCAL_EXECUTOR_POLL_QUANTUM);
+        std::thread::park_timeout(poll_quantum());
     }
+}
+
+/// The quantum this thread parks for: [`LOCAL_EXECUTOR_POLL_QUANTUM`] unless a test overrides it.
+fn poll_quantum() -> Duration {
+    #[cfg(test)]
+    if let Some(quantum) = QUANTUM_OVERRIDE.with(Cell::get) {
+        return quantum;
+    }
+    LOCAL_EXECUTOR_POLL_QUANTUM
 }
 
 thread_local! {
@@ -74,6 +83,16 @@ thread_local! {
     /// Deepest nesting this thread reached, for the composition regression.
     #[cfg(test)]
     static DRIVER_MAX: Cell<usize> = const { Cell::new(0) };
+    /// Test-only park quantum; a value past a test's completion bound makes a quantum re-poll
+    /// impossible, so only the handed-out waker can re-poll.
+    #[cfg(test)]
+    static QUANTUM_OVERRIDE: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Overrides this thread's park quantum, so a regression can rule the periodic re-poll out.
+#[cfg(test)]
+pub(crate) fn set_poll_quantum(quantum: Option<Duration>) {
+    QUANTUM_OVERRIDE.with(|current| current.set(quantum));
 }
 
 /// Restores the thread's driver depth on return and on unwind.
@@ -171,13 +190,14 @@ mod tests {
             .expect("the external wake released the parked thread");
     }
 
-    /// The driver hands the future a waker that works from another thread: an untimed pending
-    /// future finishes only when that waker is woken from outside `run`.
-    ///
-    /// The quantum can also re-poll the future, so this proves the wake path releases an untimed
-    /// future through `run` itself, not that the driver idles between wakes.
+    /// The driver hands the future a waker that works from another thread, and with the periodic
+    /// quantum pushed far past the completion bound only that waker can re-poll the future. The
+    /// release flag is read before the waker is handed out, so the initial poll cannot observe the
+    /// release: the run records at least a second poll, and a wake path that does nothing leaves
+    /// the driver parked and fails within the completion bound instead of passing on a quantum
+    /// re-poll.
     #[test]
-    fn an_external_wake_releases_an_untimed_future_through_the_driver() {
+    fn only_an_external_wake_repolls_an_untimed_future() {
         let release = Arc::new(AtomicBool::new(false));
         let (waker_tx, waker_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -185,41 +205,41 @@ mod tests {
         let driver = std::thread::spawn({
             let release = Arc::clone(&release);
             move || {
-                let mut handed = false;
-                LocalExecutor::run(poll_fn(move |context| {
-                    if !handed {
-                        handed = true;
+                set_poll_quantum(Some(Duration::from_secs(3600)));
+                let polls = Cell::new(0u32);
+                LocalExecutor::run(poll_fn(|context| {
+                    polls.set(polls.get() + 1);
+                    // Read the flag first: the test sets it only after it receives the waker sent
+                    // below, so this poll cannot already be released.
+                    let released = release.load(Ordering::SeqCst);
+                    if polls.get() == 1 {
                         waker_tx
                             .send(context.waker().clone())
                             .expect("hand the driver's waker out");
                     }
-                    if release.load(Ordering::SeqCst) {
+                    if released {
                         Poll::Ready(())
                     } else {
                         Poll::Pending
                     }
                 }));
-                done_tx.send(()).expect("report the completion");
+                done_tx.send(polls.get()).expect("report the completion");
             }
         });
 
         let waker = waker_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("run started the future and handed its own waker out");
-        // Nothing inside `run` completes the future: it stays pending until it is woken.
-        assert!(
-            matches!(
-                done_rx.recv_timeout(Duration::from_millis(50)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ),
-            "an untimed future stays pending without a wake"
-        );
         release.store(true, Ordering::SeqCst);
         waker.wake();
-        done_rx
+        let polls = done_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("the external wake released the untimed future");
+            .expect("the external wake alone released the untimed future");
         driver.join().expect("the driver thread");
+        assert!(
+            polls >= 2,
+            "the initial poll cannot complete the future, so a re-poll did: {polls}"
+        );
     }
 
     /// A panic from a nested drive unwinds through both drivers and restores the thread's depth,
