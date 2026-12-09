@@ -5,10 +5,13 @@
 //! `Completion::abandon`, and a fence that ends unstarted is handed to the same executor by its
 //! drop, so neither path blocks the awaiting task on the pooled connection. The worker that takes
 //! the job over calls [`Fence::owned`], and completion belongs to it from then on: it commits the
-//! fence when the work stands, rolls it back otherwise, and an early return rolls it back too.
-//! Completion runs on the host's executor because a pooled transaction's connection returns
-//! through the driver's runtime; a worker thread with no such runtime would strand it. A task that
-//! panicked is a host contract failure, never a silent success.
+//! fence when the work stands and rolls it back otherwise.
+//!
+//! A commit must stand before its caller continues, and a pooled transaction's connection returns
+//! through the driver's runtime, so it is driven on the host's completion executor. A rollback
+//! needs nothing from the caller: the transaction is dropped by that executor, which queues the
+//! rollback on the connection's own runtime — no thread, the abandoning worker and an awaiting
+//! caller included, blocks on the database, and no live transaction is handed back to the pool.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -51,15 +54,15 @@ impl Fence {
 
     /// Hand a live fence and its worker registration to the host's executor for rollback.
     ///
-    /// The registration drops only after the cleanup closure finishes, so a drain cannot empty
-    /// while an abandoned fence still owns a pooled connection.
+    /// The registration drops only after the transaction is handed on, so a drain cannot empty
+    /// while an abandoned fence still holds its pooled connection here.
     pub fn abandon_with(mut self, registration: Option<WorkerRegistration>) {
         let Some(transaction) = self.transaction.take() else {
             return;
         };
         self.services.completion().abandon(Box::new(move || {
             let _registration = registration;
-            let _ = futures_executor::block_on(transaction.rollback());
+            drop(transaction);
         }));
     }
 }
@@ -79,23 +82,24 @@ pub struct OwnedFence {
 }
 
 impl OwnedFence {
-    /// Commit when the work stands, roll back otherwise, on the host's completion executor.
+    /// Commit when the work stands, roll back otherwise.
     ///
     /// The transaction is consumed either way, so a later drop cannot complete it a second time.
-    /// A failure leaves the connection unusable; the caller surfaces it rather than reporting
-    /// cleanup that did not happen.
+    /// A rollback is handed to the host's executor, which queues it on the connection instead of
+    /// blocking the caller's runtime. A failed commit leaves the connection unusable; the caller
+    /// surfaces it rather than reporting cleanup that did not happen.
     pub fn complete(&mut self, commit: bool) -> Result<(), String> {
+        if !commit {
+            hand_off(self.transaction.take(), &self.services);
+            return Ok(());
+        }
         let Some(transaction) = self.transaction.take() else {
             return Ok(());
         };
         let outcome = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&outcome);
         let task: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
-            let result = if commit {
-                transaction.commit().await
-            } else {
-                transaction.rollback().await
-            };
+            let result = transaction.commit().await;
             *slot.lock().expect("the fence outcome slot") = Some(result);
         });
         match self.services.completion().complete(task) {
@@ -117,12 +121,13 @@ impl Drop for OwnedFence {
     }
 }
 
-/// The one nonblocking release: the transaction travels to the host's executor.
+/// The one nonblocking release: the transaction travels to the host's executor, which drops it and
+/// so queues its rollback on the connection's own runtime.
 fn hand_off(transaction: Option<Transaction<'static, Sqlite>>, services: &HostServices) {
     let Some(transaction) = transaction else {
         return;
     };
-    services.completion().abandon(Box::new(move || {
-        let _ = futures_executor::block_on(transaction.rollback());
-    }));
+    services
+        .completion()
+        .abandon(Box::new(move || drop(transaction)));
 }
