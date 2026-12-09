@@ -211,8 +211,10 @@ impl HostServices {
 
     /// Install the host's async executor: the one seam that completes a pooled transaction.
     ///
-    /// A host whose pool belongs to a runtime must supply it here; a host with no runtime keeps the
-    /// inline driver, which can complete a bare driver only.
+    /// An async host whose pool belongs to a runtime must supply it here: the inline driver runs
+    /// its task on the calling thread, and completing a pooled fence there stalls the connection
+    /// return whenever that thread is the only driver of the pool's runtime. A host with no runtime
+    /// keeps the inline driver, whose worker is the thread already holding the pool.
     #[must_use]
     pub fn with_completion(mut self, completion: Arc<dyn Completion>) -> Self {
         self.completion = completion;
