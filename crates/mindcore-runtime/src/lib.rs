@@ -261,10 +261,10 @@ impl MindcoreServe {
 
     /// Compose the host's one execution composition for this surface.
     ///
-    /// The value reaches the store (and every handle it opens), the document-store cache the
-    /// gate and projection read, and — through the store — the workflow binding. A cache that
-    /// already published a store, or that is shared with another owner, cannot be re-composed:
-    /// serving two compositions from one surface is refused instead of mixed.
+    /// The value reaches the store (and every handle it opens) and the document-store cache the
+    /// gate and projection read. A cache that already published a store, or that is shared with
+    /// another owner, cannot be re-composed: serving two compositions from one surface is refused
+    /// instead of mixed.
     pub fn with_host_services(
         mut self,
         services: mindcore_spi::HostServices,

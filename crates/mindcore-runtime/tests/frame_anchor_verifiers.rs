@@ -2581,34 +2581,3 @@ async fn an_authenticated_open_refuses_two_host_compositions() {
         SpokeResult::Ok(_) => panic!("a mixed composition must never build a handle"),
     }
 }
-
-#[tokio::test]
-async fn with_host_services_realigns_a_plain_handle_and_refuses_an_authenticated_one() {
-    let fixture = Fixture::open().await;
-    let authenticated =
-        ok(Mind::open_authenticated(&fixture.store, principal(), MIND, &fixture.repos).await);
-    let refused = authenticated.with_host_services(custom_services());
-    match refused {
-        Err(SpokeReject {
-            code: SpokeRejectCode::InternalError,
-            message,
-            ..
-        }) => assert_eq!(
-            message,
-            "this handle cannot realign an authenticated composition"
-        ),
-        Err(other) => panic!("unexpected refusal: {other:?}"),
-        Ok(_) => panic!("an authenticated handle cannot be realigned from its handle"),
-    }
-
-    let plain = ok(Mind::open(
-        &fixture.store,
-        &CallerId::new(OWNER),
-        &mindcore_base::ids::MindId::new(MIND),
-    )
-    .await);
-    assert!(
-        plain.with_host_services(custom_services()).is_ok(),
-        "a plain handle has no retained component, so the override aligns it"
-    );
-}

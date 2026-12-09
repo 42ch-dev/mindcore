@@ -238,7 +238,7 @@ impl WorkflowBinding for MockBinding {
 #[test]
 fn runtime_only_bare_deadline_refusal() {
     let services = HostServices::new(Arc::new(BareTimer), Arc::new(InlineWorker));
-    let workflows = SpiMindWorkflows::with_host_services(MockBinding, services.clone());
+    let workflows = SpiMindWorkflows::new(MockBinding);
     let reasoner = HungReasoner;
     let policy = AutoPolicy;
     let capabilities = MindCapabilities {

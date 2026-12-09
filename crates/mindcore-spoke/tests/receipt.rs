@@ -1499,7 +1499,7 @@ async fn a_repair_records_the_dependency_finding_with_the_receipt() {
     .await;
     let intent = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
     expect_ok(
-        mindcore_spoke::entry::deps::check_dependencies(&tenant.store, &intent).await,
+        mindcore_spoke::entry::deps::check_dependencies_sync(&tenant.store, &intent),
         "the passing check",
     );
 

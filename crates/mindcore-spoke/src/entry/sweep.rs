@@ -846,16 +846,13 @@ pub(crate) async fn release_holding(
             return SpokeResult::Reject(reject);
         }
     };
-    // With a thread-owning host, the cleanup job owns both guards until it returns them and runs
-    // the settlement/final transaction through the host's completion seam: a caller that disappears
+    // With a host that owns an executor, the cleanup job owns both guards until it returns them
+    // and runs the settlement/final transaction through that executor: a caller that disappears
     // cannot drop the registration while the surviving job still owes SQL, nor release the
-    // exclusion before I2/I3. The runtime-free composition has no separate worker — the caller *is*
-    // the host — so its SQL is awaited on the caller's own runtime instead of being driven through
-    // an inline completion that would block it.
-    if store
-        .services()
-        .same_composition(&mindcore_spi::HostServices::single_threaded())
-    {
+    // exclusion before I2/I3. A host whose completion is the inline driver has no executor of its
+    // own — the caller owns the runtime — so its SQL is awaited on the caller's runtime instead of
+    // being driven through an inline completion that would block it.
+    if store.services().completion_is_inline() {
         let (proof, _ownership) = match super::git_job(store, move |store| {
             let answer = ReleaseCleanup::proof(store, &preparation);
             (answer, ownership)
@@ -1280,18 +1277,20 @@ mod tests {
     }
 
     async fn world(names: &[&str]) -> World {
+        world_on(names, crate::entry::host_fixture::threaded().0).await
+    }
+
+    /// The same world over the host it is given: every store it opens inherits that composition.
+    /// `world` above composes the threaded host production uses; this takes the one a test must
+    /// observe.
+    async fn world_on(names: &[&str], services: HostServices) -> World {
         let temp = TempDir::new().expect("temporary root");
         let authorities = Arc::new(expect_ok(
             TenantAuthorities::open(temp.path().join("root")).await,
             "the authority root",
         ));
-        // The pass runs on an async driver and its cleanup moves SQL through the host completion
-        // seam, so the fixture composes the threaded host production uses — never the runtime-free
-        // default, whose inline driver cannot drive a pooled transaction from a ready task.
-        let repos = Arc::new(
-            TenantRepos::new(Arc::clone(&authorities))
-                .with_host_services(crate::entry::host_fixture::threaded().0),
-        );
+        let repos =
+            Arc::new(TenantRepos::new(Arc::clone(&authorities)).with_host_services(services));
         let mut tenants = BTreeMap::new();
         for name in names {
             let db = expect_ok(authorities.for_tenant(name).await, name);
@@ -1874,6 +1873,114 @@ mod tests {
             SweepReport::default()
         );
         assert_eq!(read_row(&tenant.db, PRINCIPAL, "req-one").await, once);
+    }
+
+    /// A host that owns a worker but no executor still releases: its I2/I3 SQL is awaited on the
+    /// caller's runtime, never driven through the inline completion on a worker thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_release_without_a_host_executor_finishes_on_the_caller() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded_inline();
+        assert!(
+            services.completion_is_inline(),
+            "the fixture composes a worker but no executor"
+        );
+        let world = world_on(&["acme"], services).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-inline", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-inline",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        stage(&tenant.store, &attempt, PRINCIPAL, "req-inline", "alpha").await;
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-inline").await;
+
+        let released = release(&tenant.db.pool, &tenant.store, &observed).await;
+        assert!(
+            matches!(released, SpokeResult::Ok(Release::Released)),
+            "the release answered: {released:?}"
+        );
+        assert_eq!(
+            tenant.store.attempt_state(&attempt.0).expect("marker"),
+            Some(AttemptState::Revoked)
+        );
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-inline").await.state,
+            IntentState::Released
+        );
+    }
+
+    /// A host that installed its own executor keeps the release's I2/I3 there: a refusing executor
+    /// answers the refusal, so the capability check never falls back to the inline driver.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_release_with_a_host_executor_sends_its_sql_there() {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        use mindcore_spi::{BlockingJoin, Completion};
+
+        struct Refusing;
+        impl Completion for Refusing {
+            fn complete(
+                &self,
+                _task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+            ) -> Result<(), BlockingJoin> {
+                Err(BlockingJoin::new(Box::new(())))
+            }
+
+            fn complete_erased(
+                &self,
+                _task: Pin<
+                    Box<dyn Future<Output = Box<dyn std::any::Any + Send>> + Send + 'static>,
+                >,
+            ) -> Result<Box<dyn std::any::Any + Send>, BlockingJoin> {
+                Err(BlockingJoin::new(Box::new(())))
+            }
+
+            fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+                cleanup();
+            }
+        }
+
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let services = services.with_completion(Arc::new(Refusing));
+        assert!(
+            !services.completion_is_inline(),
+            "the fixture installed an executor"
+        );
+        let world = world_on(&["acme"], services).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-worker", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-worker",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        stage(&tenant.store, &attempt, PRINCIPAL, "req-worker", "alpha").await;
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-worker").await;
+
+        let refused = release(&tenant.db.pool, &tenant.store, &observed).await;
+        let reject = match refused {
+            SpokeResult::Reject(reject) => reject,
+            other => panic!("the host executor owned I3, so the release refuses: {other:?}"),
+        };
+        assert_eq!(
+            reject.message,
+            "the host completion service failed to finish the cleanup"
+        );
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-worker").await.state,
+            IntentState::Staging,
+            "the refused I3 left the row for the next pass"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2675,9 +2782,15 @@ mod tests {
         .await;
         let candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-window", "alpha").await;
         let operation = operation(PRINCIPAL, "req-window");
+        // A second handle is the writer that can publish beside this pass: the pass holds this
+        // handle's tenant exclusion, not that one's. Opened before the park, because recovery
+        // takes the attempt fences the parked release will hold.
+        let writer = GitDocumentStore::open(tenant.store.repository_path())
+            .expect("a second handle")
+            .with_host_services(crate::entry::host_fixture::threaded().0);
 
-        // Park the release between its proof and R1, publish from here — the write wins the
-        // attempt fence and the head while this pass holds nothing — then let it run.
+        // Park the release between its proof and R1, publish from the other handle — the write
+        // wins the attempt fence and the head — then let it run.
         let key = format!("release:{PRINCIPAL}:req-window");
         let root_gate = gate::RootGuard::new(tenant.store.repository_path());
         root_gate.arm(&key);
@@ -2692,7 +2805,7 @@ mod tests {
             root_gate.release(&key);
             panic!("{error}");
         }
-        let published = tenant.store.publish(&attempt, &candidate).await;
+        let published = writer.publish(&attempt, &candidate).await;
         root_gate.release(&key);
         published.expect("the publication that queued behind the pass");
 
