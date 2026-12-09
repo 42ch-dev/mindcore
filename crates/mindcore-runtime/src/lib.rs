@@ -239,17 +239,14 @@ impl MindcoreServe {
         let publish = Arc::clone(&self.publish);
         let binding = MemoryWorkflowBinding::new(self.store.pool(), self.reflections)
             .with_publisher(move |targets| publish(targets));
-        Arc::new(SpiMindWorkflows::with_host_services(
-            binding,
-            self.store.services().clone(),
-        ))
+        Arc::new(SpiMindWorkflows::new(binding))
     }
 
     /// Compose the host's timer and worker seams for this surface.
     ///
-    /// The store hands them to every handle it opens and the surface's workflows
-    /// and tool providers use the same value, so one served call never mixes two
-    /// hosts' execution ownership.
+    /// The store hands them to every handle it opens, and the surface's tool
+    /// providers borrow the same value into each call's caps, so one served call
+    /// never mixes two hosts' execution ownership.
     pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
         self.store = self.store.with_host_services(services);
         self
@@ -307,8 +304,6 @@ impl MindcoreServe {
         // One surface runs on one execution ownership: the value the store was
         // composed with, so a workflow call and its nested provider calls cannot
         // disagree about where a deadline or a blocking job runs.
-        let mut faces = faces;
-        faces.providers.services = self.store.services().clone();
         if faces.history && !faces.knowledge {
             return SpokeResult::Reject(SpokeReject {
                 code: SpokeRejectCode::InvalidInput,
@@ -330,6 +325,7 @@ impl MindcoreServe {
             engine,
             Arc::clone(&principals),
             faces.providers,
+            self.store.services().clone(),
             self.store.pool(),
         )
         .registrations();
@@ -355,7 +351,6 @@ impl MindcoreServe {
                     Arc::clone(&principals),
                     Arc::clone(&faces.principal_tenants),
                     self.reflections,
-                    self.store.services().clone(),
                 )
                 .registrations(),
             );

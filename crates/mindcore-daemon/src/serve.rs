@@ -715,26 +715,44 @@ async fn sweep_until_stopped(
             break;
         }
         // One pass at a time (§5.4): the task awaits the pass, so two passes never overlap. The
-        // pass itself hands its blocking settlement to the host's worker, so awaiting it does not
-        // hold this executor thread for filesystem work. A stop that lands during a pass is
-        // honoured after it — a pass in flight is awaited, not abandoned, and the pass observes
-        // the watch between rows and tenants, so a backlog of unreleasable intents cannot hold
-        // this join open past the signal (QC3-P2-3).
-        let stop_probe = stopping.clone();
+        // pass runs in a task of its own, so a panic is a join failure logged here instead of the
+        // sweeper's death; the pass itself hands its blocking settlement to the host's worker, so
+        // neither task parks an executor thread for filesystem work. A stop that lands during a
+        // pass is honoured after it — a pass in flight is awaited, not abandoned, and the pass
+        // observes the watch between rows and tenants, so a backlog of unreleasable intents cannot
+        // hold this join open past the signal (QC3-P2-3).
         #[cfg(test)]
         let (park_root, park_watch) = (root.clone(), stopping.clone());
         #[cfg(test)]
         park_before_pass(&park_root, &park_watch).await;
-        match sweeper.run_once_until(&|| *stop_probe.borrow()).await {
-            Ok(report) => {
+        let pass = {
+            let sweeper = Arc::clone(&sweeper);
+            let stop_probe = stopping.clone();
+            #[cfg(test)]
+            let panic_root = root.clone();
+            tokio::spawn(async move {
+                #[cfg(test)]
+                if take_pass_panic(&panic_root) {
+                    panic!("the armed sweeper pass");
+                }
+                sweeper.run_once_until(&|| *stop_probe.borrow()).await
+            })
+        };
+        match pass.await {
+            Ok(Ok(report)) => {
                 #[cfg(test)]
                 trace::record(&root, "sweeper-tick");
                 log_pass(&report)
             }
-            Err(reject) => eprintln!(
+            Ok(Err(reject)) => eprintln!(
                 "mindcore sweeper: the pass refused: {}: {}",
                 reject.code, reject.message
             ),
+            Err(error) => {
+                #[cfg(test)]
+                trace::record(&root, "sweeper-fault");
+                eprintln!("mindcore sweeper: the pass task failed: {error}");
+            }
         }
     }
     // The worker's own last act, so the join this start performs is observable from inside the
@@ -743,7 +761,7 @@ async fn sweep_until_stopped(
     trace::record(&root, "sweeper-exit");
 }
 
-/// The in-flight seam: parks the pass that runs on a blocking thread until a test releases it.
+/// The in-flight seam: parks the pass until a test releases it.
 ///
 /// A stop that lands during a pass must be honoured after it, and that window is otherwise
 /// unreachable from this crate — the pass is fast and the store's own park is internal to
@@ -789,6 +807,34 @@ fn take_pass_park(root: &Path) -> Option<PassPark> {
         .iter()
         .position(|(path, _)| pass_park_key(path) == key)?;
     Some(armed.remove(index).1)
+}
+
+/// The armed panicking pass: a test makes one root's next pass panic, so the per-tick fault
+/// boundary is reachable. Keyed like [`PASS_PARK`], so a parallel test's sweeper takes none.
+#[cfg(test)]
+static PASS_PANIC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Arms the next pass of `root` to panic.
+#[cfg(test)]
+fn arm_pass_panic(root: &Path) {
+    PASS_PANIC
+        .lock()
+        .expect("pass panic lock")
+        .push(root.to_path_buf());
+}
+
+/// Takes the arm registered for `root`, leaving every other root's arm in place.
+#[cfg(test)]
+fn take_pass_panic(root: &Path) -> bool {
+    let key = pass_park_key(root);
+    let mut armed = PASS_PANIC.lock().expect("pass panic lock");
+    match armed.iter().position(|path| pass_park_key(path) == key) {
+        Some(index) => {
+            armed.remove(index);
+            true
+        }
+        None => false,
+    }
 }
 
 /// What a test holds to drive one root's parked pass.
@@ -3353,8 +3399,8 @@ mod tests {
     ///
     /// Single-threaded on purpose: the stop write, the join record and the pool close are all on one
     /// task's poll sequence, so removing the join cannot be hidden by a worker thread that resumed
-    /// the test in the window between them. The sweeper's own pass still runs on `spawn_blocking`'s
-    /// pool, which is thread-independent.
+    /// the test in the window between them. The sweeper's own pass hands its settlement to the
+    /// worker seam, which is thread-independent.
     #[tokio::test(flavor = "current_thread")]
     async fn a_start_activates_every_tenant_before_it_binds_and_sweeps_inside_the_pools() {
         let dir = TempDir::new().expect("temporary directory");
@@ -3633,6 +3679,44 @@ mod tests {
         assert!(
             steps.last() == Some(&"sweeper-exit"),
             "the task exited last: {steps:?}"
+        );
+    }
+
+    /// A panicking pass is a fault of that tick, not of the sweeper: the boundary logs it and the
+    /// loop continues, so the stop still ends the task normally and the supervisor's join succeeds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panicking_pass_does_not_kill_the_sweeper() {
+        let dir = TempDir::new().expect("temporary directory");
+        let config = config(dir.path());
+        let store_path = config.store_path.clone();
+        let tenants = Arc::new(expect_ok(
+            TenantAuthorities::open(store_path.clone()).await,
+            "the authority root",
+        ));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let sweeper = Arc::new(Sweeper::new(
+            Arc::clone(&tenants),
+            Arc::clone(&repos),
+            SWEEP_TTL,
+            SWEEP_PASS_BUDGET,
+        ));
+        arm_pass_panic(&store_path);
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(sweep_until_stopped(
+            Arc::clone(&sweeper),
+            store_path.clone(),
+            stopping,
+        ));
+        wait_for_step(&store_path, "sweeper-fault").await;
+        stop.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("the sweeper exits instead of dying with the pass")
+            .expect("the sweeper task survives the panicking pass");
+        assert!(
+            trace::steps(&store_path).last() == Some(&"sweeper-exit"),
+            "the loop continued to its normal exit: {:?}",
+            trace::steps(&store_path)
         );
     }
 
