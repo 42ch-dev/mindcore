@@ -413,13 +413,10 @@ pub async fn run(
     if let Err(error) = sweep_task.await {
         eprintln!("mindcore-daemon: sweeper task failed: {error}");
     }
-    // The join boundary is an artifact, not a claim: the host store's connection a pass could still
-    // touch is open here and only here, so a close moved ahead of the join trips this in every
-    // build. Only the trace mark beside it is test-only.
-    assert!(
-        !connection.is_closed(),
-        "the host connection closes only after the sweeper task has ended"
-    );
+    // The join boundary is an artifact, not a claim: this mark and the `connection-close` mark at
+    // the close are this start's own events, and the start test asserts they keep their order. The
+    // handle's `is_closed` cannot stand in for it — a retirement during serving closes the same
+    // handle, and a refusal here would skip the session, socket and worker drains.
     #[cfg(test)]
     trace::record(&store_path, "sweeper-joined");
     let live = std::mem::take(&mut *host.live.lock().expect("live lock"));

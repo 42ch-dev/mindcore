@@ -486,25 +486,29 @@ async fn the_command_names_unclassifiable_anchors_and_exits_three() {
 /// operator can tell a downgrade from a dirty or divergent history.
 #[tokio::test]
 async fn a_newer_tenant_authority_names_its_schema_kind_and_version() {
+    use sqlx::Connection as _;
+
     let fixture = fixture().await;
     let database = fixture
         .root
         .join("tenants")
         .join(TENANT)
         .join("authority.sqlite3");
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
-        .await
-        .expect("open a raw pool on the tenant authority");
+    // An outside writer's own connection: a pool would need a SQLx runtime feature the libraries
+    // no longer enable, and one connection is all this seed needs.
+    let mut writer = sqlx::sqlite::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&database),
+    )
+    .await
+    .expect("open a raw connection on the tenant authority");
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
          VALUES (9999, 'newer than this build', TRUE, X'00', -1)",
     )
-    .execute(&pool)
+    .execute(&mut writer)
     .await
     .expect("record a version this build does not embed");
-    pool.close().await;
+    writer.close().await.expect("close the outside writer");
 
     let error = rebuild::rebuild(&fixture.config, TENANT)
         .await
