@@ -11,6 +11,7 @@
 use std::any::Any;
 use std::future::{poll_fn, ready, Future};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -93,8 +94,13 @@ impl<T> BlockingOutcome<T> {
 /// back. A job must own everything it reads — it cannot borrow the caller's
 /// stack — and the host resolves a caught panic as [`BlockingJoin`].
 pub trait Blocking: Send + Sync {
-    /// Submit one job. It runs off the awaiting caller's thread and the
-    /// returned future resolves to its value or its join failure.
+    /// Submit one job. It starts before this call returns and runs off the
+    /// awaiting caller's thread; the returned future only reports completion.
+    ///
+    /// Eager submission is part of the contract: a host that keeps the job until
+    /// its returned future is polled is unsupported, and must refuse loudly — a
+    /// panic with a fixed diagnostic — instead of letting protected work wait for
+    /// a poll. The future resolves to the job's value or its join failure.
     fn call(
         &self,
         job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
@@ -142,8 +148,10 @@ impl HostServices {
 /// Run one finite blocking job on the host's worker seam and answer its value unchanged.
 ///
 /// The job owns everything it reads: it cannot borrow the caller's stack. A join
-/// failure — or a worker that handed back another type — answers the fixed retryable
-/// internal refusal; the panic payload never reaches a caller.
+/// failure answers the fixed retryable internal refusal, and the panic payload never
+/// reaches a caller. A worker that hands back another type is a host contract
+/// violation, not a refusal: it panics with a fixed diagnostic rather than telling
+/// the caller to retry a broken host.
 pub async fn off_caller<T: Send + 'static>(
     services: &HostServices,
     job: impl FnOnce() -> T + Send + 'static,
@@ -153,12 +161,90 @@ pub async fn off_caller<T: Send + 'static>(
         .call(Box::new(move || Box::new(job()) as Box<dyn Any + Send>))
         .into_future()
         .await;
+    into_result(outcome)
+}
+
+/// The cancellation mark of one submitted job.
+///
+/// The awaiting side raises it when its future is dropped; the job reads it before
+/// it completes the state it owns. It is a flag, never a handshake: no side waits
+/// for the other.
+#[derive(Clone)]
+pub struct Cancelled(Arc<AtomicBool>);
+
+impl Cancelled {
+    /// Whether the awaiting future was dropped before the job finished.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Run one finite blocking job that owns the state protecting it, and answer its value.
+///
+/// The job receives the cancellation mark, and the guard — a publication fence, a
+/// repository claim — travels into the job: it completes that guard itself before it
+/// returns, so the worker is the only owner until it is done. Dropping the awaiting
+/// future only raises the mark: nothing waits, joins, or completes the guard on the
+/// caller's thread, and a job that already started still finishes its own cleanup.
+pub async fn off_caller_owned<T: Send + 'static>(
+    services: &HostServices,
+    job: impl FnOnce(Cancelled) -> T + Send + 'static,
+) -> Result<T, SpiError> {
+    let cancelled = Cancelled(Arc::new(AtomicBool::new(false)));
+    let marker = cancelled.clone();
+    let outcome = Marking {
+        future: services
+            .blocking()
+            .call(Box::new(move || {
+                Box::new(job(marker)) as Box<dyn Any + Send>
+            }))
+            .into_future(),
+        cancelled,
+    }
+    .await;
+    into_result(outcome)
+}
+
+/// The downcast back to the job's own type.
+fn into_result<T: 'static>(
+    outcome: Result<Box<dyn Any + Send>, BlockingJoin>,
+) -> Result<T, SpiError> {
     match outcome {
-        Ok(value) => value
-            .downcast::<T>()
-            .map(|value| *value)
-            .map_err(|_| join_failed()),
+        Ok(value) => match value.downcast::<T>() {
+            Ok(value) => Ok(*value),
+            Err(_) => {
+                panic!("the host blocking service answered another type than its job returned")
+            }
+        },
         Err(_) => Err(join_failed()),
+    }
+}
+
+/// One submitted job's erased answer.
+type ErasedOutcome = Result<Box<dyn Any + Send>, BlockingJoin>;
+
+/// One submitted job's future, as the worker seam hands it out.
+type ErasedFuture = Pin<Box<dyn Future<Output = ErasedOutcome> + Send>>;
+
+/// One submitted job's future, with the cancellation mark its abandonment raises.
+struct Marking {
+    future: ErasedFuture,
+    cancelled: Cancelled,
+}
+
+impl Future for Marking {
+    type Output = ErasedOutcome;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.get_mut().future.as_mut().poll(cx)
+    }
+}
+
+impl Drop for Marking {
+    fn drop(&mut self) {
+        // A dropped future is a cancellation and nothing more: the job owns whatever
+        // must be released, so this thread neither waits nor completes it.
+        self.cancelled.0.store(true, Ordering::SeqCst);
     }
 }
 

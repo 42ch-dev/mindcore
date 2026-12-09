@@ -61,7 +61,7 @@ enum Publication<'a> {
 }
 
 /// `publish_batch` under the frozen seam's string: always a bare id.
-pub async fn publish_batch(
+pub fn publish_batch(
     repo: &Repo,
     operation_id: &str,
     attempt: &AttemptCredential,
@@ -77,11 +77,10 @@ pub async fn publish_batch(
         record,
         require_atomic,
     )
-    .await
 }
 
 /// `publish_batch_typed`: the provider's typed entry for a principal-qualified operation.
-pub(crate) async fn publish_batch_typed(
+pub(crate) fn publish_batch_typed(
     repo: &Repo,
     operation: &refs::OperationId,
     attempt: &AttemptCredential,
@@ -97,7 +96,6 @@ pub(crate) async fn publish_batch_typed(
         record,
         require_atomic,
     )
-    .await
 }
 
 /// `publish_batch_with`: decide once, then publish each target by its own compare-and-swap.
@@ -105,7 +103,7 @@ pub(crate) async fn publish_batch_typed(
 /// The operation is resolved to its typed shape only immediately before the operation fence: the
 /// attempt, capability, staging and parent checks answer first, exactly as the layout's refusal
 /// order fixes (018 `git-store-layout.md`, "Write path — related set").
-async fn publish_batch_with(
+fn publish_batch_with(
     repo: &Repo,
     publication: Publication<'_>,
     attempt: &AttemptCredential,
@@ -203,14 +201,14 @@ async fn publish_batch_with(
             }
             None
         }
-        None => lineage::read_of(repo, &operation).await?,
+        None => lineage::read_of(repo, &operation)?,
     };
     if let Some(record) = record.or(retained.as_ref()) {
         lineage::validate_shape(record)?;
         require_successor_sections(repo, record, &targets)?;
     }
     if let Some(record) = record {
-        lineage::require_stored(repo, record, &operation).await?;
+        lineage::require_stored(repo, record, &operation)?;
     }
 
     // Step 10, the decision: the record commit first, then the ref. A crash between
@@ -937,7 +935,6 @@ mod tests {
             }],
         };
         crate::store::lineage::require_stored(store.repo(), &retained, &operation)
-            .await
             .expect("the retained record lives under the qualified ref");
 
         assert!(matches!(

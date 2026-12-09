@@ -509,6 +509,53 @@ async fn a_refused_publication_leaves_nothing_staged_and_the_same_key_then_settl
     );
 }
 
+/// Q01-AC3: a journal publication whose worker does not finish answers the wrapper's frozen
+/// refusal — code, fixed message and `blocking_join_failed`/`retryable` details — on a fresh
+/// stage, and commits nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_journal_worker_answers_the_frozen_refusal() {
+    let (dir, store) = fixture().await;
+    let store = store.with_host_services(mindcore_spi::HostServices::new(
+        Arc::new(TokioTimer),
+        Arc::new(FailingWorker),
+    ));
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let candidate_id = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(dir.path()));
+        capture_candidate(&handle, "cap-join-publish", "the gate is shut").await
+    };
+
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let reject = reject_of(
+        handle
+            .review(&candidate_id, &promote(), "rev-join-publish")
+            .await,
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InternalError);
+    assert_eq!(
+        reject.message,
+        "the host blocking service failed to finish a job"
+    );
+    let details = reject.details.expect("the frozen details");
+    assert_eq!(
+        details.get("kind").and_then(|value| value.as_str()),
+        Some("blocking_join_failed")
+    );
+    assert_eq!(
+        details.get("retry_class").and_then(|value| value.as_str()),
+        Some("retryable")
+    );
+    assert_eq!(
+        count_records(&store.pool()).await,
+        0,
+        "a failed publication commits nothing"
+    );
+}
+
 /// Q01-AC2: the journal publication is finite blocking work, so the handle's worker owns it and
 /// the task that awaits the settlement never runs the publisher itself. The receipt it answers is
 /// the same one an inline composition answers.
@@ -1264,6 +1311,20 @@ impl mindcore_runtime::Blocking for PoolWorker {
                 Err(_) => Err(mindcore_runtime::BlockingJoin::new(Box::new(()))),
             }
         }))
+    }
+}
+
+/// A worker whose every job fails to finish: the seam's join failure.
+struct FailingWorker;
+
+impl mindcore_runtime::Blocking for FailingWorker {
+    fn call(
+        &self,
+        _job: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
+    ) -> mindcore_runtime::BlockingOutcome<Box<dyn std::any::Any + Send>> {
+        mindcore_runtime::BlockingOutcome::new(Box::pin(std::future::ready(Err(
+            mindcore_runtime::BlockingJoin::new(Box::new(())),
+        ))))
     }
 }
 
@@ -4993,6 +5054,75 @@ async fn a_retained_receipt_keeps_the_uncertain_outcome_when_publication_fails()
         intent_states(&store.pool()).await,
         vec!["deferred".to_string()],
         "no failed recovery settled the intent"
+    );
+}
+
+/// Q01-AC14: a retained receipt was durable before this call, so its publication job not finishing
+/// keeps the uncertain outcome — and with it the exact cause and retry class, never the generic
+/// `uncertain` class that hides a retryable host failure from the next recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retained_receipt_join_failure_keeps_its_exact_details() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let candidate = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(dir.path()));
+        capture_candidate(&handle, "cap-retained-join", "the gate is shut").await
+    };
+    retain_a_pending_dismissal(
+        &store,
+        dir.path().to_path_buf(),
+        space,
+        &candidate,
+        "dis-retained-join",
+    )
+    .await;
+
+    let failing = store.with_host_services(mindcore_spi::HostServices::new(
+        Arc::new(TokioTimer),
+        Arc::new(FailingWorker),
+    ));
+    let pool = failing.pool();
+    let handle = ok(Mind::open(&failing, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let retained = reject_of(
+        handle
+            .dismiss_candidate(&candidates_dismiss(
+                space,
+                &candidate,
+                1,
+                "dis-retained-join",
+            ))
+            .await,
+    );
+    assert_eq!(
+        retained.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "a durable receipt keeps the uncertain outcome: {retained:?}"
+    );
+    assert!(
+        retained
+            .message
+            .contains("the publication task failed to join"),
+        "the retained message names the join: {}",
+        retained.message
+    );
+    let details = retained.details.clone().expect("the join details");
+    assert_eq!(
+        details.get("kind").and_then(|value| value.as_str()),
+        Some("blocking_join_failed")
+    );
+    assert_eq!(
+        details.get("retry_class").and_then(|value| value.as_str()),
+        Some("retryable")
+    );
+    assert_eq!(
+        intent_states(&pool).await,
+        vec!["deferred".to_string()],
+        "the durable staging is left for the next recovery"
     );
 }
 

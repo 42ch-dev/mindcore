@@ -214,7 +214,7 @@ impl MindReviewDecisions {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let records = match retained(admitted.store.as_ref()) {
+        let records = match retained(admitted.store.as_ref()).await {
             SpokeResult::Ok(records) => records,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };

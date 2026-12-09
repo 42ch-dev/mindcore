@@ -451,7 +451,7 @@ pub enum AttemptState {
 }
 
 /// `begin_attempt`: create `attempts/<a>` at the live sentinel, `MustNotExist`.
-pub async fn begin_attempt(repo: &Repo) -> Result<AttemptCredential, KnowledgeError> {
+pub fn begin_attempt(repo: &Repo) -> Result<AttemptCredential, KnowledgeError> {
     let live = repo.sentinels().live;
     let (seconds, nanos) = stamp()?;
     let start = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -502,7 +502,7 @@ pub fn require_live(repo: &Repo, attempt: &AttemptCredential) -> Result<(), Know
 ///
 /// `attribution` is the host-attested set the candidate commit carries; the trait's `stage`
 /// passes [`objects::Attribution::none`], which composes no `Write-*` line.
-pub async fn stage(
+pub fn stage(
     repo: &Repo,
     request: StageRequest<'_>,
     attribution: &objects::Attribution,
@@ -731,7 +731,7 @@ pub fn resolve(
 }
 
 /// `discard`: the revoked marker first, then the staging set.
-pub async fn discard(repo: &Repo, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+pub fn discard(repo: &Repo, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
     // The terminal answers are settled before the fence is taken, because taking it
     // creates the attempt's lock file: an id this store never issued must leave no
     // trace, and a released attempt must stay idempotent even when the fence file

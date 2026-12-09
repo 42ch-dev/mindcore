@@ -300,15 +300,17 @@ pub async fn catch_up_collection(
     store: &GitDocumentStore,
     collection: &str,
 ) -> SpokeResult<CollectionOutcome> {
-    let heads = match store.heads(collection) {
-        Ok(heads) => heads,
-        Err(error) => {
+    let name = collection.to_owned();
+    let heads = match super::git_job(store, move |store| store.heads(&name)).await {
+        Ok(Ok(heads)) => heads,
+        Ok(Err(error)) => {
             return spoke_reject(
                 SpokeRejectCode::InternalError,
                 format!("the head inventory of {collection} could not be listed: {error}"),
                 None,
             );
         }
+        Err(reject) => return SpokeResult::Reject(reject),
     };
     let mut documents = Vec::with_capacity(heads.len());
     for head in &heads {
@@ -2830,6 +2832,64 @@ mod tests {
             stamp_value(&pool).await.as_deref(),
             Some(VERSION),
             "the retried rebuild stamped the active version"
+        );
+    }
+}
+
+/// Q01-AC15: the catch-up walk's chain and history reads are Git jobs, so they run on the host's
+/// worker and never on the task that awaits the read.
+#[cfg(test)]
+mod offload_tests {
+    use super::*;
+    use mindcore_spi::knowledge::{StageRequest, StagedCandidate};
+    use tempfile::TempDir;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_catch_up_reads_its_chain_on_the_host_worker() {
+        let temp = TempDir::new().expect("temporary root");
+        let path = temp.path().join("knowledge.git");
+        let store = GitDocumentStore::init(&path).expect("a bare repository");
+        let document = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.a".to_owned(),
+        };
+        let bytes = b"---\ncanonical_path: docs/spec.a.md\nsummary: one\n---\n\n# spec.a\n\n## rule {#rule kind=policy}\n\nkeep one days.\n";
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let staged: StagedCandidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.a.md",
+                bytes,
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged candidate");
+        store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published version");
+
+        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+            .await
+            .expect("a migrated store")
+            .pool();
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let watched = store.with_host_services(services);
+        let awaiting = std::thread::current().id();
+        let outcome = match catch_up(&pool, &watched, &document).await {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => panic!("the catch-up: {reject:?}"),
+        };
+        assert!(
+            matches!(outcome, CatchUpOutcome::Applied { .. }),
+            "the published head is walked: {outcome:?}"
+        );
+        let ran = ran_on.lock().expect("worker record");
+        assert!(!ran.is_empty(), "the chain read ran on the host's worker");
+        assert!(
+            ran.iter().all(|id| *id != awaiting),
+            "the chain was read off the awaiting task: {ran:?}"
         );
     }
 }

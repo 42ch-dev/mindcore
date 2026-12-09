@@ -747,7 +747,7 @@ async fn a_full_rebuild_restores_the_findings_and_the_decision_still_joins() {
     publish(&t.store, &doc, 1, 2).await;
     insert_anchor(&t.db.pool, "spec.a", 1).await;
     let records = expect_ok(
-        mindcore_spoke::entry::evidence::retained(&t.store),
+        mindcore_spoke::entry::evidence::retained(&t.store).await,
         "the retained records",
     );
     let seeded = expect_ok(

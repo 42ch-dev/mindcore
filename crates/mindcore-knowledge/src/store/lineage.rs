@@ -234,7 +234,7 @@ pub(crate) fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeErro
 }
 
 /// `write_lineage`: an identical record is idempotent, a different one conflicts.
-pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
+pub fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
     // The decision check and the record's own ref create must be one step. A batch
     // decides under this same operation fence, so a writer that observed "no
     // decision" cannot pause and create `lineage/<op>` after a batch decided.
@@ -242,7 +242,7 @@ pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeE
     // principal-qualified one. Parsing it would silently redirect a digest-shaped bare id.
     let operation = refs::OperationId::bare(&record.operation_id)?;
     let _fence = super::stage::OperationFence::acquire(repo, &operation)?;
-    write_fenced(repo, record, &operation).await
+    write_fenced(repo, record, &operation)
 }
 
 /// The body of [`write`] with the caller already holding the operation's fence.
@@ -250,7 +250,7 @@ pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeE
 /// [`require_stored`] is called from inside a batch, which holds the fence itself, so
 /// it must not try to take it again: the lock is not re-entrant and the second
 /// acquire would block on the first.
-async fn write_fenced(
+fn write_fenced(
     repo: &Repo,
     record: &LineageRecord,
     operation: &refs::OperationId,
@@ -277,7 +277,7 @@ async fn write_fenced(
     if decided_of(repo, operation)? {
         return Err(KnowledgeError::AlreadyExists(record.operation_id.clone()));
     }
-    if let Some(existing) = read_of(repo, operation).await? {
+    if let Some(existing) = read_of(repo, operation)? {
         return if existing == *record {
             Ok(())
         } else {
@@ -300,7 +300,7 @@ async fn write_fenced(
         Cas::Applied => Ok(()),
         // A concurrent writer of the same id: an identical record is still the
         // idempotent answer, a different one is the conflict.
-        Cas::Refused(Precondition::Exists) => match read_of(repo, operation).await? {
+        Cas::Refused(Precondition::Exists) => match read_of(repo, operation)? {
             Some(existing) if existing == *record => Ok(()),
             _ => Err(KnowledgeError::AlreadyExists(record.operation_id.clone())),
         },
@@ -329,22 +329,19 @@ fn decided_of(repo: &Repo, operation: &refs::OperationId) -> Result<bool, Knowle
 ///
 /// `operation` is the batch's own typed id: the record's `operation_id` field is the caller's
 /// spelling of it (checked equal by the batch) and is never parsed for shape.
-pub async fn require_stored(
+pub fn require_stored(
     repo: &Repo,
     record: &LineageRecord,
     operation: &refs::OperationId,
 ) -> Result<(), KnowledgeError> {
-    write_fenced(repo, record, operation).await
+    write_fenced(repo, record, operation)
 }
 
 /// `lineage`: the retained record, or `None` when the operation has none.
-pub async fn read(
-    repo: &Repo,
-    operation_id: &str,
-) -> Result<Option<LineageRecord>, KnowledgeError> {
+pub fn read(repo: &Repo, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError> {
     // The seam string is a bare id (018 layout); it is never parsed as a qualified one.
     let operation = refs::OperationId::bare(operation_id)?;
-    read_of(repo, &operation).await
+    read_of(repo, &operation)
 }
 
 /// [`read`] for a shape-carrying id: the concrete qualified path's idempotent read.
@@ -352,7 +349,7 @@ pub async fn read(
 /// The batch uses this under its operation fence to read the declaration a `record: None`
 /// publication would activate; it must never rebuild the id from a string, because a qualified
 /// key contains `/` and `OperationId::bare` would name a different operation.
-pub(crate) async fn read_of(
+pub(crate) fn read_of(
     repo: &Repo,
     operation: &refs::OperationId,
 ) -> Result<Option<LineageRecord>, KnowledgeError> {
@@ -518,7 +515,7 @@ mod tests {
             operation_id: "op-bare".to_owned(),
             bindings: vec![deletion],
         };
-        write(&repo, &bare).await.expect("the bare record");
+        write(&repo, &bare).expect("the bare record");
 
         // The qualified record is placed through the typed path: its ref is the two-segment one the
         // batch composes, which `write`'s bare spelling cannot produce.
@@ -527,9 +524,7 @@ mod tests {
             operation_id: operation.key(),
             bindings: vec![binding(LineageKind::Move, Some(document("spec.target")))],
         };
-        write_fenced(&repo, &qualified, &operation)
-            .await
-            .expect("the qualified record");
+        write_fenced(&repo, &qualified, &operation).expect("the qualified record");
 
         let bare_ref =
             refs::lineage_of(&refs::OperationId::bare("op-bare").expect("a bare id")).expect("ref");
