@@ -154,10 +154,8 @@ async fn search(
     input: &RetrievalInput,
     pinned: Option<&str>,
 ) -> SpokeResult<RetrievalResponse> {
-    let mut lease = match acquire(connection).await {
-        SpokeResult::Ok(lease) => lease,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    };
+    // The query's own validity is the caller's answer, not the store's: it resolves before the
+    // connection is asked for, so a contended store cannot turn it into a storage failure.
     if let Some(query) = &input.query {
         // The pair is the identity: a vector length that disagrees with its declared dimension
         // could never be compared to a stored row under that identity.
@@ -179,6 +177,10 @@ async fn search(
             return SpokeResult::Reject(reject);
         }
     }
+    let mut lease = match acquire(connection).await {
+        SpokeResult::Ok(lease) => lease,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
 
     let rows = match sqlx::query(CANDIDATES)
         .bind(collection)

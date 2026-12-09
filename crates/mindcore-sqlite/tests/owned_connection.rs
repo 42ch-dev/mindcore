@@ -14,11 +14,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
+use mindcore_spi::retrieval::{RetrievalChannel, RetrievalInput, VectorQuery, VisibleSet};
+use mindcore_spi::EmbeddingIdentity;
 use mindcore_spi::{
     off_caller_owned, Blocking, BlockingJoin, BlockingOutcome, Cancelled, DeadlineTimer,
     HostServices, Timer,
 };
 use mindcore_sqlite::{ConnectionHandle, LocalExecutor, MindStore, StoreError};
+use spoke_operations::{SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::Connection as _;
 
@@ -1186,6 +1189,16 @@ fn a_failed_begin_leaves_the_lease_unretired_and_usable() {
             |_| true,
         )
         .expect("the lease still begins and commits");
+    // The failed BEGIN left the deadline's policy installed and the connection's own one recorded;
+    // the fence above restores the recorded value, never the temporary one it would read back.
+    let policy: i64 = futures_executor::block_on(
+        sqlx::query_scalar("PRAGMA busy_timeout").fetch_one(&mut *lease),
+    )
+    .expect("read the connection's own policy");
+    assert_eq!(
+        policy, 0,
+        "a fence after a failed BEGIN keeps the connection's configured policy"
+    );
     drop(lease);
     assert!(
         !handle.is_closed(),
@@ -1280,5 +1293,218 @@ fn a_contended_begin_is_bounded_by_the_fence_deadline_and_restores_the_timeout()
         !handle.is_closed(),
         "a fence the deadline stopped does not retire the handle"
     );
+    LocalExecutor::run(store.close());
+}
+
+/// A request whose answer is the caller's own — an empty batch, an empty staged set, an invalid
+/// query vector — resolves before the connection is asked for, so a contended store cannot turn it
+/// into a storage failure.
+#[test]
+fn empty_and_invalid_helper_requests_answer_before_the_connection() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    // This test holds the only lease and the handle's deadline is short, so a request that waited
+    // for the connection at all would answer `InternalError` instead.
+    let held = futures_executor::block_on(handle.acquire()).expect("the lease");
+    handle
+        .set_acquire_timeout(Duration::from_millis(20))
+        .expect("a short deadline");
+
+    let unknown = futures_executor::block_on(mindcore_sqlite::batch::admit_batch(&handle, &[]));
+    assert!(
+        matches!(&unknown, SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::InvalidInput),
+        "an empty batch is the caller's own refusal, not the store's"
+    );
+
+    let staged = futures_executor::block_on(mindcore_sqlite::entry::record_staged_commits(
+        &handle,
+        "peer.acme",
+        "req-empty-witness",
+        1,
+        &[],
+    ));
+    assert!(
+        matches!(staged, SpokeResult::Ok(true)),
+        "an empty staged set writes nothing and answers its no-op"
+    );
+
+    let retrieval = mindcore_sqlite::retrieval::SqliteRetrieval::new(handle.clone());
+    let invalid = RetrievalInput {
+        text: "the query".to_string(),
+        query: Some(VectorQuery {
+            vector: vec![1.0, 0.0],
+            identity: EmbeddingIdentity {
+                provider_id: "test".to_string(),
+                model_id: "test".to_string(),
+                model_version: "1".to_string(),
+                dim: 3,
+            },
+        }),
+        k: 5,
+        per_document_cap: 2,
+        visible: VisibleSet::new(),
+    };
+    let refused = futures_executor::block_on(retrieval.search("mind_m", &invalid));
+    assert!(
+        matches!(&refused, SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::InvalidInput),
+        "an invalid query vector is the caller's own refusal, not the store's"
+    );
+
+    drop(held);
+    LocalExecutor::run(store.close());
+}
+
+/// A drop-time busy-policy restore the connection did not answer leaves its policy unproven, so
+/// the handle closes instead of serving it to the next acquisition.
+#[test]
+fn a_failed_drop_time_restore_closes_the_handle() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open(&path);
+    let handle = store.connection();
+
+    // A second connection holds the write fence, so the handle's `BEGIN IMMEDIATE` is refused with
+    // the deadline's policy installed and the connection's own policy recorded on the lease.
+    let mut blocker = futures_executor::block_on(async {
+        let mut connection =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                .await
+                .expect("open the blocking connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut connection)
+            .await
+            .expect("the blocker takes the write fence");
+        connection
+    });
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(sqlx::query("PRAGMA busy_timeout = 0").execute(&mut *lease))
+        .expect("answer a busy BEGIN at once");
+    let outcome = lease.fenced_until(
+        Instant::now() + Duration::from_millis(50),
+        |_| panic!("a fence that never opened runs no work"),
+        |_| true,
+    );
+    assert!(
+        matches!(outcome, Err(StoreError::FenceTimeout)),
+        "the busy BEGIN is the fence's own refusal"
+    );
+
+    lease.refuse_next_policy_restore();
+    drop(lease);
+    assert!(
+        handle.is_closed(),
+        "an unproven busy policy closes the handle instead of serving it again"
+    );
+
+    futures_executor::block_on(async {
+        sqlx::query("ROLLBACK")
+            .execute(&mut blocker)
+            .await
+            .expect("release the write fence");
+        blocker.close().await.expect("close the blocker");
+    });
+    LocalExecutor::run(store.close());
+}
+
+/// A commit the database refused can leave its transaction open, so the lease quarantines itself and
+/// the handle closes: no later acquisition runs inside a transaction nothing ended.
+#[test]
+fn a_failed_commit_quarantines_the_connection() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(async {
+        for statement in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE probe_parent (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE probe_child (id INTEGER PRIMARY KEY, parent INTEGER NOT NULL \
+             REFERENCES probe_parent (id) DEFERRABLE INITIALLY DEFERRED)",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut *lease)
+                .await
+                .expect("a statement of the probe schema");
+        }
+        lease
+            .begin_transaction("BEGIN IMMEDIATE")
+            .await
+            .expect("the transaction opens");
+        // Deferred, so the violation is the commit's own refusal — and SQLite keeps the
+        // transaction open after it, which is exactly the state a later acquisition must not see.
+        sqlx::query("INSERT INTO probe_child (id, parent) VALUES (1, 99)")
+            .execute(&mut *lease)
+            .await
+            .expect("the violating row is staged");
+    });
+    assert!(
+        futures_executor::block_on(lease.commit_transaction()).is_err(),
+        "the deferred violation refuses the commit"
+    );
+    assert!(
+        lease.is_retired(),
+        "an unobserved commit quarantines the lease before it returns"
+    );
+    drop(lease);
+    assert!(
+        handle.is_closed(),
+        "the quarantined connection is closed, never served again"
+    );
+    LocalExecutor::run(store.close());
+}
+
+/// A caller that returns without ending its transaction — an early refusal, a failed statement, a
+/// cancelled future — leaves the rollback to the lease's return, which observes it before the
+/// connection is served again.
+#[test]
+fn an_unended_transaction_is_rolled_back_before_the_connection_is_served_again() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    futures_executor::block_on(async {
+        let mut lease = handle.acquire().await.expect("the lease");
+        sqlx::query("CREATE TABLE probe_owed (v INTEGER NOT NULL)")
+            .execute(&mut *lease)
+            .await
+            .expect("create the table");
+    });
+    {
+        let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+        futures_executor::block_on(lease.begin_transaction("BEGIN IMMEDIATE"))
+            .expect("the transaction opens");
+        futures_executor::block_on(
+            sqlx::query("INSERT INTO probe_owed (v) VALUES (7)").execute(&mut *lease),
+        )
+        .expect("stage the row");
+        // The caller returns here, as an early refusal does: no terminal was driven.
+    }
+    assert!(
+        !handle.is_closed(),
+        "an observed rollback leaves the connection serving"
+    );
+    futures_executor::block_on(async {
+        let mut lease = handle
+            .acquire()
+            .await
+            .expect("the connection is still served");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM probe_owed")
+            .fetch_one(&mut *lease)
+            .await
+            .expect("count the rows");
+        assert_eq!(
+            count, 0,
+            "the unended transaction was rolled back, not left open"
+        );
+        lease
+            .begin_transaction("BEGIN IMMEDIATE")
+            .await
+            .expect("the connection is outside any transaction");
+        lease
+            .rollback_transaction()
+            .await
+            .expect("end the probe transaction");
+    });
     LocalExecutor::run(store.close());
 }

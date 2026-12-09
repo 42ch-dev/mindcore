@@ -16,8 +16,7 @@
 
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::sqlite::Sqlite;
-use sqlx::{Connection as _, Row, SqliteConnection};
+use sqlx::{Row, SqliteConnection};
 
 use crate::connection::{ConnectionHandle, ConnectionLease};
 
@@ -323,7 +322,7 @@ pub async fn write_cited_shapes(
     shapes: &[CitedShape],
 ) -> SpokeResult<()> {
     let mut lease = ok!(acquire(connection).await);
-    let mut tx = ok!(begin(&mut lease, "the cited shape write transaction").await);
+    ok!(begin(&mut lease, "the cited shape write transaction").await);
     for shape in shapes {
         let written = sqlx::query(
             "INSERT INTO anchor_cited_shapes \
@@ -338,13 +337,13 @@ pub async fn write_cited_shapes(
         .bind(ok!(stored_integer(shape.cited_version, "cited_version")))
         .bind(&shape.fingerprint)
         .bind(&shape.digest)
-        .execute(&mut *tx)
+        .execute(&mut *lease)
         .await;
         if let Err(error) = written {
             return storage("a cited shape could not be written", &error);
         }
     }
-    ok!(commit(tx, "the cited shape write transaction").await);
+    ok!(commit(&mut lease, "the cited shape write transaction").await);
     SpokeResult::Ok(())
 }
 
@@ -405,13 +404,13 @@ pub async fn replace_evidence(
             );
         }
     }
-    let mut tx = ok!(begin(&mut lease, "the evidence replace transaction").await);
+    ok!(begin(&mut lease, "the evidence replace transaction").await);
     let cleared = sqlx::query(
         "DELETE FROM finding_evidence WHERE document_collection = ? AND document_entry_id = ?",
     )
     .bind(document_collection)
     .bind(document_entry_id)
-    .execute(&mut *tx)
+    .execute(&mut *lease)
     .await;
     if let Err(error) = cleared {
         return storage("the document's evidence could not be cleared", &error);
@@ -438,13 +437,13 @@ pub async fn replace_evidence(
         .bind(row.cited.version.map(|version| version as i64))
         .bind(&row.cited.fingerprint)
         .bind(&row.cited.digest)
-        .execute(&mut *tx)
+        .execute(&mut *lease)
         .await;
         if let Err(error) = inserted {
             return storage("the finding evidence could not be written", &error);
         }
     }
-    ok!(commit(tx, "the evidence replace transaction").await);
+    ok!(commit(&mut lease, "the evidence replace transaction").await);
     SpokeResult::Ok(())
 }
 
@@ -541,12 +540,12 @@ pub async fn read_review_items_on(
 /// Writes one review decision, replacing an earlier decision on the same key.
 pub async fn write_decision(connection: &ConnectionHandle, decision: &Decision) -> SpokeResult<()> {
     let mut lease = ok!(acquire(connection).await);
-    let mut tx = ok!(begin(&mut lease, "the review decision transaction").await);
-    let written = upsert_decision(&mut tx, decision).await;
+    ok!(begin(&mut lease, "the review decision transaction").await);
+    let written = upsert_decision(&mut lease, decision).await;
     if let Err(error) = written {
         return storage("the review decision could not be written", &error);
     }
-    commit(tx, "the review decision transaction").await
+    commit(&mut lease, "the review decision transaction").await
 }
 
 /// Writes one decision on the caller's open transaction, replacing an earlier one on the same key.
@@ -834,9 +833,9 @@ pub async fn finish_reanchor(
 /// a pass replaces it rather than merging into it.
 pub async fn replace_inbound(connection: &ConnectionHandle, rows: &[Inbound]) -> SpokeResult<()> {
     let mut lease = ok!(acquire(connection).await);
-    let mut tx = ok!(begin(&mut lease, "the inbound index replace transaction").await);
+    ok!(begin(&mut lease, "the inbound index replace transaction").await);
     let cleared = sqlx::query("DELETE FROM lineage_inbound")
-        .execute(&mut *tx)
+        .execute(&mut *lease)
         .await;
     if let Err(error) = cleared {
         return storage("the inbound index could not be cleared", &error);
@@ -854,13 +853,13 @@ pub async fn replace_inbound(connection: &ConnectionHandle, rows: &[Inbound]) ->
         .bind(&row.binding_id)
         .bind(&row.source_collection)
         .bind(&row.source_entry_id)
-        .execute(&mut *tx)
+        .execute(&mut *lease)
         .await;
         if let Err(error) = inserted {
             return storage("the inbound binding could not be written", &error);
         }
     }
-    ok!(commit(tx, "the inbound index replace transaction").await);
+    ok!(commit(&mut lease, "the inbound index replace transaction").await);
     SpokeResult::Ok(())
 }
 
@@ -871,9 +870,9 @@ pub async fn replace_supersedes(
     rows: &[Supersedes],
 ) -> SpokeResult<()> {
     let mut lease = ok!(acquire(connection).await);
-    let mut tx = ok!(begin(&mut lease, "the supersedes index replace transaction").await);
+    ok!(begin(&mut lease, "the supersedes index replace transaction").await);
     let cleared = sqlx::query("DELETE FROM supersedes_index")
-        .execute(&mut *tx)
+        .execute(&mut *lease)
         .await;
     if let Err(error) = cleared {
         return storage("the supersedes index could not be cleared", &error);
@@ -892,13 +891,13 @@ pub async fn replace_supersedes(
         .bind(&row.target_collection)
         .bind(&row.target_entry_id)
         .bind(&row.target_section_id)
-        .execute(&mut *tx)
+        .execute(&mut *lease)
         .await;
         if let Err(error) = inserted {
             return storage("the supersedes binding could not be written", &error);
         }
     }
-    ok!(commit(tx, "the supersedes index replace transaction").await);
+    ok!(commit(&mut lease, "the supersedes index replace transaction").await);
     SpokeResult::Ok(())
 }
 
@@ -1090,18 +1089,16 @@ fn stored_integer(value: u64, column: &str) -> SpokeResult<i64> {
     }
 }
 
-async fn begin<'a>(
-    lease: &'a mut ConnectionLease,
-    context: &str,
-) -> SpokeResult<sqlx::Transaction<'a, Sqlite>> {
-    match lease.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => SpokeResult::Ok(tx),
+/// One write transaction, owned by the lease so its terminal is always observed.
+async fn begin(lease: &mut ConnectionLease, context: &str) -> SpokeResult<()> {
+    match lease.begin_transaction("BEGIN IMMEDIATE").await {
+        Ok(()) => SpokeResult::Ok(()),
         Err(error) => storage(context, &error),
     }
 }
 
-async fn commit(tx: sqlx::Transaction<'_, Sqlite>, context: &str) -> SpokeResult<()> {
-    match tx.commit().await {
+async fn commit(lease: &mut ConnectionLease, context: &str) -> SpokeResult<()> {
+    match lease.commit_transaction().await {
         Ok(()) => SpokeResult::Ok(()),
         Err(error) => storage(context, &error),
     }

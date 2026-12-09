@@ -69,6 +69,9 @@ pub struct ConnectionLease {
     /// its work runs; a fence the deadline stopped leaves it here, and the lease's return restores
     /// it before the connection can be served again.
     bounded_busy: Option<i64>,
+    /// Set while a transaction [`Self::begin_transaction`] opened is still owed its terminal. The
+    /// lease's return is the last place that can be decided, so it drives the rollback itself.
+    transaction_owed: bool,
     /// Counts terminal statements driven to their answer; test-only, so a regression can tell an
     /// observed terminal from SQLx's destructor-queued rollback.
     #[cfg(test)]
@@ -77,6 +80,9 @@ pub struct ConnectionLease {
     /// is covered without an injectable SQLx fault.
     #[cfg(test)]
     panic_after_begin: bool,
+    /// Set by [`Self::refuse_next_policy_restore`], so a regression can prove a restore the
+    /// database did not answer closes the handle instead of serving an unproven policy.
+    restore_failure: bool,
 }
 
 impl ConnectionLease {
@@ -114,6 +120,15 @@ impl ConnectionLease {
     #[cfg(test)]
     fn inject_begin_panic(&mut self) {
         self.panic_after_begin = true;
+    }
+
+    /// Test seam: makes the next drop-time busy-policy restore answer a failure.
+    ///
+    /// Putting the configured policy back is a statement like any other, and no ordinary state
+    /// makes it fail, so a regression can only cover that path by refusing it.
+    #[doc(hidden)]
+    pub fn refuse_next_policy_restore(&mut self) {
+        self.restore_failure = true;
     }
 
     /// Runs one `BEGIN IMMEDIATE` fence on this lease, bounded by `deadline`, and observes its
@@ -157,13 +172,20 @@ impl ConnectionLease {
             retired: &mut self.retired,
             proven: false,
         };
+        // A previous fence that could not open left the deadline's policy installed and recorded
+        // the connection's own one here: that is the value to restore, never the temporary one the
+        // PRAGMA now answers.
+        let recorded = self.bounded_busy;
         let connection = self
             .connection
             .as_mut()
             .expect("a live lease holds its connection");
-        let configured = LocalExecutor::run(
-            sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout").fetch_one(&mut *connection),
-        )?;
+        let configured = match recorded {
+            Some(configured) => configured,
+            None => LocalExecutor::run(
+                sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout").fetch_one(&mut *connection),
+            )?,
+        };
         let bounded = i64::try_from(
             deadline
                 .saturating_duration_since(Instant::now())
@@ -278,6 +300,66 @@ impl ConnectionLease {
         }
     }
 
+    /// Opens one transaction on this lease and records that its terminal is still owed.
+    ///
+    /// The transaction is the lease's own: the caller runs its statements on the connection the
+    /// lease already derefs to, ends it with [`Self::commit_transaction`] or
+    /// [`Self::rollback_transaction`], and never hands the connection back from inside it. An exit
+    /// that ends neither — an early refusal, a failed statement, a cancelled or panicking future —
+    /// leaves the rollback to the lease's own return, which drives it before the connection can be
+    /// served again.
+    ///
+    /// A `BEGIN` the database refused left no transaction open, so the lease stays unretired and
+    /// usable, exactly as [`Self::fenced_until`]'s failed begin does.
+    #[doc(hidden)]
+    pub async fn begin_transaction(&mut self, mode: &'static str) -> Result<(), sqlx::Error> {
+        let begun = sqlx::query(sqlx::AssertSqlSafe(mode))
+            .execute(self.as_connection())
+            .await;
+        match begun {
+            Ok(_) => {
+                self.transaction_owed = true;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Commits the transaction [`Self::begin_transaction`] opened, observing the answer.
+    ///
+    /// A commit the database did not answer can leave the transaction open, so the lease retires
+    /// and the handle closes instead of serving a state nothing proved.
+    #[doc(hidden)]
+    pub async fn commit_transaction(&mut self) -> Result<(), sqlx::Error> {
+        self.terminal_transaction("COMMIT").await
+    }
+
+    /// Rolls [`Self::begin_transaction`]'s transaction back, observing the answer.
+    #[doc(hidden)]
+    pub async fn rollback_transaction(&mut self) -> Result<(), sqlx::Error> {
+        self.terminal_transaction("ROLLBACK").await
+    }
+
+    /// Drives the transaction's terminal statement to its answer.
+    async fn terminal_transaction(&mut self, statement: &'static str) -> Result<(), sqlx::Error> {
+        let answer = sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(self.as_connection())
+            .await
+            .map(|_| ());
+        match answer {
+            Ok(()) => {
+                self.transaction_owed = false;
+                Ok(())
+            }
+            Err(error) => {
+                // The transaction may still be open and this handle has no way to prove otherwise:
+                // closing is the only terminal state left to it.
+                self.retired = true;
+                Err(error)
+            }
+        }
+    }
+
     fn as_connection(&mut self) -> &mut SqliteConnection {
         self.connection
             .as_mut()
@@ -347,15 +429,35 @@ impl Drop for ConnectionLease {
         let Some(mut connection) = self.connection.take() else {
             return;
         };
+        // A transaction its caller opened and never ended is this function's: an early refusal, a
+        // failed statement or a cancelled future leaves it owed, and only a driven rollback makes
+        // the connection provable again. When even that does not answer, the handle closes.
+        if self.transaction_owed {
+            self.transaction_owed = false;
+            if LocalExecutor::run(sqlx::query("ROLLBACK").execute(&mut connection)).is_err() {
+                self.retired = true;
+            }
+        }
         // A fence the deadline stopped leaves the connection on the deadline's own policy: the
         // configured one goes back before it can be served again.
         if let Some(configured) = self.bounded_busy.take() {
-            let _ = LocalExecutor::run(
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "PRAGMA busy_timeout = {configured}"
-                )))
-                .execute(&mut connection),
-            );
+            let refused = std::mem::take(&mut self.restore_failure);
+            let restored: Result<(), ()> = if refused {
+                Err(())
+            } else {
+                LocalExecutor::run(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "PRAGMA busy_timeout = {configured}"
+                    )))
+                    .execute(&mut connection),
+                )
+                .map(|_| ())
+                .map_err(|_| ())
+            };
+            if restored.is_err() {
+                // The connection's own policy is not provable either: it must not be served again.
+                self.retired = true;
+            }
         }
         let wakers = {
             let mut state = self.inner.lock();
@@ -717,10 +819,12 @@ impl Future for Acquire {
                         inner: Arc::clone(&this.inner),
                         retired: false,
                         bounded_busy: None,
+                        transaction_owed: false,
                         #[cfg(test)]
                         observed_terminals: AtomicUsize::new(0),
                         #[cfg(test)]
                         panic_after_begin: false,
+                        restore_failure: false,
                     }));
                 }
                 None => None,

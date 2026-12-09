@@ -13,7 +13,7 @@ use chrono::Utc;
 use serde_json::{Map, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Connection as _, Row, Sqlite, SqliteConnection, Transaction};
+use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 
 use crate::connection::{ConnectionHandle, ConnectionLease};
 
@@ -208,14 +208,15 @@ pub async fn admit_batch(
     connection: &ConnectionHandle,
     rows: &[NewItem<'_>],
 ) -> SpokeResult<Admit> {
-    let mut lease = ok!(acquire(connection).await);
+    // An empty declaration is the caller's own refusal: it resolves before the connection is
+    // asked for, so a contended store cannot turn it into a storage failure.
     let Some(first) = rows.first() else {
         return invalid("the batch declares no item");
     };
-    let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
-        Ok(transaction) => transaction,
-        Err(_) => return storage(),
-    };
+    let mut lease = ok!(acquire(connection).await);
+    if lease.begin_transaction("BEGIN IMMEDIATE").await.is_err() {
+        return storage();
+    }
     let existing: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "SELECT position FROM batch_items \
          WHERE principal_id = ? AND scope_id = ? AND family = ? AND batch_id = ? \
@@ -226,12 +227,12 @@ pub async fn admit_batch(
     .bind(first.family.name())
     .bind(first.batch_id)
     .bind(first.correction_round)
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut *lease)
     .await;
     match existing {
         Ok(Some(_)) => {
             let row = fetch_one(
-                &mut transaction,
+                &mut lease,
                 first.principal_id,
                 first.scope_id,
                 first.family,
@@ -240,7 +241,7 @@ pub async fn admit_batch(
             )
             .await;
             let row = ok!(row);
-            if let Err(error) = transaction.commit().await {
+            if let Err(error) = lease.commit_transaction().await {
                 return internal(format!("the journal read could not commit: {error}"));
             }
             return SpokeResult::Ok(Admit::Existing(Box::new(row)));
@@ -272,13 +273,13 @@ pub async fn admit_batch(
         .bind(evidence)
         .bind(&now)
         .bind(&now)
-        .execute(&mut *transaction)
+        .execute(&mut *lease)
         .await;
         if let Err(error) = inserted {
             return internal(format!("the journal row could not be written: {error}"));
         }
     }
-    if let Err(error) = transaction.commit().await {
+    if let Err(error) = lease.commit_transaction().await {
         return internal(format!("the journal could not commit: {error}"));
     }
     SpokeResult::Ok(Admit::Fresh)
@@ -393,10 +394,9 @@ pub async fn declare_batch(
     let collection = crate::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(
         declaration.scope_id,
     ));
-    let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
-        Ok(transaction) => transaction,
-        Err(_) => return storage(),
-    };
+    if lease.begin_transaction("BEGIN IMMEDIATE").await.is_err() {
+        return storage();
+    }
     let recorded: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
         "SELECT request_digest, mechanism FROM batch_declarations \
          WHERE principal_id = ? AND scope_id = ? AND batch_id = ? AND correction_round = ?",
@@ -405,7 +405,7 @@ pub async fn declare_batch(
     .bind(declaration.scope_id)
     .bind(declaration.batch_id)
     .bind(declaration.correction_round)
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut *lease)
     .await;
     let recorded = match recorded {
         Ok(recorded) => recorded,
@@ -420,7 +420,7 @@ pub async fn declare_batch(
     .bind(&collection)
     .bind(declaration.principal_id)
     .bind(declaration.gate_request_id)
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut *lease)
     .await;
     let gate = match gate {
         Ok(gate) => gate,
@@ -467,7 +467,7 @@ pub async fn declare_batch(
             .bind(&collection)
             .bind(declaration.principal_id)
             .bind(declaration.gate_request_id)
-            .execute(&mut *transaction)
+            .execute(&mut *lease)
             .await;
             if let Err(error) = reclaimed {
                 return internal(format!("the gate intent could not be reclaimed: {error}"));
@@ -481,12 +481,12 @@ pub async fn declare_batch(
             .bind(declaration.scope_id)
             .bind(declaration.batch_id)
             .bind(declaration.correction_round)
-            .execute(&mut *transaction)
+            .execute(&mut *lease)
             .await;
             if let Err(error) = transferred {
                 return internal(format!("the declaration could not transfer: {error}"));
             }
-            if let Err(error) = transaction.commit().await {
+            if let Err(error) = lease.commit_transaction().await {
                 return internal(format!("the declaration could not commit: {error}"));
             }
             return SpokeResult::Ok(Declared::Fresh);
@@ -524,7 +524,7 @@ pub async fn declare_batch(
         .bind(&collection)
         .bind(declaration.principal_id)
         .bind(declaration.gate_request_id)
-        .execute(&mut *transaction)
+        .execute(&mut *lease)
         .await;
         if let Err(error) = reclaimed {
             return internal(format!(
@@ -545,12 +545,12 @@ pub async fn declare_batch(
     .bind(declaration.gate_request_id)
     .bind(declaration.mechanism)
     .bind(timestamp())
-    .execute(&mut *transaction)
+    .execute(&mut *lease)
     .await;
     if let Err(error) = inserted {
         return internal(format!("the declaration could not be written: {error}"));
     }
-    if let Err(error) = transaction.commit().await {
+    if let Err(error) = lease.commit_transaction().await {
         return internal(format!("the declaration could not commit: {error}"));
     }
     SpokeResult::Ok(answer)
@@ -572,10 +572,9 @@ pub async fn settle_item(
         Err(error) => return internal(format!("the evidence could not be encoded: {error}")),
     };
     let now = timestamp();
-    let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
-        Ok(transaction) => transaction,
-        Err(_) => return storage(),
-    };
+    if lease.begin_transaction("BEGIN IMMEDIATE").await.is_err() {
+        return storage();
+    }
     let updated = sqlx::query(
         "UPDATE batch_items SET state = ?, evidence = ?, updated_at = ? \
          WHERE principal_id = ? AND scope_id = ? AND family = ? AND batch_id = ? \
@@ -590,13 +589,13 @@ pub async fn settle_item(
     .bind(key.batch_id)
     .bind(key.correction_round)
     .bind(key.position)
-    .execute(&mut *transaction)
+    .execute(&mut *lease)
     .await;
     let moved = match updated {
         Ok(result) => result.rows_affected() == 1,
         Err(error) => return internal(format!("the journal row could not be updated: {error}")),
     };
-    if let Err(error) = transaction.commit().await {
+    if let Err(error) = lease.commit_transaction().await {
         return internal(format!("the journal could not commit: {error}"));
     }
     SpokeResult::Ok(moved)
@@ -682,7 +681,7 @@ pub async fn read_fact_ancestor(
 }
 
 async fn fetch_one(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     principal_id: &str,
     scope_id: &str,
     family: JournalFamily,
@@ -695,7 +694,7 @@ async fn fetch_one(
         .bind(family.name())
         .bind(batch_id)
         .bind(correction_round)
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await;
     match row {
         Ok(Some(row)) => item_row(&row),

@@ -18,8 +18,8 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::sqlite::{Sqlite, SqliteConnection};
-use sqlx::{Connection as _, Row};
+use sqlx::sqlite::SqliteConnection;
+use sqlx::Row;
 
 use crate::connection::{ConnectionHandle, ConnectionLease};
 
@@ -286,11 +286,11 @@ pub async fn insert_intent(
     intent: &NewIntent<'_>,
 ) -> SpokeResult<()> {
     let mut lease = ok!(acquire(connection).await);
-    let mut tx = ok!(begin(&mut lease, "the write intent transaction").await);
-    ok!(insert_intent_row(&mut tx, intent).await);
+    ok!(begin(&mut lease, "the write intent transaction").await);
+    ok!(insert_intent_row(&mut lease, intent).await);
     for target in intent.targets {
         ok!(admit_claim_row(
-            &mut tx,
+            &mut lease,
             intent.principal_id,
             intent.request_id,
             &ClaimTarget {
@@ -301,7 +301,7 @@ pub async fn insert_intent(
         )
         .await);
     }
-    ok!(commit(tx, "the write intent transaction").await);
+    ok!(commit(&mut lease, "the write intent transaction").await);
     SpokeResult::Ok(())
 }
 
@@ -439,15 +439,15 @@ pub async fn advance_intent(
             "the retry names no target",
         );
     };
-    let mut tx = ok!(begin(&mut lease, "the attempt transaction").await);
+    ok!(begin(&mut lease, "the attempt transaction").await);
     let Some(declared) =
-        (ok!(read_intent_targets(&mut tx, collection, principal_id, request_id).await))
+        (ok!(read_intent_targets(&mut lease, collection, principal_id, request_id).await))
     else {
         return SpokeResult::Ok(None);
     };
     ok!(same_targets(&declared, targets));
     let advanced = ok!(advance_intent_row(
-        &mut tx,
+        &mut lease,
         collection,
         principal_id,
         request_id,
@@ -461,7 +461,7 @@ pub async fn advance_intent(
     }
     for target in targets {
         ok!(admit_claim_row(
-            &mut tx,
+            &mut lease,
             principal_id,
             request_id,
             &ClaimTarget {
@@ -472,7 +472,7 @@ pub async fn advance_intent(
         )
         .await);
     }
-    ok!(commit(tx, "the attempt transaction").await);
+    ok!(commit(&mut lease, "the attempt transaction").await);
     SpokeResult::Ok(advanced)
 }
 
@@ -661,11 +661,13 @@ pub async fn record_staged_commits(
     attempt_seq: i64,
     commits: &[StagedCommit],
 ) -> SpokeResult<bool> {
-    let mut lease = ok!(acquire(connection).await);
+    // An empty staging set writes nothing: the no-op answers before the connection is asked for,
+    // so a contended store cannot turn it into a storage failure.
     let Some(collection) = commits.first().map(|commit| commit.collection.as_str()) else {
         return SpokeResult::Ok(true);
     };
-    let mut tx = ok!(begin(&mut lease, "the witness transaction").await);
+    let mut lease = ok!(acquire(connection).await);
+    ok!(begin(&mut lease, "the witness transaction").await);
     let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "SELECT attempt_seq FROM write_intents \
          WHERE collection = ? AND principal_id = ? AND request_id = ? AND state = 'staging'",
@@ -673,12 +675,12 @@ pub async fn record_staged_commits(
     .bind(collection)
     .bind(principal_id)
     .bind(request_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *lease)
     .await;
     match current {
         Ok(Some(sequence)) if sequence == attempt_seq => {}
         Ok(_) => {
-            ok!(commit(tx, "the witness transaction").await);
+            ok!(commit(&mut lease, "the witness transaction").await);
             return SpokeResult::Ok(false);
         }
         Err(error) => return storage("the write intent could not be read", &error),
@@ -700,13 +702,13 @@ pub async fn record_staged_commits(
         .bind(&commit.base)
         .bind(&commit.commit)
         .bind(&now)
-        .execute(&mut *tx)
+        .execute(&mut *lease)
         .await;
         if let Err(error) = inserted {
             return storage("the staged commit could not be recorded", &error);
         }
     }
-    ok!(commit(tx, "the witness transaction").await);
+    ok!(commit(&mut lease, "the witness transaction").await);
     SpokeResult::Ok(true)
 }
 
@@ -1117,9 +1119,9 @@ pub async fn release_claims_on(
     let Some(collection) = targets.first().map(|target| target.collection) else {
         return SpokeResult::Ok(false);
     };
-    let mut tx = ok!(begin(lease, "the release transaction").await);
+    ok!(begin(lease, "the release transaction").await);
     let released = ok!(release_intent_row(
-        &mut tx,
+        &mut *lease,
         collection,
         principal_id,
         request_id,
@@ -1127,9 +1129,9 @@ pub async fn release_claims_on(
     )
     .await);
     if released {
-        ok!(release_claim_rows(&mut tx, principal_id, request_id, targets).await);
+        ok!(release_claim_rows(&mut *lease, principal_id, request_id, targets).await);
     }
-    ok!(commit(tx, "the release transaction").await);
+    ok!(commit(lease, "the release transaction").await);
     SpokeResult::Ok(released)
 }
 
@@ -1204,9 +1206,9 @@ pub async fn publish_claim(
     target: &ClaimTarget<'_>,
 ) -> SpokeResult<()> {
     let mut lease = ok!(acquire(connection).await);
-    let mut tx = ok!(begin(&mut lease, "the publish transaction").await);
-    ok!(publish_claim_row(&mut tx, principal_id, request_id, target).await);
-    ok!(commit(tx, "the publish transaction").await);
+    ok!(begin(&mut lease, "the publish transaction").await);
+    ok!(publish_claim_row(&mut lease, principal_id, request_id, target).await);
+    ok!(commit(&mut lease, "the publish transaction").await);
     SpokeResult::Ok(())
 }
 
@@ -1278,9 +1280,9 @@ pub async fn settle_intent_on(
     settlement: &Settlement<'_>,
 ) -> SpokeResult<bool> {
     let collection = settlement.collection;
-    let mut tx = ok!(begin(lease, "the receipt transaction").await);
+    ok!(begin(lease, "the receipt transaction").await);
     let settled = ok!(settle_intent_row(
-        &mut tx,
+        &mut *lease,
         collection,
         settlement.principal_id,
         settlement.request_id,
@@ -1291,12 +1293,12 @@ pub async fn settle_intent_on(
     if !settled {
         // A concurrent repair already made the row terminal: its receipt, claims and findings are
         // the answer, so this one commits nothing.
-        ok!(commit(tx, "the receipt transaction").await);
+        ok!(commit(lease, "the receipt transaction").await);
         return SpokeResult::Ok(false);
     }
     for target in settlement.published {
         ok!(repair_claim_row(
-            &mut tx,
+            &mut *lease,
             settlement.principal_id,
             settlement.request_id,
             target,
@@ -1305,7 +1307,7 @@ pub async fn settle_intent_on(
     }
     if !settlement.unpublished.is_empty() {
         ok!(release_claim_rows(
-            &mut tx,
+            &mut *lease,
             settlement.principal_id,
             settlement.request_id,
             settlement.unpublished,
@@ -1314,10 +1316,10 @@ pub async fn settle_intent_on(
     }
     if !settlement.moves.is_empty() {
         for finding in settlement.findings {
-            ok!(insert_finding_row(&mut tx, finding, settlement.moves).await);
+            ok!(insert_finding_row(&mut *lease, finding, settlement.moves).await);
         }
     }
-    ok!(commit(tx, "the receipt transaction").await);
+    ok!(commit(lease, "the receipt transaction").await);
     SpokeResult::Ok(true)
 }
 
@@ -1505,11 +1507,11 @@ pub async fn is_activated(connection: &ConnectionHandle) -> SpokeResult<bool> {
 /// serializes two processes, so both cannot activate: the second reads the marker.
 pub async fn activate(connection: &ConnectionHandle) -> SpokeResult<u64> {
     let mut lease = ok!(acquire(connection).await);
-    let mut tx = ok!(begin(&mut lease, "the activation transaction").await);
+    ok!(begin(&mut lease, "the activation transaction").await);
     let marker: Result<Option<String>, sqlx::Error> =
         sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
             .bind(ACTIVATION_KEY)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *lease)
             .await;
     match marker {
         // Only the active value ends the transaction. A row carrying anything else is a marker the
@@ -1517,7 +1519,7 @@ pub async fn activate(connection: &ConnectionHandle) -> SpokeResult<u64> {
         // leave `legacy_occupied` unseeded while the gate — which reads the value — refuses every
         // document write, so the tenant could never leave that state.
         Ok(Some(value)) if value == ACTIVATION_ACTIVE => {
-            if let Err(error) = tx.rollback().await {
+            if let Err(error) = lease.rollback_transaction().await {
                 return storage("the activation transaction could not be ended", &error);
             }
             return SpokeResult::Ok(0);
@@ -1535,7 +1537,7 @@ pub async fn activate(connection: &ConnectionHandle) -> SpokeResult<u64> {
     )
     .bind(&now)
     .bind(&now)
-    .execute(&mut *tx)
+    .execute(&mut *lease)
     .await;
     let seeded = match seeded {
         Ok(result) => result.rows_affected(),
@@ -1548,28 +1550,28 @@ pub async fn activate(connection: &ConnectionHandle) -> SpokeResult<u64> {
     .bind(ACTIVATION_KEY)
     .bind(ACTIVATION_ACTIVE)
     .bind(&now)
-    .execute(&mut *tx)
+    .execute(&mut *lease)
     .await;
     if let Err(error) = marked {
         return storage("the activation marker could not be written", &error);
     }
-    ok!(commit(tx, "the activation transaction").await);
+    ok!(commit(&mut lease, "the activation transaction").await);
     SpokeResult::Ok(seeded)
 }
 
 /// One rule's transaction: the reservation that makes its statements one atomic unit.
-async fn begin<'a>(
-    lease: &'a mut ConnectionLease,
-    context: &str,
-) -> SpokeResult<sqlx::Transaction<'a, Sqlite>> {
-    match lease.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => SpokeResult::Ok(tx),
+///
+/// The terminal is the lease's own, so an early refusal or a failed statement inside the rule
+/// still ends with an observed rollback instead of returning the connection mid-transaction.
+async fn begin(lease: &mut ConnectionLease, context: &str) -> SpokeResult<()> {
+    match lease.begin_transaction("BEGIN IMMEDIATE").await {
+        Ok(()) => SpokeResult::Ok(()),
         Err(error) => storage(context, &error),
     }
 }
 
-async fn commit(tx: sqlx::Transaction<'_, Sqlite>, context: &str) -> SpokeResult<()> {
-    match tx.commit().await {
+async fn commit(lease: &mut ConnectionLease, context: &str) -> SpokeResult<()> {
+    match lease.commit_transaction().await {
         Ok(()) => SpokeResult::Ok(()),
         Err(error) => storage(context, &error),
     }

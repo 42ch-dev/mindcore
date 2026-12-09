@@ -15,8 +15,8 @@
 //! compiled rows, so a file-store call is never issued while a transaction is open.
 
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::sqlite::{Sqlite, SqliteConnection};
-use sqlx::{AssertSqlSafe, Connection, Row};
+use sqlx::sqlite::SqliteConnection;
+use sqlx::{AssertSqlSafe, Row};
 
 use crate::connection::{ConnectionHandle, ConnectionLease};
 
@@ -231,18 +231,17 @@ pub async fn read_document(
     entry_id: &str,
 ) -> SpokeResult<Option<StoredProjection>> {
     let mut lease = ok!(acquire(connection).await);
-    let mut tx = match lease.begin_with("BEGIN DEFERRED").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the projection read could not be started", &error),
-    };
-    let stored = match read_document_in(&mut tx, collection, entry_id).await {
+    if let Err(error) = lease.begin_transaction("BEGIN DEFERRED").await {
+        return storage("the projection read could not be started", &error);
+    }
+    let stored = match read_document_in(&mut lease, collection, entry_id).await {
         SpokeResult::Ok(stored) => stored,
         SpokeResult::Reject(reject) => {
-            let _ = tx.rollback().await;
+            let _ = lease.rollback_transaction().await;
             return SpokeResult::Reject(reject);
         }
     };
-    if let Err(error) = tx.rollback().await {
+    if let Err(error) = lease.rollback_transaction().await {
         return storage("the projection read could not be ended", &error);
     }
     SpokeResult::Ok(stored)
@@ -596,15 +595,14 @@ pub async fn clear_refreshes(
         return SpokeResult::Ok(());
     }
     let mut lease = ok!(acquire(connection).await);
-    let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the refresh transaction could not be started", &error),
-    };
+    if let Err(error) = lease.begin_transaction("BEGIN IMMEDIATE").await {
+        return storage("the refresh transaction could not be started", &error);
+    }
     for (collection, entry_id, version) in discharged {
         let stored = match stored_integer(*version, "version") {
             SpokeResult::Ok(stored) => stored,
             SpokeResult::Reject(reject) => {
-                let _ = tx.rollback().await;
+                let _ = lease.rollback_transaction().await;
                 return SpokeResult::Reject(reject);
             }
         };
@@ -615,14 +613,14 @@ pub async fn clear_refreshes(
         .bind(collection)
         .bind(entry_id)
         .bind(stored)
-        .execute(&mut *tx)
+        .execute(&mut *lease)
         .await
         {
-            let _ = tx.rollback().await;
+            let _ = lease.rollback_transaction().await;
             return storage("a discharged refresh could not be cleared", &error);
         }
     }
-    match tx.commit().await {
+    match lease.commit_transaction().await {
         Ok(()) => SpokeResult::Ok(()),
         Err(error) => storage("the refresh transaction could not be committed", &error),
     }
@@ -654,13 +652,12 @@ pub async fn replace_document(
         compiler: document.compiler.clone(),
         index_ready: index_ready(rows),
     };
-    let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the projection transaction could not be started", &error),
-    };
+    if let Err(error) = lease.begin_transaction("BEGIN IMMEDIATE").await {
+        return storage("the projection transaction could not be started", &error);
+    }
 
     let held = match advance_cursor(
-        &mut tx,
+        &mut lease,
         (&document.collection, &document.entry_id),
         predecessor,
         &next,
@@ -668,13 +665,13 @@ pub async fn replace_document(
     .await
     {
         SpokeResult::Ok(held) => held,
-        SpokeResult::Reject(reject) => return rollback(tx, Some(reject)).await,
+        SpokeResult::Reject(reject) => return rollback(&mut lease, Some(reject)).await,
     };
     if !held {
-        return rollback(tx, None).await;
+        return rollback(&mut lease, None).await;
     }
-    if let SpokeResult::Reject(reject) = write_rows(&mut tx, rows).await {
-        return rollback(tx, Some(reject)).await;
+    if let SpokeResult::Reject(reject) = write_rows(&mut lease, rows).await {
+        return rollback(&mut lease, Some(reject)).await;
     }
     // The advance and the refresh it owes commit together: a walk that dies after this point
     // leaves an obligation some later access discharges, never an advance nobody knows about.
@@ -685,21 +682,21 @@ pub async fn replace_document(
     let advanced = predecessor.is_none_or(|fence| fence.version != document.version);
     if advanced {
         if let SpokeResult::Reject(reject) = record_refresh(
-            &mut tx,
+            &mut lease,
             (&document.collection, &document.entry_id),
             document.version,
         )
         .await
         {
-            return rollback(tx, Some(reject)).await;
+            return rollback(&mut lease, Some(reject)).await;
         }
     }
     if predecessor.is_some_and(|fence| fence.compiler != next.compiler) {
-        if let SpokeResult::Reject(reject) = stamp_compiler(&mut tx, &next.compiler).await {
-            return rollback(tx, Some(reject)).await;
+        if let SpokeResult::Reject(reject) = stamp_compiler(&mut lease, &next.compiler).await {
+            return rollback(&mut lease, Some(reject)).await;
         }
     }
-    match tx.commit().await {
+    match lease.commit_transaction().await {
         Ok(()) => SpokeResult::Ok(true),
         Err(error) => storage("the projection transaction could not be committed", &error),
     }
@@ -907,13 +904,12 @@ pub async fn replace_index(
         compiler: document.compiler.clone(),
         index_ready: index_ready(rows),
     };
-    let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the reindex transaction could not be started", &error),
-    };
+    if let Err(error) = lease.begin_transaction("BEGIN IMMEDIATE").await {
+        return storage("the reindex transaction could not be started", &error);
+    }
 
     let held = match advance_cursor(
-        &mut tx,
+        &mut lease,
         (&document.collection, &document.entry_id),
         predecessor,
         &next,
@@ -921,10 +917,10 @@ pub async fn replace_index(
     .await
     {
         SpokeResult::Ok(held) => held,
-        SpokeResult::Reject(reject) => return rollback(tx, Some(reject)).await,
+        SpokeResult::Reject(reject) => return rollback(&mut lease, Some(reject)).await,
     };
     if !held {
-        return rollback(tx, None).await;
+        return rollback(&mut lease, None).await;
     }
     for statement in [
         "DELETE FROM document_index WHERE collection = ?1 AND entry_id = ?2",
@@ -933,11 +929,11 @@ pub async fn replace_index(
         if let Err(error) = sqlx::query(statement)
             .bind(&document.collection)
             .bind(&document.entry_id)
-            .execute(&mut *tx)
+            .execute(&mut *lease)
             .await
         {
             return rollback(
-                tx,
+                &mut lease,
                 Some(SpokeReject {
                     code: SpokeRejectCode::InternalError,
                     message: format!(
@@ -949,13 +945,13 @@ pub async fn replace_index(
             .await;
         }
     }
-    if let SpokeResult::Reject(reject) = write_index(&mut tx, rows).await {
-        return rollback(tx, Some(reject)).await;
+    if let SpokeResult::Reject(reject) = write_index(&mut lease, rows).await {
+        return rollback(&mut lease, Some(reject)).await;
     }
     // A reindex rewrites one version's index rows and advances nothing (§3.4), so it owes no
     // refresh: no successor moved. A row already standing for this target is untouched — its own
     // obligation is discharged by the refresh that reads it, at the version it names.
-    match tx.commit().await {
+    match lease.commit_transaction().await {
         Ok(()) => SpokeResult::Ok(true),
         Err(error) => storage("the reindex transaction could not be committed", &error),
     }
@@ -995,25 +991,24 @@ async fn drop_tables(connection: &ConnectionHandle, names: &[&str]) -> SpokeResu
         return SpokeResult::Ok(Vec::new());
     }
     let mut lease = ok!(acquire(connection).await);
-    let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the rebuild transaction could not be started", &error),
-    };
+    if let Err(error) = lease.begin_transaction("BEGIN IMMEDIATE").await {
+        return storage("the rebuild transaction could not be started", &error);
+    }
     for name in names {
         // The names are this module's constant, never a caller's input.
         let statement = format!("DELETE FROM \"{name}\"");
         if let Err(error) = sqlx::query(AssertSqlSafe(statement))
-            .execute(&mut *tx)
+            .execute(&mut *lease)
             .await
         {
-            let _ = tx.rollback().await;
+            let _ = lease.rollback_transaction().await;
             return storage(
                 &format!("the derived table {name} could not be dropped"),
                 &error,
             );
         }
     }
-    match tx.commit().await {
+    match lease.commit_transaction().await {
         Ok(()) => SpokeResult::Ok(names.iter().map(|name| (*name).to_string()).collect()),
         Err(error) => storage("the rebuild transaction could not be committed", &error),
     }
@@ -1021,10 +1016,10 @@ async fn drop_tables(connection: &ConnectionHandle, names: &[&str]) -> SpokeResu
 
 /// End the transaction without committing, answering `held = false` when nothing was refused.
 async fn rollback(
-    tx: sqlx::Transaction<'_, Sqlite>,
+    lease: &mut ConnectionLease,
     rejection: Option<SpokeReject>,
 ) -> SpokeResult<bool> {
-    match (tx.rollback().await, rejection) {
+    match (lease.rollback_transaction().await, rejection) {
         (Err(error), None) => storage("the projection transaction could not be ended", &error),
         (_, Some(reject)) => SpokeResult::Reject(reject),
         (Ok(()), None) => SpokeResult::Ok(false),

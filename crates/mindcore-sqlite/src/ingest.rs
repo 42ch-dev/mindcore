@@ -12,7 +12,7 @@
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Connection as _, QueryBuilder, Sqlite, SqliteConnection};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use crate::connection::ConnectionHandle;
 
@@ -194,10 +194,9 @@ pub async fn start(
         Err(_) => return storage(),
     };
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
-        Ok(transaction) => transaction,
-        Err(_) => return storage(),
-    };
+    if lease.begin_transaction("BEGIN IMMEDIATE").await.is_err() {
+        return storage();
+    }
     // The identity is re-read inside the transaction: another writer may have journaled this run
     // between the replay read above and this write.
     let journaled: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
@@ -207,7 +206,7 @@ pub async fn start(
     .bind(space_id)
     .bind(requester)
     .bind(run_id)
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut *lease)
     .await;
     let journaled = match journaled {
         Ok(journaled) => journaled,
@@ -215,14 +214,18 @@ pub async fn start(
     };
     if let Some(journaled) = journaled {
         if journaled != manifest_digest {
-            drop(transaction);
+            if lease.rollback_transaction().await.is_err() {
+                return storage();
+            }
             return SpokeResult::Ok(StartOutcome::Conflict);
         }
-        let run = match read_run(&mut transaction, space_id, requester, run_id).await {
+        let run = match read_run(&mut lease, space_id, requester, run_id).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        drop(transaction);
+        if lease.rollback_transaction().await.is_err() {
+            return storage();
+        }
         return match run {
             Some(run) => SpokeResult::Ok(StartOutcome::Existing(run)),
             // The digest was read from this very row inside the transaction.
@@ -243,7 +246,7 @@ pub async fn start(
     .bind(STATE_DECLARED)
     .bind(&now)
     .bind(&now)
-    .execute(&mut *transaction)
+    .execute(&mut *lease)
     .await;
     if written.is_err() {
         return storage();
@@ -275,11 +278,11 @@ pub async fn start(
                     .push_bind(&now);
             },
         );
-        if insert.build().execute(&mut *transaction).await.is_err() {
+        if insert.build().execute(&mut *lease).await.is_err() {
             return storage();
         }
     }
-    if transaction.commit().await.is_err() {
+    if lease.commit_transaction().await.is_err() {
         return storage();
     }
     SpokeResult::Ok(StartOutcome::Created(IngestRun {
