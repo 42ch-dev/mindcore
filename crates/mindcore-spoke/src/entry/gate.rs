@@ -1041,9 +1041,25 @@ async fn steps(
     // path has a real caller; nothing here retries or masks the failure.
     ok!(terminal(pool, request, state, &outcomes, &moves).await);
     if candidates.len() == 1 {
+        // The discard mutates refs after I2. It runs as one registered cleanup job: the drain
+        // registration lives inside the job, so a shutdown or a cancelled caller cannot have the
+        // registry empty — and its store lock released — while this discard is still writing.
+        let registration = store
+            .mutating_work_registry()
+            .map(|registry| registry.register());
         let _ = super::git_job(store, {
             let attempt = attempt.clone();
-            move |store| store.discard_sync(&attempt)
+            let _principal = request.principal_id.to_owned();
+            let _request_id = request.request_id.to_owned();
+            move |store| {
+                let _registration = registration;
+                #[cfg(test)]
+                super::receipt::gate::park_armed(
+                    store.repository_path(),
+                    &format!("publication-discard:{_principal}/{_request_id}"),
+                );
+                store.discard_sync(&attempt)
+            }
         })
         .await;
     }
@@ -3128,15 +3144,131 @@ mod tests {
         );
     }
 
-    /// Q01-AC37/AC52 window one: the mint's answer becomes **ready but is never polled** — the
-    /// requesting future is dropped while the completed value still sits in the channel. The
-    /// `PendingAttempt` travelling in that value revokes itself, and the tenant ownership is
-    /// released only after the revocation.
+    /// Q01-AC61: the single-document publication's discard mutates refs after I2; its drain
+    /// registration lives inside the job, so a cancelled caller or a shutdown cannot release the
+    /// store lock while the discard is still writing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_ready_but_unconsumed_mint_is_revoked_when_the_caller_disappears() {
+    async fn a_publication_discard_keeps_its_registration_until_it_finishes() {
         let fixture = fixture().await;
         let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (services, gate) = crate::entry::host_fixture::gated();
+        let services = bare_services().clone();
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(services.clone())
+            .with_mutating_work_registry(Arc::new(CountingRegistry {
+                live: Arc::clone(&live),
+            }));
+        let key = format!("publication-discard:{PRINCIPAL}/req-discard");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&key);
+
+        let pool = fixture.db.pool.clone();
+        let write_store = store.clone();
+        let write_services = services.clone();
+        let writing = tokio::spawn(async move {
+            let bytes = document(PATH_A, "part", "A.");
+            super::write(
+                &pool,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-discard",
+                    request_digest: &digest(81),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+        let root_for_wait = fixture.store.repository_path().to_path_buf();
+        let key_for_wait = key.clone();
+        tokio::task::spawn_blocking(move || {
+            receipt::gate::wait_until_parked(&root_for_wait, &key_for_wait)
+        })
+        .await
+        .expect("the discard seam");
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the discard job holds the drain registration"
+        );
+        writing.abort();
+        let _ = writing.await;
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "cancelling the caller does not release the discard's registration"
+        );
+        root_gate.release(&key);
+        let mut drained = false;
+        for _ in 0..500 {
+            if live.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(drained, "the registration drained with the discard");
+        let row = row(&fixture, "req-discard").await;
+        assert_eq!(
+            row.state,
+            IntentState::Settled,
+            "the publication's I2 stands: {:?}",
+            row.state
+        );
+    }
+
+    /// Q01-AC62: the mint's result is **ready in the channel** and the caller never polls it — the
+    /// worker signals after it sent the value, and only then is the untouched future dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ready_but_unpolled_mint_result_revokes_on_drop() {
+        use std::any::Any;
+
+        use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, HostServices, Timer};
+
+        struct Pending;
+        impl Timer for Pending {
+            fn sleep(&self, _duration: std::time::Duration) -> mindcore_spi::DeadlineTimer {
+                mindcore_spi::DeadlineTimer::new(Box::pin(std::future::pending()))
+            }
+        }
+        /// Runs the job, sends its answer, and only then tells the test the answer is ready.
+        struct Ready {
+            ready: std::sync::mpsc::Sender<()>,
+        }
+        impl Blocking for Ready {
+            fn call(
+                &self,
+                job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                let (send, recv) = tokio::sync::oneshot::channel();
+                let ready = self.ready.clone();
+                std::thread::spawn(move || {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        .map_err(BlockingJoin::new);
+                    let _ = send.send(outcome);
+                    let _ = ready.send(());
+                });
+                BlockingOutcome::new(Box::pin(async move {
+                    match recv.await {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(BlockingJoin::new(Box::new(()))),
+                    }
+                }))
+            }
+        }
+
+        let fixture = fixture().await;
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        let services = HostServices::new(Arc::new(Pending), Arc::new(Ready { ready }))
+            .with_completion(crate::entry::host_fixture::host_completion());
         let store = fixture
             .store
             .as_ref()
@@ -3156,23 +3288,18 @@ mod tests {
             ),
             "the mint is in flight"
         );
+        // The worker sent the answer: it is ready, and this future has not been polled since.
+        tokio::task::spawn_blocking(move || {
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the worker's answer is ready")
+        })
+        .await
+        .expect("the ready signal");
         assert!(
-            gate.wait_started(std::time::Duration::from_secs(5)),
-            "the mint job was submitted"
+            live.load(std::sync::atomic::Ordering::SeqCst) == 1,
+            "the mint's ownership is held while its answer sits unconsumed"
         );
-        let markers_before = attempt_refs(&fixture).len();
-        // The job runs and its answer — a `PendingAttempt` — lands in the channel. The future is
-        // never polled again, so the value stays unconsumed until it is dropped with the future.
-        gate.release();
-        let mut ready = false;
-        for _ in 0..500 {
-            if attempt_refs(&fixture).len() > markers_before {
-                ready = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(ready, "the mint finished and its value is ready");
         drop(beginning);
 
         let mut revoked = false;
@@ -3189,7 +3316,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(revoked, "the unconsumed mint result was revoked on drop");
+        assert!(revoked, "the unconsumed ready result revoked its attempt");
         let mut drained = false;
         for _ in 0..500 {
             if live.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -3198,7 +3325,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(drained, "the ownership released after the revocation");
+        assert!(drained, "the ownership drained after the revocation");
     }
 
     /// Q01-AC37/AC52 window two: a real `gate::write` is cancelled while its `intent::retry` is
@@ -3407,12 +3534,15 @@ mod tests {
         );
     }
 
-    /// Q01-AC58: a decided batch's I2 is submitted by the settlement worker after its fence, so a
-    /// caller cancelled once the Git settlement returned still gets the durable receipt.
+    /// Q01-AC63: a decided batch's I2 is submitted by the settlement owner — the entry a replay of
+    /// that batch reaches (`settle_receipt` -> `settle_own_batch`) — so a caller cancelled once the
+    /// Git settlement returned still gets the durable receipt.
     ///
-    /// The batch write takes the settlement path a replay of a decided batch takes (`settle_own_batch`
-    /// -> `settle_tenant` -> worker after-commit); the caller is aborted at the I2 seam inside that
-    /// worker.
+    /// A decided-but-unproven intent cannot be built deterministically from the public store: the
+    /// decision is written together with the heads (step 10/11 of the batch), so a replay of one
+    /// always proves the publication and repairs instead of settling. This fixture therefore takes
+    /// the settlement path where it is observable — the gate's own `settle_own_batch`, the same
+    /// function a replay calls — and aborts at the I2 seam the settlement owner submits.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_settled_batch_still_writes_its_i2_when_the_caller_is_cancelled() {
         let fixture = fixture().await;
