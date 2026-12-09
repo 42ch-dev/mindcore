@@ -1015,6 +1015,66 @@ mod tests {
         );
     }
 
+    /// Q02: a waiter keeps one registration across polls and the completion wakes the latest
+    /// waker only; a later poll observes the sticky completion.
+    #[test]
+    fn a_waiter_updates_one_registration_and_wakes_its_latest_waker() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Wake};
+
+        struct CountingWaker(AtomicUsize);
+
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let finished = Finished::default();
+        let first = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let second = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let first_waker = Waker::from(Arc::clone(&first));
+        let second_waker = Waker::from(Arc::clone(&second));
+        let mut wait = Box::pin(finished.wait());
+
+        assert!(wait
+            .as_mut()
+            .poll(&mut Context::from_waker(&first_waker))
+            .is_pending());
+        assert_eq!(finished.waiters(), 1);
+        assert!(wait
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_pending());
+        assert_eq!(
+            finished.waiters(),
+            1,
+            "a second poll updates its own registration"
+        );
+
+        finished.complete();
+        assert_eq!(
+            second.0.load(Ordering::SeqCst),
+            1,
+            "the latest waker is woken"
+        );
+        assert_eq!(
+            first.0.load(Ordering::SeqCst),
+            0,
+            "the replaced waker is not woken"
+        );
+        assert_eq!(finished.waiters(), 0, "completion drains the registrations");
+        assert!(wait
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_ready());
+    }
+
     /// Q01-AC36: ordinary initialization/claim errors and worker join refusals are recorded as a
     /// sticky terminal `Refusal` before the owner drops, so a waiter never retries recovery.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

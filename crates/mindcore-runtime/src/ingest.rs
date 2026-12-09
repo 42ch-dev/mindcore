@@ -6,9 +6,11 @@
 //! the gate's own. There is no sequential fallback and no per-document retry that could turn one
 //! gate decision into several.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Poll, Waker};
 
@@ -21,7 +23,7 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState};
 use mindcore_spi::knowledge::DocumentRef;
-use mindcore_spi::{PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
+use mindcore_spi::{HostServices, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
 use mindcore_spoke::entry::batch::{
     self, BatchIdentity, BatchReceipt, BatchState, CommittedIdentity, CommittedItem, DocumentItem,
     Family, MemoryItem,
@@ -928,6 +930,7 @@ impl Mind {
             &documents,
             pending,
             Arc::clone(&providers.extractor.reasoner),
+            self.host_services().clone(),
         );
         while let Some(completed) = roles.next().await {
             let (ordinal, _, outcome) = match completed {
@@ -1077,6 +1080,7 @@ impl Mind {
             &documents,
             pending,
             Arc::clone(&providers.reviewer.reasoner),
+            self.host_services().clone(),
         );
         while let Some(completed) = roles.next().await {
             let (ordinal, claims, outcome) = match completed {
@@ -2649,10 +2653,14 @@ impl RoleCancellation {
         self.state.lock().expect("the role cancellation").cancelled
     }
 
-    fn register(&self, waker: &Waker) {
+    /// Park for the cancellation wake, answering `true` when the phase is already cancelled.
+    ///
+    /// The check and the registration are one critical section, so a cancellation can never land
+    /// between them unheard.
+    fn park(&self, waker: &Waker) -> bool {
         let mut state = self.state.lock().expect("the role cancellation");
         if state.cancelled {
-            return;
+            return true;
         }
         if !state
             .wakers
@@ -2661,6 +2669,25 @@ impl RoleCancellation {
         {
             state.wakers.push(waker.clone());
         }
+        false
+    }
+
+    /// Remove this call's registration once its provider answered.
+    fn unpark(&self, waker: &Waker) {
+        let mut state = self.state.lock().expect("the role cancellation");
+        state
+            .wakers
+            .retain(|registered| !registered.will_wake(waker));
+    }
+
+    /// How many calls are parked on the mark, for the registration regressions.
+    #[cfg(test)]
+    fn parked(&self) -> usize {
+        self.state
+            .lock()
+            .expect("the role cancellation")
+            .wakers
+            .len()
     }
 }
 
@@ -2672,10 +2699,13 @@ impl RoleCancellation {
 /// working set.
 ///
 /// Each call runs on its own plain thread, so a phase parked on a checkpoint or journal write never
-/// stops the other calls already in flight. No runtime is created or looked up: the thread polls
-/// the provider future, and a panic is caught at that boundary and answered as the phase's join
-/// failure. Dropping the phase raises its cancellation mark, and each call drops its future at its
-/// next poll instead of handing back a reply nobody reads.
+/// stops the other calls already in flight. The thread never looks a runtime up: a host that
+/// installed its executor gets the call on that executor through its own [`Completion`], so a
+/// provider that needs the host's ambient runtime keeps it; a default or inline composition has no
+/// host async facility, so the call is polled on the thread with the runtime-neutral driver. A
+/// panic is caught at that boundary and answered as the phase's join failure. Dropping the phase
+/// raises its cancellation mark, and each call drops its future at its next poll instead of handing
+/// back a reply nobody reads.
 struct RoleCalls<'a> {
     bound: usize,
     role: Role,
@@ -2684,6 +2714,7 @@ struct RoleCalls<'a> {
     documents: &'a BTreeMap<&'a str, Arc<String>>,
     pending: std::vec::IntoIter<RoleCall<'a>>,
     reasoner: Arc<dyn Reasoner>,
+    services: HostServices,
     replies: Arc<RoleReplies>,
     cancellation: Arc<RoleCancellation>,
     in_flight: usize,
@@ -2696,6 +2727,7 @@ impl Drop for RoleCalls<'_> {
 }
 
 impl<'a> RoleCalls<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         bound: NonZeroUsize,
         role: Role,
@@ -2704,6 +2736,7 @@ impl<'a> RoleCalls<'a> {
         documents: &'a BTreeMap<&'a str, Arc<String>>,
         pending: Vec<RoleCall<'a>>,
         reasoner: Arc<dyn Reasoner>,
+        services: HostServices,
     ) -> Self {
         Self {
             bound: bound.get(),
@@ -2713,6 +2746,7 @@ impl<'a> RoleCalls<'a> {
             documents,
             pending: pending.into_iter(),
             reasoner,
+            services,
             replies: Arc::new(RoleReplies::default()),
             cancellation: Arc::new(RoleCancellation::default()),
             in_flight: 0,
@@ -2748,6 +2782,7 @@ impl<'a> RoleCalls<'a> {
             let ordinal = chunk.ordinal;
             let role = self.role;
             let reasoner = Arc::clone(&self.reasoner);
+            let services = self.services.clone();
             let replies = Arc::clone(&self.replies);
             let cancellation = Arc::clone(&self.cancellation);
             self.in_flight += 1;
@@ -2755,31 +2790,21 @@ impl<'a> RoleCalls<'a> {
             // the provider calls already running, and the panic boundary is this thread's own.
             std::thread::spawn(move || {
                 let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let work = async move {
-                        let request = match role {
-                            Role::Extractor => methodology::extract_request(&payload),
-                            Role::Reviewer => methodology::review_request(&payload),
-                        };
-                        let reply = reasoner.reason_structured(request).await;
-                        (ordinal, claims, reply)
-                    };
-                    let mut work = Box::pin(work);
-                    futures_executor::block_on(poll_fn(|cx| {
-                        if let Poll::Ready(reply) = work.as_mut().poll(cx) {
-                            return Poll::Ready(Some(reply));
-                        }
-                        if cancellation.cancelled() {
-                            return Poll::Ready(None);
-                        }
-                        cancellation.register(cx.waker());
-                        Poll::Pending
-                    }))
+                    drive_role_call(
+                        &services,
+                        role,
+                        &reasoner,
+                        payload,
+                        ordinal,
+                        claims,
+                        &cancellation,
+                    )
                 }));
                 match answer {
-                    Ok(Some(reply)) => replies.push(Ok(reply)),
+                    Ok(Ok(Some(reply))) => replies.push(Ok(reply)),
                     // A cancelled phase reads nothing back, so the dropped future is the cleanup.
-                    Ok(None) => {}
-                    Err(_) => replies.push(Err(())),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(())) | Err(_) => replies.push(Err(())),
                 }
             });
         }
@@ -2793,6 +2818,71 @@ impl<'a> RoleCalls<'a> {
             Err(()) => internal("a role call failed to join: the role call panicked"),
         })
     }
+}
+
+/// Run one role call where the host says async work belongs.
+///
+/// A host that installed an executor receives the call through its own [`Completion`], so a
+/// provider that needs the host's ambient runtime keeps it and the thread waits for that executor.
+/// A default or inline composition has no host async facility, so the call is polled here with the
+/// runtime-neutral driver. `Ok(None)` is a call the dropped phase no longer reads; `Err(())` is a
+/// panic or a host join failure.
+fn drive_role_call(
+    services: &HostServices,
+    role: Role,
+    reasoner: &Arc<dyn Reasoner>,
+    payload: String,
+    ordinal: u32,
+    claims: Vec<ValidatedClaim>,
+    cancellation: &RoleCancellation,
+) -> Result<Option<RoleReply>, ()> {
+    // The phase may have been dropped before this call started: never submit work nobody reads.
+    if cancellation.cancelled() {
+        return Ok(None);
+    }
+    let reasoner = Arc::clone(reasoner);
+    let work = async move {
+        let request = match role {
+            Role::Extractor => methodology::extract_request(&payload),
+            Role::Reviewer => methodology::review_request(&payload),
+        };
+        let reply = reasoner.reason_structured(request).await;
+        (ordinal, claims, reply)
+    };
+    if services.completion_is_inline() {
+        let mut work = Box::pin(work);
+        return Ok(poll_inline(&mut work, cancellation));
+    }
+    let task = Box::pin(async move { Box::new(work.await) as Box<dyn Any + Send> });
+    let answer = services
+        .completion()
+        .complete_erased(task)
+        .map_err(|_| ())?;
+    let reply = *answer.downcast::<RoleReply>().map_err(|_| ())?;
+    // A host executor cannot be interrupted through the seam: the dropped phase's reply is
+    // discarded here instead of being queued for a reader that no longer exists.
+    Ok((!cancellation.cancelled()).then_some(reply))
+}
+
+/// Poll one call future on this thread: cancellation is checked before the provider is polled, and
+/// the wake registration is the cancellation mark's own atomic critical section.
+fn poll_inline<F: Future<Output = RoleReply>>(
+    work: &mut Pin<Box<F>>,
+    cancellation: &RoleCancellation,
+) -> Option<RoleReply> {
+    futures_executor::block_on(poll_fn(|cx| {
+        if cancellation.cancelled() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(reply) = work.as_mut().poll(cx) {
+            cancellation.unpark(cx.waker());
+            return Poll::Ready(Some(reply));
+        }
+        if cancellation.park(cx.waker()) {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }))
 }
 
 /// The complete report of one run, read only from what the journal holds.
@@ -4016,5 +4106,272 @@ mod read_failure_tests {
             "a body that is not a candidate never changes: {body:?}"
         );
         assert_eq!(body.code, SpokeRejectCode::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod role_call_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Condvar;
+    use std::task::Context;
+    use std::time::{Duration, Instant};
+
+    use mindcore_spi::{BlockingJoin, Completion, StructuredReasonRequest};
+
+    thread_local! {
+        /// Set by the test host executor's thread: the model of a host's ambient runtime context.
+        static HOST_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A provider future that answers on its second poll.
+    struct SecondPoll {
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl Future for SecondPoll {
+        type Output = RoleReply;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<RoleReply> {
+            let seen = self.polls.fetch_add(1, Ordering::SeqCst);
+            if seen == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready((7, Vec::new(), Ok(serde_json::json!({}))))
+        }
+    }
+
+    /// A call whose provider answers on its second poll is delivered, and its registration is
+    /// removed once the reply exists.
+    #[test]
+    fn a_role_call_answers_on_its_second_poll() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let cancellation = RoleCancellation::default();
+        let mut work = Box::pin(SecondPoll {
+            polls: Arc::clone(&polls),
+        });
+        let reply = poll_inline(&mut work, &cancellation).expect("the second poll answered");
+        assert_eq!(reply.0, 7);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            cancellation.parked(),
+            0,
+            "completion removed the registration"
+        );
+    }
+
+    /// The phase's mark is what a parked provider waits on: once raised, the call is released
+    /// without another provider poll and its registration is gone.
+    #[test]
+    fn a_cancelled_call_stops_before_the_next_provider_poll() {
+        struct Parked {
+            polls: Arc<AtomicUsize>,
+            started: std::sync::mpsc::Sender<()>,
+        }
+
+        impl Future for Parked {
+            type Output = RoleReply;
+
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                let _ = self.started.send(());
+                Poll::Pending
+            }
+        }
+
+        let cancellation = Arc::new(RoleCancellation::default());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let thread = {
+            let cancellation = Arc::clone(&cancellation);
+            let polls = Arc::clone(&polls);
+            std::thread::spawn(move || {
+                let mut work = Box::pin(Parked { polls, started });
+                poll_inline(&mut work, &cancellation)
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the provider was polled");
+        cancellation.cancel();
+        let answer = thread.join().expect("the call thread");
+        assert!(answer.is_none(), "a cancelled phase reads nothing back");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "the provider is not polled again"
+        );
+        assert_eq!(
+            cancellation.parked(),
+            0,
+            "the mark drained the registration"
+        );
+    }
+
+    /// A host executor for the test: one plain thread per task, with the host context set on it.
+    struct HostCompletion;
+
+    impl Completion for HostCompletion {
+        fn complete(
+            &self,
+            task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            self.complete_erased(Box::pin(async move {
+                task.await;
+                Box::new(()) as Box<dyn Any + Send>
+            }))
+            .map(|_| ())
+        }
+
+        fn complete_erased(
+            &self,
+            task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            let (send, recv) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                HOST_CONTEXT.with(|context| context.set(true));
+                let _ = send.send(futures_executor::block_on(task));
+            });
+            recv.recv().map_err(|_| BlockingJoin::new(Box::new(())))
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            cleanup();
+        }
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        started: bool,
+        done: bool,
+        timed_out: bool,
+    }
+
+    /// A provider that records the host context it ran in and, when `waits`, gates on the other.
+    struct Provider {
+        waits: bool,
+        gate: Arc<(Mutex<GateState>, Condvar)>,
+        seen: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Reasoner for Provider {
+        async fn reason_structured(
+            &self,
+            _request: StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            if HOST_CONTEXT.with(|context| context.get()) {
+                self.seen.fetch_add(1, Ordering::SeqCst);
+            }
+            let (lock, wake) = &*self.gate;
+            if self.waits {
+                let mut state = lock.lock().expect("the provider gate");
+                state.started = true;
+                wake.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !state.done && !state.timed_out {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        state.timed_out = true;
+                        break;
+                    }
+                    let (next, timeout) =
+                        wake.wait_timeout(state, left).expect("the provider gate");
+                    state = next;
+                    if timeout.timed_out() && !state.done {
+                        state.timed_out = true;
+                    }
+                }
+            } else {
+                let mut state = lock.lock().expect("the provider gate");
+                state.done = true;
+                wake.notify_all();
+            }
+            Ok(serde_json::json!({ "claims": [] }))
+        }
+    }
+
+    /// A host completion carries the host's own context into the role call, and one gated call does
+    /// not hold back another call submitted through the same host facility.
+    #[test]
+    fn a_host_completion_keeps_its_context_and_independent_progress() {
+        let services = HostServices::single_threaded().with_completion(Arc::new(HostCompletion));
+        assert!(
+            !services.completion_is_inline(),
+            "the fixture installed an executor"
+        );
+        let gate: Arc<(Mutex<GateState>, Condvar)> =
+            Arc::new((Mutex::new(GateState::default()), Condvar::new()));
+        let seen = Arc::new(AtomicUsize::new(0));
+
+        let gated: Arc<dyn Reasoner> = Arc::new(Provider {
+            waits: true,
+            gate: Arc::clone(&gate),
+            seen: Arc::clone(&seen),
+        });
+        let free: Arc<dyn Reasoner> = Arc::new(Provider {
+            waits: false,
+            gate: Arc::clone(&gate),
+            seen: Arc::clone(&seen),
+        });
+
+        let thread = {
+            let services = services.clone();
+            let reasoner = Arc::clone(&gated);
+            std::thread::spawn(move || {
+                let cancellation = RoleCancellation::default();
+                drive_role_call(
+                    &services,
+                    Role::Extractor,
+                    &reasoner,
+                    "{}".to_owned(),
+                    1,
+                    Vec::new(),
+                    &cancellation,
+                )
+            })
+        };
+        {
+            let (lock, wake) = &*gate;
+            let mut state = lock.lock().expect("the provider gate");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !state.started {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "the gated provider never started");
+                let (next, _) = wake.wait_timeout(state, left).expect("the provider gate");
+                state = next;
+            }
+        }
+
+        let cancellation = RoleCancellation::default();
+        let free_reply = drive_role_call(
+            &services,
+            Role::Extractor,
+            &free,
+            "{}".to_owned(),
+            2,
+            Vec::new(),
+            &cancellation,
+        )
+        .expect("the second host call answered")
+        .expect("the second reply is delivered");
+        assert_eq!(free_reply.0, 2);
+
+        let gated_reply = thread
+            .join()
+            .expect("the gated call thread")
+            .expect("the gated host call answered")
+            .expect("the gated reply is delivered");
+        assert_eq!(gated_reply.0, 1);
+        assert!(
+            !gate.0.lock().expect("the provider gate").timed_out,
+            "the gated call never held back the other"
+        );
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            2,
+            "both providers ran in the host executor's context"
+        );
     }
 }

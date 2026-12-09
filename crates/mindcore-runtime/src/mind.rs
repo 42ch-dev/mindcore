@@ -651,6 +651,12 @@ impl Mind {
     }
 
     /// The role bindings this handle carries, when the host bound them.
+    /// The execution seams this handle composes, for the in-crate caller that must hand them to
+    /// the work it starts.
+    pub(crate) fn host_services(&self) -> &HostServices {
+        &self.services
+    }
+
     pub(crate) fn ingest_providers(&self) -> Option<&crate::ingest::IngestProviders> {
         self.ingest.as_ref()
     }
