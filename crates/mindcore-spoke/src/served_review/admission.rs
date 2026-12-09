@@ -40,33 +40,48 @@ impl MindReviewDecisions {
             Ok(lease) => lease,
             Err(_) => return storage_unavailable(),
         };
-        let mut tx = match lease.begin().await {
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
-        let collections = match admitted_on(
-            &mut tx,
-            store.as_ref(),
-            principal,
-            scope,
-            capabilities,
-            document,
-        )
-        .await
-        {
-            SpokeResult::Ok(collections) => collections,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let writable =
-            match mindcore_sqlite::minds::registered_collection(&mut *tx, scope.scope_id.as_str())
-                .await
+        let admitted = async {
+            let collections = match admitted_on(
+                &mut tx,
+                store.as_ref(),
+                principal,
+                scope,
+                capabilities,
+                document,
+            )
+            .await
+            {
+                SpokeResult::Ok(collections) => collections,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let writable = match mindcore_sqlite::minds::registered_collection(
+                &mut **tx,
+                scope.scope_id.as_str(),
+            )
+            .await
             {
                 SpokeResult::Ok(writable) => writable,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-        if tx.commit().await.is_err() {
-            return storage_unavailable();
+            SpokeResult::Ok((collections, writable))
         }
+        .await;
+        let (collections, writable) = match admitted {
+            SpokeResult::Ok(admitted) => {
+                if tx.commit().await.is_err() {
+                    return storage_unavailable();
+                }
+                admitted
+            }
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
         SpokeResult::Ok(Admitted {
             db,
             store,

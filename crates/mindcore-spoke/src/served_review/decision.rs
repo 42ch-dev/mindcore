@@ -50,44 +50,57 @@ impl MindReviewDecisions {
             Ok(lease) => lease,
             Err(_) => return storage_unavailable(),
         };
-        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
-        let collections = match admitted_on(
-            &mut transaction,
-            admitted.store.as_ref(),
-            principal,
-            scope,
-            &[KNOWLEDGE_WRITE, KNOWLEDGE_READ],
-            document,
-        )
-        .await
-        {
-            SpokeResult::Ok(collections) => collections,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        if !collections.contains(&key.collection) {
-            return not_found("no finding of this document carries the key the decision names");
-        }
-        if let SpokeResult::Reject(reject) =
-            require_finding_on(&mut transaction, &admitted.store, document, key).await
-        {
-            return SpokeResult::Reject(reject);
-        }
-        match owner_visible(&mut transaction, scope, key).await {
-            SpokeResult::Ok(true) => {}
-            SpokeResult::Ok(false) => {
-                return not_found("no finding of this document carries the key the decision names")
+        let recorded = async {
+            let collections = match admitted_on(
+                &mut transaction,
+                admitted.store.as_ref(),
+                principal,
+                scope,
+                &[KNOWLEDGE_WRITE, KNOWLEDGE_READ],
+                document,
+            )
+            .await
+            {
+                SpokeResult::Ok(collections) => collections,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            if !collections.contains(&key.collection) {
+                return not_found("no finding of this document carries the key the decision names");
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            if let SpokeResult::Reject(reject) =
+                require_finding_on(&mut transaction, &admitted.store, document, key).await
+            {
+                return SpokeResult::Reject(reject);
+            }
+            match owner_visible(&mut transaction, scope, key).await {
+                SpokeResult::Ok(true) => {}
+                SpokeResult::Ok(false) => {
+                    return not_found(
+                        "no finding of this document carries the key the decision names",
+                    )
+                }
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+            if let SpokeResult::Reject(reject) = record_decision(&mut transaction, &decision).await
+            {
+                return SpokeResult::Reject(reject);
+            }
+            SpokeResult::Ok(decision)
         }
-        if let SpokeResult::Reject(reject) = record_decision(&mut transaction, &decision).await {
-            return SpokeResult::Reject(reject);
+        .await;
+        match recorded {
+            SpokeResult::Ok(decision) => match transaction.commit().await {
+                Ok(()) => SpokeResult::Ok(decision),
+                Err(_) => storage_unavailable(),
+            },
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                SpokeResult::Reject(reject)
+            }
         }
-        if transaction.commit().await.is_err() {
-            return storage_unavailable();
-        }
-        SpokeResult::Ok(decision)
     }
 }

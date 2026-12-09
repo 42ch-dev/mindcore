@@ -99,145 +99,185 @@ impl MindReviewDecisions {
             Ok(lease) => lease,
             Err(_) => return storage_unavailable(),
         };
-        let mut probe = match lease.begin_with("BEGIN IMMEDIATE").await {
+        let mut probe = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(probe) => probe,
             Err(_) => return storage_unavailable(),
         };
-        // A replay answers a receipt and an interrupted call finishes its record; both write without a
-        // put, so the three decisions admission made are made again here, on the transaction that would
-        // answer: a grant withdrawn, a read set narrowed or a disclosure retired in between refuses.
-        let collections = match admitted_on(
-            &mut probe,
-            admitted.store.as_ref(),
-            principal,
-            scope,
-            &[KNOWLEDGE_WRITE, KNOWLEDGE_READ],
-            document,
-        )
-        .await
-        {
-            SpokeResult::Ok(collections) => collections,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let operation = match read_reanchor(&mut probe, key).await {
-            SpokeResult::Ok(operation) => operation,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let entry = match read_entry(&mut probe, &owner.collection, &owner.entry_id).await {
-            SpokeResult::Ok(entry) => entry,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        if let SpokeResult::Reject(reject) = visible_to(&entry, scope) {
-            return SpokeResult::Reject(reject);
+        /// What the probe answered before the boundary's write.
+        enum ProbeAnswer {
+            /// A replay answers the operation's own receipt and writes nothing.
+            Replayed(Reanchored),
+            /// The operation's own write landed: the probe finishes its record and commits.
+            Finished(Reanchored),
+            /// Nothing was written yet; the boundary's put answers it.
+            Put { owner: DocumentRef, revision: u64 },
         }
-        let Some(stored) = stored_anchor(&entry, document) else {
-            return not_found("the finding's owner no longer carries this document's anchor");
-        };
-        let Some(revision) = entry.revision else {
-            return spoke_reject(
-                SpokeRejectCode::InternalError,
-                "the owner row carries no revision",
-                None,
-            );
-        };
-        match &operation {
-            Some(operation) => {
-                // The read set is rechecked here too: a replay must not record a decision on a key the
-                // caller can no longer read.
-                if !collections.contains(&key.collection) {
-                    return not_found(
-                        "no finding of this document carries the key the re-anchor names",
-                    );
-                }
-                if let SpokeResult::Reject(reject) =
-                    validate_operation(operation, &reviewer, &owner, target)
-                {
-                    return SpokeResult::Reject(reject);
-                }
-                if operation.state == ReanchorState::Written {
-                    // A replay answers the operation's own receipt and writes nothing: an existing
-                    // decision row — a manual one included — is never rewritten by a replay.
-                    if stored.version != target.version || stored.section != target.section {
-                        return invalid(
-                            REANCHOR_OWNER_TAKEN,
-                            "the re-anchored owner no longer names the recorded target",
+        let mut pending_entry = None;
+        let answer = async {
+            // A replay answers a receipt and an interrupted call finishes its record; both write without a
+            // put, so the three decisions admission made are made again here, on the transaction that would
+            // answer: a grant withdrawn, a read set narrowed or a disclosure retired in between refuses.
+            let collections = match admitted_on(
+                &mut probe,
+                admitted.store.as_ref(),
+                principal,
+                scope,
+                &[KNOWLEDGE_WRITE, KNOWLEDGE_READ],
+                document,
+            )
+            .await
+            {
+                SpokeResult::Ok(collections) => collections,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let operation = match read_reanchor(&mut probe, key).await {
+                SpokeResult::Ok(operation) => operation,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let entry = match read_entry(&mut probe, &owner.collection, &owner.entry_id).await {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            if let SpokeResult::Reject(reject) = visible_to(&entry, scope) {
+                return SpokeResult::Reject(reject);
+            }
+            let Some(stored) = stored_anchor(&entry, document) else {
+                return not_found("the finding's owner no longer carries this document's anchor");
+            };
+            let Some(revision) = entry.revision else {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    "the owner row carries no revision",
+                    None,
+                );
+            };
+            match &operation {
+                Some(operation) => {
+                    // The read set is rechecked here too: a replay must not record a decision on a key the
+                    // caller can no longer read.
+                    if !collections.contains(&key.collection) {
+                        return not_found(
+                            "no finding of this document carries the key the re-anchor names",
                         );
                     }
-                    let decision = Decision {
-                        key: key.clone(),
-                        status: DecisionStatus::Reanchored,
-                        reviewer: reviewer.clone(),
-                        decided_at: operation.finished_at.clone().unwrap_or_else(decided_at),
-                        note: None,
-                    };
-                    let settled = operation.revision.unwrap_or(0);
-                    drop(probe);
-                    return SpokeResult::Ok(Reanchored {
-                        owner,
-                        revision: settled,
-                        decision,
-                    });
-                }
-                if proven(&stored, target, &operation.generation) {
-                    // The operation's own write landed and only its record is missing. A write exists,
-                    // so it finishes only against the head it was written at.
                     if let SpokeResult::Reject(reject) =
-                        require_head(&admitted.store, document, target, HEAD_MOVED).await
+                        validate_operation(operation, &reviewer, &owner, target)
                     {
                         return SpokeResult::Reject(reject);
                     }
-                    let decision = Decision {
-                        key: key.clone(),
-                        status: DecisionStatus::Reanchored,
-                        reviewer: reviewer.clone(),
-                        decided_at: decided_at(),
-                        note: None,
-                    };
-                    match finish_reanchor(&mut probe, key, revision, &decision).await {
-                        SpokeResult::Ok(true) => {}
-                        SpokeResult::Ok(false) => {
-                            return spoke_reject(
-                                SpokeRejectCode::InternalError,
-                                "the operation moved inside its own transaction",
-                                None,
-                            )
+                    if operation.state == ReanchorState::Written {
+                        // A replay answers the operation's own receipt and writes nothing: an existing
+                        // decision row — a manual one included — is never rewritten by a replay.
+                        if stored.version != target.version || stored.section != target.section {
+                            return invalid(
+                                REANCHOR_OWNER_TAKEN,
+                                "the re-anchored owner no longer names the recorded target",
+                            );
                         }
-                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                        let decision = Decision {
+                            key: key.clone(),
+                            status: DecisionStatus::Reanchored,
+                            reviewer: reviewer.clone(),
+                            decided_at: operation.finished_at.clone().unwrap_or_else(decided_at),
+                            note: None,
+                        };
+                        let settled = operation.revision.unwrap_or(0);
+                        return SpokeResult::Ok(ProbeAnswer::Replayed(Reanchored {
+                            owner,
+                            revision: settled,
+                            decision,
+                        }));
                     }
-                    if probe.commit().await.is_err() {
-                        return storage_unavailable();
+                    if proven(&stored, target, &operation.generation) {
+                        // The operation's own write landed and only its record is missing. A write exists,
+                        // so it finishes only against the head it was written at.
+                        if let SpokeResult::Reject(reject) =
+                            require_head(&admitted.store, document, target, HEAD_MOVED).await
+                        {
+                            return SpokeResult::Reject(reject);
+                        }
+                        let decision = Decision {
+                            key: key.clone(),
+                            status: DecisionStatus::Reanchored,
+                            reviewer: reviewer.clone(),
+                            decided_at: decided_at(),
+                            note: None,
+                        };
+                        match finish_reanchor(&mut probe, key, revision, &decision).await {
+                            SpokeResult::Ok(true) => {}
+                            SpokeResult::Ok(false) => {
+                                return spoke_reject(
+                                    SpokeRejectCode::InternalError,
+                                    "the operation moved inside its own transaction",
+                                    None,
+                                )
+                            }
+                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                        }
+                        return SpokeResult::Ok(ProbeAnswer::Finished(Reanchored {
+                            owner,
+                            revision,
+                            decision,
+                        }));
                     }
-                    return SpokeResult::Ok(Reanchored {
-                        owner,
-                        revision,
-                        decision,
-                    });
+                }
+                None => {
+                    // A first attempt needs the finding to still be evidence of the document; a forged key
+                    // can never open an operation.
+                    if !collections.contains(&key.collection) {
+                        return not_found(
+                            "no finding of this document carries the key the re-anchor names",
+                        );
+                    }
+                    // The owner already names the target and no operation recorded that write: there is
+                    // nothing to re-anchor, and any drift the key describes is already repaired.
+                    if stored.version == target.version && stored.section == target.section {
+                        return invalid(
+                            ALREADY_AT_TARGET,
+                            "the owner already names the target and no re-anchor recorded that write",
+                        );
+                    }
+                    if let SpokeResult::Reject(reject) =
+                        require_finding_on(&mut probe, &admitted.store, document, key).await
+                    {
+                        return SpokeResult::Reject(reject);
+                    }
                 }
             }
-            None => {
-                // A first attempt needs the finding to still be evidence of the document; a forged key
-                // can never open an operation.
-                if !collections.contains(&key.collection) {
-                    return not_found(
-                        "no finding of this document carries the key the re-anchor names",
-                    );
-                }
-                // The owner already names the target and no operation recorded that write: there is
-                // nothing to re-anchor, and any drift the key describes is already repaired.
-                if stored.version == target.version && stored.section == target.section {
-                    return invalid(
-                        ALREADY_AT_TARGET,
-                        "the owner already names the target and no re-anchor recorded that write",
-                    );
-                }
-                if let SpokeResult::Reject(reject) =
-                    require_finding_on(&mut probe, &admitted.store, document, key).await
-                {
-                    return SpokeResult::Reject(reject);
-                }
-            }
+            pending_entry = Some(entry);
+            SpokeResult::Ok(ProbeAnswer::Put { owner, revision })
         }
-        drop(probe);
+        .await;
+        let answer = match answer {
+            SpokeResult::Ok(answer) => answer,
+            SpokeResult::Reject(reject) => {
+                let _ = probe.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let (owner, revision) = match answer {
+            ProbeAnswer::Replayed(reanchored) => {
+                let _ = probe.rollback().await;
+                return SpokeResult::Ok(reanchored);
+            }
+            ProbeAnswer::Finished(reanchored) => {
+                if probe.commit().await.is_err() {
+                    return storage_unavailable();
+                }
+                return SpokeResult::Ok(reanchored);
+            }
+            ProbeAnswer::Put { owner, revision } => {
+                let _ = probe.rollback().await;
+                (owner, revision)
+            }
+        };
+        let Some(entry) = pending_entry else {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                "the probe answered a put with no entry",
+                None,
+            );
+        };
         // The put below runs in the boundary's own transaction, which acquires this same tenant
         // connection: the probe's lease must be back in the handle before the boundary asks for it.
         drop(lease);
