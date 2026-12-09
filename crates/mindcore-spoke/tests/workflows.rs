@@ -1186,6 +1186,7 @@ async fn cognition_read_hides_an_owner_private_carrier_from_a_viewpoint_free_pee
         "the derived state follows the filtered set: {hidden:?}"
     );
     drop(tx);
+    drop(lease_of_tx);
 
     let visible_payload = json!({
         "schema_version": 1,
