@@ -29,8 +29,8 @@ use mindcore_base::knowledge::{
 };
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
-    AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, MindWorkflows,
-    SpiError, SpiMindWorkflows,
+    AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, HostServices,
+    MindWorkflows, SpiError, SpiMindWorkflows,
 };
 use mindcore_spoke::carrier::ViewLayer;
 use mindcore_spoke::{
@@ -87,6 +87,9 @@ pub struct Mind {
     adapter: MemoryAdapter,
     publisher: Option<Arc<JournalPublisher>>,
     providers: crate::MindProviders,
+    /// The store's timer and worker seams, or the value `with_host_services` installed. The sole
+    /// execution ownership this handle's calls and tools run on.
+    services: HostServices,
     frame: Option<Arc<FrameComposition>>,
     /// The session's scoped knowledge entry, handed in by the host. `None` on a handle composed
     /// without one, which answers the same fixed refusal as an unauthenticated `Mind`.
@@ -238,10 +241,8 @@ impl Mind {
                 adapter: MemoryAdapter::new(false),
                 publisher: None,
                 frame: None,
-                providers: crate::MindProviders {
-                    services: store.services().clone(),
-                    ..crate::MindProviders::default()
-                },
+                providers: crate::MindProviders::default(),
+                services: store.services().clone(),
                 scoped: None,
                 port: None,
                 ingest: None,
@@ -351,21 +352,19 @@ impl Mind {
     /// settlement policy and lens. The handle never invents them; `deliberate`
     /// without a reasoner is refused with the workflow's own unavailability.
     ///
-    /// The handle keeps the execution services it already has — the ones its
-    /// store carried at [`Mind::open`] or [`Mind::with_host_services`] installed —
-    /// so attaching providers never silently replaces a composition the host
-    /// chose. Setting services here is [`Mind::with_host_services`]'s job.
+    /// Providers carry no execution seams: the handle keeps the ones its store
+    /// carried at [`Mind::open`] or [`Mind::with_host_services`] installed, so
+    /// attaching providers never changes the composition the host chose.
     #[must_use]
-    pub fn with_providers(mut self, mut providers: crate::MindProviders) -> Self {
-        providers.services = self.providers.services.clone();
+    pub fn with_providers(mut self, providers: crate::MindProviders) -> Self {
         self.providers = providers;
         self
     }
 
     /// Compose the host's timer and worker seams for this handle: the same value
     /// every workflow call, its nested provider calls and its tools run on.
-    pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
-        self.providers.services = services;
+    pub fn with_host_services(mut self, services: HostServices) -> Self {
+        self.services = services;
         self
     }
 
@@ -579,7 +578,7 @@ impl Mind {
                 &self.row.knowledge.collection,
                 &self.row.carrier_entry_id,
             )
-            .with_host_services(self.providers.services.clone());
+            .with_host_services(self.services.clone());
         match &self.publisher {
             Some(publisher) => {
                 let publisher = Arc::clone(publisher);
@@ -664,11 +663,8 @@ impl Mind {
                 SpokeResult::Ok(request) => request,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-        let workflows = SpiMindWorkflows::with_host_services(
-            self.workflow_binding(),
-            self.providers.services.clone(),
-        );
-        let caps = self.providers.capabilities();
+        let workflows = SpiMindWorkflows::new(self.workflow_binding());
+        let caps = self.providers.capabilities(&self.services);
         match MindWorkflows::recall_context(
             &workflows,
             &principal(&self.caller),
@@ -700,11 +696,8 @@ impl Mind {
             SpokeResult::Ok(request) => request,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let workflows = SpiMindWorkflows::with_host_services(
-            self.workflow_binding(),
-            self.providers.services.clone(),
-        );
-        let caps = self.providers.capabilities();
+        let workflows = SpiMindWorkflows::new(self.workflow_binding());
+        let caps = self.providers.capabilities(&self.services);
         match workflows
             .absorb_with_body(
                 &principal(&self.caller),
@@ -1729,14 +1722,7 @@ impl Mind {
                 );
             }
         }
-        crate::frame_tool::assemble_in_composition(
-            frame,
-            &self.pool,
-            false,
-            &self.providers.services,
-            arguments,
-        )
-        .await
+        crate::frame_tool::assemble_in_composition(frame, &self.pool, false, arguments).await
     }
 
     /// The authenticated knowledge port this handle retained at open, when the host supplied the
@@ -1990,7 +1976,7 @@ impl Mind {
         let publish_targets = intent.targets.clone();
         let publish = {
             let publisher = Arc::clone(publisher);
-            let services = self.providers.services.clone();
+            let services = self.services.clone();
             let job_services = services.clone();
             let release_services = services.clone();
             mindcore_spi::off_caller_guarded(
@@ -2357,9 +2343,8 @@ impl Mind {
             );
         }
         let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
-            .with_host_services(self.providers.services.clone());
-        let mut workflows =
-            SpiMindWorkflows::with_host_services(binding, self.providers.services.clone());
+            .with_host_services(self.services.clone());
+        let mut workflows = SpiMindWorkflows::new(binding);
         let authenticated = if let Some(frame) = &self.frame {
             workflows = workflows.with_frame_session(frame.clone());
             frame.principal().clone()
@@ -2402,9 +2387,8 @@ impl Mind {
                 &self.row.knowledge.collection,
                 &self.row.carrier_entry_id,
             )
-            .with_host_services(self.providers.services.clone());
-        let workflows =
-            SpiMindWorkflows::with_host_services(binding, self.providers.services.clone());
+            .with_host_services(self.services.clone());
+        let workflows = SpiMindWorkflows::new(binding);
         let request = DeliberateRequest {
             space_id: self.row.id.as_str(),
             subject_id: None,
@@ -2414,7 +2398,7 @@ impl Mind {
             evidence: deliberation.evidence,
             timeout: deliberation.timeout,
         };
-        let caps = self.providers.capabilities();
+        let caps = self.providers.capabilities(&self.services);
         let outcome = MindWorkflows::deliberate(
             &workflows,
             &principal(&self.caller),

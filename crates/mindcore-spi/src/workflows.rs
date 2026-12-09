@@ -428,9 +428,6 @@ pub struct CitedRecord {
 /// The workflow engine over one [`WorkflowBinding`].
 pub struct SpiMindWorkflows {
     binding: Box<dyn WorkflowBinding>,
-    /// The host's timer seam: a provider deadline belongs to the host that
-    /// composed the engine, never to an ambient lookup.
-    services: HostServices,
     frame_session: Option<Arc<dyn crate::frame::FrameSession>>,
     /// The one recent validated query vector: replaced, never grown. A recall
     /// installs it only after it reauthorized the page, and [`Self::retire_identity`]
@@ -453,34 +450,19 @@ struct QuerySlot {
 }
 
 impl SpiMindWorkflows {
-    /// Build the engine over `binding` for the host `services`.
-    pub fn with_host_services(
-        binding: impl WorkflowBinding + 'static,
-        services: HostServices,
-    ) -> Self {
+    /// Build the engine over `binding`.
+    ///
+    /// The engine owns no execution seams: every call is bounded by the
+    /// [`MindCapabilities::services`] it is handed, so one call never mixes two
+    /// hosts' execution ownership.
+    pub fn new(binding: impl WorkflowBinding + 'static) -> Self {
         Self {
             binding: Box::new(binding),
-            services,
             frame_session: None,
             query_slot: Mutex::new(None),
             #[cfg(test)]
             query_slot_probes: std::sync::atomic::AtomicUsize::new(0),
         }
-    }
-
-    /// Test fixture: the runtime-free single-threaded composition.
-    #[cfg(test)]
-    pub fn new(binding: impl WorkflowBinding + 'static) -> Self {
-        Self::with_host_services(binding, HostServices::single_threaded())
-    }
-
-    /// The host composition this engine was built with.
-    ///
-    /// A call is bounded by the [`MindCapabilities::services`] it is handed, so
-    /// one call never mixes two hosts' execution ownership; this reports the
-    /// value the engine itself was composed on.
-    pub fn services(&self) -> &HostServices {
-        &self.services
     }
 
     /// Bind frame assembly to an authenticated session.
