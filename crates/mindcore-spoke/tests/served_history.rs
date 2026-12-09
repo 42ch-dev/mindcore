@@ -16,7 +16,7 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_spoke::MindHistoryPort;
 use mindcore_sqlite::minds::CreateMind;
-use mindcore_sqlite::{MindStore, TenantAuthorities};
+use mindcore_sqlite::{MindStore, TenantAuthorities, TransactionGuard};
 use spoke_operations::{
     spoke_reject, HistoryPort, HistoryPruneResult, HistoryRevisionDiff, HistoryRevisionList,
     SpokeReject, SpokeRejectCode, SpokeResult,
@@ -63,7 +63,10 @@ impl Harness {
             SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
         };
         let store = MindStore::open(&database).await.expect("open store");
-        let mut tx = store.connection().begin().await.expect("begin");
+        let mut lease = store.connection().acquire().await.expect("a connection");
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         let created = mindcore_sqlite::minds::create(
             &mut tx,
             &CreateMind {
@@ -78,6 +81,7 @@ impl Harness {
             SpokeResult::Reject(reject) => panic!("seed the mind: {reject:?}"),
         }
         tx.commit().await.expect("commit mind");
+        drop(lease);
 
         let reached = Arc::new(Mutex::new(Vec::new()));
         let port = MindHistoryPort::new(

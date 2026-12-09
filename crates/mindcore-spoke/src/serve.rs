@@ -5,9 +5,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use spoke_connect::remote::{MemoryAdmission, RemoteMemoryService};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::Connection as _;
 
-use mindcore_sqlite::ConnectionHandle;
+use mindcore_sqlite::{ConnectionHandle, TransactionGuard};
 
 use crate::reject::Reject;
 use crate::transfer;
@@ -84,8 +83,8 @@ impl RemoteMemoryService for TransferService {
             Err(_) => return reject(Reject::internal(format!("{op} could not begin"))),
         };
         let mut tx = match match read {
-            true => lease.begin_with("BEGIN").await,
-            false => lease.begin_with("BEGIN IMMEDIATE").await,
+            true => TransactionGuard::begin(&mut lease, "BEGIN").await,
+            false => TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await,
         } {
             Ok(tx) => tx,
             Err(_) => return reject(Reject::internal(format!("{op} could not begin"))),
@@ -114,30 +113,35 @@ impl RemoteMemoryService for TransferService {
             }
             RECEIPT_GET => self.adapter.get_receipt(&mut tx, &principal, payload).await,
             _ => {
+                let _ = tx.rollback().await;
                 return spoke_reject(
                     SpokeRejectCode::CapabilityPortMissing,
                     format!("the mindcore transfer service does not serve {op}"),
                     None,
-                )
+                );
             }
         };
         let body = match staged {
             SpokeResult::Ok(MemoryStage::Ready(body)) => body,
             SpokeResult::Ok(MemoryStage::JournalPending { .. })
             | SpokeResult::Ok(MemoryStage::ReflectionPending(_)) => {
+                let _ = tx.rollback().await;
                 return reject(Reject::internal(format!(
                     "{op} staged an outcome the serving seam cannot finish"
-                )))
+                )));
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         let committed = tx.commit().await;
         match committed {
             Ok(()) => SpokeResult::Ok(body),
             Err(_) => {
-                // The transaction's terminal was not answered: the connection closes instead of
-                // being served to the next face with a state nothing proved.
-                lease.retire();
+                // The transaction's terminal was not answered: the guard quarantines the
+                // connection, so it closes instead of being served to the next face with a state
+                // nothing proved.
                 reject(commit_uncertain(op, &body))
             }
         }

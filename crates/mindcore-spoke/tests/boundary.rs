@@ -101,11 +101,12 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ),
         ("mindcore-runtime/src/scoped_read.rs", "delete write_receipt write_receipt_value"),
         ("mindcore-sqlite/src/cognition.rs", "write_carrier"),
-        // The owned connection's own transaction termini: the lease seam every migrated caller drives.
-        ("mindcore-sqlite/src/connection.rs", "commit_transaction"),
+        // The owned connection's own transaction termini: the lease seam, and the guard's two
+        // consuming terminals that every migrated caller drives.
+        ("mindcore-sqlite/src/connection.rs", "commit commit_transaction rollback"),
         ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),
         ("mindcore-sqlite/src/batch.rs", "admit_batch settle_item"),
-        (("mindcore-sqlite/src/entry.rs", "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row settle_intent settle_intent_row settle_intent_on")),
+        ("mindcore-sqlite/src/entry.rs", "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row settle_intent settle_intent_row settle_intent_on"),
         // The scoped put's one boundary, with the caller's guard inside its transaction: the ordinary
         // put is this method with a no-op guard.
         (

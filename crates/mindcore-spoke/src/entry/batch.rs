@@ -26,10 +26,9 @@ use spoke_operations::{
     jcs_sha256_hex, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::{KnowledgeEntry, Scope};
-use sqlx::Connection as _;
 
 use mindcore_sqlite::batch::{ItemKey, ItemState, JournalFamily};
-use mindcore_sqlite::{ConnectionHandle, TenantDb};
+use mindcore_sqlite::{ConnectionHandle, TenantDb, TransactionGuard};
 
 use crate::MindKnowledgePort;
 
@@ -1035,30 +1034,41 @@ async fn classify_fact(
         Ok(lease) => lease,
         Err(_) => return internal("mind storage is unavailable"),
     };
-    let mut transaction = match lease.begin().await {
+    let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
         Ok(transaction) => transaction,
         Err(_) => return internal("mind storage is unavailable"),
     };
-    let stored =
-        match mindcore_sqlite::batch::read_fact(&mut transaction, collection, entry_id).await {
-            SpokeResult::Ok(stored) => stored,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-    let ancestor = match &stored {
-        Some((revision, _)) if *revision != expected_version => {
-            match mindcore_sqlite::batch::read_fact_ancestor(
-                &mut transaction,
-                collection,
-                entry_id,
-                expected_version,
-            )
-            .await
-            {
-                SpokeResult::Ok(ancestor) => ancestor,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    let read = async {
+        let stored =
+            match mindcore_sqlite::batch::read_fact(&mut transaction, collection, entry_id).await {
+                SpokeResult::Ok(stored) => stored,
+                SpokeResult::Reject(reject) => return Err(reject),
+            };
+        let ancestor = match &stored {
+            Some((revision, _)) if *revision != expected_version => {
+                match mindcore_sqlite::batch::read_fact_ancestor(
+                    &mut transaction,
+                    collection,
+                    entry_id,
+                    expected_version,
+                )
+                .await
+                {
+                    SpokeResult::Ok(ancestor) => ancestor,
+                    SpokeResult::Reject(reject) => return Err(reject),
+                }
             }
+            _ => None,
+        };
+        Ok((stored, ancestor))
+    }
+    .await;
+    let (stored, ancestor) = match read {
+        Ok(read) => read,
+        Err(reject) => {
+            let _ = transaction.rollback().await;
+            return SpokeResult::Reject(reject);
         }
-        _ => None,
     };
     if let Err(error) = transaction.commit().await {
         return internal(format!("the Fact read could not commit: {error}"));
@@ -2790,6 +2800,8 @@ async fn settle_no_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use sqlx::Connection as _;
 
     /// The explicit runtime-free services a fixture composes: inline work, no thread.
     fn bare_services() -> &'static mindcore_spi::HostServices {
