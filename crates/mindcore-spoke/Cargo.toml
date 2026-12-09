@@ -24,7 +24,7 @@ async-trait.workspace = true
 # BLAKE3-128, the same digest the compiler uses: the cache identity and its fingerprint are
 # rendered at that width, so a key never changes spelling between layers.
 blake3 = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 # RFC 8785 canonical bytes, pinned to the version `spoke-operations` itself digests with: the
 # document digest writes those same bytes into SHA-256 instead of a `Value` per payload byte.
 serde_jcs = "0.4"
