@@ -86,8 +86,8 @@ thread_local! {
     /// Deepest nesting this thread reached, for the composition regression.
     #[cfg(test)]
     static DRIVER_MAX: Cell<usize> = const { Cell::new(0) };
-    /// Test-only park quantum; a value past a test's completion bound makes a quantum re-poll
-    /// impossible, so only the handed-out waker can re-poll.
+    /// Test-only park quantum; a value past a test's completion bound keeps the periodic re-poll
+    /// from finishing the run inside the checked window.
     #[cfg(test)]
     static QUANTUM_OVERRIDE: Cell<Option<Duration>> = const { Cell::new(None) };
     /// Test-only wake calls the driver had seen when it last polled the future.
@@ -133,7 +133,8 @@ pub(crate) fn max_driver_depth() -> usize {
 struct Parker {
     wake: AtomicBool,
     thread: std::thread::Thread,
-    /// Test-only count of wake calls, so a regression can attribute a re-poll to the waker.
+    /// Test-only count of wake calls, so a regression can require one to be observed before the
+    /// run completes.
     #[cfg(test)]
     wake_calls: AtomicU32,
 }
