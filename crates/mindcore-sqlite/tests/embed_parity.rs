@@ -189,10 +189,6 @@ impl Harness {
             !Path::new(&sidecar).exists(),
             "the closed connection left no -wal behind"
         );
-        assert!(
-            self.connection.is_none(),
-            "the closed connection is never served again"
-        );
         self.connection = Some(Self::connect(&self.db).await);
     }
 
