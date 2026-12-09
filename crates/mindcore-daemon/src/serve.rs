@@ -617,8 +617,10 @@ async fn activate_tenants(
 /// blocking pool runs finite Git and journal work off the awaiting worker.
 ///
 /// Neither seam owns a thread (the timer rides the time driver, the worker rides the existing pool),
-/// and both belong to one value the store, the document cache, the surface and the sweeper share,
-/// so one served call never mixes two owners.
+/// and all three belong to one value the store, the document cache, the surface and the sweeper
+/// share, so one served call never mixes two owners. Completion is the daemon's own runtime: a
+/// pooled fence returns its connection through it, so a refused publication's rollback must never
+/// be driven by the thread that awaits the call.
 fn host_services() -> HostServices {
     HostServices::new(Arc::new(TokioTimer), Arc::new(TokioWorker))
         .with_completion(Arc::new(mindcore_runtime::TokioCompletion::current()))
@@ -1715,6 +1717,63 @@ mod tests {
             },
             adoption: None,
         }
+    }
+
+    /// The daemon's composition installs its own runtime as the completion executor: a fence the
+    /// composition abandons returns the tenant's one connection, and a rollback it completes
+    /// reports its real result. Neither path is driven by the thread that awaits a served call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_daemon_composition_releases_a_refused_fences_connection() {
+        use std::time::Duration;
+
+        let fixture = Fixture::open().await;
+        let services = host_services();
+        assert!(
+            !services.completion_is_inline(),
+            "the daemon installs its runtime as the completion executor"
+        );
+        let authority = match fixture.tenants().for_tenant("acme").await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        let pool = authority.pool.clone();
+
+        // A submission the host never accepted: the fence is abandoned, never completed here.
+        let abandoned = mindcore_sqlite::Fence::new(
+            pool.begin_with("BEGIN IMMEDIATE")
+                .await
+                .expect("the publication fence"),
+            services.clone(),
+        );
+        abandoned.abandon();
+        // The abandoned transaction's rollback queues on the daemon's runtime, so the tenant's
+        // one connection comes back.
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&pool),
+        )
+        .await
+        .expect("the abandoned fence must not strand the connection")
+        .expect("the tenant's connection");
+        assert_eq!(answer, 1);
+
+        // An accepted publication that is refused completes its own rollback — and a rollback
+        // failure would be reported, not swallowed.
+        let mut refused = mindcore_sqlite::Fence::new(
+            pool.begin_with("BEGIN IMMEDIATE")
+                .await
+                .expect("the publication fence"),
+            services,
+        );
+        assert!(refused.complete(false).is_ok(), "the rollback completed");
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&pool),
+        )
+        .await
+        .expect("the completed rollback returns the connection")
+        .expect("the tenant's connection");
+        assert_eq!(answer, 1);
     }
 
     struct Fixture {
