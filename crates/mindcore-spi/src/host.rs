@@ -284,11 +284,17 @@ pub async fn off_caller<T: Send + 'static>(
     services: &HostServices,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, SpiError> {
-    let outcome = services
-        .blocking()
-        .call(Box::new(move || Box::new(job()) as Box<dyn Any + Send>))
-        .into_future()
-        .await;
+    // A host that cannot accept the job refuses loudly, as its contract says: the submission's
+    // panic becomes this seam's join failure instead of unwinding the awaiting caller.
+    let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        services
+            .blocking()
+            .call(Box::new(move || Box::new(job()) as Box<dyn Any + Send>))
+    }));
+    let outcome = match submission {
+        Ok(outcome) => outcome.into_future().await,
+        Err(_) => return Err(join_failed()),
+    };
     into_result(outcome)
 }
 
@@ -320,16 +326,21 @@ pub async fn off_caller_owned<T: Send + 'static>(
 ) -> Result<T, SpiError> {
     let cancelled = Cancelled(Arc::new(AtomicBool::new(false)));
     let marker = cancelled.clone();
-    let outcome = Marking {
-        future: services
-            .blocking()
-            .call(Box::new(move || {
-                Box::new(job(marker)) as Box<dyn Any + Send>
-            }))
-            .into_future(),
-        cancelled,
-    }
-    .await;
+    let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        services.blocking().call(Box::new(move || {
+            Box::new(job(marker)) as Box<dyn Any + Send>
+        }))
+    }));
+    let outcome = match submission {
+        Ok(outcome) => {
+            Marking {
+                future: outcome.into_future(),
+                cancelled,
+            }
+            .await
+        }
+        Err(_) => return Err(join_failed()),
+    };
     into_result(outcome)
 }
 
