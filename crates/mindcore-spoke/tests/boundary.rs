@@ -33,6 +33,13 @@ fn mask_literals(source: &str) -> String {
     let mut masked = bytes.to_vec();
     let mut index = 0;
     while index < bytes.len() {
+        // A raw identifier (`r#impl`) is code: keep it one token by hiding the `#` from the
+        // tokenizer, without moving any offset and without treating its keyword part as `impl`.
+        if is_raw_identifier(bytes, index) {
+            masked[index + 1] = b'_';
+            index += 2;
+            continue;
+        }
         let start = index;
         let literal = match bytes[index] {
             b'/' if bytes.get(index + 1) == Some(&b'/') => {
@@ -65,14 +72,8 @@ fn mask_literals(source: &str) -> String {
                 Some(skip_string(bytes, index + 1))
             }
             b'b' if bytes.get(index + 1) == Some(&b'\'') => skip_char(bytes, index + 1),
-            b'r' if matches!(bytes.get(index + 1), Some(b'"') | Some(b'#')) => {
-                Some(skip_raw(bytes, index, 1))
-            }
-            b'b' if bytes.get(index + 1) == Some(&b'r')
-                && matches!(bytes.get(index + 2), Some(b'"') | Some(b'#')) =>
-            {
-                Some(skip_raw(bytes, index, 2))
-            }
+            b'r' if raw_string_start(bytes, index, 1) => Some(skip_raw(bytes, index, 1)),
+            b'b' if raw_string_start(bytes, index, 2) => Some(skip_raw(bytes, index, 2)),
             b'\'' => skip_char(bytes, index),
             _ => None,
         };
@@ -85,6 +86,26 @@ fn mask_literals(source: &str) -> String {
         }
     }
     String::from_utf8(masked).expect("masking keeps the source's UTF-8")
+}
+
+/// Whether the `r#…` at `index` is a raw identifier (`r#impl`), not the prefix of a raw string,
+/// and not the head of a raw lifetime (`'r#a`), which is code and stays verbatim.
+fn is_raw_identifier(bytes: &[u8], index: usize) -> bool {
+    bytes.get(index) == Some(&b'r')
+        && bytes.get(index + 1) == Some(&b'#')
+        && bytes
+            .get(index + 2)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        && bytes.get(index.wrapping_sub(1)) != Some(&b'\'')
+}
+
+/// Whether a raw string starts at `index`, `prefix` bytes in: `r"`, `r#"…"#`, `br"`, `br#"…"#`.
+fn raw_string_start(bytes: &[u8], index: usize, prefix: usize) -> bool {
+    let mut cursor = index + prefix;
+    while bytes.get(cursor) == Some(&b'#') {
+        cursor += 1;
+    }
+    bytes.get(cursor) == Some(&b'"')
 }
 
 /// Blanks everything between `start` and `end` except newlines, so line structure is untouched.
@@ -608,6 +629,46 @@ fn a_literal_that_spells_an_impl_is_not_an_impl() {
         enclosing_type(&masked, stray),
         None,
         "no literal opens an impl block"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    for name in CRATES {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+    }
+    fs::write(
+        temp.path().join("mindcore-sqlite/src/connection.rs"),
+        source,
+    )
+    .unwrap();
+    assert_eq!(
+        unexpected_write_declarations(temp.path()),
+        ["mindcore-sqlite/src/connection.rs: commit"],
+        "the free terminal is reported"
+    );
+}
+
+/// A raw identifier whose keyword part is `impl` stays one token: it opens no block, and the free
+/// terminal after it is still reported. A raw lifetime keeps its `#`, since it is code too.
+#[test]
+fn a_raw_identifier_is_not_a_raw_string() {
+    let source = "fn shadow(r#impl: usize) -> usize {\n    r#impl\n}\n\npub async fn commit() -> Result<(), Error> { Ok(()) }\n";
+    let masked = mask_literals(source);
+    assert_eq!(
+        masked,
+        "fn shadow(r_impl: usize) -> usize {\n    r_impl\n}\n\npub async fn commit() -> Result<(), Error> { Ok(()) }\n",
+        "the identifier stays one token and no offset moves"
+    );
+    assert_eq!(masked.len(), source.len(), "masking keeps every offset");
+    assert!(
+        !identifiers(&masked).any(|token| token == "impl"),
+        "no keyword the identifier hides becomes a token"
+    );
+    let stray = masked.find("pub async fn commit").unwrap();
+    assert_eq!(enclosing_type(&masked, stray), None, "no block was opened");
+    assert_eq!(
+        mask_literals("fn f<'r#a>(x: &'r#a str) -> &'r#a str { \"lit\" }"),
+        "fn f<'r#a>(x: &'r#a str) -> &'r#a str {       }",
+        "a raw lifetime is code and stays verbatim"
     );
 
     let temp = tempfile::tempdir().unwrap();
