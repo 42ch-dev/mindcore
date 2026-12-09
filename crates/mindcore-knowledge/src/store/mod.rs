@@ -427,12 +427,14 @@ pub struct GitDocumentStore {
     /// prove a path compiled nothing, never a decision input. Per handle for the same reason as the
     /// tally above. A lock is affordable here because a blob read is one object read, not a hot path.
     blob_reads: Arc<std::sync::Mutex<std::collections::BTreeMap<(String, String), usize>>>,
-    /// The host's execution seams for this handle. The synchronous write primitives this store
-    /// exposes — [`GitDocumentStore::stage_attributed_sync`],
-    /// [`GitDocumentStore::publish_sync`] and [`GitDocumentStore::publish_batch_typed_sync`] — run
-    /// inline on the calling thread by design: they are the sync forms. The async composition that
-    /// owns the handle runs every Git job through this value's worker, their `*_sync` counterparts
-    /// included. A clone keeps the same value.
+    /// The execution seams this handle was composed with.
+    ///
+    /// The async [`DocumentStore`] methods this store implements — [`DocumentStore::stage`],
+    /// [`DocumentStore::publish`] and [`DocumentStore::publish_batch`] — run their body inline on
+    /// the calling thread today; this value does not offload them by itself. The async composition
+    /// that owns the handle runs the `*_sync` forms (`stage_attributed_sync`, `publish_sync`,
+    /// `publish_batch_typed_sync`) through these seams (`git_job`/`off_caller`), so its Git work
+    /// never runs on the awaiting caller's thread. A clone keeps the same value.
     services: mindcore_spi::HostServices,
 }
 
@@ -524,8 +526,11 @@ impl GitDocumentStore {
         &self.repo
     }
 
-    /// Compose the host's worker seam: the async composition that owns this handle submits every
-    /// synchronous Git job here, so none of it runs on the awaiting caller's thread.
+    /// Compose the execution seams this handle runs its Git jobs through.
+    ///
+    /// It installs the value; it does not change where the async [`DocumentStore`] methods run.
+    /// The async composition that owns the handle is what submits the `*_sync` forms through these
+    /// seams (`git_job`/`off_caller`), keeping its Git work off the awaiting caller's thread.
     #[must_use]
     pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
         self.services = services;
