@@ -6,15 +6,14 @@
 //! the gate's own. There is no sequential fallback and no per-document retry that could turn one
 //! gate decision into several.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
-use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Poll, Waker};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -2572,12 +2571,111 @@ enum RoleCall<'a> {
 /// One completed role call: its chunk ordinal, the claims a reviewer decided, and the reply.
 type RoleReply = (u32, Vec<ValidatedClaim>, Result<Value, SpiError>);
 
+/// One completed role call as its thread hands it back: `Err(())` is a panic the seam mapped to
+/// the phase's join failure.
+type RoleOutcome = Result<RoleReply, ()>;
+
+/// The answers one phase has not taken yet, with the phase's waiter parked on them.
+#[derive(Default)]
+struct RoleReplies {
+    state: Mutex<RoleReplyState>,
+}
+
+#[derive(Default)]
+struct RoleReplyState {
+    done: VecDeque<RoleOutcome>,
+    waiters: Vec<Waker>,
+}
+
+impl RoleReplies {
+    /// Hand one answer back and wake the phase waiting for it.
+    fn push(&self, outcome: RoleOutcome) {
+        let wakers = {
+            let mut state = self.state.lock().expect("the role replies");
+            state.done.push_back(outcome);
+            std::mem::take(&mut state.waiters)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// The next answer, in completion order.
+    async fn pop(&self) -> Option<RoleOutcome> {
+        poll_fn(|cx| {
+            let mut state = self.state.lock().expect("the role replies");
+            if let Some(outcome) = state.done.pop_front() {
+                return Poll::Ready(Some(outcome));
+            }
+            if !state
+                .waiters
+                .iter()
+                .any(|waker| waker.will_wake(cx.waker()))
+            {
+                state.waiters.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// The mark a phase's in-flight calls observe when the phase is dropped.
+#[derive(Default)]
+struct RoleCancellation {
+    state: Mutex<RoleCancelState>,
+}
+
+#[derive(Default)]
+struct RoleCancelState {
+    cancelled: bool,
+    wakers: Vec<Waker>,
+}
+
+impl RoleCancellation {
+    /// Raise the mark and wake every call parked on its own provider.
+    fn cancel(&self) {
+        let wakers = {
+            let mut state = self.state.lock().expect("the role cancellation");
+            state.cancelled = true;
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.state.lock().expect("the role cancellation").cancelled
+    }
+
+    fn register(&self, waker: &Waker) {
+        let mut state = self.state.lock().expect("the role cancellation");
+        if state.cancelled {
+            return;
+        }
+        if !state
+            .wakers
+            .iter()
+            .any(|registered| registered.will_wake(waker))
+        {
+            state.wakers.push(waker.clone());
+        }
+    }
+}
+
 /// The role calls of one phase, keeping at most `bound` of them in flight.
 ///
 /// A payload exists only while its call is in flight and a reply is handed to the caller as soon as
 /// it joins, so the caller checkpoints it before the phase ends; a slow later call never withholds
 /// an earlier completed one, and neither the payloads nor the finished replies outgrow the bounded
 /// working set.
+///
+/// Each call runs on its own plain thread, so a phase parked on a checkpoint or journal write never
+/// stops the other calls already in flight. No runtime is created or looked up: the thread polls
+/// the provider future, and a panic is caught at that boundary and answered as the phase's join
+/// failure. Dropping the phase raises its cancellation mark, and each call drops its future at its
+/// next poll instead of handing back a reply nobody reads.
 struct RoleCalls<'a> {
     bound: usize,
     role: Role,
@@ -2586,7 +2684,15 @@ struct RoleCalls<'a> {
     documents: &'a BTreeMap<&'a str, Arc<String>>,
     pending: std::vec::IntoIter<RoleCall<'a>>,
     reasoner: Arc<dyn Reasoner>,
-    set: FuturesUnordered<Pin<Box<dyn Future<Output = RoleReply> + Send>>>,
+    replies: Arc<RoleReplies>,
+    cancellation: Arc<RoleCancellation>,
+    in_flight: usize,
+}
+
+impl Drop for RoleCalls<'_> {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
 }
 
 impl<'a> RoleCalls<'a> {
@@ -2607,13 +2713,15 @@ impl<'a> RoleCalls<'a> {
             documents,
             pending: pending.into_iter(),
             reasoner,
-            set: FuturesUnordered::new(),
+            replies: Arc::new(RoleReplies::default()),
+            cancellation: Arc::new(RoleCancellation::default()),
+            in_flight: 0,
         }
     }
 
     /// The next completed reply, after filling the free slots of the bounded set.
     async fn next(&mut self) -> Option<SpokeResult<RoleReply>> {
-        while self.set.len() < self.bound {
+        while self.in_flight < self.bound {
             let Some(call) = self.pending.next() else {
                 break;
             };
@@ -2640,16 +2748,50 @@ impl<'a> RoleCalls<'a> {
             let ordinal = chunk.ordinal;
             let role = self.role;
             let reasoner = Arc::clone(&self.reasoner);
-            self.set.push(Box::pin(async move {
-                let request = match role {
-                    Role::Extractor => methodology::extract_request(&payload),
-                    Role::Reviewer => methodology::review_request(&payload),
-                };
-                let reply = reasoner.reason_structured(request).await;
-                (ordinal, claims, reply)
-            }));
+            let replies = Arc::clone(&self.replies);
+            let cancellation = Arc::clone(&self.cancellation);
+            self.in_flight += 1;
+            // One thread per in-flight call: the phase's checkpoint and journal awaits never park
+            // the provider calls already running, and the panic boundary is this thread's own.
+            std::thread::spawn(move || {
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let work = async move {
+                        let request = match role {
+                            Role::Extractor => methodology::extract_request(&payload),
+                            Role::Reviewer => methodology::review_request(&payload),
+                        };
+                        let reply = reasoner.reason_structured(request).await;
+                        (ordinal, claims, reply)
+                    };
+                    let mut work = Box::pin(work);
+                    futures_executor::block_on(poll_fn(|cx| {
+                        if let Poll::Ready(reply) = work.as_mut().poll(cx) {
+                            return Poll::Ready(Some(reply));
+                        }
+                        if cancellation.cancelled() {
+                            return Poll::Ready(None);
+                        }
+                        cancellation.register(cx.waker());
+                        Poll::Pending
+                    }))
+                }));
+                match answer {
+                    Ok(Some(reply)) => replies.push(Ok(reply)),
+                    // A cancelled phase reads nothing back, so the dropped future is the cleanup.
+                    Ok(None) => {}
+                    Err(_) => replies.push(Err(())),
+                }
+            });
         }
-        self.set.next().await.map(SpokeResult::Ok)
+        if self.in_flight == 0 {
+            return None;
+        }
+        let outcome = self.replies.pop().await?;
+        self.in_flight -= 1;
+        Some(match outcome {
+            Ok(reply) => SpokeResult::Ok(reply),
+            Err(()) => internal("a role call failed to join: the role call panicked"),
+        })
     }
 }
 

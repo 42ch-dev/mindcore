@@ -182,7 +182,14 @@ struct InFlight {
 /// completion observes it without waiting for a notification that already happened.
 #[derive(Default)]
 struct Finished {
-    state: StdMutex<(bool, Vec<Waker>)>,
+    state: StdMutex<FinishedState>,
+}
+
+#[derive(Default)]
+struct FinishedState {
+    done: bool,
+    next_waiter: u64,
+    waiters: Vec<(u64, Waker)>,
 }
 
 impl Finished {
@@ -190,10 +197,10 @@ impl Finished {
     fn complete(&self) {
         let wakers = {
             let mut state = self.state.lock().expect("the in-flight completion");
-            state.0 = true;
-            std::mem::take(&mut state.1)
+            state.done = true;
+            std::mem::take(&mut state.waiters)
         };
-        for waker in wakers {
+        for (_, waker) in wakers {
             waker.wake();
         }
     }
@@ -201,22 +208,72 @@ impl Finished {
     /// Whether the owner already finished.
     #[cfg(test)]
     fn completed(&self) -> bool {
-        self.state.lock().expect("the in-flight completion").0
+        self.state.lock().expect("the in-flight completion").done
+    }
+
+    /// How many waiters are parked on this switch, for the cancellation regression.
+    #[cfg(test)]
+    fn waiters(&self) -> usize {
+        self.state
+            .lock()
+            .expect("the in-flight completion")
+            .waiters
+            .len()
     }
 
     /// Wait for the completion, including when it happened before this call.
     async fn wait(&self) {
+        // The registration belongs to this wait future: a waiter cancelled before the owner ends
+        // removes its waker on drop, so repeated cancellations cannot grow the parked list.
+        let mut registration = Waiter {
+            finished: self,
+            id: None,
+        };
         poll_fn(|cx| {
             let mut state = self.state.lock().expect("the in-flight completion");
-            if state.0 {
+            if state.done {
                 return Poll::Ready(());
             }
-            if !state.1.iter().any(|waker| waker.will_wake(cx.waker())) {
-                state.1.push(cx.waker().clone());
+            match registration.id {
+                Some(id) => {
+                    if let Some((_, waker)) = state.waiters.iter_mut().find(|(slot, _)| *slot == id)
+                    {
+                        *waker = cx.waker().clone();
+                    } else {
+                        // The completion drained every registration: the owner already ended.
+                        return Poll::Ready(());
+                    }
+                }
+                None => {
+                    let id = state.next_waiter;
+                    state.next_waiter += 1;
+                    state.waiters.push((id, cx.waker().clone()));
+                    registration.id = Some(id);
+                }
             }
             Poll::Pending
         })
         .await
+    }
+}
+
+/// One waiter's registration on a [`Finished`] switch, removed when the wait future is dropped.
+struct Waiter<'a> {
+    finished: &'a Finished,
+    id: Option<u64>,
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.id else {
+            return;
+        };
+        let mut state = self
+            .finished
+            .state
+            .lock()
+            .expect("the in-flight completion");
+        state.waiters.retain(|(slot, _)| *slot != id);
     }
 }
 
@@ -923,6 +980,39 @@ mod tests {
             "a late waiter must see the completed owner"
         );
         assert!(matches!(in_flight.answer(), Some(Terminal::Success(_))));
+    }
+
+    /// Q02: a waiter cancelled before the owner ends removes its registration, so repeated
+    /// cancellation cannot grow the parked list.
+    #[tokio::test]
+    async fn a_cancelled_waiter_removes_its_registration() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = TenantRepos::new(Arc::clone(&authorities));
+        let (in_flight, owner) = repos.claim_open("acme");
+        let owner = owner.expect("the owner");
+
+        for _ in 0..3 {
+            let wait = in_flight.finished.wait();
+            let cancelled = tokio::time::timeout(std::time::Duration::from_millis(5), wait).await;
+            assert!(cancelled.is_err(), "the owner had not finished yet");
+        }
+        assert_eq!(
+            in_flight.finished.waiters(),
+            0,
+            "a cancelled waiter left its registration behind"
+        );
+
+        drop(owner);
+        assert!(
+            in_flight.finished.completed(),
+            "the owner ended after the cancellations"
+        );
     }
 
     /// Q01-AC36: ordinary initialization/claim errors and worker join refusals are recorded as a
