@@ -125,6 +125,11 @@ pub use mindcore_spi::{
     AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DeliberateOutcome, DomainLens,
     Embedder, EmbeddingIdentity, Evidence, LensOutput, ProposalDraft, Recommendation,
 };
+// The execution seams a host composes once: it names its own timer and worker, and no
+// `mindcore-spi` dependency enters its graph for that.
+pub use mindcore_spi::{
+    Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+};
 // The record vocabulary a context pack and a validated proposal expose: a consumer reads a
 // pack's records and a cognition proposal without naming `spoke-schemas`.
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -235,6 +240,16 @@ impl MindcoreServe {
         Arc::new(SpiMindWorkflows::new(binding))
     }
 
+    /// Compose the host's timer and worker seams for this surface.
+    ///
+    /// The store hands them to every handle it opens, and the surface's tool
+    /// providers borrow the same value into each call's caps, so one served call
+    /// never mixes two hosts' execution ownership.
+    pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
+        self.store = self.store.with_host_services(services);
+        self
+    }
+
     #[cfg(test)]
     pub(crate) async fn frame_composition_for_authenticated_principal(
         &self,
@@ -284,6 +299,9 @@ impl MindcoreServe {
     /// Asynchronous because the adoption source is checked against the registry: the source must
     /// not collide with any Mind that exists at assembly.
     pub async fn surface(&self, faces: ServeFaces) -> SpokeResult<MindcoreSurface> {
+        // One surface runs on one execution ownership: the value the store was
+        // composed with, so a workflow call and its nested provider calls cannot
+        // disagree about where a deadline or a blocking job runs.
         if faces.history && !faces.knowledge {
             return SpokeResult::Reject(SpokeReject {
                 code: SpokeRejectCode::InvalidInput,
@@ -305,6 +323,7 @@ impl MindcoreServe {
             engine,
             Arc::clone(&principals),
             faces.providers,
+            self.store.services().clone(),
             self.store.pool(),
         )
         .registrations();

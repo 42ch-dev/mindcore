@@ -372,7 +372,13 @@ async fn tools(fake: Arc<Fake>) -> WorkflowTools {
 }
 
 async fn tools_over(fake: Arc<Fake>, pool: SqlitePool) -> WorkflowTools {
-    WorkflowTools::new(fake, admission(), MindProviders::default(), pool)
+    WorkflowTools::new(
+        fake,
+        admission(),
+        MindProviders::default(),
+        mindcore_spi::HostServices::single_threaded(),
+        pool,
+    )
 }
 
 fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
@@ -1164,6 +1170,25 @@ async fn workflow_failures_map_to_stable_reject_kinds() {
     );
     assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
     assert_eq!(reject.message, "max_tokens is unsupported");
+}
+
+/// A blocking job the host worker could not finish answers the fixed retryable internal refusal:
+/// the panic payload stays host-side and the projection the wire reads is unchanged.
+#[tokio::test]
+async fn a_blocking_join_failure_maps_to_the_retryable_internal_refusal() {
+    let services = mindcore_spi::HostServices::single_threaded();
+    let error = mindcore_spi::off_caller::<()>(&services, || panic!("the job panicked"))
+        .await
+        .expect_err("a panicking job answers a join failure");
+    let reject = workflow_reject(error);
+    assert_eq!(reject.code, SpokeRejectCode::InternalError);
+    assert_eq!(
+        reject.message, "the host blocking service failed to finish a job",
+        "the refusal is the seam's fixed message, never the payload"
+    );
+    let details = reject.details.expect("the refusal carries typed details");
+    assert_eq!(details.get("kind"), Some(&json!("blocking_join_failed")));
+    assert_eq!(details.get("retry_class"), Some(&json!("retryable")));
 }
 
 /// The receipt output admits both the omitted-digest and supplied-digest answers: an omitted digest

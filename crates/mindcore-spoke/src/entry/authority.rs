@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_spi::{off_caller, HostServices, SpiError};
 use mindcore_sqlite::{directory_leaf, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use tokio::sync::Mutex;
@@ -77,6 +78,9 @@ pub const REPOSITORY: &str = "knowledge.git";
 pub struct TenantRepos {
     authorities: Arc<TenantAuthorities>,
     opened: Mutex<BTreeMap<String, Arc<GitDocumentStore>>>,
+    /// The execution seams a tenant's open and recovery run under. The cache fills it from the
+    /// host's value, and the sweeper and every split write read the same one back.
+    services: HostServices,
 }
 
 impl TenantRepos {
@@ -84,7 +88,20 @@ impl TenantRepos {
         Self {
             authorities,
             opened: Mutex::new(BTreeMap::new()),
+            services: HostServices::single_threaded(),
         }
+    }
+
+    /// Install the host's execution seams: every store this cache opens runs its recovery there.
+    #[must_use]
+    pub fn with_host_services(mut self, services: HostServices) -> Self {
+        self.services = services;
+        self
+    }
+
+    /// The execution seams this cache composes.
+    pub fn services(&self) -> &HostServices {
+        &self.services
     }
 
     /// The authority set this cache opens tenants under.
@@ -128,11 +145,20 @@ impl TenantRepos {
         // open would refuse a later tenant whose leaf received the freed inode.
         #[cfg(test)]
         note_claim_at_init(&self.authorities, &path);
-        let store = match GitDocumentStore::init(&path) {
-            Ok(store) => {
+        // Init runs recovery, which is filesystem and object work: the host's worker owns it, so a
+        // served write's first labelled call does not block the worker that awaits this open.
+        let initialized = off_caller(&self.services, move || GitDocumentStore::init(&path)).await;
+        let store = match initialized {
+            Ok(Ok(store)) => {
                 claim.commit();
                 Arc::new(store)
             }
+            Ok(Err(error)) => {
+                let reason =
+                    format!("the document store for tenant {tenant} could not be opened: {error}");
+                return spoke_reject(SpokeRejectCode::InternalError, reason, None);
+            }
+            Err(SpiError::Settlement(reject)) => return SpokeResult::Reject(reject),
             Err(error) => {
                 let reason =
                     format!("the document store for tenant {tenant} could not be opened: {error}");
@@ -192,6 +218,50 @@ mod tests {
             probe::observed(&acme.repo_path),
             Some(true),
             "the fresh repository is claimed before `init` runs"
+        );
+    }
+
+    /// Q01-AC2: opening a tenant's repository runs its recovery, so the cache hands that job to the
+    /// host's worker. The answer is the same warmed store, and the awaiting task keeps its thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tenant_open_runs_on_the_host_worker() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let repos = TenantRepos::new(Arc::clone(&authorities)).with_host_services(services.clone());
+        let awaiting = std::thread::current().id();
+
+        match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => {
+                let warm = match repos.for_tenant("acme").await {
+                    SpokeResult::Ok(warm) => warm,
+                    SpokeResult::Reject(reject) => panic!("the warmed handle: {reject:?}"),
+                };
+                assert!(
+                    Arc::ptr_eq(&store, &warm),
+                    "the answer is the cache's one warmed store, not a second open"
+                );
+            }
+            SpokeResult::Reject(reject) => panic!("fresh tenant: {reject:?}"),
+        }
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        assert!(
+            acme.repo_path.join("HEAD").is_file(),
+            "the worker's open initialized the repository"
+        );
+        let ran = ran_on.lock().expect("worker record");
+        assert!(!ran.is_empty(), "the open ran on the host's worker");
+        assert!(
+            ran.iter().all(|id| *id != awaiting),
+            "every blocking job ran off the awaiting task: {ran:?}"
         );
     }
 

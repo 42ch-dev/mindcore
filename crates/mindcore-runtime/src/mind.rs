@@ -29,8 +29,8 @@ use mindcore_base::knowledge::{
 };
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
-    AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, MindWorkflows,
-    SpiError, SpiMindWorkflows,
+    AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, HostServices,
+    MindWorkflows, SpiError, SpiMindWorkflows,
 };
 use mindcore_spoke::carrier::ViewLayer;
 use mindcore_spoke::{
@@ -87,6 +87,9 @@ pub struct Mind {
     adapter: MemoryAdapter,
     publisher: Option<Arc<JournalPublisher>>,
     providers: crate::MindProviders,
+    /// The store's timer and worker seams, or the value `with_host_services` installed. The sole
+    /// execution ownership this handle's calls and tools run on.
+    services: HostServices,
     frame: Option<Arc<FrameComposition>>,
     /// The session's scoped knowledge entry, handed in by the host. `None` on a handle composed
     /// without one, which answers the same fixed refusal as an unauthenticated `Mind`.
@@ -239,6 +242,7 @@ impl Mind {
                 publisher: None,
                 frame: None,
                 providers: crate::MindProviders::default(),
+                services: store.services().clone(),
                 scoped: None,
                 port: None,
                 ingest: None,
@@ -347,9 +351,20 @@ impl Mind {
     /// The providers `deliberate` reasons with: the host's own embedder, reasoner,
     /// settlement policy and lens. The handle never invents them; `deliberate`
     /// without a reasoner is refused with the workflow's own unavailability.
+    ///
+    /// Providers carry no execution seams: the handle keeps the ones its store
+    /// carried at [`Mind::open`] or [`Mind::with_host_services`] installed, so
+    /// attaching providers never changes the composition the host chose.
     #[must_use]
     pub fn with_providers(mut self, providers: crate::MindProviders) -> Self {
         self.providers = providers;
+        self
+    }
+
+    /// Compose the host's timer and worker seams for this handle: the same value
+    /// every workflow call, its nested provider calls and its tools run on.
+    pub fn with_host_services(mut self, services: HostServices) -> Self {
+        self.services = services;
         self
     }
 
@@ -647,7 +662,7 @@ impl Mind {
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
         let workflows = SpiMindWorkflows::new(self.workflow_binding());
-        let caps = self.providers.capabilities();
+        let caps = self.providers.capabilities(&self.services);
         match MindWorkflows::recall_context(
             &workflows,
             &principal(&self.caller),
@@ -680,7 +695,7 @@ impl Mind {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let workflows = SpiMindWorkflows::new(self.workflow_binding());
-        let caps = self.providers.capabilities();
+        let caps = self.providers.capabilities(&self.services);
         match workflows
             .absorb_with_body(
                 &principal(&self.caller),
@@ -1959,13 +1974,17 @@ impl Mind {
         let publish_targets = intent.targets.clone();
         let publish = {
             let publisher = Arc::clone(publisher);
-            tokio::task::spawn_blocking(move || {
+            let services = self.services.clone();
+            mindcore_spi::off_caller(&services, move || {
                 let result = publisher(&publish_targets);
                 (result, transaction)
             })
+            .await
         };
-        let (published, back) = match publish.await {
+        let (published, back) = match publish {
             Ok(pair) => pair,
+            // The job did not finish, so the transaction it owned is gone with it: the same answer
+            // a failed blocking task had, now carrying the host seam's typed refusal.
             Err(error) => {
                 return recovery_fault(format!("the publication task failed to join: {error}"));
             }
@@ -2339,7 +2358,7 @@ impl Mind {
             evidence: deliberation.evidence,
             timeout: deliberation.timeout,
         };
-        let caps = self.providers.capabilities();
+        let caps = self.providers.capabilities(&self.services);
         let outcome = MindWorkflows::deliberate(
             &workflows,
             &principal(&self.caller),

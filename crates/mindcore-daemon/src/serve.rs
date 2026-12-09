@@ -14,15 +14,20 @@
 //! `into_parts` hands the listener over, so a start that fails before that point takes the name
 //! with it.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mindcore_base::knowledge::KnowledgeScope;
-use mindcore_runtime::{journal_dir, AdoptionRoute, MindcoreServe, MindcoreSurface, ServeFaces};
+use mindcore_runtime::{
+    journal_dir, AdoptionRoute, Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer,
+    HostServices, MindcoreServe, MindcoreSurface, ServeFaces, Timer,
+};
 use mindcore_spoke::entry::activation;
 use mindcore_spoke::entry::sweep::{SweepReport, Sweeper};
 use mindcore_spoke::entry::TenantRepos;
@@ -284,9 +289,13 @@ pub async fn run(
     lock: StoreLock,
 ) -> Result<(), DaemonError> {
     let database = host_database(&store_path);
-    let store = MindStore::open(&database).await.map_err(|error| {
-        DaemonError::Store(format!("{}: {}", database.display(), store_reason(&error)))
-    })?;
+    let services = host_services();
+    let store = MindStore::open(&database)
+        .await
+        .map_err(|error| {
+            DaemonError::Store(format!("{}: {}", database.display(), store_reason(&error)))
+        })?
+        .with_host_services(services.clone());
     let pool = store.pool();
     let tenants = match TenantAuthorities::open(store_path.clone()).await {
         SpokeResult::Ok(tenants) => Arc::new(tenants),
@@ -303,7 +312,8 @@ pub async fn run(
     // before the socket is bound (`tenant-authority.md` §1.7, §6). After it, no labelled write
     // meets an unactivated tenant, and no first request pays for a tenant's first open; a broken
     // repository is a start failure rather than a fault discovered under a bound socket.
-    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    let repos =
+        Arc::new(TenantRepos::new(Arc::clone(&tenants)).with_host_services(services.clone()));
     if let Err(error) = activate_tenants(&tenants, &repos, &config, &store_path).await {
         pool.close().await;
         return Err(error);
@@ -319,6 +329,7 @@ pub async fn run(
         false,
         journal_dir(config.journal.dir.clone()),
     )
+    .with_host_services(services)
     .surface(faces(&config))
     .await
     {
@@ -602,6 +613,48 @@ async fn activate_tenants(
     Ok(seeded)
 }
 
+/// The daemon's execution seams: the runtime's own timer driver ends provider deadlines, and its
+/// blocking pool runs finite Git and journal work off the awaiting worker.
+///
+/// Neither seam owns a thread (the timer rides the time driver, the worker rides the existing pool),
+/// and both belong to one value the store, the document cache, the surface and the sweeper share,
+/// so one served call never mixes two owners.
+fn host_services() -> HostServices {
+    HostServices::new(Arc::new(TokioTimer), Arc::new(TokioWorker))
+}
+
+/// A waking timer: the runtime's time driver completes the future, so a parked task is repolled
+/// when the deadline passes.
+struct TokioTimer;
+
+impl Timer for TokioTimer {
+    fn sleep(&self, duration: Duration) -> DeadlineTimer {
+        DeadlineTimer::new(Box::pin(tokio::time::sleep(duration)))
+    }
+}
+
+/// The runtime's blocking pool as the worker seam: the job runs off the awaiting thread, and a
+/// panicking job comes back as its join payload.
+struct TokioWorker;
+
+impl Blocking for TokioWorker {
+    fn call(
+        &self,
+        job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+    ) -> BlockingOutcome<Box<dyn Any + Send>> {
+        let joined = tokio::task::spawn_blocking(job);
+        BlockingOutcome::new(Box::pin(async move {
+            match joined.await {
+                Ok(value) => Ok(value),
+                Err(error) if error.is_panic() => Err(BlockingJoin::new(error.into_panic())),
+                // A cancelled worker has no payload; the seam answers the same join failure, and
+                // the wrapper maps it without ever reading what it carries.
+                Err(_) => Err(BlockingJoin::new(Box::new(()))),
+            }
+        }))
+    }
+}
+
 /// Starts the sweeper task and answers its stop signal beside its handle.
 ///
 /// The caller holds both: it signals on the way out and awaits the handle before the pools close, so
@@ -660,22 +713,31 @@ async fn sweep_until_stopped(
         if *stopping.borrow() {
             break;
         }
-        // The store's settlement path is blocking, so one pass owns a blocking thread and the task
-        // awaits it: two passes never overlap (§5.4). A stop that lands during a pass is honoured
-        // after it — a pass in flight is awaited, not abandoned, and the pass itself observes the
-        // watch between rows and tenants, so a backlog of unreleasable intents cannot hold this
-        // join open past the signal (QC3-P2-3).
-        let passing = Arc::clone(&sweeper);
-        let stop_probe = stopping.clone();
+        // One pass at a time (§5.4): the task awaits the pass, so two passes never overlap. The
+        // pass runs in a task of its own, so a panic is a join failure logged here instead of the
+        // sweeper's death; the pass itself hands its blocking settlement to the host's worker, so
+        // neither task parks an executor thread for filesystem work. A stop that lands during a
+        // pass is honoured after it — a pass in flight is awaited, not abandoned, and the pass
+        // observes the watch between rows and tenants, so a backlog of unreleasable intents cannot
+        // hold this join open past the signal (QC3-P2-3).
         #[cfg(test)]
         let (park_root, park_watch) = (root.clone(), stopping.clone());
-        match tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        park_before_pass(&park_root, &park_watch).await;
+        let pass = {
+            let sweeper = Arc::clone(&sweeper);
+            let stop_probe = stopping.clone();
             #[cfg(test)]
-            park_before_pass(&park_root, &park_watch);
-            passing.run_once_until(&|| *stop_probe.borrow())
-        })
-        .await
-        {
+            let panic_root = root.clone();
+            tokio::spawn(async move {
+                #[cfg(test)]
+                if take_pass_panic(&panic_root) {
+                    panic!("the armed sweeper pass");
+                }
+                sweeper.run_once_until(&|| *stop_probe.borrow()).await
+            })
+        };
+        match pass.await {
             Ok(Ok(report)) => {
                 #[cfg(test)]
                 trace::record(&root, "sweeper-tick");
@@ -685,7 +747,11 @@ async fn sweep_until_stopped(
                 "mindcore sweeper: the pass refused: {}: {}",
                 reject.code, reject.message
             ),
-            Err(error) => eprintln!("mindcore sweeper: the pass task failed: {error}"),
+            Err(error) => {
+                #[cfg(test)]
+                trace::record(&root, "sweeper-fault");
+                eprintln!("mindcore sweeper: the pass task failed: {error}");
+            }
         }
     }
     // The worker's own last act, so the join this start performs is observable from inside the
@@ -694,7 +760,7 @@ async fn sweep_until_stopped(
     trace::record(&root, "sweeper-exit");
 }
 
-/// The in-flight seam: parks the pass that runs on a blocking thread until a test releases it.
+/// The in-flight seam: parks the pass until a test releases it.
 ///
 /// A stop that lands during a pass must be honoured after it, and that window is otherwise
 /// unreachable from this crate — the pass is fast and the store's own park is internal to
@@ -706,13 +772,13 @@ async fn sweep_until_stopped(
 /// actually written the stop before releasing it — the supervisor writes it, and releasing earlier
 /// would let the pass finish before the stop was recorded.
 #[cfg(test)]
-fn park_before_pass(root: &Path, stopping: &tokio::sync::watch::Receiver<bool>) {
+async fn park_before_pass(root: &Path, stopping: &tokio::sync::watch::Receiver<bool>) {
     let Some(mut seam) = take_pass_park(root) else {
         return;
     };
     *seam.watch.lock().expect("pass watch slot") = Some(stopping.clone());
     let _ = seam.started.send(());
-    let _ = seam.release.blocking_recv();
+    let _ = seam.release.recv().await;
 }
 
 #[cfg(test)]
@@ -740,6 +806,34 @@ fn take_pass_park(root: &Path) -> Option<PassPark> {
         .iter()
         .position(|(path, _)| pass_park_key(path) == key)?;
     Some(armed.remove(index).1)
+}
+
+/// The armed panicking pass: a test makes one root's next pass panic, so the per-tick fault
+/// boundary is reachable. Keyed like [`PASS_PARK`], so a parallel test's sweeper takes none.
+#[cfg(test)]
+static PASS_PANIC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Arms the next pass of `root` to panic.
+#[cfg(test)]
+fn arm_pass_panic(root: &Path) {
+    PASS_PANIC
+        .lock()
+        .expect("pass panic lock")
+        .push(root.to_path_buf());
+}
+
+/// Takes the arm registered for `root`, leaving every other root's arm in place.
+#[cfg(test)]
+fn take_pass_panic(root: &Path) -> bool {
+    let key = pass_park_key(root);
+    let mut armed = PASS_PANIC.lock().expect("pass panic lock");
+    match armed.iter().position(|path| pass_park_key(path) == key) {
+        Some(index) => {
+            armed.remove(index);
+            true
+        }
+        None => false,
+    }
 }
 
 /// What a test holds to drive one root's parked pass.
@@ -1582,6 +1676,7 @@ static CWD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 mod tests {
     use mindcore_base::boundary::CallerId;
     use mindcore_runtime::minds::{self, CreateMind};
+    use mindcore_runtime::{Mind, MindProviders};
     use tempfile::TempDir;
 
     use super::*;
@@ -3303,8 +3398,8 @@ mod tests {
     ///
     /// Single-threaded on purpose: the stop write, the join record and the pool close are all on one
     /// task's poll sequence, so removing the join cannot be hidden by a worker thread that resumed
-    /// the test in the window between them. The sweeper's own pass still runs on `spawn_blocking`'s
-    /// pool, which is thread-independent.
+    /// the test in the window between them. The sweeper's own pass hands its settlement to the
+    /// worker seam, which is thread-independent.
     #[tokio::test(flavor = "current_thread")]
     async fn a_start_activates_every_tenant_before_it_binds_and_sweeps_inside_the_pools() {
         let dir = TempDir::new().expect("temporary directory");
@@ -3476,10 +3571,7 @@ mod tests {
             SWEEP_TTL,
             SWEEP_PASS_BUDGET,
         );
-        let report = tokio::task::spawn_blocking(move || sweeper.run_once())
-            .await
-            .expect("the sweep task")
-            .expect("the pass");
+        let report = sweeper.run_once().await.expect("the pass");
         assert_eq!(
             report.released,
             vec!["req-swept".to_string()],
@@ -3586,6 +3678,44 @@ mod tests {
         assert!(
             steps.last() == Some(&"sweeper-exit"),
             "the task exited last: {steps:?}"
+        );
+    }
+
+    /// A panicking pass is a fault of that tick, not of the sweeper: the boundary logs it and the
+    /// loop continues, so the stop still ends the task normally and the supervisor's join succeeds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panicking_pass_does_not_kill_the_sweeper() {
+        let dir = TempDir::new().expect("temporary directory");
+        let config = config(dir.path());
+        let store_path = config.store_path.clone();
+        let tenants = Arc::new(expect_ok(
+            TenantAuthorities::open(store_path.clone()).await,
+            "the authority root",
+        ));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let sweeper = Arc::new(Sweeper::new(
+            Arc::clone(&tenants),
+            Arc::clone(&repos),
+            SWEEP_TTL,
+            SWEEP_PASS_BUDGET,
+        ));
+        arm_pass_panic(&store_path);
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(sweep_until_stopped(
+            Arc::clone(&sweeper),
+            store_path.clone(),
+            stopping,
+        ));
+        wait_for_step(&store_path, "sweeper-fault").await;
+        stop.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("the sweeper exits instead of dying with the pass")
+            .expect("the sweeper task survives the panicking pass");
+        assert!(
+            trace::steps(&store_path).last() == Some(&"sweeper-exit"),
+            "the loop continued to its normal exit: {:?}",
+            trace::steps(&store_path)
         );
     }
 
@@ -3703,5 +3833,135 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    /// A reasoner that never answers: only the composed timer can end the call.
+    struct HungReasoner;
+
+    #[async_trait::async_trait]
+    impl mindcore_runtime::Reasoner for HungReasoner {
+        async fn reason_structured(
+            &self,
+            _request: mindcore_runtime::StructuredReasonRequest<'_>,
+        ) -> Result<serde_json::Value, mindcore_runtime::SpiError> {
+            std::future::pending().await
+        }
+    }
+
+    struct AutoPolicy;
+
+    #[async_trait::async_trait]
+    impl mindcore_runtime::PolicyHook for AutoPolicy {
+        async fn evaluate_settlement(
+            &self,
+            _draft: mindcore_runtime::SettlementDraft<'_>,
+        ) -> Result<mindcore_runtime::PolicyDecision, mindcore_runtime::SpiError> {
+            Ok(mindcore_runtime::PolicyDecision::AutoSettle)
+        }
+    }
+
+    /// Q01-AC7: the daemon's own composition is a waking timer and a real worker. A hung provider
+    /// ends at the call's deadline with the unchanged typed refusal — a timer that never wakes
+    /// would leave the call pending until this test's own timeout — and a blocking job runs off
+    /// the awaiting task's thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_daemon_composition_wakes_deadlines_and_runs_blocking_work_off_thread() {
+        let dir = TempDir::new().expect("temporary directory");
+        let services = host_services();
+        let awaiting = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(None));
+        let probe = Arc::clone(&seen);
+        let outcome = match services
+            .blocking()
+            .call(Box::new(move || {
+                *probe.lock().expect("worker record") = Some(std::thread::current().id());
+                Box::new(7u32) as Box<dyn Any + Send>
+            }))
+            .into_future()
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => panic!("the worker finishes its job"),
+        };
+        let value = match outcome.downcast::<u32>() {
+            Ok(value) => *value,
+            Err(_) => panic!("the worker answers the job's own type"),
+        };
+        assert_eq!(value, 7, "the worker answers the job's value unchanged");
+        assert_ne!(
+            seen.lock().expect("worker record").expect("the job ran"),
+            awaiting,
+            "the worker runs off the awaiting task's thread"
+        );
+
+        let store = MindStore::open(&dir.path().join("minds.db"))
+            .await
+            .expect("open store")
+            .with_host_services(services);
+        let created = expect_ok(
+            minds::create(
+                &store,
+                &CreateMind {
+                    mind_id: None,
+                    display_name: Some("Wren".to_string()),
+                    owner: CallerId::new("p_wren"),
+                },
+            )
+            .await,
+            "create the mind",
+        );
+        let target: mindcore_runtime::CognitionTarget = serde_json::from_value(json!({
+            "carrier": {
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": created.carrier_entry_id,
+            },
+            "target_id": "prop_north_gate",
+            "kind": "proposition",
+        }))
+        .expect("a valid cognition target");
+        let evidence = [mindcore_runtime::Evidence {
+            id: "ev_gate",
+            text: "the north gate is closed at dusk",
+        }];
+        let owner = CallerId::new("p_wren");
+        let handle = expect_ok(
+            Mind::open(&store, &owner, &created.id).await,
+            "open the mind",
+        )
+        .with_providers(MindProviders {
+            reasoner: Some(Arc::new(HungReasoner)),
+            policy_hook: Some(Arc::new(AutoPolicy)),
+            ..MindProviders::default()
+        });
+
+        let started = std::time::Instant::now();
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle.deliberate(&mindcore_runtime::Deliberation {
+                target: &target,
+                evidence: &evidence,
+                timeout: std::time::Duration::from_millis(25),
+            }),
+        )
+        .await
+        .expect("a hung provider must not outlive the deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(25),
+            "the call's deadline is honoured, not shortened: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "the daemon's own timer ends the call, not a later wake: {elapsed:?}"
+        );
+        let reject = match refused {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("a hung provider answers no outcome"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        let details = reject.details.expect("the refusal carries typed details");
+        assert_eq!(details.get("kind"), Some(&json!("deadline_exceeded")));
+        assert_eq!(details.get("retry_class"), Some(&json!("retryable")));
     }
 }

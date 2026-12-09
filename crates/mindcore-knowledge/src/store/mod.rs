@@ -413,6 +413,10 @@ fn read_ref(repo: &gix::Repository, name: &str) -> Result<Option<ObjectId>, Know
 /// after a restart. `publish_batch` answers the seam's capability name until the
 /// batch task takes it over; every other member is implemented, which is what the
 /// read and write-refusal groups of the S1 contract suite exercise.
+///
+/// A clone is one more handle to the same repository and the same counters: every cache already
+/// shares the store through an `Arc`, and a blocking job has to own its handle, not borrow one.
+#[derive(Clone)]
 pub struct GitDocumentStore {
     repo: Arc<Repo>,
     /// Reachability walks this store has run: diagnostic state a test reads, never a decision

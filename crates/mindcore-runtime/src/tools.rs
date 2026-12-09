@@ -21,7 +21,8 @@ use serde_json::{json, Map, Value};
 
 use mindcore_spi::{
     AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, DomainLens,
-    Embedder, Evidence, MindCapabilities, MindWorkflows, PolicyHook, Reasoner, SpiError,
+    Embedder, Evidence, HostServices, MindCapabilities, MindWorkflows, PolicyHook, Reasoner,
+    SpiError,
 };
 use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
@@ -69,7 +70,7 @@ pub const ASSEMBLE_MIND_FRAME: &str = crate::frame_tool::ASSEMBLE_MIND_FRAME;
 ///
 /// Held as owned handles so a handler can live for the whole responder session; each call borrows
 /// them into [`MindCapabilities`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MindProviders {
     /// Embedding capability, when the host provides one.
     pub embedder: Option<Arc<dyn Embedder>>,
@@ -81,13 +82,28 @@ pub struct MindProviders {
     pub lens: Option<Arc<dyn DomainLens>>,
 }
 
+impl Default for MindProviders {
+    /// The runtime-free composition: every provider capability is absent.
+    fn default() -> Self {
+        Self {
+            embedder: None,
+            reasoner: None,
+            policy_hook: None,
+            lens: None,
+        }
+    }
+}
+
 impl MindProviders {
-    pub(crate) fn capabilities(&self) -> MindCapabilities<'_> {
+    /// Borrow these capabilities into one workflow call's caps, over the execution seams the
+    /// handle or surface composed from its store.
+    pub(crate) fn capabilities<'a>(&'a self, services: &'a HostServices) -> MindCapabilities<'a> {
         MindCapabilities {
             router: None,
             embedder: self.embedder.as_deref(),
             reasoner: self.reasoner.as_deref(),
             policy_hook: self.policy_hook.as_deref(),
+            services,
         }
     }
 }
@@ -101,22 +117,27 @@ pub(crate) struct WorkflowTools {
     workflows: Arc<dyn MindWorkflows>,
     principals: MemoryAdmission,
     providers: MindProviders,
+    /// The surface's execution seams, from the store it serves.
+    services: HostServices,
     pool: SqlitePool,
 }
 
 impl WorkflowTools {
-    /// Bind the tools to one workflow engine, the host's peer-to-principal admission and its
-    /// providers. `pool` serves the Mind registry reads a carrier resolution needs.
+    /// Bind the tools to one workflow engine, the host's peer-to-principal admission, its
+    /// providers and the execution seams the surface composed. `pool` serves the Mind registry
+    /// reads a carrier resolution needs.
     pub fn new(
         workflows: Arc<dyn MindWorkflows>,
         principals: MemoryAdmission,
         providers: MindProviders,
+        services: HostServices,
         pool: SqlitePool,
     ) -> Self {
         Self {
             workflows,
             principals,
             providers,
+            services,
             pool,
         }
     }
@@ -202,6 +223,7 @@ impl WorkflowTools {
             Arc::clone(&self.workflows),
             Arc::clone(&self.principals),
             self.providers.clone(),
+            self.services.clone(),
             self.pool.clone(),
             capability_id,
             peer_id,
@@ -214,18 +236,21 @@ impl WorkflowTools {
         let workflows = Arc::clone(&self.workflows);
         let principals = Arc::clone(&self.principals);
         let providers = self.providers.clone();
+        let services = self.services.clone();
         let pool = self.pool.clone();
         ToolRegistration::new(descriptor, move |responder| {
             let session: Weak<ConnectResponder> = Arc::downgrade(responder);
             let workflows = Arc::clone(&workflows);
             let principals = Arc::clone(&principals);
             let providers = providers.clone();
+            let services = services.clone();
             let pool = pool.clone();
             let handler: ToolHandler = Arc::new(move |arguments: Value| {
                 let session = session.clone();
                 let workflows = Arc::clone(&workflows);
                 let principals = Arc::clone(&principals);
                 let providers = providers.clone();
+                let services = services.clone();
                 let pool = pool.clone();
                 Box::pin(async move {
                     let peer_id = match authenticated_peer(&session) {
@@ -236,6 +261,7 @@ impl WorkflowTools {
                         workflows,
                         principals,
                         providers,
+                        services,
                         pool,
                         capability_id,
                         &peer_id,
@@ -1299,10 +1325,12 @@ fn authenticated_peer(session: &Weak<ConnectResponder>) -> Result<String, SpokeR
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     workflows: Arc<dyn MindWorkflows>,
     principals: MemoryAdmission,
     providers: MindProviders,
+    services: HostServices,
     pool: SqlitePool,
     capability_id: &str,
     peer_id: &str,
@@ -1313,9 +1341,21 @@ async fn serve(
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     match capability_id {
-        RECALL_CONTEXT => recall_context(&*workflows, &principal, arguments, &providers).await,
-        ABSORB => absorb(&*workflows, &principal, arguments, &providers).await,
-        DELIBERATE => deliberate(&*workflows, &principal, arguments, &providers, &pool).await,
+        RECALL_CONTEXT => {
+            recall_context(&*workflows, &principal, arguments, &providers, &services).await
+        }
+        ABSORB => absorb(&*workflows, &principal, arguments, &providers, &services).await,
+        DELIBERATE => {
+            deliberate(
+                &*workflows,
+                &principal,
+                arguments,
+                &providers,
+                &services,
+                &pool,
+            )
+            .await
+        }
         READ_COGNITION => read_cognition(&principal, arguments, &pool).await,
         other => SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
@@ -1330,12 +1370,13 @@ async fn recall_context(
     principal: &Principal,
     arguments: Value,
     providers: &MindProviders,
+    services: &HostServices,
 ) -> SpokeResult<Value> {
     let arguments: RecallArguments = match decode(arguments) {
         Ok(arguments) => arguments,
         Err(reject) => return SpokeResult::Reject(reject),
     };
-    let caps = providers.capabilities();
+    let caps = providers.capabilities(services);
     match workflows
         .recall_context(principal, &arguments.request, arguments.max_tokens, &caps)
         .await
@@ -1358,12 +1399,13 @@ async fn absorb(
     principal: &Principal,
     arguments: Value,
     providers: &MindProviders,
+    services: &HostServices,
 ) -> SpokeResult<Value> {
     let arguments: AbsorbArguments = match decode(arguments) {
         Ok(arguments) => arguments,
         Err(reject) => return SpokeResult::Reject(reject),
     };
-    let caps = providers.capabilities();
+    let caps = providers.capabilities(services);
     match workflows
         .absorb(
             principal,
@@ -1391,6 +1433,7 @@ async fn deliberate(
     principal: &Principal,
     arguments: Value,
     providers: &MindProviders,
+    services: &HostServices,
     pool: &SqlitePool,
 ) -> SpokeResult<Value> {
     let arguments: DeliberateArguments = match decode(arguments) {
@@ -1443,7 +1486,7 @@ async fn deliberate(
         evidence: &evidence,
         timeout,
     };
-    let caps = providers.capabilities();
+    let caps = providers.capabilities(services);
     match workflows
         .deliberate(principal, request, providers.lens.as_deref(), &caps)
         .await
