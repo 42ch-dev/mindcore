@@ -13,13 +13,14 @@
 //! before it accepts, ticks it on an interval, and joins it before the pools close
 //! (`knowledge-write-admission` task 6). Nothing else constructs one.
 //!
-//! [`release`] asks the receipt decider's proof and this request's reserved-target head once, then
+//! [`release`] asks the receipt decider's proof and this request's reserved-target head, then
 //! runs the same order the retry path calls: revoke the attempt marker, delete the staging set,
 //! then transaction I3. R2 runs on every pass, including one whose marker is already revoked,
 //! through `discard_staging` (§5.3, "Collection is not revocation"). One ref read after the
-//! revocation re-asks only the reserved-target head — never the receipt decision — because a
-//! publication that won the attempt fence before R1 is the last one that can land and leaving its
-//! claim reserved is what keeps a published head from being released. The intent snapshot the
+//! revocation asks the reserved-target head once more: a publication that won the attempt fence
+//! before R1 is the last one that can land, so the proof is asked again for that head and its
+//! proven publication settles into I2 — only a head no proof explains keeps its claim reserved,
+//! which is what keeps a published head from being released. The intent snapshot the
 //! revocation ran against is the one handed to I3's guarded update, so a retry that advanced the
 //! row after the observation cannot be released by this pass.
 //!
@@ -630,11 +631,13 @@ pub(crate) async fn settle_tenant(
 /// sequence the revocation was based on is the only one the guarded update accepts, so a retry that
 /// advanced the row keeps its reservation.
 ///
-/// The receipt proof and the reserved-target head are asked **once**, before R1. The revocation is
-/// what makes the answer final: `discard` and `publish` take the same attempt fence, so after R1
-/// returns no publication under this attempt can land, and a head the first answer could not
-/// explain is left protected rather than released. A retry that advanced the row in between is
-/// caught by I3's own `attempt_seq` guard, which is why the proof never has to be asked twice.
+/// The receipt proof and the reserved-target head are asked before R1: an unexplainable head is
+/// decided while its attempt is still live, so the write that produced it can still finish. R1 is
+/// what makes the second answer final: `discard` and `publish` take the same attempt fence, so
+/// after R1 returns no publication under this attempt can land. A head that arrived in between is
+/// therefore re-proved — a publication that won the window settles into its own receipt through
+/// I2 — and only a head the proof still cannot explain is left protected rather than released. A
+/// retry that advanced the row in between is caught by I3's own `attempt_seq` guard.
 ///
 /// A `None` attempt never reached the store, so R1/R2 are skipped and R3 alone releases the row. An
 /// attempt this store never issued has no marker and no staging set, so nothing can publish and R3
@@ -859,60 +862,81 @@ impl ReleaseCleanup {
         preparation: &ReleasePreparation,
     ) -> SpokeResult<Proof> {
         let observed = &preparation.observed;
+        match Self::decided(store, preparation) {
+            SpokeResult::Ok(Some(proof)) => return SpokeResult::Ok(proof),
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        match reserved_head(store, preparation) {
+            SpokeResult::Ok(true) => {
+                return SpokeResult::Ok(Proof::Terminal(Release::NeedsDecision))
+            }
+            SpokeResult::Ok(false) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        #[cfg(test)]
+        super::receipt::gate::park_armed(
+            store.repository_path(),
+            &format!("release:{}:{}", observed.principal_id, observed.request_id),
+        );
+        let revoked = match revoke(store, observed) {
+            SpokeResult::Ok(answer) => answer,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if revoked.is_some() || observed.attempt.is_none() {
+            return SpokeResult::Ok(Proof::Continue(revoked));
+        }
+        // Revocation is what makes this answer final: `discard` and `publish` take the same
+        // attempt fence, so a head that appeared between the proof and R1 is the last one this
+        // attempt can produce. A target that now has one is re-proved rather than left reserved:
+        // the publication that won the window settles into its receipt, and only a head this
+        // proof cannot explain is a person's to decide.
+        match reserved_head(store, preparation) {
+            SpokeResult::Ok(true) => {}
+            SpokeResult::Ok(false) => return SpokeResult::Ok(Proof::Continue(None)),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        match Self::decided(store, preparation) {
+            SpokeResult::Ok(Some(proof)) => SpokeResult::Ok(proof),
+            SpokeResult::Ok(None) => SpokeResult::Ok(Proof::Terminal(Release::NeedsDecision)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The receipt proof as far as it settles the row: `None` is an intent that may still publish
+    /// or has nothing recorded, which only the reserved head or the closing read decides.
+    fn decided(
+        store: &GitDocumentStore,
+        preparation: &ReleasePreparation,
+    ) -> SpokeResult<Option<Proof>> {
         let reads = receipt::ProofReads::Direct(store);
         let witness = receipt::WitnessSource::Prepared(&preparation.sql_facts.witness);
-        let decision = match futures_executor::block_on(receipt::decide(&reads, &witness, observed))
-        {
+        let decision = match futures_executor::block_on(receipt::decide(
+            &reads,
+            &witness,
+            &preparation.observed,
+        )) {
             SpokeResult::Ok(decision) => decision,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         match decision {
-            receipt::Decision::Stored(_) => SpokeResult::Ok(Proof::Terminal(Release::NotReleased)),
-            receipt::Decision::Record(record) => {
-                let outcomes = match receipt::outcomes_from_record(observed, &record) {
-                    SpokeResult::Ok(outcomes) => outcomes,
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
-                let state = receipt::terminal_state(&outcomes);
-                SpokeResult::Ok(Proof::Proven { state, outcomes })
+            receipt::Decision::Stored(_) => {
+                SpokeResult::Ok(Some(Proof::Terminal(Release::NotReleased)))
             }
-            receipt::Decision::Proven(outcomes) => SpokeResult::Ok(Proof::Proven {
-                state: ReceiptState::Committed,
-                outcomes,
-            }),
-            receipt::Decision::InFlight | receipt::Decision::Undecided => {
-                match reserved_head(store, preparation) {
-                    SpokeResult::Ok(true) => {
-                        return SpokeResult::Ok(Proof::Terminal(Release::NeedsDecision))
+            receipt::Decision::Record(record) => {
+                match receipt::outcomes_from_record(&preparation.observed, &record) {
+                    SpokeResult::Ok(outcomes) => {
+                        let state = receipt::terminal_state(&outcomes);
+                        SpokeResult::Ok(Some(Proof::Proven { state, outcomes }))
                     }
-                    SpokeResult::Ok(false) => {}
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                }
-                #[cfg(test)]
-                super::receipt::gate::park_armed(
-                    store.repository_path(),
-                    &format!("release:{}:{}", observed.principal_id, observed.request_id),
-                );
-                let revoked = match revoke(store, observed) {
-                    SpokeResult::Ok(answer) => answer,
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
-                if revoked.is_some() || observed.attempt.is_none() {
-                    return SpokeResult::Ok(Proof::Continue(revoked));
-                }
-                // Revocation is what makes this answer final: `discard` and `publish` take the
-                // same attempt fence, so a head that appeared between the proof and R1 is the last
-                // one this attempt can produce. It is checked again — a cheap ref read, not a
-                // second receipt decision — because releasing a reservation over a head is exactly
-                // what the claim rule forbids.
-                match reserved_head(store, preparation) {
-                    SpokeResult::Ok(true) => {
-                        SpokeResult::Ok(Proof::Terminal(Release::NeedsDecision))
-                    }
-                    SpokeResult::Ok(false) => SpokeResult::Ok(Proof::Continue(None)),
                     SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
                 }
             }
+            receipt::Decision::Proven(outcomes) => SpokeResult::Ok(Some(Proof::Proven {
+                state: ReceiptState::Committed,
+                outcomes,
+            })),
+            receipt::Decision::InFlight | receipt::Decision::Undecided => SpokeResult::Ok(None),
         }
     }
 
@@ -2571,12 +2595,11 @@ mod tests {
     }
 
     /// QC1-01 / QC3-P1-1: a single create can win its head compare-and-swap between the release's
-    /// first boundary and the revocation — `publish` and `discard` take the same attempt fence, so
-    /// the head lands while this pass waits behind it. The second boundary sees it and finishes the
-    /// row with its own receipt: the claim is promoted, never deleted, and the by-id read keeps its
-    /// route into the document store.
+    /// proof and the revocation — `publish` and `discard` take the same attempt fence, so the head
+    /// lands while this pass waits behind it. The second proof sees it and finishes the row with
+    /// its own receipt: the claim is promoted, never deleted, and the row leaves the expiry queue.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_publish_between_the_proof_and_the_revocation_needs_a_decision() {
+    async fn a_publish_between_the_proof_and_the_revocation_settles_from_proof() {
         let world = world(&["acme"]).await;
         let tenant = &world.tenants["acme"];
         admit(&tenant.db, PRINCIPAL, "req-window", &["alpha"], EXPIRED).await;
@@ -2590,6 +2613,7 @@ mod tests {
         )
         .await;
         let candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-window", "alpha").await;
+        let operation = operation(PRINCIPAL, "req-window");
 
         // Park the release between its proof and R1, publish from here — the write wins the
         // attempt fence and the head while this pass holds nothing — then let it run.
@@ -2611,20 +2635,22 @@ mod tests {
         root_gate.release(&key);
         published.expect("the publication that queued behind the pass");
 
-        // The frozen cleanup asks the receipt proof once, before R1. A publication that lands in
-        // that window is therefore not proved into a receipt; the authoritative post-revocation
-        // head read stops the release and leaves the row for a person instead.
+        // R1 froze the head the first proof never saw, so the second proof explains it: the row
+        // settles instead of leaving a reserved claim no retry can clear.
         let report = running.await.expect("the sweep task");
-        assert!(
-            report.settled.is_empty() && report.released.is_empty(),
-            "a publication the proof never saw is not settled by a second proof: {report:?}"
+        assert_eq!(
+            report.settled,
+            vec![operation.key()],
+            "the publication that won the window is proved into its receipt: {report:?}"
         );
-        assert_eq!(report.skipped, vec!["req-window".to_owned()], "{report:?}");
-        assert_eq!(report.failures, 0, "{report:?}");
+        assert!(
+            report.released.is_empty() && report.skipped.is_empty() && report.failures == 0,
+            "{report:?}"
+        );
         assert_eq!(
             tenant.store.attempt_state(&attempt.0).expect("marker"),
             Some(AttemptState::Revoked),
-            "R1 ran: the attempt can publish no further"
+            "R1 ran before the second proof: the write can publish no further"
         );
         assert!(
             staging_refs(tenant).is_empty(),
@@ -2635,26 +2661,31 @@ mod tests {
             "the claim",
         )
         .expect("the claim");
-        assert_eq!(
-            claim.state,
-            ClaimState::Reserved,
-            "the reservation over a head is never released"
+        assert_eq!(claim.state, ClaimState::Published, "the claim survives I3");
+        assert!(claim.principal_id.is_none() && claim.request_id.is_none());
+        let settled = read_row(&tenant.db, PRINCIPAL, "req-window").await;
+        assert_eq!(settled.state, IntentState::Settled);
+        assert_eq!(settled.receipt, Some(ReceiptState::Committed));
+        let answer = expect_ok(
+            receipt(
+                &tenant.db.pool,
+                &tenant.store,
+                COLLECTION,
+                PRINCIPAL,
+                "req-window",
+            )
+            .await,
+            "the receipt",
         );
-        let row = read_row(&tenant.db, PRINCIPAL, "req-window").await;
-        assert_eq!(row.state, IntentState::Staging);
-        assert_eq!(row.receipt, None);
+        assert!(
+            matches!(&answer, Receipt::Committed(outcomes)
+                if outcomes.len() == 1 && outcomes[0].entry_id == "alpha"),
+            "the receipt names the publication the window held"
+        );
         assert_eq!(
-            tenant
-                .store
-                .head(&DocumentRef {
-                    collection: COLLECTION.to_string(),
-                    entry_id: "alpha".to_string(),
-                })
-                .await
-                .expect("head")
-                .map(|head| head.version),
-            Some(1),
-            "the publication the window held stands"
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
+            SweepReport::default(),
+            "the settled row has left the expiry queue"
         );
     }
 

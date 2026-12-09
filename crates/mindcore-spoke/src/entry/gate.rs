@@ -1529,6 +1529,11 @@ async fn settle_receipt(
         .first()
         .map(|target| target.collection.as_str())
         .unwrap_or("");
+    // Foreground replay mutates Git and SQL: register before the decision probes and hold the
+    // entry through the settlement's SQL cleanup.
+    let _registration = store
+        .mutating_work_registry()
+        .map(|registry| registry.register());
     if let SpokeResult::Ok(operation) = operation_id_of(request) {
         // A batch decided before the operation id moved keeps its decision under the legacy id;
         // this replay owns it only when its record names this Mind, and it must be the operation
@@ -1547,9 +1552,6 @@ async fn settle_receipt(
         };
         ok!(settle_own_batch(pool, store, &operation, services).await);
     }
-    // The settlement this replay may run registers itself, together with the tenant's writer
-    // exclusion, inside the surviving cleanup job (`settle_tenant`/`sweep::release`); no entry is
-    // held in this frame, so a cancelled caller cannot drain the registry early.
     let answer = receipt::receipt(
         pool,
         store,
