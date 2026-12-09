@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -16,9 +16,11 @@ use mindcore_runtime::{Mind, MindProviders};
 use mindcore_spi::frame::{FrameAdmission, FrameDeps, FrameRequest, RuleReader, RuleSet};
 use mindcore_spi::knowledge::memory::MemoryDocumentStore;
 use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
+#[cfg(feature = "serving")]
+use mindcore_spi::MindWorkflows;
 use mindcore_spi::{
-    Embedder, EmbeddingIdentity, MindWorkflows, Reasoner, RetrievalChannel, RetrievalInput,
-    RetrievalResponse, RuleHead, RuleVersionFence, SpiError, StructuredReasonRequest, VisibleSet,
+    Embedder, EmbeddingIdentity, Reasoner, RetrievalChannel, RetrievalInput, RetrievalResponse,
+    RuleHead, RuleVersionFence, SpiError, StructuredReasonRequest, VisibleSet,
 };
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -40,6 +42,7 @@ const DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n
 
 /// The source document published while a frame is in release: the same canonical path and section
 /// id, different body prose, so the head and its digest both move.
+#[cfg(feature = "serving")]
 const MOVED_DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Note {#note kind=note}\n\nMARKER-SOURCE-BODY-DO-NOT-LEAK Keep this, revised.\n";
 
 /// A second disclosed document cited only by a recalled Memory record, so a storage fault on its
@@ -163,6 +166,7 @@ struct Fixture {
     /// The tenant's bare document repository, for storage-fault induction.
     repo_path: std::path::PathBuf,
     /// The tenant authority database path, so a test can open a serving side over it.
+    #[cfg(feature = "serving")]
     host_db: std::path::PathBuf,
 }
 
@@ -214,6 +218,7 @@ impl Fixture {
         disclose(&store.pool(), &collection, SOURCE).await;
         let pool = store.pool();
         let repo_path = authority.repo_path.clone();
+        #[cfg(feature = "serving")]
         let host_db = authority.directory.join("authority.sqlite3");
         Self {
             _dir: dir,
@@ -222,6 +227,7 @@ impl Fixture {
             collection,
             pool,
             repo_path,
+            #[cfg(feature = "serving")]
             host_db,
         }
     }
@@ -339,6 +345,7 @@ impl Fixture {
     }
 
     /// Assemble through the admitted snapshot of `session`, as the production entry does.
+    #[cfg(feature = "serving")]
     async fn assemble_with(
         &self,
         session: Arc<dyn mindcore_spi::frame::FrameSession>,
@@ -348,6 +355,7 @@ impl Fixture {
 
     /// The same assembly with an optional retrieval modifier and a chosen M2 budget, so a test can
     /// observe what the frame emits after both have acted.
+    #[cfg(feature = "serving")]
     async fn assemble_releasing(
         &self,
         session: Arc<dyn mindcore_spi::frame::FrameSession>,
@@ -384,6 +392,7 @@ impl Fixture {
     }
 
     /// The serving side over this fixture's tenant authority and repositories.
+    #[cfg(feature = "serving")]
     async fn serve(&self) -> mindcore_runtime::MindcoreServe {
         let store = MindStore::open(&self.host_db)
             .await
@@ -1040,8 +1049,10 @@ async fn an_unprovable_memory_anchor_stays_excluded_and_listed() {
 /// A snapshot decorator that bumps every recalled record's revision after the production
 /// admission resolved its anchors: the SPI verifier is then asked a key this admission never
 /// recorded — the cache-miss case.
+#[cfg(feature = "serving")]
 struct RevisionBump<'a>(Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>);
 
+#[cfg(feature = "serving")]
 #[async_trait]
 impl mindcore_spi::frame::FrameSnapshot for RevisionBump<'_> {
     fn content(&self) -> &mindcore_spi::frame::FrameContent {
@@ -1089,8 +1100,10 @@ impl mindcore_spi::frame::FrameSnapshot for RevisionBump<'_> {
 }
 
 /// A frame session whose admitted snapshot bumps recalled record revisions.
+#[cfg(feature = "serving")]
 struct BumpingSession(Arc<dyn mindcore_spi::frame::FrameSession>);
 
+#[cfg(feature = "serving")]
 #[async_trait]
 impl mindcore_spi::frame::FrameSession for BumpingSession {
     fn principal(&self) -> &Principal {
@@ -1107,6 +1120,7 @@ impl mindcore_spi::frame::FrameSession for BumpingSession {
 
 /// AC: a Memory key this admission never resolved is a cache miss, never a default allow. A record
 /// whose revision moved after resolution stays excluded and is named in `unanchored`.
+#[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_memory_anchor_cache_miss_stays_excluded_and_listed() {
     let fixture = Fixture::open().await;
@@ -1466,12 +1480,14 @@ async fn a_later_faulting_memory_anchor_refuses_despite_an_earlier_verified_one(
 /// A frame session that makes the Memory source unreadable on its second admission — the release
 /// re-admission. The recalled record and its revision are unchanged, so only a re-asked Memory
 /// verifier can notice that the bytes are gone.
+#[cfg(feature = "serving")]
 struct FaultingRelease {
     inner: Arc<dyn mindcore_spi::frame::FrameSession>,
     fault: Box<dyn Fn() + Send + Sync>,
     admissions: AtomicUsize,
 }
 
+#[cfg(feature = "serving")]
 #[async_trait]
 impl mindcore_spi::frame::FrameSession for FaultingRelease {
     fn principal(&self) -> &Principal {
@@ -1492,6 +1508,7 @@ impl mindcore_spi::frame::FrameSession for FaultingRelease {
 
 /// AC: the release fence refuses when the re-admission's Memory source verification faults, even
 /// though the release comparison reads only record metadata.
+#[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_fault_at_release_refuses_the_frame() {
     let fixture = Fixture::open().await;
@@ -1543,20 +1560,25 @@ async fn a_source_fault_at_release_refuses_the_frame() {
 
 /// A Fact verifier that proves nothing: the release re-admission's answer for a Fact the very same
 /// admission did resolve, as a source that stopped proving its bytes would give.
+#[cfg(feature = "serving")]
 struct DeniedFacts;
 
+#[cfg(feature = "serving")]
 impl mindcore_spi::frame::FactAnchorVerifier for DeniedFacts {
     fn verify(&self, _: &mindcore_spi::frame::RuleFact) -> Result<bool, SpiError> {
         Ok(false)
     }
 }
 
+#[cfg(feature = "serving")]
 static DENIED_FACTS: DeniedFacts = DeniedFacts;
 
 /// The release re-admission's snapshot: identical content and rules, but its Fact verifier no
 /// longer proves what `read_rules` resolved.
+#[cfg(feature = "serving")]
 struct UnprovingFacts<'a>(Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>);
 
+#[cfg(feature = "serving")]
 #[async_trait]
 impl mindcore_spi::frame::FrameSnapshot for UnprovingFacts<'_> {
     fn content(&self) -> &mindcore_spi::frame::FrameContent {
@@ -1598,11 +1620,13 @@ impl mindcore_spi::frame::FrameSnapshot for UnprovingFacts<'_> {
 
 /// A frame session whose second admission — the release re-admission — hands back a snapshot whose
 /// Fact verifier denies.
+#[cfg(feature = "serving")]
 struct UnprovingRelease {
     inner: Arc<dyn mindcore_spi::frame::FrameSession>,
     admissions: AtomicUsize,
 }
 
+#[cfg(feature = "serving")]
 #[async_trait]
 impl mindcore_spi::frame::FrameSession for UnprovingRelease {
     fn principal(&self) -> &Principal {
@@ -1624,6 +1648,7 @@ impl mindcore_spi::frame::FrameSession for UnprovingRelease {
 /// AC: a Fact proof valid at assembly but no longer proven at release refuses the frame. Content
 /// and the loaded `RuleSet` are identical between the two admissions, so the metadata comparison
 /// cannot see it: only re-asking the release admission's Fact verifier can.
+#[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fact_proof_lost_at_release_refuses_the_frame() {
     let fixture = Fixture::open().await;
@@ -1670,6 +1695,7 @@ async fn a_fact_proof_lost_at_release_refuses_the_frame() {
 
 /// AC: a storage fault while the release admission resolves a Fact's source keeps its own fixed
 /// bodyless answer, never the moved-frame refusal the new proof check would give.
+#[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fact_source_fault_at_release_stays_a_storage_error() {
     let fixture = Fixture::open().await;
@@ -1726,6 +1752,7 @@ async fn a_fact_source_fault_at_release_stays_a_storage_error() {
 /// set all stay put — refuses the release. Only a re-asked verifier can see it: the watermark
 /// comparison reads id, revision and vectors, so it answers identical. `Ok(false)` / `Ok(None)`
 /// used to be discarded and the frame released Memory it could no longer prove.
+#[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_proof_lost_between_assembly_and_release_refuses_the_frame() {
     let fixture = Fixture::open().await;
@@ -1806,6 +1833,7 @@ async fn a_proof_lost_between_assembly_and_release_refuses_the_frame() {
 /// emits. A record replaced by a different record that keeps the same id and revision — and whose
 /// new body happens to verify against the same section, so a re-asked record-level check would
 /// accept it — must still refuse: the emitted pair's body is no longer what its anchor proves.
+#[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_same_revision_body_replacement_refuses_the_emitted_proof() {
     let fixture = Fixture::open().await;
@@ -1894,8 +1922,10 @@ async fn a_same_revision_body_replacement_refuses_the_emitted_proof() {
 }
 
 /// A retrieval modifier that drops every Memory item, keeping only Knowledge.
+#[cfg(feature = "serving")]
 struct DropMemory;
 
+#[cfg(feature = "serving")]
 impl mindcore_spi::frame::RetrievalMod for DropMemory {
     fn id(&self) -> &str {
         "drop-memory"
@@ -1916,6 +1946,7 @@ impl mindcore_spi::frame::RetrievalMod for DropMemory {
 
 /// AC: an item a retrieval modifier removes is not emitted, so its lost proof cannot block the
 /// release. The modifier drops the Memory record; its later proof loss is then irrelevant.
+#[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_modifier_removed_record_never_blocks_the_release() {
     let fixture = Fixture::open().await;
@@ -1978,6 +2009,7 @@ async fn a_modifier_removed_record_never_blocks_the_release() {
 /// AC: a record the M2 budget truncates is not emitted, so its lost proof cannot block the
 /// release. The record is proven at assembly, then the budget drops it from `m2`; only after that
 /// does its body move off the pinned section.
+#[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_budget_truncated_record_never_blocks_the_release() {
     let fixture = Fixture::open().await;
@@ -2245,6 +2277,7 @@ async fn both_production_entry_paths_release_no_unverified_memory() {
 /// A frame session whose admitted snapshot publishes a new version of the source document on the
 /// release window's last read: every anchor has resolved against the admitted version and the
 /// content comparison has run, so only the served read set can still stop the frame.
+#[cfg(feature = "serving")]
 struct MovingSource {
     inner: Arc<dyn mindcore_spi::frame::FrameSession>,
     repositories: Arc<mindcore_spoke::entry::TenantRepos>,
@@ -2253,6 +2286,7 @@ struct MovingSource {
     admissions: AtomicUsize,
 }
 
+#[cfg(feature = "serving")]
 impl MovingSource {
     fn new(
         inner: Arc<dyn mindcore_spi::frame::FrameSession>,
@@ -2270,6 +2304,7 @@ impl MovingSource {
     }
 }
 
+#[cfg(feature = "serving")]
 #[async_trait]
 impl mindcore_spi::frame::FrameSession for MovingSource {
     fn principal(&self) -> &Principal {
@@ -2293,6 +2328,7 @@ impl mindcore_spi::frame::FrameSession for MovingSource {
     }
 }
 
+#[cfg(feature = "serving")]
 struct MovingSourceSnapshot<'a> {
     inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
     repositories: &'a Arc<mindcore_spoke::entry::TenantRepos>,
@@ -2300,6 +2336,7 @@ struct MovingSourceSnapshot<'a> {
     collection: &'a str,
 }
 
+#[cfg(feature = "serving")]
 #[async_trait]
 impl mindcore_spi::frame::FrameSnapshot for MovingSourceSnapshot<'_> {
     fn content(&self) -> &mindcore_spi::frame::FrameContent {
@@ -2342,6 +2379,7 @@ impl mindcore_spi::frame::FrameSnapshot for MovingSourceSnapshot<'_> {
     }
 }
 
+#[cfg(feature = "serving")]
 impl MovingSourceSnapshot<'_> {
     /// Publish a new version of the source document and project it into the live read set.
     async fn move_source(&self) -> Result<(), SpiError> {
@@ -2387,6 +2425,7 @@ impl MovingSourceSnapshot<'_> {
 /// AC: source movement between admission and release still refuses through the existing release
 /// checkpoint. The source document gains a new version after the Fact and Memory anchors verified
 /// against version 1, so the admitted read set no longer matches the live one.
+#[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_movement_between_admission_and_release_still_refuses() {
     let fixture = Fixture::open().await;
@@ -2468,8 +2507,11 @@ async fn source_movement_between_admission_and_release_still_refuses() {
 /// and Memory anchors, because every authorization decision of the frame is taken at that instant.
 /// The facade's `Mind::open` re-reads the grant at the wall clock, so this case drives the
 /// production frame session, which is the composition the facade hands its snapshots to.
+#[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finite_grant_live_at_host_time_verifies_both_anchor_forms() {
+    use chrono::Duration;
+
     let fixture = Fixture::open().await;
     let (start, end, digest) = fixture.note_handle();
     let whole_digest = blake3::hash(DOCUMENT).to_hex()[..32].to_owned();

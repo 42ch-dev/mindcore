@@ -247,7 +247,7 @@ async fn assemble_decoded(
 /// The frame's refusal as the seam states it: a settlement keeps its reject, and every other
 /// variant maps to the same stable kind the other tools use.
 fn frame_refusal(error: SpiError) -> SpokeReject {
-    crate::tools::workflow_reject(error)
+    crate::providers::workflow_reject(error)
 }
 
 fn invalid<T>(message: String) -> SpokeResult<T> {

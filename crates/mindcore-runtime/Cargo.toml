@@ -8,6 +8,11 @@ repository.workspace = true
 description = "The Mind facade and serving surface: one Mind's memory, knowledge and cognition"
 include = ["src/**/*.rs", "src/schemas/*.json", "Cargo.toml", "LICENSE"]
 
+[features]
+default = []
+# The Connect serving surface is opt-in: the default crate links no transport.
+serving = ["mindcore-spoke/serving", "mindcore-sqlite/serving", "dep:spoke-connect", "spoke-connect/remote-adapter"]
+
 [dependencies]
 async-trait.workspace = true
 base64 = "0.23"
@@ -20,7 +25,7 @@ mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1" }
 mindcore-spoke = { path = "../mindcore-spoke", version = "0.2.0-alpha.1" }
 serde.workspace = true
 serde_json.workspace = true
-spoke-connect = { workspace = true, features = ["remote-adapter"] }
+spoke-connect = { workspace = true, optional = true, features = ["remote-adapter"] }
 spoke-operations.workspace = true
 spoke-schemas.workspace = true
 sqlx.workspace = true
@@ -34,3 +39,10 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# The parity harness builds the composed responder as well as the in-process facade, so a
+# feature-off invocation must refuse rather than select zero tests.
+[[test]]
+name = "scoped_parity"
+path = "tests/scoped_parity.rs"
+required-features = ["serving"]

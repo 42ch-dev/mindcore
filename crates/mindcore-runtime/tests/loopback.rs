@@ -1,3 +1,4 @@
+#![cfg(feature = "serving")]
 //! Signed in-process loopback over the composed surface against a real SQLite store.
 //!
 //! A remote consumer dials a `ConnectResponder` built from [`MindcoreServe::surface`] on a
