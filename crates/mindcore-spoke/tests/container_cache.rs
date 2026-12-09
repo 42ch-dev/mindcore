@@ -28,11 +28,11 @@ const CONTAINER: &str = "spec";
 const MIND: &str = "spc_wren";
 const PRINCIPAL: &str = "p_wren";
 
-/// A cache pool (migration `0006` applied) beside the tenant's document store the children publish
+/// The tenant's authority (migration `0006` applied) beside the document store the children publish
 /// into.
 struct Fixture {
     _temp: TempDir,
-    pool: sqlx::SqlitePool,
+    connection: mindcore_sqlite::ConnectionHandle,
     store: Arc<GitDocumentStore>,
 }
 
@@ -51,7 +51,7 @@ async fn fixture() -> Fixture {
     );
     Fixture {
         _temp: temp,
-        pool: authority.pool(),
+        connection: authority.connection(),
         store,
     }
 }
@@ -208,7 +208,7 @@ async fn a_high_privilege_prewarm_never_answers_a_lower_privilege_read() {
     .await;
     assert_eq!(high_view.children.len(), 2, "the high caller sees both");
     let prewarmed = expect_ok(
-        remember(&fixture.pool, &high_view, &binding("acme", &high)).await,
+        remember(&fixture.connection, &high_view, &binding("acme", &high)).await,
         "the high-privilege prewarm",
     );
 
@@ -238,7 +238,7 @@ async fn a_high_privilege_prewarm_never_answers_a_lower_privilege_read() {
         "the two views' constraint sets differ, so the equality above is not vacuous"
     );
     let miss = expect_ok(
-        cached(&fixture.pool, &low_after, &binding("acme", &low)).await,
+        cached(&fixture.connection, &low_after, &binding("acme", &low)).await,
         "the low-privilege lookup",
     );
     assert_eq!(miss, None, "the high-privilege identity is not the low one");
@@ -246,14 +246,14 @@ async fn a_high_privilege_prewarm_never_answers_a_lower_privilege_read() {
     // The same visible child set prewarmed under the other privilege is still another identity, so
     // the fingerprint alone separates the two privileges when the child sets agree.
     expect_ok(
-        remember(&fixture.pool, &low_after, &binding("acme", &high)).await,
+        remember(&fixture.connection, &low_after, &binding("acme", &high)).await,
         "the low view prewarmed at high privilege",
     );
     // Mutation: dropping the fingerprint from the identity makes this lookup a hit and serves the
     // high-privilege row for the low-privilege read.
     assert_eq!(
         expect_ok(
-            cached(&fixture.pool, &low_after, &binding("acme", &low)).await,
+            cached(&fixture.connection, &low_after, &binding("acme", &low)).await,
             "the low-privilege lookup of the same child set",
         ),
         None,
@@ -287,12 +287,18 @@ async fn a_high_privilege_prewarm_never_answers_a_lower_privilege_read() {
 
     // Two identities exist, one per privilege, and the high one reads back the row it prewarmed.
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM container_cache_keys")
-        .fetch_one(&fixture.pool)
+        .fetch_one(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("count the cache identities");
     assert_eq!(rows, 2, "one row per privilege, never one shared row");
     let stored = expect_ok(
-        cached(&fixture.pool, &high_view, &binding("acme", &high)).await,
+        cached(&fixture.connection, &high_view, &binding("acme", &high)).await,
         "the high identity reads back its own row",
     )
     .expect("the prewarmed view is there");
@@ -417,7 +423,7 @@ async fn two_bindings_never_share_an_identity() {
     // The write and the read of the same identity agree, and the row keeps the fingerprint
     // server-side.
     let written = expect_ok(
-        remember(&fixture.pool, &derivation, &binding("acme", &high)).await,
+        remember(&fixture.connection, &derivation, &binding("acme", &high)).await,
         "the prewarm",
     );
     assert_eq!(written, privileged);
@@ -561,7 +567,7 @@ async fn no_response_or_wire_shape_carries_the_fingerprint() {
 
     // The row that does hold it is a storage record, not a wire type.
     let stored = expect_ok(
-        remember(&fixture.pool, &derivation, &binding("acme", &high)).await,
+        remember(&fixture.connection, &derivation, &binding("acme", &high)).await,
         "the prewarm",
     );
     assert_eq!(&stored.authorization_fingerprint, fingerprint);

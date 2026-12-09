@@ -38,7 +38,7 @@ use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
-    bind_caller, write_entry, MindStore, RoutedKnowledgeStore, TenantAuthorities,
+    bind_caller, write_entry, ConnectionHandle, MindStore, RoutedKnowledgeStore, TenantAuthorities,
 };
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{
@@ -474,7 +474,7 @@ struct Fixture {
     /// The tenant database file, so a second serve setting can open the same state.
     db_path: std::path::PathBuf,
     tenants: Arc<TenantAuthorities>,
-    pool: sqlx::SqlitePool,
+    connection: ConnectionHandle,
     repos: Arc<TenantRepos>,
     principal: Principal,
     minds: Vec<(String, Mind)>,
@@ -514,7 +514,7 @@ impl Fixture {
         let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
             .await
             .expect("the tenant store");
-        let pool = store.pool();
+        let connection = store.connection();
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
 
@@ -523,14 +523,14 @@ impl Fixture {
             ("b", spec.owner.as_str()),
             ("foreign", spec.foreign_owner.as_str()),
         ] {
-            create_mind(&pool, &mind_id(&spec, key), owner).await;
+            create_mind(&connection, &mind_id(&spec, key), owner).await;
         }
-        assert_carrier_seed(&pool, &spec).await;
-        assert_owner_grant_seed(&pool, &spec).await;
+        assert_carrier_seed(&connection, &spec).await;
+        assert_owner_grant_seed(&connection, &spec).await;
         // P16's Mind is visible at the registry read (a live grant for the caller) but grants no
         // knowledge_read, so the open succeeds and the view answers the generic NOT_AUTHORIZED.
         seed_grant(
-            &pool,
+            &connection,
             &mind_id(&spec, "foreign"),
             &spec.owner,
             &spec
@@ -547,7 +547,8 @@ impl Fixture {
             "extensions": {},
         }))
         .expect("subject principal");
-        let mut tx = pool.begin().await.expect("begin the subject");
+        let mut lease = connection.acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the subject");
         expect_ok(
             MemoryAdapter::new(false)
                 .ensure_subject(
@@ -559,6 +560,7 @@ impl Fixture {
             "the fixture subject",
         );
         tx.commit().await.expect("commit the subject");
+        drop(lease);
 
         let mut shared_seeded = false;
         for document in &spec.documents {
@@ -573,7 +575,7 @@ impl Fixture {
             match document.write.as_str() {
                 "direct" => {
                     publish_document(
-                        &pool,
+                        &connection,
                         document_store.as_ref(),
                         &collection,
                         &document.entry_id,
@@ -596,7 +598,7 @@ impl Fixture {
             )
             .bind(&spec.shared_collection)
             .bind(mind_id(&spec, "a"))
-            .execute(&pool)
+            .execute(&mut *connection.acquire().await.expect("conn"))
             .await
             .expect("admit the shared collection");
         }
@@ -605,7 +607,7 @@ impl Fixture {
             "the fixture declares the activation order the harness applies"
         );
         expect_ok(
-            mindcore_spoke::entry::activation::activate(&pool).await,
+            mindcore_spoke::entry::activation::activate(&connection).await,
             "activate the tenant's claims",
         );
         for document in spec
@@ -626,9 +628,9 @@ impl Fixture {
             )
             .await;
         }
-        seed_reflection_state(&pool, &spec).await;
+        seed_reflection_state(&connection, &spec).await;
         seed_grant(
-            &pool,
+            &connection,
             &mind_id(&spec, "a"),
             &spec.owner,
             &spec.seed.reflections.grant_capabilities(),
@@ -673,7 +675,7 @@ impl Fixture {
 
         // Equivalent state in both serve settings: the reflection is always generated through
         // the production path, so a setting comparison never confuses state with enablement.
-        let reflection = seed_reflection_image(&pool, &spec, mind_by_key(&minds, "a")).await;
+        let reflection = seed_reflection_image(&connection, &spec, mind_by_key(&minds, "a")).await;
 
         let serve = expect_ok(
             MindcoreServe::new(
@@ -712,7 +714,7 @@ impl Fixture {
             spec,
             db_path: authority.directory.join("authority.sqlite3"),
             tenants,
-            pool,
+            connection,
             repos,
             principal,
             minds,
@@ -736,7 +738,7 @@ impl Fixture {
         match prelude.op.as_str() {
             "advance_document" => {
                 advance_document(
-                    &self.pool,
+                    &self.connection,
                     &self.repos,
                     &self.spec,
                     &prelude.mind,
@@ -755,7 +757,7 @@ impl Fixture {
 /// Advance one document exactly one revision from its seeded revision 1 and re-project it.
 /// Shared by the reference harness and the binding form's prelude entrypoint.
 async fn advance_document(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     repos: &Arc<TenantRepos>,
     spec: &Spec,
     mind: &str,
@@ -790,7 +792,7 @@ async fn advance_document(
         .publish(&attempt, &staged)
         .await
         .map_err(|error| format!("a published revision advance: {error:?}"))?;
-    match catch_up_collection(pool, store.as_ref(), &collection).await {
+    match catch_up_collection(connection, store.as_ref(), &collection).await {
         SpokeResult::Ok(_) => {}
         SpokeResult::Reject(reject) => {
             return Err(format!(
@@ -802,13 +804,13 @@ async fn advance_document(
 }
 
 /// One stored knowledge row's payload, as the store holds it.
-async fn stored_payload(pool: &sqlx::SqlitePool, collection: &str, entry_id: &str) -> Value {
+async fn stored_payload(connection: &ConnectionHandle, collection: &str, entry_id: &str) -> Value {
     let payload: String = sqlx::query_scalar(
         "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("the seeded entry row");
     serde_json::from_str(&payload).expect("the stored payload decodes")
@@ -816,7 +818,7 @@ async fn stored_payload(pool: &sqlx::SqlitePool, collection: &str, entry_id: &st
 
 /// One space-wide grant's capabilities, or `None` when no live grant exists.
 async fn stored_grant_capabilities(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     space: &str,
     principal: &str,
 ) -> Option<Vec<String>> {
@@ -827,7 +829,7 @@ async fn stored_grant_capabilities(
     )
     .bind(space)
     .bind(principal)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("the seeded grant row");
     capabilities.map(|capabilities| {
@@ -849,12 +851,13 @@ fn document_collection(spec: &Spec, document: &DocumentSpec) -> String {
 /// binding-form seed entrypoint leaves this state on disk; this is its proof.
 async fn assert_seed_state(fixture: &Fixture) {
     let spec = &fixture.spec;
-    assert_carrier_seed(&fixture.pool, spec).await;
-    assert_owner_grant_seed(&fixture.pool, spec).await;
+    assert_carrier_seed(&fixture.connection, spec).await;
+    assert_owner_grant_seed(&fixture.connection, spec).await;
 
-    let foreign = stored_grant_capabilities(&fixture.pool, &mind_id(spec, "foreign"), &spec.owner)
-        .await
-        .expect("the foreign Mind's declared grant");
+    let foreign =
+        stored_grant_capabilities(&fixture.connection, &mind_id(spec, "foreign"), &spec.owner)
+            .await
+            .expect("the foreign Mind's declared grant");
     assert_eq!(
         foreign, spec.seed.foreign_grant.capabilities,
         "the foreign Mind grants the caller only the declared capability"
@@ -870,14 +873,14 @@ async fn assert_seed_state(fixture: &Fixture) {
         )
         .bind(&spec.shared_collection)
         .bind(mind_id(spec, "a"))
-        .fetch_one(&fixture.pool)
+        .fetch_one(&mut *fixture.connection.acquire().await.expect("conn"))
         .await
         .expect("the shared admission row");
         assert_eq!(rows, 1, "the shared collection is admitted to Mind a");
     }
 
     expect_ok(
-        mindcore_spoke::entry::activation::require_activated(&fixture.pool).await,
+        mindcore_spoke::entry::activation::require_activated(&fixture.connection).await,
         "the activated tenant",
     );
 
@@ -906,7 +909,7 @@ async fn assert_seed_state(fixture: &Fixture) {
             document.entry_id
         );
 
-        let stored = stored_payload(&fixture.pool, &collection, &document.entry_id).await;
+        let stored = stored_payload(&fixture.connection, &collection, &document.entry_id).await;
         assert_eq!(stored["entry_type"], json!("spec"));
         assert_eq!(stored["status"], json!("confirmed"));
         assert_eq!(stored["schema_version"], json!(1));
@@ -941,7 +944,7 @@ async fn assert_seed_state(fixture: &Fixture) {
             .bind(&collection)
             .bind(&spec.owner)
             .bind(&request_id)
-            .fetch_one(&fixture.pool)
+            .fetch_one(&mut *fixture.connection.acquire().await.expect("conn"))
             .await
             .expect("the gate write intent");
             assert_eq!(
@@ -971,7 +974,7 @@ async fn assert_seed_state(fixture: &Fixture) {
     let content: String =
         sqlx::query_scalar("SELECT content_json FROM memory_records WHERE record_id = ?")
             .bind(&reflection.record_id)
-            .fetch_one(&fixture.pool)
+            .fetch_one(&mut *fixture.connection.acquire().await.expect("conn"))
             .await
             .expect("the captured reflection record");
     let content: Value = serde_json::from_str(&content).expect("the captured content decodes");
@@ -1025,9 +1028,9 @@ async fn seed_report(fixture: &Fixture) -> Value {
         "journal": fixture.root.join("journal").to_string_lossy(),
         "reflections": fixture.reflections,
         "minds": &spec.minds,
-        "carrier": stored_payload(&fixture.pool, &primary_collection(spec, "a"), "ke_carrier").await,
-        "owner_grant": stored_grant_capabilities(&fixture.pool, &mind_id(spec, "a"), &spec.owner).await,
-        "foreign_grant": stored_grant_capabilities(&fixture.pool, &mind_id(spec, "foreign"), &spec.owner).await,
+        "carrier": stored_payload(&fixture.connection, &primary_collection(spec, "a"), "ke_carrier").await,
+        "owner_grant": stored_grant_capabilities(&fixture.connection, &mind_id(spec, "a"), &spec.owner).await,
+        "foreign_grant": stored_grant_capabilities(&fixture.connection, &mind_id(spec, "foreign"), &spec.owner).await,
         "shared_collection_access": {
             "collection": spec.shared_collection,
             "space_id": mind_id(spec, "a"),
@@ -1121,10 +1124,10 @@ async fn apply_parity_prelude(root: PathBuf, vector_id: &str) -> Result<Value, S
     let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
         .await
         .map_err(|error| format!("the seeded tenant store: {error}"))?;
-    let pool = store.pool();
+    let connection = store.connection();
     let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
     advance_document(
-        &pool,
+        &connection,
         &repos,
         &spec,
         &prelude.mind,
@@ -1274,8 +1277,9 @@ async fn connect_session(surface: MindcoreSurface) -> Session {
     }
 }
 
-async fn create_mind(pool: &sqlx::SqlitePool, mind: &str, owner: &str) {
-    let mut tx = pool.begin().await.expect("begin the Mind");
+async fn create_mind(connection: &ConnectionHandle, mind: &str, owner: &str) {
+    let mut lease = connection.acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the Mind");
     expect_ok(
         mindcore_sqlite::minds::create(
             &mut tx,
@@ -1289,9 +1293,15 @@ async fn create_mind(pool: &sqlx::SqlitePool, mind: &str, owner: &str) {
         "the production Mind",
     );
     tx.commit().await.expect("commit the Mind");
+    drop(lease);
 }
 
-async fn seed_grant(pool: &sqlx::SqlitePool, mind: &str, principal: &str, capabilities: &[&str]) {
+async fn seed_grant(
+    connection: &ConnectionHandle,
+    mind: &str,
+    principal: &str,
+    capabilities: &[&str],
+) {
     sqlx::query(
         "INSERT INTO memory_grants \
          (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -1303,7 +1313,7 @@ async fn seed_grant(pool: &sqlx::SqlitePool, mind: &str, principal: &str, capabi
     .bind(principal)
     .bind(json!(capabilities).to_string())
     .bind("2026-12-06T00:00:00.000Z")
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed the grant");
 }
@@ -1353,7 +1363,7 @@ async fn seed_gated_document(
 
 /// Publish one document: staged head, disclosure record, projection walk.
 async fn publish_document(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     store: &mindcore_knowledge::store::GitDocumentStore,
     collection: &str,
     entry_id: &str,
@@ -1379,7 +1389,8 @@ async fn publish_document(
         .publish(&attempt, &staged)
         .await
         .expect("a published head");
-    let mut tx = pool.begin().await.expect("begin the disclosure row");
+    let mut lease = connection.acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the disclosure row");
     expect_ok(
         write_entry(
             &mut tx,
@@ -1407,8 +1418,9 @@ async fn publish_document(
         "the disclosure row",
     );
     tx.commit().await.expect("commit the disclosure row");
+    drop(lease);
     expect_ok(
-        catch_up_collection(pool, store, collection).await,
+        catch_up_collection(connection, store, collection).await,
         "the projection walk",
     );
 }
@@ -1450,14 +1462,14 @@ fn ready_stage(stage: SpokeResult<MemoryStage>) -> Value {
 }
 
 /// The carrier the registry create path writes: the fixture declares its exact shape.
-async fn assert_carrier_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
+async fn assert_carrier_seed(connection: &ConnectionHandle, spec: &Spec) {
     let collection = primary_collection(spec, "a");
     let payload: String = sqlx::query_scalar(
         "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
     )
     .bind(&collection)
     .bind("ke_carrier")
-    .fetch_one(pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("the seeded carrier row");
     let stored: Value = serde_json::from_str(&payload).expect("the carrier payload");
@@ -1470,7 +1482,7 @@ async fn assert_carrier_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
 
 /// The create path's one default grant: the declared capability set, space-wide, owned by the
 /// Mind's owner.
-async fn assert_owner_grant_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
+async fn assert_owner_grant_seed(connection: &ConnectionHandle, spec: &Spec) {
     let rows: Vec<(Option<String>, bool, String)> = sqlx::query_as(
         "SELECT subject_id, shared_access, capabilities_json FROM memory_grants \
          WHERE space_id = ? AND principal_id = ? AND revoked_at IS NULL \
@@ -1478,7 +1490,7 @@ async fn assert_owner_grant_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
     )
     .bind(mind_id(spec, "a"))
     .bind(&spec.owner)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("the seeded owner grants");
     let mut declared = spec.seed.owner_grant.capabilities.clone();
@@ -1504,7 +1516,7 @@ async fn assert_owner_grant_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
 
 /// The reflection basis: one live memory record and the personality profile the pinned
 /// projection requires. Seeded in both settings, so the only difference is enablement.
-async fn seed_reflection_state(pool: &sqlx::SqlitePool, spec: &Spec) {
+async fn seed_reflection_state(connection: &ConnectionHandle, spec: &Spec) {
     let reflections = &spec.seed.reflections;
     let basis = &reflections.basis;
     sqlx::query(
@@ -1530,7 +1542,7 @@ async fn seed_reflection_state(pool: &sqlx::SqlitePool, spec: &Spec) {
     )
     .bind(&spec.now)
     .bind(&spec.now)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed the reflection basis record");
 
@@ -1546,7 +1558,7 @@ async fn seed_reflection_state(pool: &sqlx::SqlitePool, spec: &Spec) {
     .bind(profile.document.to_string())
     .bind(&spec.now)
     .bind(&spec.now)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed the reflection profile");
 }
@@ -1555,7 +1567,7 @@ async fn seed_reflection_state(pool: &sqlx::SqlitePool, spec: &Spec) {
 /// as a memory record so the frame — which has no reflection channel of its own — carries the
 /// reflection's own bytes.
 async fn seed_reflection_image(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     spec: &Spec,
     mind: &Mind,
 ) -> ReflectionSeeded {
@@ -1563,7 +1575,11 @@ async fn seed_reflection_image(
     let adapter = MemoryAdapter::new(true);
     let principal = principal_of(spec);
     let selection = json!({ "mode": "subject_all" });
-    let mut tx = pool.begin().await.expect("begin the reflection state");
+    let mut lease = connection.acquire().await.expect("conn");
+    let mut tx = lease
+        .transaction()
+        .await
+        .expect("begin the reflection state");
     let state = ready_stage(
         adapter
             .get_reflection_state(
@@ -1599,10 +1615,15 @@ async fn seed_reflection_image(
         other => panic!("expected a leased reflection, got {other:?}"),
     };
     tx.commit().await.expect("commit the reflection lease");
+    drop(lease);
 
     let effect = work.compose();
     let body_text = effect.body_text.clone();
-    let mut tx = pool.begin().await.expect("begin the reflection completion");
+    let mut lease = connection.acquire().await.expect("conn");
+    let mut tx = lease
+        .transaction()
+        .await
+        .expect("begin the reflection completion");
     let completed = expect_ok(
         adapter.complete_reflection(&mut tx, effect).await,
         "the reflection completion",
@@ -1612,6 +1633,7 @@ async fn seed_reflection_image(
         .expect("the reflection id")
         .to_owned();
     tx.commit().await.expect("commit the reflection");
+    drop(lease);
 
     let capture_spec = &reflections.capture;
     let content = json!({ "text": body_text });
@@ -1654,10 +1676,15 @@ async fn seed_reflection_image(
     }
 }
 
-/// The enabled setting on the same pool: the production adapter lists the generated reflection.
-async fn assert_reflection_state_visible(pool: &sqlx::SqlitePool, spec: &Spec, expected: &str) {
-    let mut tx = pool
-        .begin()
+/// The enabled setting on the same connection: the production adapter lists the generated reflection.
+async fn assert_reflection_state_visible(
+    connection: &ConnectionHandle,
+    spec: &Spec,
+    expected: &str,
+) {
+    let mut lease = connection.acquire().await.expect("conn");
+    let mut tx = lease
+        .transaction()
         .await
         .expect("begin the enabled reflection state");
     let state = ready_stage(
@@ -1681,13 +1708,15 @@ async fn assert_reflection_state_visible(pool: &sqlx::SqlitePool, spec: &Spec, e
     tx.rollback()
         .await
         .expect("rollback the enabled reflection state");
+    drop(lease);
 }
 
 /// The disabled setting's evidence: the reflection op itself is refused, so no reflection can
 /// be generated and no reflection body reaches the frame.
-async fn assert_reflections_refused(pool: &sqlx::SqlitePool, spec: &Spec) {
-    let mut tx = pool
-        .begin()
+async fn assert_reflections_refused(connection: &ConnectionHandle, spec: &Spec) {
+    let mut lease = connection.acquire().await.expect("conn");
+    let mut tx = lease
+        .transaction()
         .await
         .expect("begin the disabled reflection state");
     let result = MemoryAdapter::new(false)
@@ -1712,6 +1741,7 @@ async fn assert_reflections_refused(pool: &sqlx::SqlitePool, spec: &Spec) {
     tx.rollback()
         .await
         .expect("rollback the disabled reflection state");
+    drop(lease);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1881,7 +1911,7 @@ impl Harness {
                     frame_tool::assemble(
                         &self.fixture.principal,
                         &self.fixture.repos,
-                        &self.fixture.pool,
+                        &self.fixture.connection,
                         true,
                         args.clone(),
                     )
@@ -2339,7 +2369,7 @@ async fn fixture_grant_snapshot(fixture: &Fixture) -> String {
     )
     .bind(mind_id(&fixture.spec, "a"))
     .bind(&fixture.spec.owner)
-    .fetch_all(&fixture.pool)
+    .fetch_all(&mut *fixture.connection.acquire().await.expect("conn"))
     .await
     .expect("the fixture grants");
     let grants: Vec<Value> = rows
@@ -2665,13 +2695,13 @@ async fn the_seed_entrypoint_builds_the_declared_state_in_both_settings() {
         assert_seed_state(&fixture).await;
         if reflections {
             assert_reflection_state_visible(
-                &fixture.pool,
+                &fixture.connection,
                 &fixture.spec,
                 &fixture.reflection.reflection_id,
             )
             .await;
         } else {
-            assert_reflections_refused(&fixture.pool, &fixture.spec).await;
+            assert_reflections_refused(&fixture.connection, &fixture.spec).await;
         }
         bodies.push(fixture.reflection.body_text.clone());
         reports.push(seed_report(&fixture).await);
@@ -2734,13 +2764,13 @@ async fn seed_parity_fixture_for_the_binding_form() {
     assert_seed_state(&fixture).await;
     if reflections {
         assert_reflection_state_visible(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.spec,
             &fixture.reflection.reflection_id,
         )
         .await;
     } else {
-        assert_reflections_refused(&fixture.pool, &fixture.spec).await;
+        assert_reflections_refused(&fixture.connection, &fixture.spec).await;
     }
     let path = write_seed_report(&fixture)
         .await
@@ -2919,7 +2949,7 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
     let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
         .await
         .expect("the seeded tenant store");
-    let pool = store.pool();
+    let connection = store.connection();
     let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
     let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
     let collection = primary_collection(&spec, "a");
@@ -2936,7 +2966,7 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
     )
     .bind(&collection)
     .bind("spec.p3")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("the projected document");
     let cursor_before: (i64, String) = sqlx::query_as(
@@ -2944,7 +2974,7 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
     )
     .bind(&collection)
     .bind("spec.p3")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("the projection cursor");
 
@@ -2969,7 +2999,7 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
     )
     .bind(&collection)
     .bind("spec.p3")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("the projected document");
     let cursor_after: (i64, String) = sqlx::query_as(
@@ -2977,7 +3007,7 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
     )
     .bind(&collection)
     .bind("spec.p3")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("the projection cursor");
     assert_eq!(head_before.commit, head_after.commit);
@@ -3047,7 +3077,7 @@ async fn p14_delete_and_replay() {
 /// setting-insensitive: `FrameComposition`'s recall binding is constructed with `reflections =
 /// false` and `SpiMindWorkflows::assemble_mind_frame` reads the injected frame session, not the
 /// workflow binding's adapter. The frame's version vector still names the reflection-derived
-/// record, and the same pool proves the setting is real (the enabled adapter lists the
+/// record, and the same connection proves the setting is real (the enabled adapter lists the
 /// reflection; the disabled one refuses the op). The harness therefore asserts cross-form
 /// equality over equivalent state and records the invariant here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3064,7 +3094,7 @@ async fn frame_bytes_do_not_depend_on_the_reflections_setting() {
         frame_tool::assemble(
             &fixture.principal,
             &fixture.repos,
-            &fixture.pool,
+            &fixture.connection,
             false,
             args.clone(),
         )
@@ -3074,7 +3104,7 @@ async fn frame_bytes_do_not_depend_on_the_reflections_setting() {
         frame_tool::assemble(
             &fixture.principal,
             &fixture.repos,
-            &fixture.pool,
+            &fixture.connection,
             true,
             args.clone(),
         )
@@ -3126,8 +3156,13 @@ async fn frame_bytes_do_not_depend_on_the_reflections_setting() {
         "the frame reports the reflection record as unanchored"
     );
 
-    assert_reflection_state_visible(&fixture.pool, &fixture.spec, &reflection.reflection_id).await;
-    assert_reflections_refused(&fixture.pool, &fixture.spec).await;
+    assert_reflection_state_visible(
+        &fixture.connection,
+        &fixture.spec,
+        &reflection.reflection_id,
+    )
+    .await;
+    assert_reflections_refused(&fixture.connection, &fixture.spec).await;
 }
 
 /// Frame parity over the reflection-bearing state, one freshly seeded fixture per vector:

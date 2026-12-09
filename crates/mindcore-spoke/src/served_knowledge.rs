@@ -4439,7 +4439,7 @@ mod tests {
         tempfile::TempDir,
         Arc<mindcore_knowledge::store::GitDocumentStore>,
         ProjectionReadBinding,
-        SqlitePool,
+        mindcore_sqlite::ConnectionHandle,
         DocumentRef,
     ) {
         use mindcore_spi::knowledge::StageRequest;
@@ -4458,7 +4458,7 @@ mod tests {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => panic!("the tenant store: {reject:?}"),
         };
-        let pool = authority.pool.clone();
+        let connection = authority.connection.clone();
         let document = DocumentRef {
             collection: "mind:spc_wren".to_owned(),
             entry_id: "spec.rules".to_owned(),
@@ -4479,7 +4479,7 @@ mod tests {
             .await
             .expect("the first head");
         match crate::entry::catchup::catch_up_collection(
-            &pool,
+            &connection,
             store.as_ref(),
             &document.collection,
         )
@@ -4489,10 +4489,10 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
         }
         let binding = ProjectionReadBinding::new(
-            pool.clone(),
+            connection.clone(),
             store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
         );
-        (dir, store, binding, pool, document)
+        (dir, store, binding, connection, document)
     }
 
     /// What the probe observed about one paused search. A scenario may only judge the refusal
@@ -4636,7 +4636,7 @@ mod tests {
         std::path::PathBuf,
         Arc<mindcore_knowledge::store::GitDocumentStore>,
         ProjectionReadBinding,
-        SqlitePool,
+        mindcore_sqlite::ConnectionHandle,
         String,
     ) {
         use mindcore_base::boundary::CallerId;
@@ -4653,10 +4653,14 @@ mod tests {
             SpokeResult::Ok(authority) => authority,
             SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
         };
-        let pool = authority.pool.clone();
+        let connection = authority.connection.clone();
         let collection = "mind:spc_wren".to_owned();
         // The registry row comes first: its collection must not already be occupied.
-        let mut tx = pool.begin().await.expect("begin the Mind");
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the Mind");
         match mindcore_sqlite::minds::create(
             &mut tx,
             &mindcore_sqlite::minds::CreateMind {
@@ -4671,6 +4675,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the Mind: {reject:?}"),
         }
         tx.commit().await.expect("commit the Mind");
+        drop(lease);
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let store = match repos.for_tenant("acme").await {
             SpokeResult::Ok(store) => store,
@@ -4700,7 +4705,11 @@ mod tests {
                 .publish(&attempt, &staged)
                 .await
                 .expect("a published head");
-            let mut tx = pool.begin().await.expect("begin the disclosure row");
+            let mut lease = connection.acquire().await.expect("the tenant's connection");
+            let mut tx = lease
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .expect("begin the disclosure row");
             match mindcore_sqlite::write_entry(
                 &mut tx,
                 &collection,
@@ -4730,17 +4739,20 @@ mod tests {
                 SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
             }
             tx.commit().await.expect("commit the disclosure row");
+            drop(lease);
         }
-        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+        match crate::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
+            .await
+        {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
         }
         let binding = ProjectionReadBinding::new(
-            pool.clone(),
+            connection.clone(),
             store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
         );
         let database = authority.directory.join("authority.sqlite3");
-        (dir, database, store, binding, pool, collection)
+        (dir, database, store, binding, connection, collection)
     }
 
     /// A concurrent reprojection cannot mix versions into an outline: the statement answers only
@@ -4749,7 +4761,8 @@ mod tests {
     async fn an_outline_is_one_pinned_snapshot_under_a_concurrent_reprojection() {
         use mindcore_spi::knowledge::StageRequest;
 
-        let (_dir, database, store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let (_dir, database, store, binding, connection, collection) =
+            admitted_ranking_fixture().await;
         let document = DocumentRef {
             collection: collection.clone(),
             entry_id: "spec.first".to_owned(),
@@ -4777,11 +4790,13 @@ mod tests {
             .publish(&attempt, &second)
             .await
             .expect("the second head");
-        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+        match crate::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
+            .await
+        {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
         }
-        let admission = SqliteReadAdmission::new(pool.clone(), "p_reader");
+        let admission = SqliteReadAdmission::new(connection.clone(), "p_reader");
         let served = ServedLayeredRead {
             binding,
             admission,
@@ -4790,7 +4805,7 @@ mod tests {
             services: HostServices::single_threaded(),
         };
 
-        // The outline holds the fixture pool's only connection inside its read transaction, so the
+        // The outline holds the fixture connection inside its read transaction, so the
         // reprojection lands on a second connection to the same database.
         let second = mindcore_sqlite::MindStore::open(&database)
             .await
@@ -4818,7 +4833,7 @@ mod tests {
                 .await
                 .expect("the third head");
             match crate::entry::catchup::catch_up_collection(
-                &second.pool(),
+                &second.connection(),
                 store.as_ref(),
                 &collection,
             )
@@ -4853,14 +4868,18 @@ mod tests {
     }
 
     /// Retire one document's disclosure record: the authority that admitted it is gone.
-    async fn revoke_disclosure(pool: &SqlitePool, collection: &str, entry_id: &str) {
+    async fn revoke_disclosure(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        collection: &str,
+        entry_id: &str,
+    ) {
         sqlx::query(
             "UPDATE knowledge_entries SET revoked_at = '2020-01-01T00:00:00Z' \
              WHERE collection = ? AND entry_id = ?",
         )
         .bind(collection)
         .bind(entry_id)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the revocation");
     }
@@ -4872,21 +4891,27 @@ mod tests {
     /// answering a page that candidate decided.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_candidate_deauthorized_under_the_ranking_read_refuses() {
-        let (_dir, _database, _store, binding, pool, collection) = admitted_ranking_fixture().await;
-        let admission = SqliteReadAdmission::new(pool.clone(), "p_reader");
-        let first_pool = pool.clone();
+        let (_dir, _database, _store, binding, connection, collection) =
+            admitted_ranking_fixture().await;
+        let admission = SqliteReadAdmission::new(connection.clone(), "p_reader");
+        let first_connection = connection.clone();
         let first_collection = collection.clone();
-        let second_pool = pool.clone();
+        let second_connection = connection.clone();
         let second_collection = collection.clone();
-        let (answer, report) = admitted_search_paused(
-            &binding,
-            &admission,
-            &collection,
-            1,
-            async move { revoke_disclosure(&first_pool, &first_collection, "spec.first").await },
-            async move { revoke_disclosure(&second_pool, &second_collection, "spec.second").await },
-        )
-        .await;
+        let (answer, report) =
+            admitted_search_paused(
+                &binding,
+                &admission,
+                &collection,
+                1,
+                async move {
+                    revoke_disclosure(&first_connection, &first_collection, "spec.first").await
+                },
+                async move {
+                    revoke_disclosure(&second_connection, &second_collection, "spec.second").await
+                },
+            )
+            .await;
         expect_full_interleaving(&report);
         match answer {
             Err(KnowledgeError::ViewStale) => {}
@@ -4912,7 +4937,7 @@ mod tests {
     async fn reprojection_under_ranking_refuses() {
         use mindcore_spi::knowledge::StageRequest;
 
-        let (_dir, store, binding, pool, document) = ranking_fixture().await;
+        let (_dir, store, binding, connection, document) = ranking_fixture().await;
         let attempt = store.begin_attempt().await.expect("an attempt");
         let (answer, report) = search_paused(
             binding,
@@ -4933,7 +4958,7 @@ mod tests {
                     .await
                     .expect("the second head");
                 match crate::entry::catchup::catch_up_collection(
-                    &pool,
+                    &connection,
                     store.as_ref(),
                     &document.collection,
                 )
@@ -4960,17 +4985,22 @@ mod tests {
     async fn kind_rebuild_under_ranking_refuses() {
         use mindcore_sqlite::projection::{read_document, replace_document, ProjectionRows};
 
-        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
+        let (_dir, _store, binding, connection, document) = ranking_fixture().await;
         let (answer, report) = search_paused(
             binding,
             &document,
             async {
-                let stored =
-                    match read_document(&pool, &document.collection, &document.entry_id).await {
-                        SpokeResult::Ok(Some(stored)) => stored,
-                        SpokeResult::Ok(None) => panic!("the fixture's projection"),
-                        SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
-                    };
+                let stored = match read_document(
+                    &connection,
+                    &document.collection,
+                    &document.entry_id,
+                )
+                .await
+                {
+                    SpokeResult::Ok(Some(stored)) => stored,
+                    SpokeResult::Ok(None) => panic!("the fixture's projection"),
+                    SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+                };
                 let cursor = stored.cursor.expect("the fixture's cursor");
                 let mut rows = ProjectionRows {
                     document: stored.document,
@@ -4982,7 +5012,7 @@ mod tests {
                 for section in &mut rows.sections {
                     section.kind = "rule".to_owned();
                 }
-                match replace_document(&pool, Some(&cursor.fence()), &rows).await {
+                match replace_document(&connection, Some(&cursor.fence()), &rows).await {
                     SpokeResult::Ok(true) => {}
                     SpokeResult::Ok(false) => panic!("the kind rebuild was fenced out"),
                     SpokeResult::Reject(reject) => panic!("the kind rebuild: {reject:?}"),
@@ -5006,12 +5036,13 @@ mod tests {
     async fn aba_restore_under_ranking_refuses() {
         use mindcore_sqlite::projection::{read_document, replace_document, ProjectionRows};
 
-        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
-        let stored = match read_document(&pool, &document.collection, &document.entry_id).await {
-            SpokeResult::Ok(Some(stored)) => stored,
-            SpokeResult::Ok(None) => panic!("the fixture's projection"),
-            SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
-        };
+        let (_dir, _store, binding, connection, document) = ranking_fixture().await;
+        let stored =
+            match read_document(&connection, &document.collection, &document.entry_id).await {
+                SpokeResult::Ok(Some(stored)) => stored,
+                SpokeResult::Ok(None) => panic!("the fixture's projection"),
+                SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+            };
         let fence = stored.cursor.expect("the fixture's cursor").fence();
         let mut excluded = ProjectionRows {
             document: stored.document.clone(),
@@ -5034,13 +5065,13 @@ mod tests {
             binding,
             &document,
             async {
-                match replace_document(&pool, Some(&fence), &excluded).await {
+                match replace_document(&connection, Some(&fence), &excluded).await {
                     SpokeResult::Ok(true) => {}
                     other => panic!("the flip to the excluded kind: {other:?}"),
                 }
             },
             async {
-                match replace_document(&pool, Some(&fence), &admitted).await {
+                match replace_document(&connection, Some(&fence), &admitted).await {
                     SpokeResult::Ok(true) => {}
                     other => panic!("the restore to the admitted kind: {other:?}"),
                 }
@@ -5065,12 +5096,13 @@ mod tests {
             drop_derived, read_document, replace_document, ProjectionRows,
         };
 
-        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
-        let stored = match read_document(&pool, &document.collection, &document.entry_id).await {
-            SpokeResult::Ok(Some(stored)) => stored,
-            SpokeResult::Ok(None) => panic!("the fixture's projection"),
-            SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
-        };
+        let (_dir, _store, binding, connection, document) = ranking_fixture().await;
+        let stored =
+            match read_document(&connection, &document.collection, &document.entry_id).await {
+                SpokeResult::Ok(Some(stored)) => stored,
+                SpokeResult::Ok(None) => panic!("the fixture's projection"),
+                SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+            };
         let rows = ProjectionRows {
             document: stored.document,
             sections: stored.sections,
@@ -5082,7 +5114,7 @@ mod tests {
             binding,
             &document,
             async {
-                match drop_derived(&pool).await {
+                match drop_derived(&connection).await {
                     SpokeResult::Ok(dropped) => {
                         assert!(
                             dropped.contains(&"projection_cursors".to_owned()),
@@ -5093,7 +5125,7 @@ mod tests {
                 }
             },
             async {
-                match replace_document(&pool, None, &rows).await {
+                match replace_document(&connection, None, &rows).await {
                     SpokeResult::Ok(true) => {}
                     other => panic!("the replay: {other:?}"),
                 }
@@ -5143,8 +5175,12 @@ mod tests {
         let mind_store = MindStore::open(&authority.directory.join("authority.sqlite3"))
             .await
             .expect("a migrated store");
-        let pool = mind_store.pool();
-        let mut tx = pool.begin().await.expect("begin the Mind");
+        let connection = mind_store.connection();
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the Mind");
         match mindcore_sqlite::minds::create(
             &mut tx,
             &CreateMind {
@@ -5159,7 +5195,8 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the Mind: {reject:?}"),
         }
         tx.commit().await.expect("commit the Mind");
-        match crate::entry::activation::activate(&pool).await {
+        drop(lease);
+        match crate::entry::activation::activate(&connection).await {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("activation: {reject:?}"),
         }
@@ -5177,7 +5214,7 @@ mod tests {
                 .expect("capabilities"),
         )
         .bind("2026-12-03T00:00:00.000Z")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the grant");
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
@@ -5373,7 +5410,8 @@ mod tests {
             }
         }
 
-        let (_dir, _database, store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let (_dir, _database, store, binding, connection, collection) =
+            admitted_ranking_fixture().await;
         let entry_id = "spec.many";
         let body = "---\ncanonical_path: docs/spec.many.md\nsummary: the many revision\n---\n\n\
                     # spec.many\n\n## alpha {#alpha kind=policy}\n\nalpha text\n\n\
@@ -5398,7 +5436,11 @@ mod tests {
             .publish(&attempt, &staged)
             .await
             .expect("a published head");
-        let mut tx = pool.begin().await.expect("begin the disclosure row");
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the disclosure row");
         match mindcore_sqlite::write_entry(
             &mut tx,
             &collection,
@@ -5428,7 +5470,10 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
         }
         tx.commit().await.expect("commit the disclosure row");
-        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+        drop(lease);
+        match crate::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
+            .await
+        {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
         }
@@ -5439,7 +5484,7 @@ mod tests {
         });
         let served = ServedLayeredRead {
             binding,
-            admission: SqliteReadAdmission::new(pool, "p_reader"),
+            admission: SqliteReadAdmission::new(connection, "p_reader"),
             mind: "spc_wren".to_owned(),
             documents: counting.clone() as Arc<dyn DocumentStore>,
             services: HostServices::single_threaded(),

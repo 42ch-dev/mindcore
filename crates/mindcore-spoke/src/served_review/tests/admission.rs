@@ -125,7 +125,13 @@ async fn a_grant_withdrawn_after_admission_refuses_before_the_probe_writes() {
     };
     let _ = reached.recv().await;
     sqlx::query("UPDATE memory_grants SET revoked_at = '2026-12-04T10:00:00.000Z'")
-        .execute(&fixture.pool)
+        .execute(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the withdrawal");
     let _ = release.send(());
@@ -150,7 +156,7 @@ async fn a_grant_withdrawn_after_admission_refuses_before_the_probe_writes() {
 async fn a_published_documents_metadata_row_is_not_a_listed_row_and_a_delete_keeps_it_gone() {
     let fixture = Fixture::open_tenant().await;
     expect_ok(
-        crate::entry::activation::activate(&fixture.pool).await,
+        crate::entry::activation::activate(&fixture.connection).await,
         "the empty tenant's activation",
     );
     let (first, first_digest) = request_identity();
@@ -179,12 +185,21 @@ async fn a_published_documents_metadata_row_is_not_a_listed_row_and_a_delete_kee
     assert_eq!(fixture.rows_of("spec.source").await, 1);
 
     // The ordinary row list is unchanged by the publish.
-    let mut transaction = fixture.pool.begin().await.expect("begin the list");
+    let mut lease = fixture
+        .connection
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut transaction = lease
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin the list");
     let listed = expect_ok(
         mindcore_sqlite::list_entries_in(&mut transaction, &fixture.collection).await,
         "the ordinary list",
     );
     transaction.commit().await.expect("end the list");
+    drop(lease);
     assert!(
         listed.iter().all(|entry| entry.entry_id != "spec.source"),
         "the metadata row is not a knowledge row"
@@ -202,7 +217,15 @@ async fn a_published_documents_metadata_row_is_not_a_listed_row_and_a_delete_kee
         0,
         "the delete removed it"
     );
-    let mut transaction = fixture.pool.begin().await.expect("begin the list");
+    let mut lease = fixture
+        .connection
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut transaction = lease
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin the list");
     let admitted = expect_ok(
         mindcore_sqlite::history_document_admitted_in(
             &mut transaction,
@@ -214,6 +237,7 @@ async fn a_published_documents_metadata_row_is_not_a_listed_row_and_a_delete_kee
         "the admission read",
     );
     transaction.commit().await.expect("end the read");
+    drop(lease);
     assert!(!admitted, "a deleted document is not admitted");
 
     // An older non-delete replay cannot recreate it: step 8 reads the host's own head.
@@ -241,7 +265,7 @@ async fn a_metadata_row_that_outlives_its_document_does_not_admit_it() {
     let _guard = fault_guard().await;
     let fixture = Fixture::open_tenant().await;
     expect_ok(
-        crate::entry::activation::activate(&fixture.pool).await,
+        crate::entry::activation::activate(&fixture.connection).await,
         "the empty tenant's activation",
     );
     expect_ok(
@@ -386,7 +410,13 @@ async fn a_routed_put_fault_is_the_fixed_storage_refusal() {
     let fixture = Fixture::open().await;
     let routed = RoutedKnowledgeStore::new(Arc::clone(&fixture.authorities));
     sqlx::query("ALTER TABLE knowledge_entries RENAME TO knowledge_entries_hidden")
-        .execute(&fixture.pool)
+        .execute(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the fault");
     let refused = expect_refused(
@@ -454,7 +484,13 @@ async fn a_guard_cannot_write_a_document_through_the_row_boundary() {
     );
     let rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = 'ke_row'")
-            .fetch_one(&fixture.pool)
+            .fetch_one(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the row count");
     assert_eq!(rows, 0, "no row was written");
@@ -520,7 +556,7 @@ async fn a_gate_publish_creates_the_metadata_row_review_admission_reads() {
 async fn a_replay_restores_a_metadata_row_the_publish_committed() {
     let fixture = Fixture::open_tenant().await;
     expect_ok(
-        crate::entry::activation::activate(&fixture.pool).await,
+        crate::entry::activation::activate(&fixture.connection).await,
         "the empty tenant's activation",
     );
     let (request_id, request_digest) = request_identity();
@@ -541,7 +577,13 @@ async fn a_replay_restores_a_metadata_row_the_publish_committed() {
     // The row the publish committed is gone: what a crash between I2 and step 8 leaves behind.
     sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.source'")
         .bind(&fixture.collection)
-        .execute(&fixture.pool)
+        .execute(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the removed row");
     assert_eq!(fixture.rows_of("spec.source").await, 0);
@@ -579,9 +621,13 @@ async fn a_replay_restores_a_metadata_row_the_publish_committed() {
     );
 
     // Admission reads the restored row.
-    let mut transaction = fixture
-        .pool
-        .begin()
+    let mut lease = fixture
+        .connection
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut transaction = lease
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin the admission read");
     let admitted = expect_ok(
@@ -595,6 +641,7 @@ async fn a_replay_restores_a_metadata_row_the_publish_committed() {
         "the admission read",
     );
     transaction.rollback().await.expect("end the read");
+    drop(lease);
     assert!(admitted, "review admission sees the document again");
 }
 
@@ -611,7 +658,15 @@ async fn an_existing_published_row_does_not_let_another_type_through_the_shared_
         "the publish seated the row"
     );
     let entry = fixture.metadata_entry("spec.source", "claim");
-    let mut transaction = fixture.pool.begin().await.expect("begin the write");
+    let mut lease = fixture
+        .connection
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut transaction = lease
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin the write");
     let refused = expect_refused(
         mindcore_sqlite::write_entry(&mut transaction, &fixture.collection, entry, None).await,
         "a dynamic row under a published document's id",
@@ -619,6 +674,7 @@ async fn an_existing_published_row_does_not_let_another_type_through_the_shared_
     assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
     assert_eq!(reason_of(&refused), DOCUMENT_NAMESPACE_RESERVED);
     transaction.rollback().await.expect("roll the write back");
+    drop(lease);
     assert_eq!(
         fixture.rows_of("spec.source").await,
         1,
@@ -643,7 +699,7 @@ async fn a_published_claim_admits_the_documents_metadata_row_and_no_other_claim_
     // call meets its own write — the idempotency every later publish relies on.
     let published = Fixture::open_tenant().await;
     expect_ok(
-        crate::entry::activation::activate(&published.pool).await,
+        crate::entry::activation::activate(&published.connection).await,
         "the empty tenant's activation",
     );
     expect_ok(
@@ -689,12 +745,11 @@ async fn a_published_claim_admits_the_documents_metadata_row_and_no_other_claim_
     // A non-document row under the same published id is not a metadata row: the entry refuses it
     // before anything is written, and neither the row, the claim nor the head moves.
     let refused = expect_refused(
-        crate::entry::review::write_document_metadata(
-            &published.pool,
+        crate::entry::host_fixture::write_document_metadata(
+            &published.connection,
             &published.collection,
             published.metadata_entry("spec.source", "claim"),
-        )
-        .await,
+        ),
         "a dynamic row under a published document's id",
     );
     assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
@@ -713,7 +768,7 @@ async fn a_published_claim_admits_the_documents_metadata_row_and_no_other_claim_
     // `absent`: an activated tenant with no claim and no row refuses exactly as before.
     let absent = Fixture::open_tenant().await;
     expect_ok(
-        crate::entry::activation::activate(&absent.pool).await,
+        crate::entry::activation::activate(&absent.connection).await,
         "the second tenant's activation",
     );
     let refused = expect_refused(
@@ -728,10 +783,18 @@ async fn a_published_claim_admits_the_documents_metadata_row_and_no_other_claim_
     // `reserved`: an attempt holds the id, and the row is still refused.
     let reserved = Fixture::open_tenant().await;
     expect_ok(
-        crate::entry::activation::activate(&reserved.pool).await,
+        crate::entry::activation::activate(&reserved.connection).await,
         "the third tenant's activation",
     );
-    let mut tx = reserved.pool.begin().await.expect("begin the claim");
+    let mut lease = reserved
+        .connection
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut tx = lease
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin the claim");
     expect_ok(
         reserve_claim_row(
             &mut tx,
@@ -746,6 +809,7 @@ async fn a_published_claim_admits_the_documents_metadata_row_and_no_other_claim_
         "the reserved claim",
     );
     tx.commit().await.expect("commit the claim");
+    drop(lease);
     let refused = expect_refused(
         reserved.try_seed_document("spec.reserved").await,
         "a metadata row under a reserved claim",
@@ -767,7 +831,7 @@ async fn a_published_claim_admits_the_documents_metadata_row_and_no_other_claim_
     let legacy = Fixture::open_tenant().await;
     legacy.seed_document().await;
     expect_ok(
-        crate::entry::activation::activate(&legacy.pool).await,
+        crate::entry::activation::activate(&legacy.connection).await,
         "the legacy tenant's activation",
     );
     let refused = expect_refused(

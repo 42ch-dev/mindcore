@@ -27,13 +27,13 @@ use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MindKnowledgePort};
-use mindcore_sqlite::bind_caller;
+use mindcore_sqlite::{bind_caller, ConnectionHandle};
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::host_capability_manifest::ToolDescriptor;
 use spoke_schemas::{KnowledgeEntry, MemoryCaptureRequest, MemoryRecallRequest, Principal};
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 
 use crate::providers::{workflow_reject, workflow_retryable, MindProviders};
 use crate::scoped_read::{
@@ -77,26 +77,26 @@ pub(crate) struct WorkflowTools {
     providers: MindProviders,
     /// The surface's execution seams, from the store it serves.
     services: HostServices,
-    pool: SqlitePool,
+    /// `connection` serves the Mind registry reads a carrier resolution needs.
+    connection: ConnectionHandle,
 }
 
 impl WorkflowTools {
     /// Bind the tools to one workflow engine, the host's peer-to-principal admission, its
-    /// providers and the execution seams the surface composed. `pool` serves the Mind registry
-    /// reads a carrier resolution needs.
+    /// providers, the execution seams the surface composed and the connection it serves.
     pub fn new(
         workflows: Arc<dyn MindWorkflows>,
         principals: MemoryAdmission,
         providers: MindProviders,
         services: HostServices,
-        pool: SqlitePool,
+        connection: ConnectionHandle,
     ) -> Self {
         Self {
             workflows,
             principals,
             providers,
             services,
-            pool,
+            connection,
         }
     }
 
@@ -182,7 +182,7 @@ impl WorkflowTools {
             Arc::clone(&self.principals),
             self.providers.clone(),
             self.services.clone(),
-            self.pool.clone(),
+            self.connection.clone(),
             capability_id,
             peer_id,
             arguments,
@@ -195,21 +195,21 @@ impl WorkflowTools {
         let principals = Arc::clone(&self.principals);
         let providers = self.providers.clone();
         let services = self.services.clone();
-        let pool = self.pool.clone();
+        let connection = self.connection.clone();
         ToolRegistration::new(descriptor, move |responder| {
             let session: Weak<ConnectResponder> = Arc::downgrade(responder);
             let workflows = Arc::clone(&workflows);
             let principals = Arc::clone(&principals);
             let providers = providers.clone();
             let services = services.clone();
-            let pool = pool.clone();
+            let connection = connection.clone();
             let handler: ToolHandler = Arc::new(move |arguments: Value| {
                 let session = session.clone();
                 let workflows = Arc::clone(&workflows);
                 let principals = Arc::clone(&principals);
                 let providers = providers.clone();
                 let services = services.clone();
-                let pool = pool.clone();
+                let connection = connection.clone();
                 Box::pin(async move {
                     let peer_id = match authenticated_peer(&session) {
                         Ok(peer_id) => peer_id,
@@ -220,7 +220,7 @@ impl WorkflowTools {
                         principals,
                         providers,
                         services,
-                        pool,
+                        connection,
                         capability_id,
                         &peer_id,
                         arguments,
@@ -463,7 +463,7 @@ pub(crate) struct ExtensionTools {
     split: Arc<SplitKnowledgePort>,
     scoped: Arc<ScopedKnowledge>,
     repos: Arc<TenantRepos>,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     principals: MemoryAdmission,
     principal_tenants: Arc<BTreeMap<String, String>>,
     reflections: bool,
@@ -475,7 +475,7 @@ impl ExtensionTools {
         port: Arc<MindKnowledgePort>,
         split: Arc<SplitKnowledgePort>,
         repos: Arc<TenantRepos>,
-        pool: SqlitePool,
+        connection: ConnectionHandle,
         principals: MemoryAdmission,
         principal_tenants: Arc<BTreeMap<String, String>>,
         reflections: bool,
@@ -490,7 +490,7 @@ impl ExtensionTools {
             port,
             split,
             repos,
-            pool,
+            connection,
             principals,
             principal_tenants,
             reflections,
@@ -554,7 +554,7 @@ impl ExtensionTools {
         let split = Arc::clone(&self.split);
         let scoped = Arc::clone(&self.scoped);
         let repos = Arc::clone(&self.repos);
-        let pool = self.pool.clone();
+        let connection = self.connection.clone();
         let principals = Arc::clone(&self.principals);
         let principal_tenants = Arc::clone(&self.principal_tenants);
         let reflections = self.reflections;
@@ -564,7 +564,7 @@ impl ExtensionTools {
             let split = Arc::clone(&split);
             let scoped = Arc::clone(&scoped);
             let repos = Arc::clone(&repos);
-            let pool = pool.clone();
+            let connection = connection.clone();
             let principals = Arc::clone(&principals);
             let principal_tenants = Arc::clone(&principal_tenants);
             let handler: ToolHandler = Arc::new(move |arguments: Value| {
@@ -573,7 +573,7 @@ impl ExtensionTools {
                 let split = Arc::clone(&split);
                 let scoped = Arc::clone(&scoped);
                 let repos = Arc::clone(&repos);
-                let pool = pool.clone();
+                let connection = connection.clone();
                 let principals = Arc::clone(&principals);
                 let principal_tenants = Arc::clone(&principal_tenants);
                 Box::pin(async move {
@@ -589,7 +589,7 @@ impl ExtensionTools {
                         return crate::frame_tool::assemble(
                             &principal,
                             &repos,
-                            &pool,
+                            &connection,
                             reflections,
                             arguments,
                         )
@@ -1289,7 +1289,7 @@ async fn serve(
     principals: MemoryAdmission,
     providers: MindProviders,
     services: HostServices,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     capability_id: &str,
     peer_id: &str,
     arguments: Value,
@@ -1310,11 +1310,11 @@ async fn serve(
                 arguments,
                 &providers,
                 &services,
-                &pool,
+                &connection,
             )
             .await
         }
-        READ_COGNITION => read_cognition(&principal, arguments, &pool).await,
+        READ_COGNITION => read_cognition(&principal, arguments, &connection).await,
         other => SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
             message: format!("unknown mindcore tool {other}"),
@@ -1392,7 +1392,7 @@ async fn deliberate(
     arguments: Value,
     providers: &MindProviders,
     services: &HostServices,
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
 ) -> SpokeResult<Value> {
     let arguments: DeliberateArguments = match decode(arguments) {
         Ok(arguments) => arguments,
@@ -1402,7 +1402,11 @@ async fn deliberate(
     let started = Instant::now();
     let carrier_entry_id = match tokio::time::timeout(
         budget,
-        mindcore_spoke::admitted_carrier_entry(pool, &principal.principal_id, &arguments.space_id),
+        mindcore_spoke::admitted_carrier_entry(
+            connection,
+            &principal.principal_id,
+            &arguments.space_id,
+        ),
     )
     .await
     {
@@ -1463,25 +1467,34 @@ async fn deliberate(
 async fn read_cognition(
     principal: &Principal,
     arguments: Value,
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
 ) -> SpokeResult<Value> {
     let arguments: ReadCognitionArguments = match decode(arguments) {
         Ok(arguments) => arguments,
         Err(reject) => return SpokeResult::Reject(reject),
     };
-    let mut transaction = match pool.begin().await {
+    let begin = |error: &dyn std::fmt::Display| {
+        SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message: format!("the cognition read could not begin: {error}"),
+            details: None,
+        })
+    };
+    // The lease's transaction seam is pending: the shared guard replaces this
+    // `begin_with`/`rollback`/`retire` sequence, so it keeps the lease's connection until then.
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(error) => return begin(&error),
+    };
+    let mut transaction = match lease.begin_with("BEGIN").await {
         Ok(transaction) => transaction,
-        Err(error) => {
-            return SpokeResult::Reject(SpokeReject {
-                code: SpokeRejectCode::InternalError,
-                message: format!("the cognition read could not begin: {error}"),
-                details: None,
-            })
-        }
+        Err(error) => return begin(&error),
     };
     let cognition =
         MemoryAdapter::read_cognition(&mut transaction, principal, &arguments.space_id).await;
-    drop(transaction);
+    if transaction.rollback().await.is_err() {
+        lease.retire();
+    }
     match cognition {
         Ok(cognition) => SpokeResult::Ok(json!({
             "carrier_revision": cognition.carrier_revision,

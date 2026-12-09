@@ -643,4 +643,42 @@ pub(crate) mod host_fixture {
             ran_on,
         )
     }
+
+    /// Writes one document metadata row on the tenant's own fence.
+    ///
+    /// `entry::review::write_document_metadata` still speaks the removed pool and has no production
+    /// caller; its owned form is the same transaction a test opens here on the tenant's lease.
+    pub(crate) fn write_document_metadata(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        collection: &str,
+        entry: spoke_schemas::KnowledgeEntry,
+    ) -> spoke_operations::SpokeResult<spoke_schemas::KnowledgeEntry> {
+        let mut lease = match mindcore_sqlite::LocalExecutor::run(connection.acquire()) {
+            Ok(lease) => lease,
+            Err(error) => {
+                return spoke_operations::spoke_reject(
+                    spoke_operations::SpokeRejectCode::InternalError,
+                    format!("the metadata row's lease could not be taken: {error}"),
+                    None,
+                )
+            }
+        };
+        let written = lease.fenced_until(
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            |fence| {
+                mindcore_sqlite::LocalExecutor::run(
+                    crate::entry::review::write_document_metadata_in(fence, collection, entry),
+                )
+            },
+            |answer| matches!(answer, spoke_operations::SpokeResult::Ok(_)),
+        );
+        match written {
+            Ok(answer) => answer,
+            Err(error) => spoke_operations::spoke_reject(
+                spoke_operations::SpokeRejectCode::InternalError,
+                format!("the metadata row's fence could not be completed: {error}"),
+                None,
+            ),
+        }
+    }
 }

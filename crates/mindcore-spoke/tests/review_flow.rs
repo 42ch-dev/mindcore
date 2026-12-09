@@ -8,8 +8,9 @@
 
 use std::sync::Arc;
 
+use mindcore_sqlite::ConnectionHandle;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
@@ -54,7 +55,7 @@ struct Harness {
     _dir: TempDir,
     authorities: Arc<TenantAuthorities>,
     repos: Arc<TenantRepos>,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     store: Arc<GitDocumentStore>,
     collection: String,
 }
@@ -73,7 +74,12 @@ impl Harness {
         let store = expect_ok(repos.for_tenant(TENANT).await, "the tenant's repository");
         let database = authority.directory.join("authority.sqlite3");
         let mind_store = MindStore::open(&database).await.expect("a migrated store");
-        let mut tx = mind_store.pool().begin().await.expect("begin");
+        let mut lease = mind_store
+            .connection()
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         expect_ok(
             mindcore_sqlite::minds::create(
                 &mut tx,
@@ -87,20 +93,21 @@ impl Harness {
             "the Mind registry row",
         );
         tx.commit().await.expect("commit the Mind");
-        let pool = mind_store.pool();
+        drop(lease);
+        let connection = mind_store.connection();
         let collection = knowledge_collection_of(&MindId::new(MIND));
         let harness = Self {
             _dir: dir,
             authorities,
             repos,
-            pool,
+            connection,
             store,
             collection,
         };
         // The production order: activate the empty tenant, publish v1 and v2 through the gate, and let
         // the publish seat the disclosure record review admission reads.
         expect_ok(
-            mindcore_spoke::entry::activation::activate(&harness.pool).await,
+            mindcore_spoke::entry::activation::activate(&harness.connection).await,
             "the tenant's activation",
         );
         harness
@@ -135,8 +142,13 @@ impl Harness {
             lease_expires_at: "2030-01-01T00:00:00.000000000Z",
         };
         let receipt = expect_ok(
-            mindcore_spoke::entry::gate::write(&self.pool, &self.store, &request, bare_services())
-                .await,
+            mindcore_spoke::entry::gate::write(
+                &self.connection,
+                &self.store,
+                &request,
+                bare_services(),
+            )
+            .await,
             "the gate publish",
         );
         match receipt {
@@ -237,7 +249,15 @@ impl Harness {
             status: "confirmed".to_owned(),
             updated_at: None,
         };
-        let mut tx = self.pool.begin().await.expect("begin the owner row");
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the owner row");
         expect_ok(
             mindcore_sqlite::write_entry(&mut tx, collection, entry, None).await,
             "the owner row",
@@ -269,7 +289,13 @@ impl Harness {
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the carrier row");
         sqlx::query(
@@ -288,7 +314,13 @@ impl Harness {
             })
             .to_string(),
         )
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the record row");
     }
@@ -303,7 +335,13 @@ impl Harness {
         .bind(owner)
         .bind(collection)
         .bind(entry_id)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the disclosure rewrite");
     }
@@ -319,7 +357,13 @@ impl Harness {
         .bind(payload.to_string())
         .bind(&self.collection)
         .bind(entry_id)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the anchor rewrite");
     }
@@ -327,7 +371,13 @@ impl Harness {
     /// The row count of one review table.
     async fn count(&self, table: &str) -> i64 {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
-            .fetch_one(&self.pool)
+            .fetch_one(
+                &mut *self
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the row count")
     }
@@ -344,7 +394,13 @@ impl Harness {
         .bind(principal)
         .bind(serde_json::to_string(capabilities).expect("capabilities"))
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed the grant");
     }
@@ -361,7 +417,13 @@ impl Harness {
         )
         .bind(collection)
         .bind(entry_id)
-        .fetch_one(&self.pool)
+        .fetch_one(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the owner row");
         (
@@ -380,7 +442,13 @@ impl Harness {
              FROM finding_review_decisions \
              ORDER BY document_entry_id, section_id, finding_kind, owner_kind, owner_identity",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the decision rows")
     }
@@ -889,7 +957,7 @@ async fn a_rebuild_decides_nothing_and_moves_no_anchor() {
     let owner = harness.owner_row("ke_fact").await;
 
     expect_ok(
-        mindcore_spoke::entry::rebuild::rebuild(&harness.pool, harness.store.as_ref()).await,
+        mindcore_spoke::entry::rebuild::rebuild(&harness.connection, harness.store.as_ref()).await,
         "the full projection rebuild",
     );
 
@@ -959,19 +1027,19 @@ async fn a_reanchored_decision_survives_a_full_rebuild() {
         "the re-anchor",
     );
     let decisions = expect_ok(
-        read_decisions(&harness.pool, &harness.collection, "spec.source").await,
+        read_decisions(&harness.connection, &harness.collection, "spec.source").await,
         "the decisions before the rebuild",
     );
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0].status, DecisionStatus::Reanchored);
 
     expect_ok(
-        mindcore_spoke::entry::rebuild::rebuild(&harness.pool, harness.store.as_ref()).await,
+        mindcore_spoke::entry::rebuild::rebuild(&harness.connection, harness.store.as_ref()).await,
         "the full projection rebuild",
     );
 
     let after: Vec<Decision> = expect_ok(
-        read_decisions(&harness.pool, &harness.collection, "spec.source").await,
+        read_decisions(&harness.connection, &harness.collection, "spec.source").await,
         "the decisions after the rebuild",
     );
     assert_eq!(after, decisions, "the rebuild does not reopen or lose it");
