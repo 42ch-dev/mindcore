@@ -189,6 +189,9 @@ pub struct HostServices {
     timer: Arc<dyn Timer>,
     blocking: Arc<dyn Blocking>,
     completion: Arc<dyn Completion>,
+    /// Whether `completion` is the inline driver above. Derived from how the value was composed,
+    /// never from the seam's behavior: only [`HostServices::with_completion`] installs an executor.
+    inline_completion: bool,
 }
 
 impl HostServices {
@@ -198,6 +201,7 @@ impl HostServices {
             timer,
             blocking,
             completion: Arc::new(InlineCompletion),
+            inline_completion: true,
         }
     }
 
@@ -208,7 +212,17 @@ impl HostServices {
     #[must_use]
     pub fn with_completion(mut self, completion: Arc<dyn Completion>) -> Self {
         self.completion = completion;
+        self.inline_completion = false;
         self
+    }
+
+    /// Whether completion is the inline driver that has no executor of its own.
+    ///
+    /// A task it is handed runs on the calling thread, so a caller that owns a runtime must await
+    /// its pooled SQL there instead of routing it through this seam. A host that installed its own
+    /// executor with [`Self::with_completion`] answers `false`.
+    pub fn completion_is_inline(&self) -> bool {
+        self.inline_completion
     }
 
     /// The explicit runtime-free composition for bare synchronous hosts.

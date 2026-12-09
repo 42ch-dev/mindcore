@@ -483,3 +483,38 @@ fn complete_erased_returns_the_task_value() {
         "the unit completion path is unchanged"
     );
 }
+/// Q01-AC33: the capability a release routes on — the inline driver has no executor of its own,
+/// and only an explicitly installed completion changes that.
+#[test]
+fn the_completion_capability_names_the_inline_driver() {
+    struct Unused;
+    impl mindcore_spi::Completion for Unused {
+        fn complete(
+            &self,
+            _task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            Err(BlockingJoin::new(Box::new("unused")))
+        }
+        fn complete_erased(
+            &self,
+            _task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            Err(BlockingJoin::new(Box::new("unused")))
+        }
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            cleanup();
+        }
+    }
+
+    assert!(HostServices::single_threaded().completion_is_inline());
+    let bare = HostServices::new(Arc::new(PendingTimer), Arc::new(ThreadWorker));
+    assert!(
+        bare.completion_is_inline(),
+        "composing a clock and a worker leaves the inline driver"
+    );
+    let composed = bare.with_completion(Arc::new(Unused));
+    assert!(
+        !composed.completion_is_inline(),
+        "an installed executor is not the inline driver"
+    );
+}
