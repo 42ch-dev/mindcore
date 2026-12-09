@@ -1988,9 +1988,9 @@ impl Mind {
                     mindcore_sqlite::Fence::new(transaction, release_services).abandon();
                 },
                 move |cancelled: mindcore_spi::Cancelled, transaction| {
-                    let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
+                    let mut fence = mindcore_sqlite::Fence::new(transaction, job_services).owned();
                     // The accepted job owns the panic path: it rolls back here, on the worker,
-                    // before the panic leaves, so `Fence::drop` is only the rejected path.
+                    // before the panic leaves, so `OwnedFence::drop` is only the rejected path.
                     let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         publisher(&publish_targets)
                     }));

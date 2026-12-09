@@ -18,7 +18,7 @@ pub mod retrieval;
 pub mod tenants;
 pub mod vectors;
 
-pub use fence::Fence;
+pub use fence::{Fence, OwnedFence};
 pub use tenants::{
     directory_leaf, is_tenant_token, regular_file_leaf, storage_identity, storage_leaf, LeafClaim,
     OwnedLeafClaim, StorageIdentity, TenantAuthorities, TenantDb,

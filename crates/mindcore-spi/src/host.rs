@@ -94,13 +94,14 @@ impl<T> BlockingOutcome<T> {
 /// back. A job must own everything it reads — it cannot borrow the caller's
 /// stack — and the host resolves a caught panic as [`BlockingJoin`].
 pub trait Blocking: Send + Sync {
-    /// Submit one job. It starts before this call returns and runs off the
+    /// Submit one job. It must start before this call returns and run off the
     /// awaiting caller's thread; the returned future only reports completion.
     ///
-    /// Eager submission is part of the contract: a host that keeps the job until
-    /// its returned future is polled is unsupported, and must refuse loudly — a
-    /// panic with a fixed diagnostic — instead of letting protected work wait for
-    /// a poll. The future resolves to the job's value or its join failure.
+    /// Eager submission is the host's own obligation: nothing in
+    /// [`off_caller`] or [`off_caller_owned`] can observe a job an adapter keeps
+    /// until its returned future is polled, so an adapter that does that is
+    /// unsupported and must refuse loudly instead of letting protected work wait
+    /// for a poll. The future resolves to the job's value or its join failure.
     fn call(
         &self,
         job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
