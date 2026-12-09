@@ -23,6 +23,144 @@ fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+/// A copy of `source` with comments, string and character literals blanked to spaces.
+///
+/// Offsets and newlines survive, so every position the scan reports still points into the real
+/// source. Comments and literals are the only places Rust lets an `impl` or a declaration appear
+/// without being one, so the scan reads this masked copy instead of guessing per line.
+fn mask_literals(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut masked = bytes.to_vec();
+    let mut index = 0;
+    while index < bytes.len() {
+        let start = index;
+        let literal = match bytes[index] {
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                Some(index)
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                // Rust block comments nest.
+                let mut depth = 0usize;
+                while index < bytes.len() {
+                    if bytes[index..].starts_with(b"/*") {
+                        depth += 1;
+                        index += 2;
+                    } else if bytes[index..].starts_with(b"*/") {
+                        depth = depth.saturating_sub(1);
+                        index += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        index += 1;
+                    }
+                }
+                Some(index)
+            }
+            b'"' => Some(skip_string(bytes, index)),
+            b'b' | b'c' if bytes.get(index + 1) == Some(&b'"') => {
+                Some(skip_string(bytes, index + 1))
+            }
+            b'b' if bytes.get(index + 1) == Some(&b'\'') => skip_char(bytes, index + 1),
+            b'r' if matches!(bytes.get(index + 1), Some(b'"') | Some(b'#')) => {
+                Some(skip_raw(bytes, index, 1))
+            }
+            b'b' if bytes.get(index + 1) == Some(&b'r')
+                && matches!(bytes.get(index + 2), Some(b'"') | Some(b'#')) =>
+            {
+                Some(skip_raw(bytes, index, 2))
+            }
+            b'\'' => skip_char(bytes, index),
+            _ => None,
+        };
+        match literal {
+            Some(end) => {
+                blank_range(&mut masked, start, end);
+                index = end.max(start + 1);
+            }
+            None => index += 1,
+        }
+    }
+    String::from_utf8(masked).expect("masking keeps the source's UTF-8")
+}
+
+/// Blanks everything between `start` and `end` except newlines, so line structure is untouched.
+fn blank_range(masked: &mut [u8], start: usize, end: usize) {
+    let end = end.min(masked.len());
+    for byte in &mut masked[start.min(end)..end] {
+        if *byte != b'\n' {
+            *byte = b' ';
+        }
+    }
+}
+
+/// The position after one quoted string whose opening quote is `quote`.
+fn skip_string(bytes: &[u8], quote: usize) -> usize {
+    let mut cursor = quote + 1;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => cursor += 2,
+            b'"' => return cursor + 1,
+            _ => cursor += 1,
+        }
+    }
+    quote + 1
+}
+
+/// The position after one raw string starting at the `r` of `r"…"`/`r#"…"#`, `prefix` bytes in.
+fn skip_raw(bytes: &[u8], index: usize, prefix: usize) -> usize {
+    let mut cursor = index + prefix;
+    let mut hashes = 0;
+    while bytes.get(cursor) == Some(&b'#') {
+        hashes += 1;
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'"') {
+        return index + prefix;
+    }
+    cursor += 1;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'"'
+            && bytes[cursor + 1..]
+                .iter()
+                .take(hashes)
+                .filter(|byte| **byte == b'#')
+                .count()
+                == hashes
+        {
+            return cursor + 1 + hashes;
+        }
+        cursor += 1;
+    }
+    bytes.len()
+}
+
+/// The position after one character literal, or `None` when the `'` opens a lifetime instead
+/// (`'a`, `'static`, `'_`), which is code and stays as it is.
+fn skip_char(bytes: &[u8], quote: usize) -> Option<usize> {
+    let mut cursor = quote + 1;
+    if bytes.get(cursor) == Some(&b'\\') {
+        cursor += 2;
+        while cursor < bytes.len() && bytes[cursor] != b'\'' {
+            cursor += 1;
+        }
+    } else {
+        // One character (its UTF-8 bytes), then the closing quote.
+        let mut width = 1;
+        while cursor + width < bytes.len() && (bytes[cursor + width] & 0b1100_0000) == 0b1000_0000 {
+            width += 1;
+        }
+        if bytes.get(cursor + width) != Some(&b'\'') {
+            return None;
+        }
+        cursor += width;
+    }
+    (cursor < bytes.len()).then_some(cursor + 1)
+}
+
 fn identifiers(source: &str) -> impl Iterator<Item = &str> {
     source
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -112,18 +250,10 @@ fn skip_generics(header: &str) -> &str {
 }
 
 /// The owned connection's guard owns one transaction's terminal; exactly its own `commit` and
-/// `rollback` *functions* in `impl TransactionGuard` are exempt. A same-named declaration on any
-/// other type — the same file included — stays a violation, and so does any field, whatever type
-/// it sits in.
-fn sanctioned_guard_terminal(
-    relative: &str,
-    code: &str,
-    offset: usize,
-    declaration: &str,
-    is_function: bool,
-) -> bool {
-    is_function
-        && relative.ends_with("mindcore-sqlite/src/connection.rs")
+/// `rollback` functions in the innermost `impl TransactionGuard` are exempt. A same-named function
+/// on any other type — the same file included — stays a violation; fields never reach this check.
+fn sanctioned_guard_terminal(relative: &str, code: &str, offset: usize, declaration: &str) -> bool {
+    relative.ends_with("mindcore-sqlite/src/connection.rs")
         && matches!(declaration, "commit" | "rollback")
         && enclosing_type(code, offset) == Some("TransactionGuard")
 }
@@ -257,11 +387,7 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         for path in files {
             let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
             let source = fs::read_to_string(&path).unwrap();
-            let code = source
-                .lines()
-                .map(|line| line.split("//").next().unwrap())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let code = mask_literals(&source);
             let mut located = located_identifiers(&code);
             // Two empty neighbours keep the last declaration in a five-token window.
             located.push(("", code.len()));
@@ -279,18 +405,19 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
                     }
                     _ => continue,
                 };
-                if !is_store_type && !declaration.split('_').any(|part| verbs.contains(&part)) {
+                if is_store_type {
+                    // A field names no transaction: no function allowlist and no guard terminal
+                    // exemption reaches it, whatever its name and whatever type holds it.
+                    violations.push(format!("{relative}: {declaration}"));
                     continue;
                 }
-                if !allowed.iter().any(|(file, names)| {
+                if !declaration.split('_').any(|part| verbs.contains(&part)) {
+                    continue;
+                }
+                let permitted = allowed.iter().any(|(file, names)| {
                     *file == relative && names.split_whitespace().any(|name| name == declaration)
-                }) && !sanctioned_guard_terminal(
-                    relative,
-                    &code,
-                    at,
-                    declaration,
-                    !is_store_type,
-                ) {
+                }) || sanctioned_guard_terminal(relative, &code, at, declaration);
+                if !permitted {
                     violations.push(format!("{relative}: {declaration}"));
                 }
             }
@@ -386,31 +513,27 @@ fn seeded_violation_is_detected() {
     );
 }
 
-/// The exemption follows the innermost `impl`, so a stray type nested beside the guard in one
-/// module is still a write declaration while the guard's own terminal stays exempt.
+/// A real `impl StrayWriter` nested in one of the guard's own method bodies is still another
+/// type: only the innermost `impl` decides, so the outer guard never lends it its exemption.
 #[test]
-fn a_nested_terminal_outside_the_guard_is_a_seeded_violation() {
-    let source = "mod nested {\n    impl<'a> TransactionGuard<'a> {\n        \
-                  pub async fn commit(self) -> Result<(), Error> {}\n    }\n\n    \
-                  impl StrayWriter {\n        pub async fn commit(self) -> Result<(), Error> {}\n    }\n}\n";
+fn a_terminal_nested_in_a_guard_method_is_a_seeded_violation() {
+    let source = "impl<'a> TransactionGuard<'a> {\n    pub async fn commit(self) -> Result<(), Error> {}\n\n    fn helper(&self) {\n        impl StrayWriter {\n            pub async fn commit(self) -> Result<(), Error> {}\n        }\n    }\n}\n";
     let guard = source.find("pub async fn commit").unwrap();
     let stray = source.rfind("pub async fn commit").unwrap();
     let relative = "mindcore-sqlite/src/connection.rs";
     assert_eq!(
         enclosing_type(source, guard),
         Some("TransactionGuard"),
-        "the guard's own nested terminal is attributed to it"
+        "the guard's own terminal is attributed to it"
     );
     assert_eq!(
         enclosing_type(source, stray),
         Some("StrayWriter"),
-        "the nested stray terminal is attributed to its own type"
+        "the method body's nested type wins over the outer guard"
     );
-    assert!(sanctioned_guard_terminal(
-        relative, source, guard, "commit", true
-    ));
+    assert!(sanctioned_guard_terminal(relative, source, guard, "commit"));
     assert!(!sanctioned_guard_terminal(
-        relative, source, stray, "commit", true
+        relative, source, stray, "commit"
     ));
 
     let temp = tempfile::tempdir().unwrap();
@@ -425,26 +548,66 @@ fn a_nested_terminal_outside_the_guard_is_a_seeded_violation() {
     assert_eq!(
         unexpected_write_declarations(temp.path()),
         ["mindcore-sqlite/src/connection.rs: commit"],
-        "only the stray terminal is reported"
+        "only the nested stray terminal is reported"
     );
 }
 
-/// A field is never a transaction terminal, wherever it sits: a `commit` field that the store-type
-/// scan finds inside `impl TransactionGuard` is still a violation. The fixture is source text, not
-/// a compiling impl, because the rule is about the declaration the scan sees.
+/// A field names no transaction, so no file/name allowlist and no guard exemption reaches it: a
+/// `commit_transaction` field is reported even where that name is allowed as a function, and so is
+/// a `commit` field inside the guard's own `impl`. Fixtures are source text, because the rule is
+/// about the declaration the scan sees.
 #[test]
-fn a_field_named_like_the_terminal_is_never_exempt() {
-    let source = "impl<'a> TransactionGuard<'a> {\n    pub commit: SqliteConnection,\n}\n";
-    let field = source.find("pub commit").unwrap();
+fn a_field_is_rejected_before_any_allowlist() {
     let relative = "mindcore-sqlite/src/connection.rs";
+    let lease_seed = "impl ConnectionLease {\n    pub commit_transaction: File,\n}\n";
+    let guard_seed = "impl<'a> TransactionGuard<'a> {\n    pub commit: SqliteConnection,\n}\n";
     assert_eq!(
-        enclosing_type(source, field),
+        enclosing_type(guard_seed, guard_seed.find("pub commit").unwrap()),
         Some("TransactionGuard"),
         "the field sits in the guard's own impl"
     );
+
+    let temp = tempfile::tempdir().unwrap();
+    for name in CRATES {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+    }
+    let file = temp.path().join(relative);
+    for (seed, reported) in [(lease_seed, "commit_transaction"), (guard_seed, "commit")] {
+        fs::write(&file, seed).unwrap();
+        assert_eq!(
+            unexpected_write_declarations(temp.path()),
+            [format!("{relative}: {reported}")],
+            "the field is reported: {seed:?}"
+        );
+    }
+}
+
+/// An `impl` that only a literal spells is not an `impl`: the masked scan leaves no block open, so
+/// the free terminal after it is reported instead of inheriting a phantom guard exemption.
+#[test]
+fn a_literal_that_spells_an_impl_is_not_an_impl() {
+    let source = "const TEXT: &str = \"impl TransactionGuard {\";\nconst RAW: &str = r#\"impl TransactionGuard { pub async fn commit(self) {} }\"#;\nconst BYTE: &[u8] = b\"impl TransactionGuard {\";\nconst QUOTE: char = '\"';\n// impl TransactionGuard {\n/* impl TransactionGuard { /* nested */ */\npub async fn commit() -> Result<(), Error> { Ok(()) }\n";
+    let masked = mask_literals(source);
+    let stray = masked.find("pub async fn commit").unwrap();
+    assert_eq!(masked.len(), source.len(), "masking keeps every offset");
+    assert_eq!(
+        masked.matches('\n').count(),
+        source.matches('\n').count(),
+        "masking keeps every line"
+    );
     assert!(
-        !sanctioned_guard_terminal(relative, source, field, "commit", false),
-        "a field is never the guard's terminal"
+        masked.contains("const TEXT: &str ="),
+        "declarations outside the literals survive"
+    );
+    assert_eq!(
+        mask_literals("fn f<'a>(x: &'a str) -> &'a str { \"lit\" }"),
+        "fn f<'a>(x: &'a str) -> &'a str {       }",
+        "a lifetime is not a character literal"
+    );
+    assert_eq!(
+        enclosing_type(&masked, stray),
+        None,
+        "no literal opens an impl block"
     );
 
     let temp = tempfile::tempdir().unwrap();
@@ -459,7 +622,7 @@ fn a_field_named_like_the_terminal_is_never_exempt() {
     assert_eq!(
         unexpected_write_declarations(temp.path()),
         ["mindcore-sqlite/src/connection.rs: commit"],
-        "the field is reported"
+        "the free terminal is reported"
     );
 }
 
