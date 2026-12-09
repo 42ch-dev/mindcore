@@ -420,7 +420,7 @@ mod tests {
         page: &[(&str, u64)],
         dim: usize,
     ) -> Vec<Option<Vec<f32>>> {
-        let mut lease = hold(&store).await;
+        let mut lease = hold(store).await;
         expect_ok(
             read_record_vectors(&mut *lease, identity, page, dim).await,
             "read page",

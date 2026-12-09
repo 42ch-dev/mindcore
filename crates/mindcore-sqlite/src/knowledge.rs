@@ -4758,7 +4758,7 @@ mod tests {
         limit: usize,
         after: Option<&str>,
     ) -> SpokeResult<KnowledgeEntryPage> {
-        let mut lease = hold(&store).await;
+        let mut lease = hold(store).await;
         let mut tx = lease.begin().await.expect("begin");
         let page = knowledge_entry_page(
             &mut tx,
