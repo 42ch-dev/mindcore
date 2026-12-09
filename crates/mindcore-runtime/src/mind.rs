@@ -40,8 +40,9 @@ use mindcore_spoke::{
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::{
     bind_caller, knowledge_entry_page, list_entries_in, principal_tenant, read_entry,
-    read_entry_at_revision, validate_admission_scope, write_entry, KnowledgeEntryPage,
-    KnowledgePageQuery, MindStore, RoutedKnowledgeStore, SqliteMemoryRepository,
+    read_entry_at_revision, validate_admission_scope, write_entry, ConnectionHandle,
+    KnowledgeEntryPage, KnowledgePageQuery, MindStore, RoutedKnowledgeStore,
+    SqliteMemoryRepository,
 };
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -63,7 +64,8 @@ use spoke_schemas::{
     MemorySubjectsEnsureResponse, MemorySubjectsFenceRequest, MemorySubjectsFenceResponse,
     MemorySubjectsGetRequest, MemorySubjectsGetResponse, Principal, Scope, ScopeViewpoint,
 };
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::Connection as _;
+use sqlx::{Sqlite, Transaction};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -74,14 +76,14 @@ use crate::scoped_read::{ContainerAfter, ScopedKnowledge};
 /// The host's journal publisher: the handle never invents one.
 type JournalPublisher = dyn Fn(&[Value]) -> Result<(), SpiError> + Send + Sync;
 
-/// A caller's handle to one Mind: the pool, the caller and the row `minds::get` answered at
-/// open.
+/// A caller's handle to one Mind: the store's connection, the caller and the row `minds::get`
+/// answered at open.
 ///
 /// The handle is not a grant — it confers no access beyond what the caller's live grants admit
 /// on every operation — and its row is a snapshot: the status it carries is the one at open,
 /// never re-read here.
 pub struct Mind {
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     caller: CallerId,
     row: MindRow,
     adapter: MemoryAdapter,
@@ -235,14 +237,14 @@ impl Mind {
     pub async fn open(store: &MindStore, caller: &CallerId, mind_id: &MindId) -> SpokeResult<Self> {
         match crate::minds::get(store, caller, mind_id).await {
             SpokeResult::Ok(row) => SpokeResult::Ok(Mind {
-                pool: store.pool(),
+                connection: store.connection(),
                 caller: caller.clone(),
                 row,
                 adapter: MemoryAdapter::new(false),
                 publisher: None,
                 frame: None,
                 providers: crate::MindProviders::default(),
-                services: store.services().clone(),
+                services: store.host_services().clone(),
                 scoped: None,
                 port: None,
                 ingest: None,
@@ -283,7 +285,7 @@ impl Mind {
         // name the same composition, or the frame and the port would run on another host than the
         // provider calls. A mismatch never builds a handle.
         if let SpokeResult::Reject(reject) =
-            mindcore_spoke::ensure_same_composition(store.services(), repos.services())
+            mindcore_spoke::ensure_same_composition(store.host_services(), repos.services())
         {
             return SpokeResult::Reject(reject);
         }
@@ -297,14 +299,36 @@ impl Mind {
             SpokeResult::Ok(composition) => composition,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        let mut store_lease = match store.connection().acquire().await {
+            Ok(lease) => lease,
+            Err(_) => {
+                return reject(
+                    SpokeRejectCode::InternalError,
+                    "knowledge storage is unavailable",
+                    "retryable",
+                )
+            }
+        };
         let store_path: Result<String, _> =
             sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
-                .fetch_one(&store.pool())
+                .fetch_one(&mut *store_lease)
                 .await;
+        drop(store_lease);
+        let mut authority_lease = match composition.authority().connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => {
+                return reject(
+                    SpokeRejectCode::InternalError,
+                    "knowledge storage is unavailable",
+                    "retryable",
+                )
+            }
+        };
         let authority_path: Result<String, _> =
             sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
-                .fetch_one(&composition.authority().pool)
+                .fetch_one(&mut *authority_lease)
                 .await;
+        drop(authority_lease);
         let (store_path, authority_path) = match (store_path, authority_path) {
             (Ok(store_path), Ok(authority_path)) => (store_path, authority_path),
             _ => {
@@ -595,11 +619,11 @@ impl Mind {
         request
     }
 
-    /// The workflow binding these facade calls compose: the handle's pool and carrier collection,
-    /// plus the host's publisher and composition when one was set. No workflow state is cached on
-    /// the handle.
+    /// The workflow binding these facade calls compose: the handle's connection and carrier
+    /// collection, plus the host's publisher and composition when one was set. No workflow state is
+    /// cached on the handle.
     fn workflow_binding(&self) -> MemoryWorkflowBinding {
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+        let binding = MemoryWorkflowBinding::new(self.connection.clone(), false)
             .with_carrier_collection(
                 self.row.id.as_str(),
                 &self.row.knowledge.collection,
@@ -620,7 +644,11 @@ impl Mind {
     pub async fn capture(&self, capture: &Capture<'_>) -> SpokeResult<MemoryCaptureResponse> {
         let request = self.capture_request(capture);
 
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!("capture transaction could not begin: {error}"))
@@ -659,7 +687,11 @@ impl Mind {
     pub async fn recall(&self, recall: &Recall<'_>) -> SpokeResult<MemoryRecallResponse> {
         let request = self.recall_request(recall);
 
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!("recall transaction could not begin: {error}"))
@@ -752,7 +784,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -778,7 +814,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -806,7 +846,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -833,7 +877,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -859,7 +907,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -890,7 +942,11 @@ impl Mind {
             SpokeResult::Ok(key) => key.to_string(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -917,7 +973,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -944,7 +1004,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -975,7 +1039,11 @@ impl Mind {
             SpokeResult::Ok(key) => key.to_string(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1006,7 +1074,11 @@ impl Mind {
             SpokeResult::Ok(key) => key.to_string(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1037,7 +1109,11 @@ impl Mind {
             SpokeResult::Ok(key) => key.to_string(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1064,7 +1140,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1091,7 +1171,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1119,7 +1203,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1148,7 +1236,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1175,7 +1267,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1199,7 +1295,11 @@ impl Mind {
         entry_id: &str,
         revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1289,7 +1389,11 @@ impl Mind {
         expected_base_revision: Option<u64>,
         carrier_update: bool,
     ) -> SpokeResult<KnowledgeEntry> {
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1425,7 +1529,11 @@ impl Mind {
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
         };
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1491,7 +1599,11 @@ impl Mind {
             SpokeResult::Ok(scope) => scope,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -1749,7 +1861,7 @@ impl Mind {
                 );
             }
         }
-        crate::frame_tool::assemble_in_composition(frame, &self.pool, false, arguments).await
+        crate::frame_tool::assemble_in_composition(frame, &self.connection, false, arguments).await
     }
 
     /// The authenticated knowledge port this handle retained at open, when the host supplied the
@@ -1797,7 +1909,7 @@ impl Mind {
             return not_authorized();
         };
         match mindcore_spoke::admitted_mind(
-            &self.pool,
+            &self.connection,
             frame.principal().principal_id.as_str(),
             self.row.id.as_str(),
         )
@@ -1866,7 +1978,7 @@ impl Mind {
         &self,
         operation: &str,
         staged: SpokeResult<MemoryStage>,
-        transaction: Transaction<'static, Sqlite>,
+        transaction: Transaction<'_, Sqlite>,
     ) -> SpokeResult<T> {
         let body = match staged {
             SpokeResult::Ok(MemoryStage::Ready(body)) => body,
@@ -1905,7 +2017,7 @@ impl Mind {
         operation: &str,
         idempotency_key: &str,
         staged: SpokeResult<MemoryStage>,
-        mut transaction: Transaction<'static, Sqlite>,
+        mut transaction: Transaction<'_, Sqlite>,
     ) -> SpokeResult<T> {
         let space = SpaceId::new(self.row.id.as_str());
         let (receipt_id, fresh) = match staged {
@@ -2077,7 +2189,15 @@ impl Mind {
                 other => recovery_fault(format!("publication failed: {other}")),
             };
         }
-        let mut settlement = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => {
+                return uncertain(format!(
+                    "settlement connection for receipt {receipt_id} is unavailable"
+                ))
+            }
+        };
+        let mut settlement = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return uncertain(format!(
@@ -2124,7 +2244,11 @@ impl Mind {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -2161,7 +2285,11 @@ impl Mind {
     ) -> SpokeResult<MemoryCandidatesReviewResponse> {
         let space = SpaceId::new(self.row.id.as_str());
         let caller = principal(&self.caller);
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -2271,7 +2399,11 @@ impl Mind {
     /// returns the stored carrier verbatim and an in-process caller already holds the store.
     /// Disclosure is the served surface's duty; [`MemoryAdapter::read_cognition`] applies it.
     pub async fn cognition_read(&self) -> SpokeResult<Option<Cognition>> {
-        let mut transaction = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return retryable_internal(format!(
@@ -2369,7 +2501,7 @@ impl Mind {
                 "not_retryable",
             );
         }
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+        let binding = MemoryWorkflowBinding::new(self.connection.clone(), false)
             .with_host_services(self.services.clone());
         let mut workflows = SpiMindWorkflows::new(binding);
         let authenticated = if let Some(frame) = &self.frame {
@@ -2408,7 +2540,7 @@ impl Mind {
                 ))
             }
         };
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+        let binding = MemoryWorkflowBinding::new(self.connection.clone(), false)
             .with_carrier_collection(
                 self.row.id.as_str(),
                 &self.row.knowledge.collection,

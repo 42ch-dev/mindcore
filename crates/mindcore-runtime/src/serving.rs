@@ -34,7 +34,7 @@ use mindcore_spoke::{
     MindHistoryPort, ServedMemory, StandardKnowledgeSource, TRANSFER_OPERATIONS,
 };
 use mindcore_sqlite::{
-    bind_caller, principal_tenant, validate_admission_scope, vectors, MindStore,
+    bind_caller, principal_tenant, validate_admission_scope, vectors, ConnectionHandle, MindStore,
     RoutedKnowledgeStore, TenantAuthorities, TenantDb,
 };
 use spoke_connect::core::{
@@ -56,7 +56,7 @@ use spoke_operations::{
 };
 use spoke_schemas::host_capability_manifest::{ExtensionKey, ToolDescriptor};
 use spoke_schemas::{HostCapabilityManifest, Principal, Scope};
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 use tokio::runtime::Handle;
 
 use crate::adoption::AdoptionRoute;
@@ -154,7 +154,7 @@ impl MindcoreServe {
         // Every assembly validates one authority before it builds anything, with or without an
         // override builder: the store's composition and the cache's must be the same value.
         if let SpokeResult::Reject(reject) =
-            mindcore_spoke::ensure_same_composition(store.services(), repos.services())
+            mindcore_spoke::ensure_same_composition(store.host_services(), repos.services())
         {
             return SpokeResult::Reject(reject);
         }
@@ -171,9 +171,9 @@ impl MindcoreServe {
     /// `space_id` the request carries, through the registry row.
     fn workflows(&self) -> Arc<SpiMindWorkflows> {
         let publish = Arc::clone(&self.publish);
-        let binding = MemoryWorkflowBinding::new(self.store.pool(), self.reflections)
+        let binding = MemoryWorkflowBinding::new(self.store.connection(), self.reflections)
             .with_publisher(move |targets| publish(targets))
-            .with_host_services(self.store.services().clone());
+            .with_host_services(self.store.host_services().clone());
         Arc::new(SpiMindWorkflows::new(binding))
     }
 
@@ -260,9 +260,10 @@ impl MindcoreServe {
         // One surface runs on one execution ownership: the value the store was
         // composed with, so a workflow call and its nested provider calls cannot
         // disagree about where a deadline or a blocking job runs.
-        if let SpokeResult::Reject(reject) =
-            mindcore_spoke::ensure_same_composition(self.store.services(), self.repos.services())
-        {
+        if let SpokeResult::Reject(reject) = mindcore_spoke::ensure_same_composition(
+            self.store.host_services(),
+            self.repos.services(),
+        ) {
             return SpokeResult::Reject(reject);
         }
         if faces.history && !faces.knowledge {
@@ -286,7 +287,7 @@ impl MindcoreServe {
             engine,
             Arc::clone(&principals),
             faces.providers,
-            self.store.services().clone(),
+            self.store.host_services().clone(),
             self.store.pool(),
         )
         .registrations();
@@ -358,7 +359,7 @@ impl MindcoreServe {
             manifest,
             tools,
             workflows,
-            pool: self.store.pool(),
+            connection: self.store.connection(),
             memory,
             knowledge,
         })
@@ -385,9 +386,9 @@ impl MindcoreServe {
         if !faces.knowledge {
             return invalid_input("ServeFaces.adoption requires ServeFaces.knowledge");
         }
-        let pool = self.store.pool();
+        let connection = self.store.connection();
         if let SpokeResult::Reject(reject) = registered(
-            &pool,
+            &connection,
             "SELECT 1 FROM minds WHERE knowledge_collection = ?",
             &route.source.collection,
             "knowledge collection",
@@ -397,7 +398,7 @@ impl MindcoreServe {
             return SpokeResult::Reject(reject);
         }
         if let SpokeResult::Reject(reject) = registered(
-            &pool,
+            &connection,
             "SELECT 1 FROM minds WHERE space_id = ?",
             &route.scope_id,
             "id",
@@ -438,7 +439,7 @@ fn scoped_knowledge(
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if let SpokeResult::Reject(reject) =
-            admitted_mind_in(&tenant.pool, &principal.principal_id, &scope_id)
+            admitted_mind_in(&tenant.connection, &principal.principal_id, &scope_id)
         {
             return SpokeResult::Reject(reject);
         }
@@ -484,7 +485,7 @@ async fn served_history(
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if let SpokeResult::Reject(reject) =
-            admitted_mind_in(&tenant.pool, &principal.principal_id, &scope_id)
+            admitted_mind_in(&tenant.connection, &principal.principal_id, &scope_id)
         {
             return SpokeResult::Reject(reject);
         }
@@ -542,11 +543,11 @@ fn served_adoption(
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if let SpokeResult::Reject(reject) =
-            admitted_mind_in(&tenant.pool, &principal.principal_id, &scope_id)
+            admitted_mind_in(&tenant.connection, &principal.principal_id, &scope_id)
         {
             return SpokeResult::Reject(reject);
         }
-        let granted = admit_adoption_grant(&tenant.pool, &principal.principal_id, &scope_id);
+        let granted = admit_adoption_grant(&tenant.connection, &principal.principal_id, &scope_id);
         if let SpokeResult::Reject(reject) = granted {
             return SpokeResult::Reject(reject);
         }
@@ -584,8 +585,12 @@ fn selected_tenant(
 ///
 /// A refusal the Mind admission owns travels untouched; any other fault is the store's, and takes
 /// the internal-error channel rather than the fixed admission refusal.
-fn admitted_mind_in(pool: &SqlitePool, principal: &str, scope_id: &str) -> SpokeResult<()> {
-    match Handle::current().block_on(admitted_mind(pool, principal, scope_id)) {
+fn admitted_mind_in(
+    connection: &ConnectionHandle,
+    principal: &str,
+    scope_id: &str,
+) -> SpokeResult<()> {
+    match Handle::current().block_on(admitted_mind(connection, principal, scope_id)) {
         Ok(_) => SpokeResult::Ok(()),
         Err(reject) if is_mind_admission_refusal(&reject) => SpokeResult::Reject(reject),
         Err(reject) => fault_out_of_admission(&reject),
@@ -598,9 +603,17 @@ fn admitted_mind_in(pool: &SqlitePool, principal: &str, scope_id: &str) -> Spoke
 ///
 /// It is not one atomic step with any later write; the port re-checks on the transaction that
 /// writes. This read exists so no path reaches a recorded outcome without it.
-fn admit_adoption_grant(pool: &SqlitePool, principal: &str, scope_id: &str) -> SpokeResult<()> {
+fn admit_adoption_grant(
+    connection: &ConnectionHandle,
+    principal: &str,
+    scope_id: &str,
+) -> SpokeResult<()> {
     Handle::current().block_on(async {
-        let mut transaction = match pool.begin().await {
+        let mut lease = match connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return admission_storage_unavailable(),
+        };
+        let mut transaction = match lease.begin_with("BEGIN").await {
             Ok(transaction) => transaction,
             Err(_) => return admission_storage_unavailable(),
         };
@@ -611,7 +624,9 @@ fn admit_adoption_grant(pool: &SqlitePool, principal: &str, scope_id: &str) -> S
             &crate::adoption::ADOPTION_CAPABILITIES,
         )
         .await;
-        let _ = transaction.rollback().await;
+        if transaction.rollback().await.is_err() {
+            lease.retire();
+        }
         decided
     })
 }
@@ -630,14 +645,18 @@ fn admission_storage_unavailable<T>() -> SpokeResult<T> {
 /// the adoption source's assembly refusal, naming `what`, and a statement failure is the fixed
 /// storage answer.
 async fn registered(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     query: &'static str,
     value: &str,
     what: &str,
 ) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return admission_storage_unavailable(),
+    };
     let taken: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(query)
         .bind(value)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *lease)
         .await;
     match taken {
         Ok(None) => SpokeResult::Ok(()),
@@ -965,8 +984,8 @@ pub struct MindcoreSurface {
     tools: Vec<ToolRegistration>,
     /// The engine behind the tools: its query slot is the in-memory half of identity retirement.
     workflows: Arc<SpiMindWorkflows>,
-    /// The pool the vectors live on: the disk half of identity retirement.
-    pool: SqlitePool,
+    /// The connection the vectors live on: the disk half of identity retirement.
+    connection: ConnectionHandle,
     /// The host's memory face, shared unchanged into every session's ports.
     memory: Option<Arc<dyn ServedMemory>>,
     /// The knowledge face's ingredients, so a connection's ports can be composed from them.
@@ -1087,7 +1106,11 @@ impl MindcoreSurface {
             SpokeResult::Ok(hash) => hash,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        vectors::delete_identity_vectors(&self.pool, &hash).await
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return admission_storage_unavailable(),
+        };
+        vectors::delete_identity_vectors(&mut *lease, &hash).await
     }
 
     /// Install every served tool handler on `responder`.
