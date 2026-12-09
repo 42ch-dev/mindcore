@@ -38,10 +38,13 @@ pub(crate) async fn git_job<T: Send + 'static>(
 
 /// Run `job` under the tenant's publication fence on the host's worker.
 ///
-/// The fence travels into the job, which commits it when the work stands and rolls it back
-/// otherwise — before the connection is let go — so cancelling the waiting call neither releases
-/// the fence nor leaves the connection stranded. The answer carries the work's own result and the
-/// completion's, so the caller reports each in its own words.
+/// The fence travels into the job, where the worker takes completion over: it commits the fence
+/// when the work stands and rolls it back otherwise — before the connection is let go — so
+/// cancelling the waiting call neither releases the fence under a running job nor leaves the
+/// connection stranded. A host that never starts the job leaves the unowned fence to the awaiting
+/// side, whose drop queues the rollback on the connection's own runtime instead of blocking the
+/// caller. The answer carries the work's own result and the completion's, so the caller reports
+/// each in its own words.
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     fence: mindcore_sqlite::Fence,
@@ -52,7 +55,7 @@ where
     E: Send + 'static,
 {
     mindcore_spi::off_caller_owned(services, move |cancelled: mindcore_spi::Cancelled| {
-        let mut fence = fence;
+        let mut fence = fence.owned();
         let answer = job();
         let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
         (answer, completion)

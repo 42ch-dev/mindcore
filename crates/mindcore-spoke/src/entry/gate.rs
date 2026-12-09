@@ -592,6 +592,12 @@ async fn steps(
     // fence is completed before any of them runs. The fence itself moves into the worker's job:
     // a cancelled request cannot release it while the publication still moves the head, and the
     // worker commits it before the post-fence settlement below.
+    //
+    // A host that does not answer the job is carried as this call's own refusal, never returned
+    // from here: I1 installed the intent row and its claims, and only the release below takes them
+    // back. That release is not blind — it settles a publication its receipt proves and leaves a
+    // head nothing explains protected — which is what makes it safe when the dead job had already
+    // moved the head.
     let (published, completion) = {
         let fence = match publish_fence(pool).await {
             SpokeResult::Ok(fence) => mindcore_sqlite::Fence::new(fence),
@@ -601,41 +607,58 @@ async fn steps(
             }
         };
         let owned = store.clone();
+        // A host that refuses every job refuses the earlier steps too, so the case that needs a
+        // publication-time join failure arms one here.
+        #[cfg(test)]
+        let panic_key = format!(
+            "gate-publish-panic:{}/{}",
+            request.principal_id, request.request_id
+        );
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
             let candidate = candidate.clone();
             match super::fenced_job(store.services(), fence, move || {
+                #[cfg(test)]
+                if faults::fires(&panic_key) {
+                    panic!("the publication job panicked");
+                }
                 owned.publish_sync(&attempt, &candidate)
             })
             .await
             {
-                Ok((answer, completion)) => (Published::Single(Ok(answer)), completion),
-                Err(reject) => return SpokeResult::Reject(reject),
+                Ok((answer, completion)) => (Published::Single(Ok(answer)), Some(completion)),
+                Err(reject) => (Published::Single(Err(reject)), None),
             }
         } else {
             let operation = operation.clone();
             let attempt = attempt.clone();
             let candidates = candidates.clone();
             match super::fenced_job(store.services(), fence, move || {
+                #[cfg(test)]
+                if faults::fires(&panic_key) {
+                    panic!("the publication job panicked");
+                }
                 owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
             })
             .await
             {
-                Ok((answer, completion)) => (Published::Batch(Ok(answer)), completion),
-                Err(reject) => return SpokeResult::Reject(reject),
+                Ok((answer, completion)) => (Published::Batch(Ok(answer)), Some(completion)),
+                Err(reject) => (Published::Batch(Err(reject)), None),
             }
         }
     };
-    if let Err(error) = completion {
-        // The head may already have moved, so this is not an unwind: the caller gets the failure
-        // and the next read repairs itself, exactly as a join failure of the publication is.
+    if let Some(Err(error)) = completion {
+        // The job answered but its fence could not be completed: the head may already have moved,
+        // so the caller gets the failure and the next read repairs itself.
         return internal(format!(
             "the publication fence could not be completed: {error}"
         ));
     }
     let outcomes = match published {
-        Published::Single(Err(reject)) => return SpokeResult::Reject(reject),
-        Published::Batch(Err(reject)) => return SpokeResult::Reject(reject),
+        Published::Single(Err(reject)) | Published::Batch(Err(reject)) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(reject);
+        }
         Published::Single(Ok(Err(error))) => {
             ok!(unwind(pool, store, &observed).await);
             return SpokeResult::Reject(store_refusal(error, "the publication"));
@@ -2765,6 +2788,43 @@ mod tests {
         assert_eq!(
             row(&fixture, "req-fenced-refusal").await.state,
             IntentState::Released
+        );
+    }
+
+    // A host that does not answer the publication job is this call's refusal like any other, and
+    // it releases through the same post-I1 path: the intent row and its reserved claims do not wait
+    // for the lease, and the same key is admitted again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publication_the_host_never_answers_releases_its_claim() {
+        let fixture = fixture().await;
+        faults::arm(&format!(
+            "gate-publish-panic:{PRINCIPAL}/req-lost-publication"
+        ));
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-lost-publication",
+            request_digest: &digest(60),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the host failure");
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert!(head(&fixture, "spec.a").await.is_none(), "no head moved");
+        assert_eq!(
+            row(&fixture, "req-lost-publication").await.state,
+            IntentState::Released,
+            "I1's claims are released, not left for the lease"
+        );
+
+        // A reserved row would refuse this write; the released one publishes it.
+        let published = expect_ok(gate(&fixture, &request).await, "the retry");
+        assert!(matches!(published, Receipt::Committed(_)), "{published:?}");
+        assert!(
+            head(&fixture, "spec.a").await.is_some(),
+            "the retry published"
         );
     }
 

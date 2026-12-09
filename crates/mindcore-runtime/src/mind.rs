@@ -1975,8 +1975,9 @@ impl Mind {
         let publish = {
             let publisher = Arc::clone(publisher);
             let services = self.services.clone();
-            let mut fence = mindcore_sqlite::Fence::new(transaction);
+            let fence = mindcore_sqlite::Fence::new(transaction);
             mindcore_spi::off_caller_owned(&services, move |cancelled| {
+                let mut fence = fence.owned();
                 let result = publisher(&publish_targets);
                 // The worker owns the staging transaction: it commits on a fresh publication that
                 // stands and was not cancelled, and rolls back on every other path before the

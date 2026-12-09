@@ -1,24 +1,38 @@
 //! The publication fence a host worker completes itself.
 //!
-//! A fence is the tenant's one `BEGIN IMMEDIATE`, and it is moved into the job that
-//! uses it: the worker commits it when the work stands, or rolls it back when the work
-//! was refused or its caller was cancelled, before it lets the connection go. Completion
-//! is driven with `futures_executor::block_on`, because the worker is a plain thread and
-//! sqlx otherwise defers a dropped transaction's rollback to an async runtime that
-//! thread never runs.
+//! A fence is the tenant's one `BEGIN IMMEDIATE`, and it travels into the job that uses
+//! it. Completion belongs to the blocking worker that runs the job, because only a worker
+//! may block on the database: it takes the fence through [`Fence::owned`], commits it when
+//! the work stands and rolls it back otherwise, before it lets the connection go. Completion
+//! is driven with `futures_executor::block_on`, because a dropped transaction there would
+//! otherwise defer its rollback to an async runtime the worker's own thread may not run.
+//!
+//! A host that never starts the job leaves the unowned [`Fence`] to the side that submitted
+//! it, whose drop is the driver's own: the transaction queues its rollback on the connection
+//! and returns it to the pool without blocking the awaiting task.
 
 use futures_executor::block_on;
 use sqlx::{Sqlite, Transaction};
 
-/// One held transaction, completed by the thread that owns it.
+/// One held transaction, before the worker that runs the job owns its completion.
 pub struct Fence(Option<Transaction<'static, Sqlite>>);
 
 impl Fence {
-    /// Own `transaction` as this job's fence.
+    /// Own `transaction` as this job's fence, not yet owned by a worker.
     pub fn new(transaction: Transaction<'static, Sqlite>) -> Self {
         Self(Some(transaction))
     }
 
+    /// Hand completion to the blocking worker that runs the job.
+    pub fn owned(mut self) -> OwnedFence {
+        OwnedFence(self.0.take())
+    }
+}
+
+/// A fence whose completion belongs to the blocking worker running the job.
+pub struct OwnedFence(Option<Transaction<'static, Sqlite>>);
+
+impl OwnedFence {
     /// Commit when the work stands, roll back otherwise, on the calling thread.
     ///
     /// The transaction is consumed either way, so a later drop cannot complete it a
@@ -36,7 +50,7 @@ impl Fence {
     }
 }
 
-impl Drop for Fence {
+impl Drop for OwnedFence {
     fn drop(&mut self) {
         // A panic or an early return still rolls back here: the worker owns the
         // connection, and a plain drop would defer the rollback to a runtime it lacks.
