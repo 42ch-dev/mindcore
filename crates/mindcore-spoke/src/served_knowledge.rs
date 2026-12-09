@@ -28,9 +28,9 @@ use mindcore_base::knowledge::KnowledgeRevocation;
 use mindcore_knowledge::store::{open_contained, Attribution};
 use mindcore_knowledge::CanonicalCompiler;
 use mindcore_spi::knowledge::{
-    AdmittedReadBinding, AnchoredEntry, Compiler, CurrentView, DocumentRef, DocumentStore,
-    DocumentVersion, Finding, HydratedSpan, KnowledgeError, MemoryReadBinding, ReadAdmission,
-    ReadBinding, ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
+    AdmittedReadBinding, AnchoredEntry, CurrentView, DocumentRef, DocumentStore, DocumentVersion,
+    Finding, HydratedSpan, KnowledgeError, MemoryReadBinding, ReadAdmission, ReadBinding,
+    ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
 };
 use mindcore_spi::{off_caller, HostServices, SpiError};
 use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VisibleSet};
@@ -448,7 +448,7 @@ impl MindKnowledgePort {
                     // nothing to serve, and answering that is better than a storage refusal.
                     None => return absent(entry_id),
                 };
-                let document = match served_document(&head, entry_id).await {
+                let document = match served_document(&self.services, &head, entry_id).await {
                     SpokeResult::Ok(document) => document,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
@@ -545,7 +545,7 @@ impl MindKnowledgePort {
             SpokeResult::Ok(None) => return absent(&reference.entry_id),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let entry = match served_document(&head, &reference.entry_id).await {
+        let entry = match served_document(&self.services, &head, &reference.entry_id).await {
             SpokeResult::Ok(entry) => entry,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -651,7 +651,14 @@ impl MindKnowledgePort {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let document = document(collection, entry_id);
-        match catchup::catch_up(&admitted.authority.pool, store.as_ref(), &document).await {
+        match catchup::catch_up(
+            &admitted.authority.pool,
+            store.as_ref(),
+            store.services(),
+            &document,
+        )
+        .await
+        {
             SpokeResult::Ok(CatchUpOutcome::Applied { advanced }) => SpokeResult::Ok(advanced),
             SpokeResult::Ok(CatchUpOutcome::Desync {
                 cursor_commit,
@@ -703,7 +710,7 @@ impl MindKnowledgePort {
             let target = target.clone();
             let advanced = Arc::clone(&advanced_tally);
             async move {
-                match catchup::catch_up(&pool, store.as_ref(), &target).await {
+                match catchup::catch_up(&pool, store.as_ref(), store.services(), &target).await {
                     SpokeResult::Ok(CatchUpOutcome::Applied { advanced: moved }) => {
                         advanced
                             .lock()
@@ -1811,6 +1818,8 @@ pub struct ServedLayeredRead {
     mind: String,
     /// The tenant's document store, for a pinned version the projection no longer holds.
     documents: Arc<dyn DocumentStore>,
+    /// The host composition the tenant's store was opened with: the pinned compile runs on it.
+    services: HostServices,
 }
 
 impl ServedLayeredRead {
@@ -2253,7 +2262,7 @@ impl ServedLayeredRead {
                     version,
                 })
                 .await?;
-            let compiled = mindcore_knowledge::CanonicalCompiler.compile(&bytes)?;
+            let (compiled, _) = crate::entry::compile_on_host(&self.services, bytes).await?;
             let document = compiled.metadata.as_ref().map(|metadata| OutlineDocument {
                 canonical_name: metadata.canonical_path.clone(),
                 summary: metadata.summary.clone(),
@@ -2457,7 +2466,7 @@ impl ServedLayeredRead {
             Ok(bytes) => bytes,
             Err(error) => return entry_refusal(error, entry_id),
         };
-        let compiled = match CanonicalCompiler.compile(&bytes) {
+        let (compiled, bytes) = match crate::entry::compile_on_host(&self.services, bytes).await {
             Ok(compiled) => compiled,
             Err(error) => return entry_refusal(error, entry_id),
         };
@@ -2600,6 +2609,7 @@ impl MindKnowledgePort {
             ),
             mind: scope.scope_id.clone(),
             documents: store as Arc<dyn DocumentStore>,
+            services: self.services.clone(),
         })
     }
 
@@ -3158,13 +3168,20 @@ impl ServedHead {
 /// its bytes are empty and it names nothing to serve. `revision` is the immutable document version,
 /// the fence the write side checks, and the compiled card supplies the name, the summary and the
 /// tags.
-async fn served_document(head: &ServedHead, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+async fn served_document(
+    services: &HostServices,
+    head: &ServedHead,
+    entry_id: &str,
+) -> SpokeResult<KnowledgeEntry> {
     if head.deleted {
         return absent(entry_id);
     }
-    let compilation = match CanonicalCompiler.compile(&head.bytes) {
+    let (compilation, _) = match crate::entry::compile_on_host(services, head.bytes.clone()).await {
         Ok(compilation) => compilation,
-        Err(_) => return storage_unavailable(),
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => return SpokeResult::Reject(reject),
+            None => return storage_unavailable(),
+        },
     };
     let card = compilation.metadata;
     let canonical_name = card
@@ -4698,6 +4715,7 @@ mod tests {
             admission,
             mind: "spc_wren".to_owned(),
             documents: store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
+            services: HostServices::single_threaded(),
         };
 
         // The outline holds the fixture pool's only connection inside its read transaction, so the
@@ -5352,6 +5370,7 @@ mod tests {
             admission: SqliteReadAdmission::new(pool, "p_reader"),
             mind: "spc_wren".to_owned(),
             documents: counting.clone() as Arc<dyn DocumentStore>,
+            services: HostServices::single_threaded(),
         };
         let sections = match served.view_catalog(&collection, entry_id, 1).await {
             SpokeResult::Ok(sections) => sections,

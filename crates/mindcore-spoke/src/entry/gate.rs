@@ -40,7 +40,6 @@
 //! a replayed request answers the receipt its durable records name, and a decided-but-unsettled
 //! batch answers `InFlight` with its claims still reserved (§2.3 step 6b).
 
-use std::any::Any;
 use std::num::NonZeroU64;
 
 use serde_json::{Map, Value};
@@ -268,105 +267,171 @@ struct PublishedJob<T> {
     answer: Result<T, KnowledgeError>,
     completion: Result<(), String>,
     release: Option<SpokeResult<sweep::Release>>,
-    /// The release, when the host composes the inline completion driver: the worker cannot run it
-    /// without blocking the caller's own runtime, so the caller settles it.
+    /// The release's SQL half, when the host composes the inline completion driver: the worker
+    /// cannot run it without blocking the caller's own runtime, so the caller settles it.
     deferred: Option<DeferredRelease>,
 }
 
-/// Run the async SQL release on the host's executor and hand `Release` back to the worker.
+/// The state one publication's worker owns: the pooled fence and the tenant's writer exclusion.
 ///
-/// The task owns the pool handles and observed intent, so the caller's dropped future never
-/// performs or waits for this cleanup. A wrong erased type is a host contract violation, never a
-/// join refusal.
+/// Both travel into the job together so a submission the host refuses still releases them in the
+/// same order: the fence's rollback first, then the cleanup, then the exclusion.
+struct PublicationGuard {
+    fence: sqlx::Transaction<'static, sqlx::Sqlite>,
+    exclusion: mindcore_knowledge::store::WriterExclusion,
+}
+
+/// Run the three-segment release: SQL preparation, direct Git cleanup on this worker, SQL finish.
+///
+/// The Git segment uses the store's synchronous primitives directly, so a saturated single-slot
+/// `Blocking` worker cannot deadlock on a nested submission, and no part of it clones a
+/// `single_threaded` composition. Only SQL travels to the host's completion executor. The tenant's
+/// writer exclusion and the drain registration are held until the last statement returns.
 fn release_on_host(
     services: &HostServices,
     pool: &SqlitePool,
     store: &GitDocumentStore,
     observed: &WriteIntent,
+    registration: Option<mindcore_spi::WorkerRegistration>,
+    exclusion: mindcore_knowledge::store::WriterExclusion,
 ) -> SpokeResult<sweep::Release> {
-    let task = {
+    let _registration = registration;
+    let _exclusion = exclusion;
+    if let Some(answer) = sweep::ReleaseCleanup::terminal(observed) {
+        return SpokeResult::Ok(answer);
+    }
+    let preparation = {
         let pool = pool.clone();
-        let store = store.clone();
         let observed = observed.clone();
-        Box::pin(async move {
-            Box::new(sweep::release(&pool, &store, &observed).await) as Box<dyn Any + Send>
+        super::on_host(services, async move {
+            sweep::ReleaseCleanup::prepare(&pool, &observed).await
         })
     };
-    match services.completion().complete_erased(task) {
-        Ok(value) => match value.downcast::<SpokeResult<sweep::Release>>() {
-            Ok(answer) => *answer,
-            Err(_) => {
-                panic!("the host completion service answered another type than its job returned")
-            }
-        },
-        Err(_) => SpokeResult::Reject(SpokeReject {
-            code: SpokeRejectCode::InternalError,
-            message: "the host blocking service failed to finish a job".to_owned(),
-            details: Some(serde_json::Map::from_iter([
-                ("kind".to_owned(), serde_json::json!("blocking_join_failed")),
-                ("retry_class".to_owned(), serde_json::json!("retryable")),
-            ])),
-        }),
+    let preparation = match preparation {
+        SpokeResult::Ok(preparation) => preparation,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match sweep::ReleaseCleanup::git(store, pool, preparation) {
+        SpokeResult::Ok(Some(answer)) => return SpokeResult::Ok(answer),
+        SpokeResult::Ok(None) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
+    let pool = pool.clone();
+    let observed = observed.clone();
+    super::on_host(services, async move {
+        sweep::ReleaseCleanup::finish(&pool, &observed).await
+    })
 }
 
 /// The release an inline-completion host leaves to its caller.
 ///
-/// The worker owns the Git-side attempt and the drain registration; the caller owns the runtime
-/// that can await pooled SQL. A host that installed its own executor runs the whole release on the
-/// worker instead ([`release_on_host`]) and never constructs this.
+/// The worker owns the Git proof and both guards; the caller owns the runtime that can await pooled
+/// SQL. A host that installed its own executor runs the whole release on the worker instead
+/// ([`release_on_host`]) and never constructs this.
 struct DeferredRelease {
-    pool: SqlitePool,
-    store: GitDocumentStore,
     observed: WriteIntent,
     registration: Option<mindcore_spi::WorkerRegistration>,
+    exclusion: mindcore_knowledge::store::WriterExclusion,
 }
 
 impl DeferredRelease {
-    /// Run the release on the caller's runtime, holding the drain registration until its last
-    /// statement returns.
-    async fn settle(self) -> SpokeResult<sweep::Release> {
+    /// Run the three-segment release on the caller's runtime, holding both guards until the last
+    /// SQL statement returns.
+    ///
+    /// The Git proof is finite blocking work, so it still runs on the host's worker through
+    /// [`super::git_job`]; only the pooled SQL is awaited here, where the runtime that owns the
+    /// pool is actually driving.
+    async fn settle(
+        self,
+        pool: &SqlitePool,
+        store: &GitDocumentStore,
+    ) -> SpokeResult<sweep::Release> {
         let _registration = self.registration;
-        sweep::release(&self.pool, &self.store, &self.observed).await
+        let _exclusion = self.exclusion;
+        if let Some(answer) = sweep::ReleaseCleanup::terminal(&self.observed) {
+            return SpokeResult::Ok(answer);
+        }
+        let preparation = match sweep::ReleaseCleanup::prepare(pool, &self.observed).await {
+            SpokeResult::Ok(preparation) => preparation,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let proof = match super::git_job(store, move |store| {
+            sweep::ReleaseCleanup::proof(store, &preparation)
+        })
+        .await
+        {
+            Ok(proof) => proof,
+            Err(reject) => return SpokeResult::Reject(reject),
+        };
+        match proof {
+            SpokeResult::Ok(sweep::Proof::Terminal(answer)) => SpokeResult::Ok(answer),
+            // The I2 half is SQL: awaited here, on the runtime that owns the pool.
+            SpokeResult::Ok(sweep::Proof::Proven { state, outcomes }) => {
+                let moves = match deps::observe_dependency_moves(store, &self.observed).await {
+                    SpokeResult::Ok(moves) => moves,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                match receipt::settle_proven(pool, &self.observed, state, &outcomes, &moves).await {
+                    SpokeResult::Ok(true) => SpokeResult::Ok(sweep::Release::Settled),
+                    SpokeResult::Ok(false) => SpokeResult::Ok(sweep::Release::NotReleased),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
+            SpokeResult::Ok(sweep::Proof::Continue(Some(answer))) => SpokeResult::Ok(answer),
+            SpokeResult::Ok(sweep::Proof::Continue(None)) => {
+                sweep::ReleaseCleanup::finish(pool, &self.observed).await
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 }
 
 /// Publish under the fence with worker-owned cleanup.
 ///
-/// The worker owns the fence, the durable intent and the unwind inputs: it commits on a standing
-/// publication, rolls back and runs `sweep::release` through `complete_erased` on cancellation or
-/// refusal, and waits for `Release` before it lets the claim/guard go. A durable commit never
-/// unwinds. A panic takes the same rollback/release path before it leaves the worker.
+/// The worker owns the fence, the durable intent, the tenant's writer exclusion and the unwind
+/// inputs: it commits on a standing publication, rolls back and runs the three-segment release when
+/// the publication was refused or its caller was cancelled, and keeps the exclusion until that
+/// release's last statement. A durable commit never unwinds. A panic takes the same
+/// rollback/release path before it leaves the worker. The submission itself is guarded too: a host
+/// that refuses it before running the job releases the same state through `Completion::abandon`.
+///
+/// A host whose completion is the inline driver owns no executor: the release's SQL half leaves
+/// this worker as a [`DeferredRelease`] the caller settles on its own runtime, holding the same
+/// guards, instead of the worker blocking that runtime on itself.
 async fn publish_guarded<T: Send + 'static>(
     services: &HostServices,
     pool: SqlitePool,
     store: GitDocumentStore,
     observed: WriteIntent,
-    fence: sqlx::Transaction<'static, sqlx::Sqlite>,
+    guard: PublicationGuard,
     registration: Option<mindcore_spi::WorkerRegistration>,
     job: impl FnOnce() -> Result<T, KnowledgeError> + Send + 'static,
 ) -> Result<PublishedJob<T>, SpokeReject> {
     let completion_services = services.clone();
     let job_services = services.clone();
-    let release_services = services.clone();
+    let abandon_services = services.clone();
     let release_pool = pool.clone();
     let release_store = store.clone();
     let release_observed = observed.clone();
     let job_registration = registration.clone();
     mindcore_spi::off_caller_guarded(
         services,
-        fence,
-        move |transaction| {
+        guard,
+        move |guard| {
             // The host refused the job: release the pooled transaction on the host's executor,
-            // never on the submitting thread.
-            mindcore_sqlite::Fence::new(transaction, release_services).abandon_with(registration);
+            // never on the submitting thread, and let the caller's unwind release the intent the
+            // way every other post-I1 refusal does.
+            let PublicationGuard { fence, exclusion } = guard;
+            mindcore_sqlite::Fence::new(fence, abandon_services).abandon_with(registration);
+            drop(exclusion);
         },
-        move |cancelled: mindcore_spi::Cancelled, transaction| {
+        move |cancelled: mindcore_spi::Cancelled, guard: PublicationGuard| {
+            let _job_registration = job_registration;
             // An inline-completion host owns no executor: nothing it submits would run on another
             // thread, and this worker must not block the caller's own runtime on itself.
             let inline_completion = completion_services.completion_is_inline();
-            let job_registration = job_registration;
-            let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
+            let PublicationGuard { fence, exclusion } = guard;
+            let mut fence = mindcore_sqlite::Fence::new(fence, job_services);
             #[cfg(test)]
             receipt::gate::park_armed(
                 release_store.repository_path(),
@@ -386,6 +451,8 @@ async fn publish_guarded<T: Send + 'static>(
                             &release_pool,
                             &release_store,
                             &release_observed,
+                            None,
+                            exclusion,
                         );
                     }
                     std::panic::resume_unwind(payload);
@@ -400,13 +467,12 @@ async fn publish_guarded<T: Send + 'static>(
                 if matches!(answer, Err(KnowledgeError::AlreadyExists(_))) {
                     None
                 } else if inline_completion {
-                    // The caller owns the runtime, so it awaits the release; this worker hands it
-                    // the drain registration to hold until that last statement returns.
+                    // The caller owns the runtime, so it awaits the release's SQL half; this
+                    // worker hands it both guards to hold until that last statement returns.
                     deferred = Some(DeferredRelease {
-                        pool: release_pool.clone(),
-                        store: release_store.clone(),
                         observed: release_observed.clone(),
-                        registration: job_registration,
+                        registration: _job_registration,
+                        exclusion,
                     });
                     None
                 } else {
@@ -415,6 +481,8 @@ async fn publish_guarded<T: Send + 'static>(
                         &release_pool,
                         &release_store,
                         &release_observed,
+                        None,
+                        exclusion,
                     ))
                 }
             } else {
@@ -667,7 +735,7 @@ async fn steps(
     let installed = match intent::retry(
         pool,
         &observed,
-        &attempt.0,
+        &attempt.credential().0,
         request.lease_expires_at,
         &admitted,
     )
@@ -675,11 +743,7 @@ async fn steps(
     {
         SpokeResult::Ok(sequence) => sequence,
         SpokeResult::Reject(reject) => {
-            let _ = super::git_job(store, {
-                let attempt = attempt.clone();
-                move |store| store.discard_sync(&attempt)
-            })
-            .await;
+            // The guard revokes the uninstalled attempt nonblockingly when it drops here.
             return SpokeResult::Reject(reject);
         }
     };
@@ -695,16 +759,14 @@ async fn steps(
         installed
     };
     let Some(sequence) = installed else {
-        let _ = super::git_job(store, {
-            let attempt = attempt.clone();
-            move |store| store.discard_sync(&attempt)
-        })
-        .await;
+        // The guard revokes the uninstalled attempt nonblockingly when this call returns.
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
         // so its receipt is the answer. `unknown` says no durable record proves this request
         // published — the put boundary refuses it rather than echo the submitted entry.
         return settle_receipt(pool, store, request, services).await;
     };
+    // Confirmed installation: ownership moves from the guard to the row's recovery path.
+    let attempt = attempt.install();
     observed = advanced(observed, &attempt, sequence);
 
     #[cfg(test)]
@@ -807,8 +869,9 @@ async fn steps(
             return SpokeResult::Reject(store_refusal(error, "the legacy operation id"));
         }
     };
+    let reads = receipt::ProofReads::Offloaded(store);
     let operation =
-        match receipt::decided_operation(store, operation, legacy_operation, collection).await {
+        match receipt::decided_operation(&reads, operation, legacy_operation, collection).await {
             SpokeResult::Ok(operation) => operation,
             SpokeResult::Reject(reject) => {
                 ok!(unwind(pool, store, &observed).await);
@@ -826,10 +889,20 @@ async fn steps(
     // back. That release is not blind — it settles a publication its receipt proves and leaves a
     // head nothing explains protected — which is what makes it safe when the dead job had already
     // moved the head.
+    // The tenant's writer exclusion is taken **before** the fence and travels with it: the fence
+    // is a pooled transaction that returns its connection before cleanup starts, so only this
+    // guard can keep a competing writer out until the release's last SQL statement.
+    let exclusion = store.acquire_writer_exclusion().await;
+    #[cfg(test)]
+    receipt::gate::park_armed(
+        store.repository_path(),
+        &format!("gate-fence:{}/{}", request.principal_id, request.request_id),
+    );
     let (published, completion, release, deferred) = {
         let fence = match publish_fence(pool).await {
             SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => {
+                drop(exclusion);
                 ok!(unwind(pool, store, &observed).await);
                 return SpokeResult::Reject(reject);
             }
@@ -853,7 +926,7 @@ async fn steps(
                 pool.clone(),
                 store.clone(),
                 observed.clone(),
-                fence,
+                PublicationGuard { fence, exclusion },
                 registration,
                 move || {
                     #[cfg(test)]
@@ -888,7 +961,7 @@ async fn steps(
                 pool.clone(),
                 store.clone(),
                 observed.clone(),
-                fence,
+                PublicationGuard { fence, exclusion },
                 registration,
                 move || {
                     #[cfg(test)]
@@ -916,11 +989,11 @@ async fn steps(
             )
         }
     };
-    // An inline-completion host owns no executor, so the fence's worker left the release here:
-    // settle it now, on this runtime, before the fence result is judged — the same point the
-    // worker's own release runs at, holding the registration it handed over.
+    // An inline-completion host owns no executor, so the fence's worker left the release's SQL
+    // half here: settle it now, on this runtime, before the fence result is judged — the same
+    // point the worker's own release runs at, holding the exclusion it handed over.
     let release = match deferred {
-        Some(deferred) => Some(deferred.settle().await),
+        Some(deferred) => Some(deferred.settle(pool, store).await),
         None => release,
     };
     if let Err(error) = completion {
@@ -1562,21 +1635,23 @@ async fn settle_receipt(
         .first()
         .map(|target| target.collection.as_str())
         .unwrap_or("");
+    // Foreground replay mutates Git and SQL: register before the decision probes and hold the
+    // entry through the settlement's SQL cleanup.
+    let _registration = store
+        .mutating_work_registry()
+        .map(|registry| registry.register());
     if let SpokeResult::Ok(operation) = operation_id_of(request) {
         // A batch decided before the operation id moved keeps its decision under the legacy id;
         // this replay owns it only when its record names this Mind, and it must be the operation
         // this pass settles so the replay answers terminal instead of waiting for a sweep.
         let operation = match operation_id(request.principal_id, request.request_id) {
             Ok(legacy) => {
-                match receipt::decided_operation(store, operation, legacy, collection).await {
+                let reads = receipt::ProofReads::Offloaded(store);
+                match receipt::decided_operation(&reads, operation, legacy, collection).await {
                     SpokeResult::Ok(operation) => operation,
-                    SpokeResult::Reject(_) => {
-                        return SpokeResult::Reject(SpokeReject {
-                            code: SpokeRejectCode::InternalError,
-                            message: "the replay's operation id could not be resolved".into(),
-                            details: None,
-                        })
-                    }
+                    // A replay decision probe that did not finish keeps its own refusal: it is
+                    // never replaced with an operation-id context sentence.
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 }
             }
             Err(_) => operation,
@@ -2300,6 +2375,254 @@ mod tests {
                 "the worker did not finish SQL release: {trace:?}"
             );
         }
+    }
+
+    /// Q01-AC34: a single-slot host worker finishes the whole publication cleanup without
+    /// resubmitting to the queue it is running on. A nested submission would be queued behind the
+    /// job that waits for it, so this fixture hangs instead of passing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saturated_worker_cleanup_does_not_resubmit_to_same_queue() {
+        let services = crate::entry::host_fixture::single_slot();
+        let fixture = fixture_with_services(services.clone()).await;
+        let request_id = "req-saturated-worker";
+        let key = format!("publication-worker:{request_id}");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&key);
+
+        let pool = fixture.db.pool.clone();
+        let write_store = fixture.store.clone();
+        let write_services = services.clone();
+        let writing = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "saturated");
+            super::write(
+                &pool,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(21),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        let root_for_wait = fixture.store.repository_path().to_path_buf();
+        let key_for_wait = key.clone();
+        tokio::task::spawn_blocking(move || {
+            receipt::gate::wait_until_parked(&root_for_wait, &key_for_wait)
+        })
+        .await
+        .expect("the park waiter");
+        writing.abort();
+        let _ = writing.await;
+
+        root_gate.release(&key);
+        let trace = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(trace) = publication_trace::take(request_id) {
+                    break trace;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the single worker finished its own cleanup");
+        assert!(
+            trace.cancelled,
+            "the worker missed the cancellation: {trace:?}"
+        );
+        assert!(
+            trace.completion_ok,
+            "the fence did not complete, so cleanup was skipped: {trace:?}"
+        );
+        assert!(
+            trace.release.is_some(),
+            "the worker did not finish the release: {trace:?}"
+        );
+    }
+
+    /// Q01-AC34/AC38: one worker and a current-thread completion executor still finish the whole
+    /// cleanup. The worker blocks on the host's executor, so the cleanup may neither queue a Git
+    /// job behind itself nor hold the connection the executor needs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cleanup_sequence_single_worker_saturated_current_thread() {
+        let services = crate::entry::host_fixture::single_slot_on(
+            crate::entry::host_fixture::current_completion(),
+        );
+        let fixture = fixture_with_services(services.clone()).await;
+        let request_id = "req-current-thread-cleanup";
+        let key = format!("publication-worker:{request_id}");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&key);
+
+        let pool = fixture.db.pool.clone();
+        let write_store = fixture.store.clone();
+        let write_services = services.clone();
+        let writing = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "current thread");
+            super::write(
+                &pool,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(22),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        let root_for_wait = fixture.store.repository_path().to_path_buf();
+        let key_for_wait = key.clone();
+        tokio::task::spawn_blocking(move || {
+            receipt::gate::wait_until_parked(&root_for_wait, &key_for_wait)
+        })
+        .await
+        .expect("the park waiter");
+        writing.abort();
+        let _ = writing.await;
+
+        root_gate.release(&key);
+        let trace = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(trace) = publication_trace::take(request_id) {
+                    break trace;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the current-thread host finished its own cleanup");
+        assert!(
+            trace.cancelled,
+            "the worker missed the cancellation: {trace:?}"
+        );
+        assert!(
+            trace.completion_ok,
+            "the fence did not complete, so cleanup was skipped: {trace:?}"
+        );
+        assert!(
+            trace.release.is_some(),
+            "the worker did not finish the release: {trace:?}"
+        );
+    }
+
+    /// Q01-AC38: a competing writer waits for the SQL unwind, not for the fence rollback.
+    ///
+    /// The publication worker is parked inside its cleanup with the fence already completed, so
+    /// the tenant's connection is free: only the tenant's writer exclusion still keeps the next
+    /// writer out, and it is what this regression pins.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn competing_waits_for_sql_unwind_not_just_rollback() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let root = fixture.store.repository_path().to_path_buf();
+        let root_gate = receipt::gate::RootGuard::new(&root);
+        let worker_key = "publication-worker:req-competing";
+        let unwind_key = format!("release:{PRINCIPAL}:req-competing");
+        root_gate.arm(worker_key);
+        root_gate.arm(&unwind_key);
+
+        let pool = fixture.db.pool.clone();
+        let write_store = fixture.store.clone();
+        let write_services = services.clone();
+        let first = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "competing");
+            super::write(
+                &pool,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-competing",
+                    request_digest: &digest(31),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+        let root_for_wait = root.clone();
+        let worker_for_wait = worker_key.to_string();
+        tokio::task::spawn_blocking(move || {
+            receipt::gate::wait_until_parked(&root_for_wait, &worker_for_wait)
+        })
+        .await
+        .expect("the park waiter");
+        first.abort();
+        let _ = first.await;
+        root_gate.release(worker_key);
+
+        // The worker rolls the fence back and enters its cleanup: the connection is free here.
+        let unwind = root.clone();
+        let unwind_for_wait = unwind_key.clone();
+        tokio::task::spawn_blocking(move || {
+            receipt::gate::wait_until_parked(&unwind, &unwind_for_wait)
+        })
+        .await
+        .expect("the cleanup park waiter");
+        let recovered = expect_ok(
+            super::publish_fence(&fixture.db.pool).await,
+            "the fence after the rollback",
+        );
+        drop(recovered);
+
+        let pool = fixture.db.pool.clone();
+        let second_store = fixture.store.clone();
+        let second_services = services.clone();
+        let mut second = tokio::spawn(async move {
+            let bytes = document("spec.b", "first", "competing");
+            super::write(
+                &pool,
+                &second_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-competing-2",
+                    request_digest: &digest(32),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.b", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &second_services,
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), &mut second)
+                .await
+                .is_err(),
+            "a competing writer entered while the SQL unwind was still running"
+        );
+        root_gate.release(&unwind_key);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+            .await
+            .expect("the competing writer was released by the unwind")
+            .expect("the competing write task");
+        assert!(
+            matches!(second, SpokeResult::Ok(Receipt::Committed(_))),
+            "the competing write completed after the unwind: {second:?}"
+        );
+        assert!(
+            head(&fixture, "spec.b").await.is_some(),
+            "the competing writer moved its own head"
+        );
     }
 
     /// Q01-AC28: an attempt whose caller disappears before installation is revoked by the worker.

@@ -596,6 +596,137 @@ async fn the_journal_publication_runs_on_the_host_worker() {
     );
 }
 
+/// Q01-AC24: the served promote path — the workflow binding the served face drives, staging then
+/// publishing — runs its journal publication on the host's worker, after the staging commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_served_promote_publication_runs_on_the_host_worker() {
+    use mindcore_spi::WorkflowBinding;
+    use mindcore_spoke::MemoryWorkflowBinding;
+    use spoke_schemas::Principal;
+
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let candidate_id = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(dir.path()));
+        capture_candidate(&handle, "cap-served-promote", "the gate is shut").await
+    };
+
+    let published_on = Arc::new(std::sync::Mutex::new(None));
+    let record = Arc::clone(&published_on);
+    let awaiting = std::thread::current().id();
+    let journal_root = dir.path().to_path_buf();
+    let services = mindcore_spi::HostServices::new(Arc::new(TokioTimer), Arc::new(PoolWorker));
+    let binding = MemoryWorkflowBinding::new(store.pool(), false)
+        .with_publisher(move |targets| {
+            *record.lock().expect("publication record") = Some(std::thread::current().id());
+            journal_dir(&journal_root)(targets)
+        })
+        .with_host_services(services);
+    let principal: Principal =
+        serde_json::from_value(json!({ "principal_id": OWNER, "extensions": {} }))
+            .expect("a principal");
+    let reviewed = binding
+        .review_candidate(
+            &principal,
+            &serde_json::from_value(json!({
+                "space_id": created.id.as_str(),
+                "candidate_id": candidate_id,
+                "expected_revision": 1,
+                "decision": {"action": "promote"},
+                "idempotency_key": "rev-served-promote",
+            }))
+            .expect("a review request"),
+            &[],
+        )
+        .await;
+    assert!(reviewed.is_ok(), "the served promote settles: {reviewed:?}");
+    let ran_on = published_on
+        .lock()
+        .expect("publication record")
+        .expect("the publisher ran");
+    assert_ne!(
+        ran_on, awaiting,
+        "the served promote's journal publication runs on the host's worker"
+    );
+}
+
+/// Q01-AC24/AC14: a served promote whose publication worker does not finish answers
+/// `OutcomeUncertain` with the retained-receipt message and the exact join details, after its
+/// staging committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_promote_join_failure_is_uncertain_after_staging() {
+    use mindcore_spi::WorkflowBinding;
+    use mindcore_spoke::MemoryWorkflowBinding;
+    use spoke_schemas::Principal;
+
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let candidate_id = {
+        let handle = ok(Mind::open(&store, &owner, &created.id).await)
+            .with_journal_publisher(journal_dir(dir.path()));
+        capture_candidate(&handle, "cap-served-join", "the gate is shut").await
+    };
+
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let services = mindcore_spi::HostServices::new(
+        Arc::new(TokioTimer),
+        Arc::new(SwitchWorker {
+            refuse: Arc::clone(&refuse),
+        }),
+    );
+    let journal_root = dir.path().to_path_buf();
+    let binding = MemoryWorkflowBinding::new(store.pool(), false)
+        .with_publisher(move |targets| journal_dir(&journal_root)(targets))
+        .with_host_services(services);
+    let principal: Principal =
+        serde_json::from_value(json!({ "principal_id": OWNER, "extensions": {} }))
+            .expect("a principal");
+    let reviewed = binding
+        .review_candidate(
+            &principal,
+            &serde_json::from_value(json!({
+                "space_id": created.id.as_str(),
+                "candidate_id": candidate_id,
+                "expected_revision": 1,
+                "decision": {"action": "promote"},
+                "idempotency_key": "rev-served-join",
+            }))
+            .expect("a review request"),
+            &[],
+        )
+        .await;
+    let SpiError::Settlement(reject) = reviewed.expect_err("the worker refuses") else {
+        panic!("a failed publication is a settlement refusal");
+    };
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::OutcomeUncertain,
+        "durable staging answers an uncertain outcome: {reject:?}"
+    );
+    assert!(
+        reject.message.contains("staged"),
+        "the message names the staged receipts: {reject:?}"
+    );
+    let details = reject.details.expect("the join details");
+    assert_eq!(
+        details.get("kind").and_then(|value| value.as_str()),
+        Some("blocking_join_failed")
+    );
+    assert_eq!(
+        details.get("retry_class").and_then(|value| value.as_str()),
+        Some("retryable")
+    );
+    assert!(
+        count_intents(&store.pool()).await > 0,
+        "the promote's staging is durable despite the failed publication"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_settle_answers_outcome_uncertain_and_leaves_the_intent_pending() {
     let (dir, store) = fixture().await;
@@ -1294,6 +1425,35 @@ impl mindcore_runtime::Blocking for PoolWorker {
         &self,
         job: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
     ) -> mindcore_runtime::BlockingOutcome<Box<dyn std::any::Any + Send>> {
+        let joined = tokio::task::spawn_blocking(job);
+        mindcore_runtime::BlockingOutcome::new(Box::pin(async move {
+            match joined.await {
+                Ok(value) => Ok(value),
+                Err(error) if error.is_panic() => {
+                    Err(mindcore_runtime::BlockingJoin::new(error.into_panic()))
+                }
+                Err(_) => Err(mindcore_runtime::BlockingJoin::new(Box::new(()))),
+            }
+        }))
+    }
+}
+
+/// A worker that serves finite work until the test arms it, then answers a join failure: the
+/// deterministic way to fail exactly the job a path submits next.
+struct SwitchWorker {
+    refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl mindcore_runtime::Blocking for SwitchWorker {
+    fn call(
+        &self,
+        job: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
+    ) -> mindcore_runtime::BlockingOutcome<Box<dyn std::any::Any + Send>> {
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return mindcore_runtime::BlockingOutcome::new(Box::pin(std::future::ready(Err(
+                mindcore_runtime::BlockingJoin::new(Box::new(())),
+            ))));
+        }
         let joined = tokio::task::spawn_blocking(job);
         mindcore_runtime::BlockingOutcome::new(Box::pin(async move {
             match joined.await {

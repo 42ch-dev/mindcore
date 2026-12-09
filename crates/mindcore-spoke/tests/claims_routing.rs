@@ -2288,6 +2288,7 @@ async fn an_ensure_that_advances_a_shared_target_refreshes_the_other_source() {
                 mindcore_spoke::entry::catchup::catch_up(
                     &harness.pool,
                     store.as_ref(),
+                    store.services(),
                     &source_document(&collection, document),
                 )
                 .await,
@@ -2487,8 +2488,13 @@ async fn an_ensure_refusal_after_an_advance_still_refreshes_the_other_source() {
         for document in [ENTRY, other] {
             let source = source_document(&collection, document);
             expect_ok(
-                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
-                    .await,
+                mindcore_spoke::entry::catchup::catch_up(
+                    &harness.pool,
+                    store.as_ref(),
+                    store.services(),
+                    &source,
+                )
+                .await,
                 &format!("project {document}"),
             );
             expect_ok(
@@ -2513,6 +2519,7 @@ async fn an_ensure_refusal_after_an_advance_still_refreshes_the_other_source() {
             mindcore_spoke::entry::catchup::catch_up(
                 &harness.pool,
                 store.as_ref(),
+                store.services(),
                 &source_document(&collection, second),
             )
             .await,
@@ -2579,8 +2586,13 @@ async fn an_ensure_index_failure_after_a_walk_advance_leaves_the_obligation() {
         for document in [ENTRY, other] {
             let source = source_document(&collection, document);
             expect_ok(
-                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
-                    .await,
+                mindcore_spoke::entry::catchup::catch_up(
+                    &harness.pool,
+                    store.as_ref(),
+                    store.services(),
+                    &source,
+                )
+                .await,
                 &format!("project {document}"),
             );
             expect_ok(
@@ -2664,8 +2676,13 @@ async fn a_retry_that_advances_nothing_still_drains_the_obligation() {
         for document in [ENTRY, other] {
             let source = source_document(&collection, document);
             expect_ok(
-                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
-                    .await,
+                mindcore_spoke::entry::catchup::catch_up(
+                    &harness.pool,
+                    store.as_ref(),
+                    store.services(),
+                    &source,
+                )
+                .await,
                 &format!("project {document}"),
             );
             expect_ok(
@@ -2763,8 +2780,13 @@ async fn a_collection_read_with_no_new_advance_drains_the_obligation() {
         for document in [ENTRY, other] {
             let source = source_document(&collection, document);
             expect_ok(
-                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
-                    .await,
+                mindcore_spoke::entry::catchup::catch_up(
+                    &harness.pool,
+                    store.as_ref(),
+                    store.services(),
+                    &source,
+                )
+                .await,
                 &format!("project {document}"),
             );
             expect_ok(
@@ -2997,7 +3019,13 @@ async fn a_refresh_that_fails_after_an_advance_is_reported() {
         );
         let source = source_document(&collection, other);
         expect_ok(
-            mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source).await,
+            mindcore_spoke::entry::catchup::catch_up(
+                &harness.pool,
+                store.as_ref(),
+                store.services(),
+                &source,
+            )
+            .await,
             "project the other source",
         );
         expect_ok(

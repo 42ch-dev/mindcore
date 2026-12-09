@@ -43,7 +43,7 @@ pub(crate) async fn git_job<T: Send + 'static>(
 pub(crate) async fn begin_attempt_owned(
     store: &mindcore_knowledge::store::GitDocumentStore,
 ) -> Result<
-    Result<mindcore_spi::knowledge::AttemptCredential, mindcore_spi::knowledge::KnowledgeError>,
+    Result<mindcore_knowledge::store::PendingAttempt, mindcore_spi::knowledge::KnowledgeError>,
     spoke_operations::SpokeReject,
 > {
     store.begin_attempt_owned().await.map_err(host_failure)
@@ -99,6 +99,92 @@ where
     )
     .await
     .map_err(host_failure)
+}
+
+/// Run one SQL-only task on the host's executor and hand its typed answer back.
+///
+/// This is the seam a worker uses for the SQL half of a cleanup: it blocks the worker (never the
+/// executor's own runtime thread) and submits nothing to the `Blocking` queue the worker occupies.
+pub(crate) fn on_host<T, F>(
+    services: &mindcore_spi::HostServices,
+    task: F,
+) -> spoke_operations::SpokeResult<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = spoke_operations::SpokeResult<T>> + Send + 'static,
+{
+    let task: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Box<dyn std::any::Any + Send>> + Send>,
+    > = Box::pin(async move { Box::new(task.await) as Box<dyn std::any::Any + Send> });
+    match services.completion().complete_erased(task) {
+        Ok(value) => match value.downcast::<spoke_operations::SpokeResult<T>>() {
+            Ok(answer) => *answer,
+            Err(_) => {
+                panic!("the host completion service answered another type than its job returned")
+            }
+        },
+        Err(_) => spoke_operations::SpokeResult::Reject(spoke_operations::SpokeReject {
+            code: spoke_operations::SpokeRejectCode::InternalError,
+            message: "the host blocking service failed to finish a job".to_owned(),
+            details: Some(serde_json::Map::from_iter([
+                ("kind".to_owned(), serde_json::json!("blocking_join_failed")),
+                ("retry_class".to_owned(), serde_json::json!("retryable")),
+            ])),
+        }),
+    }
+}
+
+/// Compile one document's bytes on the host's worker, handing the bytes back.
+///
+/// The compiler is pure over bytes the caller already owns: it reads no storage, writes no row and
+/// takes no lock, so it is finite work the host's worker runs off the awaiting task. A worker that
+/// did not finish answers the typed host refusal, never a flattened compile failure.
+pub(crate) async fn compile_on_host(
+    services: &mindcore_spi::HostServices,
+    bytes: Vec<u8>,
+) -> Result<(mindcore_spi::knowledge::Compilation, Vec<u8>), mindcore_spi::knowledge::KnowledgeError>
+{
+    match mindcore_spi::off_caller(services, move || {
+        #[cfg(test)]
+        compile_probe::record();
+        let compilation = mindcore_spi::knowledge::Compiler::compile(
+            &mindcore_knowledge::CanonicalCompiler,
+            &bytes,
+        );
+        (compilation, bytes)
+    })
+    .await
+    {
+        Ok((compilation, bytes)) => compilation.map(|compilation| (compilation, bytes)),
+        Err(mindcore_spi::SpiError::Settlement(reject)) => Err(
+            mindcore_spi::knowledge::KnowledgeError::HostBlockingFailed {
+                message: reject.message,
+                details: reject.details.unwrap_or_default(),
+            },
+        ),
+        Err(error) => Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(
+            error.to_string(),
+        )),
+    }
+}
+
+/// The threads one compile job ran on (test evidence only).
+#[cfg(test)]
+pub(crate) mod compile_probe {
+    use std::sync::{LazyLock, Mutex};
+
+    static RAN_ON: LazyLock<Mutex<Vec<std::thread::ThreadId>>> = LazyLock::new(Mutex::default);
+
+    pub(crate) fn record() {
+        RAN_ON
+            .lock()
+            .expect("the compile probe")
+            .push(std::thread::current().id());
+    }
+
+    pub(crate) fn take() -> Vec<std::thread::ThreadId> {
+        std::mem::take(&mut *RAN_ON.lock().expect("the compile probe"))
+    }
 }
 
 /// The refusal a host seam that could not answer its job raises: the seam's own typed
@@ -380,6 +466,63 @@ pub(crate) mod host_fixture {
                 starts,
             },
         )
+    }
+
+    /// A host with one worker: a job that submits another and waits for it never finishes.
+    ///
+    /// This is the conformance fixture for "cleanup never resubmits to the queue it runs on": a
+    /// nested submission is queued behind the job that is waiting for it, so a regression hangs
+    /// instead of passing.
+    pub(crate) fn single_slot() -> HostServices {
+        single_slot_on(host_completion())
+    }
+
+    /// The same one-worker host, completed by the executor `completion` names.
+    ///
+    /// A current-thread host hands its own runtime here: the worker must still finish, so cleanup
+    /// may neither block that executor nor wait for a job queued behind itself.
+    pub(crate) fn single_slot_on(completion: Arc<dyn Completion>) -> HostServices {
+        struct OneSlot {
+            jobs: std::sync::mpsc::Sender<Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>>,
+        }
+
+        impl Blocking for OneSlot {
+            fn call(
+                &self,
+                job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                let (send, recv) = tokio::sync::oneshot::channel();
+                let _ = self.jobs.send(Box::new(move || {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        .map_err(BlockingJoin::new);
+                    let _ = send.send(outcome);
+                    Box::new(()) as Box<dyn Any + Send>
+                }));
+                BlockingOutcome::new(Box::pin(async move {
+                    match recv.await {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(BlockingJoin::new(Box::new(()))),
+                    }
+                }))
+            }
+        }
+
+        let (jobs, queue) =
+            std::sync::mpsc::channel::<Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>>();
+        std::thread::spawn(move || {
+            while let Ok(job) = queue.recv() {
+                job();
+            }
+        });
+        HostServices::new(Arc::new(NeverTimer), Arc::new(OneSlot { jobs }))
+            .with_completion(completion)
+    }
+
+    /// The calling runtime as this host's completion executor.
+    pub(crate) fn current_completion() -> Arc<dyn Completion> {
+        Arc::new(HostCompletion {
+            handle: tokio::runtime::Handle::current(),
+        })
     }
 
     /// The composed value and the threads its jobs ran on, in submission order.

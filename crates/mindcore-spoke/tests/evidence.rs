@@ -3529,8 +3529,13 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
     // refresh below is called with **no** caller-supplied advance at all: the row is the only
     // thing that can tell it what it owes.
     expect_ok(
-        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
-            .await,
+        mindcore_spoke::entry::catchup::catch_up(
+            &fixture.pool,
+            fixture.store.as_ref(),
+            fixture.store.services(),
+            &target,
+        )
+        .await,
         "the target's walk",
     );
 
@@ -3653,8 +3658,13 @@ async fn a_section_missing_from_a_partial_shape_is_recoverable_not_invalid() {
     .await;
     projection.record(&fixture, &target, 1).await;
     expect_ok(
-        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
-            .await,
+        mindcore_spoke::entry::catchup::catch_up(
+            &fixture.pool,
+            fixture.store.as_ref(),
+            fixture.store.services(),
+            &target,
+        )
+        .await,
         "the target's walk",
     );
 
@@ -3731,8 +3741,13 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
     projection.record(&fixture, &target, 1).await;
     // The target's walk to v1 records the obligation the pass below observes.
     expect_ok(
-        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
-            .await,
+        mindcore_spoke::entry::catchup::catch_up(
+            &fixture.pool,
+            fixture.store.as_ref(),
+            fixture.store.services(),
+            &target,
+        )
+        .await,
         "the target's first advance",
     );
 
@@ -3751,8 +3766,13 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
                    # Target\n\n## Beta {#beta kind=note}\n\nshared body, revised\n";
     publish_document(&fixture, &target, second).await;
     expect_ok(
-        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
-            .await,
+        mindcore_spoke::entry::catchup::catch_up(
+            &fixture.pool,
+            fixture.store.as_ref(),
+            fixture.store.services(),
+            &target,
+        )
+        .await,
         "the newer advance",
     );
     let owed = expect_ok(
