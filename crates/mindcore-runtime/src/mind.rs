@@ -279,6 +279,14 @@ impl Mind {
         repos: &Arc<mindcore_spoke::entry::TenantRepos>,
         clock: Arc<dyn mindcore_spi::frame::FrameClock>,
     ) -> SpokeResult<Self> {
+        // One authority for the whole handle: the store it opened and the cache it serves must
+        // name the same composition, or the frame and the port would run on another host than the
+        // provider calls. A mismatch never builds a handle.
+        if let SpokeResult::Reject(reject) =
+            mindcore_spoke::ensure_same_composition(store.services(), repos.services())
+        {
+            return SpokeResult::Reject(reject);
+        }
         let composition = match FrameComposition::for_authenticated_principal_with_clock(
             principal.clone(),
             repos,
@@ -2014,7 +2022,9 @@ impl Mind {
         };
         let (published, completion) = match publish {
             Ok(pair) => pair,
-            // The job did not finish: it rolled the transaction back on its own thread before the
+            // The host never answered the publication. A submission it refused before running the
+            // job left the fence to `Fence::drop`, which handed its rollback to the host's executor;
+            // an accepted job that panicked rolled the transaction back on the worker before the
             // seam answered. A fresh stage has nothing durable to protect, so the host seam's own
             // refusal travels unchanged — code, fixed message and `blocking_join_failed`/retryable
             // details included. A retained receipt was durable before this call, so the caller
@@ -2032,10 +2042,11 @@ impl Mind {
                 };
             }
         };
+        // The worker owned the staging transaction: it committed before returning on a fresh
+        // publication, and the fence's own completion failure leaves the outcome unknown.
         if let Err(error) = completion {
             return uncertain(format!(
-                "publication of receipt {receipt_id} could not complete its staging transaction: \
-                 {error}"
+                "the staging fence of receipt {receipt_id} did not complete: {error}"
             ));
         }
         if let Err(error) = published {

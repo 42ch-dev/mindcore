@@ -332,9 +332,11 @@ pub async fn run(
         Arc::clone(&repos),
         false,
         journal_dir(config.journal.dir.clone()),
-    )
-    .with_host_services(services)
-    {
+    ) {
+        SpokeResult::Ok(serve) => serve.with_host_services(services),
+        SpokeResult::Reject(reject) => Err(reject),
+    };
+    let serve = match serve {
         Ok(serve) => serve,
         Err(reject) => {
             pool.close().await;
@@ -1925,7 +1927,10 @@ mod tests {
             let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
             Served {
                 _dir: self._dir,
-                surface: MindcoreServe::new(self.store, tenants, repos, false, |_| Ok(())),
+                surface: expect_ok(
+                    MindcoreServe::new(self.store, tenants, repos, false, |_| Ok(())),
+                    "the serve assembly",
+                ),
             }
         }
     }
@@ -3183,9 +3188,12 @@ mod tests {
         );
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let surface = expect_ok(
-            MindcoreServe::new(store, tenants, repos, false, |_| Ok(()))
-                .surface(faces(&config))
-                .await,
+            expect_ok(
+                MindcoreServe::new(store, tenants, repos, false, |_| Ok(())),
+                "the serve assembly",
+            )
+            .surface(faces(&config))
+            .await,
             "assemble the surface the start serves",
         );
 
@@ -3385,9 +3393,12 @@ mod tests {
         } = Fixture::open().await;
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let surface = expect_ok(
-            MindcoreServe::new(store, tenants, repos, false, |_| Ok(()))
-                .surface(faces(&config))
-                .await,
+            expect_ok(
+                MindcoreServe::new(store, tenants, repos, false, |_| Ok(())),
+                "the serve assembly",
+            )
+            .surface(faces(&config))
+            .await,
             "assemble the surface the connection serves",
         );
         let (client, server) = UnixStream::pair().expect("a socket pair");
@@ -3435,9 +3446,12 @@ mod tests {
         } = Fixture::open().await;
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let surface = expect_ok(
-            MindcoreServe::new(store, tenants, repos, false, |_| Ok(()))
-                .surface(faces(&config))
-                .await,
+            expect_ok(
+                MindcoreServe::new(store, tenants, repos, false, |_| Ok(())),
+                "the serve assembly",
+            )
+            .surface(faces(&config))
+            .await,
             "assemble the surface the connection serves",
         );
         let listener = UnixListener::bind(&config.socket_path).expect("bind the listener");

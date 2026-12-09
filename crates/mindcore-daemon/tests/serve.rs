@@ -692,7 +692,11 @@ async fn open_overlap(dir: &Path, gated: bool) -> Overlap {
         .await
         .expect("open the tenant's authority");
     let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-    let serve = MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()));
+    let serve = match MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()))
+    {
+        SpokeResult::Ok(serve) => serve,
+        SpokeResult::Reject(reject) => panic!("the serve assembly: {reject:?}"),
+    };
     let faces = ServeFaces {
         manifest: hello(&STANDARD_CAPABILITIES),
         memory: None,

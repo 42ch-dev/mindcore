@@ -674,12 +674,15 @@ impl Fixture {
         // the production path, so a setting comparison never confuses state with enablement.
         let reflection = seed_reflection_image(&pool, &spec, mind_by_key(&minds, "a")).await;
 
-        let serve = MindcoreServe::new(
-            store,
-            Arc::clone(&tenants),
-            Arc::clone(&repos),
-            reflections,
-            |_| Ok(()),
+        let serve = expect_ok(
+            MindcoreServe::new(
+                store,
+                Arc::clone(&tenants),
+                Arc::clone(&repos),
+                reflections,
+                |_| Ok(()),
+            ),
+            "the serve assembly",
         );
         let surface = expect_ok(
             serve.surface(faces_for(&spec)).await,
@@ -1203,12 +1206,15 @@ async fn extra_session(fixture: &Fixture, reflections: bool) -> Session {
     let store = MindStore::open(&fixture.db_path)
         .await
         .expect("the same tenant store");
-    let serve = MindcoreServe::new(
-        store,
-        Arc::clone(&fixture.tenants),
-        Arc::clone(&fixture.repos),
-        reflections,
-        |_| Ok(()),
+    let serve = expect_ok(
+        MindcoreServe::new(
+            store,
+            Arc::clone(&fixture.tenants),
+            Arc::clone(&fixture.repos),
+            reflections,
+            |_| Ok(()),
+        ),
+        "the serve assembly",
     );
     let surface = expect_ok(
         serve.surface(faces_for(&fixture.spec)).await,

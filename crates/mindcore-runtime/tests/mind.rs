@@ -3793,8 +3793,13 @@ mod frame_refusal {
         let binding = MemoryWorkflowBinding::new(store.pool(), false);
         let absent_binding = MemoryWorkflowBinding::new(store.pool(), false);
         let failing_binding = MemoryWorkflowBinding::new(store.pool(), false);
-        let serve =
-            mindcore_runtime::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
+        let serve = ok(mindcore_runtime::MindcoreServe::new(
+            store,
+            authorities,
+            repos,
+            false,
+            |_| Ok(()),
+        ));
         let session = ok(serve
             .frame_session_for_authenticated_principal_with_clock(owner.clone(), clock.clone())
             .await);

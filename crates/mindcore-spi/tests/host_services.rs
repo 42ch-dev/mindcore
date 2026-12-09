@@ -483,6 +483,213 @@ fn complete_erased_returns_the_task_value() {
         "the unit completion path is unchanged"
     );
 }
+
+/// Q01-AC41: the shared guard slot's `Drop` is the one ownership transfer. A host that drops the
+/// queued callback without running it abandons the guard exactly once, on the host's completion
+/// seam, and the cleanup closure runs there — no eager host is required.
+#[test]
+fn a_dropped_queued_callback_abandons_the_guard_once() {
+    struct Dropping;
+    impl Blocking for Dropping {
+        fn call(
+            &self,
+            job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            // The host loses the callback: it answers a join instead of running it.
+            drop(job);
+            BlockingOutcome::new(Box::pin(std::future::ready(Err(BlockingJoin::new(
+                Box::new(()),
+            )))))
+        }
+    }
+
+    struct Recorder {
+        abandoned: Arc<AtomicUsize>,
+    }
+    impl mindcore_spi::Completion for Recorder {
+        fn complete(
+            &self,
+            _task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            Err(BlockingJoin::new(Box::new("unused")))
+        }
+        fn complete_erased(
+            &self,
+            _task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            Err(BlockingJoin::new(Box::new("unused")))
+        }
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            self.abandoned.fetch_add(1, Ordering::SeqCst);
+            cleanup();
+        }
+    }
+
+    let abandoned = Arc::new(AtomicUsize::new(0));
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let services = HostServices::new(Arc::new(PendingTimer), Arc::new(Dropping)).with_completion(
+        Arc::new(Recorder {
+            abandoned: Arc::clone(&abandoned),
+        }),
+    );
+    let guard = Arc::clone(&cleaned);
+    let refused = drive(mindcore_spi::off_caller_guarded(
+        &services,
+        guard,
+        move |guard| {
+            guard.fetch_add(1, Ordering::SeqCst);
+        },
+        move |_cancelled: Cancelled, _guard: Arc<AtomicUsize>| unreachable!("the host drops it"),
+    ));
+    assert!(
+        refused.is_err(),
+        "a host that lost the callback answers a join refusal"
+    );
+    assert_eq!(
+        abandoned.load(Ordering::SeqCst),
+        1,
+        "the guard is transferred to the host exactly once"
+    );
+    assert_eq!(
+        cleaned.load(Ordering::SeqCst),
+        1,
+        "the cleanup ran once, with the guard"
+    );
+}
+
+/// Q01-AC41: the window the QC seat named — the caller is cancelled while the callback is queued,
+/// then the host drops the callback. The guard is abandoned exactly once, by the drop that is last.
+#[test]
+fn a_cancelled_caller_then_a_dropped_callback_abandons_the_guard_once() {
+    type Queued = Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>;
+    struct Held {
+        queued: Arc<Mutex<Option<Queued>>>,
+    }
+    impl Blocking for Held {
+        fn call(
+            &self,
+            job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            *self.queued.lock().expect("the held callback") = Some(job);
+            BlockingOutcome::new(Box::pin(std::future::pending()))
+        }
+    }
+
+    struct Recorder {
+        abandoned: Arc<AtomicUsize>,
+    }
+    impl mindcore_spi::Completion for Recorder {
+        fn complete(
+            &self,
+            _task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            Err(BlockingJoin::new(Box::new("unused")))
+        }
+        fn complete_erased(
+            &self,
+            _task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            Err(BlockingJoin::new(Box::new("unused")))
+        }
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            self.abandoned.fetch_add(1, Ordering::SeqCst);
+            cleanup();
+        }
+    }
+
+    let queued = Arc::new(Mutex::new(None));
+    let abandoned = Arc::new(AtomicUsize::new(0));
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let services = HostServices::new(
+        Arc::new(PendingTimer),
+        Arc::new(Held {
+            queued: Arc::clone(&queued),
+        }),
+    )
+    .with_completion(Arc::new(Recorder {
+        abandoned: Arc::clone(&abandoned),
+    }));
+    let cleaned_guard = Arc::clone(&cleaned);
+    let mut future = Box::pin(mindcore_spi::off_caller_guarded(
+        &services,
+        cleaned_guard,
+        move |guard| {
+            guard.fetch_add(1, Ordering::SeqCst);
+        },
+        move |_cancelled: Cancelled, _guard: Arc<AtomicUsize>| unreachable!("never runs"),
+    ));
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    assert!(
+        matches!(future.as_mut().poll(&mut context), Poll::Pending),
+        "the caller waits for the queued job"
+    );
+    drop(future);
+    assert_eq!(
+        abandoned.load(Ordering::SeqCst),
+        0,
+        "the frame's copy does not abandon while the callback still owns the guard"
+    );
+    // The host now loses the queued callback: its drop is the last owner, and it abandons.
+    drop(queued.lock().expect("the held callback").take());
+    assert_eq!(
+        abandoned.load(Ordering::SeqCst),
+        1,
+        "the last owner transfers the guard exactly once"
+    );
+    assert_eq!(
+        cleaned.load(Ordering::SeqCst),
+        1,
+        "the cleanup ran once, with the guard"
+    );
+}
+
+/// Q01-AC41: a job that took the guard owns it, so no abandonment happens and a later drop of the
+/// callback is inert.
+#[test]
+fn an_accepted_job_never_abandons_its_guard() {
+    let abandoned = Arc::new(AtomicUsize::new(0));
+    struct Recorder {
+        abandoned: Arc<AtomicUsize>,
+    }
+    impl mindcore_spi::Completion for Recorder {
+        fn complete(
+            &self,
+            _task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            Err(BlockingJoin::new(Box::new("unused")))
+        }
+        fn complete_erased(
+            &self,
+            _task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            Err(BlockingJoin::new(Box::new("unused")))
+        }
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            self.abandoned.fetch_add(1, Ordering::SeqCst);
+            cleanup();
+        }
+    }
+
+    let services = HostServices::new(Arc::new(PendingTimer), Arc::new(ThreadWorker))
+        .with_completion(Arc::new(Recorder {
+            abandoned: Arc::clone(&abandoned),
+        }));
+    let taken = drive(mindcore_spi::off_caller_guarded(
+        &services,
+        Arc::new(AtomicUsize::new(0)),
+        |_guard: Arc<AtomicUsize>| unreachable!("the job owns it"),
+        |_cancelled: Cancelled, guard: Arc<AtomicUsize>| guard.fetch_add(1, Ordering::SeqCst),
+    ));
+    // `fetch_add` answers the count before the increment, so the job saw the fresh guard.
+    assert_eq!(taken, Ok(0), "the accepted job ran with its guard");
+    assert_eq!(
+        abandoned.load(Ordering::SeqCst),
+        0,
+        "an accepted job owns its guard; nothing abandons it"
+    );
+}
+
 /// Q01-AC33: the capability a release routes on — the inline driver has no executor of its own,
 /// and only an explicitly installed completion changes that.
 #[test]

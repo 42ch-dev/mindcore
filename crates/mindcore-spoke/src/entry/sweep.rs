@@ -550,15 +550,36 @@ pub(crate) async fn settle_tenant(
     wait: FenceWait,
     services: &HostServices,
 ) -> Result<Settlement, SpokeReject> {
+    // One acquisition window for a background pass: the writer exclusion and the fence share one
+    // `SETTLEMENT_FENCE_WAIT` deadline, so a held exclusion cannot stall a pass — it answers
+    // `Busy` without ever touching the fence or the Git work behind it. The order stays exclusion
+    // before fence for both callers.
+    let deadline = std::time::Instant::now() + SETTLEMENT_FENCE_WAIT;
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let exclusion = match wait {
+        FenceWait::Wait => store.acquire_writer_exclusion().await,
+        FenceWait::Skip => {
+            let left = remaining();
+            if left.is_zero() {
+                return Ok(Settlement::Busy);
+            }
+            match tokio::time::timeout(left, store.acquire_writer_exclusion()).await {
+                Ok(exclusion) => exclusion,
+                Err(_) => return Ok(Settlement::Busy),
+            }
+        }
+    };
     let fence = match wait {
         FenceWait::Wait => match super::gate::publish_fence(pool).await {
             SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => return Err(reject),
         },
         FenceWait::Skip => {
-            match tokio::time::timeout(SETTLEMENT_FENCE_WAIT, super::gate::publish_fence(pool))
-                .await
-            {
+            let left = remaining();
+            if left.is_zero() {
+                return Ok(Settlement::Busy);
+            }
+            match tokio::time::timeout(left, super::gate::publish_fence(pool)).await {
                 Ok(SpokeResult::Ok(fence)) => fence,
                 Ok(SpokeResult::Reject(reject)) => return Err(reject),
                 Err(_) => return Ok(Settlement::Busy),
@@ -574,14 +595,20 @@ pub(crate) async fn settle_tenant(
     let registration = store
         .mutating_work_registry()
         .map(|registry| registry.register());
-    let (settled, completion) = match super::fenced_job(services, fence, registration, move || {
-        settling.settle_pending()
-    })
-    .await
-    {
-        Ok(pair) => pair,
-        Err(reject) => return Err(reject),
+    // One bundle: the transaction and the ownership travel together into the worker or the
+    // abandonment owner, so a dropped callback cannot release the exclusion before the rollback.
+    let guard = super::SettlementGuard {
+        fence,
+        ownership: mindcore_knowledge::store::StoreOwnership {
+            registration,
+            exclusion,
+        },
     };
+    let (settled, completion) =
+        match super::fenced_job(services, guard, move || settling.settle_pending()).await {
+            Ok(pair) => pair,
+            Err(reject) => return Err(reject),
+        };
     if let Err(error) = completion {
         return Err(internal(format!(
             "the publication fence could not be completed: {error}"
@@ -620,38 +647,90 @@ pub async fn release(
     store: &GitDocumentStore,
     observed: &WriteIntent,
 ) -> SpokeResult<Release> {
+    release_holding(pool, store, observed, None).await
+}
+
+/// The same release for a caller that already holds the tenant ownership.
+///
+/// A publication that refused after it installed its attempt still holds the exclusion and the
+/// registration: re-acquiring the exclusion here would deadlock the tenant against itself, and
+/// dropping it first would open the rollback-to-I3 window the exclusion exists for.
+pub(crate) async fn release_holding(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+    held: Option<mindcore_knowledge::store::StoreOwnership>,
+) -> SpokeResult<Release> {
     if let Some(answer) = ReleaseCleanup::terminal(observed) {
         return SpokeResult::Ok(answer);
     }
+    // A release takes no SQLite fence, so the tenant's writer exclusion is what keeps a competing
+    // publication or settlement out from the first Git read to I3. It is acquired first, and the
+    // drain registration is taken with it so the caller's cancellation cannot empty the registry
+    // while a queued Git job still mutates the repository.
+    let ownership = match held {
+        Some(ownership) => ownership,
+        None => CleanupOwnership {
+            registration: store
+                .mutating_work_registry()
+                .map(|registry| registry.register()),
+            exclusion: store.acquire_writer_exclusion().await,
+        },
+    };
     let preparation = match ReleaseCleanup::prepare(pool, observed).await {
         SpokeResult::Ok(preparation) => preparation,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        SpokeResult::Reject(reject) => {
+            drop(ownership);
+            return SpokeResult::Reject(reject);
+        }
     };
-    let proof = match super::git_job(store, move |store| {
-        ReleaseCleanup::proof(store, &preparation)
+    // With a host that owns an executor, the cleanup job owns both guards until it returns them
+    // and runs the settlement/final transaction through that executor: a caller that disappears
+    // cannot drop the registration while the surviving job still owes SQL, nor release the
+    // exclusion before I2/I3. A host whose completion is the inline driver has no executor of its
+    // own — the caller owns the runtime — so its SQL is awaited on the caller's runtime instead of
+    // being driven through an inline completion that would block it.
+    if store.services().completion_is_inline() {
+        let (proof, _ownership) = match super::git_job(store, move |store| {
+            let answer = ReleaseCleanup::proof(store, &preparation);
+            (answer, ownership)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(reject) => return SpokeResult::Reject(reject),
+        };
+        return match proof {
+            SpokeResult::Ok(Proof::Terminal(answer)) => SpokeResult::Ok(answer),
+            SpokeResult::Ok(Proof::Proven { state, outcomes }) => {
+                let moves = match super::deps::observe_dependency_moves(store, observed).await {
+                    SpokeResult::Ok(moves) => moves,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                match receipt::settle_proven(pool, observed, state, &outcomes, &moves).await {
+                    SpokeResult::Ok(true) => SpokeResult::Ok(Release::Settled),
+                    SpokeResult::Ok(false) => SpokeResult::Ok(Release::NotReleased),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
+            SpokeResult::Ok(Proof::Continue(Some(answer))) => SpokeResult::Ok(answer),
+            SpokeResult::Ok(Proof::Continue(None)) => ReleaseCleanup::finish(pool, observed).await,
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        };
+    }
+    let worker_pool = pool.clone();
+    let (answer, _ownership) = match super::git_job(store, move |store| {
+        let answer = ReleaseCleanup::git(store, &worker_pool, preparation);
+        (answer, ownership)
     })
     .await
     {
-        Ok(proof) => proof,
+        Ok(pair) => pair,
         Err(reject) => return SpokeResult::Reject(reject),
     };
-    match proof {
-        SpokeResult::Ok(Proof::Terminal(answer)) => SpokeResult::Ok(answer),
-        // The I2 half is SQL: on this path it runs on the caller's own runtime, which already
-        // owns the pool, so it needs no completion hand-off.
-        SpokeResult::Ok(Proof::Proven { state, outcomes }) => {
-            let moves = match super::deps::observe_dependency_moves(store, observed).await {
-                SpokeResult::Ok(moves) => moves,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            match receipt::settle_proven(pool, observed, state, &outcomes, &moves).await {
-                SpokeResult::Ok(true) => SpokeResult::Ok(Release::Settled),
-                SpokeResult::Ok(false) => SpokeResult::Ok(Release::NotReleased),
-                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-            }
-        }
-        SpokeResult::Ok(Proof::Continue(Some(answer))) => SpokeResult::Ok(answer),
-        SpokeResult::Ok(Proof::Continue(None)) => ReleaseCleanup::finish(pool, observed).await,
+    match answer {
+        SpokeResult::Ok(Some(answer)) => SpokeResult::Ok(answer),
+        SpokeResult::Ok(None) => SpokeResult::Ok(Release::NotReleased),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }
@@ -668,6 +747,9 @@ pub(crate) enum Proof {
     /// Nothing proven and nothing reserved; `Some` already decided this pass.
     Continue(Option<Release>),
 }
+
+/// The guards a cleanup holds from its first Git read to its last SQL statement.
+pub(crate) use mindcore_knowledge::store::StoreOwnership as CleanupOwnership;
 
 /// One release's SQL-only preparation: the facts Git proof and the final transaction need.
 ///
@@ -753,10 +835,19 @@ impl ReleaseCleanup {
     ) -> SpokeResult<Option<Release>> {
         match Self::proof(store, &preparation) {
             SpokeResult::Ok(Proof::Terminal(answer)) => SpokeResult::Ok(Some(answer)),
+            // I2: the proven publication settles before the guards go.
             SpokeResult::Ok(Proof::Proven { state, outcomes }) => {
                 settle_on_worker(store, pool, &preparation.observed, state, &outcomes)
             }
-            SpokeResult::Ok(Proof::Continue(answer)) => SpokeResult::Ok(answer),
+            SpokeResult::Ok(Proof::Continue(Some(answer))) => SpokeResult::Ok(Some(answer)),
+            // I3: the final transaction runs here too, so the surviving job — not a caller that
+            // may already be gone — is the owner that finishes the cleanup.
+            SpokeResult::Ok(Proof::Continue(None)) => {
+                match finish_on_worker(store, pool, &preparation.observed) {
+                    SpokeResult::Ok(answer) => SpokeResult::Ok(Some(answer)),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
@@ -921,6 +1012,21 @@ fn reserved_head(store: &GitDocumentStore, preparation: &ReleasePreparation) -> 
     SpokeResult::Ok(false)
 }
 
+/// The final transaction on the host's executor: I3 is SQL, so it runs where the pool's runtime
+/// lives, after the worker's Git segment and before the cleanup guards are released.
+fn finish_on_worker(
+    store: &GitDocumentStore,
+    pool: &SqlitePool,
+    observed: &WriteIntent,
+) -> SpokeResult<Release> {
+    let service = store.services().clone();
+    let pool = pool.clone();
+    let observed = observed.clone();
+    super::on_host(&service, async move {
+        ReleaseCleanup::finish(&pool, &observed).await
+    })
+}
+
 /// R1 and R2: revoke the attempt marker, then collect whatever staging set it left.
 fn revoke(store: &GitDocumentStore, observed: &WriteIntent) -> SpokeResult<Option<Release>> {
     let Some(attempt) = &observed.attempt else {
@@ -1009,12 +1115,20 @@ mod tests {
     }
 
     async fn world(names: &[&str]) -> World {
+        world_on(names, crate::entry::host_fixture::threaded().0).await
+    }
+
+    /// The same world over the host it is given: every store it opens inherits that composition.
+    /// `world` above composes the threaded host production uses; this takes the one a test must
+    /// observe.
+    async fn world_on(names: &[&str], services: HostServices) -> World {
         let temp = TempDir::new().expect("temporary root");
         let authorities = Arc::new(expect_ok(
             TenantAuthorities::open(temp.path().join("root")).await,
             "the authority root",
         ));
-        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let repos =
+            Arc::new(TenantRepos::new(Arc::clone(&authorities)).with_host_services(services));
         let mut tenants = BTreeMap::new();
         for name in names {
             let db = expect_ok(authorities.for_tenant(name).await, name);
@@ -1596,6 +1710,114 @@ mod tests {
             SweepReport::default()
         );
         assert_eq!(read_row(&tenant.db, PRINCIPAL, "req-one").await, once);
+    }
+
+    /// A host that owns a worker but no executor still releases: its I2/I3 SQL is awaited on the
+    /// caller's runtime, never driven through the inline completion on a worker thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_release_without_a_host_executor_finishes_on_the_caller() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded_inline();
+        assert!(
+            services.completion_is_inline(),
+            "the fixture composes a worker but no executor"
+        );
+        let world = world_on(&["acme"], services).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-inline", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-inline",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        stage(&tenant.store, &attempt, PRINCIPAL, "req-inline", "alpha").await;
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-inline").await;
+
+        let released = release(&tenant.db.pool, &tenant.store, &observed).await;
+        assert!(
+            matches!(released, SpokeResult::Ok(Release::Released)),
+            "the release answered: {released:?}"
+        );
+        assert_eq!(
+            tenant.store.attempt_state(&attempt.0).expect("marker"),
+            Some(AttemptState::Revoked)
+        );
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-inline").await.state,
+            IntentState::Released
+        );
+    }
+
+    /// A host that installed its own executor keeps the release's I2/I3 there: a refusing executor
+    /// answers the refusal, so the capability check never falls back to the inline driver.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_release_with_a_host_executor_sends_its_sql_there() {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        use mindcore_spi::{BlockingJoin, Completion};
+
+        struct Refusing;
+        impl Completion for Refusing {
+            fn complete(
+                &self,
+                _task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+            ) -> Result<(), BlockingJoin> {
+                Err(BlockingJoin::new(Box::new(())))
+            }
+
+            fn complete_erased(
+                &self,
+                _task: Pin<
+                    Box<dyn Future<Output = Box<dyn std::any::Any + Send>> + Send + 'static>,
+                >,
+            ) -> Result<Box<dyn std::any::Any + Send>, BlockingJoin> {
+                Err(BlockingJoin::new(Box::new(())))
+            }
+
+            fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+                cleanup();
+            }
+        }
+
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let services = services.with_completion(Arc::new(Refusing));
+        assert!(
+            !services.completion_is_inline(),
+            "the fixture installed an executor"
+        );
+        let world = world_on(&["acme"], services).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-worker", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-worker",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        stage(&tenant.store, &attempt, PRINCIPAL, "req-worker", "alpha").await;
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-worker").await;
+
+        let refused = release(&tenant.db.pool, &tenant.store, &observed).await;
+        let reject = match refused {
+            SpokeResult::Reject(reject) => reject,
+            other => panic!("the host executor owned I3, so the release refuses: {other:?}"),
+        };
+        assert_eq!(
+            reject.message,
+            "the host completion service failed to finish the cleanup"
+        );
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-worker").await.state,
+            IntentState::Staging,
+            "the refused I3 left the row for the next pass"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2392,9 +2614,15 @@ mod tests {
         .await;
         let candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-window", "alpha").await;
         let operation = operation(PRINCIPAL, "req-window");
+        // A second handle is the writer that can publish beside this pass: the pass holds this
+        // handle's tenant exclusion, not that one's. Opened before the park, because recovery
+        // takes the attempt fences the parked release will hold.
+        let writer = GitDocumentStore::open(tenant.store.repository_path())
+            .expect("a second handle")
+            .with_host_services(crate::entry::host_fixture::threaded().0);
 
-        // Park the release between its proof and R1, publish from here — the write wins the
-        // attempt fence and the head while this pass holds nothing — then let it run.
+        // Park the release between its proof and R1, publish from the other handle — the write
+        // wins the attempt fence and the head — then let it run.
         let key = format!("release:{PRINCIPAL}:req-window");
         let root_gate = gate::RootGuard::new(tenant.store.repository_path());
         root_gate.arm(&key);
@@ -2409,7 +2637,7 @@ mod tests {
             root_gate.release(&key);
             panic!("{error}");
         }
-        let published = tenant.store.publish(&attempt, &candidate).await;
+        let published = writer.publish(&attempt, &candidate).await;
         root_gate.release(&key);
         published.expect("the publication that queued behind the pass");
 
@@ -2464,6 +2692,217 @@ mod tests {
             without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "the settled row has left the expiry queue"
+        );
+    }
+
+    /// A registry that counts live mutating workers, for the drain-order fixtures.
+    struct DrainCounter {
+        live: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl mindcore_spi::MutatingWorkRegistry for DrainCounter {
+        fn register(&self) -> mindcore_spi::WorkerRegistration {
+            let live = Arc::clone(&self.live);
+            live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            mindcore_spi::WorkerRegistration::new(Box::new(move || {
+                live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }))
+        }
+    }
+
+    /// Q01-AC51/AC52: a background settlement that cannot take the tenant exclusion inside its
+    /// patience answers `Busy` without touching the fence or submitting any Git work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_exclusion_answers_busy_within_the_settlement_patience() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let store = (*tenant.store).clone().with_host_services(services.clone());
+        let held = store.acquire_writer_exclusion().await;
+
+        let began = std::time::Instant::now();
+        let settled = settle_tenant(&tenant.db.pool, &store, FenceWait::Skip, &services).await;
+        let elapsed = began.elapsed();
+        assert!(
+            matches!(settled, Ok(Settlement::Busy)),
+            "a held exclusion bounds the background pass"
+        );
+        assert!(
+            elapsed <= SETTLEMENT_FENCE_WAIT + std::time::Duration::from_millis(400),
+            "the whole acquisition window is one bounded deadline: {elapsed:?}"
+        );
+        assert!(
+            ran_on.lock().expect("worker record").is_empty(),
+            "a busy pass starts no Git work"
+        );
+        // The fence was never taken either: it is free while the exclusion is held.
+        let fence = expect_ok(
+            crate::entry::gate::publish_fence(&tenant.db.pool).await,
+            "the fence after a busy pass",
+        );
+        drop(fence);
+        drop(held);
+    }
+
+    /// Q01-AC42/AC50/AC52: a release's drain registration and exclusion live in the surviving
+    /// cleanup job, and the SQL finish runs there too, so cancelling the waiting caller neither
+    /// empties the registry while R1/R2 mutate Git nor skips I2/I3.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_release_finishes_its_sql_in_the_surviving_job() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-drain", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-drain",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        let _candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-drain", "alpha").await;
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-drain").await;
+
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (services, gate) = crate::entry::host_fixture::gated();
+        let store = (*tenant.store)
+            .clone()
+            .with_host_services(services.clone())
+            .with_mutating_work_registry(Arc::new(DrainCounter {
+                live: Arc::clone(&live),
+            }));
+        let pool = tenant.db.pool.clone();
+        let releasing = tokio::spawn(async move { release(&pool, &store, &observed).await });
+        assert!(
+            gate.wait_started(std::time::Duration::from_secs(5)),
+            "the release submitted its Git job"
+        );
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the cleanup registered its mutating worker"
+        );
+        releasing.abort();
+        let _ = releasing.await;
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the cancelled caller does not unregister the queued cleanup"
+        );
+        gate.release();
+        let mut drained = false;
+        for _ in 0..500 {
+            if live.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(drained, "the surviving job released its registration");
+        // R1/R2 ran inside the job and so did I3: the surviving owner finishes the cleanup even
+        // though the caller is gone.
+        assert_eq!(
+            tenant.store.attempt_state(&attempt.0).expect("marker"),
+            Some(AttemptState::Revoked),
+            "the worker revoked the attempt before the caller disappeared"
+        );
+        let row = read_row(&tenant.db, PRINCIPAL, "req-drain").await;
+        assert_eq!(
+            row.state,
+            IntentState::Released,
+            "the surviving owner finished the SQL release"
+        );
+    }
+
+    /// Q01-AC43: gate publication and a sweep release share one per-tenant exclusion, so a
+    /// writer waits for the release's Git/SQL sequence instead of entering beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_and_a_release_wait_on_the_same_writer_exclusion() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        expect_ok(
+            crate::entry::activation::activate(&tenant.db.pool).await,
+            "activation",
+        );
+        admit(&tenant.db, PRINCIPAL, "req-shared", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-shared",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        let _candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-shared", "alpha").await;
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-shared").await;
+
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let store = (*tenant.store).clone().with_host_services(services.clone());
+        let held = store.acquire_writer_exclusion().await;
+
+        let pool = tenant.db.pool.clone();
+        let release_store = store.clone();
+        let releasing = tokio::spawn({
+            let observed = observed.clone();
+            async move { release(&pool, &release_store, &observed).await }
+        });
+        let write_pool = tenant.db.pool.clone();
+        let write_store = store.clone();
+        let write_services = services.clone();
+        let mut writing = tokio::spawn(async move {
+            let bytes = b"---\ncanonical_path: docs/spec.beta\nsummary: Test document\n---\n\n# Test Document\n\n## Part {#part kind=note}\n\nthe beta body.\n";
+            crate::entry::gate::write(
+                &write_pool,
+                &write_store,
+                &crate::entry::gate::GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: "session-7",
+                    request_id: "req-shared-write",
+                    request_digest: &"0".repeat(64),
+                    tool: "knowledge-port",
+                    targets: vec![crate::entry::gate::Target {
+                        collection: COLLECTION.to_string(),
+                        entry_id: "spec.beta".to_string(),
+                        base: None,
+                        bytes: bytes.to_vec(),
+                    }],
+                    dependencies: None,
+                    lease_expires_at: EXPIRED,
+                },
+                &write_services,
+            )
+            .await
+        });
+        if let Ok(finished) =
+            tokio::time::timeout(std::time::Duration::from_millis(150), &mut writing).await
+        {
+            panic!("a write entered while the release held the tenant exclusion: {finished:?}");
+        }
+        let mut releasing = releasing;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut releasing)
+                .await
+                .is_err(),
+            "the release waited for the exclusion it would take"
+        );
+        drop(held);
+        let released = tokio::time::timeout(std::time::Duration::from_secs(10), releasing)
+            .await
+            .expect("the release finished once the exclusion was free")
+            .expect("the release task");
+        assert!(
+            matches!(released, SpokeResult::Ok(_)),
+            "the release answered: {released:?}"
+        );
+        let written = tokio::time::timeout(std::time::Duration::from_secs(10), writing)
+            .await
+            .expect("the write finished once the exclusion was free")
+            .expect("the write task");
+        assert!(
+            matches!(written, SpokeResult::Ok(_)),
+            "the write answered: {written:?}"
         );
     }
 

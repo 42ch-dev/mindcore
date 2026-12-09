@@ -239,7 +239,12 @@ impl HostServices {
     /// which suits only a host that drives its own polling; a multithreaded host
     /// supplies [`Self::new`].
     pub fn single_threaded() -> Self {
-        Self::new(Arc::new(BareTimer), Arc::new(Inline))
+        // One cached value, not an ambient lookup: every caller that asks for the bare host gets
+        // the same composition, so a host can compare two handles for identity — a store and a
+        // cache composed separately both hold *this* value, never two look-alikes.
+        static BARE: std::sync::LazyLock<HostServices> =
+            std::sync::LazyLock::new(|| HostServices::new(Arc::new(BareTimer), Arc::new(Inline)));
+        BARE.clone()
     }
 
     /// The composed timer.
@@ -280,11 +285,17 @@ pub async fn off_caller<T: Send + 'static>(
     services: &HostServices,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, SpiError> {
-    let outcome = services
-        .blocking()
-        .call(Box::new(move || Box::new(job()) as Box<dyn Any + Send>))
-        .into_future()
-        .await;
+    // A host that cannot accept the job refuses loudly, as its contract says: the submission's
+    // panic becomes this seam's join failure instead of unwinding the awaiting caller.
+    let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        services
+            .blocking()
+            .call(Box::new(move || Box::new(job()) as Box<dyn Any + Send>))
+    }));
+    let outcome = match submission {
+        Ok(outcome) => outcome.into_future().await,
+        Err(_) => return Err(join_failed()),
+    };
     into_result(outcome)
 }
 
@@ -316,16 +327,21 @@ pub async fn off_caller_owned<T: Send + 'static>(
 ) -> Result<T, SpiError> {
     let cancelled = Cancelled(Arc::new(AtomicBool::new(false)));
     let marker = cancelled.clone();
-    let outcome = Marking {
-        future: services
-            .blocking()
-            .call(Box::new(move || {
-                Box::new(job(marker)) as Box<dyn Any + Send>
-            }))
-            .into_future(),
-        cancelled,
-    }
-    .await;
+    let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        services.blocking().call(Box::new(move || {
+            Box::new(job(marker)) as Box<dyn Any + Send>
+        }))
+    }));
+    let outcome = match submission {
+        Ok(outcome) => {
+            Marking {
+                future: outcome.into_future(),
+                cancelled,
+            }
+            .await
+        }
+        Err(_) => return Err(join_failed()),
+    };
     into_result(outcome)
 }
 
@@ -333,11 +349,12 @@ pub async fn off_caller_owned<T: Send + 'static>(
 ///
 /// The job receives the cancellation mark and the guard; the guard travels into the job, which
 /// completes it before returning. A worker that refuses the job before its first statement — a
-/// panic in `Blocking::call`, a host that drops the queued callback, or an answer that never ran
-/// it — leaves the guard in a shared owner whose `Drop` is the one ownership transfer: it moves the
+/// panic in `Blocking::call`, a host that drops the queued callback, or an answer that never ran it
+/// — leaves the guard in a shared owner whose `Drop` is the one ownership transfer: it moves the
 /// guard into [`Completion::abandon`] on the host's executor exactly once, whichever of the frame
 /// and the callback is destroyed last. The thread that made the submission never drives a pooled
-/// transaction.
+/// transaction, so the host must have installed its own executor: a composition whose completion
+/// is the inline driver must run the job on its caller instead.
 pub async fn off_caller_guarded<T, G>(
     services: &HostServices,
     guard: G,
@@ -382,6 +399,7 @@ where
 ///
 /// The awaiting frame and the queued callback each hold one `Arc`; whichever drops last runs this
 /// `Drop`. A job that took the guard empties the slot, so the transfer happens exactly once.
+/// One unclaimed guard and the host-side cleanup that takes it.
 type Guarded<G> = Option<(G, Box<dyn FnOnce(G) + Send>)>;
 
 struct GuardOwner<G: Send + 'static> {

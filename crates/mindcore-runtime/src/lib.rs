@@ -233,14 +233,21 @@ impl MindcoreServe {
         repos: Arc<TenantRepos>,
         reflections: bool,
         publish: impl Fn(&[Value]) -> Result<(), SpiError> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
+    ) -> SpokeResult<Self> {
+        // Every assembly validates one authority before it builds anything, with or without an
+        // override builder: the store's composition and the cache's must be the same value.
+        if let SpokeResult::Reject(reject) =
+            mindcore_spoke::ensure_same_composition(store.services(), repos.services())
+        {
+            return SpokeResult::Reject(reject);
+        }
+        SpokeResult::Ok(Self {
             store,
             tenants,
             repos,
             reflections,
             publish: Arc::new(publish),
-        }
+        })
     }
 
     /// The engine one surface serves: each workflow call resolves the Mind it reaches from the
@@ -336,6 +343,11 @@ impl MindcoreServe {
         // One surface runs on one execution ownership: the value the store was
         // composed with, so a workflow call and its nested provider calls cannot
         // disagree about where a deadline or a blocking job runs.
+        if let SpokeResult::Reject(reject) =
+            mindcore_spoke::ensure_same_composition(self.store.services(), self.repos.services())
+        {
+            return SpokeResult::Reject(reject);
+        }
         if faces.history && !faces.knowledge {
             return SpokeResult::Reject(SpokeReject {
                 code: SpokeRejectCode::InvalidInput,

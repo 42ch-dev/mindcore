@@ -388,13 +388,13 @@ impl Fixture {
         let store = MindStore::open(&self.host_db)
             .await
             .expect("the fixture's store reopens");
-        mindcore_runtime::MindcoreServe::new(
+        ok(mindcore_runtime::MindcoreServe::new(
             store,
             self.repos.authorities().clone(),
             self.repos.clone(),
             false,
             |_| Ok(()),
-        )
+        ))
     }
 
     /// The production facade handle over this fixture: the same composition both entry paths read.
@@ -2532,4 +2532,52 @@ async fn a_finite_grant_live_at_host_time_verifies_both_anchor_forms() {
         Fixture::memory_item(&frame, "rec_whole"),
         "the whole-document Memory anchor verifies at the host instant"
     );
+}
+
+// Q01-AC44: one host authority per authenticated handle. A store and a cache composed separately
+// never build one, and a handle that already holds an authenticated frame/port refuses an override
+// that would mix a second composition into it.
+
+/// A composition that is not the runtime-free default: a distinct timer and an inline worker.
+fn custom_services() -> mindcore_spi::HostServices {
+    struct CustomTimer;
+    impl mindcore_spi::Timer for CustomTimer {
+        fn sleep(&self, _duration: std::time::Duration) -> mindcore_spi::DeadlineTimer {
+            mindcore_spi::DeadlineTimer::new(Box::pin(std::future::pending()))
+        }
+    }
+    struct InlineWorker;
+    impl mindcore_spi::Blocking for InlineWorker {
+        fn call(
+            &self,
+            job: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
+        ) -> mindcore_spi::BlockingOutcome<Box<dyn std::any::Any + Send>> {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                .map_err(mindcore_spi::BlockingJoin::new);
+            mindcore_spi::BlockingOutcome::new(Box::pin(std::future::ready(outcome)))
+        }
+    }
+    mindcore_spi::HostServices::new(Arc::new(CustomTimer), Arc::new(InlineWorker))
+}
+
+#[tokio::test]
+async fn an_authenticated_open_refuses_two_host_compositions() {
+    let fixture = Fixture::open().await;
+    let authorities = Arc::clone(fixture.repos.authorities());
+    let mixed = Arc::new(
+        mindcore_spoke::entry::TenantRepos::new(authorities).with_host_services(custom_services()),
+    );
+    let refused = Mind::open_authenticated(&fixture.store, principal(), MIND, &mixed).await;
+    match refused {
+        SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message,
+            ..
+        }) => assert_eq!(
+            message, "the assembly cannot serve two host compositions",
+            "the refusal names the composition contract"
+        ),
+        SpokeResult::Reject(other) => panic!("unexpected refusal: {other:?}"),
+        SpokeResult::Ok(_) => panic!("a mixed composition must never build a handle"),
+    }
 }
