@@ -382,3 +382,120 @@ async fn a_document_write_under_a_held_lease_is_a_storage_refusal() {
         "contention is not an authorization fault: {reject:?}"
     );
 }
+
+/// An admission refusal ends the transaction it read on: the tenant's one connection is served
+/// again rather than closed with a terminal nothing observed.
+#[tokio::test]
+async fn a_refused_admission_returns_the_tenants_connection_instead_of_closing_it() {
+    let harness = Harness::open().await;
+
+    let refused = mindcore_spoke::admitted_mind(&harness.connection, OWNER, "spc_absent").await;
+    assert!(
+        refused.is_err(),
+        "an unknown Mind answers the admission refusal"
+    );
+
+    let mut lease = harness
+        .connection
+        .acquire()
+        .await
+        .expect("the connection returns after a refused admission");
+    sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&mut *lease)
+        .await
+        .expect("the returned connection serves");
+}
+
+/// A covered operation's own begin, cancelled while it waits for the write lock, leaves the lease
+/// unproven: the connection closes instead of being parked with a transaction nobody saw open.
+#[cfg(feature = "serving")]
+#[tokio::test]
+async fn a_cancelled_begin_closes_the_connection_instead_of_parking_it() {
+    use mindcore_sqlite::{MindStore, StoreError, TransactionGuard};
+    use spoke_connect::remote::RemoteMemoryService;
+
+    let harness = Harness::open().await;
+    let database = match harness.authorities.for_tenant(TENANT).await {
+        SpokeResult::Ok(db) => db.directory.join("authority.sqlite3"),
+        SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
+    };
+    let second = MindStore::open(&database)
+        .await
+        .expect("a second connection");
+    let mut blocker = second
+        .connection()
+        .acquire()
+        .await
+        .expect("the blocker's lease");
+    let fence = TransactionGuard::begin(&mut blocker, "BEGIN IMMEDIATE")
+        .await
+        .expect("the competing write lock");
+
+    let before = harness.connection.begin_suspensions();
+    let service = Arc::new(mindcore_spoke::TransferService::new(
+        harness.connection.clone(),
+        Arc::new(|_: &str| SpokeResult::Ok(principal())),
+    ));
+    let running = tokio::spawn(async move {
+        service
+            .invoke("peer", "memory.exports.create", json!({}))
+            .await
+    });
+
+    let mut waiting = false;
+    for _ in 0..200 {
+        if harness.connection.begin_suspensions() > before {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        waiting,
+        "the operation's begin waits on the held write lock"
+    );
+
+    // Cancelled like a caller whose deadline expired: the begin's answer is never read.
+    running.abort();
+    let _ = running.await;
+    drop(fence);
+    drop(blocker);
+
+    assert!(
+        matches!(
+            harness.connection.acquire().await,
+            Err(StoreError::ConnectionClosed)
+        ),
+        "the unproven begin closes the connection instead of parking it"
+    );
+}
+
+/// An operation the service does not serve is refused on an ended transaction: the guard's rollback
+/// is observed, so the next operation is served on the same connection.
+#[cfg(feature = "serving")]
+#[tokio::test]
+async fn an_unsupported_memory_op_returns_the_connection_instead_of_closing_it() {
+    use spoke_connect::remote::RemoteMemoryService;
+
+    let harness = Harness::open().await;
+    let service = mindcore_spoke::TransferService::new(
+        harness.connection.clone(),
+        Arc::new(|_: &str| SpokeResult::Ok(principal())),
+    );
+
+    let reject = expect_reject(
+        service.invoke("peer", "memory.absent", json!({})).await,
+        "an operation the service does not serve",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::CapabilityPortMissing);
+
+    let mut lease = harness
+        .connection
+        .acquire()
+        .await
+        .expect("the connection returns after an unsupported operation");
+    sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&mut *lease)
+        .await
+        .expect("the returned connection serves");
+}

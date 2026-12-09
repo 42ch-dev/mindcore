@@ -9,19 +9,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use serde_json::{json, Map, Value};
-use spoke_operations::{
-    knowledge_entry_visible_to_viewpoint, SpokeReject, SpokeRejectCode, SpokeResult,
-};
-use spoke_schemas::data::cognition::{CognitionReference, CognitionReferenceKind};
-use spoke_schemas::data::memory_candidate::PlacementScope;
-use spoke_schemas::{
-    KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
-    MemoryCaptureRequest, MemoryGrant, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
-    RetainedRecord,
-};
-use sqlx::Connection as _;
-
 use mindcore_base::boundary::CallerId;
 use mindcore_base::cognition::{carrier_records, CARRIER_NAMESPACE};
 use mindcore_base::ids::{SpaceId, SubjectId};
@@ -37,7 +24,18 @@ use mindcore_spi::{
 };
 use mindcore_sqlite::{
     append_cognition, list_entries_in, read_carrier_header, read_entry, vectors, ConnectionHandle,
-    ConnectionLease, SqliteMemoryRepository, StoreError,
+    ConnectionLease, SqliteMemoryRepository, StoreError, TransactionGuard,
+};
+use serde_json::{json, Map, Value};
+use spoke_operations::{
+    knowledge_entry_visible_to_viewpoint, SpokeReject, SpokeRejectCode, SpokeResult,
+};
+use spoke_schemas::data::cognition::{CognitionReference, CognitionReferenceKind};
+use spoke_schemas::data::memory_candidate::PlacementScope;
+use spoke_schemas::{
+    KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
+    MemoryCaptureRequest, MemoryGrant, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
+    RetainedRecord,
 };
 
 use crate::admission;
@@ -130,17 +128,17 @@ pub async fn admitted_mind_at(
     let mut lease = connection.acquire().await.map_err(|error| {
         Reject::internal(format!("the mind admission could not open: {error}")).into_spoke()
     })?;
-    let mut transaction = lease.begin_with("BEGIN").await.map_err(|error| {
-        Reject::internal(format!("the mind admission could not begin: {error}")).into_spoke()
-    })?;
+    let mut transaction = TransactionGuard::begin(&mut lease, "BEGIN")
+        .await
+        .map_err(|error| {
+            Reject::internal(format!("the mind admission could not begin: {error}")).into_spoke()
+        })?;
     let space = SpaceId::new(space_id.to_string());
     let located =
         admit_carrier_location_at(&mut transaction, principal_id, &space, space_id, now).await;
     // Admission reads and writes nothing: the transaction is rolled back either way, and a
     // rollback the database does not answer closes the connection instead of parking it.
-    if transaction.rollback().await.is_err() {
-        lease.retire();
-    }
+    let _ = transaction.rollback().await;
     located.map(|(_, mind)| mind)
 }
 
@@ -253,26 +251,21 @@ pub struct MemoryWorkflowBinding {
     after_acquire: Option<Box<dyn Fn(std::time::Instant) + Send + Sync>>,
 }
 
-/// Drives the terminal statement of one lease-owned transaction.
+/// Drives the terminal statement of one guard-owned transaction.
 ///
-/// `Ok` commits, a refusal rolls back, and a terminal the database does not answer retires the
-/// lease: the connection closes instead of being parked with a transaction nothing proved closed.
-/// A commit refusal keeps the operation's own outcome class, which is why the mapper also sees
-/// the value that was about to be answered.
+/// `Ok` commits, a refusal rolls back, and a terminal the database does not answer quarantines the
+/// connection through the guard: it closes instead of being parked with a transaction nothing
+/// proved closed. A commit refusal keeps the operation's own outcome class, which is why the mapper
+/// also sees the value that was about to be answered.
 macro_rules! finish_transaction {
-    ($lease:ident, $transaction:ident, $outcome:expr, $refusal:expr) => {
+    ($transaction:ident, $outcome:expr, $refusal:expr) => {
         match $outcome {
             Ok(value) => match $transaction.commit().await {
                 Ok(()) => Ok(value),
-                Err(error) => {
-                    $lease.retire();
-                    Err($refusal(&value, error))
-                }
+                Err(error) => Err($refusal(&value, error)),
             },
             Err(error) => {
-                if $transaction.rollback().await.is_err() {
-                    $lease.retire();
-                }
+                let _ = $transaction.rollback().await;
                 Err(error)
             }
         }
@@ -305,13 +298,13 @@ impl MemoryWorkflowBinding {
             .map_err(|error| internal(format!("mind storage is unavailable: {error}")))
     }
 
-    /// Opens `mode` on `lease`; the terminal of the transaction it opens is the caller's to drive.
+    /// Opens `mode` on `lease` through the owned-connection guard: the guard owns the transaction
+    /// and its terminal, and a terminal it cannot observe quarantines the connection.
     async fn begin<'a>(
         lease: &'a mut ConnectionLease,
         mode: &'static str,
-    ) -> Result<Tx<'a>, SpiError> {
-        lease
-            .begin_with(mode)
+    ) -> Result<TransactionGuard<'a>, SpiError> {
+        TransactionGuard::begin(lease, mode)
             .await
             .map_err(|error| internal(format!("a transaction could not begin: {error}")))
     }
@@ -535,7 +528,7 @@ impl MemoryWorkflowBinding {
                 ));
             }
         };
-        let mut transaction = match lease.begin_with("BEGIN").await {
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return Err(unresolved(
@@ -566,7 +559,7 @@ impl MemoryWorkflowBinding {
             Ok(settled)
         }
         .await;
-        finish_transaction!(lease, transaction, settlement, |_, error| uncertain_commit(
+        finish_transaction!(transaction, settlement, |_, error| uncertain_commit(
             "journal settlement",
             error
         ))
@@ -782,7 +775,7 @@ impl MemoryWorkflowBinding {
         let records = self
             .authorized_page(&mut transaction, principal, request)
             .await;
-        finish_transaction!(lease, transaction, records, |_, error| internal(format!(
+        finish_transaction!(transaction, records, |_, error| internal(format!(
             "recall transaction could not commit: {error}"
         )))
     }
@@ -814,7 +807,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             Ok(RecallSnapshot { records, knowledge })
         }
         .await;
-        finish_transaction!(lease, transaction, snapshot, |_, error| internal(format!(
+        finish_transaction!(transaction, snapshot, |_, error| internal(format!(
             "recall transaction could not commit: {error}"
         )))
     }
@@ -852,7 +845,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 })
                 .collect();
             let mut stored = match vectors::read_record_vectors(
-                &mut *transaction,
+                &mut **transaction,
                 &identity_hash,
                 &page,
                 identity.dim,
@@ -877,7 +870,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             Ok(rows)
         }
         .await;
-        finish_transaction!(lease, transaction, page, |_, error| internal(format!(
+        finish_transaction!(transaction, page, |_, error| internal(format!(
             "vector read transaction could not commit: {error}"
         )))
     }
@@ -950,7 +943,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             })
         }
         .await;
-        finish_transaction!(lease, transaction, captured, |_, error| internal(format!(
+        finish_transaction!(transaction, captured, |_, error| internal(format!(
             "capture transaction could not commit: {error}"
         )))
     }
@@ -1061,7 +1054,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             Ok(())
         }
         .await;
-        finish_transaction!(lease, transaction, recorded, |_, error| internal(format!(
+        finish_transaction!(transaction, recorded, |_, error| internal(format!(
             "absorb decision transaction could not commit: {error}"
         )))
     }
@@ -1121,7 +1114,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             Ok(AbsorbSnapshot { candidate, records })
         }
         .await;
-        finish_transaction!(lease, transaction, snapshot, |_, error| internal(format!(
+        finish_transaction!(transaction, snapshot, |_, error| internal(format!(
             "absorb read transaction could not commit: {error}"
         )))
     }
@@ -1156,7 +1149,6 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         let (receipt_id, settled, targets) = match staged {
             Ok(staged) => {
                 if let Err(error) = transaction.commit().await {
-                    lease.retire();
                     return Err(uncertain_commit(
                         &format!("review staging for receipt {}", staged.0),
                         error,
@@ -1169,9 +1161,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 staged
             }
             Err(error) => {
-                if transaction.rollback().await.is_err() {
-                    lease.retire();
-                }
+                let _ = transaction.rollback().await;
                 return Err(error);
             }
         };
@@ -1224,7 +1214,6 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         let (settled, intents) = match staged {
             Ok(staged) => {
                 if let Err(error) = transaction.commit().await {
-                    lease.retire();
                     let (.., update_receipt, dismiss_receipt) = &staged;
                     return Err(uncertain_commit(
                         &format!("update staging for receipts {update_receipt}, {dismiss_receipt}"),
@@ -1236,9 +1225,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 (staged.0, staged.1)
             }
             Err(error) => {
-                if transaction.rollback().await.is_err() {
-                    lease.retire();
-                }
+                let _ = transaction.rollback().await;
                 return Err(error);
             }
         };
@@ -1276,7 +1263,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             })
         }
         .await;
-        finish_transaction!(lease, transaction, record, |_, error| internal(format!(
+        finish_transaction!(transaction, record, |_, error| internal(format!(
             "settled record read transaction could not commit: {error}"
         )))
     }
@@ -1295,17 +1282,19 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         let mut lease = self.lease().await?;
         // The release leg answers SQLite's own begin cause: `Self::begin` would add the generic
         // begin wording, and its settlement Display would add a second refusal around it.
-        let mut transaction = lease
-            .begin_with(match identity_hash {
+        let mut transaction = TransactionGuard::begin(
+            &mut lease,
+            match identity_hash {
                 Some(_) => "BEGIN IMMEDIATE",
                 None => "BEGIN",
-            })
-            .await
-            .map_err(|error| {
-                internal(format!(
-                    "recall release transaction could not begin: {error}"
-                ))
-            })?;
+            },
+        )
+        .await
+        .map_err(|error| {
+            internal(format!(
+                "recall release transaction could not begin: {error}"
+            ))
+        })?;
         let released = async {
             let records = self
                 .authorized_page(&mut transaction, principal, request)
@@ -1335,7 +1324,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                         continue;
                     }
                     let _ = vectors::upsert_record_vector(
-                        &mut *transaction,
+                        &mut **transaction,
                         &fill.record.record_id,
                         identity_hash,
                         fill.record.revision,
@@ -1351,15 +1340,11 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         // a commit the database did not answer still retires the connection instead of reusing it.
         match released {
             Ok(()) => {
-                if transaction.commit().await.is_err() {
-                    lease.retire();
-                }
+                let _ = transaction.commit().await;
                 Ok(())
             }
             Err(error) => {
-                if transaction.rollback().await.is_err() {
-                    lease.retire();
-                }
+                let _ = transaction.rollback().await;
                 Err(error)
             }
         }
@@ -1398,7 +1383,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     continue;
                 }
                 match vectors::upsert_record_vector(
-                    &mut *transaction,
+                    &mut **transaction,
                     &fill.record.record_id,
                     &identity_hash,
                     fill.record.revision,
@@ -1413,7 +1398,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             Ok(())
         }
         .await;
-        finish_transaction!(lease, transaction, filled, |_, error| internal(format!(
+        finish_transaction!(transaction, filled, |_, error| internal(format!(
             "vector fill transaction could not commit: {error}"
         )))
     }
@@ -1440,9 +1425,9 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             Ok::<_, SpiError>(receipt)
         }
         .await;
-        let receipt = finish_transaction!(lease, transaction, receipt, |_, error| internal(
-            format!("update receipt transaction could not commit: {error}")
-        ))?;
+        let receipt = finish_transaction!(transaction, receipt, |_, error| internal(format!(
+            "update receipt transaction could not commit: {error}"
+        )))?;
         let Some(ReceiptRead::Retained(receipt)) = receipt else {
             return Ok(None);
         };
@@ -1521,7 +1506,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             })
         }
         .await;
-        finish_transaction!(lease, transaction, snapshot, |_, error| internal(format!(
+        finish_transaction!(transaction, snapshot, |_, error| internal(format!(
             "deliberation read transaction could not commit: {error}"
         )))
     }
@@ -1559,80 +1544,82 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         }
         deadline_still_open(std::time::Instant::now(), deadline)?;
         let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
-        let cognition = async {
-            let collection = self
-                .admitted_collection(
-                    &mut transaction,
-                    principal,
-                    space_id,
-                    &[KNOWLEDGE_READ, KNOWLEDGE_WRITE],
-                )
-                .await?;
-            let space = SpaceId::new(space_id.to_string());
-            match subject_id {
-                Some(subject_id) => {
-                    self.revalidate_subject(&mut transaction, principal, space_id, subject_id)
-                        .await?;
-                    self.adapter
-                        .withhold_if_unsettled(&mut transaction, &space, subject_id)
-                        .await
-                        .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
+        let cognition =
+            async {
+                let collection = self
+                    .admitted_collection(
+                        &mut transaction,
+                        principal,
+                        space_id,
+                        &[KNOWLEDGE_READ, KNOWLEDGE_WRITE],
+                    )
+                    .await?;
+                let space = SpaceId::new(space_id.to_string());
+                match subject_id {
+                    Some(subject_id) => {
+                        self.revalidate_subject(&mut transaction, principal, space_id, subject_id)
+                            .await?;
+                        self.adapter
+                            .withhold_if_unsettled(&mut transaction, &space, subject_id)
+                            .await
+                            .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
+                    }
+                    None => {
+                        self.adapter
+                            .revalidate_space(&mut transaction, principal, space_id)
+                            .await?;
+                        self.adapter
+                            .withhold_space_if_unsettled(&mut transaction, &space)
+                            .await
+                            .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
+                    }
                 }
-                None => {
-                    self.adapter
-                        .revalidate_space(&mut transaction, principal, space_id)
-                        .await?;
-                    self.adapter
-                        .withhold_space_if_unsettled(&mut transaction, &space)
+                self.revalidate_cited(&mut transaction, principal, space_id, cited)
+                    .await?;
+                let header =
+                    match read_carrier_header(&mut **transaction, &collection, holder.id.as_str())
                         .await
-                        .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
-                }
-            }
-            self.revalidate_cited(&mut transaction, principal, space_id, cited)
-                .await?;
-            let header =
-                match read_carrier_header(&mut *transaction, &collection, holder.id.as_str()).await
-                {
-                    SpokeResult::Ok(header) => header,
-                    SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
-                };
-            carrier_holder(holder, holder.id.as_str())?;
-            let current = header.revision;
-            if current != expected_carrier_revision {
-                return Err(SpiError::Settlement(
-                    Reject::retryable(
-                        SpokeRejectCode::RevisionConflict,
-                        format!(
+                    {
+                        SpokeResult::Ok(header) => header,
+                        SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+                    };
+                carrier_holder(holder, holder.id.as_str())?;
+                let current = header.revision;
+                if current != expected_carrier_revision {
+                    return Err(SpiError::Settlement(
+                        Reject::retryable(
+                            SpokeRejectCode::RevisionConflict,
+                            format!(
                             "carrier {} moved to revision {current}, the verdict was derived from \
                              {expected_carrier_revision}; retry the deliberation",
                             holder.id.as_str()
                         ),
-                    )
-                    .into_spoke(),
-                ));
-            }
-            let assigned = match append_cognition(
-                &mut transaction,
-                &collection,
-                holder.id.as_str(),
-                current,
-                &record,
-            )
-            .await
-            {
-                SpokeResult::Ok(assigned) => assigned,
-                SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::InvalidInput => {
-                    return Err(SpiError::InvalidInput(format!(
-                        "cognition record could not be appended: {}",
-                        reject.message
-                    )));
+                        )
+                        .into_spoke(),
+                    ));
                 }
-                SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
-            };
-            Ok(assigned)
-        }
-        .await;
-        finish_transaction!(lease, transaction, cognition, |_, error| uncertain_commit(
+                let assigned = match append_cognition(
+                    &mut transaction,
+                    &collection,
+                    holder.id.as_str(),
+                    current,
+                    &record,
+                )
+                .await
+                {
+                    SpokeResult::Ok(assigned) => assigned,
+                    SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::InvalidInput => {
+                        return Err(SpiError::InvalidInput(format!(
+                            "cognition record could not be appended: {}",
+                            reject.message
+                        )));
+                    }
+                    SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+                };
+                Ok(assigned)
+            }
+            .await;
+        finish_transaction!(transaction, cognition, |_, error| uncertain_commit(
             "cognition settlement",
             error
         ))
