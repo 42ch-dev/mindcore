@@ -56,39 +56,73 @@ pub(crate) mod probe {
         with(|init| init.get(leaf).map_or(0, |(_, opens)| *opens))
     }
 
-    /// The next cache publication parks here until the test releases it.
+    /// The next cache publication of one repository root parks here until its test releases it.
     ///
     /// The publication itself is cancellation-atomic (one synchronous section), so this seam is
     /// the deterministic way to cancel a caller *before* that section commits: the owner still
-    /// holds the store, and nothing has been published.
-    static PUBLISH: Mutex<
-        Option<(
-            tokio::sync::watch::Sender<bool>,
-            tokio::sync::watch::Receiver<bool>,
-        )>,
-    > = Mutex::new(None);
+    /// holds the store, and nothing has been published. One entry per canonical root, so a test
+    /// that parks its own tenant can never be signalled by — or park — another fixture's open.
+    /// One parked publication's signal channels: the "entered" sender and the "release" receiver.
+    type Park = (
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Receiver<bool>,
+    );
 
-    /// Arm the seam: answer the "parked" signal and the "release" switch.
-    pub(crate) fn arm_cache_publish() -> (
+    static PUBLISH: Mutex<std::collections::BTreeMap<std::path::PathBuf, Park>> =
+        Mutex::new(std::collections::BTreeMap::new());
+
+    /// Own one root's publication seam for a test: dropping the guard removes it and releases any
+    /// open still parked there, including while a failing test unwinds.
+    pub(crate) struct CachePublishGuard {
+        root: std::path::PathBuf,
+        release: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl Drop for CachePublishGuard {
+        fn drop(&mut self) {
+            PUBLISH
+                .lock()
+                .expect("the cache publish gate")
+                .remove(&self.root);
+            // A parked open is waiting for exactly this switch: waking it here keeps a failed test
+            // from holding the tenant's opener forever.
+            let _ = self.release.send_replace(true);
+        }
+    }
+
+    /// The canonical key one root's seam is filed under.
+    fn key(root: &std::path::Path) -> std::path::PathBuf {
+        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    }
+
+    /// Arm the seam for one root: answer the "parked" signal, the "release" switch and its guard.
+    pub(crate) fn arm_cache_publish(
+        root: &std::path::Path,
+    ) -> (
         tokio::sync::watch::Receiver<bool>,
         tokio::sync::watch::Sender<bool>,
+        CachePublishGuard,
     ) {
         let (entered, entered_rx) = tokio::sync::watch::channel(false);
         let (release_tx, release_rx) = tokio::sync::watch::channel(false);
-        *PUBLISH.lock().expect("the cache publish gate") = Some((entered, release_rx));
-        (entered_rx, release_tx)
+        let root = key(root);
+        PUBLISH
+            .lock()
+            .expect("the cache publish gate")
+            .insert(root.clone(), (entered, release_rx));
+        let guard = CachePublishGuard {
+            root,
+            release: release_tx.clone(),
+        };
+        (entered_rx, release_tx, guard)
     }
 
-    /// Disarm the seam, so a later open never parks.
-    pub(crate) fn disarm_cache_publish() {
-        let _ = PUBLISH.lock().expect("the cache publish gate").take();
-    }
-
-    /// The seam an armed test parks at, before the cache section commits.
-    pub(crate) async fn cache_publish() {
+    /// The seam one root's next cache publication parks at, before the cache section commits.
+    pub(crate) async fn cache_publish(root: &std::path::Path) {
+        let key = key(root);
         let (entered, mut release) = {
-            let mut gate = PUBLISH.lock().expect("the cache publish gate");
-            match gate.as_mut() {
+            let gates = PUBLISH.lock().expect("the cache publish gate");
+            match gates.get(&key) {
                 Some((entered, release)) => (entered.clone(), release.clone()),
                 None => return,
             }
@@ -381,6 +415,9 @@ impl TenantRepos {
         // link, so this is the one path a write, a served read and an export all name — a link
         // re-pointed under the socket cannot move one of them to a store the others do not read.
         let path = db.directory.join(REPOSITORY);
+        // The publication seam is keyed by this root, captured before the job owns `path`.
+        #[cfg(test)]
+        let seam_root = path.clone();
         // The directory is created here and the identity taken before `init` runs recovery, which
         // moves refs: a repository that already exists is refused before the first read, and a
         // fresh one is registered before its initialization writes anything. `directory_leaf`
@@ -466,7 +503,7 @@ impl TenantRepos {
             }
         };
         #[cfg(test)]
-        probe::cache_publish().await;
+        probe::cache_publish(&seam_root).await;
         // The cache insertion is the only await left, and it happens before the store is visible
         // to waiters: a caller cancelled while waiting for the cache lock has published nothing,
         // so no waiter can receive a handle the cache does not hold. Once the lock is taken,
@@ -670,6 +707,58 @@ mod tests {
         );
     }
 
+    /// Q01-AC32/AC39: the cache-publication seam belongs to one repository root and its guard
+    /// releases anything parked there, so a fixture can neither park nor be signalled by another
+    /// fixture's open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_publish_hook_is_root_keyed_and_drop_releases() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+
+        let (mut entered, _release, seam) = probe::arm_cache_publish(&acme.repo_path);
+        // Another root's open never sees this seam: it completes while acme is still parked.
+        match repos.for_tenant("initech").await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the other tenant's open parked: {reject:?}"),
+        }
+        assert!(
+            entered
+                .has_changed()
+                .map(|changed| !changed)
+                .unwrap_or(true),
+            "another root's open signalled this root's seam"
+        );
+
+        let opener = {
+            let repos = Arc::clone(&repos);
+            tokio::spawn(async move { repos.for_tenant("acme").await })
+        };
+        entered
+            .wait_for(|parked| *parked)
+            .await
+            .expect("acme's open parked at its own seam");
+        // The guard releases the parked open and removes the seam, including while a test unwinds.
+        drop(seam);
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(5), opener)
+            .await
+            .expect("the guard released the parked open")
+            .expect("the open task");
+        match opened {
+            SpokeResult::Ok(store) => assert!(store.repository_path().ends_with("knowledge.git")),
+            SpokeResult::Reject(reject) => panic!("acme's open: {reject:?}"),
+        }
+    }
+
     /// Q01-AC19: a caller cancelled before the cache-publication section commits publishes nothing,
     /// so no waiter can receive an uncached handle; the next open recovers and publishes the store
     /// once, and only then is it visible in the cache.
@@ -688,7 +777,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
         };
 
-        let (entered, release) = probe::arm_cache_publish();
+        let (entered, release, seam) = probe::arm_cache_publish(&acme.repo_path);
         let opener = {
             let repos = Arc::clone(&repos);
             tokio::spawn(async move { repos.for_tenant("acme").await })
@@ -717,7 +806,7 @@ mod tests {
         // published nothing.
         opener.abort();
         let _ = opener.await;
-        probe::disarm_cache_publish();
+        drop(seam);
         release.send_replace(true);
         assert!(
             repos.opened.lock().await.get("acme").is_none(),

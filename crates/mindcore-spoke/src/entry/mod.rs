@@ -128,6 +128,59 @@ where
     }
 }
 
+/// Compile one document's bytes on the host's worker, handing the bytes back.
+///
+/// The compiler is pure over bytes the caller already owns: it reads no storage, writes no row and
+/// takes no lock, so it is finite work the host's worker runs off the awaiting task. A worker that
+/// did not finish answers the typed host refusal, never a flattened compile failure.
+pub(crate) async fn compile_on_host(
+    services: &mindcore_spi::HostServices,
+    bytes: Vec<u8>,
+) -> Result<(mindcore_spi::knowledge::Compilation, Vec<u8>), mindcore_spi::knowledge::KnowledgeError>
+{
+    match mindcore_spi::off_caller(services, move || {
+        #[cfg(test)]
+        compile_probe::record();
+        let compilation = mindcore_spi::knowledge::Compiler::compile(
+            &mindcore_knowledge::CanonicalCompiler,
+            &bytes,
+        );
+        (compilation, bytes)
+    })
+    .await
+    {
+        Ok((compilation, bytes)) => compilation.map(|compilation| (compilation, bytes)),
+        Err(mindcore_spi::SpiError::Settlement(reject)) => Err(
+            mindcore_spi::knowledge::KnowledgeError::HostBlockingFailed {
+                message: reject.message,
+                details: reject.details.unwrap_or_default(),
+            },
+        ),
+        Err(error) => Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(
+            error.to_string(),
+        )),
+    }
+}
+
+/// The threads one compile job ran on (test evidence only).
+#[cfg(test)]
+pub(crate) mod compile_probe {
+    use std::sync::{LazyLock, Mutex};
+
+    static RAN_ON: LazyLock<Mutex<Vec<std::thread::ThreadId>>> = LazyLock::new(Mutex::default);
+
+    pub(crate) fn record() {
+        RAN_ON
+            .lock()
+            .expect("the compile probe")
+            .push(std::thread::current().id());
+    }
+
+    pub(crate) fn take() -> Vec<std::thread::ThreadId> {
+        std::mem::take(&mut *RAN_ON.lock().expect("the compile probe"))
+    }
+}
+
 /// The refusal a host seam that could not answer its job raises: the seam's own typed
 /// settlement refusal when it has one, the existing internal failure otherwise.
 pub(crate) fn host_failure(error: mindcore_spi::SpiError) -> spoke_operations::SpokeReject {

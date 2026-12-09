@@ -285,7 +285,13 @@ async fn a_head_that_moved_is_caught_up_by_the_next_access() {
     let document = document(COLLECTION, "spec.a");
     publish(&tenant.store, &document, 1, 1).await;
     expect_ok(
-        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        catch_up(
+            &pool,
+            tenant.store.as_ref(),
+            tenant.store.services(),
+            &document,
+        )
+        .await,
         "project v1",
     );
     publish(&tenant.store, &document, 2, 2).await;
@@ -302,7 +308,13 @@ async fn a_head_that_moved_is_caught_up_by_the_next_access() {
     );
 
     let outcome = expect_ok(
-        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        catch_up(
+            &pool,
+            tenant.store.as_ref(),
+            tenant.store.services(),
+            &document,
+        )
+        .await,
         "the next access",
     );
     assert_eq!(
@@ -347,7 +359,13 @@ async fn a_rolled_back_projection_transaction_leaves_the_cursor_and_is_retried()
     let document = document(COLLECTION, "spec.a");
     publish(&tenant.store, &document, 1, 1).await;
     expect_ok(
-        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        catch_up(
+            &pool,
+            tenant.store.as_ref(),
+            tenant.store.services(),
+            &document,
+        )
+        .await,
         "project v1",
     );
     let before = stored(&pool, &document).await.expect("projected");
@@ -388,7 +406,13 @@ async fn a_rolled_back_projection_transaction_leaves_the_cursor_and_is_retried()
     );
 
     let outcome = expect_ok(
-        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        catch_up(
+            &pool,
+            tenant.store.as_ref(),
+            tenant.store.services(),
+            &document,
+        )
+        .await,
         "the retry",
     );
     assert_eq!(
@@ -455,7 +479,13 @@ async fn a_desync_refuses_and_an_explicit_rebuild_repairs_it() {
     let document = document(COLLECTION, "spec.a");
     publish(&tenant.store, &document, 1, 1).await;
     expect_ok(
-        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        catch_up(
+            &pool,
+            tenant.store.as_ref(),
+            tenant.store.services(),
+            &document,
+        )
+        .await,
         "project v1",
     );
     seed_authoritative(&pool).await;
@@ -480,7 +510,13 @@ async fn a_desync_refuses_and_an_explicit_rebuild_repairs_it() {
 
     let outcome = with_writes_refused(&pool, async {
         expect_ok(
-            catch_up(&pool, tenant.store.as_ref(), &document).await,
+            catch_up(
+                &pool,
+                tenant.store.as_ref(),
+                tenant.store.services(),
+                &document,
+            )
+            .await,
             "the refusal",
         )
     })
@@ -638,7 +674,13 @@ async fn a_rebuild_leaves_every_authoritative_table_byte_identical() {
     let document = document(COLLECTION, "spec.a");
     publish(&tenant.store, &document, 1, 2).await;
     expect_ok(
-        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        catch_up(
+            &pool,
+            tenant.store.as_ref(),
+            tenant.store.services(),
+            &document,
+        )
+        .await,
         "project",
     );
     seed_authoritative(&pool).await;
@@ -959,7 +1001,7 @@ async fn a_rebuild_keeps_a_targets_obligation_while_a_bound_source_has_a_gap() {
 
     // And the retry the row exists for: a later read of the target drains it, and the source's
     // gap is reported again rather than silently dropped.
-    let retry = catch_up(&t.db.pool, t.store.as_ref(), &target).await;
+    let retry = catch_up(&t.db.pool, t.store.as_ref(), t.store.services(), &target).await;
     expect_ok(retry, "the retry's walk");
     let refreshed = mindcore_spoke::entry::evidence::refresh(
         &t.db.pool,
