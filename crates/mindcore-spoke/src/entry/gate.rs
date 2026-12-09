@@ -289,11 +289,9 @@ fn release_on_host(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     observed: &WriteIntent,
-    registration: Option<mindcore_spi::WorkerRegistration>,
-    exclusion: mindcore_knowledge::store::WriterExclusion,
+    ownership: sweep::CleanupOwnership,
 ) -> SpokeResult<sweep::Release> {
-    let _registration = registration;
-    let _exclusion = exclusion;
+    let _ownership = ownership;
     if let Some(answer) = sweep::ReleaseCleanup::terminal(observed) {
         return SpokeResult::Ok(answer);
     }
@@ -361,8 +359,10 @@ async fn publish_guarded<T: Send + 'static>(
                 &abandon_pool,
                 &abandon_store,
                 &abandon_observed,
-                registration,
-                exclusion,
+                sweep::CleanupOwnership {
+                    registration,
+                    exclusion,
+                },
             );
         },
         move |cancelled: mindcore_spi::Cancelled, guard: PublicationGuard| {
@@ -384,8 +384,10 @@ async fn publish_guarded<T: Send + 'static>(
                         &release_pool,
                         &release_store,
                         &release_observed,
-                        None,
-                        exclusion,
+                        sweep::CleanupOwnership {
+                            registration: None,
+                            exclusion,
+                        },
                     );
                     std::panic::resume_unwind(payload);
                 }
@@ -403,8 +405,10 @@ async fn publish_guarded<T: Send + 'static>(
                         &release_pool,
                         &release_store,
                         &release_observed,
-                        None,
-                        exclusion,
+                        sweep::CleanupOwnership {
+                            registration: None,
+                            exclusion,
+                        },
                     ))
                 }
             } else {
@@ -1536,11 +1540,9 @@ async fn settle_receipt(
         };
         ok!(settle_own_batch(pool, store, &operation, services).await);
     }
-    // Foreground replay mutates Git and SQL: register before the decision probes and hold the
-    // entry through the settlement's SQL cleanup.
-    let _registration = store
-        .mutating_work_registry()
-        .map(|registry| registry.register());
+    // The settlement this replay may run registers itself, together with the tenant's writer
+    // exclusion, inside the surviving cleanup job (`settle_tenant`/`sweep::release`); no entry is
+    // held in this frame, so a cancelled caller cannot drain the registry early.
     let answer = receipt::receipt(
         pool,
         store,
@@ -2120,8 +2122,9 @@ mod tests {
         let pool = fixture.db.pool.clone();
         let (services, gate) = crate::entry::host_fixture::gated();
         let fence = expect_ok(super::publish_fence(&pool).await, "the publication fence");
+        let exclusion = fixture.store.acquire_writer_exclusion().await;
         let awaiting = tokio::spawn(async move {
-            crate::entry::fenced_job(&services, fence, None, || {
+            crate::entry::fenced_job(&services, fence, None, exclusion, || {
                 Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
             })
             .await
@@ -2752,9 +2755,14 @@ mod tests {
             }),
         );
         let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
-        let mut future = Box::pin(crate::entry::fenced_job(&services, fence, None, || {
-            Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
-        }));
+        let exclusion = fixture.store.acquire_writer_exclusion().await;
+        let mut future = Box::pin(crate::entry::fenced_job(
+            &services,
+            fence,
+            None,
+            exclusion,
+            || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
+        ));
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
         let refused = loop {

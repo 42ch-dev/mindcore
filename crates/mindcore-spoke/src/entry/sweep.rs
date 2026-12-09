@@ -549,6 +549,9 @@ pub(crate) async fn settle_tenant(
     wait: FenceWait,
     services: &HostServices,
 ) -> Result<Settlement, SpokeReject> {
+    // The same exclusion every writer takes, acquired before the fence: a settlement moves heads,
+    // so a competing publication must not enter between its rollback and its SQL bookkeeping.
+    let exclusion = store.acquire_writer_exclusion().await;
     let fence = match wait {
         FenceWait::Wait => match super::gate::publish_fence(pool).await {
             SpokeResult::Ok(fence) => fence,
@@ -573,14 +576,15 @@ pub(crate) async fn settle_tenant(
     let registration = store
         .mutating_work_registry()
         .map(|registry| registry.register());
-    let (settled, completion) = match super::fenced_job(services, fence, registration, move || {
-        settling.settle_pending()
-    })
-    .await
-    {
-        Ok(pair) => pair,
-        Err(reject) => return Err(reject),
-    };
+    let (settled, completion) =
+        match super::fenced_job(services, fence, registration, exclusion, move || {
+            settling.settle_pending()
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(reject) => return Err(reject),
+        };
     if let Err(error) = completion {
         return Err(internal(format!(
             "the publication fence could not be completed: {error}"
@@ -620,16 +624,30 @@ pub async fn release(
     if let Some(answer) = ReleaseCleanup::terminal(observed) {
         return SpokeResult::Ok(answer);
     }
+    // A release takes no SQLite fence, so the tenant's writer exclusion is what keeps a competing
+    // publication or settlement out from the first Git read to I3. It is acquired first, and the
+    // drain registration is taken with it so the caller's cancellation cannot empty the registry
+    // while a queued Git job still mutates the repository.
+    let exclusion = store.acquire_writer_exclusion().await;
     let preparation = match ReleaseCleanup::prepare(pool, observed).await {
         SpokeResult::Ok(preparation) => preparation,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    let proof = match super::git_job(store, move |store| {
-        ReleaseCleanup::proof(store, &preparation)
+    let ownership = CleanupOwnership {
+        registration: store
+            .mutating_work_registry()
+            .map(|registry| registry.register()),
+        exclusion,
+    };
+    // The proof job owns both until it returns them: a caller that disappears cannot drop them
+    // while the worker is still revoking an attempt or collecting staging refs.
+    let (proof, _ownership) = match super::git_job(store, move |store| {
+        let answer = ReleaseCleanup::proof(store, &preparation);
+        (answer, ownership)
     })
     .await
     {
-        Ok(proof) => proof,
+        Ok(pair) => pair,
         Err(reject) => return SpokeResult::Reject(reject),
     };
     match proof {
@@ -664,6 +682,17 @@ pub(crate) enum Proof {
     },
     /// Nothing proven and nothing reserved; `Some` already decided this pass.
     Continue(Option<Release>),
+}
+
+/// The guards a cleanup holds from its first Git read to its last SQL statement.
+///
+/// The tenant's writer exclusion is the ordering primitive; the drain registration keeps the
+/// daemon from releasing its store lock while a mutating job is still running. Both travel into the
+/// surviving job, so a cancelled caller cannot drop them out from under it.
+#[allow(dead_code)] // a holder: its fields exist to stay alive, not to be read
+pub(crate) struct CleanupOwnership {
+    pub(crate) registration: Option<mindcore_spi::WorkerRegistration>,
+    pub(crate) exclusion: mindcore_knowledge::store::WriterExclusion,
 }
 
 /// One release's SQL-only preparation: the facts Git proof and the final transaction need.
@@ -2433,6 +2462,178 @@ mod tests {
                 .map(|head| head.version),
             Some(1),
             "the publication the window held stands"
+        );
+    }
+
+    /// A registry that counts live mutating workers, for the drain-order fixtures.
+    struct DrainCounter {
+        live: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl mindcore_spi::MutatingWorkRegistry for DrainCounter {
+        fn register(&self) -> mindcore_spi::WorkerRegistration {
+            let live = Arc::clone(&self.live);
+            live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            mindcore_spi::WorkerRegistration::new(Box::new(move || {
+                live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }))
+        }
+    }
+
+    /// Q01-AC42: a release's drain registration lives in the surviving cleanup job, so cancelling
+    /// the waiting caller cannot empty the registry while R1/R2 still mutate Git.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_release_keeps_its_drain_registration_through_finish() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-drain", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-drain",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        let _candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-drain", "alpha").await;
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-drain").await;
+
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (services, gate) = crate::entry::host_fixture::gated();
+        let store = (*tenant.store)
+            .clone()
+            .with_host_services(services.clone())
+            .with_mutating_work_registry(Arc::new(DrainCounter {
+                live: Arc::clone(&live),
+            }));
+        let pool = tenant.db.pool.clone();
+        let releasing = tokio::spawn(async move { release(&pool, &store, &observed).await });
+        assert!(
+            gate.wait_started(std::time::Duration::from_secs(5)),
+            "the release submitted its Git job"
+        );
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the cleanup registered its mutating worker"
+        );
+        releasing.abort();
+        let _ = releasing.await;
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the cancelled caller does not unregister the queued cleanup"
+        );
+        gate.release();
+        let mut drained = false;
+        for _ in 0..500 {
+            if live.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(drained, "the surviving job released its registration");
+        // R1/R2 ran inside the job; I3 belongs to the caller it lost, so the row stays a retryable
+        // staging row with its claims reserved rather than a half-released one.
+        assert_eq!(
+            tenant.store.attempt_state(&attempt.0).expect("marker"),
+            Some(AttemptState::Revoked),
+            "the worker revoked the attempt before the caller disappeared"
+        );
+        let row = read_row(&tenant.db, PRINCIPAL, "req-drain").await;
+        assert_eq!(row.state, IntentState::Staging);
+    }
+
+    /// Q01-AC43: gate publication and a sweep release share one per-tenant exclusion, so a
+    /// writer waits for the release's Git/SQL sequence instead of entering beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_and_a_release_wait_on_the_same_writer_exclusion() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        expect_ok(
+            crate::entry::activation::activate(&tenant.db.pool).await,
+            "activation",
+        );
+        admit(&tenant.db, PRINCIPAL, "req-shared", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-shared",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        let _candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-shared", "alpha").await;
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-shared").await;
+
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let store = (*tenant.store).clone().with_host_services(services.clone());
+        let held = store.acquire_writer_exclusion().await;
+
+        let pool = tenant.db.pool.clone();
+        let release_store = store.clone();
+        let releasing = tokio::spawn({
+            let observed = observed.clone();
+            async move { release(&pool, &release_store, &observed).await }
+        });
+        let write_pool = tenant.db.pool.clone();
+        let write_store = store.clone();
+        let write_services = services.clone();
+        let mut writing = tokio::spawn(async move {
+            let bytes = b"---\ncanonical_path: docs/spec.beta\nsummary: Test document\n---\n\n# Test Document\n\n## Part {#part kind=note}\n\nthe beta body.\n";
+            crate::entry::gate::write(
+                &write_pool,
+                &write_store,
+                &crate::entry::gate::GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: "session-7",
+                    request_id: "req-shared-write",
+                    request_digest: &"0".repeat(64),
+                    tool: "knowledge-port",
+                    targets: vec![crate::entry::gate::Target {
+                        collection: COLLECTION.to_string(),
+                        entry_id: "spec.beta".to_string(),
+                        base: None,
+                        bytes: bytes.to_vec(),
+                    }],
+                    dependencies: None,
+                    lease_expires_at: EXPIRED,
+                },
+                &write_services,
+            )
+            .await
+        });
+        if let Ok(finished) =
+            tokio::time::timeout(std::time::Duration::from_millis(150), &mut writing).await
+        {
+            panic!("a write entered while the release held the tenant exclusion: {finished:?}");
+        }
+        let mut releasing = releasing;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut releasing)
+                .await
+                .is_err(),
+            "the release waited for the exclusion it would take"
+        );
+        drop(held);
+        let released = tokio::time::timeout(std::time::Duration::from_secs(10), releasing)
+            .await
+            .expect("the release finished once the exclusion was free")
+            .expect("the release task");
+        assert!(
+            matches!(released, SpokeResult::Ok(_)),
+            "the release answered: {released:?}"
+        );
+        let written = tokio::time::timeout(std::time::Duration::from_secs(10), writing)
+            .await
+            .expect("the write finished once the exclusion was free")
+            .expect("the write task");
+        assert!(
+            matches!(written, SpokeResult::Ok(_)),
+            "the write answered: {written:?}"
         );
     }
 

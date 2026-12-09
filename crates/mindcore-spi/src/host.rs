@@ -218,7 +218,12 @@ impl HostServices {
     /// which suits only a host that drives its own polling; a multithreaded host
     /// supplies [`Self::new`].
     pub fn single_threaded() -> Self {
-        Self::new(Arc::new(BareTimer), Arc::new(Inline))
+        // One cached value, not an ambient lookup: every caller that asks for the bare host gets
+        // the same composition, so a host can compare two handles for identity — a store and a
+        // cache composed separately both hold *this* value, never two look-alikes.
+        static BARE: std::sync::LazyLock<HostServices> =
+            std::sync::LazyLock::new(|| HostServices::new(Arc::new(BareTimer), Arc::new(Inline)));
+        BARE.clone()
     }
 
     /// The composed timer.
@@ -312,9 +317,11 @@ pub async fn off_caller_owned<T: Send + 'static>(
 ///
 /// The job receives the cancellation mark and the guard; the guard travels into the job, which
 /// completes it before returning. A worker that refuses the job before its first statement — a
-/// panic in `Blocking::call`, a host that drops the callback, an answer that never ran it — leaves
-/// the guard in this frame's shared slot, and `release` runs it through [`Completion::abandon`] on
-/// the host's executor: the thread that made the submission never drives a pooled transaction.
+/// panic in `Blocking::call`, a host that drops the queued callback, an answer that never ran it —
+/// leaves the guard in a shared owner whose `Drop` is the one ownership transfer: it moves the
+/// guard into [`Completion::abandon`] on the host's executor exactly once, whichever of the frame
+/// and the callback is destroyed last. The thread that made the submission never drives a pooled
+/// transaction, and no eager host is required.
 pub async fn off_caller_guarded<T, G>(
     services: &HostServices,
     guard: G,
@@ -327,15 +334,11 @@ where
 {
     let cancelled = Cancelled(Arc::new(AtomicBool::new(false)));
     let marker = cancelled.clone();
-    let slot = Arc::new(Mutex::new(Some(guard)));
-    let job_slot = Arc::clone(&slot);
+    let owner = Arc::new(GuardOwner::new(guard, Box::new(release), services.clone()));
+    let job_owner = Arc::clone(&owner);
     let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         services.blocking().call(Box::new(move || {
-            let guard = job_slot
-                .lock()
-                .expect("the guarded job slot")
-                .take()
-                .expect("a guarded job runs once");
+            let guard = job_owner.take().expect("a guarded job runs once");
             Box::new(job(marker, guard)) as Box<dyn Any + Send>
         }))
     }));
@@ -347,33 +350,65 @@ where
             }
             .await
         }
-        Err(_) => {
-            let _ = abandon_guard(services, &slot, release);
-            return Err(join_failed());
-        }
+        // A submission that panicked never took the guard: this frame's owner abandons it as it
+        // drops, on the host's executor.
+        Err(_) => return Err(join_failed()),
     };
-    // A host answers only once its job returned or its callback was dropped, so a guard still in
-    // the slot here was never taken: the submission was refused before it started.
-    if slot.lock().expect("the guarded job slot").is_some() {
-        let _ = abandon_guard(services, &slot, release);
+    // A host answers only once its job returned or its callback was dropped. A guard still held
+    // here was never claimed, and the owner hands it to `abandon` as this call returns.
+    if owner.is_held() {
         return Err(join_failed());
     }
     into_result(outcome)
 }
 
-/// Hand an unclaimed guard to the host's executor, and say whether there was one.
-fn abandon_guard<G: Send + 'static>(
-    services: &HostServices,
-    slot: &Arc<Mutex<Option<G>>>,
-    release: impl FnOnce(G) + Send + 'static,
-) -> bool {
-    let Some(guard) = slot.lock().expect("the guarded job slot").take() else {
-        return false;
-    };
-    services
-        .completion()
-        .abandon(Box::new(move || release(guard)));
-    true
+/// The shared guard slot: its `Drop` is the one transfer of an unclaimed guard to the host.
+///
+/// The awaiting frame and the queued callback each hold one `Arc`; whichever drops last runs this
+/// `Drop`. A job that took the guard empties the slot, so the transfer happens exactly once.
+/// One unclaimed guard and the host-side cleanup that takes it.
+type Guarded<G> = Option<(G, Box<dyn FnOnce(G) + Send>)>;
+
+struct GuardOwner<G: Send + 'static> {
+    slot: Mutex<Guarded<G>>,
+    services: HostServices,
+}
+
+impl<G: Send + 'static> GuardOwner<G> {
+    fn new(guard: G, release: Box<dyn FnOnce(G) + Send>, services: HostServices) -> Self {
+        Self {
+            slot: Mutex::new(Some((guard, release))),
+            services,
+        }
+    }
+
+    /// Take the guard for the job that owns it from now on.
+    fn take(&self) -> Option<G> {
+        self.slot
+            .lock()
+            .expect("the guarded job slot")
+            .take()
+            .map(|(guard, _release)| guard)
+    }
+
+    fn is_held(&self) -> bool {
+        self.slot.lock().expect("the guarded job slot").is_some()
+    }
+}
+
+impl<G: Send + 'static> Drop for GuardOwner<G> {
+    fn drop(&mut self) {
+        let slot = match self.slot.get_mut() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some((guard, release)) = slot.take() else {
+            return;
+        };
+        self.services
+            .completion()
+            .abandon(Box::new(move || release(guard)));
+    }
 }
 
 /// The downcast back to the job's own type.

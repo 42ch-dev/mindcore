@@ -53,12 +53,15 @@ pub(crate) async fn begin_attempt_owned(
 ///
 /// The fence travels into the job, which commits it when the work stands and rolls it back
 /// otherwise — before the connection is let go — so cancelling the waiting call neither releases
-/// the fence nor leaves the connection stranded. The answer carries the work's own result and the
-/// completion's, so the caller reports each in its own words.
+/// the fence nor leaves the connection stranded. The tenant's writer exclusion and the drain
+/// registration travel with it and stay held until the job returns: a settlement takes the
+/// exclusion before its fence, exactly as a publication does. The answer carries the work's own
+/// result and the completion's, so the caller reports each in its own words.
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     fence: sqlx::Transaction<'static, sqlx::Sqlite>,
     registration: Option<mindcore_spi::WorkerRegistration>,
+    exclusion: mindcore_knowledge::store::WriterExclusion,
     job: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<(Result<T, E>, Result<(), String>), spoke_operations::SpokeReject>
 where
@@ -78,6 +81,7 @@ where
         },
         move |cancelled: mindcore_spi::Cancelled, transaction| {
             let _job_registration = job_registration;
+            let _job_exclusion = exclusion;
             let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
             // The accepted job owns the panic path too: it rolls back before the panic leaves this
             // worker, so `Fence::drop` stays the rejected-submission path only.
