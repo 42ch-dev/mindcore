@@ -3231,11 +3231,11 @@ mod tests {
         drop(fence);
     }
 
-    /// A refused publication on an inline composition rolls its fence back by queuing the rollback
-    /// on the connection: the completion returns without blocking the awaiting task, and the
-    /// tenant's one connection is acquirable again.
+    /// A refused publication on an inline composition completes its rollback through the
+    /// composition's own worker thread and observes the result: the fence answers what the
+    /// database said, and the tenant's one connection is acquirable again.
     #[tokio::test]
-    async fn an_inline_composition_rolls_its_fence_back_without_blocking_the_caller() {
+    async fn an_inline_composition_rolls_its_fence_back_and_reports_the_result() {
         let fixture = fixture().await;
         let pool = fixture.db.pool.clone();
         let services = HostServices::single_threaded();
@@ -3257,7 +3257,7 @@ mod tests {
         assert!(answer.is_err(), "the publication was refused");
         assert!(
             completion.is_ok(),
-            "the queued rollback is a completed fence: {completion:?}"
+            "the observed rollback is a completed fence: {completion:?}"
         );
 
         let fence = expect_ok(
