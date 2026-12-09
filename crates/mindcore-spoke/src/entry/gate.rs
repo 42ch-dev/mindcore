@@ -7768,8 +7768,8 @@ mod tests {
         let _ = writing.await;
 
         root_gate.release(&park);
-        // The registry is read in the very poll that completes close, so a close that resolved while
-        // its worker was still parked or cleaning up fails there and not in a later state.
+        // The registry is read in the poll that completes close: a nonzero count there fails this
+        // case. What follows is an independent connection's read, taken after close resolved.
         // The bound only keeps a broken close from hanging the suite; it does not schedule the close
         // or the worker, whose order is what the assertions above pin.
         tokio::time::timeout(
@@ -7782,7 +7782,7 @@ mod tests {
         assert_eq!(
             writer.intent(request_id),
             Some(("settled".to_owned(), "committed".to_owned())),
-            "close resolved before the receipt was durable"
+            "the independent read after close did not see the committed receipt"
         );
         assert_eq!(
             writer.claims("spec.a", "published"),
@@ -7792,7 +7792,7 @@ mod tests {
         assert_eq!(
             writer.claims("spec.a", "reserved"),
             0,
-            "close resolved with a reservation still recorded"
+            "the independent read after close still records a reservation"
         );
         let trace = trace_of(request_id).await;
         assert!(
@@ -7806,10 +7806,10 @@ mod tests {
         );
     }
 
-    /// Q02 `I-000373`: a second external handle on the same database — opened through the public
-    /// store API, not a clone of the fixture's own — neither keeps `close` pending nor is needed for
-    /// the worker to finish; dropping it while `close` waits leaves the close, the receipt and the
-    /// drain untouched.
+    /// Q02 `I-000373`: a second external handle on the same database, opened through the public store
+    /// API rather than cloned from the fixture's own. It exists while `close` is pending and is
+    /// dropped before close completes, so its presence does not keep `close` pending; the fixture's
+    /// `TenantDb` is never dropped.
     #[tokio::test(flavor = "current_thread")]
     async fn close_is_independent_of_an_external_handle_on_the_same_database() {
         let (services, _ran_on) = crate::entry::host_fixture::threaded();
@@ -7896,7 +7896,7 @@ mod tests {
         assert_eq!(
             writer.intent(request_id),
             Some(("settled".to_owned(), "committed".to_owned())),
-            "close resolved before the receipt was durable"
+            "the independent read after close did not see the committed receipt"
         );
         assert_eq!(
             writer.claims("spec.a", "published"),
@@ -7906,7 +7906,7 @@ mod tests {
         assert_eq!(
             writer.claims("spec.a", "reserved"),
             0,
-            "close resolved with a reservation still recorded"
+            "the independent read after close still records a reservation"
         );
         assert_eq!(
             live.load(std::sync::atomic::Ordering::SeqCst),
@@ -7993,7 +7993,8 @@ mod tests {
         );
 
         root_gate.release(&park);
-        // The registry is read in the very poll that completes close.
+        // The registry is read in the poll that completes close; the reads below are taken after it,
+        // on an independent connection.
         // The bound only keeps a broken close from hanging the suite; it does not schedule the close
         // or the worker, whose order is what the assertions above pin.
         tokio::time::timeout(
@@ -8006,17 +8007,17 @@ mod tests {
         assert_eq!(
             writer.intent(request_id).map(|(state, _)| state),
             Some("released".to_owned()),
-            "close resolved before the release was durable"
+            "the independent read after close did not see the released intent"
         );
         assert_eq!(
             writer.claims("spec.a", "reserved"),
             0,
-            "close resolved before the reservation was released"
+            "the independent read after close still records a reservation"
         );
         assert_eq!(
             live.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "close resolved before the worker's registration drained"
+            "the worker's registrations did not drain"
         );
         let reject = expect_reject(writing.await.expect("the write task"), "the panicked write");
         assert_eq!(
