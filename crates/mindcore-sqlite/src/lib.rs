@@ -12,7 +12,6 @@ pub mod batch;
 pub mod cognition;
 pub mod derived_views;
 pub mod entry;
-pub mod fence;
 pub mod ingest;
 pub mod minds;
 pub mod projection;
@@ -23,7 +22,6 @@ pub mod vectors;
 pub use connection::{ConnectionHandle, ConnectionLease, StoreError, TransactionGuard};
 #[doc(hidden)]
 pub use executor::{LocalExecutor, LOCAL_EXECUTOR_POLL_QUANTUM};
-pub use fence::Fence;
 pub use tenants::{
     directory_leaf, is_tenant_token, regular_file_leaf, storage_identity, storage_leaf, LeafClaim,
     OwnedLeafClaim, StorageIdentity, TenantAuthorities, TenantDb,
