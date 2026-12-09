@@ -2923,6 +2923,41 @@ fn drive_role_call(
         .map_err(|_| ())
 }
 
+/// Test-only: a pause between a poll's admission and the provider poll, armed per call thread, so a
+/// regression can force a cancellation into exactly that window.
+#[cfg(test)]
+mod admission_probe {
+    use std::cell::RefCell;
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    /// The "admitted" signal and the release switch one armed pause waits on.
+    pub(crate) type Probe = (Sender<()>, Arc<(Mutex<bool>, Condvar)>);
+
+    thread_local! {
+        static ARMED: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    /// Arm the pause on this thread: its next admitted provider poll parks here once.
+    pub(crate) fn arm(probe: Probe) {
+        ARMED.with(|armed| *armed.borrow_mut() = Some(probe));
+    }
+
+    /// Park after the poll admission, before the provider is polled.
+    pub(crate) fn pause() {
+        let probe = ARMED.with(|armed| armed.borrow_mut().take());
+        let Some((entered, release)) = probe else {
+            return;
+        };
+        let _ = entered.send(());
+        let (lock, wake) = &*release;
+        let mut released = lock.lock().expect("the admission probe");
+        while !*released {
+            released = wake.wait(released).expect("the admission probe");
+        }
+    }
+}
+
 /// One admitted provider poll: leaving it (including by unwind) releases the cancellation wait.
 struct PollAdmission<'a> {
     cancellation: &'a RoleCancellation,
@@ -2959,6 +2994,8 @@ fn poll_cancellable<F: Future<Output = RoleReply>>(
                 cancellation: &cancellation,
                 call: &mut call,
             };
+            #[cfg(test)]
+            admission_probe::pause();
             work.as_mut().poll(cx)
         };
         match ready {
@@ -4342,10 +4379,10 @@ mod role_call_tests {
         }
     }
 
-    /// A call keeps one registration across polls, replaces its waker with the latest one, and
-    /// leaves no registration behind when it completes.
+    /// A call that replaces its waker (A, then B) and is then cancelled wakes only the latest one
+    /// and leaves no registration; the cancelled call never polls the provider again.
     #[test]
-    fn a_replaced_waker_leaves_no_registration_after_completion() {
+    fn a_replaced_waker_wakes_only_the_latest_on_cancellation() {
         let cancellation = Arc::new(RoleCancellation::default());
         let polls = Arc::new(AtomicUsize::new(0));
         let mut wait = Box::pin(poll_cancellable(
@@ -4372,46 +4409,49 @@ mod role_call_tests {
             "a second poll replaces the same call's registration"
         );
 
-        let answer = wait.as_mut().poll(&mut Context::from_waker(&second_waker));
-        assert!(matches!(answer, Poll::Ready(Some(_))));
+        cancellation.cancel();
         assert_eq!(
-            cancellation.parked(),
-            0,
-            "completion removed the registration"
+            second.0.load(Ordering::SeqCst),
+            1,
+            "the latest waker is woken"
         );
         assert_eq!(
             first.0.load(Ordering::SeqCst),
             0,
-            "the replaced waker is never woken"
+            "the replaced waker is not woken"
         );
         assert_eq!(
-            second.0.load(Ordering::SeqCst),
+            cancellation.parked(),
             0,
-            "a completed call wakes nobody"
+            "the cancellation removed the registration"
+        );
+
+        let answer = wait.as_mut().poll(&mut Context::from_waker(&second_waker));
+        assert!(
+            matches!(answer, Poll::Ready(None)),
+            "the cancelled call answers nothing"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "the cancelled call never polls the provider again"
         );
     }
 
-    /// A cancellation must not preempt an admitted provider poll, and once it returns no new poll
-    /// may start: the explicit barrier holds the poll open until the test releases it.
+    /// A cancellation must start while the poll is admitted and the provider is not yet polled —
+    /// the test-only pause holds exactly that window — and must then wait for the admitted poll to
+    /// exit before returning. No new poll starts after it returns.
     #[test]
     fn a_cancellation_waits_for_an_admitted_provider_poll() {
-        struct BarrierPoll {
+        struct CountingPending {
             polls: Arc<AtomicUsize>,
-            entered: std::sync::mpsc::Sender<()>,
-            release: Arc<(Mutex<bool>, Condvar)>,
         }
 
-        impl Future for BarrierPoll {
+        impl Future for CountingPending {
             type Output = RoleReply;
 
             fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
                 self.polls.fetch_add(1, Ordering::SeqCst);
-                let _ = self.entered.send(());
-                let (lock, wake) = &*self.release;
-                let mut released = lock.lock().expect("the poll barrier");
-                while !*released {
-                    released = wake.wait(released).expect("the poll barrier");
-                }
                 Poll::Pending
             }
         }
@@ -4425,19 +4465,22 @@ mod role_call_tests {
             let polls = Arc::clone(&polls);
             let release = Arc::clone(&release);
             std::thread::spawn(move || {
+                admission_probe::arm((entered, Arc::clone(&release)));
                 futures_executor::block_on(poll_cancellable(
-                    BarrierPoll {
-                        polls,
-                        entered,
-                        release,
-                    },
+                    CountingPending { polls },
                     cancellation,
                 ))
             })
         };
         entered_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("the provider poll started");
+            .expect("the poll was admitted");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "the provider is not polled yet when the cancellation starts"
+        );
+
         let (cancelled, cancelled_rx) = std::sync::mpsc::channel();
         let cancel = {
             let cancellation = Arc::clone(&cancellation);
@@ -4450,16 +4493,22 @@ mod role_call_tests {
             cancelled_rx
                 .recv_timeout(Duration::from_millis(100))
                 .is_err(),
-            "the cancellation returned while an admitted provider poll was in flight"
+            "the cancellation returned while the admitted poll was still paused"
         );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "the admitted poll has still not polled the provider"
+        );
+
         {
             let (lock, wake) = &*release;
-            *lock.lock().expect("the poll barrier") = true;
+            *lock.lock().expect("the admission probe") = true;
             wake.notify_all();
         }
         cancelled_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("the cancellation returned once the poll exited");
+            .expect("the cancellation returned once the admitted poll exited");
         cancel.join().expect("the cancellation thread");
 
         let answer = call.join().expect("the call thread");
@@ -4467,7 +4516,7 @@ mod role_call_tests {
         assert_eq!(
             polls.load(Ordering::SeqCst),
             1,
-            "no provider poll starts after the cancellation returned"
+            "the admitted poll ran once; no poll starts after the cancellation returned"
         );
     }
 
