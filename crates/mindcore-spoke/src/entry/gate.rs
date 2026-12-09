@@ -4001,6 +4001,90 @@ mod tests {
         );
     }
 
+    /// A composition whose completion is the inline driver has no executor of its own: the
+    /// settlement job still goes through the host's worker seam, and the fence is completed on the
+    /// connection instead of being driven by a blocking wait here. No thread blocks on the tenant's
+    /// one connection, so a current-thread runtime cannot deadlock on it.
+    #[tokio::test]
+    async fn an_inline_composition_completes_its_fence_without_an_executor() {
+        let fixture = fixture().await;
+        let pool = fixture.db.pool.clone();
+        let services = HostServices::single_threaded();
+        assert!(services.completion_is_inline(), "the bare composition");
+
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let guard = crate::entry::SettlementGuard {
+            fence,
+            ownership: mindcore_knowledge::store::StoreOwnership {
+                registration: None,
+                exclusion: fixture.store.acquire_writer_exclusion().await,
+            },
+        };
+        let (answer, completion) = crate::entry::fenced_job(
+            &services,
+            guard,
+            || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
+            None,
+        )
+        .await
+        .unwrap_or_else(|reject| panic!("the inline settlement: {reject:?}"));
+        assert!(answer.is_ok(), "the settlement stood");
+        assert!(
+            completion.is_ok(),
+            "the fence committed without an executor: {completion:?}"
+        );
+
+        // The committed fence returned the tenant's one connection.
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence after the job");
+        drop(fence);
+    }
+
+    /// A refused settlement on an inline composition rolls its fence back by queuing the rollback
+    /// on the connection: the completion returns without blocking the awaiting task, and the
+    /// tenant's one connection is acquirable again.
+    #[tokio::test]
+    async fn an_inline_composition_rolls_its_fence_back_without_blocking_the_caller() {
+        let fixture = fixture().await;
+        let pool = fixture.db.pool.clone();
+        let services = HostServices::single_threaded();
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let guard = crate::entry::SettlementGuard {
+            fence,
+            ownership: mindcore_knowledge::store::StoreOwnership {
+                registration: None,
+                exclusion: fixture.store.acquire_writer_exclusion().await,
+            },
+        };
+        let (answer, completion) = crate::entry::fenced_job(
+            &services,
+            guard,
+            || {
+                Err::<(), _>(mindcore_spi::knowledge::KnowledgeError::AlreadyExists(
+                    "the settlement was refused".to_owned(),
+                ))
+            },
+            None,
+        )
+        .await
+        .unwrap_or_else(|reject| panic!("the refused settlement: {reject:?}"));
+        assert!(answer.is_err(), "the settlement was refused");
+        assert!(
+            completion.is_ok(),
+            "the queued rollback is a completed fence: {completion:?}"
+        );
+
+        let fence = expect_ok(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                super::publish_fence(&pool),
+            )
+            .await
+            .expect("the inline rollback did not strand the connection"),
+            "the fence after the refused settlement",
+        );
+        drop(fence);
+    }
+
     /// A distinct 64-hex digest per request, so two requests are two payloads.
     fn digest(seed: u8) -> String {
         format!("{seed:02x}").repeat(32)

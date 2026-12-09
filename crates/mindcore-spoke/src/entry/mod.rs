@@ -75,12 +75,17 @@ impl SettlementGuard {
 
 /// Run `job` under the tenant's publication fence on the host's worker.
 ///
-/// The bundle — the fence, the tenant writer exclusion and the drain registration — travels into
-/// the job, which commits the fence when the work stands and rolls it back otherwise before letting
-/// the connection go. A submission the host never starts abandons the same bundle through
-/// `Completion::abandon`, so cancelling the waiting call cannot release the exclusion before the
-/// rollback or leave a mutating job unregistered. The answer carries the work's own result and the
-/// completion's, so the caller reports each in its own words.
+/// The settlement bundle — the fence and the tenant's ownership — travels into the job that uses
+/// it. The accepted worker commits the fence when the work stands and rolls it back otherwise
+/// before letting the connection go, and it owns the panic path too: cancelling the waiting call
+/// cannot release the fence or the exclusion under a running job. A submission the host never
+/// starts abandons the same bundle through `Completion::abandon`, so the rollback is handed to the
+/// host's executor instead of being driven by the submitting thread.
+///
+/// The job is always submitted to the host's worker seam, never run inside the awaiting task: an
+/// awaiting caller's runtime must stay free to drive the connection return its rollback queues.
+/// The answer carries the work's own result and the completion's, so the caller reports each in
+/// its own words.
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     guard: SettlementGuard,
