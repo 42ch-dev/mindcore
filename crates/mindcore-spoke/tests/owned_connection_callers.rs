@@ -430,6 +430,20 @@ async fn a_cancelled_begin_closes_the_connection_instead_of_parking_it() {
     let fence = TransactionGuard::begin(&mut blocker, "BEGIN IMMEDIATE")
         .await
         .expect("the competing write lock");
+    // The victim's wait is the test's to end, not SQLite's: a busy timeout longer than this case
+    // keeps the blocked `BEGIN` unanswered until the caller below is cancelled, so the suspension
+    // counter never has to win a race against an expiring wait.
+    {
+        let mut lease = harness
+            .connection
+            .acquire()
+            .await
+            .expect("the victim's connection");
+        sqlx::query("PRAGMA busy_timeout = 60000")
+            .execute(&mut *lease)
+            .await
+            .expect("a wait this case alone ends");
+    }
 
     let before = harness.connection.begin_suspensions();
     let service = Arc::new(mindcore_spoke::TransferService::new(
@@ -442,22 +456,32 @@ async fn a_cancelled_begin_closes_the_connection_instead_of_parking_it() {
             .await
     });
 
-    let mut waiting = false;
+    // The counter says the begin reached the worker; the held fence and the longer wait say it is
+    // still unanswered now.
     for _ in 0..200 {
         if harness.connection.begin_suspensions() > before {
-            waiting = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(
-        waiting,
-        "the operation's begin waits on the held write lock"
+        harness.connection.begin_suspensions() > before,
+        "the operation's begin reached the worker"
+    );
+    assert!(
+        !running.is_finished(),
+        "the begin is still waiting on the held write lock"
     );
 
     // Cancelled like a caller whose deadline expired: the begin's answer is never read.
     running.abort();
-    let _ = running.await;
+    let cancelled = running
+        .await
+        .expect_err("the cancelled caller never answers");
+    assert!(
+        cancelled.is_cancelled(),
+        "the caller was cancelled while its begin waited: {cancelled:?}"
+    );
     drop(fence);
     drop(blocker);
 
