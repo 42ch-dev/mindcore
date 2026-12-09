@@ -22,6 +22,10 @@ include = [
 default = []
 # The Connect integration tests opt in; the storage modules themselves stay neutral.
 serving = ["dep:spoke-connect", "spoke-connect/remote-adapter"]
+# A dependent crate's test pauses one guard `BEGIN` through `ConnectionHandle::hold_next_begin`,
+# so a cancelled caller can be proven to leave its begin in flight. Only a dev-dependency enables
+# it, so no production build carries the gate.
+test-begin-gate = []
 
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }

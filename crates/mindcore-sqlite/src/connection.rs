@@ -543,6 +543,21 @@ impl<'a> TransactionGuard<'a> {
         // Recorded before the statement is polled, so a cancellation or panic before its answer
         // closes the connection instead of guessing whether a transaction opened.
         terminal.begin_unproven = true;
+        #[cfg(any(test, feature = "test-begin-gate"))]
+        let begun = {
+            let hold = inner.armed_begin_hold();
+            let mut begin = std::pin::pin!(connection.begin_with(sqlx::AssertSqlSafe(mode)));
+            let first = first_begin_poll(begin.as_mut(), &inner.begin_suspensions).await;
+            if let Some(hold) = hold {
+                hold.reach();
+                hold.held().await;
+            }
+            match first {
+                Some(answer) => answer,
+                None => begin.await,
+            }
+        };
+        #[cfg(not(any(test, feature = "test-begin-gate")))]
         let begun = observe_first_suspension(
             connection.begin_with(sqlx::AssertSqlSafe(mode)),
             &inner.begin_suspensions,
@@ -675,6 +690,110 @@ async fn observe_first_suspension<F: Future>(future: F, suspensions: &AtomicUsiz
         poll
     })
     .await
+}
+
+/// Polls one `BEGIN` future once, counting a first suspension exactly as
+/// [`observe_first_suspension`] does, and reports an answer the first poll already had.
+#[cfg(any(test, feature = "test-begin-gate"))]
+async fn first_begin_poll<F: Future>(
+    mut begin: Pin<&mut F>,
+    suspensions: &AtomicUsize,
+) -> Option<F::Output> {
+    std::future::poll_fn(move |context: &mut Context<'_>| {
+        Poll::Ready(match begin.as_mut().poll(context) {
+            Poll::Pending => {
+                suspensions.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+            Poll::Ready(answer) => Some(answer),
+        })
+    })
+    .await
+}
+
+/// One held `BEGIN`, armed by [`ConnectionHandle::hold_next_begin`] and read under the state lock.
+#[cfg(any(test, feature = "test-begin-gate"))]
+#[derive(Debug, Default)]
+struct HeldBegin {
+    /// The begin future was polled; its answer is now withheld.
+    reached: bool,
+    /// The test released the hold.
+    released: bool,
+}
+
+/// Test seam: the handle's next `BEGIN`, paused after its first poll until released.
+///
+/// A regression that proves cancelling a caller mid-`BEGIN` quarantines the connection needs a
+/// pause it controls, not a timer it races; only a test build can arm this. The gate lives past the
+/// statement's first poll and before its answer, so a cancelled caller leaves the lease's begin
+/// unproven exactly as a real deadline would.
+#[cfg(any(test, feature = "test-begin-gate"))]
+#[doc(hidden)]
+pub struct BeginHold {
+    inner: Arc<ConnectionInner>,
+}
+
+#[cfg(any(test, feature = "test-begin-gate"))]
+impl BeginHold {
+    /// Waits until the held `BEGIN` was polled; its answer is withheld until [`Self::release`].
+    #[doc(hidden)]
+    pub async fn entered(&self) {
+        let mut registration = Registration {
+            inner: Arc::clone(&self.inner),
+            id: None,
+        };
+        std::future::poll_fn(|context: &mut Context<'_>| {
+            let mut state = registration.inner.lock();
+            let waiting = state.begin_hold.as_ref().is_some_and(|hold| !hold.reached);
+            if !waiting {
+                return Poll::Ready(());
+            }
+            ConnectionInner::register(&mut state, &mut registration.id, context.waker());
+            Poll::Pending
+        })
+        .await;
+    }
+
+    /// Releases the held `BEGIN`, so it can answer, and clears the arm so no later begin is held.
+    #[doc(hidden)]
+    pub fn release(&self) {
+        let wakers = {
+            let mut state = self.inner.lock();
+            state.begin_hold = None;
+            state.take_wakers()
+        };
+        wake(wakers);
+    }
+
+    /// Records the begin's first poll and wakes [`Self::entered`].
+    fn reach(&self) {
+        let wakers = {
+            let mut state = self.inner.lock();
+            if let Some(hold) = state.begin_hold.as_mut() {
+                hold.reached = true;
+            }
+            state.take_wakers()
+        };
+        wake(wakers);
+    }
+
+    /// Waits for [`Self::release`], then clears the arm so no later begin is held.
+    async fn held(&self) {
+        let mut registration = Registration {
+            inner: Arc::clone(&self.inner),
+            id: None,
+        };
+        std::future::poll_fn(|context: &mut Context<'_>| {
+            let mut state = registration.inner.lock();
+            let released = state.begin_hold.as_ref().is_none_or(|hold| hold.released);
+            if !released {
+                ConnectionInner::register(&mut state, &mut registration.id, context.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+        .await;
+    }
 }
 
 /// The typed answer for a `BEGIN` the database never opened.
@@ -903,6 +1022,8 @@ impl ConnectionHandle {
                 parked: Some(connection),
                 registrations: HashMap::new(),
                 next_registration: 0,
+                #[cfg(any(test, feature = "test-begin-gate"))]
+                begin_hold: None,
                 closed: false,
                 close_sent: false,
                 exited: false,
@@ -935,6 +1056,17 @@ impl ConnectionHandle {
     #[doc(hidden)]
     pub fn begin_suspensions(&self) -> usize {
         self.inner.begin_suspensions.load(Ordering::SeqCst)
+    }
+
+    /// Test seam: pauses this handle's next `BEGIN` after its first poll until the returned hold
+    /// is released. Only [`TransactionGuard::begin`] reads it; every other begin entry is untouched.
+    #[cfg(any(test, feature = "test-begin-gate"))]
+    #[doc(hidden)]
+    pub fn hold_next_begin(&self) -> BeginHold {
+        self.inner.lock().begin_hold = Some(HeldBegin::default());
+        BeginHold {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     /// How many drop-time busy-policy restores this handle's leases drove.
@@ -998,6 +1130,9 @@ struct State {
     registrations: HashMap<u64, Waker>,
     /// The next key handed to a pending future, so its re-polls replace one registration.
     next_registration: u64,
+    /// Test seam: the next `BEGIN` this handle was asked to hold after its first poll.
+    #[cfg(any(test, feature = "test-begin-gate"))]
+    begin_hold: Option<HeldBegin>,
     closed: bool,
     close_sent: bool,
     exited: bool,
@@ -1011,6 +1146,15 @@ impl State {
 }
 
 impl ConnectionInner {
+    /// Test seam: the hold armed for this handle's next `BEGIN`, if any.
+    #[cfg(any(test, feature = "test-begin-gate"))]
+    fn armed_begin_hold(self: &Arc<Self>) -> Option<BeginHold> {
+        self.lock().begin_hold.as_ref()?;
+        Some(BeginHold {
+            inner: Arc::clone(self),
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // The mutex protects queue state only, never SQLite data: a panic elsewhere must not
         // strand the connection, so a poisoned lock is recovered instead of propagated.

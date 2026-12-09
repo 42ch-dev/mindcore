@@ -1,3 +1,5 @@
+use sqlx::Connection as _;
+
 use super::fixture::*;
 use crate::served_review::*;
 

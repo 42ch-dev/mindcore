@@ -406,7 +406,7 @@ async fn a_refused_admission_returns_the_tenants_connection_instead_of_closing_i
         .expect("the returned connection serves");
 }
 
-/// A covered operation's own begin, cancelled while it waits for the write lock, leaves the lease
+/// A covered operation's own begin, cancelled while the seam holds it unanswered, leaves the lease
 /// unproven: the connection closes instead of being parked with a transaction nobody saw open.
 #[cfg(feature = "serving")]
 #[tokio::test]
@@ -430,8 +430,9 @@ async fn a_cancelled_begin_closes_the_connection_instead_of_parking_it() {
     let fence = TransactionGuard::begin(&mut blocker, "BEGIN IMMEDIATE")
         .await
         .expect("the competing write lock");
-
-    let before = harness.connection.begin_suspensions();
+    // The seam's own pause: the operation's `BEGIN` is polled and its answer withheld until this
+    // case releases it, so the caller below is cancelled while the begin is provably in flight.
+    let hold = harness.connection.hold_next_begin();
     let service = Arc::new(mindcore_spoke::TransferService::new(
         harness.connection.clone(),
         Arc::new(|_: &str| SpokeResult::Ok(principal())),
@@ -442,22 +443,22 @@ async fn a_cancelled_begin_closes_the_connection_instead_of_parking_it() {
             .await
     });
 
-    let mut waiting = false;
-    for _ in 0..200 {
-        if harness.connection.begin_suspensions() > before {
-            waiting = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    hold.entered().await;
     assert!(
-        waiting,
-        "the operation's begin waits on the held write lock"
+        !running.is_finished(),
+        "the held begin has not answered yet"
     );
 
     // Cancelled like a caller whose deadline expired: the begin's answer is never read.
     running.abort();
-    let _ = running.await;
+    let cancelled = running
+        .await
+        .expect_err("the cancelled caller never answers");
+    assert!(
+        cancelled.is_cancelled(),
+        "the caller was cancelled while its begin waited: {cancelled:?}"
+    );
+    hold.release();
     drop(fence);
     drop(blocker);
 

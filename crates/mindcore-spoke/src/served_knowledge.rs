@@ -16,7 +16,9 @@
 use async_trait::async_trait;
 use chrono::{Duration, SecondsFormat, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection as _, Sqlite, Transaction};
+#[cfg(test)]
+use sqlx::Connection as _;
+use sqlx::{Sqlite, Transaction};
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -39,7 +41,7 @@ use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::{
     admitted_collections_in, bound_caller, bound_tenant, candidate_versions_in,
     candidate_versions_in_container, disclosed_head_in, validate_admission_scope,
-    ScopedKnowledgePortInTx, ScopedPutGuard, TenantAuthorities, TenantDb,
+    ScopedKnowledgePortInTx, ScopedPutGuard, TenantAuthorities, TenantDb, TransactionGuard,
 };
 use spoke_operations::{
     filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, KnowledgeHydrationPort,
@@ -388,18 +390,20 @@ impl MindKnowledgePort {
             Ok(lease) => lease,
             Err(_) => return storage_unavailable(),
         };
-        let mut tx = match lease.begin().await {
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
-        if let SpokeResult::Reject(reject) =
-            authorize_knowledge(&mut tx, &admitted.principal, &space, capabilities).await
-        {
-            return SpokeResult::Reject(reject);
-        }
-        match tx.commit().await {
-            Ok(()) => SpokeResult::Ok(()),
-            Err(_) => storage_unavailable(),
+        let granted = authorize_knowledge(&mut tx, &admitted.principal, &space, capabilities).await;
+        match granted {
+            SpokeResult::Ok(()) => match tx.commit().await {
+                Ok(()) => SpokeResult::Ok(()),
+                Err(_) => storage_unavailable(),
+            },
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                SpokeResult::Reject(reject)
+            }
         }
     }
 
@@ -933,7 +937,9 @@ impl SqliteReadAdmission {
             .acquire()
             .await
             .map_err(|_| read_unavailable())?;
-        let mut tx = lease.begin().await.map_err(|_| read_unavailable())?;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| read_unavailable())?;
         if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
@@ -1000,7 +1006,9 @@ impl SqliteReadAdmission {
             .acquire()
             .await
             .map_err(|_| read_unavailable())?;
-        let mut tx = lease.begin().await.map_err(|_| read_unavailable())?;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| read_unavailable())?;
         if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
@@ -1065,7 +1073,9 @@ impl SqliteReadAdmission {
             .acquire()
             .await
             .map_err(|_| read_unavailable())?;
-        let mut tx = lease.begin().await.map_err(|_| read_unavailable())?;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| read_unavailable())?;
         if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
@@ -2073,173 +2083,186 @@ impl ServedLayeredRead {
             .acquire()
             .await
             .map_err(|_| read_unavailable())?;
-        let mut tx = lease.begin().await.map_err(|_| read_unavailable())?;
-        let candidates = self
-            .admission
-            .candidates_under_in(&mut tx, &scope, path, None, None)
-            .await?;
-        let pairs: Vec<(String, u64)> = candidates
-            .iter()
-            .map(|candidate| (candidate.document.entry_id.clone(), candidate.version))
-            .collect();
-        self.require_ready_projection_in(&mut tx, collection, &pairs)
-            .await?;
-        let total = pairs.len();
-        let remaining = match after {
-            Some(after) => self
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| read_unavailable())?;
+        let built = async {
+            let candidates = self
                 .admission
-                .candidates_under_in(
-                    &mut tx,
-                    &scope,
-                    path,
-                    Some((&after.canonical_path, &after.entry_id)),
-                    None,
-                )
-                .await?
-                .len(),
-            None => total,
-        };
-        let kind = if pairs.is_empty() {
-            None
-        } else {
-            let pins = pinned_json(&pairs)?;
-            let kinds = sqlx::query(CONTAINER_KINDS)
-                .bind(collection)
-                .bind(&pins)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|_| read_unavailable())?;
-            match kinds.as_slice() {
-                [row] => Some(row.get::<String, _>("kind")),
-                _ => None,
-            }
-        };
-        let card = ContainerCard {
-            node_kind: NodeKind::Collection,
-            canonical_path: path.to_owned(),
-            parent: path.rsplit_once('/').map(|(parent, _)| parent.to_owned()),
-            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-            depth: path.split('/').count(),
-            summary: format!("{path}: {total} document(s)"),
-            kind,
-            children: total as u64,
-        };
-        let envelope = |page: &[ContainerChild], take: usize| ContainerView {
-            card: card.clone(),
-            children: Vec::new(),
-            truncated: take < remaining,
-            omitted: remaining - take,
-            continuation: (take < remaining && take > 0).then(|| {
-                let last = &page[take - 1];
-                ContainerCursor {
-                    canonical_path: last.canonical_path.clone(),
-                    entry_id: last.entry_id.clone(),
-                }
-            }),
-        };
-        if remaining == 0 {
-            let empty = ContainerView {
-                card,
-                children: Vec::new(),
-                truncated: false,
-                omitted: 0,
-                continuation: None,
-            };
-            if encoded_len(&empty)? > budget {
-                return Err(budget_too_small());
-            }
-            tx.commit().await.map_err(|_| read_unavailable())?;
-            return Ok(empty);
-        }
-
-        let mut page: Vec<ContainerChild> = Vec::new();
-        let mut cursor = after
-            .map(|after| (after.canonical_path.clone(), after.entry_id.clone()))
-            .unwrap_or_default();
-        let mut previous: Option<(String, String)> = None;
-        let mut decided: Option<usize> = None;
-        while decided.is_none() {
-            if previous.as_ref() == Some(&cursor) {
-                return Err(KnowledgeError::ProviderFailed(
-                    "the container page did not advance its cursor".into(),
-                ));
-            }
-            let window = self
-                .admission
-                .candidates_under_in(
-                    &mut tx,
-                    &scope,
-                    path,
-                    Some((&cursor.0, &cursor.1)),
-                    Some(CONTAINER_WINDOW as i64),
-                )
+                .candidates_under_in(&mut tx, &scope, path, None, None)
                 .await?;
-            if window.is_empty() {
-                break;
-            }
-            let window: Vec<(String, u64)> = window
+            let pairs: Vec<(String, u64)> = candidates
                 .iter()
                 .map(|candidate| (candidate.document.entry_id.clone(), candidate.version))
                 .collect();
-            let pins = pinned_json(&window)?;
-            let rows = sqlx::query(CONTAINER_PAGE)
-                .bind(collection)
-                .bind(&pins)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|_| read_unavailable())?;
-            if rows.is_empty() {
-                // The candidate window named pins the projection no longer holds: the page would
-                // mix two snapshots, so it refuses as stale.
-                return Err(KnowledgeError::ViewStale);
+            self.require_ready_projection_in(&mut tx, collection, &pairs)
+                .await?;
+            let total = pairs.len();
+            let remaining = match after {
+                Some(after) => self
+                    .admission
+                    .candidates_under_in(
+                        &mut tx,
+                        &scope,
+                        path,
+                        Some((&after.canonical_path, &after.entry_id)),
+                        None,
+                    )
+                    .await?
+                    .len(),
+                None => total,
+            };
+            let kind = if pairs.is_empty() {
+                None
+            } else {
+                let pins = pinned_json(&pairs)?;
+                let kinds = sqlx::query(CONTAINER_KINDS)
+                    .bind(collection)
+                    .bind(&pins)
+                    .fetch_all(&mut **tx)
+                    .await
+                    .map_err(|_| read_unavailable())?;
+                match kinds.as_slice() {
+                    [row] => Some(row.get::<String, _>("kind")),
+                    _ => None,
+                }
+            };
+            let card = ContainerCard {
+                node_kind: NodeKind::Collection,
+                canonical_path: path.to_owned(),
+                parent: path.rsplit_once('/').map(|(parent, _)| parent.to_owned()),
+                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+                depth: path.split('/').count(),
+                summary: format!("{path}: {total} document(s)"),
+                kind,
+                children: total as u64,
+            };
+            let envelope = |page: &[ContainerChild], take: usize| ContainerView {
+                card: card.clone(),
+                children: Vec::new(),
+                truncated: take < remaining,
+                omitted: remaining - take,
+                continuation: (take < remaining && take > 0).then(|| {
+                    let last = &page[take - 1];
+                    ContainerCursor {
+                        canonical_path: last.canonical_path.clone(),
+                        entry_id: last.entry_id.clone(),
+                    }
+                }),
+            };
+            if remaining == 0 {
+                let empty = ContainerView {
+                    card,
+                    children: Vec::new(),
+                    truncated: false,
+                    omitted: 0,
+                    continuation: None,
+                };
+                if encoded_len(&empty)? > budget {
+                    return Err(budget_too_small());
+                }
+                return Ok(empty);
             }
-            let window_len = rows.len();
-            for row in &rows {
-                page.push(ContainerChild {
-                    node_kind: NodeKind::Document,
-                    entry_id: row.get("entry_id"),
-                    canonical_path: row.get("path"),
-                    kind: row.get("kind"),
-                    version: row.get::<i64, _>("version").max(0) as u64,
-                });
-            }
-            decided = page_step(
-                page.len(),
-                remaining,
-                window_len,
-                budget,
-                |take| envelope(&page, take),
-                |index| encoded_len(&page[index]),
-            )?;
-            if decided.is_some() {
-                break;
-            }
-            let last = page.last().expect("a fetched window");
-            previous = Some(cursor);
-            cursor = (last.canonical_path.clone(), last.entry_id.clone());
-        }
-        let take = match decided {
-            Some(take) => take,
-            None => {
-                if page.is_empty() {
+
+            let mut page: Vec<ContainerChild> = Vec::new();
+            let mut cursor = after
+                .map(|after| (after.canonical_path.clone(), after.entry_id.clone()))
+                .unwrap_or_default();
+            let mut previous: Option<(String, String)> = None;
+            let mut decided: Option<usize> = None;
+            while decided.is_none() {
+                if previous.as_ref() == Some(&cursor) {
+                    return Err(KnowledgeError::ProviderFailed(
+                        "the container page did not advance its cursor".into(),
+                    ));
+                }
+                let window = self
+                    .admission
+                    .candidates_under_in(
+                        &mut tx,
+                        &scope,
+                        path,
+                        Some((&cursor.0, &cursor.1)),
+                        Some(CONTAINER_WINDOW as i64),
+                    )
+                    .await?;
+                if window.is_empty() {
+                    break;
+                }
+                let window: Vec<(String, u64)> = window
+                    .iter()
+                    .map(|candidate| (candidate.document.entry_id.clone(), candidate.version))
+                    .collect();
+                let pins = pinned_json(&window)?;
+                let rows = sqlx::query(CONTAINER_PAGE)
+                    .bind(collection)
+                    .bind(&pins)
+                    .fetch_all(&mut **tx)
+                    .await
+                    .map_err(|_| read_unavailable())?;
+                if rows.is_empty() {
+                    // The candidate window named pins the projection no longer holds: the page would
+                    // mix two snapshots, so it refuses as stale.
                     return Err(KnowledgeError::ViewStale);
                 }
-                fit_prefix(
+                let window_len = rows.len();
+                for row in &rows {
+                    page.push(ContainerChild {
+                        node_kind: NodeKind::Document,
+                        entry_id: row.get("entry_id"),
+                        canonical_path: row.get("path"),
+                        kind: row.get("kind"),
+                        version: row.get::<i64, _>("version").max(0) as u64,
+                    });
+                }
+                decided = page_step(
                     page.len(),
+                    remaining,
+                    window_len,
                     budget,
                     |take| envelope(&page, take),
                     |index| encoded_len(&page[index]),
-                )?
+                )?;
+                if decided.is_some() {
+                    break;
+                }
+                let last = page.last().expect("a fetched window");
+                previous = Some(cursor);
+                cursor = (last.canonical_path.clone(), last.entry_id.clone());
             }
-        };
-        if take == 0 {
-            return Err(budget_too_small());
+            let take = match decided {
+                Some(take) => take,
+                None => {
+                    if page.is_empty() {
+                        return Err(KnowledgeError::ViewStale);
+                    }
+                    fit_prefix(
+                        page.len(),
+                        budget,
+                        |take| envelope(&page, take),
+                        |index| encoded_len(&page[index]),
+                    )?
+                }
+            };
+            if take == 0 {
+                return Err(budget_too_small());
+            }
+            Ok::<_, KnowledgeError>(ContainerView {
+                children: page[..take].to_vec(),
+                ..envelope(&page, take)
+            })
         }
-        tx.commit().await.map_err(|_| read_unavailable())?;
-        Ok(ContainerView {
-            children: page[..take].to_vec(),
-            ..envelope(&page, take)
-        })
+        .await;
+        match built {
+            Ok(view) => {
+                tx.commit().await.map_err(|_| read_unavailable())?;
+                Ok(view)
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
     }
 
     /// Document L1: the section outline of one admitted, pinned version, in position order. Every
@@ -2279,33 +2302,48 @@ impl ServedLayeredRead {
             .acquire()
             .await
             .map_err(|_| read_unavailable())?;
-        let mut tx = lease.begin().await.map_err(|_| read_unavailable())?;
-        let projected: Option<i64> = sqlx::query_scalar(
-            "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
-        )
-        .bind(collection)
-        .bind(entry_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| read_unavailable())?;
-        // Test-only: a unit test reprojects the document here, between the version decision and
-        // the section read.
-        #[cfg(test)]
-        if let Some((arrived, release)) = outline_probe() {
-            let _ = arrived.send(());
-            release.notified().await;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| read_unavailable())?;
+        let read = async {
+            let projected: Option<i64> = sqlx::query_scalar(
+                "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
+            )
+            .bind(collection)
+            .bind(entry_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| read_unavailable())?;
+            // Test-only: a unit test reprojects the document here, between the version decision and
+            // the section read.
+            #[cfg(test)]
+            if let Some((arrived, release)) = outline_probe() {
+                let _ = arrived.send(());
+                release.notified().await;
+            }
+            let rows = if projected == Some(version as i64) {
+                sqlx::query(OUTLINE_SECTIONS)
+                    .bind(collection)
+                    .bind(entry_id)
+                    .fetch_all(&mut **tx)
+                    .await
+                    .map_err(|_| read_unavailable())?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, KnowledgeError>(rows)
         }
-        let rows = if projected == Some(version as i64) {
-            sqlx::query(OUTLINE_SECTIONS)
-                .bind(collection)
-                .bind(entry_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|_| read_unavailable())?
-        } else {
-            Vec::new()
+        .await;
+        let rows = match read {
+            Ok(rows) => {
+                tx.commit().await.map_err(|_| read_unavailable())?;
+                rows
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
         };
-        tx.commit().await.map_err(|_| read_unavailable())?;
         let (sections, document): (Vec<PinnedSection>, Option<OutlineDocument>) = if rows.is_empty()
         {
             // The projection does not hold the pinned version (an older pin, or a reprojection
