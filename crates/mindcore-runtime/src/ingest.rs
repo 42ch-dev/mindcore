@@ -14,6 +14,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sqlx::Connection as _;
 use tokio::task::JoinSet;
 
 use mindcore_base::boundary::CallerId;
@@ -32,7 +33,7 @@ use mindcore_sqlite::ingest::{
     self, ChunkCheckpoint, IngestRun, ProposalRow, RunKey, StartOutcome, STATE_COMMITTED,
     STATE_COMPLETED, STATE_DECLARED, STATE_FAILED, STATE_PARTIAL, STATE_PENDING, STATE_REJECTED,
 };
-use mindcore_sqlite::{SqliteMemoryRepository, TenantDb};
+use mindcore_sqlite::{ConnectionHandle, SqliteMemoryRepository, TenantDb};
 use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::{KnowledgeEntry, MemoryCandidate, Scope};
@@ -488,7 +489,7 @@ impl Mind {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let outcome = ingest::start(
-            &authority.pool,
+            &authority.connection,
             &scope.scope_id,
             &requester,
             &request.run_id,
@@ -523,7 +524,7 @@ impl Mind {
         if let SpokeResult::Reject(reject) = validate_run_id(run_id) {
             return SpokeResult::Reject(reject);
         }
-        match ingest::status(&authority.pool, &scope.scope_id, &requester, run_id).await {
+        match ingest::status(&authority.connection, &scope.scope_id, &requester, run_id).await {
             SpokeResult::Ok(Some(run)) => status_of(run),
             SpokeResult::Ok(None) => run_not_found(run_id),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -547,7 +548,9 @@ impl Mind {
         if let SpokeResult::Reject(reject) = validate_run_id(run_id) {
             return SpokeResult::Reject(reject);
         }
-        let run = match ingest::status(&authority.pool, &scope.scope_id, &requester, run_id).await {
+        let run = match ingest::status(&authority.connection, &scope.scope_id, &requester, run_id)
+            .await
+        {
             SpokeResult::Ok(Some(run)) => run,
             SpokeResult::Ok(None) => return run_not_found(run_id),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -678,11 +681,11 @@ enum Role {
 
 /// The in-process execution guard: one run of one authority, Mind and requester executes at a time.
 ///
-/// A tenant's pool is one connection and the daemon holds a single-instance lock, so one process is
-/// the supported writer per authority. The key is the journal's own [`RunKey`], so two requesters
-/// with the same run id never block each other. A crashed process leaves no guard behind, and the
-/// next call resumes through the durable checkpoints. Cross-process executor leases are Durable
-/// Jobs scope.
+/// A tenant's authority owns one connection and the daemon holds a single-instance lock, so one
+/// process is the supported writer per authority. The key is the journal's own [`RunKey`], so
+/// two requesters with the same run id never block each other. A crashed process leaves no guard
+/// behind, and the next call resumes through the durable checkpoints. Cross-process executor
+/// leases are Durable Jobs scope.
 static IN_FLIGHT: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(|| Mutex::new(BTreeSet::new()));
 
 struct IngestGuard(Option<String>);
@@ -748,7 +751,7 @@ impl Mind {
             requester,
             run_id: run.run_id.as_str(),
         };
-        let proposals = match ingest::proposals(&authority.pool, key).await {
+        let proposals = match ingest::proposals(&authority.connection, key).await {
             SpokeResult::Ok(proposals) => proposals,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -780,8 +783,13 @@ impl Mind {
             {
                 return SpokeResult::Reject(reject);
             }
-            return match ingest::status(&authority.pool, space_id, requester, run.run_id.as_str())
-                .await
+            return match ingest::status(
+                &authority.connection,
+                space_id,
+                requester,
+                run.run_id.as_str(),
+            )
+            .await
             {
                 SpokeResult::Ok(Some(run)) => status_of(run),
                 _ => internal("the executed ingest run is no longer journaled"),
@@ -819,7 +827,14 @@ impl Mind {
         {
             return SpokeResult::Reject(reject);
         }
-        match ingest::status(&authority.pool, space_id, requester, run.run_id.as_str()).await {
+        match ingest::status(
+            &authority.connection,
+            space_id,
+            requester,
+            run.run_id.as_str(),
+        )
+        .await
+        {
             SpokeResult::Ok(Some(run)) => status_of(run),
             _ => internal("the executed ingest run is no longer journaled"),
         }
@@ -844,7 +859,7 @@ impl Mind {
             requester,
             run_id,
         };
-        let pool = &authority.pool;
+        let connection = &authority.connection;
         let concurrency = match NonZeroUsize::new(manifest.concurrency) {
             Some(concurrency) => concurrency,
             None => return invalid("the run's concurrency bound is not positive"),
@@ -865,18 +880,18 @@ impl Mind {
             }
             documents.insert(source.document_id.as_str(), Arc::new(pinned.bytes));
         }
-        if let SpokeResult::Reject(reject) = ingest::begin(pool, key).await {
+        if let SpokeResult::Reject(reject) = ingest::begin(connection, key).await {
             return SpokeResult::Reject(reject);
         }
         // Chunk selection needs the journaled proposal outcomes: a pending or failed chunk is
         // finished only when none of its proposals is retryable.
-        let proposals = match ingest::proposals(pool, key).await {
+        let proposals = match ingest::proposals(connection, key).await {
             SpokeResult::Ok(proposals) => proposals,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
 
         // Extract: every unfinished chunk without a durable extractor checkpoint.
-        let checkpoints = match ingest::checkpoints(pool, key).await {
+        let checkpoints = match ingest::checkpoints(connection, key).await {
             SpokeResult::Ok(checkpoints) => checkpoints,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -934,7 +949,7 @@ impl Mind {
                         },
                         SpokeResult::Reject(reject) => {
                             if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                                pool,
+                                connection,
                                 key,
                                 &chunk.chunk_id,
                                 STATE_FAILED,
@@ -952,7 +967,7 @@ impl Mind {
                     // A provider error is transient, so the chunk is left un-failed: the journal
                     // keeps the reason, and a resume re-runs the extractor for it.
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                        pool,
+                        connection,
                         key,
                         &chunk.chunk_id,
                         STATE_DECLARED,
@@ -969,20 +984,25 @@ impl Mind {
                 Ok(output_json) => output_json,
                 Err(_) => return internal("the extractor reply is not representable"),
             };
-            if let SpokeResult::Reject(reject) =
-                ingest::checkpoint_extractor(pool, key, &chunk.chunk_id, &output_json, &digest)
-                    .await
+            if let SpokeResult::Reject(reject) = ingest::checkpoint_extractor(
+                connection,
+                key,
+                &chunk.chunk_id,
+                &output_json,
+                &digest,
+            )
+            .await
             {
                 return SpokeResult::Reject(reject);
             }
         }
 
         // Review: every unfinished chunk whose extractor checkpoint is durable.
-        let run = match reload_run(pool, key).await {
+        let run = match reload_run(connection, key).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let checkpoints = match ingest::checkpoints(pool, key).await {
+        let checkpoints = match ingest::checkpoints(connection, key).await {
             SpokeResult::Ok(checkpoints) => checkpoints,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1018,7 +1038,7 @@ impl Mind {
                 SpokeResult::Ok(claims) => claims,
                 SpokeResult::Reject(reject) => {
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                        pool,
+                        connection,
                         key,
                         &chunk.chunk_id,
                         STATE_FAILED,
@@ -1035,7 +1055,7 @@ impl Mind {
                 // Nothing to review: the reviewer would have to answer zero decisions, so the
                 // chunk is settled on its own evidence.
                 if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                    pool,
+                    connection,
                     key,
                     &chunk.chunk_id,
                     STATE_REJECTED,
@@ -1080,7 +1100,7 @@ impl Mind {
                         // The extractor checkpoint is durable, so every claim it carries stays
                         // accounted for: an invalid review is a reported failure, not an omission.
                         if let SpokeResult::Reject(reject) = record_unreviewed(
-                            pool,
+                            connection,
                             key,
                             chunk,
                             claims,
@@ -1093,7 +1113,7 @@ impl Mind {
                             return SpokeResult::Reject(reject);
                         }
                         if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                            pool,
+                            connection,
                             key,
                             &chunk.chunk_id,
                             STATE_FAILED,
@@ -1108,14 +1128,21 @@ impl Mind {
                 },
                 Err(error) => {
                     let detail = format!("the reviewer failed: {error}");
-                    if let SpokeResult::Reject(reject) =
-                        record_unreviewed(pool, key, chunk, claims, extractor_digest, &detail, true)
-                            .await
+                    if let SpokeResult::Reject(reject) = record_unreviewed(
+                        connection,
+                        key,
+                        chunk,
+                        claims,
+                        extractor_digest,
+                        &detail,
+                        true,
+                    )
+                    .await
                     {
                         return SpokeResult::Reject(reject);
                     }
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                        pool,
+                        connection,
                         key,
                         &chunk.chunk_id,
                         STATE_FAILED,
@@ -1133,7 +1160,8 @@ impl Mind {
                 Err(_) => return internal("the reviewer reply is not representable"),
             };
             if let SpokeResult::Reject(reject) =
-                ingest::checkpoint_reviewer(pool, key, &chunk.chunk_id, &output_json, &digest).await
+                ingest::checkpoint_reviewer(connection, key, &chunk.chunk_id, &output_json, &digest)
+                    .await
             {
                 return SpokeResult::Reject(reject);
             }
@@ -1164,12 +1192,12 @@ impl Mind {
             requester,
             run_id,
         };
-        let pool = &authority.pool;
-        let run = match reload_run(pool, key).await {
+        let connection = &authority.connection;
+        let run = match reload_run(connection, key).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let checkpoints = match ingest::checkpoints(pool, key).await {
+        let checkpoints = match ingest::checkpoints(connection, key).await {
             SpokeResult::Ok(checkpoints) => checkpoints,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1177,7 +1205,7 @@ impl Mind {
             .iter()
             .map(|checkpoint| (checkpoint.chunk_id.as_str(), checkpoint))
             .collect();
-        let proposals = match ingest::proposals(pool, key).await {
+        let proposals = match ingest::proposals(connection, key).await {
             SpokeResult::Ok(proposals) => proposals,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1207,7 +1235,7 @@ impl Mind {
                 SpokeResult::Ok(claims) => claims,
                 SpokeResult::Reject(reject) => {
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                        pool,
+                        connection,
                         key,
                         &chunk.chunk_id,
                         STATE_FAILED,
@@ -1224,7 +1252,7 @@ impl Mind {
                 SpokeResult::Ok(reviewed) => reviewed,
                 SpokeResult::Reject(reject) => {
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                        pool,
+                        connection,
                         key,
                         &chunk.chunk_id,
                         STATE_FAILED,
@@ -1320,7 +1348,8 @@ impl Mind {
                 if row.decision.is_none() {
                     row.decision = prior.and_then(|existing| existing.decision.clone());
                 }
-                if let SpokeResult::Reject(reject) = ingest::record_proposal(pool, key, &row).await
+                if let SpokeResult::Reject(reject) =
+                    ingest::record_proposal(connection, key, &row).await
                 {
                     return SpokeResult::Reject(reject);
                 }
@@ -1337,7 +1366,8 @@ impl Mind {
                 None
             };
             if let SpokeResult::Reject(reject) =
-                ingest::set_chunk_state(pool, key, &chunk.chunk_id, state, reason.as_deref()).await
+                ingest::set_chunk_state(connection, key, &chunk.chunk_id, state, reason.as_deref())
+                    .await
             {
                 return SpokeResult::Reject(reject);
             }
@@ -1355,12 +1385,12 @@ impl Mind {
         key: RunKey<'_>,
         manifest: &IngestManifest,
     ) -> SpokeResult<()> {
-        let pool = &authority.pool;
-        let run = match reload_run(pool, key).await {
+        let connection = &authority.connection;
+        let run = match reload_run(connection, key).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let proposals = match ingest::proposals(pool, key).await {
+        let proposals = match ingest::proposals(connection, key).await {
             SpokeResult::Ok(proposals) => proposals,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1378,7 +1408,7 @@ impl Mind {
             Ok(report) => report,
             Err(_) => return internal("the ingest report is not representable"),
         };
-        ingest::finish(pool, key, state, &report_value).await
+        ingest::finish(connection, key, state, &report_value).await
     }
 
     /// Settle one accepted or revised claim: capture it under the run's stable batch identity,
@@ -1472,7 +1502,20 @@ impl Mind {
         };
         // The capture runs on its own immediate-write transaction; the batch's receipt, not this
         // journal, is what a later proposal resolves its staging from.
-        let mut transaction = match authority.pool.begin_with("BEGIN IMMEDIATE").await {
+        // Pending the approved Q02 transaction seam: this entry is still SQLx's own transaction.
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Pending,
+                    Some(format!("the capture transaction could not begin: {error}")),
+                    true,
+                    None,
+                    Vec::new(),
+                ))
+            }
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return SpokeResult::Ok(row(
@@ -1517,6 +1560,9 @@ impl Mind {
                 Vec::new(),
             ));
         }
+        // Everything after this point decides from the receipt and the journal, and each of those
+        // reads takes the one connection again.
+        drop(lease);
         let candidate_id = match receipt.committed.first() {
             Some(CommittedItem {
                 identity: CommittedIdentity::Candidate { candidate_id },
@@ -1582,7 +1628,7 @@ impl Mind {
                     // `NotFound`; only a row that is gone reports the proposal as failed.
                     SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::NotFound => {
                         let recorded = match candidate_recorded(
-                            &authority.pool,
+                            &authority.connection,
                             space_id,
                             &candidate_id,
                         )
@@ -1760,7 +1806,7 @@ impl Mind {
         staged.capture_receipt_id = Some(capture_key.clone());
         staged.decision = Some(decision_value.clone());
         if let SpokeResult::Reject(reject) = ingest::record_proposal(
-            &authority.pool,
+            &authority.connection,
             RunKey {
                 space_id,
                 requester,
@@ -1844,7 +1890,14 @@ impl Mind {
         requester: &str,
         review_key: &str,
     ) -> SpokeResult<Option<RecordedReview>> {
-        let mut transaction = match authority.pool.begin().await {
+        // Pending the approved Q02 transaction seam: this entry is still SQLx's own transaction.
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!("the review receipt read could not begin: {error}"))
+            }
+        };
+        let mut transaction = match lease.begin_with("BEGIN").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return internal(format!("the review receipt read could not begin: {error}"))
@@ -1892,7 +1945,12 @@ impl Mind {
         space_id: &str,
         candidate_id: &str,
     ) -> SpokeResult<MemoryCandidate> {
-        let mut transaction = match authority.pool.begin().await {
+        // Pending the approved Q02 transaction seam: this entry is still SQLx's own transaction.
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => return internal(format!("the candidate read could not begin: {error}")),
+        };
+        let mut transaction = match lease.begin_with("BEGIN").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("the candidate read could not begin: {error}")),
         };
@@ -1931,7 +1989,12 @@ impl Mind {
         space_id: &str,
         subject_id: &str,
     ) -> SpokeResult<()> {
-        let mut transaction = match authority.pool.begin_with("BEGIN IMMEDIATE").await {
+        // Pending the approved Q02 transaction seam: this entry is still SQLx's own transaction.
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => return internal(format!("the subject write could not begin: {error}")),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("the subject write could not begin: {error}")),
         };
@@ -2170,8 +2233,8 @@ fn unavailable<T>(message: impl Into<String>) -> SpokeResult<T> {
 }
 
 /// One run row as this pass left it.
-async fn reload_run(pool: &sqlx::SqlitePool, key: RunKey<'_>) -> SpokeResult<IngestRun> {
-    match ingest::status(pool, key.space_id, key.requester, key.run_id).await {
+async fn reload_run(connection: &ConnectionHandle, key: RunKey<'_>) -> SpokeResult<IngestRun> {
+    match ingest::status(connection, key.space_id, key.requester, key.run_id).await {
         SpokeResult::Ok(Some(run)) => SpokeResult::Ok(run),
         SpokeResult::Ok(None) => internal("the journaled ingest run is no longer readable"),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -2350,16 +2413,20 @@ fn retryable_read(reject: &SpokeReject) -> bool {
 /// Whether the candidate row still exists. Only classification depends on it: the review receipt
 /// stays the write authority, and a row that is gone is the reclaimed candidate a resume reports.
 async fn candidate_recorded(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     space_id: &str,
     candidate_id: &str,
 ) -> SpokeResult<bool> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return internal("the candidate row could not be read"),
+    };
     let recorded: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "SELECT 1 FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
     )
     .bind(space_id)
     .bind(candidate_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     match recorded {
         Ok(recorded) => SpokeResult::Ok(recorded.is_some()),
@@ -2371,7 +2438,7 @@ async fn candidate_recorded(
 /// so the report accounts for every claim the extractor checkpointed. A provider error is
 /// transient and stays retryable; a refusal of the reply itself is deterministic and terminal.
 async fn record_unreviewed(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     key: RunKey<'_>,
     chunk: &IngestChunk,
     claims: &[ValidatedClaim],
@@ -2417,7 +2484,7 @@ async fn record_unreviewed(
             record_ids: Vec::new(),
             decision: None,
         };
-        if let SpokeResult::Reject(reject) = ingest::record_proposal(pool, key, &row).await {
+        if let SpokeResult::Reject(reject) = ingest::record_proposal(connection, key, &row).await {
             return SpokeResult::Reject(reject);
         }
     }
@@ -3623,7 +3690,7 @@ mod legacy_replay_tests {
             SpokeResult::Reject(reject) => panic!("the tenant did not open: {reject:?}"),
         };
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
-        match mindcore_spoke::entry::activation::activate(&authority.pool).await {
+        match mindcore_spoke::entry::activation::activate(&authority.connection).await {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the tenant did not activate: {reject:?}"),
         }

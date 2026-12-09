@@ -13,6 +13,7 @@ use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
 use serde_json::json;
+use sqlx::Connection as _;
 use sqlx::{Sqlite, Transaction};
 use tokio::sync::Mutex;
 
@@ -100,7 +101,12 @@ impl AdoptionPort for AdoptionService {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
+        // Pending the approved Q02 transaction seam: this entry is still SQLx's own transaction.
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => return SpokeResult::Reject(adoption_fault("begin", error)),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return SpokeResult::Reject(adoption_fault("begin", error)),
         };
@@ -743,7 +749,7 @@ mod tests {
         .bind(space)
         .bind(principal_id)
         .bind(json!(capabilities).to_string())
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed grant");
     }
@@ -759,7 +765,7 @@ mod tests {
              VALUES (?, NULL, 'host_1', 1, 'active', 1, '2026-11-27T00:00:00.000Z')",
         )
         .bind(space)
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed space");
     }
@@ -771,7 +777,7 @@ mod tests {
              ORDER BY entry_id",
         )
         .bind(collection)
-        .fetch_all(&store.pool())
+        .fetch_all(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("read the collection")
     }
@@ -816,9 +822,9 @@ mod tests {
     /// A test reaches it directly because the served face's earlier refusals can intercept a call
     /// before this read runs, which would leave the read itself unpinned.
     async fn destination_read(store: &MindStore, admitted: &Scope, entry_id: &str) -> SpokeReject {
-        let mut transaction = store
-            .pool()
-            .begin()
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut transaction = lease
+            .begin_with("BEGIN")
             .await
             .expect("begin the destination read");
         let gate = Mutex::new(&mut transaction);
@@ -1125,7 +1131,11 @@ mod tests {
     async fn the_grant_check_precedes_the_registry_lookup_whose_row_names_the_source() {
         let (dir, store, _service) = service().await;
         let resolved = ok(
-            mindcore_sqlite::minds::registered_collection(&store.pool(), DESTINATION_MIND).await,
+            mindcore_sqlite::minds::registered_collection(
+                &mut *store.connection().acquire().await.expect("conn"),
+                DESTINATION_MIND,
+            )
+            .await,
             "read the registry row the wrong order would reach",
         );
         assert_eq!(
@@ -1199,12 +1209,15 @@ mod tests {
     async fn the_grant_check_precedes_the_registry_query_itself() {
         let (_dir, store, service) = service().await;
         sqlx::query("ALTER TABLE minds RENAME TO minds_withheld")
-            .execute(&store.pool())
+            .execute(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("withhold the registry table");
 
-        let withheld =
-            mindcore_sqlite::minds::registered_collection(&store.pool(), DESTINATION_MIND).await;
+        let withheld = mindcore_sqlite::minds::registered_collection(
+            &mut *store.connection().acquire().await.expect("conn"),
+            DESTINATION_MIND,
+        )
+        .await;
         assert!(
             matches!(withheld, SpokeResult::Reject(_)),
             "the fixture must break the registry query itself: {withheld:?}"
@@ -1270,7 +1283,7 @@ mod tests {
              VALUES ('shared', 'ke_broken', 1, '{ not an entry', \
                      '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
         )
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed an undecodable stored payload");
         let before = collection_rows(&store, DESTINATION_COLLECTION).await;
@@ -1347,14 +1360,13 @@ mod tests {
     #[tokio::test]
     async fn an_initial_retirement_fault_is_internal_error() {
         let (_dir, store, service) = service().await;
-        let seed = store.pool();
         sqlx::query(
             "INSERT INTO knowledge_entries \
              (collection, entry_id, revision, payload, created_at, updated_at) \
              VALUES ('shared', 'ke_broken', 1, '{ not an entry', \
                      '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
         )
-        .execute(&seed)
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed an undecodable stored payload");
 
@@ -1388,21 +1400,20 @@ mod tests {
     #[tokio::test]
     async fn a_mid_chain_retirement_fault_is_internal_error() {
         let (_dir, store, service) = service().await;
-        let seed = store.pool();
         sqlx::query(
             "INSERT INTO knowledge_entries \
              (collection, entry_id, revision, payload, created_at, updated_at) \
              VALUES ('shared', 'ke_broken', 1, '{ not an entry', \
                      '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
         )
-        .execute(&seed)
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed an undecodable stored payload");
         sqlx::query(
             "UPDATE knowledge_entries SET superseded_by = 'ke_broken' \
              WHERE collection = 'shared' AND entry_id = 'ke_source'",
         )
-        .execute(&seed)
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("retire the source into the undecodable hop");
 
@@ -1524,9 +1535,9 @@ mod tests {
     #[tokio::test]
     async fn the_adoption_source_handle_refuses_a_write() {
         let (_dir, store, _service) = service().await;
-        let mut transaction = store
-            .pool()
-            .begin()
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut transaction = lease
+            .begin_with("BEGIN")
             .await
             .expect("begin the call's transaction");
         let gate = Mutex::new(&mut transaction);
