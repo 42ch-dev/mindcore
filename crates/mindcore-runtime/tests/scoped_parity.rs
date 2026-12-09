@@ -181,13 +181,6 @@ impl DocumentSpec {
     }
 }
 
-/// The explicit runtime-free services a fixture composes: inline work, no thread.
-fn bare_services() -> &'static mindcore_spi::HostServices {
-    static SERVICES: std::sync::LazyLock<mindcore_spi::HostServices> =
-        std::sync::LazyLock::new(mindcore_spi::HostServices::single_threaded);
-    &SERVICES
-}
-
 fn direct_write() -> String {
     "direct".to_owned()
 }
@@ -1883,7 +1876,6 @@ impl Harness {
                         &self.fixture.repos,
                         &self.fixture.pool,
                         true,
-                        bare_services(),
                         args.clone(),
                     )
                     .await,
@@ -3067,7 +3059,6 @@ async fn frame_bytes_do_not_depend_on_the_reflections_setting() {
             &fixture.repos,
             &fixture.pool,
             false,
-            bare_services(),
             args.clone(),
         )
         .await,
@@ -3078,7 +3069,6 @@ async fn frame_bytes_do_not_depend_on_the_reflections_setting() {
             &fixture.repos,
             &fixture.pool,
             true,
-            bare_services(),
             args.clone(),
         )
         .await,

@@ -29,7 +29,7 @@ use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
     activation, authority_database, journal_dir, BatchState, CallerId, Capture, CognitionTarget,
     ContextPack, DeliberateOutcome, DomainLens, Embedder, EmbeddingIdentity, Evidence,
-    HostServices, KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeScope, LensOutput,
+    KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeScope, LensOutput,
     MemoryCandidatesDismissRequest, MemoryCandidatesGetRequest, MemoryCandidatesListRequest,
     MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
     MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest,
@@ -570,7 +570,6 @@ fn workflow_providers(reasoner: Arc<WorkflowReasoner>, embedder: bool) -> MindPr
         reasoner: Some(reasoner),
         policy_hook: Some(Arc::new(AutoPolicy)),
         lens: Some(Arc::new(WorkflowLens)),
-        services: HostServices::single_threaded(),
     }
 }
 

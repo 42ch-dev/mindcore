@@ -453,17 +453,14 @@ impl Harness {
 
     fn binding(&self, side_effect: SideEffect) -> (SpiMindWorkflows, BoundaryEmbedder) {
         let binding = MemoryWorkflowBinding::new(self.pool.clone(), true);
-        (
-            SpiMindWorkflows::with_host_services(binding, bare_services().clone()),
-            self.embedder(side_effect),
-        )
+        (SpiMindWorkflows::new(binding), self.embedder(side_effect))
     }
 
     /// An absorb-capable engine whose publisher writes journal targets under
     /// the fixture root, exactly as a host's file medium would.
     fn absorb_binding(&self) -> SpiMindWorkflows {
         let root = self.root.clone();
-        SpiMindWorkflows::with_host_services(
+        SpiMindWorkflows::new(
             MemoryWorkflowBinding::new(self.pool.clone(), true).with_publisher(move |targets| {
                 for target in targets {
                     let path = root.join(target["path"].as_str().expect("target path"));
@@ -475,7 +472,6 @@ impl Harness {
                 }
                 Ok(())
             }),
-            bare_services().clone(),
         )
     }
 
@@ -791,10 +787,7 @@ async fn one_recall_page_is_packed_whole_with_its_provenance() {
             "2026-11-20T09:00:01.000Z",
         )
         .await;
-    let workflows = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true),
-        bare_services().clone(),
-    );
+    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
 
     let pack = workflows
         .recall_context(&principal(), &request(None, 2), budget(), &bare_caps())
@@ -2098,10 +2091,7 @@ async fn a_citation_that_loses_its_admission_refuses_the_settlement() {
 #[tokio::test]
 async fn a_binding_without_a_publisher_refuses_before_staging_anything() {
     let harness = granted_harness().await;
-    let workflows = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true),
-        bare_services().clone(),
-    );
+    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
     let policy = AutoPolicy;
 
     for (verdict, key, text) in [
@@ -2163,13 +2153,12 @@ async fn a_binding_without_a_publisher_refuses_before_staging_anything() {
 #[tokio::test]
 async fn a_publisher_that_fails_after_staging_reports_an_uncertain_outcome() {
     let harness = granted_harness().await;
-    let workflows = SpiMindWorkflows::with_host_services(
+    let workflows = SpiMindWorkflows::new(
         MemoryWorkflowBinding::new(harness.pool.clone(), true).with_publisher(|_| {
             Err(SpiError::InvalidInput(
                 "the medium is read-only".to_string(),
             ))
         }),
-        bare_services().clone(),
     );
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
@@ -2217,12 +2206,11 @@ async fn a_publisher_that_fails_after_staging_reports_an_uncertain_outcome() {
 async fn a_settlement_that_cannot_begin_after_staging_reports_an_uncertain_outcome() {
     let harness = granted_harness().await;
     let pool = harness.pool.clone();
-    let workflows = SpiMindWorkflows::with_host_services(
+    let workflows = SpiMindWorkflows::new(
         MemoryWorkflowBinding::new(pool.clone(), true).with_publisher(move |_| {
             let _closing = pool.close();
             Ok(())
         }),
-        bare_services().clone(),
     );
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
@@ -2862,10 +2850,7 @@ async fn deliberate_as(
     timeout: std::time::Duration,
     assessment_context_id: Option<&str>,
 ) -> Result<mindcore_spi::DeliberateOutcome, SpiError> {
-    let workflows = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true),
-        bare_services().clone(),
-    );
+    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
     let holder_value = cognition_reference(CARRIER);
     let holder: spoke_schemas::data::cognition::CognitionReference =
         serde_json::from_value(holder_value).expect("holder");
@@ -3858,10 +3843,7 @@ async fn vector_page() -> (Harness, SpiMindWorkflows) {
             "2026-11-20T09:00:01.000Z",
         )
         .await;
-    let workflows = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true),
-        bare_services().clone(),
-    );
+    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
     (harness, workflows)
 }
 
@@ -4014,18 +3996,15 @@ async fn a_cold_unavailable_query_leaves_a_pre_populated_table_untouched() {
         .await
         .expect("lexical pack");
 
-    let lexical = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true),
-        bare_services().clone(),
-    )
-    .recall_context(
-        &principal(),
-        &request(Some("guards sleeping"), 10),
-        budget(),
-        &bare_caps(),
-    )
-    .await
-    .expect("lexical pack");
+    let lexical = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true))
+        .recall_context(
+            &principal(),
+            &request(Some("guards sleeping"), 10),
+            budget(),
+            &bare_caps(),
+        )
+        .await
+        .expect("lexical pack");
     assert_eq!(record_ids(&pack), record_ids(&lexical), "lexical order");
     assert_eq!(
         harness.vector_rows().await,
@@ -4041,10 +4020,7 @@ async fn an_embedder_free_recall_never_probes_the_vector_table() {
         .execute(&harness.pool)
         .await
         .expect("drop the vector table");
-    let workflows = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true),
-        bare_services().clone(),
-    );
+    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
 
     let pack = workflows
         .recall_context(
@@ -4254,10 +4230,7 @@ async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
         )
         .await
         .expect("open zero-wait pool");
-    let workflows = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(pool, true),
-        bare_services().clone(),
-    );
+    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(pool, true));
 
     let holder = SqlitePoolOptions::new()
         .max_connections(1)
@@ -4360,10 +4333,8 @@ async fn a_retired_identity_never_serves_another_partition() {
     let retired_embedder = AxisEmbedder::new("1");
     warm_page(&workflows, &retired_embedder).await;
 
-    let other_engine = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true),
-        bare_services().clone(),
-    );
+    let other_engine =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
     let other = AxisEmbedder::new("2");
     other_engine
         .recall_context(
@@ -4468,10 +4439,7 @@ async fn a_reloaded_page_ranks_exactly_like_fresh_embeddings() {
             "2026-11-20T09:00:00.000Z",
         )
         .await;
-    let workflows = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true),
-        bare_services().clone(),
-    );
+    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
     let embedder = AxisEmbedder::new("1");
 
     let fresh = workflows
@@ -4527,10 +4495,8 @@ async fn a_reloaded_page_ranks_exactly_like_fresh_embeddings() {
         );
     }
 
-    let reloaded_engine = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true),
-        bare_services().clone(),
-    );
+    let reloaded_engine =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
     let reloaded = reloaded_engine
         .recall_context(
             &principal(),
@@ -4873,10 +4839,7 @@ async fn a_request_naming_neither_subject_nor_context_is_refused_before_the_verd
         reasoner: Some(&reasoner),
         ..bare_caps()
     };
-    let workflows = SpiMindWorkflows::with_host_services(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true),
-        bare_services().clone(),
-    );
+    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
     let holder: spoke_schemas::data::cognition::CognitionReference =
         serde_json::from_value(cognition_reference(CARRIER)).expect("holder");
     let target: spoke_schemas::data::cognition::CognitionTarget = serde_json::from_value(json!({
