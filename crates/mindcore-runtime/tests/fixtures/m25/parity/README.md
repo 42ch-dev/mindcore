@@ -282,9 +282,13 @@ seeded commits, reflection record id and the `grant_snapshot` recorded in its
 Regenerate:
 
 ```
-MINDCORE_PARITY_UPDATE=1 cargo test -p mindcore-runtime --test scoped_parity \
+MINDCORE_PARITY_UPDATE=1 cargo test -p mindcore-runtime --features serving --test scoped_parity \
   -- the_canonical_reference_matches_every_vector --exact
 ```
+
+The `scoped_parity` target declares `required-features = ["serving"]`: it constructs the
+composed responder as well as the in-process facade, so every command below enables
+`--features serving` instead of selecting zero tests.
 
 ## Binding-form seed entrypoint
 
@@ -297,7 +301,7 @@ and leaves it on disk:
 ```
 MINDCORE_PARITY_SEED_ROOT=/tmp/parity-seed \
 MINDCORE_PARITY_SEED_REFLECTIONS=false \
-  cargo test -p mindcore-runtime --test scoped_parity \
+  cargo test -p mindcore-runtime --features serving --test scoped_parity \
     -- seed_parity_fixture_for_the_binding_form --exact
 ```
 
@@ -327,7 +331,7 @@ MINDCORE_PARITY_SEED_REFLECTIONS=false \
 `bindings/node/parity.mjs` constructs no fixture state itself. For each vector it:
 
 1. builds the runtime test binary once
-   (`cargo test -p mindcore-runtime --test scoped_parity --no-run --message-format=json`)
+   (`cargo test -p mindcore-runtime --features serving --test scoped_parity --no-run --message-format=json`)
    and keeps the executable cargo reports;
 2. creates a fresh root inside a throwaway parent and invokes
    `seed_parity_fixture_for_the_binding_form` on it, then verifies `parity-seed.json`

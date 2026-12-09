@@ -5,7 +5,7 @@
 //! workflow seam, ingest, the journal, scoped knowledge reads and the frame tool assembly; all of
 //! them stay transport-free and available with default features.
 //!
-//! The Connect serving surface lives behind the opt-in `serving` feature ([`serving`]): it is the
+//! The Connect serving surface lives behind the opt-in `serving` feature: it is the
 //! workflow engine, the host's memory face and the per-Mind knowledge face assembled into what a
 //! Connect responder is built from. A host that enables it supplies the transport and builds its
 //! responder options from `MindcoreSurface`; the default crate links neither `spoke-connect` nor
