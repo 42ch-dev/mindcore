@@ -12,15 +12,18 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use mindcore_spi::Cancelled;
 use sqlx::sqlite::SqliteConnection;
-use sqlx::{Connection as _, Sqlite};
+use sqlx::{Connection as _, Sqlite, Transaction};
 
+use crate::executor::LocalExecutor;
 use crate::schema::SchemaRefusal;
 
 /// Everything opening a store can fail with.
@@ -53,6 +56,9 @@ pub struct ConnectionHandle {
 pub struct ConnectionLease {
     connection: Option<SqliteConnection>,
     inner: Arc<ConnectionInner>,
+    /// Set when the database did not prove this connection's terminal state: its return closes
+    /// the handle instead of parking the connection for another acquisition.
+    retired: bool,
 }
 
 impl ConnectionLease {
@@ -62,6 +68,84 @@ impl ConnectionLease {
     /// `&mut Transaction<'_, Sqlite>` keep their signatures unchanged.
     pub async fn transaction(&mut self) -> Result<sqlx::Transaction<'_, Sqlite>, sqlx::Error> {
         self.as_connection().begin().await
+    }
+
+    /// Quarantines this connection: returning the lease closes the handle instead of parking the
+    /// connection, so no later acquisition runs on a state the database did not prove.
+    ///
+    /// This is the failure boundary of [`Self::fenced`] and of any caller that could not observe a
+    /// terminal statement. It never undoes work that already stands; it only prevents reuse. The
+    /// caller must not run further statements on a retired lease.
+    #[doc(hidden)]
+    pub fn retire(&mut self) {
+        self.retired = true;
+    }
+
+    /// Runs one `BEGIN IMMEDIATE` fence on this lease and observes its terminal statement.
+    ///
+    /// `work` runs on the calling thread with the whole lease held and the write fence open, so
+    /// another lease of this handle cannot interleave with the work. `commit` decides the terminal
+    /// statement from the value `work` returned. The terminal statement is driven to completion by
+    /// [`LocalExecutor::run`] on this thread while SQLx executes it on the connection's own worker,
+    /// and its answer is observed: a `Transaction` that is merely dropped only queues a rollback,
+    /// which is not evidence that the connection is clean.
+    ///
+    /// A panic in `work` or `commit` rolls the transaction back and observes that rollback before
+    /// the panic is resumed. A failed or panicked commit or rollback retires this lease: SQLite did
+    /// not prove the terminal state, so the connection is closed rather than reused.
+    ///
+    /// A failed `BEGIN` leaves no open transaction and does not retire the lease. Must not run on a
+    /// thread already inside [`LocalExecutor::run`].
+    #[doc(hidden)]
+    pub fn fenced<T>(
+        &mut self,
+        work: impl FnOnce(&mut Transaction<'_, Sqlite>) -> T,
+        commit: impl FnOnce(&T) -> bool,
+    ) -> Result<T, StoreError> {
+        // `BEGIN IMMEDIATE` takes the writer lock before `work` reads anything it protects, so a
+        // second connection or process cannot commit a conflicting write inside the fence.
+        let mut transaction = LocalExecutor::run(self.begin_with("BEGIN IMMEDIATE"))?;
+        let decision = catch_unwind(AssertUnwindSafe(|| {
+            let value = work(&mut transaction);
+            let commit = commit(&value);
+            (value, commit)
+        }));
+        let (value, commit) = match decision {
+            Ok(decision) => decision,
+            Err(panic) => {
+                // SQLx's `Transaction::drop` would queue this rollback without answering here, so
+                // the unwind observes it first and retires the connection when it cannot.
+                let rolled_back = catch_unwind(AssertUnwindSafe(|| {
+                    LocalExecutor::run(transaction.rollback())
+                }));
+                if !matches!(rolled_back, Ok(Ok(()))) {
+                    self.retire();
+                }
+                resume_unwind(panic);
+            }
+        };
+        let terminal = if commit {
+            catch_unwind(AssertUnwindSafe(|| {
+                LocalExecutor::run(transaction.commit())
+            }))
+        } else {
+            catch_unwind(AssertUnwindSafe(|| {
+                LocalExecutor::run(transaction.rollback())
+            }))
+        };
+        match terminal {
+            Ok(Ok(())) => Ok(value),
+            Ok(Err(error)) => {
+                // A failed commit or rollback can leave an open transaction, and closing is the
+                // only terminal state that is provable without another statement on this handle.
+                self.retire();
+                Err(StoreError::Sqlx(error))
+            }
+            Err(panic) => {
+                self.retire();
+                resume_unwind(panic);
+            }
+        }
     }
 
     fn as_connection(&mut self) -> &mut SqliteConnection {
@@ -96,6 +180,11 @@ impl Drop for ConnectionLease {
         };
         let wakers = {
             let mut state = self.inner.lock();
+            // A retired connection is never served again: the handle closes instead of parking a
+            // connection whose transaction state the database did not prove.
+            if self.retired {
+                state.closed = true;
+            }
             state.parked = Some(connection);
             // A close whose future was cancelled still ends the worker once this lease returns.
             ConnectionInner::request_close(&mut state);
@@ -167,6 +256,28 @@ impl ConnectionHandle {
     /// [`StoreError::ConnectionClosed`].
     pub async fn close(&self) -> Result<(), StoreError> {
         self.inner.close().await
+    }
+
+    /// Runs one synchronous job on this handle's only connection.
+    ///
+    /// The deadline-bound lease is taken inside the job, so a job that was never accepted owns no
+    /// connection, and a failed acquisition is reported instead of the job running on a second
+    /// connection. The job runs on this thread; the lease returns only after it returns or
+    /// unwinds, so `close` waits for the whole job and a caller drop can only raise the mark.
+    ///
+    /// `cancelled` is the enclosing submission's mark: this seam is synchronous, so nothing here
+    /// raises it. Must not run on a thread already inside [`LocalExecutor::run`], nor from a job
+    /// that already holds this handle's lease.
+    #[doc(hidden)]
+    pub fn run_blocking<R: Send + 'static>(
+        &self,
+        cancelled: Cancelled,
+        job: impl FnOnce(Cancelled) -> R + Send + 'static,
+    ) -> Result<R, StoreError> {
+        let lease = LocalExecutor::run(self.acquire())?;
+        let value = job(cancelled);
+        drop(lease);
+        Ok(value)
     }
 
     /// Adopts an already initialized connection onto a worker of its own.
@@ -425,6 +536,7 @@ impl Future for Acquire {
                     return Poll::Ready(Ok(ConnectionLease {
                         connection: Some(connection),
                         inner: Arc::clone(&this.inner),
+                        retired: false,
                     }));
                 }
                 None => None,

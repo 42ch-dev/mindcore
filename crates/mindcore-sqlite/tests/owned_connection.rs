@@ -4,7 +4,9 @@
 //! entered, which is the consumer surface Q02 accepts. Contended acquisitions are polled by hand
 //! on the calling thread, so no case leans on a sleep to decide when a waiter registered.
 
+use std::any::Any;
 use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -12,6 +14,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
+use mindcore_spi::{
+    off_caller_owned, Blocking, BlockingJoin, BlockingOutcome, Cancelled, DeadlineTimer,
+    HostServices, Timer,
+};
 use mindcore_sqlite::{ConnectionHandle, LocalExecutor, MindStore, StoreError};
 
 /// Polls `ready` until it holds; a queue or close observation must never race the other thread.
@@ -590,4 +596,467 @@ fn closing_one_store_leaves_another_operable() {
         "the connection dropped without close was released"
     );
     LocalExecutor::run(reopened.close());
+}
+
+/// A host worker that runs its job on a thread of its own, so a caller's future can be dropped
+/// while the job still owns the connection. The job starts before `call` returns, as the seam
+/// requires.
+struct Deferred;
+
+/// One job's erased answer.
+type ErasedOutcome = Result<Box<dyn Any + Send>, BlockingJoin>;
+
+/// The slot's contents: the answer once written, and the waker waiting for it.
+#[derive(Default)]
+struct SlotState {
+    outcome: Option<ErasedOutcome>,
+    waker: Option<Waker>,
+}
+
+/// One job's erased answer, written by its thread and read by the host's future.
+#[derive(Default)]
+struct OutcomeSlot {
+    state: std::sync::Mutex<SlotState>,
+}
+
+impl OutcomeSlot {
+    fn set(&self, outcome: ErasedOutcome) {
+        let mut state = self.state.lock().expect("the outcome slot");
+        state.outcome = Some(outcome);
+        let waker = state.waker.take();
+        drop(state);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// The future a [`Deferred`] worker hands out: ready once the job thread wrote its answer.
+struct SlotFuture {
+    slot: Arc<OutcomeSlot>,
+}
+
+impl Future for SlotFuture {
+    type Output = ErasedOutcome;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.slot.state.lock().expect("the outcome slot");
+        if let Some(outcome) = state.outcome.take() {
+            return Poll::Ready(outcome);
+        }
+        state.waker = Some(context.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Blocking for Deferred {
+    fn call(
+        &self,
+        job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+    ) -> BlockingOutcome<Box<dyn Any + Send>> {
+        let slot = Arc::new(OutcomeSlot::default());
+        let writer = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let outcome = catch_unwind(AssertUnwindSafe(job)).map_err(BlockingJoin::new);
+            writer.set(outcome);
+        });
+        BlockingOutcome::new(Box::pin(SlotFuture { slot }))
+    }
+}
+
+/// A timer that never fires: these cases observe no deadline of their own.
+struct NeverTimer;
+
+impl Timer for NeverTimer {
+    fn sleep(&self, _duration: Duration) -> DeadlineTimer {
+        DeadlineTimer::new(Box::pin(std::future::pending()))
+    }
+}
+
+/// Runs one `run_blocking` job with the cancellation mark an accepted Q01 submission would hand
+/// it, on the explicit single-threaded host.
+fn run_blocking_job<R: Send + 'static>(
+    handle: &ConnectionHandle,
+    job: impl FnOnce(Cancelled) -> R + Send + 'static,
+) -> Result<R, StoreError> {
+    let handle = handle.clone();
+    futures_executor::block_on(off_caller_owned(
+        &HostServices::single_threaded(),
+        move |cancelled| handle.run_blocking(cancelled, job),
+    ))
+    .expect("the inline host accepts and finishes the job")
+}
+
+/// The job owns the only connection for its whole run: a second acquisition cannot be served,
+/// and the lease is returned when it finishes.
+#[test]
+fn a_run_blocking_job_holds_the_only_connection() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+
+    let job_handle = handle.clone();
+    let reentry = run_blocking_job(&handle, move |mark| {
+        assert!(!mark.is_cancelled(), "an accepted job starts uncancelled");
+        LocalExecutor::run(job_handle.acquire_with_timeout(Duration::from_millis(25))).map(|_| ())
+    })
+    .expect("the job runs on the served connection");
+    assert!(
+        matches!(reentry, Err(StoreError::AcquireTimeout)),
+        "a job holding the lease cannot acquire the handle again, and no second connection exists"
+    );
+
+    let lease = futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(2)))
+        .expect("the job returned its lease");
+    drop(lease);
+    LocalExecutor::run(store.close());
+}
+
+/// A job that cannot acquire owns no connection and does not run; the failure is reported.
+#[test]
+fn a_run_blocking_job_is_refused_when_the_connection_is_held() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    handle
+        .set_acquire_timeout(Duration::from_millis(25))
+        .expect("a nonzero deadline");
+    let held = futures_executor::block_on(handle.acquire()).expect("the held lease");
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let job_ran = Arc::clone(&ran);
+    let outcome = run_blocking_job(&handle, move |_| {
+        job_ran.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(
+        matches!(outcome, Err(StoreError::AcquireTimeout)),
+        "the acquisition failure is reported instead of the job running elsewhere"
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "a job that never acquired did not run"
+    );
+
+    drop(held);
+    let lease = futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(2)))
+        .expect("the refused job left the connection free");
+    drop(lease);
+    LocalExecutor::run(store.close());
+}
+
+/// The handle and its job cross a worker boundary: both are `Send`, and the job returns a value.
+#[test]
+fn a_run_blocking_job_crosses_a_thread() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+
+    let job_handle = handle.clone();
+    let answer = std::thread::spawn(move || run_blocking_job(&job_handle, move |_mark| 41 + 1))
+        .join()
+        .expect("the job thread");
+    assert_eq!(answer.expect("the job runs"), 42);
+    LocalExecutor::run(store.close());
+}
+
+/// Dropping the awaiting caller only raises the mark: the accepted job still owns the lease until
+/// it finishes, observes the cancellation, and returns the connection afterwards.
+#[test]
+fn a_dropped_caller_only_marks_cancellation() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    let services = HostServices::new(Arc::new(NeverTimer), Arc::new(Deferred));
+
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel::<()>();
+    let (saw_tx, saw_rx) = channel();
+    let job_handle = handle.clone();
+    let awaiting = off_caller_owned(&services, move |cancelled: Cancelled| {
+        job_handle.run_blocking(cancelled, move |mark| {
+            started_tx.send(()).expect("signal the start");
+            release_rx.recv().expect("the release token");
+            saw_tx.send(mark.is_cancelled()).expect("report the mark");
+        })
+    });
+
+    let (_, waker) = counting_waker();
+    let mut awaiting = Box::pin(awaiting);
+    assert!(
+        poll_once(&mut awaiting, &waker).is_pending(),
+        "the job is accepted and still running"
+    );
+    started_rx.recv().expect("the job started");
+    drop(awaiting);
+
+    // The drop raised the mark and nothing else: the job still holds the only connection.
+    assert!(
+        matches!(
+            futures_executor::block_on(handle.acquire_with_timeout(Duration::from_millis(25))),
+            Err(StoreError::AcquireTimeout)
+        ),
+        "a dropped caller releases no lease"
+    );
+    release_tx.send(()).expect("let the job finish");
+    assert!(
+        saw_rx.recv().expect("the job's observation"),
+        "the job observes the cancellation and decides for itself"
+    );
+
+    let lease = futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(2)))
+        .expect("the job returned the lease after finishing its own cleanup");
+    drop(lease);
+    LocalExecutor::run(store.close());
+}
+
+/// Close waits for a running `run_blocking` job: the job's lease is the connection's last owner.
+#[test]
+fn close_waits_for_a_run_blocking_job() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    let services = HostServices::new(Arc::new(NeverTimer), Arc::new(Deferred));
+
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel::<()>();
+    let job_handle = handle.clone();
+    let awaiting = off_caller_owned(&services, move |cancelled: Cancelled| {
+        job_handle.run_blocking(cancelled, move |_mark| {
+            started_tx.send(()).expect("signal the start");
+            release_rx.recv().expect("the release token");
+        })
+    });
+    let (_, waker) = counting_waker();
+    let mut awaiting = Box::pin(awaiting);
+    assert!(poll_once(&mut awaiting, &waker).is_pending());
+    started_rx.recv().expect("the job started");
+
+    let (done_tx, done_rx) = channel();
+    let closer = {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            let outcome = futures_executor::block_on(handle.close());
+            done_tx.send(outcome).expect("answer the close");
+        })
+    };
+    wait_until(|| handle.is_closed());
+    assert!(
+        matches!(
+            done_rx.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        ),
+        "close does not resolve while the job holds the lease"
+    );
+
+    release_tx.send(()).expect("let the job finish");
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("close resolves after the job returns the lease")
+        .expect("close succeeds");
+    closer.join().expect("the closer");
+    assert!(matches!(
+        futures_executor::block_on(handle.acquire()),
+        Err(StoreError::ConnectionClosed)
+    ));
+}
+
+/// A panic in the job unwinds through the lease: the connection returns and the store stays open.
+#[test]
+fn a_panicking_run_blocking_job_returns_the_lease() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    let services = HostServices::new(Arc::new(NeverTimer), Arc::new(Deferred));
+
+    let job_handle = handle.clone();
+    let outing = futures_executor::block_on(off_caller_owned(&services, move |cancelled| {
+        job_handle.run_blocking(cancelled, |_mark| panic!("the job panics"))
+    }));
+    assert!(
+        outing.is_err(),
+        "the host answers the panic as a join failure, never as a value"
+    );
+
+    let lease = futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(2)))
+        .expect("the unwind returned the lease before the host answered");
+    drop(lease);
+    assert!(
+        !handle.is_closed(),
+        "a panic alone does not retire the connection"
+    );
+    LocalExecutor::run(store.close());
+}
+
+/// A retired lease closes the handle: the quarantine of an unproven connection, and no reuse.
+#[test]
+fn a_retired_lease_closes_the_handle() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    lease.retire();
+    drop(lease);
+    assert!(handle.is_closed(), "a retired connection closes its handle");
+    assert!(
+        matches!(
+            futures_executor::block_on(handle.acquire()),
+            Err(StoreError::ConnectionClosed)
+        ),
+        "a later acquisition cannot reuse the retired connection"
+    );
+    futures_executor::block_on(handle.close()).expect("the retired connection closed cleanly");
+}
+
+/// A fenced commit is observed, keeps the row, and leaves the connection serving.
+#[test]
+fn a_fenced_commit_keeps_the_connection_serving() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    execute(&handle, "CREATE TABLE commit_probe (v INTEGER NOT NULL)");
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    lease
+        .fenced(
+            |transaction| {
+                futures_executor::block_on(
+                    sqlx::query("INSERT INTO commit_probe (v) VALUES (7)")
+                        .execute(&mut **transaction),
+                )
+                .expect("stage the row");
+            },
+            |_| true,
+        )
+        .expect("the commit is observed");
+    drop(lease);
+
+    assert_eq!(
+        query_i64(&handle, "SELECT COUNT(*) FROM commit_probe"),
+        1,
+        "an observed commit keeps its row"
+    );
+    assert!(
+        !handle.is_closed(),
+        "an observed commit leaves the connection serving"
+    );
+    LocalExecutor::run(store.close());
+}
+
+/// A fenced rollback is observed and discards the staged row on the same connection.
+#[test]
+fn a_fenced_rollback_discards_the_staged_row() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    execute(
+        &handle,
+        "CREATE TABLE rollback_decision (v INTEGER NOT NULL)",
+    );
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    lease
+        .fenced(
+            |transaction| {
+                futures_executor::block_on(
+                    sqlx::query("INSERT INTO rollback_decision (v) VALUES (7)")
+                        .execute(&mut **transaction),
+                )
+                .expect("stage the row");
+            },
+            |_| false,
+        )
+        .expect("the rollback is observed");
+    drop(lease);
+
+    assert_eq!(
+        query_i64(&handle, "SELECT COUNT(*) FROM rollback_decision"),
+        0,
+        "an observed rollback discards its row"
+    );
+    assert!(!handle.is_closed(), "a rollback is a terminal answer");
+    LocalExecutor::run(store.close());
+}
+
+/// A failing terminal statement is reported rather than swallowed by SQLx's queued rollback, and
+/// the unproven connection is retired instead of reused.
+#[test]
+fn a_failed_commit_is_reported_and_retires_the_connection() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    execute(&handle, "CREATE TABLE parent (id INTEGER PRIMARY KEY)");
+    execute(
+        &handle,
+        "CREATE TABLE child (\
+             id INTEGER PRIMARY KEY, \
+             parent INTEGER NOT NULL REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED\
+         )",
+    );
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    let outcome = lease.fenced(
+        |transaction| {
+            futures_executor::block_on(
+                sqlx::query("INSERT INTO child (id, parent) VALUES (1, 99)")
+                    .execute(&mut **transaction),
+            )
+            .expect("stage the orphaned row");
+        },
+        |_| true,
+    );
+    drop(lease);
+
+    assert!(
+        matches!(outcome, Err(StoreError::Sqlx(_))),
+        "the failed commit is surfaced, not treated as a completion"
+    );
+    assert!(
+        handle.is_closed(),
+        "a connection whose terminal state is unproven is retired"
+    );
+    assert!(
+        matches!(
+            futures_executor::block_on(handle.acquire()),
+            Err(StoreError::ConnectionClosed)
+        ),
+        "the retired connection is never served again"
+    );
+    futures_executor::block_on(handle.close()).expect("close resolves after the retire");
+}
+
+/// A panic between begin and completion rolls the transaction back before the panic resumes, so
+/// the next statement on the same lease sees a clean connection.
+#[test]
+fn a_panicking_fenced_job_rolls_back_first() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    execute(&handle, "CREATE TABLE panic_probe (v INTEGER NOT NULL)");
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let _ = lease.fenced(
+            |transaction| {
+                futures_executor::block_on(
+                    sqlx::query("INSERT INTO panic_probe (v) VALUES (7)")
+                        .execute(&mut **transaction),
+                )
+                .expect("stage the row");
+                panic!("the work is refused");
+            },
+            |_| true,
+        );
+    }));
+    assert!(outcome.is_err(), "the panic resumes to the caller");
+
+    let count: i64 = futures_executor::block_on(
+        sqlx::query_scalar("SELECT COUNT(*) FROM panic_probe").fetch_one(&mut *lease),
+    )
+    .expect("the same lease still answers");
+    assert_eq!(count, 0, "the rollback was observed before the unwind");
+    drop(lease);
+    assert!(!handle.is_closed(), "an observed rollback does not retire");
+    LocalExecutor::run(store.close());
 }

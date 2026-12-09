@@ -1,4 +1,4 @@
-//! The publication fence a host worker completes itself.
+//! The temporary pooled publication fence, retained for the callers Round B has not migrated.
 //!
 //! A fence is the tenant's one `BEGIN IMMEDIATE`, and it is moved into the job that uses it: the
 //! worker asks the host's completion executor to commit it when the work stands, or to roll it
@@ -11,6 +11,18 @@
 //! `Completion::abandon`: the transaction is dropped by the host's executor, which queues its
 //! rollback on the connection's own runtime, so no thread blocks on the database and no live
 //! transaction is handed back to the pool.
+//!
+//! **Round B removal.** This type is the Q01 pooled-transaction seam, kept only for the two
+//! callers that still hold a `Transaction<'static, Sqlite>`: `mindcore-runtime/src/mind.rs`
+//! (staged settlement) and the daemon's `the_daemon_composition_releases_a_refused_fences_connection`
+//! regression. Once those producers are migrated to a lease-borrowed transaction, this module,
+//! its re-export and its tests are deleted. The owned strategy is `ConnectionLease::fenced` in
+//! `connection.rs`: it borrows the job's lease, completes through the SQLx connection worker and
+//! retires an unproven connection. This type must never be rebuilt on a lease with raw
+//! `COMMIT`/`ROLLBACK`; that form drops the lease before the answer is known.
+//!
+//! An owned fence never needs this type: a borrowed transaction on the job's lease is already the
+//! one representation SQLx 0.9.1 supports without a pool.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -19,7 +31,12 @@ use std::sync::{Arc, Mutex};
 use mindcore_spi::HostServices;
 use sqlx::{Sqlite, Transaction};
 
-/// One held transaction, completed by the host's executor on behalf of the thread that owns it.
+/// One held pooled transaction, completed by the host's executor on behalf of the thread that owns
+/// it.
+///
+/// Temporary: only the two unmigrated `Transaction<'static, Sqlite>` callers use it, and Round B
+/// deletes it with the module (see the module documentation). New code uses
+/// [`crate::ConnectionLease::fenced`] instead.
 pub struct Fence {
     transaction: Option<Transaction<'static, Sqlite>>,
     services: HostServices,
