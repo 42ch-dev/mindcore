@@ -515,13 +515,19 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
                 let Some((function, result)) = signature.split_once("->") else {
                     continue;
                 };
-                let function_tokens: Vec<_> = identifiers(function).collect();
+                let function_tokens = source_tokens(function);
                 let name = match function_tokens.as_slice() {
-                    ["fn", name, ..] | ["async", "fn", name, ..] => *name,
+                    [function, ..] if function.text == "fn" => function_tokens[1].name,
+                    [modifier, function, ..]
+                        if modifier.text == "async" && function.text == "fn" =>
+                    {
+                        function_tokens[2].name
+                    }
                     _ => continue,
                 };
-                if identifiers(result)
-                    .any(|token| ["SqlitePool", "SqliteConnection", "File"].contains(&token))
+                if source_tokens(result)
+                    .iter()
+                    .any(|token| ["SqlitePool", "SqliteConnection", "File"].contains(&token.name))
                     && !allowed.iter().any(|(file, names)| {
                         *file == relative
                             && names
@@ -548,10 +554,10 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
                         (depth == 0).then_some(index)
                     })
                     .unwrap_or(body.len());
-                let tokens: Vec<_> = identifiers(&body[..end]).collect();
+                let tokens = source_tokens(&body[..end]);
                 for pair in tokens.windows(2) {
-                    let name = pair[1];
-                    if pair[0] == "fn"
+                    let name = pair[1].name;
+                    if pair[0].text == "fn"
                         && name.split('_').any(|part| verbs.contains(&part))
                         && !allowed.iter().any(|(file, names)| {
                             *file == relative
@@ -826,6 +832,44 @@ fn a_raw_terminal_keeps_its_logical_name() {
         unexpected_write_declarations(temp.path()),
         Vec::<String>::new(),
         "both are the declarations their logical names say"
+    );
+}
+
+/// A trait method's raw identifier declares its logical name, so `fn r#commit` is still a write
+/// declaration the scan reports.
+#[test]
+fn a_raw_trait_terminal_is_a_write_declaration() {
+    let source = "pub trait Guarded {\n    fn r#commit(&self);\n}\n";
+    let temp = tempfile::tempdir().unwrap();
+    for name in CRATES {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+    }
+    fs::write(
+        temp.path().join("mindcore-sqlite/src/connection.rs"),
+        source,
+    )
+    .unwrap();
+    assert_eq!(
+        unexpected_write_declarations(temp.path()),
+        ["mindcore-sqlite/src/connection.rs: commit"],
+        "the trait method is reported under its logical name"
+    );
+}
+
+/// A store-typed return is matched against the logical name: `pub fn r#pool(…) -> SqlitePool` in
+/// `store.rs` is the allowlisted `pool`, so the return-type scan does not report it.
+#[test]
+fn a_raw_allowed_store_function_is_not_a_violation() {
+    let source = "impl MindStore {\n    pub fn r#pool(&self) -> SqlitePool {\n        self.pool.clone()\n    }\n}\n";
+    let temp = tempfile::tempdir().unwrap();
+    for name in CRATES {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+    }
+    fs::write(temp.path().join("mindcore-sqlite/src/store.rs"), source).unwrap();
+    assert_eq!(
+        unexpected_write_declarations(temp.path()),
+        Vec::<String>::new(),
+        "the allowlist matches the function's logical name"
     );
 }
 
