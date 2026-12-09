@@ -5,6 +5,15 @@
 //! resolved closure printed here is what a real consumer links. Cargo resolves each `-p`
 //! selection as its own root, which is why these trees are not feature-unified with the daemon's
 //! build.
+//!
+//! Verification on a cold cache is two steps: `cargo fetch --locked` prepares the lockfile's
+//! archives, including the optional serving packages the frozen positive probe resolves, then the
+//! focused suite runs offline. The default build alone does not fetch them.
+//!
+//! ```text
+//! cargo fetch --locked
+//! cargo test --locked -p mindcore-consumer-tests --test consumer_mvp --test serving_feature
+//! ```
 
 use std::process::Command;
 
@@ -32,7 +41,7 @@ fn tree(package: &str, edges: &str, features: &[&str]) -> String {
     let output = command.output().expect("cargo tree runs");
     assert!(
         output.status.success(),
-        "cargo tree -p {package} failed: {}",
+        "cargo tree -p {package} failed (prepare the cache with `cargo fetch --locked` first): {}",
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("the tree is UTF-8")

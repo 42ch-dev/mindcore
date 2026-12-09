@@ -5,7 +5,7 @@
 //! session it was installed on, takes the authenticated peer from that session, and resolves it to
 //! the host-admitted [`Principal`] — a principal is never decoded from the arguments.
 //!
-//! The mapping stays thin: decode, call the workflow, encode. [`crate::providers::workflow_reject`]
+//! The mapping stays thin: decode, call the workflow, encode. [`crate::workflow_reject`]
 //! keeps a settlement's reject unchanged (code, message and details); the other variants map to
 //! the seam's stable kinds. A policy veto carries the host's reason and a deadline its retry class;
 //! provider internals never reach the wire message.

@@ -39,3 +39,10 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# The parity harness builds the composed responder as well as the in-process facade, so a
+# feature-off invocation must refuse rather than select zero tests.
+[[test]]
+name = "scoped_parity"
+path = "tests/scoped_parity.rs"
+required-features = ["serving"]

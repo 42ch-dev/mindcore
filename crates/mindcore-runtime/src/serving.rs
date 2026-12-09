@@ -866,8 +866,8 @@ pub struct ServeFaces {
     pub memory: Option<Arc<dyn ServedMemory>>,
     /// Whether the per-Mind knowledge face is composed.
     ///
-    /// `true` composes the scoped knowledge face — [`MindKnowledgePort`] over the store's
-    /// per-call routed store, with one admission for every Mind — and advertises
+    /// `true` composes the scoped knowledge face — [`mindcore_spoke::MindKnowledgePort`]
+    /// over the store's per-call routed store, with one admission for every Mind — and advertises
     /// `spoke-knowledge` and `spoke-knowledge-scoped` together. `false` composes and advertises
     /// none, and the knowledge ops keep the dispatch-deny answer. `ke-ownership` is not
     /// advertised in either case: the admitted scope carries no `viewpoint`, so the face cannot
