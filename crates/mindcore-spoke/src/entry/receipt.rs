@@ -1000,13 +1000,17 @@ mod tests {
         }
     }
 
-    async fn admit(pool: &SqlitePool, entry_ids: &[&str]) {
-        admit_request(pool, REQUEST, entry_ids).await;
+    async fn admit(connection: &mindcore_sqlite::ConnectionHandle, entry_ids: &[&str]) {
+        admit_request(connection, REQUEST, entry_ids).await;
     }
 
     /// The same admission under a caller's request id: the park points the tests arm are keyed by
     /// the operation id, so concurrent tests must not share one.
-    async fn admit_request(pool: &SqlitePool, request_id: &'static str, entry_ids: &[&str]) {
+    async fn admit_request(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        request_id: &'static str,
+        entry_ids: &[&str],
+    ) {
         let digest = "0".repeat(64);
         let targets: Vec<AdmittedTarget<'_>> = entry_ids
             .iter()
@@ -1028,7 +1032,7 @@ mod tests {
             dependencies: &[],
             lease_expires_at: LEASE,
         };
-        let admission = match crate::entry::intent::admit(pool, &intent).await {
+        let admission = match crate::entry::intent::admit(connection, &intent).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => panic!("admission: {reject:?}"),
         };
@@ -1157,7 +1161,7 @@ mod tests {
         std::path::PathBuf,
     ) {
         let fixture = fixture().await;
-        admit_request(&fixture.db.pool, request_id, &["spec.a", "spec.b"]).await;
+        admit_request(&fixture.db.connection, request_id, &["spec.a", "spec.b"]).await;
         let attempt = fixture.store.begin_attempt().await.expect("attempt");
         let admitted = ["spec.a", "spec.b"]
             .iter()
@@ -1168,7 +1172,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let advanced = match mindcore_sqlite::entry::advance_intent(
-            &fixture.db.pool,
+            &fixture.db.connection,
             PRINCIPAL,
             request_id,
             0,
@@ -1285,7 +1289,7 @@ mod tests {
         }];
         expect_ok(
             insert_intent(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &NewIntent {
                     collection: "mind:other",
                     principal_id: PRINCIPAL,
@@ -1305,7 +1309,7 @@ mod tests {
         assert_eq!(
             expect_ok(
                 receipt(
-                    &fixture.db.pool,
+                    &fixture.db.connection,
                     &fixture.store,
                     "mind:other",
                     PRINCIPAL,
@@ -1347,7 +1351,7 @@ mod tests {
         );
         let answer = expect_ok(
             receipt(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &fixture.store,
                 COLLECTION,
                 PRINCIPAL,
@@ -1369,7 +1373,7 @@ mod tests {
         );
         let settled = expect_ok(
             receipt(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &fixture.store,
                 COLLECTION,
                 PRINCIPAL,
@@ -1392,7 +1396,7 @@ mod tests {
     async fn a_settlement_landing_before_the_final_settled_read_answers_its_outcome() {
         let request = "req-d38a";
         let (fixture, a, b, operation, guard) = busy_batch_fixture(request).await;
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let store = Arc::clone(&fixture.store);
         let key = format!("receipt-settled:{}", operation.key());
         let root_gate = gate::RootGuard::new(fixture.store.repository_path());
@@ -1402,7 +1406,13 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            runtime.block_on(receipt_with(&pool, &store, COLLECTION, PRINCIPAL, request))
+            runtime.block_on(receipt_with(
+                &connection,
+                &store,
+                COLLECTION,
+                PRINCIPAL,
+                request,
+            ))
         });
 
         root_gate.wait_until_parked(&key);
@@ -1423,7 +1433,7 @@ mod tests {
             "the final settled read sees the settlement that landed after the marker"
         );
         assert!(written, "this call is what wrote the receipt");
-        let stored = match read_intent(&fixture.db.pool, PRINCIPAL, request).await {
+        let stored = match read_intent(&fixture.db.connection, PRINCIPAL, request).await {
             SpokeResult::Ok(value) => value.expect("the intent"),
             SpokeResult::Reject(reject) => panic!("intent: {reject:?}"),
         };
@@ -1438,7 +1448,7 @@ mod tests {
     async fn a_settlement_missing_the_final_record_answers_in_flight_until_the_next_call() {
         let request = "req-d38b";
         let (fixture, a, b, operation, guard) = busy_batch_fixture(request).await;
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let store = Arc::clone(&fixture.store);
         let key = format!("receipt-closing:{}", operation.key());
         let root_gate = gate::RootGuard::new(fixture.store.repository_path());
@@ -1448,7 +1458,13 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            runtime.block_on(receipt_with(&pool, &store, COLLECTION, PRINCIPAL, request))
+            runtime.block_on(receipt_with(
+                &connection,
+                &store,
+                COLLECTION,
+                PRINCIPAL,
+                request,
+            ))
         });
 
         root_gate.wait_until_parked(&key);
@@ -1469,7 +1485,7 @@ mod tests {
         // The next call reads the record and is the one that settles.
         let (answer, written) = expect_ok(
             receipt_with(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &fixture.store,
                 COLLECTION,
                 PRINCIPAL,
@@ -1487,7 +1503,7 @@ mod tests {
             "only the call that sees the record answers terminal"
         );
         assert!(written, "this call is what wrote the receipt");
-        let stored = match read_intent(&fixture.db.pool, PRINCIPAL, request).await {
+        let stored = match read_intent(&fixture.db.connection, PRINCIPAL, request).await {
             SpokeResult::Ok(value) => value.expect("the intent"),
             SpokeResult::Reject(reject) => panic!("intent: {reject:?}"),
         };
@@ -1501,7 +1517,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_is_unreachable_while_a_candidate_is_reachable() {
         let fixture = fixture().await;
-        admit(&fixture.db.pool, &["spec.policy"]).await;
+        admit(&fixture.db.connection, &["spec.policy"]).await;
         let first = fixture.store.begin_attempt().await.expect("attempt");
         let v1 = stage(&fixture.store, &first, "spec.policy", REQUEST, "v1").await;
         let witness_entry = [mindcore_sqlite::entry::StagedCommit {
@@ -1511,7 +1527,14 @@ mod tests {
             commit: v1.commit.0.clone(),
         }];
         assert!(expect_ok(
-            record_staged_commits(&fixture.db.pool, PRINCIPAL, REQUEST, 0, &witness_entry).await,
+            record_staged_commits(
+                &fixture.db.connection,
+                PRINCIPAL,
+                REQUEST,
+                0,
+                &witness_entry
+            )
+            .await,
             "the witness",
         ));
         fixture
@@ -1532,7 +1555,7 @@ mod tests {
 
         let answer = expect_ok(
             receipt(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &fixture.store,
                 COLLECTION,
                 PRINCIPAL,
@@ -1558,7 +1581,7 @@ mod tests {
     #[tokio::test]
     async fn a_recorded_unchanged_base_ends_the_proof_at_the_base() {
         let fixture = fixture().await;
-        admit(&fixture.db.pool, &["spec.policy"]).await;
+        admit(&fixture.db.connection, &["spec.policy"]).await;
 
         // v1 is this request's publication, staged and published directly so no witness row was
         // ever recorded for it; v2 is a later request's supersession, so the head does not carry
@@ -1589,7 +1612,7 @@ mod tests {
         }];
         let advanced = expect_ok(
             mindcore_sqlite::entry::advance_intent(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 PRINCIPAL,
                 REQUEST,
                 0,
@@ -1609,14 +1632,14 @@ mod tests {
             commit: v3.commit.0.clone(),
         }];
         assert!(expect_ok(
-            record_staged_commits(&fixture.db.pool, PRINCIPAL, REQUEST, 1, &witness).await,
+            record_staged_commits(&fixture.db.connection, PRINCIPAL, REQUEST, 1, &witness).await,
             "the witness",
         ));
 
         assert_eq!(
             expect_ok(
                 receipt(
-                    &fixture.db.pool,
+                    &fixture.db.connection,
                     &fixture.store,
                     COLLECTION,
                     PRINCIPAL,
@@ -1636,7 +1659,7 @@ mod tests {
     #[tokio::test]
     async fn an_intent_with_no_recorded_witness_answers_unknown_after_another_request_published() {
         let fixture = fixture().await;
-        admit(&fixture.db.pool, &["spec.a"]).await;
+        admit(&fixture.db.connection, &["spec.a"]).await;
         let attempt = fixture.store.begin_attempt().await.expect("attempt");
         let a = stage(&fixture.store, &attempt, "spec.a", "req-foreign", "a").await;
         fixture
@@ -1652,7 +1675,7 @@ mod tests {
 
         assert_eq!(
             match receipt(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &fixture.store,
                 COLLECTION,
                 PRINCIPAL,

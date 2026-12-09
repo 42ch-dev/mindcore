@@ -22,7 +22,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Map, Number, Value};
+use std::future::Future;
+// The create face opens its own `BEGIN IMMEDIATE` on the leased connection.
 use sha2::{Digest, Sha256};
+use sqlx::Connection as _;
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
@@ -47,7 +50,8 @@ use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
-    write_entry, MindStore, ScopedKnowledgeStore, SqliteMemoryRepository, TenantAuthorities,
+    write_entry, ConnectionHandle, MindStore, ScopedKnowledgeStore, SqliteMemoryRepository,
+    TenantAuthorities,
 };
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{
@@ -148,8 +152,9 @@ impl Fixture {
         let store = MindStore::open(&tenant_database(dir.path()))
             .await
             .expect("open the tenant's authority");
-        let pool = store.pool();
-        let mut tx = pool.begin().await.expect("begin");
+        let connection = store.connection();
+        let mut lease = connection.acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin");
         let space = MemorySpaceRow {
             space_id: SpaceId::new(SPACE),
             display_name: Some("loopback space".to_string()),
@@ -165,6 +170,7 @@ impl Fixture {
             .await
             .expect("seed space");
         tx.commit().await.expect("commit space");
+        drop(lease);
         sqlx::query(
             "INSERT INTO memory_subjects \
              (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
@@ -174,7 +180,7 @@ impl Fixture {
         .bind(SPACE)
         .bind(SUBJECT)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("seed subject");
         for (grant_id, capabilities) in [
@@ -195,7 +201,7 @@ impl Fixture {
             .bind(PRINCIPAL)
             .bind(capabilities.to_string())
             .bind(NOW)
-            .execute(&pool)
+            .execute(&mut *connection.acquire().await.expect("conn"))
             .await
             .expect("seed grant");
         }
@@ -221,7 +227,7 @@ impl Fixture {
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("seed the carrier entry");
         sqlx::query(
@@ -230,12 +236,12 @@ impl Fixture {
         .bind(SPACE)
         .bind(COLLECTION)
         .bind(CARRIER)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("seed the mind registry row");
 
-        seed_record(&pool, "rec_north_gate", "the north gate is closed").await;
-        seed_record(&pool, "rec_market", "the market opens at dawn").await;
+        seed_record(&connection, "rec_north_gate", "the north gate is closed").await;
+        seed_record(&connection, "rec_market", "the market opens at dawn").await;
         Self {
             dir,
             store,
@@ -246,7 +252,7 @@ impl Fixture {
     /// The second Mind: its own space, subject, records, carrier entry and registry row, ready
     /// for a peer admitted to it alone.
     async fn seed_second_mind(&self) {
-        let pool = self.store.pool();
+        let connection = self.store.connection();
         for statement in [
             format!(
                 "INSERT INTO memory_spaces \
@@ -262,7 +268,7 @@ impl Fixture {
             ),
         ] {
             sqlx::query(sqlx::AssertSqlSafe(statement))
-                .execute(&pool)
+                .execute(&mut *connection.acquire().await.expect("conn"))
                 .await
                 .expect("seed the second mind");
         }
@@ -288,7 +294,7 @@ impl Fixture {
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("seed the second mind's carrier entry");
         sqlx::query(
@@ -297,18 +303,18 @@ impl Fixture {
         .bind(SPACE_TWO)
         .bind(COLLECTION_TWO)
         .bind(CARRIER_TWO)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("seed the second mind's registry row");
         seed_record_in(
-            &pool,
+            &connection,
             SPACE_TWO,
             "rec_north_gate_two",
             "the north gate is closed",
         )
         .await;
         seed_record_in(
-            &pool,
+            &connection,
             SPACE_TWO,
             "rec_market_two",
             "the market opens at dawn",
@@ -329,7 +335,7 @@ impl Fixture {
         .bind(principal)
         .bind(json!(capabilities).to_string())
         .bind(NOW)
-        .execute(&self.store.pool())
+        .execute(&mut *self.store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed grant");
     }
@@ -347,7 +353,7 @@ impl Fixture {
         .bind(principal)
         .bind(json!(capabilities).to_string())
         .bind(NOW)
-        .execute(&self.store.pool())
+        .execute(&mut *self.store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed grant");
     }
@@ -365,7 +371,7 @@ impl Fixture {
         .bind(principal)
         .bind(json!(capabilities).to_string())
         .bind(NOW)
-        .execute(&self.store.pool())
+        .execute(&mut *self.store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed grant");
     }
@@ -396,8 +402,9 @@ impl Fixture {
             .publish(&attempt, &staged)
             .await
             .expect("a published head");
-        let pool = self.store.pool();
-        let mut tx = pool.begin().await.expect("begin the row");
+        let connection = self.store.connection();
+        let mut lease = connection.acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the row");
         match write_entry(
             &mut tx,
             collection,
@@ -426,8 +433,9 @@ impl Fixture {
             SpokeResult::Reject(reject) => panic!("the disclosure record: {reject:?}"),
         }
         tx.commit().await.expect("commit the disclosure row");
+        drop(lease);
         if let SpokeResult::Reject(reject) =
-            catch_up_collection(&pool, store.as_ref(), collection).await
+            catch_up_collection(&connection, store.as_ref(), collection).await
         {
             panic!("the projection walk: {reject:?}");
         }
@@ -437,7 +445,8 @@ impl Fixture {
     /// `entry_type "character"` and the create's own default grant admits the fixture principal.
     async fn create_standard_mind(&self, mind: &str) -> MindId {
         let id = MindId::new(mind);
-        let mut tx = self.store.pool().begin().await.expect("begin the Mind");
+        let mut lease = self.store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the Mind");
         expect_ok(
             mindcore_sqlite::minds::create(
                 &mut tx,
@@ -451,12 +460,13 @@ impl Fixture {
             "the production Mind",
         );
         tx.commit().await.expect("commit the Mind");
+        drop(lease);
         id
     }
 
     /// Seed one extra Mind-shaped space: its registry row, collection, carrier row and read grant.
     async fn seed_extra_mind(&self, space: &str, collection: &str, carrier: &str) {
-        let pool = self.store.pool();
+        let connection = self.store.connection();
         sqlx::query(
             "INSERT INTO memory_spaces \
              (space_id, display_name, authority_host_id, authority_generation, status, \
@@ -465,7 +475,7 @@ impl Fixture {
         )
         .bind(space)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("seed the extra space");
         sqlx::query(
@@ -477,7 +487,7 @@ impl Fixture {
         .bind(space)
         .bind(SUBJECT)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("seed the extra subject");
         sqlx::query(
@@ -502,7 +512,7 @@ impl Fixture {
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("seed the extra carrier");
         sqlx::query(
@@ -511,7 +521,7 @@ impl Fixture {
         .bind(space)
         .bind(collection)
         .bind(carrier)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("seed the extra registry row");
         self.grant_in(
@@ -527,7 +537,7 @@ impl Fixture {
     async fn revoke(&self, grant_id: &str) {
         sqlx::query("DELETE FROM memory_grants WHERE grant_id = ?")
             .bind(grant_id)
-            .execute(&self.store.pool())
+            .execute(&mut *self.store.connection().acquire().await.expect("conn"))
             .await
             .expect("drop the grant");
     }
@@ -562,11 +572,11 @@ impl Fixture {
     }
 }
 
-async fn seed_record(pool: &sqlx::SqlitePool, record_id: &str, text: &str) {
-    seed_record_in(pool, SPACE, record_id, text).await;
+async fn seed_record(connection: &ConnectionHandle, record_id: &str, text: &str) {
+    seed_record_in(connection, SPACE, record_id, text).await;
 }
 
-async fn seed_record_in(pool: &sqlx::SqlitePool, space: &str, record_id: &str, text: &str) {
+async fn seed_record_in(connection: &ConnectionHandle, space: &str, record_id: &str, text: &str) {
     sqlx::query(
         "INSERT INTO memory_records \
          (record_id, space_id, subject_id, kind, content_json, scope_visibility, \
@@ -589,7 +599,7 @@ async fn seed_record_in(pool: &sqlx::SqlitePool, space: &str, record_id: &str, t
     )
     .bind(NOW)
     .bind(NOW)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed record");
 }
@@ -598,7 +608,7 @@ async fn seed_record_in(pool: &sqlx::SqlitePool, space: &str, record_id: &str, t
 ///
 /// The deliberation proposal gate refuses basis evidence that carries no anchor, while the recall
 /// fixtures stay byte-identical for the tests that never install a reasoner.
-async fn anchor_record(pool: &sqlx::SqlitePool, record_id: &str) {
+async fn anchor_record(connection: &ConnectionHandle, record_id: &str) {
     let updated = sqlx::query("UPDATE memory_records SET provenance_json = ? WHERE record_id = ?")
         .bind(
             json!({
@@ -616,7 +626,7 @@ async fn anchor_record(pool: &sqlx::SqlitePool, record_id: &str) {
             .to_string(),
         )
         .bind(record_id)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("anchor the record");
     assert_eq!(updated.rows_affected(), 1, "a seeded record anchors");
@@ -1387,20 +1397,20 @@ fn packed_knowledge_ids(result: &Value) -> Vec<&str> {
 }
 
 /// The stored revision of one carrier entry, wherever its collection lives.
-async fn carrier_revision(pool: &sqlx::SqlitePool, collection: &str, entry_id: &str) -> i64 {
+async fn carrier_revision(connection: &ConnectionHandle, collection: &str, entry_id: &str) -> i64 {
     sqlx::query_scalar(
         "SELECT revision FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the carrier revision")
 }
 
 /// The assessor ids of one carrier's committed cognition rows, in append order.
 async fn carrier_assessors(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> Vec<String> {
@@ -1410,7 +1420,7 @@ async fn carrier_assessors(
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the carrier's cognition rows");
     payloads
@@ -1436,20 +1446,20 @@ struct CollectionState {
 }
 
 async fn collection_state(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     carrier: &str,
 ) -> CollectionState {
     let entries: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE collection = ?")
             .bind(collection)
-            .fetch_one(pool)
+            .fetch_one(&mut *connection.acquire().await.expect("conn"))
             .await
             .expect("count the collection's entries");
     let cognition: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM cognition_records WHERE collection = ?")
             .bind(collection)
-            .fetch_one(pool)
+            .fetch_one(&mut *connection.acquire().await.expect("conn"))
             .await
             .expect("count the collection's cognition rows");
     let (revision, updated_at): (i64, String) = sqlx::query_as(
@@ -1457,7 +1467,7 @@ async fn collection_state(
     )
     .bind(collection)
     .bind(carrier)
-    .fetch_one(pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the carrier's revision and update stamp");
     CollectionState {
@@ -1509,9 +1519,9 @@ fn assert_wire_deny<T: std::fmt::Debug>(result: SpokeResult<T>, op: &str, wire_c
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tenantless_principal_uses_existing_tools_without_opening_frame_repository() {
     let fixture = Fixture::open().await;
-    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
+    anchor_record(&fixture.store.connection(), "rec_north_gate").await;
     sqlx::query("UPDATE memory_grants SET capabilities_json = '[\"recall\",\"capture\"]', shared_access = 1 WHERE grant_id = 'grt_recall'")
-        .execute(&fixture.store.pool()).await.unwrap();
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn")).await.unwrap();
     let (dir, serve) = fixture.serve();
     let repo = tenant_root(dir.path())
         .join("tenants")
@@ -1722,8 +1732,8 @@ async fn the_route_caller_without_knowledge_read_recalls_with_an_empty_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_consumer_deliberates_through_the_composed_surface() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
-    anchor_record(&pool, "rec_north_gate").await;
+    let connection = fixture.store.connection();
+    anchor_record(&connection, "rec_north_gate").await;
     let (_dir, serve) = fixture.serve();
     let providers = MindProviders {
         reasoner: Some(Arc::new(NoChangeReasoner)),
@@ -1757,7 +1767,7 @@ async fn remote_consumer_deliberates_through_the_composed_surface() {
     )
     .bind(COLLECTION)
     .bind(CARRIER)
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the carrier revision");
     assert_eq!(
@@ -1780,7 +1790,7 @@ async fn deliberation_session(
     policy: Arc<dyn PolicyHook>,
 ) -> (TempDir, MindcoreServe, Session) {
     let fixture = Fixture::open().await;
-    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
+    anchor_record(&fixture.store.connection(), "rec_north_gate").await;
     let (dir, serve) = fixture.serve();
     let surface = surface(
         &serve,
@@ -1881,8 +1891,8 @@ async fn a_deliberation_judgment_identity_follows_the_attempt_content() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_consumer_holds_a_deliberation_with_a_valid_judgment() {
     let fixture = Fixture::open().await;
-    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
-    let pool = fixture.store.pool();
+    anchor_record(&fixture.store.connection(), "rec_north_gate").await;
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let providers = MindProviders {
         reasoner: Some(Arc::new(SettlingReasoner(SETTLING_RATIONALE))),
@@ -1916,7 +1926,7 @@ async fn remote_consumer_holds_a_deliberation_with_a_valid_judgment() {
     );
     assert_judgment(&result, "mindcore:needs_review");
     assert_eq!(
-        carrier_revision(&pool, COLLECTION, CARRIER).await,
+        carrier_revision(&connection, COLLECTION, CARRIER).await,
         1,
         "a needs_review verdict writes no cognition record"
     );
@@ -1927,8 +1937,8 @@ async fn remote_consumer_holds_a_deliberation_with_a_valid_judgment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_consumer_settles_a_deliberation_with_a_valid_judgment() {
     let fixture = Fixture::open().await;
-    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
-    let pool = fixture.store.pool();
+    anchor_record(&fixture.store.connection(), "rec_north_gate").await;
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let providers = MindProviders {
         reasoner: Some(Arc::new(SettlingReasoner(SETTLING_RATIONALE))),
@@ -1959,7 +1969,7 @@ async fn remote_consumer_settles_a_deliberation_with_a_valid_judgment() {
     assert_eq!(result["mind_state_version"], 2);
     assert_judgment(&result, "mindcore:settled");
     assert_eq!(
-        carrier_revision(&pool, COLLECTION, CARRIER).await,
+        carrier_revision(&connection, COLLECTION, CARRIER).await,
         2,
         "the settled branch commits the cognition record"
     );
@@ -1973,9 +1983,9 @@ async fn remote_consumer_settles_a_deliberation_with_a_valid_judgment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_cognition_serves_the_judgment_and_refuses_an_unadmitted_mind() {
     let fixture = Fixture::open().await;
-    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
+    anchor_record(&fixture.store.connection(), "rec_north_gate").await;
     fixture.seed_second_mind().await;
-    anchor_record(&fixture.store.pool(), "rec_north_gate_two").await;
+    anchor_record(&fixture.store.connection(), "rec_north_gate_two").await;
     fixture
         .grant_in_second("grt_recall_only", PEER_TWO_PRINCIPAL, &["recall"])
         .await;
@@ -2160,9 +2170,9 @@ fn assert_judgment(response: &Value, outcome: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_minds_settle_onto_their_own_carriers() {
     let fixture = Fixture::open().await;
-    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
+    anchor_record(&fixture.store.connection(), "rec_north_gate").await;
     fixture.seed_second_mind().await;
-    anchor_record(&fixture.store.pool(), "rec_north_gate_two").await;
+    anchor_record(&fixture.store.connection(), "rec_north_gate_two").await;
     fixture
         .grant_in_second(
             "grt_settle_peer_two",
@@ -2170,7 +2180,7 @@ async fn two_minds_settle_onto_their_own_carriers() {
             &["recall", "knowledge_read", "knowledge_write"],
         )
         .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let mut faces = faces(
         hello("runtime", &[]),
@@ -2185,7 +2195,7 @@ async fn two_minds_settle_onto_their_own_carriers() {
     let surface = surface(&serve, faces).await;
 
     let first = connect(&surface, &[DELIBERATE, RECALL_CONTEXT]).await;
-    let untouched = collection_state(&pool, COLLECTION_TWO, CARRIER_TWO).await;
+    let untouched = collection_state(&connection, COLLECTION_TWO, CARRIER_TWO).await;
     let settled = expect_ok(
         first
             .adapter
@@ -2200,30 +2210,30 @@ async fn two_minds_settle_onto_their_own_carriers() {
         settled["mind_state_version"], 2,
         "the write descends from its own carrier"
     );
-    assert_eq!(carrier_revision(&pool, COLLECTION, CARRIER).await, 2);
+    assert_eq!(carrier_revision(&connection, COLLECTION, CARRIER).await, 2);
     assert_eq!(
-        carrier_revision(&pool, COLLECTION_TWO, CARRIER_TWO).await,
+        carrier_revision(&connection, COLLECTION_TWO, CARRIER_TWO).await,
         1,
         "the second principal's carrier keeps its seeded revision"
     );
     assert_eq!(
-        carrier_assessors(&pool, COLLECTION, CARRIER).await,
+        carrier_assessors(&connection, COLLECTION, CARRIER).await,
         [PRINCIPAL]
     );
     assert!(
-        carrier_assessors(&pool, COLLECTION_TWO, CARRIER_TWO)
+        carrier_assessors(&connection, COLLECTION_TWO, CARRIER_TWO)
             .await
             .is_empty(),
         "the second collection carries no assessment"
     );
     assert_eq!(
-        collection_state(&pool, COLLECTION_TWO, CARRIER_TWO).await,
+        collection_state(&connection, COLLECTION_TWO, CARRIER_TWO).await,
         untouched,
         "the first call leaves the second collection's rows, carrier revision and update stamp unchanged"
     );
 
     let second = connect_as(&surface, &PEER_TWO_SEED, &[DELIBERATE, RECALL_CONTEXT]).await;
-    let untouched = collection_state(&pool, COLLECTION, CARRIER).await;
+    let untouched = collection_state(&connection, COLLECTION, CARRIER).await;
     let settled = expect_ok(
         second
             .adapter
@@ -2239,25 +2249,25 @@ async fn two_minds_settle_onto_their_own_carriers() {
         "the second write descends from its own carrier, never the first's"
     );
     assert_eq!(
-        carrier_revision(&pool, COLLECTION_TWO, CARRIER_TWO).await,
+        carrier_revision(&connection, COLLECTION_TWO, CARRIER_TWO).await,
         2
     );
     assert_eq!(
-        carrier_revision(&pool, COLLECTION, CARRIER).await,
+        carrier_revision(&connection, COLLECTION, CARRIER).await,
         2,
         "the first principal's carrier keeps the revision its own call left"
     );
     assert_eq!(
-        carrier_assessors(&pool, COLLECTION_TWO, CARRIER_TWO).await,
+        carrier_assessors(&connection, COLLECTION_TWO, CARRIER_TWO).await,
         [PEER_TWO_PRINCIPAL]
     );
     assert_eq!(
-        carrier_assessors(&pool, COLLECTION, CARRIER).await,
+        carrier_assessors(&connection, COLLECTION, CARRIER).await,
         [PRINCIPAL],
         "no second assessment landed on the first principal's carrier"
     );
     assert_eq!(
-        collection_state(&pool, COLLECTION, CARRIER).await,
+        collection_state(&connection, COLLECTION, CARRIER).await,
         untouched,
         "the second call leaves the first collection's rows, carrier revision and update stamp unchanged"
     );
@@ -2325,8 +2335,8 @@ async fn two_minds_settle_onto_their_own_carriers() {
         "the first Mind's recall never carries the second Mind's entry: {first_pack}"
     );
 
-    let first_before = collection_state(&pool, COLLECTION, CARRIER).await;
-    let second_before = collection_state(&pool, COLLECTION_TWO, CARRIER_TWO).await;
+    let first_before = collection_state(&connection, COLLECTION, CARRIER).await;
+    let second_before = collection_state(&connection, COLLECTION_TWO, CARRIER_TWO).await;
     let mut with_holder = deliberate_arguments();
     with_holder["holder"] =
         json!({ "kind": "knowledge_entry", "namespace": "mindcore", "id": CARRIER });
@@ -2340,12 +2350,12 @@ async fn two_minds_settle_onto_their_own_carriers() {
         "a retired holder member is the closed object's unknown-field refusal: {reject:?}"
     );
     assert_eq!(
-        collection_state(&pool, COLLECTION, CARRIER).await,
+        collection_state(&connection, COLLECTION, CARRIER).await,
         first_before,
         "a refused write settles nothing in either collection"
     );
     assert_eq!(
-        collection_state(&pool, COLLECTION_TWO, CARRIER_TWO).await,
+        collection_state(&connection, COLLECTION_TWO, CARRIER_TWO).await,
         second_before,
     );
 }
@@ -2359,7 +2369,7 @@ async fn a_space_with_no_registry_row_reaches_no_carrier() {
     fixture.seed_second_mind().await;
     sqlx::query("DELETE FROM minds WHERE space_id = ?")
         .bind(SPACE_TWO)
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("drop the registry row");
     fixture
@@ -2369,7 +2379,7 @@ async fn a_space_with_no_registry_row_reaches_no_carrier() {
             &["recall", "knowledge_read", "knowledge_write"],
         )
         .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let mut faces = faces(
         hello("runtime", &[]),
@@ -2407,7 +2417,7 @@ async fn a_space_with_no_registry_row_reaches_no_carrier() {
     )
     .bind(COLLECTION)
     .bind(CARRIER)
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the carrier revision");
     assert_eq!(
@@ -2440,10 +2450,10 @@ async fn a_space_with_no_registry_row_reaches_no_carrier() {
 async fn a_frozen_mind_serves_reads_and_refuses_a_freeze_gated_write() {
     let fixture = Fixture::open().await;
     fixture.grant("grt_capture", PRINCIPAL, &["capture"]).await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     sqlx::query("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
         .bind(SPACE)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("freeze the Mind");
     let (_dir, serve) = fixture.serve();
@@ -2494,7 +2504,7 @@ async fn a_frozen_mind_serves_reads_and_refuses_a_freeze_gated_write() {
         "a freeze-gated operation outside the allowlist is the frozen refusal: {rejection:?}"
     );
     let staged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
-        .fetch_one(&pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("count the candidates");
     assert_eq!(staged, 0, "a frozen Mind stages nothing");
@@ -2555,7 +2565,7 @@ async fn a_strangers_malformed_grant_row_cannot_leak_the_minds_existence() {
     )
     .bind(SPACE_TWO)
     .bind(NOW)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("seed the stranger's malformed grant");
     let (_dir, serve) = fixture.serve();
@@ -2595,11 +2605,11 @@ async fn a_strangers_malformed_grant_row_cannot_leak_the_minds_existence() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_grant_with_an_unparseable_expiry_is_dead_to_deliberate() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     sqlx::query(
         "UPDATE memory_grants SET expires_at = 'not-a-time' WHERE grant_id = 'grt_knowledge'",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("corrupt the expiry");
     let (_dir, serve) = fixture.serve();
@@ -2638,7 +2648,7 @@ async fn a_grant_with_an_unparseable_expiry_is_dead_to_deliberate() {
     );
 
     sqlx::query("UPDATE memory_grants SET expires_at = 'not-a-time' WHERE grant_id = 'grt_recall'")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("corrupt the recall expiry");
     let rejected = expect_reject(
@@ -2662,7 +2672,7 @@ async fn a_grant_with_an_unparseable_expiry_is_dead_to_deliberate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_grant_revoked_before_the_call_refuses_deliberate() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let mut faces = faces(
         hello("runtime", &[]),
@@ -2679,7 +2689,7 @@ async fn a_grant_revoked_before_the_call_refuses_deliberate() {
     sqlx::query(
         "UPDATE memory_grants SET revoked_at = '2026-11-21T01:00:00Z' WHERE grant_id = 'grt_knowledge'",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("revoke the grant");
     let uncovered = expect_reject(
@@ -2698,7 +2708,7 @@ async fn a_grant_revoked_before_the_call_refuses_deliberate() {
     sqlx::query(
         "UPDATE memory_grants SET revoked_at = '2026-11-21T01:00:00Z' WHERE grant_id = 'grt_recall'",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("revoke the recall grant");
     let reject = expect_reject(
@@ -2724,7 +2734,7 @@ async fn a_grant_revoked_before_the_call_refuses_deliberate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deliberate_refuses_the_subject_before_the_knowledge_coverage() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     fixture.revoke("grt_recall").await;
     fixture.revoke("grt_knowledge").await;
     sqlx::query(
@@ -2736,7 +2746,7 @@ async fn deliberate_refuses_the_subject_before_the_knowledge_coverage() {
     .bind(SPACE)
     .bind(PRINCIPAL)
     .bind(NOW)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed the elsewhere recall grant");
     let (_dir, serve) = fixture.serve();
@@ -2785,7 +2795,7 @@ async fn deliberate_refuses_the_subject_before_the_knowledge_coverage() {
     .bind(SUBJECT)
     .bind(PRINCIPAL)
     .bind(NOW)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed the subject recall grant");
     let coverage = expect_reject(
@@ -2805,7 +2815,7 @@ async fn deliberate_refuses_the_subject_before_the_knowledge_coverage() {
         "the two refusals are different answers in the plan's order"
     );
     assert_eq!(
-        carrier_revision(&pool, COLLECTION, CARRIER).await,
+        carrier_revision(&connection, COLLECTION, CARRIER).await,
         1,
         "neither refusal writes a judgment"
     );
@@ -2941,10 +2951,10 @@ async fn memory_ops_are_served_only_when_the_host_attaches_the_face() {
     assert_eq!(body["total_authorized"], 7);
 }
 
-/// A host memory service that serves `memory.grants.list` through the adapter over one pool, so
+/// A host memory service that serves `memory.grants.list` through the adapter over one connection, so
 /// the admin view of the listing can be driven on a signed session.
 struct GrantsListFace {
-    pool: sqlx::SqlitePool,
+    connection: ConnectionHandle,
     admission: MemoryAdmission,
 }
 
@@ -2962,7 +2972,17 @@ impl RemoteMemoryService for GrantsListFace {
             SpokeResult::Ok(principal) => principal,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!("the fixture grants face could not begin: {error}"),
+                    None,
+                )
+            }
+        };
+        let mut tx = match lease.transaction().await {
             Ok(tx) => tx,
             Err(error) => {
                 return spoke_reject(
@@ -2976,6 +2996,7 @@ impl RemoteMemoryService for GrantsListFace {
             .list_grants(&mut tx, &principal, payload)
             .await;
         let _ = tx.rollback().await;
+        drop(lease);
         match stage {
             SpokeResult::Ok(MemoryStage::Ready(body)) => SpokeResult::Ok(body),
             SpokeResult::Ok(_) => spoke_reject(
@@ -2998,7 +3019,7 @@ impl ServedMemory for GrantsListFace {}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_admin_grant_view_reads_the_space_and_moves_its_marker() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     fixture.grant("grt_admin_view", PRINCIPAL, &["admin"]).await;
     fixture
         .grant("grt_peer_two_recall", PEER_TWO_PRINCIPAL, &["recall"])
@@ -3013,14 +3034,14 @@ async fn the_admin_grant_view_reads_the_space_and_moves_its_marker() {
          VALUES ('grant_a_bad', '{SPACE}', NULL, 'prn_stranger', CAST(X'80' AS TEXT), '[]', 0, \
           NULL, NULL, 1, '{NOW}')"
     )))
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed the undecodable row");
     let (_dir, serve) = fixture.serve();
     let mut faces = faces(
         hello("runtime", &[]),
         Some(Arc::new(GrantsListFace {
-            pool: pool.clone(),
+            connection: connection.clone(),
             admission: two_principal_admission(),
         })),
         MindProviders::default(),
@@ -3119,7 +3140,7 @@ async fn the_admin_grant_view_reads_the_space_and_moves_its_marker() {
         "UPDATE memory_grants SET revision = 2, capabilities_json = '[\"recall\",\"capture\"]' \
          WHERE grant_id = 'grt_peer_two_recall'",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("change another principal's grant");
     let stale = expect_reject(
@@ -3149,7 +3170,7 @@ async fn transfer_is_advertised_and_served_when_the_service_reports_all_five() {
         .grant("grt_transfer", PRINCIPAL, &["transfer", "admin"])
         .await;
     let service = Arc::new(TransferService::new(
-        fixture.store.pool(),
+        fixture.store.connection(),
         principal_admission(),
     ));
     let (_dir, serve) = fixture.serve();
@@ -3276,7 +3297,7 @@ async fn a_transfer_receipt_is_polled_on_the_same_signed_session() {
         .grant("grt_transfer", PRINCIPAL, &["transfer", "admin"])
         .await;
     let service = Arc::new(TransferService::new(
-        fixture.store.pool(),
+        fixture.store.connection(),
         principal_admission(),
     ));
     assert!(
@@ -3556,14 +3577,14 @@ fn axes_identity(model_version: &str) -> EmbeddingIdentity {
 }
 
 /// How many stored vectors one identity's partition holds.
-async fn vector_rows(pool: &sqlx::SqlitePool, model_version: &str) -> i64 {
+async fn vector_rows(connection: &ConnectionHandle, model_version: &str) -> i64 {
     let hash = expect_ok(
         mindcore_sqlite::vectors::identity_hash("local", "axes", model_version, 2),
         "hash the serving identity",
     );
     sqlx::query_scalar("SELECT COUNT(*) FROM memory_embedding_vectors WHERE identity_hash = ?")
         .bind(hash)
-        .fetch_one(pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("count one identity's vectors")
 }
@@ -3581,7 +3602,7 @@ fn query_recall_arguments() -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retiring_an_identity_clears_its_slot_and_partition() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let embedder = Arc::new(RotatingEmbedder::new(
         axes_identity("1"),
@@ -3609,7 +3630,7 @@ async fn retiring_an_identity_clears_its_slot_and_partition() {
         "recall under identity 1",
     );
     assert_eq!(
-        vector_rows(&pool, "1").await,
+        vector_rows(&connection, "1").await,
         2,
         "the serving identity stores one row per live record"
     );
@@ -3622,7 +3643,7 @@ async fn retiring_an_identity_clears_its_slot_and_partition() {
             .await,
         "recall under identity 2",
     );
-    assert_eq!(vector_rows(&pool, "2").await, 2);
+    assert_eq!(vector_rows(&connection, "2").await, 2);
 
     let deleted = expect_ok(
         surface.retire_embedding_identity(&axes_identity("1")).await,
@@ -3630,12 +3651,12 @@ async fn retiring_an_identity_clears_its_slot_and_partition() {
     );
     assert_eq!(deleted, 2, "retirement reports the rows it deleted");
     assert_eq!(
-        vector_rows(&pool, "1").await,
+        vector_rows(&connection, "1").await,
         0,
         "the retired partition is empty"
     );
     assert_eq!(
-        vector_rows(&pool, "2").await,
+        vector_rows(&connection, "2").await,
         2,
         "another identity's rows survive"
     );
@@ -3675,7 +3696,7 @@ async fn retiring_an_identity_clears_its_slot_and_partition() {
         "the retired identity re-embeds its query and its rows"
     );
     assert_eq!(
-        vector_rows(&pool, "1").await,
+        vector_rows(&connection, "1").await,
         2,
         "the retired identity fills its partition again"
     );
@@ -3687,7 +3708,7 @@ async fn retiring_an_identity_clears_its_slot_and_partition() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retiring_a_warm_identity_forces_its_next_query_embed() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let embedder = Arc::new(RotatingEmbedder::new(
         axes_identity("1"),
@@ -3723,7 +3744,7 @@ async fn retiring_a_warm_identity_forces_its_next_query_embed() {
     );
     let warm = embedder.embedded().len();
     assert_eq!(
-        vector_rows(&pool, "1").await,
+        vector_rows(&connection, "1").await,
         2,
         "identity 1 stores one row per live record"
     );
@@ -3789,17 +3810,17 @@ async fn retiring_a_warm_identity_forces_its_next_query_embed() {
         "another identity's query slot survives the retirement"
     );
     assert_eq!(
-        vector_rows(&pool, "2").await,
+        vector_rows(&connection, "2").await,
         2,
         "another identity's rows survive the retirement"
     );
 }
 
-/// A host memory service that routes `memory.spaces.create` to the adapter over one pool, so a
+/// A host memory service that routes `memory.spaces.create` to the adapter over one connection, so a
 /// peer creates a Mind on a signed session. The service is the caller of the transaction, as
 /// `TransferService` is: `BEGIN IMMEDIATE`, the adapter, then commit only after `Ready`.
 struct CreateSpaceFace {
-    pool: sqlx::SqlitePool,
+    connection: ConnectionHandle,
     admission: MemoryAdmission,
 }
 
@@ -3859,7 +3880,17 @@ impl RemoteMemoryService for CreateSpaceFace {
             SpokeResult::Ok(principal) => principal,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!("the fixture create face could not begin: {error}"),
+                    None,
+                )
+            }
+        };
+        let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(tx) => tx,
             Err(error) => {
                 return spoke_reject(
@@ -3884,6 +3915,7 @@ impl RemoteMemoryService for CreateSpaceFace {
             ),
             SpokeResult::Reject(reject) => {
                 let _ = tx.rollback().await;
+                drop(lease);
                 SpokeResult::Reject(reject)
             }
         }
@@ -3899,14 +3931,14 @@ impl ServedMemory for CreateSpaceFace {}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_creates_a_mind_through_the_signed_loopback() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = surface(
         &serve,
         faces(
             hello("runtime", &["spoke-memory"]),
             Some(Arc::new(CreateSpaceFace {
-                pool: pool.clone(),
+                connection: connection.clone(),
                 admission: principal_admission(),
             })),
             MindProviders::default(),
@@ -3921,21 +3953,21 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
     let session = connect(&surface, &["spoke-memory"]).await;
     session.wire.drain();
 
-    let grants = |pool: sqlx::SqlitePool, space: &'static str| async move {
+    let grants = |connection: ConnectionHandle, space: &'static str| async move {
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_grants WHERE space_id = ?")
             .bind(space)
-            .fetch_one(&pool)
+            .fetch_one(&mut *connection.acquire().await.expect("conn"))
             .await
             .expect("count the grants")
     };
-    let receipts = |pool: sqlx::SqlitePool, space: &'static str| async move {
+    let receipts = |connection: ConnectionHandle, space: &'static str| async move {
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_receipts WHERE space_id = ?")
             .bind(space)
-            .fetch_one(&pool)
+            .fetch_one(&mut *connection.acquire().await.expect("conn"))
             .await
             .expect("count the receipts")
     };
-    let mind_rows = |pool: sqlx::SqlitePool, space: &'static str| async move {
+    let mind_rows = |connection: ConnectionHandle, space: &'static str| async move {
         let space_row = sqlx::query_scalar::<_, String>(
             "SELECT json_object('space_id', space_id, 'display_name', display_name, \
              'authority_host_id', authority_host_id, 'authority_generation', \
@@ -3943,7 +3975,7 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
              'created_at', created_at) FROM memory_spaces WHERE space_id = ?",
         )
         .bind(space)
-        .fetch_one(&pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("the space row");
         let registry = sqlx::query_scalar::<_, String>(
@@ -3952,7 +3984,7 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
              FROM minds WHERE space_id = ?",
         )
         .bind(space)
-        .fetch_one(&pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("the registry row");
         let carrier = sqlx::query_scalar::<_, String>(
@@ -3964,7 +3996,7 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
         )
         .bind(format!("mind:{space}"))
         .bind(CARRIER)
-        .fetch_one(&pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("the carrier entry");
         let grants: Vec<String> = sqlx::query_scalar(
@@ -3976,7 +4008,7 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
              FROM memory_grants WHERE space_id = ? ORDER BY grant_id",
         )
         .bind(space)
-        .fetch_all(&pool)
+        .fetch_all(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("the grant rows");
         let row = |json: String| serde_json::from_str::<Value>(&json).expect("the row's json");
@@ -4006,13 +4038,13 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
     assert_eq!(created["result"]["status"], json!("active"));
     assert_eq!(created["result"]["revision"], json!(1));
     let first_receipt = created["receipt_id"].clone();
-    let grants_after_create = grants(pool.clone(), "spc_wire").await;
+    let grants_after_create = grants(connection.clone(), "spc_wire").await;
     assert_eq!(
         grants_after_create, 1,
         "a create writes one default grant row"
     );
     assert_eq!(
-        receipts(pool.clone(), "spc_wire").await,
+        receipts(connection.clone(), "spc_wire").await,
         1,
         "a create records one committed receipt"
     );
@@ -4027,7 +4059,7 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
         "SELECT capabilities_json, principal_id, subject_id, context_ids_json, expires_at \
          FROM memory_grants WHERE space_id = 'spc_wire'",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("the creator's grant row");
     assert_eq!(
@@ -4051,7 +4083,7 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
     assert_eq!(contexts, "[]", "the default grant restricts no context");
     assert_eq!(expires, None, "the default grant never expires");
 
-    let mind_before = mind_rows(pool.clone(), "spc_wire").await;
+    let mind_before = mind_rows(connection.clone(), "spc_wire").await;
     assert_eq!(
         mind_before.1,
         json!({
@@ -4090,12 +4122,12 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
     assert_eq!(replay["receipt_id"], first_receipt);
     assert_eq!(replay["result"], created["result"]);
     assert_eq!(
-        grants(pool.clone(), "spc_wire").await,
+        grants(connection.clone(), "spc_wire").await,
         1,
         "a replay writes nothing"
     );
     assert_eq!(
-        receipts(pool.clone(), "spc_wire").await,
+        receipts(connection.clone(), "spc_wire").await,
         1,
         "a replay records no second receipt"
     );
@@ -4118,24 +4150,24 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
         "the revision did not move"
     );
     assert_eq!(
-        receipts(pool.clone(), "spc_wire").await,
+        receipts(connection.clone(), "spc_wire").await,
         2,
         "a fresh key records its own receipt"
     );
     assert_eq!(
-        grants(pool.clone(), "spc_wire").await,
+        grants(connection.clone(), "spc_wire").await,
         1,
         "a repeat writes no second grant row"
     );
     assert_eq!(
-        mind_rows(pool.clone(), "spc_wire").await,
+        mind_rows(connection.clone(), "spc_wire").await,
         mind_before,
         "a repeat writes nothing but its receipt"
     );
     let (status, revision): (String, i64) =
         sqlx::query_as("SELECT status, revision FROM memory_spaces WHERE space_id = ?")
             .bind("spc_wire")
-            .fetch_one(&pool)
+            .fetch_one(&mut *connection.acquire().await.expect("conn"))
             .await
             .expect("the space row");
     assert_eq!(status, "active");
@@ -4152,14 +4184,14 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signed_create_of_an_existing_mind_without_admin_learns_nothing() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = surface(
         &serve,
         faces(
             hello("runtime", &["spoke-memory"]),
             Some(Arc::new(CreateSpaceFace {
-                pool: pool.clone(),
+                connection: connection.clone(),
                 admission: principal_admission(),
             })),
             MindProviders::default(),
@@ -4197,7 +4229,7 @@ async fn a_signed_create_of_an_existing_mind_without_admin_learns_nothing() {
     let receipts: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM memory_receipts WHERE space_id = ?")
             .bind(SPACE)
-            .fetch_one(&pool)
+            .fetch_one(&mut *connection.acquire().await.expect("conn"))
             .await
             .expect("count the receipts");
     assert_eq!(receipts, 0, "a refused create stages no receipt");
@@ -4208,10 +4240,10 @@ async fn a_signed_create_of_an_existing_mind_without_admin_learns_nothing() {
 async fn a_signed_create_of_a_frozen_mind_answers_space_frozen() {
     let fixture = Fixture::open().await;
     fixture.grant("grt_admin", PRINCIPAL, &["admin"]).await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     sqlx::query("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
         .bind(SPACE)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("freeze the Mind");
     let (_dir, serve) = fixture.serve();
@@ -4220,7 +4252,7 @@ async fn a_signed_create_of_a_frozen_mind_answers_space_frozen() {
         faces(
             hello("runtime", &["spoke-memory"]),
             Some(Arc::new(CreateSpaceFace {
-                pool: pool.clone(),
+                connection: connection.clone(),
                 admission: principal_admission(),
             })),
             MindProviders::default(),
@@ -4248,7 +4280,7 @@ async fn a_signed_create_of_a_frozen_mind_answers_space_frozen() {
     let receipts: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM memory_receipts WHERE space_id = ?")
             .bind(SPACE)
-            .fetch_one(&pool)
+            .fetch_one(&mut *connection.acquire().await.expect("conn"))
             .await
             .expect("count the receipts");
     assert_eq!(receipts, 0, "a frozen Mind stages no receipt");
@@ -4521,7 +4553,8 @@ mod tenant_boundary {
         let store = MindStore::open(&root.join("tenants").join(tenant).join("authority.sqlite3"))
             .await
             .expect("open the tenant's authority");
-        let mut tx = store.pool().begin().await.expect("begin");
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin");
         expect_ok(
             mindcore_sqlite::minds::create(
                 &mut tx,
@@ -4535,6 +4568,7 @@ mod tenant_boundary {
             "create the Mind in the tenant",
         );
         tx.commit().await.expect("commit the Mind");
+        drop(lease);
         if let Some(reader) = reader {
             sqlx::query(
                 "INSERT INTO memory_grants \
@@ -4547,7 +4581,7 @@ mod tenant_boundary {
             .bind(reader)
             .bind(json!(["knowledge_read"]).to_string())
             .bind(NOW)
-            .execute(&store.pool())
+            .execute(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("seed the reader's grant");
         }
@@ -4772,7 +4806,7 @@ mod tenant_boundary {
         let landed: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = ?")
                 .bind("ke_forged_tenant")
-                .fetch_one(&acme.pool)
+                .fetch_one(&mut *acme.connection.acquire().await.expect("conn"))
                 .await
                 .expect("count acme's rows");
         assert_eq!(
@@ -4781,7 +4815,7 @@ mod tenant_boundary {
         );
         let globex = expect_ok(tenants.for_tenant("globex").await, "globex");
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries")
-            .fetch_one(&globex.pool)
+            .fetch_one(&mut *globex.connection.acquire().await.expect("conn"))
             .await
             .expect("count globex's rows");
         assert_eq!(rows, 0, "the forged tenant holds no row the put wrote");
@@ -4850,7 +4884,7 @@ mod tenant_boundary {
     /// The prune dedup selects the tenant, not the host. The surface's host database is a distinct
     /// file from the tenant's authority — the split daemon startup actually has — and a Mind
     /// registered only in the tenant still prunes: the registry read and the dedup row land on the
-    /// tenant's pool. A dedup store resolved against the host would answer `RECEIPT_EXPIRED` here
+    /// tenant's connection. A dedup store resolved against the host would answer `RECEIPT_EXPIRED` here
     /// and the prune would never run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_prune_on_a_tenant_only_mind_settles_on_that_tenants_authority() {
@@ -4874,7 +4908,7 @@ mod tenant_boundary {
                 &MindId::new(SPACE),
             ))
             .bind("ke_history")
-            .fetch_one(&tenant_store.pool())
+            .fetch_one(&mut *tenant_store.connection().acquire().await.expect("conn"))
             .await
             .expect("read the revision");
             expect_ok(
@@ -4934,7 +4968,7 @@ mod tenant_boundary {
         );
         let acme = expect_ok(tenants.for_tenant("acme").await, "acme");
         let recorded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_dedup")
-            .fetch_one(&acme.pool)
+            .fetch_one(&mut *acme.connection.acquire().await.expect("conn"))
             .await
             .expect("count the tenant's dedup rows");
         assert_eq!(recorded, 1, "the outcome settled on the tenant's authority");
@@ -4943,7 +4977,7 @@ mod tenant_boundary {
             .await
             .expect("reopen the host database");
         let on_host: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_dedup")
-            .fetch_one(&host_store.pool())
+            .fetch_one(&mut *host_store.connection().acquire().await.expect("conn"))
             .await
             .expect("count the host's dedup rows");
         assert_eq!(on_host, 0, "nothing was written on the host database");
@@ -5062,7 +5096,7 @@ mod tenant_boundary {
         .bind("p_writer")
         .bind(json!(["knowledge_write", "knowledge_read"]).to_string())
         .bind(NOW)
-        .execute(&acme_store.pool())
+        .execute(&mut *acme_store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed the writer's grant");
         // A legacy row under the reserved prefix, seeded before activation so its
@@ -5070,7 +5104,8 @@ mod tenant_boundary {
         let seeded_collection = mindcore_sqlite::minds::knowledge_collection_of(
             &mindcore_base::ids::MindId::new(SPACE),
         );
-        let mut seed = acme_store.pool().begin().await.expect("begin the row seed");
+        let mut lease = acme_store.connection().acquire().await.expect("conn");
+        let mut seed = lease.transaction().await.expect("begin the row seed");
         let seeded = serde_json::from_value::<KnowledgeEntry>(json!({
             "schema_version": 1,
             "entry_id": "spec.occupied",
@@ -5087,13 +5122,14 @@ mod tenant_boundary {
             other => panic!("seed the occupied row: {other:?}"),
         }
         seed.commit().await.expect("commit the occupied row");
+        drop(lease);
         let database = root
             .path()
             .join("tenants")
             .join("acme")
             .join("authority.sqlite3");
         expect_ok(
-            mindcore_sqlite::entry::activate(&acme_store.pool()).await,
+            mindcore_sqlite::entry::activate(&acme_store.connection()).await,
             "activate acme",
         );
         acme_store.close().await;
@@ -5181,12 +5217,12 @@ mod tenant_boundary {
         assert_eq!(receipt_state(&created), "committed");
         assert_eq!(created["revision"], 1);
         assert_eq!(
-            claimed_state(&tenant.pool(), "spec.policy").await,
+            claimed_state(&tenant.connection(), "spec.policy").await,
             "Published",
             "the gate claimed the id"
         );
         assert_eq!(
-            row_types_of(&tenant.pool(), "spec.policy").await,
+            row_types_of(&tenant.connection(), "spec.policy").await,
             vec!["spec".to_owned()],
             "the publish seats the document's own metadata row and no dynamic row"
         );
@@ -5226,17 +5262,19 @@ mod tenant_boundary {
         );
         assert_eq!(staging_refs(), staged, "the retry staged nothing");
         assert_eq!(
-            row_types_of(&tenant.pool(), "spec.policy").await,
+            row_types_of(&tenant.connection(), "spec.policy").await,
             vec!["spec".to_owned()],
             "the retry added no row and rewrote none"
         );
         assert_eq!(
-            claimed_state(&tenant.pool(), "spec.policy").await,
+            claimed_state(&tenant.connection(), "spec.policy").await,
             "Published",
             "the document is unchanged at v1"
         );
         let row =
-            match mindcore_sqlite::entry::read_intent(&tenant.pool(), "p_writer", "req-w1").await {
+            match mindcore_sqlite::entry::read_intent(&tenant.connection(), "p_writer", "req-w1")
+                .await
+            {
                 SpokeResult::Ok(Some(row)) => row,
                 other => panic!("the settled intent row: {other:?}"),
             };
@@ -5262,12 +5300,12 @@ mod tenant_boundary {
             "occupied reject: {occupied:?}"
         );
         assert_eq!(
-            rows_of(&tenant.pool(), "spec.occupied").await,
+            rows_of(&tenant.connection(), "spec.occupied").await,
             1,
             "the row survives"
         );
         assert_eq!(
-            claimed_state(&tenant.pool(), "spec.occupied").await,
+            claimed_state(&tenant.connection(), "spec.occupied").await,
             "LegacyOccupied",
             "no document claimed the id"
         );
@@ -5307,7 +5345,7 @@ mod tenant_boundary {
         );
         assert_eq!(staging_refs(), staged, "nothing staged");
         assert_eq!(
-            claimed_state(&tenant.pool(), "spec.occupied").await,
+            claimed_state(&tenant.connection(), "spec.occupied").await,
             "LegacyOccupied",
             "the claim is unchanged"
         );
@@ -5361,7 +5399,7 @@ mod tenant_boundary {
             "the refusal names the caller's fence: {stale:?}"
         );
         assert_eq!(
-            claimed_state(&tenant.pool(), "spec.policy").await,
+            claimed_state(&tenant.connection(), "spec.policy").await,
             "Published",
             "the refused retry changed nothing"
         );
@@ -5420,7 +5458,7 @@ mod tenant_boundary {
             Some("DOCUMENT_REF_MISMATCH")
         );
         assert_eq!(
-            rows_of(&tenant.pool(), "spec.mismatch").await,
+            rows_of(&tenant.connection(), "spec.mismatch").await,
             0,
             "nothing was written"
         );
@@ -5449,7 +5487,7 @@ mod tenant_boundary {
             "the wire dynamic write",
         ));
         assert_eq!(legacy["entry_id"], "ke_wire_plain");
-        assert_eq!(rows_of(&tenant.pool(), "ke_wire_plain").await, 1);
+        assert_eq!(rows_of(&tenant.connection(), "ke_wire_plain").await, 1);
         let reserved: KnowledgeEntry = serde_json::from_value(json!({
             "schema_version": 1,
             "entry_id": "spec.reserved",
@@ -5481,7 +5519,7 @@ mod tenant_boundary {
         );
         assert!(
             matches!(
-                mindcore_sqlite::entry::is_activated(&tenant.pool()).await,
+                mindcore_sqlite::entry::is_activated(&tenant.connection()).await,
                 SpokeResult::Ok(true)
             ),
             "the tenant is the one every refusal judged"
@@ -5514,7 +5552,9 @@ mod tenant_boundary {
         // The same request carrying the recorded digest echoes it as a string; both shapes are
         // admitted by the advertised output.
         let recorded =
-            match mindcore_sqlite::entry::read_intent(&tenant.pool(), "p_writer", "req-w2").await {
+            match mindcore_sqlite::entry::read_intent(&tenant.connection(), "p_writer", "req-w2")
+                .await
+            {
                 SpokeResult::Ok(Some(intent)) => intent.request_digest,
                 other => panic!("the update's intent row: {other:?}"),
             };
@@ -5718,7 +5758,7 @@ mod tenant_boundary {
         assert_eq!(conflict.code, SpokeRejectCode::IdempotencyConflict);
 
         assert_eq!(
-            claimed_state(&tenant.pool(), "spec.policy").await,
+            claimed_state(&tenant.connection(), "spec.policy").await,
             "Published",
             "the deleted document's claim is still the one publication left"
         );
@@ -5729,9 +5769,9 @@ mod tenant_boundary {
         serde_json::to_value(entry).expect("the served entry serializes")
     }
 
-    async fn claimed_state(pool: &sqlx::SqlitePool, entry_id: &str) -> String {
+    async fn claimed_state(connection: &ConnectionHandle, entry_id: &str) -> String {
         match mindcore_sqlite::entry::read_claim(
-            pool,
+            connection,
             &mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(
                 SPACE,
             )),
@@ -5746,7 +5786,7 @@ mod tenant_boundary {
 
     /// The entry types of the rows one id owns: a published document's own metadata row is the one
     /// a publish leaves, and no dynamic row may share the id.
-    async fn row_types_of(pool: &sqlx::SqlitePool, entry_id: &str) -> Vec<String> {
+    async fn row_types_of(connection: &ConnectionHandle, entry_id: &str) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT json_extract(payload, '$.entry_type') FROM knowledge_entries \
              WHERE collection = ? AND entry_id = ?",
@@ -5755,12 +5795,12 @@ mod tenant_boundary {
             &mindcore_base::ids::MindId::new(SPACE),
         ))
         .bind(entry_id)
-        .fetch_all(pool)
+        .fetch_all(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("the row types")
     }
 
-    async fn rows_of(pool: &sqlx::SqlitePool, entry_id: &str) -> i64 {
+    async fn rows_of(connection: &ConnectionHandle, entry_id: &str) -> i64 {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
         )
@@ -5768,7 +5808,7 @@ mod tenant_boundary {
             &mindcore_base::ids::MindId::new(SPACE),
         ))
         .bind(entry_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("count the rows")
     }
@@ -5780,7 +5820,7 @@ mod tenant_boundary {
 async fn the_composed_knowledge_face_serves_the_admitted_minds_own_entries() {
     let fixture = Fixture::open().await;
     fixture.seed_second_mind().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = knowledge_surface(&serve, principal_admission()).await;
     assert!(
@@ -5809,7 +5849,7 @@ async fn the_composed_knowledge_face_serves_the_admitted_minds_own_entries() {
     )
     .bind(COLLECTION)
     .bind("ke_gate_note")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("count the appended records");
     assert_eq!(
@@ -5866,10 +5906,10 @@ async fn the_composed_knowledge_face_serves_the_admitted_minds_own_entries() {
 async fn the_knowledge_face_refuses_every_mind_it_does_not_admit_alike() {
     let fixture = Fixture::open().await;
     fixture.seed_second_mind().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     sqlx::query("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
         .bind(SPACE_TWO)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("freeze the second Mind");
     let (_dir, serve) = fixture.serve();
@@ -5926,12 +5966,12 @@ async fn the_knowledge_face_refuses_every_mind_it_does_not_admit_alike() {
     .bind(PEER_TWO_PRINCIPAL)
     .bind(json!(["knowledge_read"]).to_string())
     .bind(NOW)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("grant the peer its own Mind");
     sqlx::query("UPDATE memory_spaces SET status = 'active' WHERE space_id = ?")
         .bind(SPACE_TWO)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("unfreeze the second Mind");
     let widened = assert_scope_refusal(
@@ -6109,7 +6149,7 @@ async fn the_knowledge_face_authorizes_each_operation_on_the_callers_own_grant()
             &["knowledge_write"],
         )
         .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = knowledge_surface(&serve, three_principal_admission()).await;
 
@@ -6178,7 +6218,7 @@ async fn the_knowledge_face_authorizes_each_operation_on_the_callers_own_grant()
     )
     .bind(COLLECTION)
     .bind("ke_reader_write")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("count the refused entry");
     assert_eq!(written, 0, "a refused put writes nothing");
@@ -6212,7 +6252,7 @@ async fn the_knowledge_face_authorizes_each_operation_on_the_callers_own_grant()
     )
     .bind(COLLECTION)
     .bind("ke_writer_write")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("count the refused entry");
     assert_eq!(written, 0, "a write-only grant's put writes nothing");
@@ -6295,7 +6335,7 @@ async fn a_peer_supplied_caller_namespace_does_not_override_the_admitted_caller(
             &["knowledge_read"],
         )
         .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = knowledge_surface(&serve, two_principal_admission()).await;
     let forgery = Some(json!({ "mindcore_caller": { "principal": PRINCIPAL } }));
@@ -6356,7 +6396,7 @@ async fn a_peer_supplied_caller_namespace_does_not_override_the_admitted_caller(
     )
     .bind(COLLECTION)
     .bind("ke_forged")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("count the forged entry");
     assert_eq!(forged_rows, 0, "the forged put wrote nothing");
@@ -6376,7 +6416,7 @@ async fn a_peer_supplied_caller_namespace_does_not_override_the_admitted_caller(
     )
     .bind(COLLECTION)
     .bind("ke_forged")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("count the unscoped entry");
     assert_eq!(unscoped_rows, 0, "the unscoped put wrote nothing");
@@ -6404,7 +6444,7 @@ async fn a_peer_supplied_caller_namespace_does_not_override_the_admitted_caller(
     .bind(PRINCIPAL)
     .bind(json!(["knowledge_read", "knowledge_write"]).to_string())
     .bind(NOW)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("restore the covering grant");
 
@@ -6430,7 +6470,7 @@ async fn a_peer_supplied_caller_namespace_does_not_override_the_admitted_caller(
     )
     .bind(COLLECTION)
     .bind("ke_forged_contrast")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("count the contrast entry");
     assert_eq!(
@@ -6442,7 +6482,7 @@ async fn a_peer_supplied_caller_namespace_does_not_override_the_admitted_caller(
     )
     .bind(COLLECTION)
     .bind("ke_forged_contrast")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("count the contrast cognition record");
     assert_eq!(
@@ -6781,7 +6821,7 @@ mod raw_wire {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_responder_gate_order_puts_the_marker_and_shape_ahead_of_the_face() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     fixture
         .grant("grt_reader_raw", PRINCIPAL, &["knowledge_read"])
         .await;
@@ -6866,7 +6906,7 @@ async fn the_responder_gate_order_puts_the_marker_and_shape_ahead_of_the_face() 
         )
         .bind(COLLECTION)
         .bind(entry_id)
-        .fetch_one(&pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("count the refused entry");
         assert_eq!(rows, 0, "{entry_id} was never written by a refused op");
@@ -6906,13 +6946,13 @@ async fn the_same_scoped_request_is_served_once_the_marker_is_negotiated() {
 ///
 /// Connect maps every admission `Reject` to one `deny_knowledge_scope`, so a fault returned as a
 /// `Reject` would be byte-identical to a refusal. The admission therefore raises the fault through
-/// the one channel Connect distinguishes — a panic on its blocking pool, which it catches as that
+/// the one channel Connect distinguishes — a panic on its blocking connection, which it catches as that
 /// request's join error and answers `INTERNAL_ERROR`. This drives both halves through the same
 /// signed session, on the same Mind, with only the store's health differing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_storage_fault_during_admission_is_an_internal_error_not_a_refusal() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = knowledge_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
@@ -6924,7 +6964,7 @@ async fn a_storage_fault_during_admission_is_an_internal_error_not_a_refusal() {
     );
 
     sqlx::query("DROP TABLE memory_grants")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("remove the grants table to induce a storage fault");
 
@@ -7352,7 +7392,7 @@ async fn seed_history(store: &MindStore, collection: &str, entry_id: &str, summa
 
 /// The stored checkpoint revisions of one entry, ascending: the preimages a prune cuts.
 async fn checkpoint_revisions(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> Vec<i64> {
@@ -7362,7 +7402,7 @@ async fn checkpoint_revisions(
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the entry's checkpoints")
 }
@@ -7370,7 +7410,7 @@ async fn checkpoint_revisions(
 /// [`checkpoint_revisions`] against the table a fault test moved aside as
 /// `knowledge_entry_revisions_intact`, for the interval when the real name is a faulting view.
 async fn intact_checkpoint_revisions(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> Vec<i64> {
@@ -7380,7 +7420,7 @@ async fn intact_checkpoint_revisions(
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the entry's checkpoints through the intact table")
 }
@@ -7401,7 +7441,7 @@ fn dedup_key(scope_id: &str, principal_id: &str, idempotency_key: &str) -> Strin
 
 /// One dedup row's `(payload_digest, outcome_json)`: `None`/`None` for a claim still in flight.
 async fn dedup_row(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     namespace: &str,
     key: &str,
 ) -> (Option<String>, Option<String>) {
@@ -7410,16 +7450,16 @@ async fn dedup_row(
     )
     .bind(namespace)
     .bind(key)
-    .fetch_one(pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the namespace's dedup row")
 }
 
 /// How many dedup rows one namespace holds.
-async fn dedup_row_count(pool: &sqlx::SqlitePool, namespace: &str) -> i64 {
+async fn dedup_row_count(connection: &ConnectionHandle, namespace: &str) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM history_dedup WHERE namespace = ?")
         .bind(namespace)
-        .fetch_one(pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("count the namespace's dedup rows")
 }
@@ -7496,7 +7536,7 @@ async fn history_serves_each_mind_its_own_entry_history() {
             &["knowledge_read", "knowledge_write"],
         )
         .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     seed_history(
         &fixture.store,
         COLLECTION,
@@ -7568,7 +7608,7 @@ async fn history_serves_each_mind_its_own_entry_history() {
     );
     assert_eq!((pruned.deleted, pruned.floor_revision), (1, Some(2)));
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION_TWO, "ke_history_two").await,
+        checkpoint_revisions(&connection, COLLECTION_TWO, "ke_history_two").await,
         [1],
         "the other Mind's checkpoints are untouched by this Mind's prune"
     );
@@ -7589,7 +7629,7 @@ async fn history_grants_no_access_the_knowledge_face_does_not() {
     fixture
         .grant("grt_recall_peer_two", PEER_TWO_PRINCIPAL, &["recall"])
         .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     seed_history(
         &fixture.store,
         COLLECTION,
@@ -7656,7 +7696,7 @@ async fn history_grants_no_access_the_knowledge_face_does_not() {
     }
 
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [1, 2],
         "a refused prune deletes nothing"
     );
@@ -7748,7 +7788,7 @@ async fn history_prune_needs_the_write_and_read_grant() {
     fixture
         .grant("grt_split_write", PEER_TWO_PRINCIPAL, &["knowledge_write"])
         .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     seed_history(
         &fixture.store,
         COLLECTION,
@@ -7793,7 +7833,7 @@ async fn history_prune_needs_the_write_and_read_grant() {
         "the prune refusal is the knowledge put refusal, byte for byte"
     );
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [1, 2],
         "a refused prune deletes nothing"
     );
@@ -7817,7 +7857,7 @@ async fn history_prune_needs_the_write_and_read_grant() {
         "a grant split across the two capabilities covers no prune, and answers the same bytes"
     );
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [1, 2],
         "the write-only refusal deletes nothing"
     );
@@ -7841,7 +7881,7 @@ async fn history_prune_needs_the_write_and_read_grant() {
         "the split grant answers the covering-grant refusal byte for byte"
     );
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [1, 2],
         "the split-grant refusal deletes nothing"
     );
@@ -7870,7 +7910,7 @@ async fn history_prune_needs_the_write_and_read_grant() {
     );
     assert_eq!((pruned.deleted, pruned.floor_revision), (1, Some(2)));
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [2],
         "the authorized prune cut the older checkpoint"
     );
@@ -7896,7 +7936,7 @@ async fn history_prune_needs_the_write_and_read_grant() {
 async fn the_history_face_refuses_every_mind_it_does_not_admit_alike() {
     let fixture = Fixture::open().await;
     fixture.seed_second_mind().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     seed_history(
         &fixture.store,
         COLLECTION_TWO,
@@ -7910,7 +7950,7 @@ async fn the_history_face_refuses_every_mind_it_does_not_admit_alike() {
     .await;
     sqlx::query("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
         .bind(SPACE_TWO)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("freeze the second Mind");
     let (_dir, serve) = fixture.serve();
@@ -7948,14 +7988,15 @@ async fn the_history_face_refuses_every_mind_it_does_not_admit_alike() {
         );
     }
     assert_eq!(
-        dedup_row_count(&pool, COLLECTION).await + dedup_row_count(&pool, COLLECTION_TWO).await,
+        dedup_row_count(&connection, COLLECTION).await
+            + dedup_row_count(&connection, COLLECTION_TWO).await,
         0,
         "a refused prune never reaches the dedup claim"
     );
 
     sqlx::query("UPDATE memory_spaces SET status = 'active' WHERE space_id = ?")
         .bind(SPACE_TWO)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("unfreeze the second Mind");
     sqlx::query(
@@ -7969,7 +8010,7 @@ async fn the_history_face_refuses_every_mind_it_does_not_admit_alike() {
     .bind(PEER_TWO_PRINCIPAL)
     .bind(json!(["knowledge_read", "knowledge_write"]).to_string())
     .bind(NOW)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("grant the peer its own Mind");
     let served = expect_ok(
@@ -7989,13 +8030,13 @@ async fn the_history_face_refuses_every_mind_it_does_not_admit_alike() {
 /// One more revision of `entry_id` in `collection`: the live revision is read back and the next
 /// one written, so the append lands where a creator's put would.
 async fn append_revision(store: &MindStore, collection: &str, entry_id: &str, summary: &str) {
-    let pool = store.pool();
+    let connection = store.connection();
     let live: i64 = sqlx::query_scalar(
         "SELECT revision FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the live revision");
     expect_ok(
@@ -8063,7 +8104,7 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
     )
     .await;
     let scope = scope_of(SPACE);
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
 
     let (dir, serve) = fixture.serve();
 
@@ -8086,15 +8127,15 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         first
     };
     let key_one = dedup_key(SPACE, PRINCIPAL, "key-one");
-    assert_eq!(dedup_row_count(&pool, COLLECTION).await, 1, "one row");
-    let first_row = dedup_row(&pool, COLLECTION, &key_one).await;
+    assert_eq!(dedup_row_count(&connection, COLLECTION).await, 1, "one row");
+    let first_row = dedup_row(&connection, COLLECTION, &key_one).await;
     assert!(
         first_row.0.is_some() && first_row.1.is_some(),
         "the row is a settled outcome, not a claim: {first_row:?}"
     );
 
     drop(serve);
-    drop(pool);
+    drop(connection);
 
     let reopened = MindStore::open(&path)
         .await
@@ -8106,9 +8147,9 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         "the gate is bolted at midnight",
     )
     .await;
-    let pool = reopened.pool();
+    let connection = reopened.connection();
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [2, 3],
         "the append wrote checkpoint 3 above the first prune's floor"
     );
@@ -8139,7 +8180,7 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         );
     }
     assert_eq!(
-        dedup_row(&pool, COLLECTION, &key_one).await,
+        dedup_row(&connection, COLLECTION, &key_one).await,
         first_row,
         "a replay leaves the recorded row exactly as it was"
     );
@@ -8170,18 +8211,18 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         "the other Mind executed its own prune rather than replaying this Mind's outcome"
     );
     assert_eq!(
-        dedup_row(&pool, COLLECTION, &key_one).await,
+        dedup_row(&connection, COLLECTION, &key_one).await,
         first_row,
         "this Mind's recorded outcome is untouched by the other Mind's prune"
     );
     let other_key = dedup_key(SPACE_TWO, PRINCIPAL, "key-one");
-    let other_row = dedup_row(&pool, COLLECTION_TWO, &other_key).await;
+    let other_row = dedup_row(&connection, COLLECTION_TWO, &other_key).await;
     assert!(
         other_row.0.is_some() && other_row.1.is_some(),
         "the other Mind's outcome lives in its own namespace: {other_row:?}"
     );
-    assert_eq!(dedup_row_count(&pool, COLLECTION_TWO).await, 1);
-    assert_eq!(dedup_row_count(&pool, COLLECTION).await, 1);
+    assert_eq!(dedup_row_count(&connection, COLLECTION_TWO).await, 1);
+    assert_eq!(dedup_row_count(&connection, COLLECTION).await, 1);
     let replayed = expect_ok(
         dialer
             .prune_history(&scope, "knowledge_entry", "ke_history", 1, Some("key-one"))
@@ -8199,7 +8240,7 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         .bind(COLLECTION)
         .bind(&claimed_key)
         .bind(PRINCIPAL)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("insert an unsettled claim");
     let unsettled = expect_reject(
@@ -8216,7 +8257,7 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
     );
     assert_eq!(unsettled.code, SpokeRejectCode::ReceiptExpired);
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [2, 3],
         "an unsettled claim never reaches the port"
     );
@@ -8249,8 +8290,8 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
     drop(dir);
 }
 
-/// The single-connection pool sequence, end to end: the admission callback, the dedup claim, the
-/// port call and the record all complete on a pool that holds exactly one connection.
+/// The single-connection sequence, end to end: the admission callback, the dedup claim, the port
+/// call and the record all complete on the store's one owned connection.
 ///
 /// A prune refused by the port is the sharpest witness of the order. The service claims the key
 /// first, the port then refuses it (the caller holds only `recall`), and the service records the
@@ -8259,21 +8300,31 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
 /// is the port's own refusal. A sequence that skipped the claim would execute once the grant
 /// arrives; one that recorded before claiming would write no row.
 ///
-/// The pool is the production `MindStore::open` pool, whose single connection is asserted here:
-/// the claim releases its connection before the port is awaited, the port's own transactions take
-/// and release theirs, and the record takes one again. Two held at once would deadlock this test.
+/// The connection is the production `MindStore::open` handle, which owns exactly one connection:
+/// the claim releases it before the port is awaited, the port's own transactions take and release
+/// it, and the record takes it again. Two leases held at once would deadlock this test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_prune_settles_its_claim_and_its_record_on_the_single_connection_pool() {
+async fn a_prune_settles_its_claim_and_its_record_on_the_single_connection() {
     let fixture = Fixture::open().await;
     fixture
         .grant("grt_recall_peer_two", PEER_TWO_PRINCIPAL, &["recall"])
         .await;
-    let pool = fixture.store.pool();
-    assert_eq!(
-        pool.options().get_max_connections(),
-        1,
-        "the production open path serves one connection, so the order is a real constraint"
-    );
+    let connection = fixture.store.connection();
+    // The production open path owns exactly one connection, so the order is a real constraint:
+    // while one lease is held, no other acquisition is served.
+    let held = connection.acquire().await.expect("conn");
+    let mut second = Box::pin(connection.acquire());
+    std::future::poll_fn(|cx| {
+        let polled = second.as_mut().poll(cx);
+        assert!(
+            polled.is_pending(),
+            "the production open path serves one connection, so the order is a real constraint"
+        );
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(second);
+    drop(held);
     seed_history(
         &fixture.store,
         COLLECTION,
@@ -8303,11 +8354,11 @@ async fn a_prune_settles_its_claim_and_its_record_on_the_single_connection_pool(
         "a prune the port refuses",
     );
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [1, 2],
         "the refused prune deleted nothing"
     );
-    let (digest, outcome) = dedup_row(&pool, COLLECTION, &key).await;
+    let (digest, outcome) = dedup_row(&connection, COLLECTION, &key).await;
     assert!(
         digest.is_some(),
         "the claim and the record both ran: {digest:?}"
@@ -8329,7 +8380,7 @@ async fn a_prune_settles_its_claim_and_its_record_on_the_single_connection_pool(
     .bind(PEER_TWO_PRINCIPAL)
     .bind(json!(["knowledge_read", "knowledge_write"]).to_string())
     .bind(NOW)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("grant the covering capabilities");
     let replayed = expect_reject(
@@ -8349,7 +8400,7 @@ async fn a_prune_settles_its_claim_and_its_record_on_the_single_connection_pool(
         "the recorded refusal replays verbatim instead of executing"
     );
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [1, 2],
         "the replay did not execute the now-authorized prune"
     );
@@ -8378,7 +8429,7 @@ async fn a_prune_settles_its_claim_and_its_record_on_the_single_connection_pool(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_settlement_answers_an_uncertain_outcome_and_never_a_prune_result() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     seed_history(
         &fixture.store,
         COLLECTION,
@@ -8400,7 +8451,7 @@ async fn a_failed_settlement_answers_an_uncertain_outcome_and_never_a_prune_resu
          WHEN NEW.payload_digest IS NOT NULL \
          BEGIN SELECT RAISE(ABORT, 'settlement refused'); END",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("install the settlement fault");
 
@@ -8438,18 +8489,18 @@ async fn a_failed_settlement_answers_an_uncertain_outcome_and_never_a_prune_resu
     );
 
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [2],
         "the prune ran"
     );
     assert_eq!(
-        dedup_row_count(&pool, COLLECTION).await,
+        dedup_row_count(&connection, COLLECTION).await,
         0,
         "the unsettled settlement left no claim, so the key stays claimable"
     );
 
     sqlx::query("DROP TRIGGER refuse_settlement")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("remove the settlement fault");
     let recovered = expect_ok(
@@ -8470,7 +8521,7 @@ async fn a_failed_settlement_answers_an_uncertain_outcome_and_never_a_prune_resu
         (0, None),
         "the recovered prune ran against the state the first one left"
     );
-    let (digest, outcome) = dedup_row(&pool, COLLECTION, &key).await;
+    let (digest, outcome) = dedup_row(&connection, COLLECTION, &key).await;
     assert!(
         digest.is_some() && outcome.is_some(),
         "the recovered prune settled its outcome: {digest:?} / {outcome:?}"
@@ -8495,7 +8546,7 @@ async fn a_failed_settlement_answers_an_uncertain_outcome_and_never_a_prune_resu
         "the replay answers the recorded result"
     );
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [2],
         "no second prune ran"
     );
@@ -8514,7 +8565,7 @@ async fn a_failed_settlement_answers_an_uncertain_outcome_and_never_a_prune_resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_port_storage_fault_is_released_so_the_same_key_executes() {
     let fixture = Fixture::open().await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     seed_history(
         &fixture.store,
         COLLECTION,
@@ -8532,7 +8583,7 @@ async fn a_port_storage_fault_is_released_so_the_same_key_executes() {
     let key = dedup_key(SPACE, PRINCIPAL, "key-faulted");
 
     sqlx::query("ALTER TABLE knowledge_entry_revisions RENAME TO knowledge_entry_revisions_intact")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("move the checkpoints aside");
     sqlx::query(
@@ -8540,7 +8591,7 @@ async fn a_port_storage_fault_is_released_so_the_same_key_executes() {
          SELECT collection, entry_id, revision, payload, cognition_head_seq, recorded_at \
          FROM knowledge_entry_revisions_intact WHERE no_such_function()",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("install a checkpoint read that faults");
 
@@ -8563,27 +8614,27 @@ async fn a_port_storage_fault_is_released_so_the_same_key_executes() {
         "a fault is answered as an unsettled settlement, not stored: {faulted:?}"
     );
     assert_eq!(
-        dedup_row_count(&pool, COLLECTION).await,
+        dedup_row_count(&connection, COLLECTION).await,
         0,
         "the fault was neither recorded as the key's outcome nor left as a claim"
     );
     assert_eq!(
-        intact_checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        intact_checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [1, 2],
         "the faulted prune never reached the store"
     );
 
     sqlx::query("DROP VIEW knowledge_entry_revisions")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("drop the faulting view");
     sqlx::query("ALTER TABLE knowledge_entry_revisions_intact RENAME TO knowledge_entry_revisions")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("remove the fault");
 
     assert_eq!(
-        dedup_row_count(&pool, COLLECTION).await,
+        dedup_row_count(&connection, COLLECTION).await,
         0,
         "the faulted key left no claim behind"
     );
@@ -8607,11 +8658,11 @@ async fn a_port_storage_fault_is_released_so_the_same_key_executes() {
         "the retry executed the prune it could not start under the fault"
     );
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [2],
         "the executed prune cut the older checkpoint"
     );
-    let (digest, outcome) = dedup_row(&pool, COLLECTION, &key).await;
+    let (digest, outcome) = dedup_row(&connection, COLLECTION, &key).await;
     assert!(
         digest.is_some() && outcome.is_some(),
         "the recovery settled the key's outcome: {digest:?} / {outcome:?}"
@@ -8641,7 +8692,7 @@ async fn a_port_storage_fault_is_released_so_the_same_key_executes() {
         "the replay answers the recorded result"
     );
     assert_eq!(
-        checkpoint_revisions(&pool, COLLECTION, "ke_history").await,
+        checkpoint_revisions(&connection, COLLECTION, "ke_history").await,
         [2],
         "the replay did not execute a second prune"
     );
@@ -8724,7 +8775,7 @@ async fn seed_shared(store: &MindStore, entry_ids: &[&str]) {
 /// `history_floor_revision`, a timestamp or the cognition head is a difference here.
 type TableRows = (Vec<Value>, Vec<Value>);
 
-async fn table_rows(pool: &sqlx::SqlitePool, collection: &str) -> TableRows {
+async fn table_rows(connection: &ConnectionHandle, collection: &str) -> TableRows {
     let entries: Vec<String> = sqlx::query_scalar(
         "SELECT json_object('collection', collection, 'entry_id', entry_id, \
          'revision', revision, 'history_floor_revision', history_floor_revision, \
@@ -8733,7 +8784,7 @@ async fn table_rows(pool: &sqlx::SqlitePool, collection: &str) -> TableRows {
          FROM knowledge_entries WHERE collection = ? ORDER BY entry_id",
     )
     .bind(collection)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the collection's live entries");
     let revisions: Vec<String> = sqlx::query_scalar(
@@ -8743,7 +8794,7 @@ async fn table_rows(pool: &sqlx::SqlitePool, collection: &str) -> TableRows {
          FROM knowledge_entry_revisions WHERE collection = ? ORDER BY entry_id, revision",
     )
     .bind(collection)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("read the collection's revision preimages");
     let row = |json: &str| serde_json::from_str::<Value>(json).expect("the row's json");
@@ -8761,22 +8812,22 @@ fn holds(rows: &[Value], entry_id: &str) -> bool {
 
 /// The shared source and the admitted Mind's collection together: the pair a failed copy must
 /// leave exactly as it found it.
-async fn both_collections(pool: &sqlx::SqlitePool) -> (TableRows, TableRows) {
+async fn both_collections(connection: &ConnectionHandle) -> (TableRows, TableRows) {
     (
-        table_rows(pool, ADOPT_SOURCE_COLLECTION).await,
-        table_rows(pool, COLLECTION).await,
+        table_rows(connection, ADOPT_SOURCE_COLLECTION).await,
+        table_rows(connection, COLLECTION).await,
     )
 }
 
 /// One fault-injection row: the call refuses with `expected`, and neither collection moves.
 async fn assert_adoption_writes_nothing(
     session: &Session,
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     request: &KnowledgeAdoptRequest,
     expected: SpokeRejectCode,
     case: &str,
 ) {
-    let before = both_collections(pool).await;
+    let before = both_collections(connection).await;
     let rejected = expect_reject(
         AdoptionPort::adopt_knowledge_entry(
             &*session.adapter,
@@ -8795,7 +8846,7 @@ async fn assert_adoption_writes_nothing(
         );
     }
     assert_eq!(
-        both_collections(pool).await,
+        both_collections(connection).await,
         before,
         "{case}: the two collections are unchanged"
     );
@@ -8808,7 +8859,7 @@ async fn adoption_lands_in_the_admitted_mind_and_reads_back_through_its_knowledg
     let fixture = Fixture::open().await;
     fixture.seed_second_mind().await;
     seed_shared(&fixture.store, &["ke_shared_note"]).await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = adoption_surface(&serve, principal_admission()).await;
     assert!(
@@ -8818,7 +8869,7 @@ async fn adoption_lands_in_the_admitted_mind_and_reads_back_through_its_knowledg
     );
     let session = connect(&surface, &ADOPTION_CAPABILITIES).await;
     let dialer = &*session.adapter;
-    let source_before = table_rows(&pool, ADOPT_SOURCE_COLLECTION).await;
+    let source_before = table_rows(&connection, ADOPT_SOURCE_COLLECTION).await;
 
     let adopted = expect_ok(
         AdoptionPort::adopt_knowledge_entry(
@@ -8838,17 +8889,17 @@ async fn adoption_lands_in_the_admitted_mind_and_reads_back_through_its_knowledg
     assert_eq!(anchor["source_entry_id"], "ke_shared_note");
     assert_eq!(anchor["source_revision"], 1);
     assert_eq!(
-        table_rows(&pool, ADOPT_SOURCE_COLLECTION).await,
+        table_rows(&connection, ADOPT_SOURCE_COLLECTION).await,
         source_before,
         "the shared source is only ever read"
     );
 
-    let destination = table_rows(&pool, COLLECTION).await;
+    let destination = table_rows(&connection, COLLECTION).await;
     assert!(
         holds(&destination.0, "ke_shared_note"),
         "the copy lands in the Mind's own collection: {destination:?}"
     );
-    let elsewhere = table_rows(&pool, COLLECTION_TWO).await;
+    let elsewhere = table_rows(&connection, COLLECTION_TWO).await;
     assert!(
         !holds(&elsewhere.0, "ke_shared_note"),
         "no other Mind's collection holds the copy: {elsewhere:?}"
@@ -8883,7 +8934,7 @@ async fn an_adoption_destination_under_the_reserved_prefix_is_refused() {
     let fixture = Fixture::open().await;
     seed_shared(&fixture.store, &["ke_shared_note"]).await;
     expect_ok(
-        mindcore_sqlite::entry::activate(&fixture.store.pool()).await,
+        mindcore_sqlite::entry::activate(&fixture.store.connection()).await,
         "activate the destination tenant",
     );
     let database = tenant_database(fixture.dir.path());
@@ -8913,13 +8964,13 @@ async fn an_adoption_destination_under_the_reserved_prefix_is_refused() {
     );
     // The fixture owns the store; borrow it back out of the serve handle's drop guard is not
     // possible, so the row count is asserted through a fresh open of the same database file.
-    let pool = MindStore::open(&database).await.expect("reopen");
+    let connection = MindStore::open(&database).await.expect("reopen");
     let rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = 'spec.shadow'")
-            .fetch_one(&pool.pool())
+            .fetch_one(&mut *connection.connection().acquire().await.expect("conn"))
             .await
             .expect("count the destination rows");
-    pool.close().await;
+    connection.close().await;
     assert_eq!(rows, 0, "no dynamic row was copied there");
 }
 
@@ -8935,13 +8986,13 @@ async fn adoption_refuses_every_mind_it_does_not_admit_alike() {
     fixture
         .grant_in_second("grt_recall_peer_two", PEER_TWO_PRINCIPAL, &["recall"])
         .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = adoption_surface(&serve, three_principal_admission()).await;
     let session = connect_as(&surface, &PEER_TWO_SEED, &ADOPTION_CAPABILITIES).await;
     let dialer = &*session.adapter;
     let peer = principal_for(PEER_TWO_PRINCIPAL);
-    let before = both_collections(&pool).await;
+    let before = both_collections(&connection).await;
 
     let cross = expect_reject(
         AdoptionPort::adopt_knowledge_entry(
@@ -8965,7 +9016,7 @@ async fn adoption_refuses_every_mind_it_does_not_admit_alike() {
     );
     sqlx::query("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
         .bind(SPACE)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("freeze the first Mind");
     let frozen = expect_reject(
@@ -9007,7 +9058,7 @@ async fn adoption_refuses_every_mind_it_does_not_admit_alike() {
         "two different callers draw the same target-free refusal"
     );
     assert_eq!(
-        both_collections(&pool).await,
+        both_collections(&connection).await,
         before,
         "a refused admission writes no copy"
     );
@@ -9024,11 +9075,11 @@ async fn adoption_destination_member_naming_another_mind_is_the_target_free_refu
     let fixture = Fixture::open().await;
     fixture.seed_second_mind().await;
     seed_shared(&fixture.store, &["ke_shared_note"]).await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = adoption_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &ADOPTION_CAPABILITIES).await;
-    let before = both_collections(&pool).await;
+    let before = both_collections(&connection).await;
 
     let refused = expect_reject(
         AdoptionPort::adopt_knowledge_entry(
@@ -9060,11 +9111,11 @@ async fn adoption_destination_member_naming_another_mind_is_the_target_free_refu
         );
     }
     assert_eq!(
-        both_collections(&pool).await,
+        both_collections(&connection).await,
         before,
         "a refused destination writes no copy"
     );
-    let elsewhere = table_rows(&pool, COLLECTION_TWO).await;
+    let elsewhere = table_rows(&connection, COLLECTION_TWO).await;
     assert!(
         !holds(&elsewhere.0, "ke_shared_note"),
         "the other Mind's collection is untouched: {elsewhere:?}"
@@ -9077,12 +9128,12 @@ async fn adoption_destination_member_naming_another_mind_is_the_target_free_refu
 async fn adoption_unconfigured_source_scope_answers_the_generic_not_found() {
     let fixture = Fixture::open().await;
     seed_shared(&fixture.store, &["ke_shared_note"]).await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = adoption_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &ADOPTION_CAPABILITIES).await;
     let dialer = &*session.adapter;
-    let before = both_collections(&pool).await;
+    let before = both_collections(&connection).await;
 
     let mut foreign = adopt_request("ke_shared_note", 1, SPACE, "k-foreign-source");
     foreign.source_scope_id = "spc_other_source".parse().expect("non-empty scope id");
@@ -9107,7 +9158,7 @@ async fn adoption_unconfigured_source_scope_answers_the_generic_not_found() {
         "the caller learns nothing about which scope is configured"
     );
     assert_eq!(
-        both_collections(&pool).await,
+        both_collections(&connection).await,
         before,
         "neither refusal writes a copy"
     );
@@ -9119,7 +9170,7 @@ async fn adoption_unconfigured_source_scope_answers_the_generic_not_found() {
 async fn adoption_repeat_answers_already_present_through_both_keys() {
     let fixture = Fixture::open().await;
     seed_shared(&fixture.store, &["ke_shared_note"]).await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = adoption_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &ADOPTION_CAPABILITIES).await;
@@ -9137,7 +9188,7 @@ async fn adoption_repeat_answers_already_present_through_both_keys() {
     );
     let first = wire(first);
     assert_eq!(first["outcome"], "adopted");
-    let settled = both_collections(&pool).await;
+    let settled = both_collections(&connection).await;
 
     let replay = expect_ok(
         AdoptionPort::adopt_knowledge_entry(
@@ -9168,11 +9219,11 @@ async fn adoption_repeat_answers_already_present_through_both_keys() {
     assert_eq!(fresh_key["entry"]["revision"], first["entry"]["revision"]);
 
     assert_eq!(
-        both_collections(&pool).await,
+        both_collections(&connection).await,
         settled,
         "a repeat adds no row to either collection"
     );
-    let rows = table_rows(&pool, COLLECTION).await.0;
+    let rows = table_rows(&connection, COLLECTION).await.0;
     let copies = rows
         .iter()
         .filter(|row| row.get("entry_id").and_then(Value::as_str) == Some("ke_shared_note"))
@@ -9229,13 +9280,13 @@ async fn adoption_is_not_reachable_ahead_of_the_knowledge_face() {
     fixture
         .grant("grt_recall_peer_two", PEER_TWO_PRINCIPAL, &["recall"])
         .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = adoption_surface(&serve, two_principal_admission()).await;
     let session = connect_as(&surface, &PEER_TWO_SEED, &ADOPTION_CAPABILITIES).await;
     let dialer = &*session.adapter;
     let peer = principal_for(PEER_TWO_PRINCIPAL);
-    let before = both_collections(&pool).await;
+    let before = both_collections(&connection).await;
 
     let put = expect_reject(
         dialer
@@ -9264,7 +9315,7 @@ async fn adoption_is_not_reachable_ahead_of_the_knowledge_face() {
         "the adoption answers the knowledge face's own refusal, byte for byte"
     );
     assert_eq!(
-        both_collections(&pool).await,
+        both_collections(&connection).await,
         before,
         "the refused adoption writes no copy"
     );
@@ -9291,10 +9342,10 @@ async fn adoption_needs_the_write_and_read_grant() {
             &["knowledge_write"],
         )
         .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = adoption_surface(&serve, three_principal_admission()).await;
-    let before = both_collections(&pool).await;
+    let before = both_collections(&connection).await;
 
     let reader = connect_as(&surface, &PEER_TWO_SEED, &ADOPTION_CAPABILITIES).await;
     let reader_put = expect_reject(
@@ -9356,7 +9407,7 @@ async fn adoption_needs_the_write_and_read_grant() {
         "the split grant answers one refusal, never naming which half is missing"
     );
     assert_eq!(
-        both_collections(&pool).await,
+        both_collections(&connection).await,
         before,
         "neither refused adoption writes a copy"
     );
@@ -9386,7 +9437,7 @@ async fn adoption_needs_the_write_and_read_grant() {
 async fn a_repeat_adoption_survives_a_source_edit_between_the_calls() {
     let fixture = Fixture::open().await;
     seed_shared(&fixture.store, &["ke_edited"]).await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = adoption_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &ADOPTION_CAPABILITIES).await;
@@ -9407,8 +9458,10 @@ async fn a_repeat_adoption_survives_a_source_edit_between_the_calls() {
     assert_eq!(first["entry"]["adoption_anchor"]["source_revision"], 1);
     let copy_revision = first["entry"]["revision"].clone();
 
-    let source =
-        ScopedKnowledgeStore::new(pool.clone(), KnowledgeScope::new(ADOPT_SOURCE_COLLECTION));
+    let source = ScopedKnowledgeStore::new(
+        connection.clone(),
+        KnowledgeScope::new(ADOPT_SOURCE_COLLECTION),
+    );
     let edited = expect_ok(
         source
             .put_knowledge_entry(
@@ -9470,7 +9523,7 @@ async fn a_repeat_adoption_survives_a_source_edit_between_the_calls() {
 async fn a_revoked_knowledge_grant_refuses_a_recorded_adoption_replay() {
     let fixture = Fixture::open().await;
     seed_shared(&fixture.store, &["ke_shared_note"]).await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = adoption_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &ADOPTION_CAPABILITIES).await;
@@ -9482,7 +9535,7 @@ async fn a_revoked_knowledge_grant_refuses_a_recorded_adoption_replay() {
         "the first adoption",
     );
     assert_eq!(wire(adopted)["outcome"], "adopted");
-    let settled = both_collections(&pool).await;
+    let settled = both_collections(&connection).await;
 
     let replay = expect_ok(
         AdoptionPort::adopt_knowledge_entry(dialer, &principal(), &scope_of(SPACE), &request).await,
@@ -9494,14 +9547,14 @@ async fn a_revoked_knowledge_grant_refuses_a_recorded_adoption_replay() {
         "the recorded outcome, served from the dedup record"
     );
     assert_eq!(
-        both_collections(&pool).await,
+        both_collections(&connection).await,
         settled,
         "a replay writes nothing"
     );
 
     sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE grant_id = 'grt_knowledge'")
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("revoke the knowledge grant");
     let refused = expect_reject(
@@ -9518,7 +9571,7 @@ async fn a_revoked_knowledge_grant_refuses_a_recorded_adoption_replay() {
         "the refusal names no capability or Mind: {refused:?}"
     );
     assert_eq!(
-        both_collections(&pool).await,
+        both_collections(&connection).await,
         settled,
         "the refused replay writes nothing either"
     );
@@ -9542,7 +9595,7 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
         ],
     )
     .await;
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     for (entry_id, successor) in [("ke_cycle_a", "ke_cycle_b"), ("ke_cycle_b", "ke_cycle_a")] {
         sqlx::query(
             "UPDATE knowledge_entries SET superseded_by = ?
@@ -9551,7 +9604,7 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
         .bind(successor)
         .bind(ADOPT_SOURCE_COLLECTION)
         .bind(entry_id)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("close the retirement cycle");
     }
@@ -9572,7 +9625,7 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
     )
     .bind(NOW)
     .bind(NOW)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed a terminal above the served range");
     sqlx::query(
@@ -9589,7 +9642,7 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
     .bind("ke_high")
     .bind(NOW)
     .bind(NOW)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed the retired hop onto it");
     let mut unserveable = served_entry("ke_unserveable", "a source the wire cannot carry");
@@ -9606,7 +9659,7 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
     .bind(&raw)
     .bind(NOW)
     .bind(NOW)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed a source the served wire cannot carry");
     let mut live_high_payload =
@@ -9623,7 +9676,7 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
     .bind(serde_json::to_string(&live_high_payload).expect("the entry serializes"))
     .bind(NOW)
     .bind(NOW)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("conn"))
     .await
     .expect("seed a live source whose column and payload revisions disagree");
     let destination = fixture.store.knowledge(KnowledgeScope::new(COLLECTION));
@@ -9713,7 +9766,7 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
         ),
     ];
     for (case, request, expected) in cases {
-        assert_adoption_writes_nothing(&session, &pool, &request, expected, case).await;
+        assert_adoption_writes_nothing(&session, &connection, &request, expected, case).await;
     }
 
     let first = expect_ok(
@@ -9727,7 +9780,7 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
         "the first copy of the repeat pair",
     );
     assert_eq!(wire(first)["outcome"], "adopted");
-    let settled = both_collections(&pool).await;
+    let settled = both_collections(&connection).await;
     let repeat = expect_ok(
         AdoptionPort::adopt_knowledge_entry(
             &*session.adapter,
@@ -9740,7 +9793,7 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
     );
     assert_eq!(wire(repeat)["outcome"], "already_present");
     assert_eq!(
-        both_collections(&pool).await,
+        both_collections(&connection).await,
         settled,
         "the repeat adds no row"
     );
@@ -9752,19 +9805,19 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
          BEGIN SELECT RAISE(ABORT, 'injected adoption write fault'); END"
     );
     sqlx::query(sqlx::AssertSqlSafe(trigger))
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("install the write fault");
     assert_adoption_writes_nothing(
         &session,
-        &pool,
+        &connection,
         &adopt_request("ke_fault", 1, SPACE, "f-write"),
         SpokeRejectCode::InternalError,
         "a write the destination refuses",
     )
     .await;
     sqlx::query("DROP TRIGGER inject_adoption_write_fault")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("remove the write fault");
 
@@ -10004,7 +10057,7 @@ async fn two_minds_with_the_same_local_id_serve_their_own_views_over_the_wire() 
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed the shared local id");
     }
@@ -10248,7 +10301,7 @@ async fn v32_signed_responder_long_ids_and_unchanged_bare_list() {
     )
     .bind(NOW)
     .bind(NOW)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("seed the 65-byte local entry");
     let (_dir, serve) = fixture.serve();
@@ -10327,7 +10380,7 @@ async fn v33_signed_responder_list_order_and_carrier_inclusion() {
     )
     .bind(COLLECTION)
     .bind(CARRIER)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("make the carrier the character carrier");
     sqlx::query(
@@ -10351,7 +10404,7 @@ async fn v33_signed_responder_list_order_and_carrier_inclusion() {
     )
     .bind(NOW)
     .bind(NOW)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("seed the note");
     fixture
@@ -10824,7 +10877,7 @@ async fn the_retained_rows_keep_their_frozen_1a036ae_bytes() {
     sqlx::query("INSERT INTO shared_collection_access (collection, space_id) VALUES (?, ?)")
         .bind(M25_SHARED)
         .bind(SPACE)
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("seed the shared read row");
     let (_dir, serve) = fixture.serve();
@@ -11081,7 +11134,7 @@ async fn the_retained_rows_keep_their_frozen_1a036ae_bytes() {
     // V14: a gate-published document is deleted, then the same request replays the tombstone.
     let fixture = Fixture::open().await;
     expect_ok(
-        mindcore_sqlite::entry::activate(&fixture.store.pool()).await,
+        mindcore_sqlite::entry::activate(&fixture.store.connection()).await,
         "activate the tenant",
     );
     let (_dir, serve) = fixture.serve();
@@ -11133,7 +11186,7 @@ async fn the_retained_rows_keep_their_frozen_1a036ae_bytes() {
     // exact `extensions.mindcore.write_receipt.outcomes[*].commit` path.
     let fixture = Fixture::open().await;
     expect_ok(
-        mindcore_sqlite::entry::activate(&fixture.store.pool()).await,
+        mindcore_sqlite::entry::activate(&fixture.store.connection()).await,
         "activate the tenant",
     );
     let (_dir, serve) = fixture.serve();
@@ -11281,7 +11334,7 @@ async fn the_retained_rows_keep_their_frozen_1a036ae_bytes() {
 async fn the_write_gate_names_both_versions_of_the_document_fence() {
     let fixture = Fixture::open().await;
     expect_ok(
-        mindcore_sqlite::entry::activate(&fixture.store.pool()).await,
+        mindcore_sqlite::entry::activate(&fixture.store.connection()).await,
         "activate the tenant",
     );
     let repos = Arc::new(TenantRepos::new(Arc::clone(&fixture.tenants)));

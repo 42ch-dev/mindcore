@@ -22,7 +22,7 @@ use mindcore_spi::{
     Embedder, EmbeddingIdentity, Reasoner, RetrievalChannel, RetrievalInput, RetrievalResponse,
     RuleHead, RuleVersionFence, SpiError, StructuredReasonRequest, VisibleSet,
 };
-use mindcore_sqlite::{MindStore, TenantAuthorities};
+use mindcore_sqlite::{ConnectionHandle, MindStore, TenantAuthorities};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::{KnowledgeEntry, Principal};
@@ -93,8 +93,9 @@ async fn publish_document(
 }
 
 /// Insert one document's own disclosure record, so the frame's layered read set names it.
-async fn disclose(pool: &sqlx::SqlitePool, collection: &str, entry_id: &str) {
-    let mut tx = pool.begin().await.expect("begin the disclosure row");
+async fn disclose(connection: &ConnectionHandle, collection: &str, entry_id: &str) {
+    let mut lease = connection.acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the disclosure row");
     ok(mindcore_sqlite::write_entry(
         &mut tx,
         collection,
@@ -120,6 +121,7 @@ async fn disclose(pool: &sqlx::SqlitePool, collection: &str, entry_id: &str) {
     )
     .await);
     tx.commit().await.expect("commit the disclosure row");
+    drop(lease);
 }
 
 /// Remove one document's tree object, leaving its commit readable. Head listing, attribution and
@@ -162,7 +164,7 @@ struct Fixture {
     store: MindStore,
     repos: Arc<mindcore_spoke::entry::TenantRepos>,
     collection: String,
-    pool: sqlx::SqlitePool,
+    connection: ConnectionHandle,
     /// The tenant's bare document repository, for storage-fault induction.
     repo_path: std::path::PathBuf,
     /// The tenant authority database path, so a test can open a serving side over it.
@@ -188,7 +190,8 @@ impl Fixture {
         let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
             .await
             .expect("the tenant's migrated store");
-        let mut tx = store.pool().begin().await.expect("begin the Mind");
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the Mind");
         ok(mindcore_sqlite::minds::create(
             &mut tx,
             &mindcore_sqlite::minds::CreateMind {
@@ -199,7 +202,9 @@ impl Fixture {
         )
         .await);
         tx.commit().await.expect("commit the Mind");
-        let mut tx = store.pool().begin().await.expect("begin the subject");
+        drop(lease);
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the subject");
         ok(mindcore_spoke::MemoryAdapter::new(false)
             .ensure_subject(
                 &mut tx,
@@ -208,6 +213,7 @@ impl Fixture {
             )
             .await);
         tx.commit().await.expect("commit the subject");
+        drop(lease);
         let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
             &authorities,
         )));
@@ -215,8 +221,8 @@ impl Fixture {
             mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(MIND));
         publish_document(&repos, &collection, SOURCE, "docs/spec.rules.md", DOCUMENT).await;
         // The document's own disclosure record: the frame's layered read set names it.
-        disclose(&store.pool(), &collection, SOURCE).await;
-        let pool = store.pool();
+        disclose(&store.connection(), &collection, SOURCE).await;
+        let connection = store.connection();
         let repo_path = authority.repo_path.clone();
         #[cfg(feature = "serving")]
         let host_db = authority.directory.join("authority.sqlite3");
@@ -225,7 +231,7 @@ impl Fixture {
             store,
             repos,
             collection,
-            pool,
+            connection,
             repo_path,
             #[cfg(feature = "serving")]
             host_db,
@@ -255,7 +261,7 @@ impl Fixture {
             "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = 'ke_carrier'",
         )
         .bind(&self.collection)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.connection.acquire().await.expect("conn"))
         .await
         .expect("the carrier payload");
         let mut payload: Value =
@@ -272,7 +278,7 @@ impl Fixture {
         .bind(&self.collection)
         .bind(entry_id)
         .bind(payload.to_string())
-        .execute(&self.pool)
+        .execute(&mut *self.connection.acquire().await.expect("conn"))
         .await
         .expect("the Fact row");
     }
@@ -287,7 +293,7 @@ impl Fixture {
         sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
             .bind(&self.collection)
             .bind(entry_id)
-            .execute(&self.pool)
+            .execute(&mut *self.connection.acquire().await.expect("conn"))
             .await
             .expect("the Fact row is removed");
     }
@@ -372,7 +378,7 @@ impl Fixture {
             documents: &documents,
         };
         let workflows = mindcore_spi::SpiMindWorkflows::new(
-            mindcore_spoke::MemoryWorkflowBinding::new(self.pool.clone(), false),
+            mindcore_spoke::MemoryWorkflowBinding::new(self.connection.clone(), false),
         )
         .with_frame_session(session);
         match workflows
@@ -447,7 +453,7 @@ impl Fixture {
         mindcore_runtime::frame_tool::assemble(
             &principal(),
             &self.repos,
-            &self.pool,
+            &self.connection,
             false,
             self.arguments(now),
         )
@@ -605,7 +611,8 @@ async fn foreign_source(root: &TempDir) -> (String, String) {
     let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
         .await
         .expect("the foreign tenant's store");
-    let mut tx = store.pool().begin().await.expect("begin the foreign Mind");
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the foreign Mind");
     ok(mindcore_sqlite::minds::create(
         &mut tx,
         &mindcore_sqlite::minds::CreateMind {
@@ -616,6 +623,7 @@ async fn foreign_source(root: &TempDir) -> (String, String) {
     )
     .await);
     tx.commit().await.expect("commit the foreign Mind");
+    drop(lease);
     let repos = mindcore_spoke::entry::TenantRepos::new(Arc::clone(&authorities));
     let documents = ok(repos.for_tenant("other").await);
     let collection = mindcore_sqlite::minds::knowledge_collection_of(
@@ -896,7 +904,7 @@ impl Fixture {
         .bind(MIND)
         .bind(content.to_string())
         .bind(provenance.to_string())
-        .execute(&self.pool)
+        .execute(&mut *self.connection.acquire().await.expect("conn"))
         .await
         .expect("the Memory row");
     }
@@ -1040,7 +1048,7 @@ async fn an_unprovable_memory_anchor_stays_excluded_and_listed() {
         );
         assert_eq!(providers, 0, "{case}: the assembly calls no provider");
         sqlx::query("DELETE FROM memory_records WHERE record_id = 'rec_case'")
-            .execute(&fixture.pool)
+            .execute(&mut *fixture.connection.acquire().await.expect("conn"))
             .await
             .expect("the case record is removed");
     }
@@ -1181,7 +1189,7 @@ async fn a_storage_failure_during_memory_resolution_stays_a_storage_error() {
     // Prove the fault is Memory resolution's: with no Memory record to resolve, the same corrupt
     // store still assembles (the Fact path reads no rule from this note-only document).
     sqlx::query("DELETE FROM memory_records WHERE record_id = 'rec_whole'")
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.connection.acquire().await.expect("conn"))
         .await
         .expect("the Memory record is removed");
     let (without, providers) = fixture.assemble_observed(Utc::now()).await;
@@ -1339,7 +1347,7 @@ async fn a_hard_rule_overflow_survives_a_soft_memory_source_fault() {
         NOTES_DOCUMENT,
     )
     .await;
-    disclose(&fixture.pool, &fixture.collection, NOTES_SOURCE).await;
+    disclose(&fixture.connection, &fixture.collection, NOTES_SOURCE).await;
     let notes_body = String::from_utf8(NOTES_DOCUMENT.to_vec()).expect("the notes are UTF-8");
     fixture
         .put_memory_record(
@@ -1424,7 +1432,7 @@ async fn a_later_faulting_memory_anchor_refuses_despite_an_earlier_verified_one(
         NOTES_DOCUMENT,
     )
     .await;
-    disclose(&fixture.pool, &fixture.collection, NOTES_SOURCE).await;
+    disclose(&fixture.connection, &fixture.collection, NOTES_SOURCE).await;
     let notes_body = String::from_utf8(NOTES_DOCUMENT.to_vec()).expect("the notes are UTF-8");
     let body = fixture.note_body();
     // Anchor 1 proves the readable source document; anchor 2 cites the soft-only document whose
@@ -1778,11 +1786,11 @@ async fn a_proof_lost_between_assembly_and_release_refuses_the_frame() {
     // The record body stops matching its pinned section, at the same revision and with the same
     // anchors: the source still reads, so this is not a storage fault, only a proof that is gone.
     // The fault runs from another thread's own runtime, never from inside this test's.
-    let pool = fixture.pool.clone();
+    let connection = fixture.connection.clone();
     let unproven = Arc::new(FaultingRelease {
         inner: session,
         fault: Box::new(move || {
-            let pool = pool.clone();
+            let connection = connection.clone();
             std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1797,7 +1805,7 @@ async fn a_proof_lost_between_assembly_and_release_refuses_the_frame() {
                             json!({ "text": format!("{MEMORY_MARKER} not the section bytes") })
                                 .to_string(),
                         )
-                        .execute(&pool)
+                        .execute(&mut *connection.acquire().await.expect("conn"))
                         .await
                         .expect("the record body moves");
                     });
@@ -1860,11 +1868,11 @@ async fn a_same_revision_body_replacement_refuses_the_emitted_proof() {
     // proof, so only asking about the emitted tuple can refuse the release.
     let replacement_body = String::from_utf8(DOCUMENT.to_vec()).expect("the document is UTF-8");
     let replacement_anchor = fixture.memory_whole_anchor();
-    let pool = fixture.pool.clone();
+    let connection = fixture.connection.clone();
     let replaced = Arc::new(FaultingRelease {
         inner: session,
         fault: Box::new(move || {
-            let pool = pool.clone();
+            let connection = connection.clone();
             let replacement_body = replacement_body.clone();
             let replacement_anchor = replacement_anchor.clone();
             std::thread::spawn(move || {
@@ -1889,7 +1897,7 @@ async fn a_same_revision_body_replacement_refuses_the_emitted_proof() {
                         )
                         .bind(json!({ "text": replacement_body }).to_string())
                         .bind(provenance.to_string())
-                        .execute(&pool)
+                        .execute(&mut *connection.acquire().await.expect("conn"))
                         .await
                         .expect("the record is replaced under the same revision");
                     });
@@ -1970,11 +1978,11 @@ async fn a_modifier_removed_record_never_blocks_the_release() {
 
     // The record's proof is lost during the release window; nothing changes, because it is not
     // emitted and so never asked.
-    let pool = fixture.pool.clone();
+    let connection = fixture.connection.clone();
     let dropping = Arc::new(FaultingRelease {
         inner: session,
         fault: Box::new(move || {
-            let pool = pool.clone();
+            let connection = connection.clone();
             std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1989,7 +1997,7 @@ async fn a_modifier_removed_record_never_blocks_the_release() {
                             json!({ "text": format!("{MEMORY_MARKER} not the section bytes") })
                                 .to_string(),
                         )
-                        .execute(&pool)
+                        .execute(&mut *connection.acquire().await.expect("conn"))
                         .await
                         .expect("the record body moves");
                     });
@@ -2041,11 +2049,11 @@ async fn a_budget_truncated_record_never_blocks_the_release() {
         control.completeness_flags.truncated
     );
 
-    let pool = fixture.pool.clone();
+    let connection = fixture.connection.clone();
     let truncating = Arc::new(FaultingRelease {
         inner: session,
         fault: Box::new(move || {
-            let pool = pool.clone();
+            let connection = connection.clone();
             std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -2060,7 +2068,7 @@ async fn a_budget_truncated_record_never_blocks_the_release() {
                             json!({ "text": format!("{MEMORY_MARKER} not the section bytes") })
                                 .to_string(),
                         )
-                        .execute(&pool)
+                        .execute(&mut *connection.acquire().await.expect("conn"))
                         .await
                         .expect("the record body moves");
                     });
@@ -2281,7 +2289,7 @@ async fn both_production_entry_paths_release_no_unverified_memory() {
 struct MovingSource {
     inner: Arc<dyn mindcore_spi::frame::FrameSession>,
     repositories: Arc<mindcore_spoke::entry::TenantRepos>,
-    pool: sqlx::SqlitePool,
+    connection: ConnectionHandle,
     collection: String,
     admissions: AtomicUsize,
 }
@@ -2291,13 +2299,13 @@ impl MovingSource {
     fn new(
         inner: Arc<dyn mindcore_spi::frame::FrameSession>,
         repositories: Arc<mindcore_spoke::entry::TenantRepos>,
-        pool: sqlx::SqlitePool,
+        connection: ConnectionHandle,
         collection: &str,
     ) -> Self {
         Self {
             inner,
             repositories,
-            pool,
+            connection,
             collection: collection.to_owned(),
             admissions: AtomicUsize::new(0),
         }
@@ -2320,7 +2328,7 @@ impl mindcore_spi::frame::FrameSession for MovingSource {
             return Ok(Box::new(MovingSourceSnapshot {
                 inner: snapshot,
                 repositories: &self.repositories,
-                pool: &self.pool,
+                connection: &self.connection,
                 collection: &self.collection,
             }));
         }
@@ -2332,7 +2340,7 @@ impl mindcore_spi::frame::FrameSession for MovingSource {
 struct MovingSourceSnapshot<'a> {
     inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
     repositories: &'a Arc<mindcore_spoke::entry::TenantRepos>,
-    pool: &'a sqlx::SqlitePool,
+    connection: &'a ConnectionHandle,
     collection: &'a str,
 }
 
@@ -2410,7 +2418,7 @@ impl MovingSourceSnapshot<'_> {
             .await
             .map_err(|_| SpiError::InvalidInput("the source head is unavailable".into()))?;
         match mindcore_spoke::MindKnowledgePort::ensure_collection(
-            self.pool,
+            self.connection,
             documents.as_ref(),
             self.collection,
         )
@@ -2457,7 +2465,7 @@ async fn source_movement_between_admission_and_release_still_refuses() {
     let moving = Arc::new(MovingSource::new(
         session,
         fixture.repos.clone(),
-        fixture.pool.clone(),
+        fixture.connection.clone(),
         &fixture.collection,
     ));
     // This path drives `SpiMindWorkflows` over the session directly, so it has no provider port
@@ -2542,7 +2550,7 @@ async fn a_finite_grant_live_at_host_time_verifies_both_anchor_forms() {
     sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE space_id = ?")
         .bind(expires_at.to_rfc3339())
         .bind(MIND)
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.connection.acquire().await.expect("conn"))
         .await
         .expect("the finite grant window");
 

@@ -6,16 +6,20 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{json, Number, Value};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{ConnectOptions, SqlitePool};
+use sqlx::Connection as _;
 use tempfile::TempDir;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
 use mindcore_spoke::{MemoryAdapter, MemoryStage};
-use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
+use mindcore_sqlite::{ConnectionHandle, ConnectionLease, MindStore, SqliteMemoryRepository};
 use spoke_operations::{SpokeRejectCode, SpokeResult};
 use spoke_schemas::Principal;
+
+/// Holds the store's one connection for one fixture statement.
+async fn hold(connection: &ConnectionHandle) -> ConnectionLease {
+    connection.acquire().await.expect("the store's connection")
+}
 
 const NOW: &str = "2026-11-20T09:20:01.123Z";
 const PRINCIPAL: &str = "ctr_list";
@@ -83,8 +87,9 @@ struct Grant<'a> {
     revision: i64,
 }
 
-async fn seed_space_row(pool: &SqlitePool, space_id: &str) {
-    let mut tx = pool.begin().await.expect("begin");
+async fn seed_space_row(connection: &ConnectionHandle, space_id: &str) {
+    let mut lease = hold(connection).await;
+    let mut tx = lease.begin().await.expect("begin");
     let space = MemorySpaceRow {
         space_id: SpaceId::new(space_id),
         display_name: Some(space_id.to_string()),
@@ -109,7 +114,7 @@ async fn seed_space_row(pool: &SqlitePool, space_id: &str) {
     tx.commit().await.expect("commit space");
 }
 
-async fn seed_grant(pool: &SqlitePool, grant: Grant<'_>) {
+async fn seed_grant(connection: &ConnectionHandle, grant: Grant<'_>) {
     sqlx::query(
         "INSERT INTO memory_grants \
          (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -124,18 +129,18 @@ async fn seed_grant(pool: &SqlitePool, grant: Grant<'_>) {
     .bind(grant.revoked_at)
     .bind(grant.revision)
     .bind(NOW)
-    .execute(pool)
+    .execute(&mut *hold(connection).await)
     .await
     .expect("seed grant");
 }
 
 /// A space the principal can see through one live grant.
-async fn seed_space(pool: &SqlitePool, index: usize) {
+async fn seed_space(connection: &ConnectionHandle, index: usize) {
     let space = format!("spc_{index}");
     let grant = format!("grt_{index}");
-    seed_space_row(pool, &space).await;
+    seed_space_row(connection, &space).await;
     seed_grant(
-        pool,
+        connection,
         Grant {
             grant_id: &grant,
             space_id: &space,
@@ -150,14 +155,18 @@ async fn seed_space(pool: &SqlitePool, index: usize) {
 }
 
 /// One `spaces.list` call: the SELECT count it cost and its outcome.
-async fn list_call(pool: &SqlitePool, request: Value) -> (usize, SpokeResult<MemoryStage>) {
+async fn list_call(
+    connection: &ConnectionHandle,
+    request: Value,
+) -> (usize, SpokeResult<MemoryStage>) {
     let adapter = MemoryAdapter::new(true);
     let principal: Principal = serde_json::from_value(json!({
         "principal_id": PRINCIPAL,
         "extensions": {},
     }))
     .expect("principal");
-    let mut tx = pool.begin().await.expect("begin");
+    let mut lease = hold(connection).await;
+    let mut tx = lease.begin().await.expect("begin");
     let before = SELECTS.load(Ordering::Relaxed);
     let stage = adapter.list_spaces(&mut tx, &principal, request).await;
     let selects = SELECTS.load(Ordering::Relaxed) - before;
@@ -181,8 +190,8 @@ fn page_of(stage: &SpokeResult<MemoryStage>) -> (Vec<String>, Option<String>) {
 }
 
 /// One full listing's SELECT count and served ids.
-async fn listing(pool: &SqlitePool) -> (usize, Vec<String>) {
-    let (selects, stage) = list_call(pool, json!({})).await;
+async fn listing(connection: &ConnectionHandle) -> (usize, Vec<String>) {
+    let (selects, stage) = list_call(connection, json!({})).await;
     let (ids, _) = page_of(&stage);
     (selects, ids)
 }
@@ -202,44 +211,43 @@ async fn list_spaces_streams_grants_and_costs_three_selects() {
     tracing::subscriber::set_global_default(StatementCounter).expect("install counter");
     let dir = TempDir::new().expect("temporary directory");
     let path = dir.path().join("spaces.db");
-    MindStore::open(&path).await.expect("open store");
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .foreign_keys(false)
-                .log_statements(log::LevelFilter::Debug),
-        )
-        .await
-        .expect("open pool");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    // The fixture seeds rows the served join must tolerate, so it runs without the foreign keys
+    // the store's own connection enables.
+    {
+        let mut lease = hold(&connection).await;
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *lease)
+            .await
+            .expect("disable the foreign keys");
+    }
 
     assert_eq!(
-        listing(&pool).await,
+        listing(&connection).await,
         (3, vec![]),
         "zero spaces still cost three SELECTs",
     );
 
-    seed_space(&pool, 1).await;
+    seed_space(&connection, 1).await;
     assert_eq!(
-        listing(&pool).await,
+        listing(&connection).await,
         (3, vec!["spc_1".to_string()]),
         "one space costs the same three SELECTs",
     );
 
     for index in 2..=5 {
-        seed_space(&pool, index).await;
+        seed_space(&connection, index).await;
     }
     let five = five_spaces();
     assert_eq!(
-        listing(&pool).await,
+        listing(&connection).await,
         (3, five.clone()),
         "five spaces cost the same three SELECTs",
     );
 
     seed_grant(
-        &pool,
+        &connection,
         Grant {
             grant_id: "grt_orphan",
             space_id: "spc_missing",
@@ -252,14 +260,14 @@ async fn list_spaces_streams_grants_and_costs_three_selects() {
     )
     .await;
     assert_eq!(
-        listing(&pool).await,
+        listing(&connection).await,
         (3, five.clone()),
         "an orphan grant names no Mind, so the join never lists it",
     );
 
-    seed_space_row(&pool, "spc_hidden").await;
+    seed_space_row(&connection, "spc_hidden").await;
     seed_grant(
-        &pool,
+        &connection,
         Grant {
             grant_id: "grt_hidden_other",
             space_id: "spc_hidden",
@@ -272,7 +280,7 @@ async fn list_spaces_streams_grants_and_costs_three_selects() {
     )
     .await;
     seed_grant(
-        &pool,
+        &connection,
         Grant {
             grant_id: "grt_hidden_expired",
             space_id: "spc_hidden",
@@ -285,17 +293,17 @@ async fn list_spaces_streams_grants_and_costs_three_selects() {
     )
     .await;
     assert_eq!(
-        listing(&pool).await,
+        listing(&connection).await,
         (3, five.clone()),
         "invisible grant history neither lists a space nor costs a statement",
     );
 
-    let (selects, stage) = list_call(&pool, json!({ "limit": 2 })).await;
+    let (selects, stage) = list_call(&connection, json!({ "limit": 2 })).await;
     assert_eq!(selects, 3, "a partial page costs the same three SELECTs");
     let (first, cursor) = page_of(&stage);
     assert_eq!(first, ["spc_1", "spc_2"], "visible spaces keep their order");
     let cursor = cursor.expect("the first page advances");
-    let (_, stage) = list_call(&pool, json!({ "limit": 2, "cursor": cursor })).await;
+    let (_, stage) = list_call(&connection, json!({ "limit": 2, "cursor": cursor })).await;
     let (second, _) = page_of(&stage);
     assert_eq!(
         second,
@@ -304,17 +312,17 @@ async fn list_spaces_streams_grants_and_costs_three_selects() {
     );
 
     sqlx::query("UPDATE memory_grants SET revision = 2 WHERE grant_id = 'grt_3'")
-        .execute(&pool)
+        .execute(&mut *hold(&connection).await)
         .await
         .expect("bump a visible grant");
-    let (_, stage) = list_call(&pool, json!({ "limit": 2, "cursor": cursor })).await;
+    let (_, stage) = list_call(&connection, json!({ "limit": 2, "cursor": cursor })).await;
     assert!(
         cursor_invalid(&stage),
         "a visible-space grant revision must invalidate the cursor: {stage:?}",
     );
 
     seed_grant(
-        &pool,
+        &connection,
         Grant {
             grant_id: "grt_5_expired",
             space_id: "spc_5",
@@ -327,7 +335,7 @@ async fn list_spaces_streams_grants_and_costs_three_selects() {
     )
     .await;
     seed_grant(
-        &pool,
+        &connection,
         Grant {
             grant_id: "grt_5_revoked",
             space_id: "spc_5",
@@ -340,24 +348,24 @@ async fn list_spaces_streams_grants_and_costs_three_selects() {
     )
     .await;
     assert_eq!(
-        listing(&pool).await,
+        listing(&connection).await,
         (3, five.clone()),
         "expired and revoked grants list no extra space",
     );
-    let (_, stage) = list_call(&pool, json!({ "limit": 2 })).await;
+    let (_, stage) = list_call(&connection, json!({ "limit": 2 })).await;
     let cursor = page_of(&stage).1.expect("the first page advances");
     sqlx::query("UPDATE memory_grants SET revision = 2 WHERE grant_id = 'grt_5_revoked'")
-        .execute(&pool)
+        .execute(&mut *hold(&connection).await)
         .await
         .expect("bump a revoked grant");
-    let (_, stage) = list_call(&pool, json!({ "limit": 2, "cursor": cursor })).await;
+    let (_, stage) = list_call(&connection, json!({ "limit": 2, "cursor": cursor })).await;
     assert!(
         cursor_invalid(&stage),
         "a revoked grant in a visible space must invalidate the cursor: {stage:?}",
     );
 
     seed_grant(
-        &pool,
+        &connection,
         Grant {
             grant_id: "grt_1_bad",
             space_id: "spc_1",
@@ -370,7 +378,7 @@ async fn list_spaces_streams_grants_and_costs_three_selects() {
     )
     .await;
     assert_eq!(
-        listing(&pool).await,
+        listing(&connection).await,
         (3, five.clone()),
         "the listing reads grant liveness, never the payload, so a malformed          capabilities payload changes nothing visible",
     );

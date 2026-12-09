@@ -320,39 +320,45 @@ mod tests {
     }
 
     async fn intent(
-        pool: &SqlitePool,
+        connection: &mindcore_sqlite::ConnectionHandle,
         principal_id: &str,
         request_id: &str,
     ) -> Option<WriteIntent> {
         expect_ok(
-            read_intent(pool, principal_id, request_id).await,
+            read_intent(connection, principal_id, request_id).await,
             "the intent",
         )
     }
 
     /// The row a caller sees when it makes a decision, and hands to [`retry`] or [`release`].
-    async fn observe(pool: &SqlitePool) -> WriteIntent {
-        intent(pool, PRINCIPAL, REQUEST)
+    async fn observe(connection: &mindcore_sqlite::ConnectionHandle) -> WriteIntent {
+        intent(connection, PRINCIPAL, REQUEST)
             .await
             .expect("the intent the caller observes")
     }
 
-    async fn intent_count(pool: &SqlitePool) -> i64 {
+    async fn intent_count(connection: &mindcore_sqlite::ConnectionHandle) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
-            .fetch_one(pool)
+            .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("the intent count")
     }
 
-    async fn claim(pool: &SqlitePool) -> Option<mindcore_sqlite::entry::Claim> {
+    async fn claim(
+        connection: &mindcore_sqlite::ConnectionHandle,
+    ) -> Option<mindcore_sqlite::entry::Claim> {
         expect_ok(
-            read_claim(pool, COLLECTION, "spec.policy").await,
+            read_claim(connection, COLLECTION, "spec.policy").await,
             "the claim",
         )
     }
 
     /// Transaction I2 is the receipt's owners'; a terminal row is what it leaves behind.
-    async fn settle(pool: &SqlitePool, principal_id: &str, request_id: &str) {
+    async fn settle(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        principal_id: &str,
+        request_id: &str,
+    ) {
         let settled = sqlx::query(
             "UPDATE write_intents SET state = 'settled', receipt = 'committed', \
                  outcomes = '[]', updated_at = ? WHERE principal_id = ? AND request_id = ?",
@@ -360,7 +366,7 @@ mod tests {
         .bind("2030-01-01T00:00:01.000000000Z")
         .bind(principal_id)
         .bind(request_id)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the settled row");
         assert_eq!(settled.rows_affected(), 1, "the fixture settles one row");
@@ -373,12 +379,12 @@ mod tests {
         let targets = [target("spec.policy")];
 
         let admission = expect_ok(
-            admit(&tenant.db.pool, &record.intent(&targets)).await,
+            admit(&tenant.db.connection, &record.intent(&targets)).await,
             "the admission",
         );
         assert_eq!(admission, Admission::Fresh);
 
-        let stored = observe(&tenant.db.pool).await;
+        let stored = observe(&tenant.db.connection).await;
         assert_eq!(stored.state, IntentState::Staging);
         assert_eq!(stored.attempt, None);
         assert_eq!(stored.attempt_seq, 0);
@@ -387,7 +393,7 @@ mod tests {
         assert_eq!(stored.targets.len(), 1);
         assert_eq!(stored.targets[0].entry_id, "spec.policy");
 
-        let claim = claim(&tenant.db.pool)
+        let claim = claim(&tenant.db.connection)
             .await
             .expect("the admission reserves its target");
         assert_eq!(claim.state, ClaimState::Reserved);
@@ -402,18 +408,18 @@ mod tests {
         let targets = [target("spec.policy")];
 
         expect_ok(
-            admit(&tenant.db.pool, &record.intent(&targets)).await,
+            admit(&tenant.db.connection, &record.intent(&targets)).await,
             "first",
         );
-        let before = observe(&tenant.db.pool).await;
+        let before = observe(&tenant.db.connection).await;
 
         let admission = expect_ok(
-            admit(&tenant.db.pool, &record.intent(&targets)).await,
+            admit(&tenant.db.connection, &record.intent(&targets)).await,
             "the replay",
         );
         assert_eq!(admission, Admission::Replay);
         assert_eq!(
-            observe(&tenant.db.pool).await,
+            observe(&tenant.db.connection).await,
             before,
             "a replay rewrites no column"
         );
@@ -428,19 +434,19 @@ mod tests {
         let targets = [target("spec.policy")];
 
         expect_ok(
-            admit(&tenant.db.pool, &first.intent(&targets)).await,
+            admit(&tenant.db.connection, &first.intent(&targets)).await,
             "the first admission",
         );
-        let stored = observe(&tenant.db.pool).await;
+        let stored = observe(&tenant.db.connection).await;
 
         let reject = expect_reject(
-            admit(&tenant.db.pool, &second.intent(&targets)).await,
+            admit(&tenant.db.connection, &second.intent(&targets)).await,
             "the reused id",
         );
         assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict);
         assert_eq!(reason(&reject), Some(REQUEST_DIGEST_MISMATCH));
         assert_eq!(
-            observe(&tenant.db.pool).await,
+            observe(&tenant.db.connection).await,
             stored,
             "the first intent stands untouched"
         );
@@ -456,20 +462,20 @@ mod tests {
 
         assert_eq!(
             expect_ok(
-                admit(&tenant.db.pool, &acme.intent(&acme_targets)).await,
+                admit(&tenant.db.connection, &acme.intent(&acme_targets)).await,
                 "acme"
             ),
             Admission::Fresh
         );
         assert_eq!(
             expect_ok(
-                admit(&tenant.db.pool, &globex.intent(&globex_targets)).await,
+                admit(&tenant.db.connection, &globex.intent(&globex_targets)).await,
                 "globex"
             ),
             Admission::Fresh,
             "the same id under another principal is another key"
         );
-        assert_eq!(intent_count(&tenant.db.pool).await, 2);
+        assert_eq!(intent_count(&tenant.db.connection).await, 2);
     }
 
     #[tokio::test]
@@ -480,15 +486,15 @@ mod tests {
 
         let request_intent = record.intent(&targets);
         let (left, right) = tokio::join!(
-            admit(&tenant.db.pool, &request_intent),
-            admit(&tenant.db.pool, &request_intent),
+            admit(&tenant.db.connection, &request_intent),
+            admit(&tenant.db.connection, &request_intent),
         );
         let left = expect_ok(left, "the left admission");
         let right = expect_ok(right, "the right admission");
         assert_ne!(left, right, "one race admits and one replays");
-        assert_eq!(intent_count(&tenant.db.pool).await, 1);
+        assert_eq!(intent_count(&tenant.db.connection).await, 1);
 
-        let claim = claim(&tenant.db.pool)
+        let claim = claim(&tenant.db.connection)
             .await
             .expect("the admitted target is reserved");
         assert_eq!(claim.request_id.as_deref(), Some(REQUEST));
@@ -500,32 +506,35 @@ mod tests {
         let record = Record::new(PRINCIPAL, REQUEST, &json!({"state": "v1"}));
         let targets = [target("spec.policy")];
         expect_ok(
-            admit(&tenant.db.pool, &record.intent(&targets)).await,
+            admit(&tenant.db.connection, &record.intent(&targets)).await,
             "admit",
         );
 
-        let observed = observe(&tenant.db.pool).await;
+        let observed = observe(&tenant.db.connection).await;
         assert!(
-            expect_ok(release(&tenant.db.pool, &observed).await, "the release"),
+            expect_ok(
+                release(&tenant.db.connection, &observed).await,
+                "the release"
+            ),
             "a staging intent releases"
         );
-        let released = observe(&tenant.db.pool).await;
+        let released = observe(&tenant.db.connection).await;
         assert_eq!(released.state, IntentState::Released);
         assert_eq!(released.attempt_seq, 0);
         assert!(
-            claim(&tenant.db.pool).await.is_none(),
+            claim(&tenant.db.connection).await.is_none(),
             "the release deletes this request's reservation"
         );
 
         assert!(
             !expect_ok(
-                release(&tenant.db.pool, &observed).await,
+                release(&tenant.db.connection, &observed).await,
                 "the second release"
             ),
             "a released intent has nothing left to release"
         );
         assert_eq!(
-            observe(&tenant.db.pool).await,
+            observe(&tenant.db.connection).await,
             released,
             "a second release moves nothing"
         );
@@ -537,28 +546,35 @@ mod tests {
         let record = Record::new(PRINCIPAL, REQUEST, &json!({"state": "v1"}));
         let targets = [target("spec.policy")];
         expect_ok(
-            admit(&tenant.db.pool, &record.intent(&targets)).await,
+            admit(&tenant.db.connection, &record.intent(&targets)).await,
             "admit",
         );
 
-        let observed = observe(&tenant.db.pool).await;
+        let observed = observe(&tenant.db.connection).await;
         expect_ok(
-            release(&tenant.db.pool, &observed).await,
+            release(&tenant.db.connection, &observed).await,
             "the first release",
         );
-        let released = observe(&tenant.db.pool).await;
+        let released = observe(&tenant.db.connection).await;
 
         let seq = expect_ok(
-            retry(&tenant.db.pool, &released, "attempt-a", LEASE, &targets).await,
+            retry(
+                &tenant.db.connection,
+                &released,
+                "attempt-a",
+                LEASE,
+                &targets,
+            )
+            .await,
             "the first retry",
         );
         assert_eq!(seq, Some(1));
-        let staged = observe(&tenant.db.pool).await;
+        let staged = observe(&tenant.db.connection).await;
         assert_eq!(staged.state, IntentState::Staging);
         assert_eq!(staged.attempt.as_deref(), Some("attempt-a"));
         assert_eq!(staged.attempt_seq, 1);
         assert_eq!(
-            claim(&tenant.db.pool)
+            claim(&tenant.db.connection)
                 .await
                 .expect("the retry re-reserves the target")
                 .state,
@@ -567,20 +583,27 @@ mod tests {
 
         // The second round trip releases and advances the sequence it observed, not a fixed one.
         expect_ok(
-            release(&tenant.db.pool, &staged).await,
+            release(&tenant.db.connection, &staged).await,
             "the second release",
         );
-        let released = observe(&tenant.db.pool).await;
+        let released = observe(&tenant.db.connection).await;
         let seq = expect_ok(
-            retry(&tenant.db.pool, &released, "attempt-b", LEASE, &targets).await,
+            retry(
+                &tenant.db.connection,
+                &released,
+                "attempt-b",
+                LEASE,
+                &targets,
+            )
+            .await,
             "the second retry",
         );
         assert_eq!(seq, Some(2));
-        let staged = observe(&tenant.db.pool).await;
+        let staged = observe(&tenant.db.connection).await;
         assert_eq!(staged.attempt.as_deref(), Some("attempt-b"));
         assert_eq!(staged.attempt_seq, 2);
         assert_eq!(
-            claim(&tenant.db.pool)
+            claim(&tenant.db.connection)
                 .await
                 .expect("the second retry re-reserves the target")
                 .state,
@@ -594,21 +617,35 @@ mod tests {
         let record = Record::new(PRINCIPAL, REQUEST, &json!({"state": "v1"}));
         let targets = [target("spec.policy")];
         expect_ok(
-            admit(&tenant.db.pool, &record.intent(&targets)).await,
+            admit(&tenant.db.connection, &record.intent(&targets)).await,
             "admit",
         );
-        let staged = observe(&tenant.db.pool).await;
-        expect_ok(release(&tenant.db.pool, &staged).await, "the release");
+        let staged = observe(&tenant.db.connection).await;
+        expect_ok(release(&tenant.db.connection, &staged).await, "the release");
 
         // Both retries decided from this one row, so both carry its sequence — and the second
         // enters I1′ after the first has committed.
-        let observed = observe(&tenant.db.pool).await;
+        let observed = observe(&tenant.db.connection).await;
         let first = expect_ok(
-            retry(&tenant.db.pool, &observed, "attempt-a", LEASE, &targets).await,
+            retry(
+                &tenant.db.connection,
+                &observed,
+                "attempt-a",
+                LEASE,
+                &targets,
+            )
+            .await,
             "the first retry",
         );
         let second = expect_ok(
-            retry(&tenant.db.pool, &observed, "attempt-b", LEASE, &targets).await,
+            retry(
+                &tenant.db.connection,
+                &observed,
+                "attempt-b",
+                LEASE,
+                &targets,
+            )
+            .await,
             "the second retry",
         );
 
@@ -617,7 +654,7 @@ mod tests {
             second, None,
             "the loser matches nothing and has to re-decide"
         );
-        let stored = observe(&tenant.db.pool).await;
+        let stored = observe(&tenant.db.connection).await;
         assert_eq!(stored.attempt_seq, 1);
         assert_eq!(stored.state, IntentState::Staging);
         assert_eq!(
@@ -626,7 +663,7 @@ mod tests {
             "the winner's attempt is the one recorded"
         );
         assert_eq!(
-            claim(&tenant.db.pool)
+            claim(&tenant.db.connection)
                 .await
                 .expect("the winner's reservation stands")
                 .state,
@@ -640,36 +677,46 @@ mod tests {
         let record = Record::new(PRINCIPAL, REQUEST, &json!({"state": "v1"}));
         let targets = [target("spec.policy")];
         expect_ok(
-            admit(&tenant.db.pool, &record.intent(&targets)).await,
+            admit(&tenant.db.connection, &record.intent(&targets)).await,
             "admit",
         );
 
         // The release decision's snapshot is the one its R1/R2 revocation ran against.
-        let decided = observe(&tenant.db.pool).await;
-        expect_ok(release(&tenant.db.pool, &decided).await, "the release");
-        let released = observe(&tenant.db.pool).await;
+        let decided = observe(&tenant.db.connection).await;
         expect_ok(
-            retry(&tenant.db.pool, &released, "attempt-b", LEASE, &targets).await,
+            release(&tenant.db.connection, &decided).await,
+            "the release",
+        );
+        let released = observe(&tenant.db.connection).await;
+        expect_ok(
+            retry(
+                &tenant.db.connection,
+                &released,
+                "attempt-b",
+                LEASE,
+                &targets,
+            )
+            .await,
             "the retry that advances past the revoked attempt",
         );
-        let advanced = observe(&tenant.db.pool).await;
+        let advanced = observe(&tenant.db.connection).await;
         assert_eq!(advanced.attempt_seq, 1);
         assert_eq!(advanced.state, IntentState::Staging);
 
         assert!(
             !expect_ok(
-                release(&tenant.db.pool, &decided).await,
+                release(&tenant.db.connection, &decided).await,
                 "the stale release"
             ),
             "the revoked attempt's sequence releases nothing"
         );
         assert_eq!(
-            observe(&tenant.db.pool).await,
+            observe(&tenant.db.connection).await,
             advanced,
             "the newer attempt's row is untouched"
         );
         assert_eq!(
-            claim(&tenant.db.pool)
+            claim(&tenant.db.connection)
                 .await
                 .expect("the newer attempt keeps its reservation")
                 .state,
@@ -683,30 +730,40 @@ mod tests {
         let record = Record::new(PRINCIPAL, REQUEST, &json!({"state": "v1"}));
         let targets = [target("spec.policy")];
         expect_ok(
-            admit(&tenant.db.pool, &record.intent(&targets)).await,
+            admit(&tenant.db.connection, &record.intent(&targets)).await,
             "admit",
         );
-        settle(&tenant.db.pool, PRINCIPAL, REQUEST).await;
-        let settled = observe(&tenant.db.pool).await;
+        settle(&tenant.db.connection, PRINCIPAL, REQUEST).await;
+        let settled = observe(&tenant.db.connection).await;
 
         assert_eq!(
             expect_ok(
-                retry(&tenant.db.pool, &settled, "attempt-a", LEASE, &targets).await,
+                retry(
+                    &tenant.db.connection,
+                    &settled,
+                    "attempt-a",
+                    LEASE,
+                    &targets
+                )
+                .await,
                 "the retry"
             ),
             None,
             "a settled intent has no attempt to stage"
         );
-        let after = observe(&tenant.db.pool).await;
+        let after = observe(&tenant.db.connection).await;
         assert_eq!(after, settled, "the terminal row is untouched");
         assert_eq!(after.state, IntentState::Settled);
         assert_eq!(after.receipt, Some(ReceiptState::Committed));
 
         assert!(
-            !expect_ok(release(&tenant.db.pool, &settled).await, "the release"),
+            !expect_ok(
+                release(&tenant.db.connection, &settled).await,
+                "the release"
+            ),
             "a settled intent cannot be released"
         );
-        let claim = claim(&tenant.db.pool)
+        let claim = claim(&tenant.db.connection)
             .await
             .expect("the settled intent's claim is left as it was");
         assert_eq!(claim.state, ClaimState::Reserved);
@@ -719,30 +776,37 @@ mod tests {
         let second = Record::new(PRINCIPAL, "req-0002", &json!({"state": "v2"}));
         let targets = [target("spec.policy")];
         expect_ok(
-            admit(&tenant.db.pool, &first.intent(&targets)).await,
+            admit(&tenant.db.connection, &first.intent(&targets)).await,
             "the first admission",
         );
-        let staged = observe(&tenant.db.pool).await;
-        expect_ok(release(&tenant.db.pool, &staged).await, "the release");
+        let staged = observe(&tenant.db.connection).await;
+        expect_ok(release(&tenant.db.connection, &staged).await, "the release");
         expect_ok(
-            admit(&tenant.db.pool, &second.intent(&targets)).await,
+            admit(&tenant.db.connection, &second.intent(&targets)).await,
             "the competing admission",
         );
 
-        let released = observe(&tenant.db.pool).await;
+        let released = observe(&tenant.db.connection).await;
         let reject = expect_reject(
-            retry(&tenant.db.pool, &released, "attempt-a", LEASE, &targets).await,
+            retry(
+                &tenant.db.connection,
+                &released,
+                "attempt-a",
+                LEASE,
+                &targets,
+            )
+            .await,
             "the retry",
         );
         assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
         assert_eq!(reason(&reject), Some(CLAIM_RESERVED));
         assert_eq!(
-            observe(&tenant.db.pool).await,
+            observe(&tenant.db.connection).await,
             released,
             "the advanced rows roll back together"
         );
         assert_eq!(
-            claim(&tenant.db.pool)
+            claim(&tenant.db.connection)
                 .await
                 .expect("the competing request still holds the claim")
                 .request_id

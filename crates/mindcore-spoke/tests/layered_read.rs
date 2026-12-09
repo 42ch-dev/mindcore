@@ -11,8 +11,9 @@
 use std::sync::Arc;
 
 use chrono::Utc;
+use mindcore_sqlite::ConnectionHandle;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
@@ -65,7 +66,7 @@ struct Harness {
     authorities: Arc<TenantAuthorities>,
     repos: Arc<TenantRepos>,
     authority: Arc<TenantDb>,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     store: Arc<GitDocumentStore>,
 }
 
@@ -86,7 +87,12 @@ impl Harness {
         let database = authority.directory.join("authority.sqlite3");
         let mind_store = MindStore::open(&database).await.expect("a migrated store");
         for mind in minds {
-            let mut tx = mind_store.pool().begin().await.expect("begin");
+            let mut lease = mind_store
+                .connection()
+                .acquire()
+                .await
+                .expect("the tenant's connection");
+            let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
             expect_ok(
                 mindcore_sqlite::minds::create(
                     &mut tx,
@@ -100,13 +106,14 @@ impl Harness {
                 "the Mind registry row",
             );
             tx.commit().await.expect("commit the Mind");
+            drop(lease);
         }
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         Self {
             _dir: dir,
             authorities,
             repos,
-            pool: mind_store.pool(),
+            connection: mind_store.connection(),
             store,
             authority,
         }
@@ -134,7 +141,13 @@ impl Harness {
         .bind(principal)
         .bind(serde_json::to_string(capabilities).expect("capabilities"))
         .bind("2026-12-03T00:00:00.000Z")
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed the grant");
     }
@@ -143,7 +156,13 @@ impl Harness {
         sqlx::query("INSERT INTO shared_collection_access (collection, space_id) VALUES (?, ?)")
             .bind(collection)
             .bind(space)
-            .execute(&self.pool)
+            .execute(
+                &mut *self
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("seed the shared read row");
     }
@@ -194,7 +213,15 @@ impl Harness {
             status: "confirmed".to_owned(),
             updated_at: None,
         };
-        let mut tx = self.pool.begin().await.expect("begin the entry row");
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the entry row");
         expect_ok(
             mindcore_sqlite::write_entry(&mut tx, collection, entry, None).await,
             "the document's disclosure record",
@@ -312,7 +339,7 @@ impl Harness {
 
     async fn project(&self, collection: &str) {
         expect_ok(
-            catch_up_collection(&self.pool, self.store.as_ref(), collection).await,
+            catch_up_collection(&self.connection, self.store.as_ref(), collection).await,
             "the projection walk",
         );
     }
@@ -345,7 +372,15 @@ impl Harness {
             status: "confirmed".to_owned(),
             updated_at: None,
         };
-        let mut tx = self.pool.begin().await.expect("begin the entry row");
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the entry row");
         expect_ok(
             mindcore_sqlite::write_entry(&mut tx, SHARED, entry, Some(1)).await,
             "the document's own entry row",
@@ -508,9 +543,9 @@ async fn a_caller_without_knowledge_read_reaches_neither_search_nor_hydrate() {
 
     // The same boundary, assembled directly, still refuses before either provider read: the
     // admission wrapper is what a face would call, so the proof does not rest on the port alone.
-    let admission = SqliteReadAdmission::new(harness.pool.clone(), STRANGER);
+    let admission = SqliteReadAdmission::new(harness.connection.clone(), STRANGER);
     let binding = ProjectionReadBinding::new(
-        harness.pool.clone(),
+        harness.connection.clone(),
         harness.store.clone() as Arc<dyn DocumentStore>,
     );
     let reader = AdmittedReadBinding {
@@ -550,7 +585,13 @@ async fn a_caller_without_knowledge_read_reaches_neither_search_nor_hydrate() {
     .bind(SECOND_MIND)
     .bind(READER)
     .bind("2026-12-03T00:00:00.000Z")
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed the other space's grant");
     let refused = expect_refused(
@@ -600,7 +641,13 @@ async fn the_release_primitive_refuses_a_revocation_that_landed_after_the_read()
         .bind("2026-12-03T12:00:00.000Z")
         .bind(READER)
         .bind(MIND)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("revoke the grant");
 
@@ -658,12 +705,18 @@ async fn the_trusted_clock_is_read_per_authorization_not_once_per_admission() {
         .bind(expires_at.to_rfc3339())
         .bind(READER)
         .bind(MIND)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the finite grant window");
 
     let binding = ProjectionReadBinding::new(
-        harness.pool.clone(),
+        harness.connection.clone(),
         harness.store.clone() as Arc<dyn DocumentStore>,
     );
     let scope = mindcore_spi::knowledge::ReadScope {
@@ -674,7 +727,7 @@ async fn the_trusted_clock_is_read_per_authorization_not_once_per_admission() {
     let notes = handle_of(&collection, "spec.notes", 1, "alpha");
 
     // Control: pinned at the base, one instant admits both reads.
-    let pinned = SqliteReadAdmission::new(harness.pool.clone(), READER)
+    let pinned = SqliteReadAdmission::new(harness.connection.clone(), READER)
         .with_clock(Arc::new(PinnedClock(base)));
     let pinned_reader = AdmittedReadBinding {
         binding: &binding,
@@ -691,12 +744,12 @@ async fn the_trusted_clock_is_read_per_authorization_not_once_per_admission() {
 
     // The same admission over a clock that advances per read: the first source is live and reads,
     // the second crosses the expiry and is refused — a single sampled instant cannot do both.
-    let advancing = SqliteReadAdmission::new(harness.pool.clone(), READER).with_clock(Arc::new(
-        AdvancingClock {
+    let advancing = SqliteReadAdmission::new(harness.connection.clone(), READER).with_clock(
+        Arc::new(AdvancingClock {
             base,
             step: Default::default(),
-        },
-    ));
+        }),
+    );
     let reader = AdmittedReadBinding {
         binding: &binding,
         admission: &advancing,
@@ -719,7 +772,7 @@ async fn the_trusted_clock_is_read_per_authorization_not_once_per_admission() {
 async fn the_release_checkpoint_refuses_a_grant_revoked_after_admission() {
     let harness = Harness::open(&[MIND]).await;
     harness.grant(MIND, READER, &["knowledge_read"]).await;
-    let admission = SqliteReadAdmission::new(harness.pool.clone(), READER);
+    let admission = SqliteReadAdmission::new(harness.connection.clone(), READER);
     let collection = collection_of(MIND);
     expect_read_ok(
         admission.release(MIND, &collection, Utc::now()).await,
@@ -730,7 +783,13 @@ async fn the_release_checkpoint_refuses_a_grant_revoked_after_admission() {
         .bind("2020-01-01T00:00:00.000Z")
         .bind(READER)
         .bind(MIND)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("revoke the grant");
     match admission.release(MIND, &collection, Utc::now()).await {
@@ -743,7 +802,13 @@ async fn the_release_checkpoint_refuses_a_grant_revoked_after_admission() {
     )
     .bind(READER)
     .bind(MIND)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("restore the grant");
     match admission.release(MIND, "mind:elsewhere", Utc::now()).await {
@@ -1813,7 +1878,13 @@ async fn an_upgraded_projection_is_reindexed_before_a_card_serves_its_metadata()
     )
     .bind(&collection)
     .bind("spec.tagged")
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the pre-0014 row");
     sqlx::query(
@@ -1821,7 +1892,13 @@ async fn an_upgraded_projection_is_reindexed_before_a_card_serves_its_metadata()
     )
     .bind(&collection)
     .bind("spec.tagged")
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the upgrade marker");
 
@@ -1844,7 +1921,7 @@ async fn an_upgraded_projection_is_reindexed_before_a_card_serves_its_metadata()
     }
 
     // The next catch-up reindexes the head from its pinned bytes.
-    match catch_up_collection(&harness.pool, harness.store.as_ref(), &collection).await {
+    match catch_up_collection(&harness.connection, harness.store.as_ref(), &collection).await {
         SpokeResult::Ok(outcome) => assert_eq!(
             outcome.documents,
             vec![(
@@ -1863,7 +1940,13 @@ async fn an_upgraded_projection_is_reindexed_before_a_card_serves_its_metadata()
     )
     .bind(&collection)
     .bind("spec.tagged")
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the refreshed row");
     assert_eq!(kind.as_deref(), Some("policy"), "the declared kind is back");
@@ -2105,7 +2188,13 @@ async fn a_high_privilege_prewarm_cannot_change_a_lower_privilege_result() {
         "the lower-privilege answer carries only its own admitted child"
     );
     let cached: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM container_cache_keys")
-        .fetch_one(&harness.pool)
+        .fetch_one(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the container cache count");
     assert_eq!(cached, 0, "no served read prewarms a container view");

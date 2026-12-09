@@ -328,7 +328,13 @@ async fn a_withdrawal_before_the_boundary_leaves_no_mutation() {
     let withdraw = async {
         let _ = reached.recv().await;
         sqlx::query("UPDATE memory_grants SET revoked_at = '2026-12-04T10:00:00.000Z'")
-            .execute(&fixture.pool)
+            .execute(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the withdrawal");
         let _ = release.send(());
@@ -389,12 +395,24 @@ async fn two_reviewers_probing_before_the_operation_exists_leave_one_operation()
     let reviewer: String = sqlx::query_scalar(
         "SELECT reviewer FROM finding_reanchor_operations WHERE owner_entry_id = 'ke_fact'",
     )
-    .fetch_one(&fixture.pool)
+    .fetch_one(
+        &mut *fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the operation's reviewer");
     assert_eq!(reviewer, "p_other", "one operation, owned by its opener");
     let deciders: Vec<String> = sqlx::query_scalar("SELECT reviewer FROM finding_review_decisions")
-        .fetch_all(&fixture.pool)
+        .fetch_all(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the decision reviewers");
     assert_eq!(

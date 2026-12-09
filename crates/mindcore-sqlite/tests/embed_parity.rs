@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Number, Value};
 use spoke_operations::{jcs_sha256_hex, SpokeRejectCode, SpokeResult};
 use spoke_schemas::Principal;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{AssertSqlSafe, SqlitePool, Transaction};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, SqliteConnection, Transaction};
 use tempfile::TempDir;
 
 use mindcore_base::ids::SpaceId;
@@ -72,26 +72,29 @@ impl Fixture {
     }
 }
 
-/// Caller harness: a pool the test owns, the protocol schema `MindStore::open`
+/// Caller harness: the connection the test owns, the protocol schema `MindStore::open`
 /// installs, and the space/subject/grant rows the selector calls need — seeded
 /// by the caller, never by the adapter.
 struct Harness {
     _fixture: Fixture,
     db: PathBuf,
-    pool: SqlitePool,
+    /// The caller's connection, absent only while [`Self::reopen`] closes it.
+    connection: Option<SqliteConnection>,
 }
 
 impl Harness {
     async fn open() -> Self {
         let fixture = Fixture::fresh();
         let db = fixture.db_path();
-        let pool = MindStore::open(&db).await.expect("open store").pool();
-        let harness = Self {
+        let store = MindStore::open(&db).await.expect("open store");
+        store.close().await;
+        let connection = Self::connect(&db).await;
+        let mut harness = Self {
             _fixture: fixture,
             db,
-            pool,
+            connection: Some(connection),
         };
-        let mut tx = harness.pool.begin().await.expect("begin");
+        let mut tx = harness.connection().begin().await.expect("begin");
         let space = MemorySpaceRow {
             space_id: SpaceId::new("spc_parity"),
             display_name: Some("parity".to_string()),
@@ -114,7 +117,7 @@ impl Harness {
              VALUES ('spc_parity', 'sbj_mira', 'nexus', 'character', 'active', '[]', 1, \
               '2026-11-20T09:20:01.123Z')",
         )
-        .execute(&harness.pool)
+        .execute(&mut *harness.connection())
         .await
         .expect("seed subject");
         sqlx::query(
@@ -124,7 +127,7 @@ impl Harness {
              VALUES ('grt_admin', 'spc_parity', NULL, 'ctr_admin', '[\"admin\",\"transfer\"]', \
               '[]', 1, NULL, NULL, 1, '2026-11-20T09:20:01.123Z')",
         )
-        .execute(&harness.pool)
+        .execute(&mut *harness.connection())
         .await
         .expect("seed admin grant");
         sqlx::query(
@@ -136,7 +139,7 @@ impl Harness {
                 \"recall\",\"reflect\",\"profile_write\"]', \
               '[]', 1, NULL, NULL, 1, '2026-11-20T09:20:01.123Z')",
         )
-        .execute(&harness.pool)
+        .execute(&mut *harness.connection())
         .await
         .expect("seed subject grant");
         sqlx::query(
@@ -145,52 +148,74 @@ impl Harness {
              VALUES ('mind:spc_parity', 'ke_carrier', 1, '{}', \
               '2026-11-20T09:20:01.123Z', '2026-11-20T09:20:01.123Z')",
         )
-        .execute(&harness.pool)
+        .execute(&mut *harness.connection())
         .await
         .expect("seed carrier entry");
         sqlx::query(
             "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id)              VALUES ('spc_parity', 'mind:spc_parity', 'ke_carrier')",
         )
-        .execute(&harness.pool)
+        .execute(&mut *harness.connection())
         .await
         .expect("seed registry row");
         harness
     }
 
-    async fn connect(db: &Path) -> SqlitePool {
-        SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(db)
-                    .create_if_missing(true)
-                    .foreign_keys(false),
-            )
+    async fn connect(db: &Path) -> SqliteConnection {
+        SqliteConnectOptions::new()
+            .filename(db)
+            .create_if_missing(true)
+            .foreign_keys(false)
+            .connect()
             .await
-            .expect("open pool")
+            .expect("open the caller connection")
     }
 
-    /// Drop the current pool and attach a fresh one to the same fixture file
-    /// — the close/reopen boundary durable state must survive.
+    /// Close the current connection, wait for the close to finish, and only then attach a fresh
+    /// one to the same fixture file — the close/reopen boundary durable state must survive.
     async fn reopen(&mut self) {
-        self.pool.close().await;
-        self.pool = Self::connect(&self.db).await;
-    }
-    async fn begin(&self) -> Transaction<'_, sqlx::Sqlite> {
-        self.pool.begin().await.expect("begin caller transaction")
+        let connection = self
+            .connection
+            .take()
+            .expect("the harness holds a connection to close");
+        connection
+            .close()
+            .await
+            .expect("close the caller connection");
+        // SQLite removes a database's `-wal` when its last connection closes, so its absence
+        // here is the observable proof that the old connection is gone before the reopen.
+        let mut sidecar = self.db.as_os_str().to_os_string();
+        sidecar.push("-wal");
+        assert!(
+            !Path::new(&sidecar).exists(),
+            "the closed connection left no -wal behind"
+        );
+        self.connection = Some(Self::connect(&self.db).await);
     }
 
-    async fn scalar<T>(&self, sql: &str) -> T
+    /// The caller's connection; the harness owns one whenever it is not reopening.
+    fn connection(&mut self) -> &mut SqliteConnection {
+        self.connection
+            .as_mut()
+            .expect("the harness holds a connection")
+    }
+    async fn begin(&mut self) -> Transaction<'_, sqlx::Sqlite> {
+        self.connection()
+            .begin()
+            .await
+            .expect("begin caller transaction")
+    }
+
+    async fn scalar<T>(&mut self, sql: &str) -> T
     where
         T: for<'r> sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite> + Send + Unpin,
     {
         sqlx::query_scalar::<_, T>(AssertSqlSafe(sql.to_string()))
-            .fetch_one(&self.pool)
+            .fetch_one(self.connection())
             .await
             .expect("scalar")
     }
 
-    async fn count(&self, table: &str) -> i64 {
+    async fn count(&mut self, table: &str) -> i64 {
         self.scalar::<i64>(&format!("SELECT COUNT(*) FROM {table}"))
             .await
     }
@@ -282,7 +307,7 @@ fn fixture_guard_refuses_dangling_symlink() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn every_selector_takes_the_caller_transaction() {
-    let harness = Harness::open().await;
+    let mut harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
     let admin = principal(PRINCIPAL);
     let mut tx = harness.begin().await;
@@ -967,7 +992,7 @@ async fn every_selector_takes_the_caller_transaction() {
 /// a journaled effect's pending intent durable — the adapter commits nothing.
 #[tokio::test]
 async fn caller_commit_persists_effect_receipt_and_intent() {
-    let harness = Harness::open().await;
+    let mut harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
     let admin = principal(PRINCIPAL);
 
@@ -1019,19 +1044,19 @@ async fn caller_commit_persists_effect_receipt_and_intent() {
     let persisted_candidate: Option<String> =
         sqlx::query_scalar("SELECT candidate_id FROM memory_candidates WHERE candidate_id = ?1")
             .bind(&candidate_id)
-            .fetch_optional(&harness.pool)
+            .fetch_optional(&mut *harness.connection())
             .await
             .expect("candidate lookup");
     assert_eq!(persisted_candidate.as_deref(), Some(candidate_id.as_str()));
     let record_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
-        .fetch_one(&harness.pool)
+        .fetch_one(&mut *harness.connection())
         .await
         .expect("record count");
     assert_eq!(record_count, 1, "the journaled record must persist");
     let (cap_status, cap_receipt_id): (String, String) = sqlx::query_as(
         "SELECT status, receipt_id FROM memory_receipts WHERE op = 'memory.capture'",
     )
-    .fetch_one(&harness.pool)
+    .fetch_one(&mut *harness.connection())
     .await
     .expect("capture receipt");
     assert_eq!(cap_status, "committed");
@@ -1042,7 +1067,7 @@ async fn caller_commit_persists_effect_receipt_and_intent() {
          WHERE r.receipt_id = ?1",
     )
     .bind(&receipt_id)
-    .fetch_one(&harness.pool)
+    .fetch_one(&mut *harness.connection())
     .await
     .expect("receipt + intent");
     assert_eq!(status, "pending");
@@ -1053,7 +1078,7 @@ async fn caller_commit_persists_effect_receipt_and_intent() {
 /// candidate, record, receipt or intent survives because none was committed.
 #[tokio::test]
 async fn caller_rollback_persists_nothing() {
-    let harness = Harness::open().await;
+    let mut harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
     let admin = principal(PRINCIPAL);
     let mut tx = harness.begin().await;
@@ -1380,7 +1405,7 @@ async fn journaled_effect_survives_reopen_and_settles() {
          WHERE r.receipt_id = ?1",
     )
     .bind(&pending)
-    .fetch_one(&harness.pool)
+    .fetch_one(&mut *harness.connection())
     .await
     .expect("receipt + intent after reopen");
     assert_eq!(status, "pending");
@@ -1388,7 +1413,7 @@ async fn journaled_effect_survives_reopen_and_settles() {
     assert_ne!(targets, "[]", "an unsettled intent keeps its targets");
     assert_eq!(harness.count("memory_records").await, 1);
     let record_id: String = sqlx::query_scalar("SELECT record_id FROM memory_records")
-        .fetch_one(&harness.pool)
+        .fetch_one(&mut *harness.connection())
         .await
         .expect("staged record row");
 
@@ -1453,7 +1478,7 @@ async fn journaled_effect_survives_reopen_and_settles() {
          WHERE r.receipt_id = ?1",
     )
     .bind(&pending)
-    .fetch_one(&harness.pool)
+    .fetch_one(&mut *harness.connection())
     .await
     .expect("receipt + intent after fault rollback");
     assert_eq!(status, "pending");
@@ -1501,7 +1526,7 @@ async fn journaled_effect_survives_reopen_and_settles() {
          WHERE r.receipt_id = ?1",
     )
     .bind(&pending)
-    .fetch_one(&harness.pool)
+    .fetch_one(&mut *harness.connection())
     .await
     .expect("settled receipt + intent");
     assert_eq!(status, "committed");
@@ -1576,7 +1601,7 @@ fn republish(store_dir: &Path, targets_json: &str) {
 /// base capability and omits spoke-memory-reflection.
 #[tokio::test]
 async fn optional_reflection_refusal() {
-    let harness = Harness::open().await;
+    let mut harness = Harness::open().await;
     let adapter = MemoryAdapter::new(false);
     let admin = principal(PRINCIPAL);
     let mut tx = harness.begin().await;
@@ -1655,7 +1680,7 @@ fn pending_space() -> mindcore_base::ids::SpaceId {
 /// `result.reflection_id`/`result.cost` shape.
 #[tokio::test]
 async fn reflection_lease_completes_in_second_transaction() {
-    let harness = Harness::open().await;
+    let mut harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
     let admin = principal(PRINCIPAL);
 
@@ -1760,7 +1785,7 @@ async fn reflection_lease_completes_in_second_transaction() {
     let body_text: String =
         sqlx::query_scalar("SELECT body_text FROM memory_reflections WHERE reflection_id = ?1")
             .bind(&reflection_id)
-            .fetch_one(&harness.pool)
+            .fetch_one(&mut *harness.connection())
             .await
             .expect("envelope row");
     assert!(!body_text.is_empty());
@@ -1793,7 +1818,7 @@ async fn reflection_lease_completes_in_second_transaction() {
 /// body.
 #[tokio::test]
 async fn restricted_caller_candidate_visibility() {
-    let harness = Harness::open().await;
+    let mut harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
     let admin = principal(PRINCIPAL);
     let reviewer = principal("ctr_p");
@@ -1929,7 +1954,7 @@ async fn restricted_caller_candidate_visibility() {
 /// it. The change is journaled (receipt + intent staged and settled in-tx).
 #[tokio::test]
 async fn promotion_into_shared_scope() {
-    let harness = Harness::open().await;
+    let mut harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
     let admin = principal(PRINCIPAL);
     let mut tx = harness.begin().await;
@@ -2085,7 +2110,7 @@ async fn promotion_into_shared_scope() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn scoped_capture_baseline_d1_d2() {
-    let harness = Harness::open().await;
+    let mut harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
     let admin = principal(PRINCIPAL);
     let reviewer = principal("ctr_p");
@@ -2285,7 +2310,7 @@ async fn scoped_capture_baseline_d1_d2() {
 /// query that could never have matched it.
 #[tokio::test]
 async fn recall_pagination_d12() {
-    let harness = Harness::open().await;
+    let mut harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
     let admin = principal(PRINCIPAL);
     let mut tx = harness.begin().await;
@@ -2533,7 +2558,7 @@ async fn recall_pagination_d12() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn reflection_pagination_f3() {
-    let harness = Harness::open().await;
+    let mut harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
     let admin = principal(PRINCIPAL);
 
