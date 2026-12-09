@@ -146,12 +146,14 @@ pub trait Completion: Send + Sync {
     fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>);
 }
 
-/// The inline completion: a standard-library driver for a host with no runtime of its own.
+/// The inline completion: a standard-library driver for a host that installs no executor.
 ///
-/// It runs the task on the calling thread, which is the thread the host already accepted for its
-/// blocking work. A pooled fence's commit stands there, because the connection returns through the
-/// driver's own runtime rather than this one; its rollback never reaches this surface, since a
-/// release hands the transaction to [`Completion::abandon`] and that queues it on the connection.
+/// It runs the task on the calling thread, which is enough for a composition whose worker is that
+/// same thread — a single-threaded host running finite work inline. A pooled fence can complete
+/// here, but only while nothing else needs the calling thread: when that thread is the only driver
+/// of the pool's runtime, blocking it stalls the connection return the completion waits for. An
+/// async host therefore installs its own executor ([`HostServices::with_completion`]), and a worker
+/// thread completes its fence there instead of on the caller's runtime thread.
 struct InlineCompletion;
 
 impl Completion for InlineCompletion {
