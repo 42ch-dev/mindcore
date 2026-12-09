@@ -267,6 +267,9 @@ struct PublishedJob<T> {
     answer: Result<T, KnowledgeError>,
     completion: Result<(), String>,
     release: Option<SpokeResult<sweep::Release>>,
+    /// The release's SQL half, when the host composes the inline completion driver: the worker
+    /// cannot run it without blocking the caller's own runtime, so the caller settles it.
+    deferred: Option<DeferredRelease>,
 }
 
 /// The state one publication's worker owns: the pooled fence and the tenant's writer exclusion.
@@ -320,6 +323,69 @@ fn release_on_host(
     })
 }
 
+/// The release an inline-completion host leaves to its caller.
+///
+/// The worker owns the Git proof and both guards; the caller owns the runtime that can await pooled
+/// SQL. A host that installed its own executor runs the whole release on the worker instead
+/// ([`release_on_host`]) and never constructs this.
+struct DeferredRelease {
+    observed: WriteIntent,
+    registration: Option<mindcore_spi::WorkerRegistration>,
+    exclusion: mindcore_knowledge::store::WriterExclusion,
+}
+
+impl DeferredRelease {
+    /// Run the three-segment release on the caller's runtime, holding both guards until the last
+    /// SQL statement returns.
+    ///
+    /// The Git proof is finite blocking work, so it still runs on the host's worker through
+    /// [`super::git_job`]; only the pooled SQL is awaited here, where the runtime that owns the
+    /// pool is actually driving.
+    async fn settle(
+        self,
+        pool: &SqlitePool,
+        store: &GitDocumentStore,
+    ) -> SpokeResult<sweep::Release> {
+        let _registration = self.registration;
+        let _exclusion = self.exclusion;
+        if let Some(answer) = sweep::ReleaseCleanup::terminal(&self.observed) {
+            return SpokeResult::Ok(answer);
+        }
+        let preparation = match sweep::ReleaseCleanup::prepare(pool, &self.observed).await {
+            SpokeResult::Ok(preparation) => preparation,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let proof = match super::git_job(store, move |store| {
+            sweep::ReleaseCleanup::proof(store, &preparation)
+        })
+        .await
+        {
+            Ok(proof) => proof,
+            Err(reject) => return SpokeResult::Reject(reject),
+        };
+        match proof {
+            SpokeResult::Ok(sweep::Proof::Terminal(answer)) => SpokeResult::Ok(answer),
+            // The I2 half is SQL: awaited here, on the runtime that owns the pool.
+            SpokeResult::Ok(sweep::Proof::Proven { state, outcomes }) => {
+                let moves = match deps::observe_dependency_moves(store, &self.observed).await {
+                    SpokeResult::Ok(moves) => moves,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                match receipt::settle_proven(pool, &self.observed, state, &outcomes, &moves).await {
+                    SpokeResult::Ok(true) => SpokeResult::Ok(sweep::Release::Settled),
+                    SpokeResult::Ok(false) => SpokeResult::Ok(sweep::Release::NotReleased),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
+            SpokeResult::Ok(sweep::Proof::Continue(Some(answer))) => SpokeResult::Ok(answer),
+            SpokeResult::Ok(sweep::Proof::Continue(None)) => {
+                sweep::ReleaseCleanup::finish(pool, &self.observed).await
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+}
+
 /// Publish under the fence with worker-owned cleanup.
 ///
 /// The worker owns the fence, the durable intent, the tenant's writer exclusion and the unwind
@@ -328,6 +394,10 @@ fn release_on_host(
 /// release's last statement. A durable commit never unwinds. A panic takes the same
 /// rollback/release path before it leaves the worker. The submission itself is guarded too: a host
 /// that refuses it before running the job releases the same state through `Completion::abandon`.
+///
+/// A host whose completion is the inline driver owns no executor: the release's SQL half leaves
+/// this worker as a [`DeferredRelease`] the caller settles on its own runtime, holding the same
+/// guards, instead of the worker blocking that runtime on itself.
 async fn publish_guarded<T: Send + 'static>(
     services: &HostServices,
     pool: SqlitePool,
@@ -367,6 +437,9 @@ async fn publish_guarded<T: Send + 'static>(
         },
         move |cancelled: mindcore_spi::Cancelled, guard: PublicationGuard| {
             let _job_registration = job_registration;
+            // An inline-completion host owns no executor: nothing it submits would run on another
+            // thread, and this worker must not block the caller's own runtime on itself.
+            let inline_completion = completion_services.completion_is_inline();
             let PublicationGuard { fence, exclusion } = guard;
             let mut fence = mindcore_sqlite::Fence::new(fence, job_services);
             #[cfg(test)]
@@ -379,14 +452,19 @@ async fn publish_guarded<T: Send + 'static>(
                 Ok(answer) => answer,
                 Err(payload) => {
                     let _ = fence.complete(false);
-                    let _ = release_on_host(
-                        &completion_services,
-                        &release_pool,
-                        &release_store,
-                        &release_observed,
-                        None,
-                        exclusion,
-                    );
+                    // A panicking publication leaves the same staged row a crash does, and an
+                    // inline-completion host has no executor to run its release's SQL half on:
+                    // the next pass releases it instead of this worker deadlocking the runtime.
+                    if !inline_completion {
+                        let _ = release_on_host(
+                            &completion_services,
+                            &release_pool,
+                            &release_store,
+                            &release_observed,
+                            None,
+                            exclusion,
+                        );
+                    }
                     std::panic::resume_unwind(payload);
                 }
             };
@@ -394,8 +472,18 @@ async fn publish_guarded<T: Send + 'static>(
             let completion = fence.complete(answer.is_ok() && !cancelled);
             // A replay's AlreadyExists is settled by the caller, not unwound. Every other
             // refusal or cancellation releases the intent after the fence rollback.
+            let mut deferred = None;
             let release = if completion.is_ok() && (cancelled || answer.is_err()) {
                 if matches!(answer, Err(KnowledgeError::AlreadyExists(_))) {
+                    None
+                } else if inline_completion {
+                    // The caller owns the runtime, so it awaits the release's SQL half; this
+                    // worker hands it both guards to hold until that last statement returns.
+                    deferred = Some(DeferredRelease {
+                        observed: release_observed.clone(),
+                        registration: _job_registration,
+                        exclusion,
+                    });
                     None
                 } else {
                     Some(release_on_host(
@@ -428,6 +516,7 @@ async fn publish_guarded<T: Send + 'static>(
                 answer,
                 completion,
                 release,
+                deferred,
             }
         },
     )
@@ -813,7 +902,7 @@ async fn steps(
         store.repository_path(),
         &format!("gate-fence:{}/{}", request.principal_id, request.request_id),
     );
-    let (published, completion, release) = {
+    let (published, completion, release, deferred) = {
         let fence = match publish_fence(pool).await {
             SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => {
@@ -847,6 +936,7 @@ async fn steps(
                 Published::Single(result.answer),
                 result.completion,
                 result.release,
+                result.deferred,
             )
         } else {
             let operation = operation.clone();
@@ -872,8 +962,16 @@ async fn steps(
                 Published::Batch(result.answer),
                 result.completion,
                 result.release,
+                result.deferred,
             )
         }
+    };
+    // An inline-completion host owns no executor, so the fence's worker left the release's SQL
+    // half here: settle it now, on this runtime, before the fence result is judged — the same
+    // point the worker's own release runs at, holding the exclusion it handed over.
+    let release = match deferred {
+        Some(deferred) => Some(deferred.settle(pool, store).await),
+        None => release,
     };
     if let Err(error) = completion {
         // The head may already have moved, so this is not an unwind: the caller gets the failure
