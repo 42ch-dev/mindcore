@@ -427,8 +427,12 @@ pub struct GitDocumentStore {
     /// prove a path compiled nothing, never a decision input. Per handle for the same reason as the
     /// tally above. A lock is affordable here because a blob read is one object read, not a hot path.
     blob_reads: Arc<std::sync::Mutex<std::collections::BTreeMap<(String, String), usize>>>,
-    /// The host's worker seam: every Git job this store runs is submitted there by the async
-    /// composition that owns the handle. A clone keeps the same value.
+    /// The host's execution seams for this handle. The synchronous write primitives this store
+    /// exposes — [`GitDocumentStore::stage_attributed_sync`],
+    /// [`GitDocumentStore::publish_sync`] and [`GitDocumentStore::publish_batch_typed_sync`] — run
+    /// inline on the calling thread by design: they are the sync forms. The async composition that
+    /// owns the handle runs every Git job through this value's worker, their `*_sync` counterparts
+    /// included. A clone keeps the same value.
     services: mindcore_spi::HostServices,
 }
 
