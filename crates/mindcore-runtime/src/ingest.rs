@@ -7,10 +7,10 @@
 //! gate decision into several.
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::task::{Poll, Waker};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -2627,21 +2627,45 @@ impl RoleReplies {
 #[derive(Default)]
 struct RoleCancellation {
     state: Mutex<RoleCancelState>,
+    /// Signalled when an admitted provider poll leaves, so a cancellation can wait it out.
+    idle: Condvar,
 }
 
 #[derive(Default)]
 struct RoleCancelState {
     cancelled: bool,
-    wakers: Vec<Waker>,
+    /// The next registration id, so a call can replace its own parked waker.
+    next_id: u64,
+    /// Provider polls admitted by the cancellation protocol and not yet returned.
+    in_poll: usize,
+    /// One waker per parked call, keyed by its registration id.
+    parked: HashMap<u64, Waker>,
+}
+
+/// One call's handle on the phase mark: its registration id and whether it owns an admitted poll.
+#[derive(Default)]
+struct CallRegistration {
+    id: Option<u64>,
+    in_poll: bool,
 }
 
 impl RoleCancellation {
     /// Raise the mark and wake every call parked on its own provider.
+    ///
+    /// A provider poll already admitted is not preempted: the wait ends only once that poll
+    /// returned, so no new poll can start after this returns.
     fn cancel(&self) {
         let wakers = {
             let mut state = self.state.lock().expect("the role cancellation");
             state.cancelled = true;
-            std::mem::take(&mut state.wakers)
+            while state.in_poll > 0 {
+                state = self.idle.wait(state).expect("the role cancellation");
+            }
+            let mut wakers = Vec::with_capacity(state.parked.len());
+            for (_, waker) in state.parked.drain() {
+                wakers.push(waker);
+            }
+            wakers
         };
         for waker in wakers {
             waker.wake();
@@ -2652,31 +2676,59 @@ impl RoleCancellation {
         self.state.lock().expect("the role cancellation").cancelled
     }
 
-    /// Park for the cancellation wake, answering `true` when the phase is already cancelled.
-    ///
-    /// The check and the registration are one critical section, so a cancellation can never land
-    /// between them unheard.
-    fn park(&self, waker: &Waker) -> bool {
+    /// Admit one provider poll, answering `true` when the phase is already cancelled.
+    fn begin_poll(&self, call: &mut CallRegistration) -> bool {
         let mut state = self.state.lock().expect("the role cancellation");
         if state.cancelled {
             return true;
         }
-        if !state
-            .wakers
-            .iter()
-            .any(|registered| registered.will_wake(waker))
-        {
-            state.wakers.push(waker.clone());
+        state.in_poll += 1;
+        call.in_poll = true;
+        false
+    }
+
+    /// Leave the admitted poll and release a cancellation waiting for it.
+    fn end_poll(&self, call: &mut CallRegistration) {
+        if !call.in_poll {
+            return;
         }
+        let mut state = self.state.lock().expect("the role cancellation");
+        call.in_poll = false;
+        state.in_poll -= 1;
+        if state.in_poll == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Park this call for a cancellation wake, replacing what it already registered.
+    ///
+    /// The cancelled check and the registration are one critical section, so a cancellation can
+    /// never land between them unheard.
+    fn park(&self, call: &mut CallRegistration, waker: Waker) -> bool {
+        let mut state = self.state.lock().expect("the role cancellation");
+        if state.cancelled {
+            return true;
+        }
+        let id = match call.id {
+            Some(id) => id,
+            None => {
+                let id = state.next_id;
+                state.next_id += 1;
+                call.id = Some(id);
+                id
+            }
+        };
+        state.parked.insert(id, waker);
         false
     }
 
     /// Remove this call's registration once its provider answered.
-    fn unpark(&self, waker: &Waker) {
+    fn unpark(&self, call: &CallRegistration) {
+        let Some(id) = call.id else {
+            return;
+        };
         let mut state = self.state.lock().expect("the role cancellation");
-        state
-            .wakers
-            .retain(|registered| !registered.will_wake(waker));
+        state.parked.remove(&id);
     }
 
     /// How many calls are parked on the mark, for the registration regressions.
@@ -2685,7 +2737,7 @@ impl RoleCancellation {
         self.state
             .lock()
             .expect("the role cancellation")
-            .wakers
+            .parked
             .len()
     }
 }
@@ -2881,18 +2933,28 @@ fn poll_cancellable<F: Future<Output = RoleReply>>(
     cancellation: Arc<RoleCancellation>,
 ) -> impl Future<Output = Option<RoleReply>> {
     let mut work = Box::pin(work);
+    let mut call = CallRegistration::default();
     poll_fn(move |cx| {
-        if cancellation.cancelled() {
+        // Admission and cancellation are serialized on the mark's one lock: no new provider poll
+        // starts once a cancellation returned, and an admitted poll is never preempted.
+        if cancellation.begin_poll(&mut call) {
             return Poll::Ready(None);
         }
-        if let Poll::Ready(reply) = work.as_mut().poll(cx) {
-            cancellation.unpark(cx.waker());
-            return Poll::Ready(Some(reply));
+        let ready = work.as_mut().poll(cx);
+        cancellation.end_poll(&mut call);
+        match ready {
+            Poll::Ready(reply) => {
+                cancellation.unpark(&call);
+                Poll::Ready(Some(reply))
+            }
+            Poll::Pending => {
+                if cancellation.park(&mut call, cx.waker().clone()) {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            }
         }
-        if cancellation.park(cx.waker()) {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
     })
 }
 
@@ -4126,7 +4188,7 @@ mod role_call_tests {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Condvar;
-    use std::task::Context;
+    use std::task::{Context, Wake, Waker};
     use std::time::{Duration, Instant};
 
     use mindcore_spi::{BlockingJoin, Completion, StructuredReasonRequest};
@@ -4223,6 +4285,170 @@ mod role_call_tests {
             cancellation.parked(),
             0,
             "the mark drained the registration"
+        );
+    }
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting() -> (Arc<CountingWaker>, Waker) {
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        (counter, waker)
+    }
+
+    /// A provider future that is pending until its third poll.
+    struct ThirdPoll {
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl Future for ThirdPoll {
+        type Output = RoleReply;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+            let seen = self.polls.fetch_add(1, Ordering::SeqCst);
+            if seen < 2 {
+                return Poll::Pending;
+            }
+            Poll::Ready((9, Vec::new(), Ok(serde_json::json!({}))))
+        }
+    }
+
+    /// A call keeps one registration across polls, replaces its waker with the latest one, and
+    /// leaves no registration behind when it completes.
+    #[test]
+    fn a_replaced_waker_leaves_no_registration_after_completion() {
+        let cancellation = Arc::new(RoleCancellation::default());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut wait = Box::pin(poll_cancellable(
+            ThirdPoll {
+                polls: Arc::clone(&polls),
+            },
+            Arc::clone(&cancellation),
+        ));
+        let (first, first_waker) = counting();
+        let (second, second_waker) = counting();
+
+        assert!(wait
+            .as_mut()
+            .poll(&mut Context::from_waker(&first_waker))
+            .is_pending());
+        assert_eq!(cancellation.parked(), 1);
+        assert!(wait
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_pending());
+        assert_eq!(
+            cancellation.parked(),
+            1,
+            "a second poll replaces the same call's registration"
+        );
+
+        let answer = wait.as_mut().poll(&mut Context::from_waker(&second_waker));
+        assert!(matches!(answer, Poll::Ready(Some(_))));
+        assert_eq!(
+            cancellation.parked(),
+            0,
+            "completion removed the registration"
+        );
+        assert_eq!(
+            first.0.load(Ordering::SeqCst),
+            0,
+            "the replaced waker is never woken"
+        );
+        assert_eq!(
+            second.0.load(Ordering::SeqCst),
+            0,
+            "a completed call wakes nobody"
+        );
+    }
+
+    /// A cancellation must not preempt an admitted provider poll, and once it returns no new poll
+    /// may start: the explicit barrier holds the poll open until the test releases it.
+    #[test]
+    fn a_cancellation_waits_for_an_admitted_provider_poll() {
+        struct BarrierPoll {
+            polls: Arc<AtomicUsize>,
+            entered: std::sync::mpsc::Sender<()>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl Future for BarrierPoll {
+            type Output = RoleReply;
+
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                let _ = self.entered.send(());
+                let (lock, wake) = &*self.release;
+                let mut released = lock.lock().expect("the poll barrier");
+                while !*released {
+                    released = wake.wait(released).expect("the poll barrier");
+                }
+                Poll::Pending
+            }
+        }
+
+        let cancellation = Arc::new(RoleCancellation::default());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let call = {
+            let cancellation = Arc::clone(&cancellation);
+            let polls = Arc::clone(&polls);
+            let release = Arc::clone(&release);
+            std::thread::spawn(move || {
+                futures_executor::block_on(poll_cancellable(
+                    BarrierPoll {
+                        polls,
+                        entered,
+                        release,
+                    },
+                    cancellation,
+                ))
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the provider poll started");
+        let (cancelled, cancelled_rx) = std::sync::mpsc::channel();
+        let cancel = {
+            let cancellation = Arc::clone(&cancellation);
+            std::thread::spawn(move || {
+                cancellation.cancel();
+                let _ = cancelled.send(());
+            })
+        };
+        assert!(
+            cancelled_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "the cancellation returned while an admitted provider poll was in flight"
+        );
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().expect("the poll barrier") = true;
+            wake.notify_all();
+        }
+        cancelled_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the cancellation returned once the poll exited");
+        cancel.join().expect("the cancellation thread");
+
+        let answer = call.join().expect("the call thread");
+        assert!(answer.is_none(), "the cancelled phase reads nothing back");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "no provider poll starts after the cancellation returned"
         );
     }
 
@@ -4458,38 +4684,32 @@ mod role_call_tests {
         }
     }
 
-    /// A provider whose first poll parks and reports it; it never answers on its own.
-    struct PendingProvider {
+    /// A provider whose poll never answers on its own: only its phase can end the call.
+    struct ForeverPending {
         polls: Arc<AtomicUsize>,
-        started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     }
 
     #[async_trait::async_trait]
-    impl Reasoner for PendingProvider {
+    impl Reasoner for ForeverPending {
         async fn reason_structured(
             &self,
             _request: StructuredReasonRequest<'_>,
         ) -> Result<Value, SpiError> {
-            struct Parked<'a> {
+            struct Parked {
                 polls: Arc<AtomicUsize>,
-                started: &'a Mutex<Option<std::sync::mpsc::Sender<()>>>,
             }
 
-            impl Future for Parked<'_> {
+            impl Future for Parked {
                 type Output = ();
 
                 fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
                     self.polls.fetch_add(1, Ordering::SeqCst);
-                    if let Some(started) = self.started.lock().expect("the provider park").take() {
-                        let _ = started.send(());
-                    }
                     Poll::Pending
                 }
             }
 
             Parked {
                 polls: Arc::clone(&self.polls),
-                started: &self.started,
             }
             .await;
             Ok(serde_json::json!({ "claims": [] }))
@@ -4557,25 +4777,81 @@ mod role_call_tests {
         );
     }
 
-    /// A phase cancelled after the host call's provider parked: the submitted future is woken,
-    /// observes the mark, and answers the cancelled outcome without another provider poll.
+    /// A host executor that reports the moment the submitted future first returns `Pending`, which
+    /// is after the call's registration is in place.
+    struct SignallingCompletion {
+        pending: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    }
+
+    impl Completion for SignallingCompletion {
+        fn complete(
+            &self,
+            task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            self.complete_erased(Box::pin(async move {
+                task.await;
+                Box::new(()) as Box<dyn Any + Send>
+            }))
+            .map(|_| ())
+        }
+
+        fn complete_erased(
+            &self,
+            task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            let (send, recv) = std::sync::mpsc::channel();
+            let pending = Arc::clone(&self.pending);
+            std::thread::spawn(move || {
+                HOST_CONTEXT.with(|context| context.set(true));
+                let mut task = task;
+                let mut signalled = false;
+                let instrumented = std::future::poll_fn(move |cx| match task.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        if !signalled {
+                            signalled = true;
+                            if let Some(pending) = pending.lock().expect("the pending hook").take()
+                            {
+                                let _ = pending.send(());
+                            }
+                        }
+                        Poll::Pending
+                    }
+                    ready => ready,
+                });
+                let _ = send.send(futures_executor::block_on(instrumented));
+            });
+            recv.recv().map_err(|_| BlockingJoin::new(Box::new(())))
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            cleanup();
+        }
+    }
+
+    /// A phase cancelled only after the host-submitted future truly returned `Pending` (its
+    /// registration complete): the call is woken, observes the mark, and stops at that one poll.
     #[test]
     fn a_host_call_cancelled_after_pending_stops_after_one_poll() {
-        let services = HostServices::single_threaded().with_completion(Arc::new(HostCompletion));
+        let pending = Arc::new(Mutex::new(None));
+        let (signalled, signalled_rx) = std::sync::mpsc::channel();
+        *pending.lock().expect("the pending hook") = Some(signalled);
+        let services =
+            HostServices::single_threaded().with_completion(Arc::new(SignallingCompletion {
+                pending: Arc::clone(&pending),
+            }));
         let polls = Arc::new(AtomicUsize::new(0));
-        let (started, started_rx) = std::sync::mpsc::channel();
-        let provider: Arc<dyn Reasoner> = Arc::new(PendingProvider {
+        let provider: Arc<dyn Reasoner> = Arc::new(ForeverPending {
             polls: Arc::clone(&polls),
-            started: Mutex::new(Some(started)),
         });
         let cancellation = Arc::new(RoleCancellation::default());
+        let (done, done_rx) = std::sync::mpsc::channel();
 
         let thread = {
             let services = services.clone();
             let provider = Arc::clone(&provider);
             let cancellation = Arc::clone(&cancellation);
             std::thread::spawn(move || {
-                drive_role_call(
+                let outcome = drive_role_call(
                     &services,
                     Role::Extractor,
                     &provider,
@@ -4583,18 +4859,19 @@ mod role_call_tests {
                     2,
                     Vec::new(),
                     &cancellation,
-                )
+                );
+                let _ = done.send(outcome);
             })
         };
-        started_rx
+        signalled_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("the provider was polled");
+            .expect("the submitted future returned Pending and registered");
         cancellation.cancel();
-
-        let outcome = thread
-            .join()
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(5))
             .expect("the host task was released")
             .expect("the host call answered");
+        thread.join().expect("the call thread");
         assert!(outcome.is_none(), "the cancelled phase reads nothing back");
         assert_eq!(
             polls.load(Ordering::SeqCst),
