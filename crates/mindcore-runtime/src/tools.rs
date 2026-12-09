@@ -27,13 +27,12 @@ use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MindKnowledgePort};
-use mindcore_sqlite::{bind_caller, ConnectionHandle};
+use mindcore_sqlite::{bind_caller, ConnectionHandle, TransactionGuard};
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::host_capability_manifest::ToolDescriptor;
 use spoke_schemas::{KnowledgeEntry, MemoryCaptureRequest, MemoryRecallRequest, Principal};
-use sqlx::Connection as _;
 
 use crate::providers::{workflow_reject, workflow_retryable, MindProviders};
 use crate::scoped_read::{
@@ -1480,21 +1479,19 @@ async fn read_cognition(
             details: None,
         })
     };
-    // The lease's transaction seam is pending: the shared guard replaces this
-    // `begin_with`/`rollback`/`retire` sequence, so it keeps the lease's connection until then.
+    // The shared guard owns the read's terminal: it rolls back on the way out, and a rollback the
+    // database did not answer quarantines the lease instead of serving it again.
     let mut lease = match connection.acquire().await {
         Ok(lease) => lease,
         Err(error) => return begin(&error),
     };
-    let mut transaction = match lease.begin_with("BEGIN").await {
+    let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
         Ok(transaction) => transaction,
         Err(error) => return begin(&error),
     };
     let cognition =
         MemoryAdapter::read_cognition(&mut transaction, principal, &arguments.space_id).await;
-    if transaction.rollback().await.is_err() {
-        lease.retire();
-    }
+    let _ = transaction.rollback().await;
     match cognition {
         Ok(cognition) => SpokeResult::Ok(json!({
             "carrier_revision": cognition.carrier_revision,

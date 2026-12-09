@@ -19,12 +19,11 @@ use mindcore_spoke::{
     admitted_mind_at, authorize_knowledge_at, MindKnowledgePort, ProjectionReadBinding,
     SqliteReadAdmission,
 };
-use mindcore_sqlite::{principal_tenant, retrieval::SqliteRetrieval, TenantDb};
+use mindcore_sqlite::{principal_tenant, retrieval::SqliteRetrieval, TenantDb, TransactionGuard};
 use spoke_operations::{
     filter_knowledge_entries_by_scope, SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::{KnowledgeEntry, Principal};
-use sqlx::Connection as _;
 use sqlx::Row;
 
 pub(crate) struct FrameComposition {
@@ -138,7 +137,7 @@ impl FrameComposition {
             Ok(lease) => lease,
             Err(_) => return frame_storage_error(),
         };
-        let mut tx = match lease.begin_with("BEGIN").await {
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return frame_storage_error(),
         };
@@ -151,13 +150,10 @@ impl FrameComposition {
         )
         .await
         {
-            if tx.rollback().await.is_err() {
-                lease.retire();
-            }
+            let _ = tx.rollback().await;
             return SpokeResult::Reject(reject);
         }
         if tx.commit().await.is_err() {
-            lease.retire();
             return frame_storage_error();
         }
         // The catch-up opens its own lease of the same handle: this one has to go back first.
@@ -599,7 +595,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             Ok(lease) => lease,
             Err(_) => return Err(frame_spi_error()),
         };
-        let mut tx = match lease.begin_with("BEGIN").await {
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return Err(frame_spi_error()),
         };
@@ -612,13 +608,10 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         )
         .await
         {
-            if tx.rollback().await.is_err() {
-                lease.retire();
-            }
+            let _ = tx.rollback().await;
             return Err(mindcore_spi::SpiError::Settlement(reject));
         }
         if tx.commit().await.is_err() {
-            lease.retire();
             return Err(frame_spi_error());
         }
         // The catch-up opens its own lease of the same handle: this one goes back first.

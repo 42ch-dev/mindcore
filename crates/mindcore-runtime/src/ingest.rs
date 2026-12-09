@@ -14,7 +14,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sqlx::Connection as _;
 use tokio::task::JoinSet;
 
 use mindcore_base::boundary::CallerId;
@@ -33,7 +32,7 @@ use mindcore_sqlite::ingest::{
     self, ChunkCheckpoint, IngestRun, ProposalRow, RunKey, StartOutcome, STATE_COMMITTED,
     STATE_COMPLETED, STATE_DECLARED, STATE_FAILED, STATE_PARTIAL, STATE_PENDING, STATE_REJECTED,
 };
-use mindcore_sqlite::{ConnectionHandle, SqliteMemoryRepository, TenantDb};
+use mindcore_sqlite::{ConnectionHandle, SqliteMemoryRepository, TenantDb, TransactionGuard};
 use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::{KnowledgeEntry, MemoryCandidate, Scope};
@@ -1502,7 +1501,6 @@ impl Mind {
         };
         // The capture runs on its own immediate-write transaction; the batch's receipt, not this
         // journal, is what a later proposal resolves its staging from.
-        // Pending the approved Q02 transaction seam: this entry is still SQLx's own transaction.
         let mut lease = match authority.connection.acquire().await {
             Ok(lease) => lease,
             Err(error) => {
@@ -1515,7 +1513,7 @@ impl Mind {
                 ))
             }
         };
-        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return SpokeResult::Ok(row(
@@ -1541,7 +1539,7 @@ impl Mind {
         let receipt = match captured {
             SpokeResult::Ok(receipt) => receipt,
             SpokeResult::Reject(reject) => {
-                drop(transaction);
+                let _ = transaction.rollback().await;
                 return SpokeResult::Ok(row(
                     ProposalOutcome::Failed,
                     Some(format!("the capture refused: {}", reject.message)),
@@ -1890,14 +1888,13 @@ impl Mind {
         requester: &str,
         review_key: &str,
     ) -> SpokeResult<Option<RecordedReview>> {
-        // Pending the approved Q02 transaction seam: this entry is still SQLx's own transaction.
         let mut lease = match authority.connection.acquire().await {
             Ok(lease) => lease,
             Err(error) => {
                 return internal(format!("the review receipt read could not begin: {error}"))
             }
         };
-        let mut transaction = match lease.begin_with("BEGIN").await {
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return internal(format!("the review receipt read could not begin: {error}"))
@@ -1912,7 +1909,7 @@ impl Mind {
         let read = SqliteMemoryRepository
             .review_receipt(&mut transaction, &key)
             .await;
-        drop(transaction);
+        let _ = transaction.rollback().await;
         match read {
             Ok(None) => SpokeResult::Ok(None),
             Ok(Some(ReceiptRead::Retained(receipt))) => match &receipt.state {
@@ -1945,12 +1942,11 @@ impl Mind {
         space_id: &str,
         candidate_id: &str,
     ) -> SpokeResult<MemoryCandidate> {
-        // Pending the approved Q02 transaction seam: this entry is still SQLx's own transaction.
         let mut lease = match authority.connection.acquire().await {
             Ok(lease) => lease,
             Err(error) => return internal(format!("the candidate read could not begin: {error}")),
         };
-        let mut transaction = match lease.begin_with("BEGIN").await {
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("the candidate read could not begin: {error}")),
         };
@@ -1962,7 +1958,7 @@ impl Mind {
                 json!({ "space_id": space_id, "candidate_id": candidate_id }),
             )
             .await;
-        drop(transaction);
+        let _ = transaction.rollback().await;
         match stage {
             SpokeResult::Ok(MemoryStage::Ready(body)) => {
                 match serde_json::from_value(body.get("candidate").cloned().unwrap_or(Value::Null))
@@ -1989,12 +1985,11 @@ impl Mind {
         space_id: &str,
         subject_id: &str,
     ) -> SpokeResult<()> {
-        // Pending the approved Q02 transaction seam: this entry is still SQLx's own transaction.
         let mut lease = match authority.connection.acquire().await {
             Ok(lease) => lease,
             Err(error) => return internal(format!("the subject write could not begin: {error}")),
         };
-        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("the subject write could not begin: {error}")),
         };
@@ -2015,7 +2010,10 @@ impl Mind {
                     None,
                 ),
             },
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                SpokeResult::Reject(reject)
+            }
         }
     }
 }
