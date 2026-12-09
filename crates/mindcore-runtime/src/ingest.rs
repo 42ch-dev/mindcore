@@ -10,7 +10,6 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
-use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Poll, Waker};
 
@@ -2834,7 +2833,7 @@ fn drive_role_call(
     payload: String,
     ordinal: u32,
     claims: Vec<ValidatedClaim>,
-    cancellation: &RoleCancellation,
+    cancellation: &Arc<RoleCancellation>,
 ) -> Result<Option<RoleReply>, ()> {
     // The phase may have been dropped before this call started: never submit work nobody reads.
     if cancellation.cancelled() {
@@ -2850,27 +2849,39 @@ fn drive_role_call(
         (ordinal, claims, reply)
     };
     if services.completion_is_inline() {
-        let mut work = Box::pin(work);
-        return Ok(poll_inline(&mut work, cancellation));
+        return Ok(futures_executor::block_on(poll_cancellable(
+            work,
+            Arc::clone(cancellation),
+        )));
     }
-    let task = Box::pin(async move { Box::new(work.await) as Box<dyn Any + Send> });
+    // The phase's mark travels into the host-submitted future: the host executor polls the call
+    // with the same cancellation protocol, and answers a cancelled outcome through the erased
+    // completion instead of a reply nobody reads.
+    let cancellation = Arc::clone(cancellation);
+    let task = Box::pin(async move {
+        Box::new(poll_cancellable(work, cancellation).await) as Box<dyn Any + Send>
+    });
     let answer = services
         .completion()
         .complete_erased(task)
         .map_err(|_| ())?;
-    let reply = *answer.downcast::<RoleReply>().map_err(|_| ())?;
-    // A host executor cannot be interrupted through the seam: the dropped phase's reply is
-    // discarded here instead of being queued for a reader that no longer exists.
-    Ok((!cancellation.cancelled()).then_some(reply))
+    answer
+        .downcast::<Option<RoleReply>>()
+        .map(|outcome| *outcome)
+        .map_err(|_| ())
 }
 
-/// Poll one call future on this thread: cancellation is checked before the provider is polled, and
-/// the wake registration is the cancellation mark's own atomic critical section.
-fn poll_inline<F: Future<Output = RoleReply>>(
-    work: &mut Pin<Box<F>>,
-    cancellation: &RoleCancellation,
-) -> Option<RoleReply> {
-    futures_executor::block_on(poll_fn(|cx| {
+/// Poll one role call under its phase's cancellation mark.
+///
+/// The mark is checked before the provider is polled; when the provider is pending the wake
+/// registration and the cancelled check are one critical section, and the registration is removed
+/// when the call answers. `None` is the cancelled outcome both drivers hand back.
+fn poll_cancellable<F: Future<Output = RoleReply>>(
+    work: F,
+    cancellation: Arc<RoleCancellation>,
+) -> impl Future<Output = Option<RoleReply>> {
+    let mut work = Box::pin(work);
+    poll_fn(move |cx| {
         if cancellation.cancelled() {
             return Poll::Ready(None);
         }
@@ -2882,7 +2893,7 @@ fn poll_inline<F: Future<Output = RoleReply>>(
             return Poll::Ready(None);
         }
         Poll::Pending
-    }))
+    })
 }
 
 /// The complete report of one run, read only from what the journal holds.
@@ -4112,6 +4123,7 @@ mod read_failure_tests {
 #[cfg(test)]
 mod role_call_tests {
     use super::*;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Condvar;
     use std::task::Context;
@@ -4147,11 +4159,14 @@ mod role_call_tests {
     #[test]
     fn a_role_call_answers_on_its_second_poll() {
         let polls = Arc::new(AtomicUsize::new(0));
-        let cancellation = RoleCancellation::default();
-        let mut work = Box::pin(SecondPoll {
-            polls: Arc::clone(&polls),
-        });
-        let reply = poll_inline(&mut work, &cancellation).expect("the second poll answered");
+        let cancellation = Arc::new(RoleCancellation::default());
+        let reply = futures_executor::block_on(poll_cancellable(
+            SecondPoll {
+                polls: Arc::clone(&polls),
+            },
+            Arc::clone(&cancellation),
+        ))
+        .expect("the second poll answered");
         assert_eq!(reply.0, 7);
         assert_eq!(polls.load(Ordering::SeqCst), 2);
         assert_eq!(
@@ -4187,8 +4202,10 @@ mod role_call_tests {
             let cancellation = Arc::clone(&cancellation);
             let polls = Arc::clone(&polls);
             std::thread::spawn(move || {
-                let mut work = Box::pin(Parked { polls, started });
-                poll_inline(&mut work, &cancellation)
+                futures_executor::block_on(poll_cancellable(
+                    Parked { polls, started },
+                    cancellation,
+                ))
             })
         };
         started_rx
@@ -4320,7 +4337,7 @@ mod role_call_tests {
             let services = services.clone();
             let reasoner = Arc::clone(&gated);
             std::thread::spawn(move || {
-                let cancellation = RoleCancellation::default();
+                let cancellation = Arc::new(RoleCancellation::default());
                 drive_role_call(
                     &services,
                     Role::Extractor,
@@ -4344,7 +4361,7 @@ mod role_call_tests {
             }
         }
 
-        let cancellation = RoleCancellation::default();
+        let cancellation = Arc::new(RoleCancellation::default());
         let free_reply = drive_role_call(
             &services,
             Role::Extractor,
@@ -4372,6 +4389,222 @@ mod role_call_tests {
             seen.load(Ordering::SeqCst),
             2,
             "both providers ran in the host executor's context"
+        );
+    }
+
+    /// A host executor that holds the submitted task until the test releases it.
+    struct GatedCompletion {
+        state: Arc<(Mutex<GatedState>, Condvar)>,
+    }
+
+    #[derive(Default)]
+    struct GatedState {
+        waiting: bool,
+        released: bool,
+    }
+
+    impl Completion for GatedCompletion {
+        fn complete(
+            &self,
+            task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            self.complete_erased(Box::pin(async move {
+                task.await;
+                Box::new(()) as Box<dyn Any + Send>
+            }))
+            .map(|_| ())
+        }
+
+        fn complete_erased(
+            &self,
+            task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            let (send, recv) = std::sync::mpsc::channel();
+            let state = Arc::clone(&self.state);
+            std::thread::spawn(move || {
+                HOST_CONTEXT.with(|context| context.set(true));
+                {
+                    let (lock, wake) = &*state;
+                    let mut gated = lock.lock().expect("the gated host");
+                    gated.waiting = true;
+                    wake.notify_all();
+                    while !gated.released {
+                        gated = wake.wait(gated).expect("the gated host");
+                    }
+                }
+                let _ = send.send(futures_executor::block_on(task));
+            });
+            recv.recv().map_err(|_| BlockingJoin::new(Box::new(())))
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            cleanup();
+        }
+    }
+
+    /// A provider that counts its polls and answers immediately.
+    struct CountingProvider {
+        polls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Reasoner for CountingProvider {
+        async fn reason_structured(
+            &self,
+            _request: StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({ "claims": [] }))
+        }
+    }
+
+    /// A provider whose first poll parks and reports it; it never answers on its own.
+    struct PendingProvider {
+        polls: Arc<AtomicUsize>,
+        started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Reasoner for PendingProvider {
+        async fn reason_structured(
+            &self,
+            _request: StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            struct Parked<'a> {
+                polls: Arc<AtomicUsize>,
+                started: &'a Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            }
+
+            impl Future for Parked<'_> {
+                type Output = ();
+
+                fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                    self.polls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(started) = self.started.lock().expect("the provider park").take() {
+                        let _ = started.send(());
+                    }
+                    Poll::Pending
+                }
+            }
+
+            Parked {
+                polls: Arc::clone(&self.polls),
+                started: &self.started,
+            }
+            .await;
+            Ok(serde_json::json!({ "claims": [] }))
+        }
+    }
+
+    /// A phase cancelled after the host accepted the task but before its first poll: the submitted
+    /// future observes the mark first, so the provider is never polled, and the task is released.
+    #[test]
+    fn a_host_call_cancelled_before_its_first_poll_never_polls_the_provider() {
+        let gated = Arc::new((Mutex::new(GatedState::default()), Condvar::new()));
+        let services = HostServices::single_threaded().with_completion(Arc::new(GatedCompletion {
+            state: Arc::clone(&gated),
+        }));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn Reasoner> = Arc::new(CountingProvider {
+            polls: Arc::clone(&polls),
+        });
+        let cancellation = Arc::new(RoleCancellation::default());
+
+        let thread = {
+            let services = services.clone();
+            let provider = Arc::clone(&provider);
+            let cancellation = Arc::clone(&cancellation);
+            std::thread::spawn(move || {
+                drive_role_call(
+                    &services,
+                    Role::Extractor,
+                    &provider,
+                    "{}".to_owned(),
+                    1,
+                    Vec::new(),
+                    &cancellation,
+                )
+            })
+        };
+        {
+            let (lock, wake) = &*gated;
+            let mut state = lock.lock().expect("the gated host");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !state.waiting {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "the host never accepted the task");
+                let (next, _) = wake.wait_timeout(state, left).expect("the gated host");
+                state = next;
+            }
+        }
+        cancellation.cancel();
+        {
+            let (lock, wake) = &*gated;
+            let mut state = lock.lock().expect("the gated host");
+            state.released = true;
+            wake.notify_all();
+        }
+
+        let outcome = thread
+            .join()
+            .expect("the host task was released")
+            .expect("the host call answered");
+        assert!(outcome.is_none(), "the cancelled phase reads nothing back");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "the provider was never polled"
+        );
+    }
+
+    /// A phase cancelled after the host call's provider parked: the submitted future is woken,
+    /// observes the mark, and answers the cancelled outcome without another provider poll.
+    #[test]
+    fn a_host_call_cancelled_after_pending_stops_after_one_poll() {
+        let services = HostServices::single_threaded().with_completion(Arc::new(HostCompletion));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let provider: Arc<dyn Reasoner> = Arc::new(PendingProvider {
+            polls: Arc::clone(&polls),
+            started: Mutex::new(Some(started)),
+        });
+        let cancellation = Arc::new(RoleCancellation::default());
+
+        let thread = {
+            let services = services.clone();
+            let provider = Arc::clone(&provider);
+            let cancellation = Arc::clone(&cancellation);
+            std::thread::spawn(move || {
+                drive_role_call(
+                    &services,
+                    Role::Extractor,
+                    &provider,
+                    "{}".to_owned(),
+                    2,
+                    Vec::new(),
+                    &cancellation,
+                )
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the provider was polled");
+        cancellation.cancel();
+
+        let outcome = thread
+            .join()
+            .expect("the host task was released")
+            .expect("the host call answered");
+        assert!(outcome.is_none(), "the cancelled phase reads nothing back");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "the provider is not polled after the cancellation"
+        );
+        assert_eq!(
+            cancellation.parked(),
+            0,
+            "the mark drained the registration"
         );
     }
 }
