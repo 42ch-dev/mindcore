@@ -81,9 +81,9 @@ where
         },
         move |cancelled: mindcore_spi::Cancelled, transaction| {
             let _job_registration = job_registration;
-            let mut fence = mindcore_sqlite::Fence::new(transaction, job_services).owned();
+            let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
             // The accepted job owns the panic path too: it rolls back before the panic leaves this
-            // worker, so `OwnedFence::drop` stays the rejected-submission path only.
+            // worker, so `Fence::drop` stays the rejected-submission path only.
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             match answer {
                 Ok(answer) => {

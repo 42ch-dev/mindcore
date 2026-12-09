@@ -363,7 +363,7 @@ async fn publish_guarded<T: Send + 'static>(
             // thread, and this worker must not block the caller's own runtime on itself.
             let inline_completion = completion_services.completion_is_inline();
             let job_registration = job_registration;
-            let mut fence = mindcore_sqlite::Fence::new(transaction, job_services).owned();
+            let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
             #[cfg(test)]
             receipt::gate::park_armed(
                 release_store.repository_path(),
