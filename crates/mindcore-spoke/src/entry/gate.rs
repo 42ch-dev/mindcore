@@ -272,6 +272,10 @@ struct PublishedJob<T> {
     answer: Result<T, KnowledgeError>,
     completion: Result<(), String>,
     release: Option<SpokeResult<sweep::Release>>,
+    /// The cleanup a caller must run on its own runtime after the job returns. An inline
+    /// completion runs the job on the caller's thread and blocks that runtime, so the cleanup's
+    /// SQL would wait for a pooled connection whose return task cannot run until the job ends.
+    deferred: Option<(WriteIntent, mindcore_knowledge::store::StoreOwnership)>,
 }
 
 /// The state one publication's worker owns: the pooled fence and the tenant's writer exclusion.
@@ -349,7 +353,10 @@ async fn publish_guarded<T: Send + 'static>(
     let abandon_store = store.clone();
     let release_observed = observed.clone();
     let abandon_observed = observed.clone();
-    mindcore_spi::off_caller_guarded(
+    let deferred_pool = pool.clone();
+    let deferred_store = store.clone();
+    let inline = services.completion_is_inline();
+    let mut job = mindcore_spi::off_caller_guarded(
         services,
         guard,
         move |guard| {
@@ -394,8 +401,15 @@ async fn publish_guarded<T: Send + 'static>(
             let completion = fence.complete(answer.is_ok() && !cancelled);
             // A replay's AlreadyExists is settled by the caller, not unwound. Every other
             // refusal or cancellation releases the intent after the fence rollback.
+            let mut deferred = None;
             let release = if completion.is_ok() && (cancelled || answer.is_err()) {
                 if matches!(answer, Err(KnowledgeError::AlreadyExists(_))) {
+                    None
+                } else if inline {
+                    // The job is running on the caller's thread with its runtime blocked: the
+                    // cleanup's SQL would wait for the fence connection's return task, which
+                    // cannot run until this job ends. The caller owns it from here instead.
+                    deferred = Some((release_observed.clone(), ownership));
                     None
                 } else {
                     Some(release_on_host(
@@ -427,11 +441,19 @@ async fn publish_guarded<T: Send + 'static>(
                 answer,
                 completion,
                 release,
+                deferred,
             }
         },
     )
     .await
-    .map_err(super::host_failure)
+    .map_err(super::host_failure)?;
+    if let Some((observed, ownership)) = job.deferred.take() {
+        job.release = Some(
+            sweep::release_holding(&deferred_pool, &deferred_store, &observed, Some(ownership))
+                .await,
+        );
+    }
+    Ok(job)
 }
 
 async fn steps(
