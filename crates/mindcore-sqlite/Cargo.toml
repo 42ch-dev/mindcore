@@ -18,6 +18,11 @@ include = [
     "LICENSE",
 ]
 
+[features]
+default = []
+# The Connect integration tests opt in; the storage modules themselves stay neutral.
+serving = ["dep:spoke-connect", "spoke-connect/remote-adapter"]
+
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
 mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1" }
@@ -41,10 +46,11 @@ libsqlite3-sys = "=0.40.0"
 # `O_NOFOLLOW`/`O_NONBLOCK` on the open lock artifact: the existing-name check and the open cannot
 # observe each other atomically through the path alone.
 libc = "0.2"
+# Only the Connect composition tests name it; `serving` enables it.
+spoke-connect = { workspace = true, optional = true }
 
 [dev-dependencies]
 ed25519-dalek = "3"
-spoke-connect = { workspace = true, features = ["remote-adapter"] }
 tempfile = "3.27.0"
 # settle-parity Task 1: the embed_parity harness drives `MemoryAdapter` +
 # `SqliteMemoryRepository` on a caller-held transaction. Test-only edge.

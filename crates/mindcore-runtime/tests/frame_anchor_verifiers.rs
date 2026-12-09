@@ -1,3 +1,4 @@
+#![cfg(feature = "serving")]
 //! Production Fact verification in the admitted frame: a Fact whose anchor names bytes of an
 //! admitted document assembles, and every anchor that cannot be proven against the admitted read
 //! set refuses the frame with the existing named failure. The assembly path calls no provider.
@@ -6,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -2470,6 +2471,8 @@ async fn source_movement_between_admission_and_release_still_refuses() {
 /// production frame session, which is the composition the facade hands its snapshots to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finite_grant_live_at_host_time_verifies_both_anchor_forms() {
+    use chrono::Duration;
+
     let fixture = Fixture::open().await;
     let (start, end, digest) = fixture.note_handle();
     let whole_digest = blake3::hash(DOCUMENT).to_hex()[..32].to_owned();

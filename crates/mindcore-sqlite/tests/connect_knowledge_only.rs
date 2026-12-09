@@ -1,3 +1,4 @@
+#![cfg(feature = "serving")]
 //! Knowledge-only Connect serving proof against the pinned SPOKE `spoke-connect`
 //! (`remote-adapter` feature).
 //!

@@ -17,6 +17,7 @@ mod policy;
 mod project;
 mod reflection;
 mod reject;
+#[cfg(feature = "serving")]
 mod serve;
 mod served_history;
 mod served_knowledge;
@@ -32,8 +33,11 @@ pub use effects::content_digest;
 pub use entry::ensure_same_composition;
 pub use mindcore_sqlite::{NoGuard, ScopedPutGuard};
 pub use reject::is_mind_admission_refusal;
+#[cfg(feature = "serving")]
 pub use serve::{ServedMemory, TransferService};
-pub use served_history::{MindHistoryPort, MindHistoryReads, ServedRevision};
+#[cfg(feature = "serving")]
+pub use served_history::MindHistoryPort;
+pub use served_history::{MindHistoryReads, ServedRevision};
 pub use served_knowledge::{
     authorize_knowledge, authorize_knowledge_at, document_entry, layer_refusal,
     retired_primary_carrier, view_request_refusal, ContainerCard, ContainerChild, ContainerCursor,

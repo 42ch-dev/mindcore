@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,6 @@ use mindcore_spoke::{
     ServedWriteReceipt, StandardKnowledgeSource, DOCUMENT_TYPE,
 };
 use mindcore_sqlite::bound_caller;
-use spoke_connect::core::{negotiated_capabilities, CAPABILITY_SPOKE_KNOWLEDGE_VIEW};
-use spoke_connect::remote::ConnectResponder;
 use spoke_operations::{
     filter_knowledge_entries_by_scope, hydrate_knowledge, project_knowledge_view_entry,
     spoke_reject, validate_knowledge_view_request, KnowledgeHydrationPort,
@@ -50,36 +48,42 @@ const SESSION_ISSUANCE_BYTES: usize = 4 * 1024 * 1024;
 /// The per-connection negotiation fact: whether this responder and its dialer agreed on
 /// `spoke-knowledge-view`.
 ///
-/// SPOKE 0.20 gives the serving ports no per-request capability context, but the responder's
-/// public `remote_manifest()` plus [`negotiated_capabilities`] reconstruct exactly the
-/// intersection its dispatch gate uses. The host binds the responder once, and the first
+/// SPOKE 0.20 gives the serving ports no per-request capability context, so the host binds the one
+/// source that knows what the dialer advertised, and the intersection is decided here. The first
 /// retirement decision reads and caches it; the fact is per connection, not per request, so no
 /// probe can leak into a later request.
 pub struct SessionNegotiation {
     local: Vec<String>,
-    responder: OnceLock<Weak<ConnectResponder>>,
+    /// How the dialer's advertised set is read, once the host has bound the connection.
+    remote: OnceLock<Box<RemoteCapabilities>>,
     /// 0 unknown, 1 negotiated, 2 not negotiated.
     state: AtomicU8,
 }
+
+/// The dialer's advertised capabilities, or `None` while the session has no remote manifest yet.
+type RemoteCapabilities = dyn Fn() -> Option<Vec<String>> + Send + Sync;
 
 impl SessionNegotiation {
     pub fn new(local: Vec<String>) -> Self {
         Self {
             local,
-            responder: OnceLock::new(),
+            remote: OnceLock::new(),
             state: AtomicU8::new(0),
         }
     }
 
-    /// The host binds the connection's responder after creating it. Until then the connection
-    /// has no negotiation fact, and the conservative answer is "not negotiated".
-    pub fn bind(&self, responder: &Arc<ConnectResponder>) {
-        let _ = self.responder.set(Arc::downgrade(responder));
+    /// Bind the source the host reads the dialer's advertised set from.
+    ///
+    /// The answer is asked at the first retirement decision, not here: a host binds its responder
+    /// before the dialer's hello arrives, and a session that never negotiated must not cache an
+    /// answer it did not have.
+    pub fn bind_remote(&self, remote: impl Fn() -> Option<Vec<String>> + Send + Sync + 'static) {
+        let _ = self.remote.set(Box::new(remote));
     }
 
     /// Whether this connection negotiated `spoke-knowledge-view`.
     ///
-    /// An unbound responder or a session not yet established answers false without caching: a
+    /// An unbound connection or a session not yet established answers false without caching: a
     /// knowledge invoke cannot be dispatched before the manifest is recorded, so the first real
     /// decision is definitive.
     pub fn negotiated(&self) -> bool {
@@ -87,15 +91,16 @@ impl SessionNegotiation {
             1 => true,
             2 => false,
             _ => {
-                let Some(responder) = self.responder.get().and_then(Weak::upgrade) else {
+                let Some(remote) = self.remote.get().and_then(|read| read()) else {
                     return false;
                 };
-                let Some(remote) = responder.remote_manifest() else {
-                    return false;
-                };
-                let view = negotiated_capabilities(&self.local, &remote.capabilities)
+                let view = self
+                    .local
                     .iter()
-                    .any(|capability| capability == CAPABILITY_SPOKE_KNOWLEDGE_VIEW);
+                    .any(|capability| capability == KNOWLEDGE_VIEW_CAPABILITY)
+                    && remote
+                        .iter()
+                        .any(|capability| capability == KNOWLEDGE_VIEW_CAPABILITY);
                 self.state
                     .store(if view { 1 } else { 2 }, Ordering::Release);
                 view
