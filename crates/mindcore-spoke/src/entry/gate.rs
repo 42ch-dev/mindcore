@@ -2005,9 +2005,9 @@ mod tests {
         drop(fence);
     }
 
-    /// A refused publication on an inline composition completes its rollback through the
-    /// composition's own worker thread and observes the result: the fence answers what the
-    /// database said, and the tenant's one connection is acquirable again.
+    /// A refused publication on an inline composition completes its rollback where its worker runs
+    /// — the awaiting caller's own thread for a single-threaded host — and observes the result: the
+    /// fence answers what the database said, and the tenant's one connection is acquirable again.
     #[tokio::test]
     async fn an_inline_composition_rolls_its_fence_back_and_reports_the_result() {
         let fixture = fixture().await;
