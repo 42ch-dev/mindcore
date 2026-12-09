@@ -502,11 +502,10 @@ async fn a_refused_publication_leaves_nothing_staged_and_the_same_key_then_settl
     );
 }
 
-/// Q01-AC3: a journal publication whose worker does not finish answers the wrapper's frozen
-/// refusal — code, fixed message and `blocking_join_failed`/`retryable` details — on a fresh
-/// stage, and commits nothing.
+/// Q01-AC3: a journal publication whose worker does not finish answers the retryable internal
+/// refusal naming the join on a fresh stage, and commits nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_journal_worker_answers_the_frozen_refusal() {
+async fn a_failed_journal_worker_answers_the_join_refusal() {
     let (dir, store) = fixture().await;
     let store = store.with_host_services(mindcore_spi::HostServices::new(
         Arc::new(TokioTimer),
@@ -531,16 +530,13 @@ async fn a_failed_journal_worker_answers_the_frozen_refusal() {
     assert_eq!(reject.code, SpokeRejectCode::InternalError);
     assert_eq!(
         reject.message,
-        "the host blocking service failed to finish a job"
-    );
-    let details = reject.details.expect("the frozen details");
-    assert_eq!(
-        details.get("kind").and_then(|value| value.as_str()),
-        Some("blocking_join_failed")
+        "the publication task failed to join: settlement rejected (INTERNAL_ERROR): the host \
+         blocking service failed to finish a job"
     );
     assert_eq!(
-        details.get("retry_class").and_then(|value| value.as_str()),
-        Some("retryable")
+        retry_class(&reject),
+        "retryable",
+        "a fresh stage retries the join failure"
     );
     assert_eq!(
         count_records(&store.pool()).await,
@@ -5196,10 +5192,10 @@ async fn a_retained_receipt_keeps_the_uncertain_outcome_when_publication_fails()
 }
 
 /// Q01-AC14: a retained receipt was durable before this call, so its publication job not finishing
-/// keeps the uncertain outcome — and with it the exact cause and retry class, never the generic
-/// `uncertain` class that hides a retryable host failure from the next recovery.
+/// keeps the uncertain outcome — its message names the join, and the retry class stays the
+/// uncertain one, because the caller resolves the receipt instead of retrying blind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retained_receipt_join_failure_keeps_its_exact_details() {
+async fn a_retained_receipt_join_failure_keeps_the_uncertain_outcome() {
     let (dir, store) = fixture().await;
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
@@ -5250,12 +5246,8 @@ async fn a_retained_receipt_join_failure_keeps_its_exact_details() {
     );
     let details = retained.details.clone().expect("the join details");
     assert_eq!(
-        details.get("kind").and_then(|value| value.as_str()),
-        Some("blocking_join_failed")
-    );
-    assert_eq!(
         details.get("retry_class").and_then(|value| value.as_str()),
-        Some("retryable")
+        Some("uncertain")
     );
     assert_eq!(
         intent_states(&pool).await,

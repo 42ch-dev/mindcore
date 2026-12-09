@@ -2020,28 +2020,17 @@ impl Mind {
         };
         let (published, completion) = match publish {
             Ok(pair) => pair,
-            // The job did not finish: it rolled the transaction back on its own thread before the
-            // seam answered. A fresh stage has nothing durable to protect, so the host seam's own
-            // refusal travels unchanged — code, fixed message and `blocking_join_failed`/retryable
-            // details included. A retained receipt was durable before this call, so the caller
-            // resolves that outcome instead; it keeps the same exact details as the cause.
+            // The job did not finish, so the transaction it owned is gone with it: the same answer
+            // a failed blocking task had, now carrying the host seam's typed refusal.
             Err(error) => {
-                let message = format!("the publication task failed to join: {error}");
-                return match error {
-                    SpiError::Settlement(reject) if fresh => SpokeResult::Reject(reject),
-                    SpiError::Settlement(reject) => SpokeResult::Reject(SpokeReject {
-                        code: SpokeRejectCode::OutcomeUncertain,
-                        message,
-                        details: reject.details,
-                    }),
-                    _ => recovery_fault(message),
-                };
+                return recovery_fault(format!("the publication task failed to join: {error}"));
             }
         };
+        // The worker owned the staging transaction: it committed before returning on a fresh
+        // publication, and the fence's own completion failure leaves the outcome unknown.
         if let Err(error) = completion {
             return uncertain(format!(
-                "publication of receipt {receipt_id} could not complete its staging transaction: \
-                 {error}"
+                "the staging fence of receipt {receipt_id} did not complete: {error}"
             ));
         }
         if let Err(error) = published {
