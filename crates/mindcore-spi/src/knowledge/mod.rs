@@ -71,8 +71,10 @@ pub enum KnowledgeError {
 impl KnowledgeError {
     /// The refusal a host blocking service answered, when this failure is one.
     ///
-    /// The code, the fixed message and the structured details are the seam's own, so a consumer
-    /// boundary can project the failure without flattening it.
+    /// The message and structured details are the seam's own; the code is fixed to
+    /// [`spoke_operations::SpokeRejectCode::InternalError`]. A consumer boundary can project the
+    /// failure without flattening its message or details, but must not expect another code through
+    /// this variant.
     pub fn host_blocking_refusal(&self) -> Option<spoke_operations::SpokeReject> {
         match self {
             Self::HostBlockingFailed { message, details } => Some(spoke_operations::SpokeReject {
