@@ -1,12 +1,14 @@
 //! `KnowledgeEntryPort` adapter: a fixed-collection local port and the registry-routed served
-//! face, over the store's shared pool.
+//! face, over the store's shared connection.
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Executor, Sqlite, SqliteConnection, SqlitePool, Transaction};
+use sqlx::{Connection as _, Executor, Sqlite, SqliteConnection, Transaction};
+
+use crate::connection::ConnectionHandle;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -341,15 +343,15 @@ pub struct PruneReport {
 /// payload keeps the module envelope without the inline array. A present `modules.cognition` is
 /// gated here, so no caller can commit a module that the next derivation would reject.
 pub struct ScopedKnowledgeStore {
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     scope: KnowledgeScope,
     seam: Arc<SnapshotSeam>,
 }
 
 impl ScopedKnowledgeStore {
-    pub fn new(pool: SqlitePool, scope: KnowledgeScope) -> Self {
+    pub fn new(connection: ConnectionHandle, scope: KnowledgeScope) -> Self {
         Self {
-            pool,
+            connection,
             scope,
             seam: Arc::new(SnapshotSeam::default()),
         }
@@ -368,7 +370,15 @@ impl ScopedKnowledgeStore {
     /// one whole committed state, never a carrier revision paired with records it
     /// never had.
     pub async fn list_entries(&self) -> SpokeResult<Vec<KnowledgeEntry>> {
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(error) => {
                 return internal(format!("knowledge entries could not be listed: {error}"))
@@ -396,7 +406,15 @@ impl ScopedKnowledgeStore {
         entry_id: &str,
         revision: u64,
     ) -> SpokeResult<KnowledgeEntry> {
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(error) => {
                 return internal(format!(
@@ -432,7 +450,15 @@ impl ScopedKnowledgeStore {
         if entry_id == superseding_entry_id {
             return invalid_input("a knowledge entry cannot be superseded by itself");
         }
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("knowledge supersede could not begin: {error}")),
         };
@@ -563,7 +589,15 @@ impl ScopedKnowledgeStore {
         if !allow_adoption_anchor && entry.adoption_anchor.is_some() {
             return adoption_anchor_reserved(&entry.entry_id);
         }
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("carrier write could not begin: {error}")),
         };
@@ -591,7 +625,15 @@ impl ScopedKnowledgeStore {
     /// taken before the revocation cannot reproduce the entry afterwards; the row, its payload
     /// history and its `revoked_at` stay readable at their pinned versions.
     pub async fn revoke_entry(&self, entry_id: &str) -> SpokeResult<u64> {
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return internal(format!("knowledge revocation could not begin: {error}"))
@@ -624,7 +666,15 @@ impl ScopedKnowledgeStore {
         if keep == 0 {
             return invalid_input("a history prune keeps at least one checkpoint");
         }
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("history prune could not begin: {error}")),
         };
@@ -650,7 +700,15 @@ impl ScopedKnowledgeStore {
         &self,
         entry_id: &str,
     ) -> SpokeResult<KnowledgeEntryLifecycle> {
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(error) => return internal(format!("knowledge entry could not be read: {error}")),
         };
@@ -689,7 +747,15 @@ impl ScopedKnowledgeStore {
             ));
         };
         let source_id = source_id.to_string();
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(error) => {
                 return internal(format!(
@@ -790,10 +856,10 @@ async fn entries(
 }
 
 impl MindStore {
-    /// A port for `scope`, sharing this store's single pool and its read-projection seam.
+    /// A port for `scope`, sharing this store's single connection and its read-projection seam.
     pub fn knowledge(&self, scope: KnowledgeScope) -> ScopedKnowledgeStore {
         ScopedKnowledgeStore {
-            pool: self.pool.clone(),
+            connection: self.connection(),
             scope,
             seam: Arc::clone(&self.seam),
         }
@@ -887,7 +953,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -930,7 +1000,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
@@ -968,7 +1042,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -997,7 +1075,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
@@ -1194,7 +1276,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -1270,7 +1356,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
@@ -1345,7 +1435,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -1506,7 +1600,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -3211,7 +3309,15 @@ pub async fn append_cognition(
 #[async_trait]
 impl KnowledgeEntryPort for ScopedKnowledgeStore {
     async fn get_knowledge_entry(&self, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(error) => return internal(format!("knowledge entry could not be read: {error}")),
         };
@@ -3229,7 +3335,15 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("knowledge write could not begin: {error}")),
         };

@@ -27,15 +27,18 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::SqlitePool;
 
+use crate::connection::ConnectionHandle;
 use crate::open_lock::OpenLock;
 use crate::store::{initialize_locked, startup_worker, worker_failure, Ack, Answer};
 use crate::StoreError;
@@ -82,14 +85,15 @@ pub fn storage_identity(_path: &Path) -> std::io::Result<Option<StorageIdentity>
     Ok(None)
 }
 
-/// One tenant's authority: its migrated database pool and the path its document repository
+/// One tenant's authority: its migrated database connection and the path its document repository
 /// lives at.
 ///
-/// Reachable only through [`TenantAuthorities::for_tenant`], so a statement that wants a pool
-/// must name a tenant first. That is the static form of "selection precedes every query".
+/// Reachable only through [`TenantAuthorities::for_tenant`], so a statement that wants the
+/// connection must name a tenant first. That is the static form of "selection precedes every
+/// query".
 pub struct TenantDb {
     pub tenant: String,
-    pub pool: SqlitePool,
+    pub connection: ConnectionHandle,
     /// This tenant's directory, canonical: no link and no `..` survives in it.
     pub directory: PathBuf,
     /// This tenant's bare document repository, beside its authority database.
@@ -111,17 +115,97 @@ struct Registration {
 /// The tenant authorities under one root, each opened on first use and cached.
 ///
 /// The set of storage identities the process holds is shared by every clone, so the repository
-/// cache in another crate sees the claims the pool cache made.
+/// cache in another crate sees the claims the connection cache made.
 #[derive(Clone)]
 pub struct TenantAuthorities {
     /// `<root>/tenants`, canonical once at open, so every tenant directory is compared on the
     /// same resolved form.
     tenants: PathBuf,
-    opened: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<TenantDb>>>>,
+    opened: Arc<TenantCache>,
     /// The `(device, inode)` of every leaf this process holds, under the tenant that holds it.
     /// A leaf whose identity is already here under another tenant is refused, which is the check a
     /// canonical path cannot make: a hard link keeps its path and still names one file.
     identities: Arc<std::sync::Mutex<BTreeMap<StorageIdentity, Registration>>>,
+}
+
+/// The cache one tenant name serves, with opens serialized by an async gate.
+///
+/// The gate keeps two concurrent callers from building two handles — two connections — for one
+/// tenant without holding a standard-library mutex guard across the open's await points.
+struct TenantCache {
+    entries: Mutex<BTreeMap<String, Arc<TenantDb>>>,
+    gate: AsyncGate,
+}
+
+impl TenantCache {
+    fn entries(&self) -> MutexGuard<'_, BTreeMap<String, Arc<TenantDb>>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// One async holder at a time, with no runtime and no executor behind it.
+///
+/// A release wakes every waiter: a waiter that was dropped simply wakes nothing, and the live ones
+/// re-check. Cancellation therefore never strands the gate.
+#[derive(Default)]
+struct AsyncGate {
+    state: Mutex<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+    held: bool,
+    waiters: Vec<Waker>,
+}
+
+impl AsyncGate {
+    fn acquire(&self) -> GateWait<'_> {
+        GateWait(self)
+    }
+
+    fn state(&self) -> MutexGuard<'_, GateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+struct GateWait<'a>(&'a AsyncGate);
+
+impl<'a> Future for GateWait<'a> {
+    type Output = GateGuard<'a>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.0.state();
+        if state.held {
+            if !state
+                .waiters
+                .iter()
+                .any(|waker| waker.will_wake(context.waker()))
+            {
+                state.waiters.push(context.waker().clone());
+            }
+            return Poll::Pending;
+        }
+        state.held = true;
+        Poll::Ready(GateGuard(self.0))
+    }
+}
+
+struct GateGuard<'a>(&'a AsyncGate);
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.held = false;
+        let waiters = std::mem::take(&mut state.waiters);
+        drop(state);
+        for waker in waiters {
+            waker.wake();
+        }
+    }
 }
 
 impl TenantAuthorities {
@@ -141,7 +225,10 @@ impl TenantAuthorities {
         };
         SpokeResult::Ok(Self {
             tenants,
-            opened: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+            opened: Arc::new(TenantCache {
+                entries: Mutex::new(BTreeMap::new()),
+                gate: AsyncGate::default(),
+            }),
             identities: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         })
     }
@@ -149,8 +236,8 @@ impl TenantAuthorities {
     /// The tenant's authority, created and migrated on first use.
     ///
     /// A tenant name that is not one directory component is refused before any path is built, so
-    /// no name can select a directory outside `<root>/tenants`. The cache lock is held across the
-    /// open, so two concurrent callers cannot build two pools for one tenant.
+    /// no name can select a directory outside `<root>/tenants`. The open runs under the cache's
+    /// gate, so two concurrent callers cannot build two handles for one tenant.
     ///
     /// The directory is canonicalized and must be a direct child of the root: a symbolic link is
     /// refused rather than followed, because a link would let one tenant name another tenant's
@@ -164,8 +251,10 @@ impl TenantAuthorities {
         if !is_tenant_token(tenant) {
             return invalid_tenant(tenant);
         }
-        let mut opened = self.opened.lock().await;
-        if let Some(db) = opened.get(tenant) {
+        // One open per tenant at a time; the guard is released by drop on every path, including a
+        // caller dropped mid-open.
+        let _opening = self.opened.gate.acquire().await;
+        if let Some(db) = self.opened.entries().get(tenant) {
             return SpokeResult::Ok(Arc::clone(db));
         }
         let directory = self.tenants.join(tenant);
@@ -189,7 +278,9 @@ impl TenantAuthorities {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let db = Arc::new(db);
-        opened.insert(tenant.to_string(), Arc::clone(&db));
+        self.opened
+            .entries()
+            .insert(tenant.to_string(), Arc::clone(&db));
         // The cache holds the handle: the worker may release the store root's lock.
         ack.acknowledge();
         SpokeResult::Ok(db)
@@ -518,12 +609,12 @@ fn release_claim(authorities: &TenantAuthorities, identity: Option<StorageIdenti
 /// Open and migrate one tenant directory's authority database.
 ///
 /// The whole open runs on a startup worker of its own: the directory's open lock, the file's
-/// creation, its claim, the one-connection initialization window and the served pool. Because the
-/// lock is taken before the leaf is created and claimed, a cooperating opener of the same authority
-/// waits instead of racing that creation (`create_new` would refuse the opener that lost) and never
-/// classifies a file another is halfway through initializing. The worker owns the window, so a
-/// caller that waits here — or that drops its future — never stops it; the claim is committed only
-/// once the pool exists and dropped otherwise.
+/// creation, its claim, the one-connection initialization window and the served connection. Because
+/// the lock is taken before the leaf is created and claimed, a cooperating opener of the same
+/// authority waits instead of racing that creation (`create_new` would refuse the opener that lost)
+/// and never classifies a file another is halfway through initializing. The worker owns the window,
+/// so a caller that waits here — or that drops its future — never stops it; the claim is committed
+/// only once the connection exists and dropped otherwise.
 async fn open_tenant(
     tenant: &str,
     directory: &Path,
@@ -549,7 +640,7 @@ async fn open_tenant(
     .await;
     match outcome {
         Ok(served) => {
-            let (pool, ack) = served.into_parts();
+            let (connection, ack) = served.into_parts();
             // The worker's claim covered the initialization; the caller commits the registration
             // here and publishes the handle in `for_tenant`, then acknowledges — the worker releases
             // the store root's lock only after that answer.
@@ -559,7 +650,7 @@ async fn open_tenant(
                     SpokeResult::Ok((
                         TenantDb {
                             tenant: tenant.to_string(),
-                            pool,
+                            connection,
                             directory: directory.to_path_buf(),
                             repo_path,
                         },
@@ -567,9 +658,10 @@ async fn open_tenant(
                     ))
                 }
                 SpokeResult::Reject(reject) => {
-                    // Nothing was published, so the pool is closed and the ack dropped: the worker
-                    // closes its own handle and drops the uncommitted claim before the unlock.
-                    pool.close().await;
+                    // Nothing was published, so the connection is closed and the ack dropped: the
+                    // worker closes its own handle and drops the uncommitted claim before the
+                    // unlock.
+                    let _ = connection.close().await;
                     SpokeResult::Reject(reject)
                 }
             }
@@ -592,24 +684,23 @@ enum TenantOpen {
 ///
 /// The claim is not committed here: it is committed by the async caller before it publishes the
 /// handle, because only the caller knows the answer was received. A caller that is gone instead
-/// owns nothing — the pool is closed and its connections awaited, the still-uncommitted claim drops
-/// (its registration goes with it), and the store root's lock is released last. The caller's own
-/// claim, taken on the same identity before it publishes, is what carries the registration past
-/// this worker.
+/// owns nothing — the connection is closed, the still-uncommitted claim drops (its registration goes
+/// with it), and the store root's lock is released last. The caller's own claim, taken on the same
+/// identity before it publishes, is what carries the registration past this worker.
 fn open_tenant_worker(
     tenant: &str,
     path: &Path,
     authorities: &TenantAuthorities,
-    answer: &Answer<SqlitePool, TenantOpen>,
+    answer: &Answer<ConnectionHandle, TenantOpen>,
 ) -> Result<(), TenantOpen> {
     let open_lock = match OpenLock::acquire(path) {
         Ok(lock) => lock,
         Err(error) => return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error)))),
     };
-    // The file is created here, before the claim: the pool below writes to the file, so a fresh
-    // leaf would otherwise be claimed only after SQLite's first statement had already run on it.
-    // An existing leaf is judged by its type and never opened here, so a FIFO or a device at this
-    // path cannot stall the open on a blocking write.
+    // The file is created here, before the claim: the connection below writes to the file, so a
+    // fresh leaf would otherwise be claimed only after SQLite's first statement had already run on
+    // it. An existing leaf is judged by its type and never opened here, so a FIFO or a device at
+    // this path cannot stall the open on a blocking write.
     if let SpokeResult::Reject(reject) = regular_file_leaf(path) {
         return Err(TenantOpen::Refused(reject));
     }
@@ -621,24 +712,29 @@ fn open_tenant_worker(
     };
     #[cfg(test)]
     note_claim_at_connect(authorities, tenant, path);
-    let (pool, lock) = match futures_executor::block_on(initialize_locked(path, open_lock)) {
+    let (connection, lock) = match futures_executor::block_on(initialize_locked(path, open_lock)) {
         Ok(served) => served,
         Err(error) => return Err(TenantOpen::Failed(error)),
     };
-    // Queue the handle, then wait for the caller's ownership ack. A queued value the caller never
-    // takes is dropped inside the channel, so the worker keeps its own handle: it is what closes
-    // the pool and waits for its connections when the ack never comes.
-    let handover = answer.handover(pool.clone());
+    let handle =
+        match ConnectionHandle::adopt(connection, ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT) {
+            Ok(handle) => handle,
+            Err(error) => return Err(TenantOpen::Failed(error)),
+        };
+    // Publish the handle, then wait for the caller's ownership ack. A published value the caller
+    // never takes is abandoned, so the worker keeps its own handle: it is what closes the connection
+    // when the ack never comes.
+    let handover = answer.handover(handle.clone());
     #[cfg(test)]
     if handover.queued() {
         delivery_order::record(path, "ready-queued");
     }
     if !(handover.queued() && handover.wait()) {
-        futures_executor::block_on(pool.close());
+        let _ = futures_executor::block_on(handle.close());
         #[cfg(test)]
-        delivery_order::record(path, "pool-closed");
+        delivery_order::record(path, "connection-closed");
     }
-    drop(pool);
+    drop(handle);
     drop(claim);
     drop(lock);
     #[cfg(test)]
@@ -652,6 +748,9 @@ fn open_failure<T>(path: &Path, error: StoreError) -> SpokeResult<T> {
     match error {
         StoreError::Schema(refusal) => SpokeResult::Reject(refusal.into_spoke_reject()),
         StoreError::Sqlx(error) => unopenable(path, &error.to_string()),
+        StoreError::AcquireTimeout
+        | StoreError::ConnectionClosed
+        | StoreError::InvalidAcquireTimeout => unopenable(path, &error.to_string()),
     }
 }
 
@@ -983,9 +1082,8 @@ mod tests {
 mod delivery_tests {
     use super::*;
 
-    /// Waits until `event` is recorded for `leaf`, yielding to the runtime between checks: the
-    /// worker's pool teardown needs the runtime, and a busy spin would starve it. Bounded, so a
-    /// regression fails instead of hanging the test.
+    /// Waits until `event` is recorded for `leaf`, yielding between checks so the worker's own
+    /// thread can settle the delivery. Bounded, so a regression fails instead of hanging the test.
     async fn wait_for_event(leaf: &Path, event: &'static str) -> bool {
         for _ in 0..6_000 {
             if delivery_order::has(leaf, event) {
@@ -1035,8 +1133,8 @@ mod delivery_tests {
 
         assert_eq!(
             delivery_order::take(&path),
-            vec!["pool-closed", "lock-released"],
-            "the undelivered pool is closed before the store root's lock is released"
+            vec!["connection-closed", "lock-released"],
+            "the undelivered connection is closed before the store root's lock is released"
         );
         let identity = storage_identity(&path)
             .expect("the leaf's identity")
@@ -1056,22 +1154,28 @@ mod delivery_tests {
             .map(|migration| migration.version)
             .collect();
         embedded.sort_unstable();
+        let mut lease = db
+            .connection
+            .acquire()
+            .await
+            .expect("the served connection");
         let applied: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&db.pool)
+                .fetch_all(&mut *lease)
                 .await
                 .expect("the applied set");
+        drop(lease);
         assert_eq!(
             applied, embedded,
             "the cancelled worker still migrated the authority"
         );
-        db.pool.close().await;
+        db.connection.close().await.expect("close the tenant");
     }
 
     /// Q08-AC15 (queued variant): the worker queues the handle and then waits for the ownership
-    /// ack. A caller dropped before it takes the queued value — the exact state a successful send
-    /// alone cannot rule out — makes the worker close the pool, drop the uncommitted claim and
-    /// release the lock, leaving the identity free.
+    /// ack. A caller dropped before it takes the published value — the exact state a successful
+    /// publication alone cannot rule out — makes the worker close the connection, drop the
+    /// uncommitted claim and release the lock, leaving the identity free.
     ///
     /// The barrier is the worker's own recorded progress, polled without sleeping; the open future
     /// is polled exactly once (to start its worker) and then dropped, so the queued value is never
@@ -1114,8 +1218,8 @@ mod delivery_tests {
         );
         assert_eq!(
             delivery_order::take(&path),
-            vec!["ready-queued", "pool-closed", "lock-released"],
-            "the queued pool is closed before the store root's lock is released"
+            vec!["ready-queued", "connection-closed", "lock-released"],
+            "the queued connection is closed before the store root's lock is released"
         );
         let identity = storage_identity(&path)
             .expect("the leaf's identity")
@@ -1131,12 +1235,18 @@ mod delivery_tests {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => panic!("the later open is served: {reject:?}"),
         };
+        let mut lease = db
+            .connection
+            .acquire()
+            .await
+            .expect("the served connection");
         let applied: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&db.pool)
+                .fetch_all(&mut *lease)
                 .await
                 .expect("the applied set");
+        drop(lease);
         assert_eq!(applied, embedded_versions(), "the later open is served");
-        db.pool.close().await;
+        db.connection.close().await.expect("close the tenant");
     }
 }
