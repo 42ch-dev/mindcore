@@ -1,11 +1,9 @@
-//! The gate's publication and metadata fences run under their own window, never under the time a
-//! lease spent waiting for its turn.
+//! A fence's window never includes the host's queue.
 //!
-//! The fixture installs a `Blocking` seam that holds every job for longer than the connection's
-//! acquisition deadline before running it, while SQLite itself is uncontended. A fence that
-//! inherited a deadline created before the job ran would refuse on an idle database; a fence whose
-//! window starts when the job runs answers the write. The connection is acquired in the frame, so
-//! no job ever blocks on it.
+//! The fixture installs a `Blocking` seam that queues every job for longer than the connection's
+//! acquisition deadline, while SQLite itself is uncontended. A fence that inherited a deadline
+//! created before the job ran would refuse on an idle database; a fence whose window starts when
+//! the job runs answers the write. The connection is acquired in the frame, so no job blocks on it.
 
 use std::any::Any;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,7 +23,7 @@ use mindcore_spi::host::{
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindKnowledgePort;
-use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
+use mindcore_sqlite::minds::CreateMind;
 use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities};
 use spoke_operations::{ScopedKnowledgePort, SpokeResult};
 use spoke_schemas::{KnowledgeEntry, Scope};
@@ -96,11 +94,13 @@ impl Harness {
             "the authority root",
         ));
         let authority = ok(authorities.for_tenant(TENANT).await, "the tenant");
-        // The gate's own handle: every fence in this case runs under this deadline.
         let connection = authority.connection.clone();
         {
             let mut lease = connection.acquire().await.expect("the tenant's connection");
-            let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+            let mut tx = lease
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .expect("the Mind transaction");
             ok(
                 mindcore_sqlite::minds::create(
                     &mut tx,
@@ -133,9 +133,10 @@ impl Harness {
         .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("seed the grant");
+        // The gate's own window: every fence below runs under this deadline.
         connection
             .set_acquire_timeout(WINDOW)
-            .expect("the fixture's acquisition deadline");
+            .expect("the fixture's window");
 
         let queue = Arc::new(DelayedQueue::default());
         let services = HostServices::new(Arc::new(Clock), queue.clone());
@@ -171,17 +172,14 @@ fn bound(principal: &str, mind: &str) -> Scope {
     scope
 }
 
-fn body(entry_id: &str) -> String {
-    format!(
+fn document_entry(entry_id: &str, request_id: &str) -> KnowledgeEntry {
+    let body = format!(
         "---\ncanonical_path: docs/{entry_id}\nsummary: the queued revision\n---\n\n\
          # {entry_id}\n\n## rule {{#rule kind=policy}}\n\nkeep three days.\n"
-    )
-}
-
-fn document_entry(entry_id: &str, request_id: &str) -> KnowledgeEntry {
+    );
     let mut host = serde_json::Map::new();
     host.insert("request_id".to_owned(), json!(request_id));
-    host.insert("document".to_owned(), json!(body(entry_id)));
+    host.insert("document".to_owned(), json!(body));
     let entry = json!({
         "schema_version": 1,
         "entry_id": entry_id,
@@ -200,7 +198,7 @@ fn document_entry(entry_id: &str, request_id: &str) -> KnowledgeEntry {
 async fn a_queued_job_does_not_spend_the_fences_window() {
     let harness = Harness::open().await;
     let scope = bound(OWNER, MIND);
-    let collection = knowledge_collection_of(&MindId::new(MIND));
+    let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(MIND));
 
     let started = Instant::now();
     let put = ok(
@@ -215,11 +213,11 @@ async fn a_queued_job_does_not_spend_the_fences_window() {
     let elapsed = started.elapsed();
     assert!(
         elapsed >= QUEUE,
-        "the fixtures queued the job for {QUEUE:?}, so the whole put must last that long: {elapsed:?}"
+        "the fixture queued the job for {QUEUE:?}, so the whole put must last that long: {elapsed:?}"
     );
     assert!(
         harness.queue.submitted.load(Ordering::SeqCst) >= 3,
-        "the put runs its head read, stage, discard and metadata as separate jobs"
+        "the put runs its head read, mint, stage, discard and metadata as separate jobs"
     );
 
     // Step 8 is the second fence: its row is written by a job that queued behind this one, so a
@@ -227,7 +225,7 @@ async fn a_queued_job_does_not_spend_the_fences_window() {
     let rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
     )
-    .bind(collection.as_str())
+    .bind(&collection)
     .bind("spec.queued")
     .fetch_one(
         &mut *harness
