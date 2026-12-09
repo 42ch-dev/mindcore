@@ -93,29 +93,31 @@ mod tests {
         assert!(polls > 1, "the future was polled again while pending");
     }
 
-    /// A wake from another thread re-polls immediately instead of waiting for the quantum.
+    /// A wake unparks the parked driver thread, so a future that nothing else can complete still
+    /// resumes. The thread parks without a timeout: only the wake releases it.
     #[test]
-    fn an_external_wake_repolls_the_future() {
-        let started = Instant::now();
-        let mut fired = false;
-        let mut polls = 0;
-        LocalExecutor::run(poll_fn(|context| {
-            polls += 1;
-            if fired {
-                return Poll::Ready(());
-            }
-            let waker = context.waker().clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(10));
-                waker.wake();
+    fn an_external_wake_unparks_the_driver_thread() {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let parker = Arc::new(Parker {
+                wake: AtomicBool::new(false),
+                thread: std::thread::current(),
             });
-            fired = true;
-            Poll::Pending
-        }));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the wake completed the future"
-        );
-        assert_eq!(polls, 2, "the wake re-polled once");
+            ready_tx
+                .send(Waker::from(Arc::clone(&parker)))
+                .expect("hand the waker over");
+            while !parker.wake.swap(false, Ordering::SeqCst) {
+                std::thread::park();
+            }
+            done_tx.send(()).expect("answer the wake");
+        });
+        let waker = ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the driver thread started");
+        waker.wake();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the external wake released the parked thread");
     }
 }

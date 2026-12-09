@@ -1,14 +1,21 @@
 //! One owned SQLite connection per store handle.
 //!
-//! The connection lives on the handle's worker thread while idle. A statement or transaction runs
-//! on a [`ConnectionLease`]: the connection moves out of the worker into the lease and returns when
+//! The connection rests in the handle's shared state while idle. A statement or transaction runs
+//! on a [`ConnectionLease`]: the connection moves out of the state into the lease and returns when
 //! the lease drops. Acquisition is FIFO and deadline-bound through a standard-library mutex and
-//! condition variable, so no caller needs a Tokio context, and close ends the worker only after
-//! every outstanding lease has returned.
+//! registered wakers, so a contended acquisition returns `Pending` rather than parking the polling
+//! thread: the same thread stays free to poll the lease holder, and the acquisition future stays
+//! cancellable. No caller needs a Tokio context or timer. A worker thread owns the close — it takes
+//! the connection out of the state, closes it, and only then marks the handle exited — and wakes
+//! waiters whose deadline elapsed, so a caller parked without a wake still observes its timeout.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::ops::{Deref, DerefMut};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::pin::Pin;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use sqlx::sqlite::SqliteConnection;
@@ -87,16 +94,14 @@ impl Drop for ConnectionLease {
         let Some(connection) = self.connection.take() else {
             return;
         };
-        let mut state = self.inner.lock();
-        let parked = state.commands.send(Command::Checkin(connection)).is_ok();
-        state.idle = parked;
-        state.leased = false;
-        if !parked {
-            // The worker is gone; the connection was closed on this thread instead.
-            state.closed = true;
+        let wakers = {
+            let mut state = self.inner.lock();
+            state.parked = Some(connection);
+            std::mem::take(&mut state.waiters)
+        };
+        for waker in wakers {
+            waker.wake();
         }
-        drop(state);
-        self.inner.available.notify_all();
     }
 }
 
@@ -111,7 +116,10 @@ impl ConnectionHandle {
 
     /// Takes the connection under `timeout` for this call only.
     ///
-    /// A zero deadline is invalid; the handle's own deadline is not changed.
+    /// The returned future never parks the polling thread: while another lease holds the
+    /// connection it stays `Pending` and is woken when that lease returns, so a single-threaded
+    /// executor keeps the holder progressing. A zero deadline is invalid; the handle's own
+    /// deadline is not changed.
     pub async fn acquire_with_timeout(
         &self,
         timeout: Duration,
@@ -119,7 +127,12 @@ impl ConnectionHandle {
         if timeout.is_zero() {
             return Err(StoreError::InvalidAcquireTimeout);
         }
-        self.inner.checkout(timeout)
+        Acquire {
+            inner: Arc::clone(&self.inner),
+            deadline: Instant::now() + timeout,
+            ticket: None,
+        }
+        .await
     }
 
     /// Changes the deadline later acquisitions start with; waiters keep the one they began with.
@@ -152,7 +165,7 @@ impl ConnectionHandle {
     /// that same acknowledgement. A waiter woken by the close answers
     /// [`StoreError::ConnectionClosed`].
     pub async fn close(&self) -> Result<(), StoreError> {
-        self.inner.close()
+        self.inner.close().await
     }
 
     /// Adopts an already initialized connection onto a worker of its own.
@@ -170,18 +183,17 @@ impl ConnectionHandle {
                 acquire_timeout,
                 next_ticket: 0,
                 queue: VecDeque::new(),
-                idle: true,
-                leased: false,
+                parked: Some(connection),
+                waiters: Vec::new(),
                 closed: false,
                 close_sent: false,
                 exited: false,
             }),
-            available: Condvar::new(),
         });
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
             .name("mindcore-sqlite-connection".to_string())
-            .spawn(move || run_worker(connection, receiver, weak))
+            .spawn(move || run_worker(receiver, weak))
             .map_err(|error| {
                 // The connection was never served; it closes on this thread with its own worker.
                 StoreError::Sqlx(sqlx::Error::Configuration(
@@ -201,18 +213,20 @@ impl ConnectionHandle {
 /// The shared control block: one connection, one queue, one worker.
 struct ConnectionInner {
     state: Mutex<State>,
-    /// Signalled when a lease returns, a waiter leaves, or the handle closes or exits.
-    available: Condvar,
 }
 
 /// What one worker command asks for.
 enum Command {
-    /// Hand the parked connection to the waiting acquirer.
-    Checkout(mpsc::Sender<SqliteConnection>),
-    /// Park a returned connection on the worker again.
-    Checkin(SqliteConnection),
+    /// Wake the queued waiters so an elapsed deadline is observed without a lease return.
+    Wake,
     /// Close the connection and end the worker.
     Close,
+}
+
+/// One queued acquisition, in arrival order.
+struct Queued {
+    ticket: u64,
+    deadline: Instant,
 }
 
 struct State {
@@ -220,10 +234,11 @@ struct State {
     acquire_timeout: Duration,
     next_ticket: u64,
     /// Waiters in arrival order; only the front one may take the connection.
-    queue: VecDeque<u64>,
-    /// The connection is parked on the worker and free.
-    idle: bool,
-    leased: bool,
+    queue: VecDeque<Queued>,
+    /// The connection is free and parked here; taken while a lease holds it or the close ends.
+    parked: Option<SqliteConnection>,
+    /// Wakers of the futures currently pending on this state, drained when it changes.
+    waiters: Vec<Waker>,
     closed: bool,
     close_sent: bool,
     exited: bool,
@@ -238,137 +253,216 @@ impl ConnectionInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn checkout(self: &Arc<Self>, timeout: Duration) -> Result<ConnectionLease, StoreError> {
-        let deadline = Instant::now() + timeout;
-        let mut state = self.lock();
-        if state.closed {
-            return Err(StoreError::ConnectionClosed);
-        }
-        let ticket = state.next_ticket;
-        state.next_ticket += 1;
-        state.queue.push_back(ticket);
-        loop {
-            if state.closed {
-                Self::leave(&mut state, ticket);
-                drop(state);
-                self.available.notify_all();
-                return Err(StoreError::ConnectionClosed);
-            }
-            if state.queue.front() == Some(&ticket) && state.idle {
-                state.queue.pop_front();
-                state.idle = false;
-                state.leased = true;
-                let (reply, handed) = mpsc::channel();
-                let sent = state.commands.send(Command::Checkout(reply)).is_ok();
-                drop(state);
-                if !sent {
-                    return Err(self.worker_gone());
-                }
-                let connection = handed.recv().map_err(|_| self.worker_gone())?;
-                return Ok(ConnectionLease {
-                    connection: Some(connection),
-                    inner: Arc::clone(self),
-                });
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                Self::leave(&mut state, ticket);
-                drop(state);
-                self.available.notify_all();
-                return Err(StoreError::AcquireTimeout);
-            }
-            state = self
-                .available
-                .wait_timeout(state, left)
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .0;
-        }
-    }
-
-    fn close(&self) -> Result<(), StoreError> {
-        let closer = {
+    /// Marks the handle closed and waits, without parking the polling thread, for the worker's
+    /// exit acknowledgement. Any close caller may send the one close command.
+    async fn close(&self) -> Result<(), StoreError> {
+        {
             let mut state = self.lock();
-            let first = !state.closed;
             state.closed = true;
-            first
-        };
-        if closer {
-            self.available.notify_all();
         }
-        let mut state = self.lock();
-        loop {
+        self.wake_all();
+        std::future::poll_fn(|context| {
+            let mut state = self.lock();
             if state.exited {
-                return Ok(());
+                return Poll::Ready(Ok(()));
             }
-            if closer && !state.leased && !state.close_sent {
+            if !state.close_sent && state.parked.is_some() {
                 state.close_sent = true;
                 if state.commands.send(Command::Close).is_err() {
                     // The worker is gone, so there is nothing left to acknowledge.
                     state.exited = true;
-                    return Ok(());
+                    let wakers = std::mem::take(&mut state.waiters);
+                    drop(state);
+                    wake(wakers);
+                    return Poll::Ready(Ok(()));
                 }
             }
-            state = self
-                .available
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
+            state.waiters.push(context.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
+    fn wake_all(&self) {
+        let wakers = {
+            let mut state = self.lock();
+            std::mem::take(&mut state.waiters)
+        };
+        wake(wakers);
     }
 
     fn mark_exited(&self) {
-        let mut state = self.lock();
-        state.exited = true;
-        state.idle = false;
-        drop(state);
-        self.available.notify_all();
+        let wakers = {
+            let mut state = self.lock();
+            state.exited = true;
+            std::mem::take(&mut state.waiters)
+        };
+        wake(wakers);
+    }
+
+    /// Drops the waiters whose deadline elapsed and wakes the rest, so an acquisition parked on
+    /// an executor that only re-polls on a wake still answers `AcquireTimeout`.
+    fn expire_waiters(&self) {
+        let now = Instant::now();
+        let wakers = {
+            let mut state = self.lock();
+            state.queue.retain(|queued| queued.deadline > now);
+            std::mem::take(&mut state.waiters)
+        };
+        wake(wakers);
     }
 
     /// Removes one waiter that gave up, so the queue never stalls behind it.
     fn leave(state: &mut State, ticket: u64) {
-        if let Some(position) = state.queue.iter().position(|queued| *queued == ticket) {
+        if let Some(position) = state
+            .queue
+            .iter()
+            .position(|queued| queued.ticket == ticket)
+        {
             state.queue.remove(position);
         }
     }
+}
 
-    fn worker_gone(&self) -> StoreError {
-        let mut state = self.lock();
-        state.closed = true;
-        state.leased = false;
-        state.idle = false;
-        drop(state);
-        self.available.notify_all();
-        StoreError::ConnectionClosed
+/// One queued acquisition: it enqueues on the first poll and re-checks the state on every wake.
+struct Acquire {
+    inner: Arc<ConnectionInner>,
+    deadline: Instant,
+    ticket: Option<u64>,
+}
+
+impl Future for Acquire {
+    type Output = Result<ConnectionLease, StoreError>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut state = this.inner.lock();
+        if this.ticket.is_none() {
+            if state.closed {
+                return Poll::Ready(Err(StoreError::ConnectionClosed));
+            }
+            let ticket = state.next_ticket;
+            state.next_ticket += 1;
+            state.queue.push_back(Queued {
+                ticket,
+                deadline: this.deadline,
+            });
+            this.ticket = Some(ticket);
+            // The worker sleeps until the earliest queued deadline; tell it the queue moved.
+            let _ = state.commands.send(Command::Wake);
+        }
+        let ticket = this.ticket.expect("a queued acquisition holds a ticket");
+        let refusal = if state.closed {
+            Some(StoreError::ConnectionClosed)
+        } else if Instant::now() >= this.deadline {
+            // The deadline is checked before granting: a lease checked in after the deadline
+            // must not be handed to a waiter that had already given up.
+            Some(StoreError::AcquireTimeout)
+        } else if state
+            .queue
+            .front()
+            .is_some_and(|queued| queued.ticket == ticket)
+        {
+            match state.parked.take() {
+                Some(connection) => {
+                    state.queue.pop_front();
+                    this.ticket = None;
+                    return Poll::Ready(Ok(ConnectionLease {
+                        connection: Some(connection),
+                        inner: Arc::clone(&this.inner),
+                    }));
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            ConnectionInner::leave(&mut state, ticket);
+            this.ticket = None;
+            let wakers = std::mem::take(&mut state.waiters);
+            drop(state);
+            wake(wakers);
+            return Poll::Ready(Err(refusal));
+        }
+        state.waiters.push(context.waker().clone());
+        Poll::Pending
     }
 }
 
-/// Runs the handle's worker: parks the connection, hands it out, and closes it on request.
-///
-/// The worker also exits when the last handle — a lease keeps one alive — is dropped, so a handle
-/// dropped without close still releases its connection on this thread.
-fn run_worker(
-    connection: SqliteConnection,
-    commands: mpsc::Receiver<Command>,
-    inner: std::sync::Weak<ConnectionInner>,
-) {
-    let _exit = ExitGuard(inner);
-    let mut parked = Some(connection);
-    while let Ok(command) = commands.recv() {
-        match command {
-            Command::Checkout(reply) => match parked.take() {
-                Some(connection) => {
-                    if reply.send(connection).is_err() {
-                        // The acquirer is gone; a dropped connection closes itself.
-                        break;
-                    }
-                }
-                None => break,
-            },
-            Command::Checkin(connection) => parked = Some(connection),
-            Command::Close => break,
-        }
+impl Drop for Acquire {
+    /// A dropped acquisition leaves the queue, so a cancelled caller never stalls the next waiter.
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let wakers = {
+            let mut state = self.inner.lock();
+            ConnectionInner::leave(&mut state, ticket);
+            std::mem::take(&mut state.waiters)
+        };
+        wake(wakers);
     }
-    if let Some(connection) = parked {
-        let _ = futures_executor::block_on(connection.close());
+}
+
+/// Wakes each future outside the state lock: a waker may run executor or harness code.
+fn wake(wakers: Vec<Waker>) {
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
+/// Runs the handle's worker: closes the connection on request and wakes deadline waiters.
+///
+/// The worker sleeps no longer than the earliest queued deadline, so a caller parked on an
+/// executor that only re-polls on a wake still observes its timeout when the lease never returns.
+/// It exits when the last handle — a lease keeps one alive — is dropped, so a handle dropped
+/// without close still releases its connection on this thread.
+fn run_worker(commands: mpsc::Receiver<Command>, inner: std::sync::Weak<ConnectionInner>) {
+    let _exit = ExitGuard(inner.clone());
+    loop {
+        let limit = match inner.upgrade() {
+            Some(inner) => {
+                let state = inner.lock();
+                state
+                    .queue
+                    .iter()
+                    .map(|queued| queued.deadline)
+                    .min()
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            }
+            // Every handle and lease is gone; the connection went with the state.
+            None => break,
+        };
+        let command = match limit {
+            Some(limit) => match commands.recv_timeout(limit) {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(inner) = inner.upgrade() {
+                        inner.expire_waiters();
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match commands.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            },
+        };
+        match command {
+            Command::Wake => {}
+            Command::Close => {
+                let parked = inner.upgrade().and_then(|inner| inner.lock().parked.take());
+                if let Some(connection) = parked {
+                    let _ = futures_executor::block_on(connection.close());
+                }
+                if let Some(inner) = inner.upgrade() {
+                    inner.mark_exited();
+                }
+                break;
+            }
+        }
     }
 }
 

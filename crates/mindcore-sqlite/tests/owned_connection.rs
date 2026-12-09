@@ -1,10 +1,15 @@
 //! One owned connection per handle: lifecycle, deadline-bound acquisition, close and `Send` leases.
 //!
 //! Every case runs on a bare executor — `LocalExecutor` or `futures_executor` — with no runtime
-//! entered, which is the consumer surface Q02 accepts.
+//! entered, which is the consumer surface Q02 accepts. Contended acquisitions are polled by hand
+//! on the calling thread, so no case leans on a sleep to decide when a waiter registered.
 
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use mindcore_sqlite::{ConnectionHandle, LocalExecutor, MindStore, StoreError};
@@ -21,8 +26,49 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// Counts wakes, so a case can prove a parked future was woken instead of re-polled on a timer.
+struct Counter(AtomicUsize);
+
+impl Wake for Counter {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn counting_waker() -> (Arc<Counter>, Waker) {
+    let counter = Arc::new(Counter(AtomicUsize::new(0)));
+    (Arc::clone(&counter), Waker::from(counter))
+}
+
+/// One poll of a future the case drives by hand, on the case's own thread.
+fn poll_once<F: Future>(future: &mut Pin<Box<F>>, waker: &Waker) -> Poll<F::Output> {
+    future.as_mut().poll(&mut Context::from_waker(waker))
+}
+
 fn open(path: &std::path::Path) -> MindStore {
     LocalExecutor::run(MindStore::open(path)).expect("open the store")
+}
+
+/// Runs one statement on a fresh lease, then returns the connection.
+fn execute(handle: &ConnectionHandle, statement: &'static str) {
+    futures_executor::block_on(async {
+        let mut lease = handle.acquire().await.expect("a lease");
+        sqlx::query(statement)
+            .execute(&mut *lease)
+            .await
+            .expect("run the statement");
+    });
+}
+
+/// Reads one integer on a fresh lease, then returns the connection.
+fn query_i64(handle: &ConnectionHandle, statement: &'static str) -> i64 {
+    futures_executor::block_on(async {
+        let mut lease = handle.acquire().await.expect("a lease");
+        sqlx::query_scalar(statement)
+            .fetch_one(&mut *lease)
+            .await
+            .expect("read the scalar")
+    })
 }
 
 /// One connection serves writes and reads through a lease, and close ends its worker.
@@ -35,10 +81,6 @@ fn an_opened_store_serves_writes_and_reads_on_one_connection() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let store = open(&temp.path().join("mindcore.db"));
     let handle = store.connection();
-    assert_eq!(
-        handle.acquire_timeout(),
-        ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT
-    );
 
     let mut lease = futures_executor::block_on(handle.acquire()).expect("the served connection");
     futures_executor::block_on(async {
@@ -96,6 +138,122 @@ fn a_contended_acquisition_times_out_and_reports_it() {
     LocalExecutor::run(store.close());
 }
 
+/// A contended acquisition yields instead of parking the thread that must release the lease.
+#[test]
+fn a_contended_acquire_leaves_the_polling_thread_free() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    let held = futures_executor::block_on(handle.acquire()).expect("the first lease");
+
+    let (wakes, waker) = counting_waker();
+    let mut contended = Box::pin(handle.acquire_with_timeout(Duration::from_secs(5)));
+    assert!(
+        poll_once(&mut contended, &waker).is_pending(),
+        "the contended acquisition yields to the executor instead of blocking it"
+    );
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0, "nothing woke it yet");
+
+    // The same thread can now run the release that the blocked design could never reach.
+    drop(held);
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        1,
+        "the returning lease wakes the waiter exactly once"
+    );
+    match poll_once(&mut contended, &waker) {
+        Poll::Ready(Ok(lease)) => drop(lease),
+        other => panic!(
+            "the woken acquisition is served, not timed out: {:?}",
+            other.map(|outcome| outcome.is_ok())
+        ),
+    }
+    LocalExecutor::run(store.close());
+}
+
+/// Close yields while a lease is outstanding, so the thread that holds it can still run.
+#[test]
+fn a_close_leaves_the_polling_thread_free() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    let held = futures_executor::block_on(handle.acquire()).expect("the outstanding lease");
+
+    let (wakes, waker) = counting_waker();
+    let mut close = Box::pin(handle.close());
+    assert!(
+        poll_once(&mut close, &waker).is_pending(),
+        "close waits for the lease without blocking the polling thread"
+    );
+    assert!(handle.is_closed(), "the close request is visible at once");
+    assert!(
+        matches!(
+            futures_executor::block_on(handle.acquire()),
+            Err(StoreError::ConnectionClosed)
+        ),
+        "a closing handle refuses new acquisitions while it drains"
+    );
+
+    drop(held);
+    assert!(
+        wakes.0.load(Ordering::SeqCst) > 0,
+        "the lease drain woke close"
+    );
+    LocalExecutor::run(close).expect("close succeeds once the lease returned");
+    assert!(handle.is_closed());
+}
+
+/// An acquisition whose deadline elapsed never takes the connection a late check-in returns.
+#[test]
+fn an_expired_waiter_does_not_take_the_returned_connection() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    let held = futures_executor::block_on(handle.acquire()).expect("the first lease");
+
+    let (_, waker) = counting_waker();
+    let mut expired = Box::pin(handle.acquire_with_timeout(Duration::from_millis(25)));
+    assert!(
+        poll_once(&mut expired, &waker).is_pending(),
+        "the waiter is queued behind the lease"
+    );
+    // Past the deadline and still unpolled: the check-in below is the race under test.
+    std::thread::sleep(Duration::from_millis(75));
+    drop(held);
+
+    assert!(
+        matches!(
+            poll_once(&mut expired, &waker),
+            Poll::Ready(Err(StoreError::AcquireTimeout))
+        ),
+        "the expired waiter reports its deadline instead of taking the connection"
+    );
+    let lease = futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(2)))
+        .expect("the returned connection is still available");
+    drop(lease);
+    LocalExecutor::run(store.close());
+}
+
+/// A cancelled acquisition leaves the queue, so the next waiter is not stalled behind it.
+#[test]
+fn a_cancelled_acquisition_leaves_the_queue() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    let held = futures_executor::block_on(handle.acquire()).expect("the first lease");
+
+    let (_, waker) = counting_waker();
+    let mut cancelled = Box::pin(handle.acquire_with_timeout(Duration::from_secs(30)));
+    assert!(poll_once(&mut cancelled, &waker).is_pending());
+    drop(cancelled);
+    drop(held);
+
+    let lease = futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(2)))
+        .expect("the connection is not held by the cancelled waiter");
+    drop(lease);
+    LocalExecutor::run(store.close());
+}
+
 /// Close waits for the outstanding lease and resolves only once the worker acknowledged the exit.
 #[test]
 fn close_waits_for_the_lease_and_ends_the_worker() {
@@ -133,34 +291,40 @@ fn close_waits_for_the_lease_and_ends_the_worker() {
     assert!(handle.is_closed());
 }
 
-/// A human-readable waiter behind a close answers the closed error, never a lease.
+/// A waiter already queued when close resolves answers the closed error, never a lease.
 #[test]
-fn close_wakes_a_waiting_acquirer_with_the_closed_error() {
+fn close_wakes_a_queued_waiter_with_the_closed_error() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let store = open(&temp.path().join("mindcore.db"));
     let handle = store.connection();
-    let lease = futures_executor::block_on(handle.acquire()).expect("the outstanding lease");
+    let held = futures_executor::block_on(handle.acquire()).expect("the outstanding lease");
+
+    // Queued, woken by hand: the state under test is a waiter that registered before the close.
+    let (wakes, waker) = counting_waker();
+    let mut waiter = Box::pin(handle.acquire_with_timeout(Duration::from_secs(5)));
+    assert!(
+        poll_once(&mut waiter, &waker).is_pending(),
+        "the waiter is queued before the close"
+    );
 
     let closer = {
         let handle = handle.clone();
         std::thread::spawn(move || futures_executor::block_on(handle.close()))
     };
     wait_until(|| handle.is_closed());
-    let waiter = {
-        let handle = handle.clone();
-        std::thread::spawn(move || {
-            futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(5)))
-                .map(|_| ())
-        })
-    };
-    drop(lease);
+    assert!(
+        wakes.0.load(Ordering::SeqCst) > 0,
+        "close wakes the queued waiter"
+    );
     assert!(
         matches!(
-            waiter.join().expect("the waiter"),
-            Err(StoreError::ConnectionClosed)
+            poll_once(&mut waiter, &waker),
+            Poll::Ready(Err(StoreError::ConnectionClosed))
         ),
         "a waiter behind a close answers the closed error"
     );
+
+    drop(held);
     closer.join().expect("the closer").expect("close succeeds");
 
     // Close is idempotent and clone-safe, and the closed handle refuses new acquisitions.
@@ -195,7 +359,6 @@ fn a_zero_deadline_is_refused_before_the_file_exists() {
     handle
         .set_acquire_timeout(Duration::from_millis(250))
         .expect("a nonzero deadline");
-    assert_eq!(handle.acquire_timeout(), Duration::from_millis(250));
     assert!(matches!(
         futures_executor::block_on(handle.acquire_with_timeout(Duration::ZERO)),
         Err(StoreError::InvalidAcquireTimeout)
@@ -205,7 +368,7 @@ fn a_zero_deadline_is_refused_before_the_file_exists() {
 
 /// A lease may be held across an await, so a transaction borrowing it stays `Send`.
 #[test]
-fn a_transaction_on_a_lease_is_send_and_rolls_back() {
+fn a_transaction_on_a_lease_stays_send() {
     fn assert_send<F: Future + Send>(future: F) -> F {
         future
     }
@@ -226,46 +389,75 @@ fn a_transaction_on_a_lease_is_send_and_rolls_back() {
         Ok::<_, StoreError>(())
     });
     drop(operation);
+    LocalExecutor::run(store.close());
+}
+
+/// A rolled-back transaction discards the row it staged on the one connection.
+#[test]
+fn a_lease_rolls_back_a_staged_row() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    execute(&handle, "CREATE TABLE rollback_probe (v INTEGER NOT NULL)");
 
     futures_executor::block_on(async {
-        let mut lease = store.connection().acquire().await.expect("the lease");
-        let transaction = lease.transaction().await.expect("a transaction");
-        transaction.rollback().await.expect("roll back");
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master")
-            .fetch_one(&mut *lease)
+        let mut lease = handle.acquire().await.expect("the lease");
+        let mut transaction = lease.transaction().await.expect("a transaction");
+        sqlx::query("INSERT INTO rollback_probe (v) VALUES (7)")
+            .execute(&mut *transaction)
             .await
-            .expect("read the schema");
-        assert!(count >= 0);
+            .expect("stage the row");
+        let staged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rollback_probe")
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("count the staged row");
+        assert_eq!(staged, 1, "the transaction sees its staged row");
+        transaction.rollback().await.expect("roll back");
     });
+
+    let count: i64 = query_i64(&handle, "SELECT COUNT(*) FROM rollback_probe");
+    assert_eq!(count, 0, "the rollback discarded the staged row");
     LocalExecutor::run(store.close());
 }
 
 /// Queued acquisitions are served in arrival order; a newcomer never barges ahead.
 ///
-/// Each waiter is started into its blocked acquisition before the next one is spawned, so the
-/// arrival order the ticket queue sees is the spawn order.
+/// Each waiter is polled once before the next one exists, so the ticket order is the loop order
+/// rather than a scheduling guess.
 #[test]
 fn queued_acquirers_are_served_in_arrival_order() {
-    const SETTLE: Duration = Duration::from_millis(100);
-
     let temp = tempfile::tempdir().expect("private temporary root");
     let store = open(&temp.path().join("mindcore.db"));
     let handle = store.connection();
     let held = futures_executor::block_on(handle.acquire()).expect("the first lease");
 
-    let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut waiters = Vec::new();
+    let mut starts = Vec::new();
     for index in 0..3 {
+        let (queued_tx, queued_rx) = channel();
+        let (start_tx, start_rx) = channel::<()>();
         let handle = handle.clone();
-        let order = std::sync::Arc::clone(&order);
+        let order = Arc::clone(&order);
         waiters.push(std::thread::spawn(move || {
-            let lease =
-                futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(5)))
-                    .expect("a queued lease");
+            // Polled once before the next waiter exists: the ticket order is the loop order.
+            let (_, waker) = counting_waker();
+            let mut future = Box::pin(handle.acquire_with_timeout(Duration::from_secs(5)));
+            assert!(
+                poll_once(&mut future, &waker).is_pending(),
+                "the waiter is queued behind the lease"
+            );
+            queued_tx.send(()).expect("signal the registration");
+            start_rx.recv().expect("the start token");
+            let lease = futures_executor::block_on(future).expect("a queued lease");
             order.lock().expect("order lock").push(index);
             drop(lease);
         }));
-        std::thread::sleep(SETTLE);
+        queued_rx.recv().expect("the waiter registered");
+        starts.push(start_tx);
+    }
+    for start in starts {
+        start.send(()).expect("release the waiters");
     }
 
     drop(held);
@@ -290,24 +482,52 @@ fn closing_one_store_leaves_another_operable() {
     let left = open(&left_path);
     let right = open(&right_path);
     let left_handle = left.connection();
+    let right_handle = right.connection();
+    for (handle, value) in [(&left_handle, 11), (&right_handle, 22)] {
+        execute(handle, "CREATE TABLE isolation_probe (v INTEGER NOT NULL)");
+        futures_executor::block_on(async {
+            let mut lease = handle.acquire().await.expect("a lease");
+            sqlx::query("INSERT INTO isolation_probe (v) VALUES (?)")
+                .bind(value)
+                .execute(&mut *lease)
+                .await
+                .expect("write the store's own row");
+        });
+    }
+
     LocalExecutor::run(left.close());
     assert!(left_handle.is_closed());
-
-    let right_handle = right.connection();
-    let mut lease =
-        futures_executor::block_on(right_handle.acquire()).expect("the independent connection");
-    let value: i64 =
-        futures_executor::block_on(sqlx::query_scalar("SELECT 1").fetch_one(&mut *lease))
-            .expect("the independent store serves");
-    assert_eq!(value, 1);
-    drop(lease);
+    let right_value: i64 = query_i64(&right_handle, "SELECT v FROM isolation_probe");
+    assert_eq!(right_value, 22, "the surviving store serves its own row");
     LocalExecutor::run(right.close());
+
+    // The closed store's row survives its close: the file reopens with the value it wrote.
+    let reopened = open(&left_path);
+    let left_value: i64 = query_i64(&reopened.connection(), "SELECT v FROM isolation_probe");
+    assert_eq!(left_value, 11, "the closed store's row persisted");
+    LocalExecutor::run(reopened.close());
 
     // A handle dropped without close still releases its connection: the file reopens at once.
     let dropped = open(&left_path);
     let dropped_handle = dropped.connection();
+    execute(
+        &dropped_handle,
+        "CREATE TABLE dropped_probe (v INTEGER NOT NULL)",
+    );
+    futures_executor::block_on(async {
+        let mut lease = dropped_handle.acquire().await.expect("a lease");
+        sqlx::query("INSERT INTO dropped_probe (v) VALUES (33)")
+            .execute(&mut *lease)
+            .await
+            .expect("write before the drop");
+    });
     drop(dropped);
     drop(dropped_handle);
     let reopened = open(&left_path);
+    let dropped_value: i64 = query_i64(&reopened.connection(), "SELECT v FROM dropped_probe");
+    assert_eq!(
+        dropped_value, 33,
+        "the connection dropped without close was released"
+    );
     LocalExecutor::run(reopened.close());
 }
