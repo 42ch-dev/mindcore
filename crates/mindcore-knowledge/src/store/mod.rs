@@ -430,6 +430,8 @@ pub struct GitDocumentStore {
     /// The host's worker seam: every Git job this store runs is submitted there by the async
     /// composition that owns the handle. A clone keeps the same value.
     services: mindcore_spi::HostServices,
+    /// The host's drain registry, when this store was opened by a mutating host.
+    mutating_work: Option<Arc<dyn mindcore_spi::MutatingWorkRegistry>>,
 }
 
 /// A document's head commit and the write attribution that commit carries.
@@ -441,6 +443,15 @@ pub struct HeadAttribution {
     pub head: DocumentHead,
     pub commit: String,
     pub attribution: Option<Attribution>,
+}
+
+/// One attempt's typed state, without exposing the repository or its refs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptObservation {
+    /// The credential's opaque id, exactly as the store issued it.
+    pub attempt_id: String,
+    /// Whether the attempt is still live or was revoked.
+    pub state: AttemptState,
 }
 
 impl GitDocumentStore {
@@ -488,6 +499,7 @@ impl GitDocumentStore {
             ancestry_queries: Arc::default(),
             blob_reads: Arc::default(),
             services: mindcore_spi::HostServices::single_threaded(),
+            mutating_work: None,
         };
         recovery::recover(store.repo())?;
         Ok(store)
@@ -508,7 +520,16 @@ impl GitDocumentStore {
             ancestry_queries: Arc::default(),
             blob_reads: Arc::default(),
             services: mindcore_spi::HostServices::single_threaded(),
+            mutating_work: None,
         })
+    }
+
+    /// The canonical repository root this store owns.
+    ///
+    /// A host uses this identity to scope its own bookkeeping (for example, a test-only drain or
+    /// park registry); it exposes no Git handle and cannot mutate the repository.
+    pub fn repository_path(&self) -> &Path {
+        self.repo.path()
     }
 
     /// The repository handle this store owns.
@@ -531,6 +552,21 @@ impl GitDocumentStore {
     /// The worker seam this handle was composed with.
     pub fn services(&self) -> &mindcore_spi::HostServices {
         &self.services
+    }
+
+    /// Install the host's drain registry for detached mutating workers.
+    #[must_use]
+    pub fn with_mutating_work_registry(
+        mut self,
+        registry: Arc<dyn mindcore_spi::MutatingWorkRegistry>,
+    ) -> Self {
+        self.mutating_work = Some(registry);
+        self
+    }
+
+    /// The host's drain registry, when this store belongs to a mutating host.
+    pub fn mutating_work_registry(&self) -> Option<&Arc<dyn mindcore_spi::MutatingWorkRegistry>> {
+        self.mutating_work.as_ref()
     }
 
     /// Run one synchronous store body on the host's worker.
@@ -559,6 +595,47 @@ impl GitDocumentStore {
     /// The synchronous body behind [`DocumentStore::begin_attempt`], for a blocking job.
     pub fn begin_attempt_sync(&self) -> Result<AttemptCredential, KnowledgeError> {
         stage::begin_attempt(&self.repo)
+    }
+
+    /// Every attempt this store has issued, with its live/revoked state.
+    pub fn attempt_states(&self) -> Result<Vec<AttemptObservation>, KnowledgeError> {
+        let prefix = format!("{}/attempts/", refs::ROOT);
+        let mut observations = Vec::new();
+        for (name, _) in self.repo.list_refs(&prefix)? {
+            let encoded = name.strip_prefix(&prefix).ok_or_else(|| {
+                KnowledgeError::ProviderFailed(format!("unexpected attempt ref {name}"))
+            })?;
+            let attempt_id = String::from_utf8(refs::dec(encoded)).map_err(|_| {
+                KnowledgeError::ProviderFailed(format!(
+                    "attempt ref {name} does not name a utf-8 id"
+                ))
+            })?;
+            let state = stage::state(&self.repo, &AttemptCredential(attempt_id.clone()))?
+                .ok_or_else(|| {
+                    KnowledgeError::ProviderFailed(format!("attempt ref {name} has no state"))
+                })?;
+            observations.push(AttemptObservation { attempt_id, state });
+        }
+        observations.sort_by(|left, right| left.attempt_id.cmp(&right.attempt_id));
+        Ok(observations)
+    }
+
+    /// Create an attempt on the host's worker; if the caller disappears before the credential can
+    /// be installed on its intent, the worker revokes the uninstalled attempt itself.
+    pub async fn begin_attempt_owned(
+        &self,
+    ) -> Result<Result<AttemptCredential, KnowledgeError>, mindcore_spi::SpiError> {
+        let owned = self.clone();
+        mindcore_spi::off_caller_owned(self.services(), move |cancelled| {
+            let answer = owned.begin_attempt_sync();
+            if cancelled.is_cancelled() {
+                if let Ok(attempt) = &answer {
+                    let _ = owned.discard_sync(attempt);
+                }
+            }
+            answer
+        })
+        .await
     }
 
     /// The synchronous body behind [`DocumentStore::head`], for a blocking job.
@@ -981,7 +1058,27 @@ impl DocumentStore for GitDocumentStore {
     }
 
     async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError> {
-        stage::stage(&self.repo, request, &Attribution::none())
+        // The public async write runs on the host's worker too: the request is copied into an
+        // owned job, because a blocking job cannot borrow the caller's stack.
+        let document = request.document.clone();
+        let path = request.path.to_owned();
+        let bytes = request.bytes.to_vec();
+        let expected_base = request.expected_base;
+        let attempt = request.attempt.clone();
+        self.offloaded(move |store| {
+            stage::stage(
+                &store.repo,
+                StageRequest {
+                    document: &document,
+                    path: &path,
+                    bytes: &bytes,
+                    expected_base,
+                    attempt: &attempt,
+                },
+                &Attribution::none(),
+            )
+        })
+        .await
     }
 
     async fn publish(
@@ -989,7 +1086,10 @@ impl DocumentStore for GitDocumentStore {
         attempt: &AttemptCredential,
         candidate: &StagedCandidate,
     ) -> Result<DocumentVersion, KnowledgeError> {
-        self.publish_sync(attempt, candidate)
+        let attempt = attempt.clone();
+        let candidate = candidate.clone();
+        self.offloaded(move |store| store.publish_sync(&attempt, &candidate))
+            .await
     }
 
     async fn publish_batch(
@@ -1004,14 +1104,21 @@ impl DocumentStore for GitDocumentStore {
         // "Strings are bare; only typed values are qualified"). `batch::publish_batch` converts it
         // after the attempt check; a qualified operation reaches the store through
         // `publish_batch_typed`.
-        batch::publish_batch(
-            &self.repo,
-            operation_id,
-            attempt,
-            candidates,
-            lineage,
-            require_atomic,
-        )
+        let operation_id = operation_id.to_owned();
+        let attempt = attempt.clone();
+        let candidates = candidates.to_vec();
+        let lineage = lineage.cloned();
+        self.offloaded(move |store| {
+            batch::publish_batch(
+                &store.repo,
+                &operation_id,
+                &attempt,
+                &candidates,
+                lineage.as_ref(),
+                require_atomic,
+            )
+        })
+        .await
     }
 
     async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {

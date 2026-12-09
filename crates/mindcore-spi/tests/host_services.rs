@@ -412,3 +412,39 @@ fn a_lazy_host_is_refused_at_submission() {
         "a host that does not submit before returning fails loudly"
     );
 }
+
+/// Q01-AC33: the erased completion channel returns the task's value to the waiting worker,
+/// answers a panic as a join payload, and leaves the unit channel unchanged.
+#[test]
+fn complete_erased_returns_the_task_value() {
+    let services = HostServices::single_threaded();
+    let value = match services
+        .completion()
+        .complete_erased(Box::pin(async { Box::new(7_u32) as Box<dyn Any + Send> }))
+    {
+        Ok(value) => value,
+        Err(_) => panic!("the driver runs the task"),
+    };
+    assert_eq!(
+        *value.downcast::<u32>().expect("the task's own value"),
+        7,
+        "the erased channel hands the value back unchanged"
+    );
+
+    let panicked = services
+        .completion()
+        .complete_erased(Box::pin(async { panic!("the completion task failed") }));
+    assert!(
+        panicked.is_err(),
+        "a panicking completion task is a join payload"
+    );
+
+    // The unit channel keeps its behavior.
+    assert!(
+        services
+            .completion()
+            .complete(Box::pin(std::future::ready(())))
+            .is_ok(),
+        "the unit completion path is unchanged"
+    );
+}

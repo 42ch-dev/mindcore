@@ -40,6 +40,7 @@
 //! a replayed request answers the receipt its durable records name, and a decided-but-unsettled
 //! batch answers `InFlight` with its claims still reserved (§2.3 step 6b).
 
+use std::any::Any;
 use std::num::NonZeroU64;
 
 use serde_json::{Map, Value};
@@ -194,9 +195,9 @@ struct Fenced {
 /// What one publication call answered, held while the fence is up so the two shapes share one
 /// release point: the caller decides what a refusal means only after the connection is its own.
 enum Published {
-    /// The job's own answer, or the host refusal that ended it.
-    Single(Result<Result<DocumentVersion, KnowledgeError>, SpokeReject>),
-    Batch(Result<Result<BatchOutcome, KnowledgeError>, SpokeReject>),
+    /// The job's own answer; a submission refusal returns before this point.
+    Single(Result<DocumentVersion, KnowledgeError>),
+    Batch(Result<BatchOutcome, KnowledgeError>),
 }
 
 /// One target resolved through the fence and the validator.
@@ -228,6 +229,174 @@ pub async fn write(
         SpokeResult::Ok(Receipt::Unknown) => unsettled(),
         other => other,
     }
+}
+
+/// What the publication worker observed, by request id (test evidence only).
+#[cfg(test)]
+mod publication_trace {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use super::sweep::Release;
+
+    #[derive(Clone, Debug)]
+    pub(super) struct Trace {
+        pub cancelled: bool,
+        pub answer_ok: bool,
+        pub already_exists: bool,
+        pub completion_ok: bool,
+        pub release: Option<Release>,
+    }
+
+    static LAST: Mutex<BTreeMap<String, Trace>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn record(request_id: &str, trace: Trace) {
+        LAST.lock()
+            .expect("the publication trace")
+            .insert(request_id.to_owned(), trace);
+    }
+
+    pub(super) fn take(request_id: &str) -> Option<Trace> {
+        LAST.lock()
+            .expect("the publication trace")
+            .remove(request_id)
+    }
+}
+
+/// One publication job's answer, its fence completion, and the worker-owned release.
+struct PublishedJob<T> {
+    answer: Result<T, KnowledgeError>,
+    completion: Result<(), String>,
+    release: Option<SpokeResult<sweep::Release>>,
+}
+
+/// Run the async SQL release on the host's executor and hand `Release` back to the worker.
+///
+/// The task owns the pool handles and observed intent, so the caller's dropped future never
+/// performs or waits for this cleanup. A wrong erased type is a host contract violation, never a
+/// join refusal.
+fn release_on_host(
+    services: &HostServices,
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+) -> SpokeResult<sweep::Release> {
+    let task = {
+        let pool = pool.clone();
+        let store = store.clone();
+        let observed = observed.clone();
+        Box::pin(async move {
+            Box::new(sweep::release(&pool, &store, &observed).await) as Box<dyn Any + Send>
+        })
+    };
+    match services.completion().complete_erased(task) {
+        Ok(value) => match value.downcast::<SpokeResult<sweep::Release>>() {
+            Ok(answer) => *answer,
+            Err(_) => {
+                panic!("the host completion service answered another type than its job returned")
+            }
+        },
+        Err(_) => SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message: "the host completion service failed to finish the unwind".to_owned(),
+            details: None,
+        }),
+    }
+}
+
+/// Publish under the fence with worker-owned cleanup.
+///
+/// The worker owns the fence, the durable intent and the unwind inputs: it commits on a standing
+/// publication, rolls back and runs `sweep::release` through `complete_erased` on cancellation or
+/// refusal, and waits for `Release` before it lets the claim/guard go. A durable commit never
+/// unwinds. A panic takes the same rollback/release path before it leaves the worker.
+async fn publish_guarded<T: Send + 'static>(
+    services: &HostServices,
+    pool: SqlitePool,
+    store: GitDocumentStore,
+    observed: WriteIntent,
+    fence: sqlx::Transaction<'static, sqlx::Sqlite>,
+    registration: Option<mindcore_spi::WorkerRegistration>,
+    job: impl FnOnce() -> Result<T, KnowledgeError> + Send + 'static,
+) -> Result<PublishedJob<T>, SpokeReject> {
+    let completion_services = services.clone();
+    let job_services = services.clone();
+    let release_services = services.clone();
+    let release_pool = pool.clone();
+    let release_store = store.clone();
+    let release_observed = observed.clone();
+    let job_registration = registration.clone();
+    mindcore_spi::off_caller_guarded(
+        services,
+        fence,
+        move |transaction| {
+            // The host refused the job: release the pooled transaction on the host's executor,
+            // never on the submitting thread.
+            mindcore_sqlite::Fence::new(transaction, release_services).abandon_with(registration);
+        },
+        move |cancelled: mindcore_spi::Cancelled, transaction| {
+            let _job_registration = job_registration;
+            let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
+            #[cfg(test)]
+            receipt::gate::park_armed(
+                release_store.repository_path(),
+                &format!("publication-worker:{}", release_observed.request_id),
+            );
+            let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            let answer = match published {
+                Ok(answer) => answer,
+                Err(payload) => {
+                    let _ = fence.complete(false);
+                    let _ = release_on_host(
+                        &completion_services,
+                        &release_pool,
+                        &release_store,
+                        &release_observed,
+                    );
+                    std::panic::resume_unwind(payload);
+                }
+            };
+            let cancelled = cancelled.is_cancelled();
+            let completion = fence.complete(answer.is_ok() && !cancelled);
+            // A replay's AlreadyExists is settled by the caller, not unwound. Every other
+            // refusal or cancellation releases the intent after the fence rollback.
+            let release = if completion.is_ok() && (cancelled || answer.is_err()) {
+                if matches!(answer, Err(KnowledgeError::AlreadyExists(_))) {
+                    None
+                } else {
+                    Some(release_on_host(
+                        &completion_services,
+                        &release_pool,
+                        &release_store,
+                        &release_observed,
+                    ))
+                }
+            } else {
+                None
+            };
+            #[cfg(test)]
+            publication_trace::record(
+                &release_observed.request_id,
+                publication_trace::Trace {
+                    cancelled,
+                    answer_ok: answer.is_ok(),
+                    already_exists: matches!(answer, Err(KnowledgeError::AlreadyExists(_))),
+                    completion_ok: completion.is_ok(),
+                    release: release.as_ref().and_then(|answer| match answer {
+                        SpokeResult::Ok(release) => Some(*release),
+                        SpokeResult::Reject(_) => None,
+                    }),
+                },
+            );
+            PublishedJob {
+                answer,
+                completion,
+                release,
+            }
+        },
+    )
+    .await
+    .map_err(super::host_failure)
 }
 
 async fn steps(
@@ -372,6 +541,9 @@ async fn steps(
             // would leave two live attempts for one request and orphan the first one's staging set.
             Receipt::Unknown => {
                 if observed.attempt.is_some() && observed.state == IntentState::Staging {
+                    let _registration = store
+                        .mutating_work_registry()
+                        .map(|registry| registry.register());
                     match ok!(sweep::release(pool, store, &observed).await) {
                         Release::Released | Release::Settled | Release::NotReleased => {}
                         Release::Skipped | Release::NeedsDecision => {
@@ -418,7 +590,7 @@ async fn steps(
     }
 
     // Step 4a: the attempt. Every refusal from here releases through R1/R2/R3.
-    let attempt = match super::git_job(store, |store| store.begin_attempt_sync()).await {
+    let attempt = match super::begin_attempt_owned(store).await {
         Ok(Ok(attempt)) => attempt,
         Ok(Err(error)) => {
             ok!(unwind(pool, store, &observed).await);
@@ -431,10 +603,13 @@ async fn steps(
     };
 
     #[cfg(test)]
-    receipt::gate::park_armed(&format!(
-        "gate-install:{}/{}",
-        request.principal_id, request.request_id
-    ));
+    receipt::gate::park_armed(
+        store.repository_path(),
+        &format!(
+            "gate-install:{}/{}",
+            request.principal_id, request.request_id
+        ),
+    );
 
     // I1′ installs the attempt on the row. A fresh write takes the same guarded update a retry
     // does — `staging → staging` under the sequence this call read, which only this call holds.
@@ -486,7 +661,10 @@ async fn steps(
     observed = advanced(observed, &attempt, sequence);
 
     #[cfg(test)]
-    receipt::gate::park_armed(&format!("gate-stage:{}", request.request_id));
+    receipt::gate::park_armed(
+        store.repository_path(),
+        &format!("gate-stage:{}", request.request_id),
+    );
 
     // Step 4b: the candidates, then the witness that outlives a crash before I2.
     let attribution = attribution(request, &declared);
@@ -553,10 +731,13 @@ async fn steps(
     }
 
     #[cfg(test)]
-    receipt::gate::park_armed(&format!(
-        "gate-publish:{}/{}",
-        request.principal_id, request.request_id
-    ));
+    receipt::gate::park_armed(
+        store.repository_path(),
+        &format!(
+            "gate-publish:{}/{}",
+            request.principal_id, request.request_id
+        ),
+    );
 
     // Step 6: the publish-or-batch choice is the target count, and both take the tenant's
     // publication fence. A failure before the fence releases like every other post-I1 refusal:
@@ -592,7 +773,7 @@ async fn steps(
     // fence is completed before any of them runs. The fence itself moves into the worker's job:
     // a cancelled request cannot release it while the publication still moves the head, and the
     // worker commits it before the post-fence settlement below.
-    let (published, completion) = {
+    let (published, completion, release) = {
         let fence = match publish_fence(pool).await {
             SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => {
@@ -601,29 +782,56 @@ async fn steps(
             }
         };
         let owned = store.clone();
+        let registration = store
+            .mutating_work_registry()
+            .map(|registry| registry.register());
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
             let candidate = candidate.clone();
-            match super::fenced_job(store.services(), fence, move || {
-                owned.publish_sync(&attempt, &candidate)
-            })
+            let result = match publish_guarded(
+                services,
+                pool.clone(),
+                store.clone(),
+                observed.clone(),
+                fence,
+                registration,
+                move || owned.publish_sync(&attempt, &candidate),
+            )
             .await
             {
-                Ok((answer, completion)) => (Published::Single(Ok(answer)), completion),
+                Ok(result) => result,
                 Err(reject) => return SpokeResult::Reject(reject),
-            }
+            };
+            (
+                Published::Single(result.answer),
+                result.completion,
+                result.release,
+            )
         } else {
             let operation = operation.clone();
             let attempt = attempt.clone();
             let candidates = candidates.clone();
-            match super::fenced_job(store.services(), fence, move || {
-                owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
-            })
+            let result = match publish_guarded(
+                services,
+                pool.clone(),
+                store.clone(),
+                observed.clone(),
+                fence,
+                registration,
+                move || {
+                    owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
+                },
+            )
             .await
             {
-                Ok((answer, completion)) => (Published::Batch(Ok(answer)), completion),
+                Ok(result) => result,
                 Err(reject) => return SpokeResult::Reject(reject),
-            }
+            };
+            (
+                Published::Batch(result.answer),
+                result.completion,
+                result.release,
+            )
         }
     };
     if let Err(error) = completion {
@@ -634,27 +842,32 @@ async fn steps(
         ));
     }
     let outcomes = match published {
-        Published::Single(Err(reject)) => return SpokeResult::Reject(reject),
-        Published::Batch(Err(reject)) => return SpokeResult::Reject(reject),
-        Published::Single(Ok(Err(error))) => {
-            ok!(unwind(pool, store, &observed).await);
+        Published::Single(Err(error)) => {
+            if let Some(SpokeResult::Reject(reject)) = release {
+                return SpokeResult::Reject(reject);
+            }
             return SpokeResult::Reject(store_refusal(error, "the publication"));
         }
         // A decision already exists for this operation id: the request is a replay of a decided
         // write, and an unsettled batch is completed before the receipt answers.
-        Published::Batch(Ok(Err(KnowledgeError::AlreadyExists(_)))) => {
+        Published::Batch(Err(KnowledgeError::AlreadyExists(_))) => {
             return settle_receipt(pool, store, request, services).await
         }
-        Published::Batch(Ok(Err(error))) => {
-            ok!(unwind(pool, store, &observed).await);
+        Published::Batch(Err(error)) => {
+            if let Some(SpokeResult::Reject(reject)) = release {
+                return SpokeResult::Reject(reject);
+            }
             return SpokeResult::Reject(store_refusal(error, "the publication"));
         }
-        Published::Batch(Ok(Ok(batch))) => {
+        Published::Batch(Ok(batch)) => {
             #[cfg(test)]
-            receipt::gate::park_armed(&format!(
-                "gate-settle:{}/{}",
-                request.principal_id, request.request_id
-            ));
+            receipt::gate::park_armed(
+                store.repository_path(),
+                &format!(
+                    "gate-settle:{}/{}",
+                    request.principal_id, request.request_id
+                ),
+            );
             // Step 6b. A busy target leaves the batch decided, so the decision ref read is what
             // separates `settled` from `in_flight`. A decision that is now settled is read back as
             // the **authoritative** outcome: settlement can publish a target this call's pass
@@ -686,7 +899,7 @@ async fn steps(
                 Err(reject) => return SpokeResult::Reject(reject),
             }
         }
-        Published::Single(Ok(Ok(version))) => vec![Outcome {
+        Published::Single(Ok(version)) => vec![Outcome {
             collection: candidates[0].document.collection.clone(),
             entry_id: candidates[0].document.entry_id.clone(),
             published: true,
@@ -1861,7 +2074,7 @@ mod tests {
         let (services, gate) = crate::entry::host_fixture::gated();
         let fence = expect_ok(super::publish_fence(&pool).await, "the publication fence");
         let awaiting = tokio::spawn(async move {
-            crate::entry::fenced_job(&services, fence, || {
+            crate::entry::fenced_job(&services, fence, None, || {
                 Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
             })
             .await
@@ -1892,6 +2105,275 @@ mod tests {
         drop(fence);
     }
 
+    /// Q01-AC28/AC33/AC31: a real single/batch write cancelled inside its publication worker must
+    /// keep the fence until rollback and SQL release finish, then return the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_single_and_batch_publication_cancellation() {
+        for count in [1_usize, 2_usize] {
+            let (services, _ran_on) = crate::entry::host_fixture::threaded();
+            let fixture = fixture_with_services(services.clone()).await;
+            let request_id = format!("req-cancel-publish-{count}");
+            let key = format!("publication-worker:{request_id}");
+            let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+            root_gate.arm(&key);
+
+            let pool = fixture.db.pool.clone();
+            let write_store = fixture.store.clone();
+            let write_services = services.clone();
+            let request_id_for_write = request_id.clone();
+            let writing = tokio::spawn(async move {
+                let bytes: Vec<Vec<u8>> = (0..count)
+                    .map(|index| document(&format!("spec.{index}"), "first", "cancelled"))
+                    .collect();
+                let targets: Vec<Target> = bytes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bytes)| target(&format!("spec.{index}"), None, bytes))
+                    .collect();
+                let digest = digest(10 + count as u8);
+                super::write(
+                    &pool,
+                    &write_store,
+                    &GateRequest {
+                        principal_id: PRINCIPAL,
+                        session_id: SESSION,
+                        request_id: &request_id_for_write,
+                        request_digest: &digest,
+                        tool: "knowledge-port",
+                        targets,
+                        dependencies: None,
+                        lease_expires_at: LEASE,
+                    },
+                    &write_services,
+                )
+                .await
+            });
+
+            let key_for_wait = key.clone();
+            let root_for_wait = fixture.store.repository_path().to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                receipt::gate::wait_until_parked(&root_for_wait, &key_for_wait)
+            })
+            .await
+            .expect("the park waiter");
+            writing.abort();
+            let _ = writing.await;
+
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    super::publish_fence(&fixture.db.pool),
+                )
+                .await
+                .is_err(),
+                "a cancelled publication released the fence under its worker"
+            );
+
+            root_gate.release(&key);
+            let fence = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                super::publish_fence(&fixture.db.pool),
+            )
+            .await
+            .expect("the worker ended and released the connection");
+            let fence = match fence {
+                SpokeResult::Ok(fence) => fence,
+                SpokeResult::Reject(reject) => panic!("the fence after cancellation: {reject:?}"),
+            };
+            drop(fence);
+
+            // The fence returns before SQL release finishes: wait for the worker's typed
+            // Release result, which is recorded only after the erased completion returns.
+            let trace = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(trace) = publication_trace::take(&request_id) {
+                        break trace;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the worker finished SQL release");
+            assert!(
+                trace.cancelled,
+                "the worker did not observe the caller's cancellation: {trace:?}"
+            );
+            assert!(
+                trace.answer_ok && !trace.already_exists,
+                "the fresh publication did not answer as expected: {trace:?}"
+            );
+            assert!(
+                trace.completion_ok,
+                "the fence did not complete, so SQL release was skipped: {trace:?}"
+            );
+            assert!(
+                trace.release.is_some(),
+                "the worker did not finish SQL release: {trace:?}"
+            );
+        }
+    }
+
+    /// Q01-AC28: an attempt whose caller disappears before installation is revoked by the worker.
+    /// The typed observer carries the real id, so the regression never parses Git refs or predicts
+    /// the credential.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canceled_attempt_is_revoked_before_install() {
+        let fixture = fixture().await;
+        let before: std::collections::BTreeSet<_> = fixture
+            .store
+            .attempt_states()
+            .expect("attempt states")
+            .into_iter()
+            .map(|observation| observation.attempt_id)
+            .collect();
+        let (services, gate) = crate::entry::host_fixture::gated();
+        let store = fixture.store.as_ref().clone().with_host_services(services);
+        let worker_store = store.clone();
+        let beginning =
+            tokio::spawn(async move { crate::entry::begin_attempt_owned(&worker_store).await });
+        assert!(
+            gate.wait_started(std::time::Duration::from_secs(5)),
+            "the begin-attempt job was submitted"
+        );
+        beginning.abort();
+        let _ = beginning.await;
+        gate.release();
+
+        let mut observed = None;
+        for _ in 0..500 {
+            let states = fixture.store.attempt_states().expect("attempt states");
+            let added: Vec<_> = states
+                .into_iter()
+                .filter(|observation| !before.contains(&observation.attempt_id))
+                .collect();
+            if !added.is_empty() {
+                observed = Some(added);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let added = observed.expect("the cancelled attempt was created");
+        assert!(
+            added.iter().all(|observation| {
+                observation.state == mindcore_knowledge::store::AttemptState::Revoked
+            }),
+            "the cancelled attempt stayed live: {added:?}"
+        );
+    }
+
+    /// Q01-AC22: a host that refuses a protected fence before running it releases the fence
+    /// through `Completion::abandon` on its own executor, never on the submitting thread, and the
+    /// connection is usable afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejected_protected_fence_uses_nonblocking_abandon() {
+        use std::any::Any;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Waker};
+
+        use mindcore_spi::{
+            Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices, Timer,
+        };
+
+        struct Pending;
+        impl Timer for Pending {
+            fn sleep(&self, _duration: std::time::Duration) -> DeadlineTimer {
+                DeadlineTimer::new(Box::pin(std::future::pending()))
+            }
+        }
+        /// Refuses submission the way a lazy host must: loudly, before accepting the job.
+        struct Rejecting;
+        impl Blocking for Rejecting {
+            fn call(
+                &self,
+                _job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                panic!("this host refuses the submission");
+            }
+        }
+        struct Recording {
+            abandoned: Arc<AtomicUsize>,
+            handle: tokio::runtime::Handle,
+        }
+        impl Completion for Recording {
+            fn complete(
+                &self,
+                _task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>,
+            ) -> Result<(), BlockingJoin> {
+                Err(BlockingJoin::new(Box::new("unused")))
+            }
+            fn complete_erased(
+                &self,
+                _task: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Box<dyn Any + Send>> + Send + 'static>,
+                >,
+            ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+                Err(BlockingJoin::new(Box::new("unused")))
+            }
+
+            fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+                self.abandoned.fetch_add(1, Ordering::SeqCst);
+                // The host's blocking pool carries the runtime context the pooled connection
+                // return needs, exactly as the daemon's executor does.
+                self.handle.spawn_blocking(cleanup);
+            }
+        }
+
+        let fixture = fixture().await;
+        let pool = fixture.db.pool.clone();
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let services = HostServices::new(Arc::new(Pending), Arc::new(Rejecting)).with_completion(
+            Arc::new(Recording {
+                abandoned: Arc::clone(&abandoned),
+                handle: tokio::runtime::Handle::current(),
+            }),
+        );
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let mut future = Box::pin(crate::entry::fenced_job(&services, fence, None, || {
+            Ok::<(), mindcore_spi::knowledge::KnowledgeError>(())
+        }));
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let refused = loop {
+            match std::future::Future::poll(future.as_mut(), &mut context) {
+                std::task::Poll::Ready(outcome) => break outcome,
+                std::task::Poll::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        };
+        let reject = match refused {
+            Err(reject) => reject,
+            Ok(_) => panic!("a rejected submission cannot be accepted"),
+        };
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        assert_eq!(
+            abandoned.load(Ordering::SeqCst),
+            1,
+            "the rejected fence was handed to the host's executor"
+        );
+
+        // The abandoned cleanup rolls the transaction back, so the tenant's one connection is
+        // acquirable again.
+        let mut recovered = None;
+        for _ in 0..500 {
+            match super::publish_fence(&pool).await {
+                SpokeResult::Ok(fence) => {
+                    recovered = Some(fence);
+                    break;
+                }
+                SpokeResult::Reject(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+            }
+        }
+        assert!(
+            recovered.is_some(),
+            "the rejected fence left the connection unusable"
+        );
+    }
+
     /// A distinct 64-hex digest per request, so two requests are two payloads.
     fn digest(seed: u8) -> String {
         format!("{seed:02x}").repeat(32)
@@ -1919,11 +2401,16 @@ mod tests {
         super::write(&fixture.db.pool, &fixture.store, request, bare_services()).await
     }
 
-    /// The bare composition: a gate's settlement runs on the test's own polling, which is all a
-    /// fixture has.
+    /// The test host: a plain-thread worker plus the host completion executor.
+    ///
+    /// A pooled fence cannot be completed by the inline driver (its connection return would be
+    /// scheduled on the same runtime thread the driver is blocking), so the gate tests compose
+    /// the same real completion hook as the daemon.
     fn bare_services() -> &'static HostServices {
-        static SERVICES: std::sync::LazyLock<HostServices> =
-            std::sync::LazyLock::new(HostServices::single_threaded);
+        static SERVICES: std::sync::LazyLock<HostServices> = std::sync::LazyLock::new(|| {
+            let (services, _) = crate::entry::host_fixture::threaded();
+            services
+        });
         &SERVICES
     }
 
@@ -2758,7 +3245,8 @@ mod tests {
     async fn a_batch_refused_after_the_fence_still_releases() {
         let fixture = fixture().await;
         let key = format!("gate-publish:{PRINCIPAL}/req-fenced-refusal");
-        receipt::gate::arm(&key);
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&key);
         let gate = tokio::spawn({
             let pool = fixture.db.pool.clone();
             let store = Arc::clone(&fixture.store);
@@ -2781,7 +3269,7 @@ mod tests {
                 super::write(&pool, &store, &request, bare_services()).await
             }
         });
-        receipt::gate::wait_until_parked(&key);
+        root_gate.wait_until_parked(&key);
         // The release lands between the last stage and the publish, so the batch never decides —
         // and the gate's own refusal path is the one a fence held across it would deadlock on.
         let attempt = attempt_refs(&fixture)
@@ -2794,7 +3282,7 @@ mod tests {
             .discard(&AttemptCredential(attempt))
             .await
             .expect("the revocation");
-        receipt::gate::release(&key);
+        root_gate.release(&key);
         let answer = tokio::time::timeout(std::time::Duration::from_secs(5), gate)
             .await
             .expect("the refusal must not wait on the fence's own connection")
@@ -3254,7 +3742,8 @@ mod tests {
                 std::task::Poll::Ready(std::future::Future::poll(pass.as_mut(), cx))
             })
             .await;
-            if crate::entry::sweep::gate::fence_attempted_at(&key) {
+            if crate::entry::sweep::gate::fence_attempted_at(fixture.store.repository_path(), &key)
+            {
                 assert!(
                     polled.is_pending(),
                     "the pass waits at the fence: {polled:?}"
@@ -3318,7 +3807,8 @@ mod tests {
         // The gate parks right after I1′ installed the attempt, so this call's own attempt is the
         // one to revoke — and it is read from the attempt refs, because the parked call holds the
         // tenant's only SQLite connection for the length of the park.
-        receipt::gate::arm("gate-stage:req-revoked");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm("gate-stage:req-revoked");
         let gate = tokio::spawn({
             let pool = fixture.db.pool.clone();
             let store = Arc::clone(&fixture.store);
@@ -3338,7 +3828,7 @@ mod tests {
                 super::write(&pool, &store, &request, bare_services()).await
             }
         });
-        receipt::gate::wait_until_parked("gate-stage:req-revoked");
+        root_gate.wait_until_parked("gate-stage:req-revoked");
 
         let attempt = attempt_refs(&fixture)
             .into_iter()
@@ -3350,7 +3840,7 @@ mod tests {
             .discard(&AttemptCredential(attempt))
             .await
             .expect("the revocation");
-        receipt::gate::release("gate-stage:req-revoked");
+        root_gate.release("gate-stage:req-revoked");
         let answer = gate.await.expect("the gate");
 
         let reject = expect_reject(answer, "the stage");
@@ -3573,7 +4063,8 @@ mod tests {
         let fixture = fixture().await;
         let guard = lock_head(&fixture, "spec.b");
         let key = "gate-settle:peer.acme/req-settle";
-        receipt::gate::arm(key);
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(key);
         let request = GateRequest {
             principal_id: PRINCIPAL,
             session_id: SESSION,
@@ -3609,7 +4100,7 @@ mod tests {
                 super::write(&pool, &store, &request, bare_services()).await
             }
         });
-        receipt::gate::wait_until_parked(key);
+        root_gate.wait_until_parked(key);
 
         // The window is real: the decision exists, A published, and B is still busy with no head.
         let operation = operation_id(
@@ -3629,7 +4120,7 @@ mod tests {
 
         // Let the head go, so the settlement step 6b runs publishes B.
         std::fs::remove_file(&guard).expect("release the head");
-        receipt::gate::release(key);
+        root_gate.release(key);
         let answer = expect_ok(gate.await.expect("the gate"), "the settling batch");
 
         // The settlement won the busy target, so the record is the answer and I2 records it.
@@ -4117,7 +4608,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_missing_attempt_marker_refuses_as_revoked() {
         let fixture = fixture().await;
-        receipt::gate::arm("gate-stage:req-missing");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm("gate-stage:req-missing");
         let gate = tokio::spawn({
             let pool = fixture.db.pool.clone();
             let store = Arc::clone(&fixture.store);
@@ -4137,13 +4629,13 @@ mod tests {
                 super::write(&pool, &store, &request, bare_services()).await
             }
         });
-        receipt::gate::wait_until_parked("gate-stage:req-missing");
+        root_gate.wait_until_parked("gate-stage:req-missing");
 
         // Remove the marker itself, so the store answers `NotFound("attempt")` at the stage.
         for marker in attempt_refs(&fixture) {
             std::fs::remove_file(&marker).expect("remove the marker");
         }
-        receipt::gate::release("gate-stage:req-missing");
+        root_gate.release("gate-stage:req-missing");
         let answer = gate.await.expect("the gate");
 
         let reject = expect_reject(answer, "the missing attempt");
@@ -4181,7 +4673,8 @@ mod tests {
         expect_ok(gate(&fixture, &seed).await, "the seeded version");
 
         // Park the writer right before its publication, then move the head under it.
-        receipt::gate::arm("gate-publish:peer.acme/req-loser");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm("gate-publish:peer.acme/req-loser");
         let loser = tokio::spawn({
             let pool = fixture.db.pool.clone();
             let store = Arc::clone(&fixture.store);
@@ -4205,7 +4698,7 @@ mod tests {
                 super::write(&pool, &store, &request, bare_services()).await
             }
         });
-        receipt::gate::wait_until_parked("gate-publish:peer.acme/req-loser");
+        root_gate.wait_until_parked("gate-publish:peer.acme/req-loser");
 
         // The competing writer: its own attempt, its own version 2, published directly.
         let rival = fixture
@@ -4234,7 +4727,7 @@ mod tests {
             .publish(&rival, &candidate)
             .await
             .expect("the rival publication");
-        receipt::gate::release("gate-publish:peer.acme/req-loser");
+        root_gate.release("gate-publish:peer.acme/req-loser");
         let answer = loser.await.expect("the loser");
 
         let reject = expect_reject(answer, "the lost swap");
@@ -4390,16 +4883,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lost_install_race_refuses_instead_of_reporting_a_write() {
         let fixture = fixture().await;
-        receipt::gate::arm("gate-install:peer.acme/req-lost");
-        // A parked task is a stuck test if an assertion below fails first: the guard releases the
-        // seam on every exit path, so a failing case answers instead of hanging the harness.
-        struct Unpark;
-        impl Drop for Unpark {
-            fn drop(&mut self) {
-                receipt::gate::release("gate-install:peer.acme/req-lost");
-            }
-        }
-        let _unpark = Unpark;
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm("gate-install:peer.acme/req-lost");
         let loser = tokio::task::spawn_blocking({
             let pool = fixture.db.pool.clone();
             let store = Arc::clone(&fixture.store);
@@ -4420,7 +4905,7 @@ mod tests {
                 })
             }
         });
-        receipt::gate::wait_until_parked("gate-install:peer.acme/req-lost");
+        root_gate.wait_until_parked("gate-install:peer.acme/req-lost");
 
         // The loser's own I1 is on disk and reserved, and the parked call minted its attempt in
         // Git but has not installed it on the row: that install is the step it is parked before.
@@ -4450,7 +4935,7 @@ mod tests {
         let released = row(&fixture, "req-lost").await;
 
         // The loser resumes at I1′ and its guarded update matches nothing.
-        receipt::gate::release("gate-install:peer.acme/req-lost");
+        root_gate.release("gate-install:peer.acme/req-lost");
         let reject = expect_reject(loser.await.expect("the loser"), "the loser");
 
         // What the winner left, and what the loser could not take.

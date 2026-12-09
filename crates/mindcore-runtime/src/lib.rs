@@ -41,7 +41,7 @@ use serde_json::Value;
 
 use mindcore_base::cognition::LastCommitted;
 use mindcore_base::ids::SpaceId;
-use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
+use mindcore_spi::MindWorkflows;
 use mindcore_spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort,
     is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
@@ -94,8 +94,9 @@ pub use spoke_schemas::Principal;
 pub use spoke_schemas::{
     MemoryCandidatesDismissRequest, MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest,
     MemoryCandidatesGetResponse, MemoryCandidatesListRequest, MemoryCandidatesListResponse,
-    MemoryGrantsGrantRequest, MemoryGrantsGrantResponse, MemoryGrantsListRequest,
-    MemoryGrantsListResponse, MemoryGrantsRevokeRequest, MemoryGrantsRevokeResponse,
+    MemoryCandidatesReviewRequest, MemoryCaptureRequest, MemoryGrantsGrantRequest,
+    MemoryGrantsGrantResponse, MemoryGrantsListRequest, MemoryGrantsListResponse,
+    MemoryGrantsRevokeRequest, MemoryGrantsRevokeResponse, MemoryRecallRequest,
     MemoryRecordsCreateRequest, MemoryRecordsCreateResponse, MemoryRecordsDeleteRequest,
     MemoryRecordsDeleteResponse, MemoryRecordsGetRequest, MemoryRecordsGetResponse,
     MemoryRecordsListRequest, MemoryRecordsListResponse, MemoryRecordsPromoteRequest,
@@ -130,15 +131,24 @@ pub use mindcore_spi::{
 // The execution seams a host composes once: it names its own timer and worker, and no
 // `mindcore-spi` dependency enters its graph for that.
 pub use mindcore_spi::{
-    Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+    Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices,
+    MutatingWorkRegistry, Timer, WorkerRegistration,
+};
+// The external consumer's mock workflow binding uses only the existing SPI contract. These are
+// visibility-only re-exports; no production entry point or behavior is added.
+pub use mindcore_spi::{
+    AbsorbSnapshot, CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord,
+    DeliberateRequest, DeliberateSnapshot, MindCapabilities, PageFact, PageVector, PageVectors,
+    RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact, SpiMindWorkflows,
+    WorkflowBinding,
 };
 // The record vocabulary a context pack and a validated proposal expose: a consumer reads a
 // pack's records and a cognition proposal without naming `spoke-schemas`.
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
-pub use spoke_schemas::data::cognition::CognitionTarget;
+pub use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 pub use spoke_schemas::memory_candidates_review_request::Decision as MemoryCandidatesReviewDecision;
 pub use spoke_schemas::{CognitionRecord, RetainedRecord};
-pub use tools::MindProviders;
+pub use tools::{workflow_reject, MindProviders};
 use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
 
 /// The tenant authority database file `MindStore::open` must open so that
@@ -238,21 +248,43 @@ impl MindcoreServe {
     fn workflows(&self) -> Arc<SpiMindWorkflows> {
         let publish = Arc::clone(&self.publish);
         let binding = MemoryWorkflowBinding::new(self.store.pool(), self.reflections)
-            .with_publisher(move |targets| publish(targets));
+            .with_publisher(move |targets| publish(targets))
+            .with_host_services(self.store.services().clone());
         Arc::new(SpiMindWorkflows::with_host_services(
             binding,
             self.store.services().clone(),
         ))
     }
 
-    /// Compose the host's timer and worker seams for this surface.
+    /// Compose the host's one execution composition for this surface.
     ///
-    /// The store hands them to every handle it opens and the surface's workflows
-    /// and tool providers use the same value, so one served call never mixes two
-    /// hosts' execution ownership.
-    pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
-        self.store = self.store.with_host_services(services);
-        self
+    /// The value reaches the store (and every handle it opens), the document-store cache the
+    /// gate and projection read, and — through the store — the workflow binding. A cache that
+    /// already published a store, or that is shared with another owner, cannot be re-composed:
+    /// serving two compositions from one surface is refused instead of mixed.
+    pub fn with_host_services(
+        mut self,
+        services: mindcore_spi::HostServices,
+    ) -> Result<Self, SpokeReject> {
+        self.store = self.store.with_host_services(services.clone());
+        // The cache may already compose this exact value (the daemon installs it at construction
+        // and passes the shared cache here): that is the one consistent assembly. A different
+        // composition is installed only while the cache is still uniquely ours and cold; anything
+        // else is refused instead of serving two compositions.
+        if self.repos.services().same_composition(&services) {
+            return Ok(self);
+        }
+        let cache = std::sync::Arc::get_mut(&mut self.repos).ok_or_else(|| SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message:
+                "the document cache composes another host, so one composition cannot be served"
+                    .to_owned(),
+            details: None,
+        })?;
+        match cache.install_services(services) {
+            spoke_operations::SpokeResult::Ok(()) => Ok(self),
+            spoke_operations::SpokeResult::Reject(reject) => Err(reject),
+        }
     }
 
     #[cfg(test)]

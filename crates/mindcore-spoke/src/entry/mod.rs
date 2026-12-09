@@ -17,6 +17,8 @@ pub mod review;
 pub mod routing;
 pub mod split;
 pub mod sweep;
+#[cfg(test)]
+mod test_gate;
 
 pub use authority::TenantRepos;
 
@@ -36,6 +38,17 @@ pub(crate) async fn git_job<T: Send + 'static>(
         .map_err(host_failure)
 }
 
+/// The gate's attempt submission: the store owns revocation when the caller disappears before
+/// the credential is installed.
+pub(crate) async fn begin_attempt_owned(
+    store: &mindcore_knowledge::store::GitDocumentStore,
+) -> Result<
+    Result<mindcore_spi::knowledge::AttemptCredential, mindcore_spi::knowledge::KnowledgeError>,
+    spoke_operations::SpokeReject,
+> {
+    store.begin_attempt_owned().await.map_err(host_failure)
+}
+
 /// Run `job` under the tenant's publication fence on the host's worker.
 ///
 /// The fence travels into the job, which commits it when the work stands and rolls it back
@@ -45,26 +58,49 @@ pub(crate) async fn git_job<T: Send + 'static>(
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     fence: sqlx::Transaction<'static, sqlx::Sqlite>,
+    registration: Option<mindcore_spi::WorkerRegistration>,
     job: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<(Result<T, E>, Result<(), String>), spoke_operations::SpokeReject>
 where
     T: Send + 'static,
     E: Send + 'static,
 {
-    let fence = mindcore_sqlite::Fence::new(fence, services.clone());
-    mindcore_spi::off_caller_owned(services, move |cancelled: mindcore_spi::Cancelled| {
-        let mut fence = fence;
-        let answer = job();
-        let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
-        (answer, completion)
-    })
+    let job_services = services.clone();
+    let release_services = services.clone();
+    let job_registration = registration.clone();
+    mindcore_spi::off_caller_guarded(
+        services,
+        fence,
+        move |transaction| {
+            // The host refused the job: the pooled transaction is released on the host's executor,
+            // never on the thread that made the submission.
+            mindcore_sqlite::Fence::new(transaction, release_services).abandon_with(registration);
+        },
+        move |cancelled: mindcore_spi::Cancelled, transaction| {
+            let _job_registration = job_registration;
+            let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
+            // The accepted job owns the panic path too: it rolls back before the panic leaves this
+            // worker, so `Fence::drop` stays the rejected-submission path only.
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            match answer {
+                Ok(answer) => {
+                    let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
+                    (answer, completion)
+                }
+                Err(payload) => {
+                    let _ = fence.complete(false);
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        },
+    )
     .await
     .map_err(host_failure)
 }
 
 /// The refusal a host seam that could not answer its job raises: the seam's own typed
 /// settlement refusal when it has one, the existing internal failure otherwise.
-fn host_failure(error: mindcore_spi::SpiError) -> spoke_operations::SpokeReject {
+pub(crate) fn host_failure(error: mindcore_spi::SpiError) -> spoke_operations::SpokeReject {
     match error {
         mindcore_spi::SpiError::Settlement(reject) => reject,
         error => spoke_operations::SpokeReject {
@@ -125,6 +161,30 @@ pub(crate) mod host_fixture {
                     "the completion executor vanished",
                 ))),
             }
+        }
+
+        fn complete_erased(
+            &self,
+            task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            let (send, recv) = std::sync::mpsc::channel();
+            self.handle.spawn(async move {
+                let joined = tokio::spawn(task);
+                let _ = send.send(joined.await);
+            });
+            match recv.recv() {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(_)) => Err(BlockingJoin::new(Box::new("the completion task panicked"))),
+                Err(_) => Err(BlockingJoin::new(Box::new(
+                    "the completion executor vanished",
+                ))),
+            }
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            // The host's blocking pool carries the runtime context the pooled connection return
+            // needs; this call never waits for the cleanup.
+            self.handle.spawn_blocking(cleanup);
         }
     }
 

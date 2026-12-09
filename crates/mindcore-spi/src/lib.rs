@@ -13,6 +13,7 @@
 //! caller) to [`Reasoner`].
 
 pub mod adoption;
+pub mod drain;
 pub mod frame;
 pub mod frame_binding;
 pub mod host;
@@ -25,10 +26,11 @@ pub mod workflows;
 pub use adoption::{
     adopt_knowledge_entry, adopt_knowledge_entry_typed, AdoptionDestinationPort, AdoptionOutcome,
 };
+pub use drain::{MutatingWorkRegistry, WorkerRegistration};
 pub use frame::{FrameDeps, FrameRequest, MindFrame, RetrievalMod};
 pub use host::{
-    off_caller, off_caller_owned, Blocking, BlockingJoin, BlockingOutcome, Cancelled, Completion,
-    DeadlineTimer, HostServices, Timer,
+    off_caller, off_caller_guarded, off_caller_owned, Blocking, BlockingJoin, BlockingOutcome,
+    Cancelled, Completion, DeadlineTimer, HostServices, Timer,
 };
 pub use knowledge::{
     AdmittedReadBinding, AnchoredEntry, AttemptCredential, BatchCredential, BatchOutcome,
