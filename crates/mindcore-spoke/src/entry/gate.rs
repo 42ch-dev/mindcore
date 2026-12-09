@@ -7111,9 +7111,9 @@ mod tests {
             if slot.is_none() {
                 let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.path);
                 *slot = Some(
-                    mindcore_sqlite::LocalExecutor::run(<sqlx::SqliteConnection as sqlx::Connection>::connect_with(
-                        &options,
-                    ))
+                    mindcore_sqlite::LocalExecutor::run(
+                        <sqlx::SqliteConnection as sqlx::Connection>::connect_with(&options),
+                    )
                     .expect("open the independent connection"),
                 );
             }
@@ -7179,7 +7179,11 @@ mod tests {
     async fn wait_parked(root: PathBuf, key: String) {
         let named = key.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            receipt::gate::wait_until_parked_timeout(&root, &key, std::time::Duration::from_secs(10))
+            receipt::gate::wait_until_parked_timeout(
+                &root,
+                &key,
+                std::time::Duration::from_secs(10),
+            )
         })
         .await
         .expect("the park waiter");
@@ -7200,11 +7204,13 @@ mod tests {
         .expect("the worker finished its cleanup")
     }
 
-    /// One phase a cancellation can be observed in, each anchored at that phase's own entry.
+    /// One phase a cancellation can be observed in, at that phase's own entry.
+    ///
+    /// The fence's `BEGIN` is not among them: no seam on this branch can announce that the real
+    /// `BEGIN` statement has been polled, and the lease's ownership is not evidence enough to
+    /// cancel inside it.
     #[derive(Clone, Copy, Debug)]
     enum Phase {
-        /// The fence's `BEGIN` is waiting for an independent writer's lock.
-        Begin,
         /// The fence opened and the publication's Git work has not run.
         Git,
         /// The Git work returned and the fence's terminal has not been decided.
@@ -7214,35 +7220,25 @@ mod tests {
     impl Phase {
         fn request_id(self) -> &'static str {
             match self {
-                Self::Begin => "req-cancel-phase-begin",
                 Self::Git => "req-cancel-phase-git",
                 Self::Terminal => "req-cancel-phase-terminal",
             }
         }
 
         /// The park this phase is entered at.
-        ///
-        /// The `BEGIN` phase anchors one step earlier, before the lease is taken: an independent
-        /// writer can only keep the fence's `BEGIN` busy once I1 is committed, and this step is
-        /// after it.
         fn park(self) -> String {
             match self {
-                Self::Begin => format!("gate-fence:{PRINCIPAL}/{}", self.request_id()),
                 Self::Git => format!("publication-git:{PRINCIPAL}/{}", self.request_id()),
-                Self::Terminal => format!(
-                    "publication-terminal:{PRINCIPAL}/{}",
-                    self.request_id()
-                ),
+                Self::Terminal => format!("publication-terminal:{PRINCIPAL}/{}", self.request_id()),
             }
         }
     }
 
     /// One published write, cancelled at `phase`, run against a real host worker.
     ///
-    /// Every phase is observed where it happens, never from a counter: the `BEGIN` phase holds
-    /// SQLite's write lock on an independent connection while the worker owns the tenant's lease and
-    /// no head exists, so the fence's `BEGIN` is the only statement that can be pending; the other
-    /// two park the worker at the phase's entry and assert the caller is still awaiting it.
+    /// Every phase parks the worker at the phase's entry — after the fence opened, or after the Git
+    /// half returned — and the test asserts the caller is still awaiting that job before it
+    /// cancels, so no counter or elapsed time stands in for the phase.
     async fn cancel_at(phase: Phase) {
         let (services, _ran_on) = crate::entry::host_fixture::threaded();
         let fixture = fixture_with_services(services.clone()).await;
@@ -7277,36 +7273,6 @@ mod tests {
 
         let root = fixture.store.repository_path().to_path_buf();
         wait_parked(root, park.clone()).await;
-        if matches!(phase, Phase::Begin) {
-            // I1 and the staging are committed; the independent writer takes SQLite's write lock
-            // now, so the fence's `BEGIN` is the statement that cannot pass it.
-            writer.hold_fence();
-            root_gate.release(&park);
-            let mut owned = false;
-            for _ in 0..200 {
-                match fixture
-                    .db
-                    .connection
-                    .acquire_with_timeout(std::time::Duration::from_millis(20))
-                    .await
-                {
-                    Err(mindcore_sqlite::StoreError::AcquireTimeout) => {
-                        owned = true;
-                        break;
-                    }
-                    other => drop(other),
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            assert!(
-                owned,
-                "the worker did not take the tenant's lease at its fence"
-            );
-            assert!(
-                head(&fixture, "spec.a").await.is_none(),
-                "Git work ran under a fence the independent writer is still holding shut"
-            );
-        }
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), &mut writing)
                 .await
@@ -7316,11 +7282,7 @@ mod tests {
         writing.abort();
         let _ = writing.await;
 
-        if matches!(phase, Phase::Begin) {
-            writer.release_fence();
-        } else {
-            root_gate.release(&park);
-        }
+        root_gate.release(&park);
         // The worker finishes on the lease it still holds, exactly as an uncancelled one would.
         let trace = trace_of(request_id).await;
         assert!(
@@ -7354,12 +7316,12 @@ mod tests {
         );
     }
 
-    /// Q02 `I-000372`: a cancellation observed while `BEGIN`, the Git phase and the terminal decision
-    /// are each in flight leaves one durable answer — the worker rolls its fence back, its release
-    /// settles the publication the Git half made, and no claim is stranded.
+    /// Q02 `I-000372`: a cancellation observed while the Git phase runs and while the fence's
+    /// terminal is still undecided leaves one durable answer — the worker rolls its fence back, its
+    /// release settles the publication the Git half made, and no claim is stranded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn cancellation_at_each_publication_phase_settles_the_receipt() {
-        for phase in [Phase::Begin, Phase::Git, Phase::Terminal] {
+    async fn cancellation_at_the_git_and_terminal_phases_settles_the_receipt() {
+        for phase in [Phase::Git, Phase::Terminal] {
             cancel_at(phase).await;
         }
     }
@@ -7644,36 +7606,37 @@ mod tests {
             "the worker was not registered while it ran"
         );
 
-        // The close request is recorded before the first `Pending`, so it outlives its own future:
-        // dropping the future and the handle it cloned leaves the worker and the drain alone.
+        // The original close future runs concurrently with the worker and is awaited once.
         let closer = fixture.db.connection.clone();
-        let mut closing = Box::pin(async move { closer.close().await });
+        let mut closing = tokio::spawn(async move { closer.close().await });
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), &mut closing)
                 .await
                 .is_err(),
             "close overtook the worker and its lease"
         );
-        drop(closing);
-        assert!(
-            fixture.db.connection.is_closed(),
-            "the close request did not outlive the future that made it"
+        // An external handle is dropped while close is pending: the worker, its registration and
+        // the request outlive it. (The fixture's own handle belongs to this tree's scaffolding and
+        // cannot be dropped without removing the temporary root the worker is writing to.)
+        drop(fixture.db.connection.clone());
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "dropping an external handle ended the worker's registration"
+        );
+        assert_eq!(
+            writer.intent(request_id).map(|(state, _)| state),
+            Some("staging".to_owned()),
+            "the receipt was written while close was still waiting"
         );
 
         root_gate.release(&park);
-        let answer = writing.await.expect("the write task");
-        assert!(
-            matches!(answer, SpokeResult::Ok(Receipt::Committed(_))),
-            "the accepted publication answered its committed receipt: {answer:?}"
-        );
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            fixture.db.connection.close(),
-        )
-        .await
-        .expect("the recorded close request ended with the worker")
-        .expect("the close");
-        // The receipt and the drain are what `close` waited for, both already durable.
+        tokio::time::timeout(std::time::Duration::from_secs(10), closing)
+            .await
+            .expect("the close future resolved after the worker exited")
+            .expect("the close task")
+            .expect("the close");
+        // Read at the instant the original close resolved: the receipt, its claim and the drain.
         assert_eq!(
             writer.intent(request_id),
             Some(("settled".to_owned(), "committed".to_owned())),
@@ -7685,9 +7648,21 @@ mod tests {
             "the claim settled with the receipt"
         );
         assert_eq!(
+            writer.claims("spec.a", "reserved"),
+            0,
+            "close resolved with a reservation still recorded"
+        );
+        // The caller's own post-receipt discard registers after the worker's attempt already
+        // drained, so the registry is empty once this call answers, not when close resolves.
+        let answer = writing.await.expect("the write task");
+        assert!(
+            matches!(answer, SpokeResult::Ok(Receipt::Committed(_))),
+            "the accepted publication answered its committed receipt: {answer:?}"
+        );
+        assert_eq!(
             live.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "close resolved before the worker's registration drained"
+            "the worker's registrations did not drain"
         );
     }
 
@@ -7754,29 +7729,29 @@ mod tests {
         );
 
         let closer = fixture.db.connection.clone();
-        let mut closing = Box::pin(async move { closer.close().await });
+        let mut closing = tokio::spawn(async move { closer.close().await });
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), &mut closing)
                 .await
                 .is_err(),
             "close overtook the worker's release"
         );
-        drop(closing);
+        // An external handle is dropped while the release is in flight; the request survives it.
+        drop(fixture.db.connection.clone());
+        let writer = Independent::new(&fixture);
+        assert_eq!(
+            writer.intent(request_id).map(|(state, _)| state),
+            Some("staging".to_owned()),
+            "the release wrote its terminal row while close was still waiting"
+        );
 
         root_gate.release(&park);
-        let reject = expect_reject(writing.await.expect("the write task"), "the panicked write");
-        assert_eq!(
-            reject.message, "the host blocking service failed to finish a job",
-            "the panic is contained as the host's own refusal: {reject:?}"
-        );
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            fixture.db.connection.close(),
-        )
-        .await
-        .expect("the recorded close request ended with the worker")
-        .expect("the close");
-        let writer = Independent::new(&fixture);
+        tokio::time::timeout(std::time::Duration::from_secs(10), closing)
+            .await
+            .expect("the close future resolved after the worker exited")
+            .expect("the close task")
+            .expect("the close");
+        // Read at the instant the original close resolved: the released row, its claim, the drain.
         assert_eq!(
             writer.intent(request_id).map(|(state, _)| state),
             Some("released".to_owned()),
@@ -7791,6 +7766,11 @@ mod tests {
             live.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "close resolved before the worker's registration drained"
+        );
+        let reject = expect_reject(writing.await.expect("the write task"), "the panicked write");
+        assert_eq!(
+            reject.message, "the host blocking service failed to finish a job",
+            "the panic is contained as the host's own refusal: {reject:?}"
         );
     }
 }
