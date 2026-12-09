@@ -141,7 +141,8 @@ pub trait Completion: Send + Sync {
     /// This is the path of a submission the host never accepted: the guard a job would have owned
     /// must still be released, but the thread that submitted it may be the executor's own runtime
     /// thread, so the cleanup is moved there instead of run here. A host that has no executor runs
-    /// it where it stands; that is the runtime-free composition, which never holds a pooled fence.
+    /// it where it stands, so a cleanup must never wait on the database: a fence's release only
+    /// hands its transaction over.
     fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>);
 }
 
@@ -192,7 +193,7 @@ pub struct HostServices {
     timer: Arc<dyn Timer>,
     blocking: Arc<dyn Blocking>,
     completion: Arc<dyn Completion>,
-    /// Whether `completion` is the inline driver below. Derived from how the value was composed,
+    /// Whether `completion` is the inline driver above. Derived from how the value was composed,
     /// never from the seam's behavior: only [`HostServices::with_completion`] installs an executor.
     inline_completion: bool,
 }

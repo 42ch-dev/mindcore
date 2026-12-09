@@ -690,8 +690,8 @@ fn an_accepted_job_never_abandons_its_guard() {
     );
 }
 
-/// The capability a release routes on: the inline driver has no executor of its own, and only an
-/// explicitly installed completion changes that.
+/// Q01-AC33: the capability a release routes on — the inline driver has no executor of its own,
+/// and only an explicitly installed completion changes that.
 #[test]
 fn the_completion_capability_names_the_inline_driver() {
     struct Unused;

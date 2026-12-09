@@ -596,13 +596,16 @@ impl Mind {
     }
 
     /// The workflow binding these facade calls compose: the handle's pool and carrier collection,
-    /// plus the host's publisher when one was set. No workflow state is cached on the handle.
+    /// plus the host's publisher and composition when one was set. No workflow state is cached on
+    /// the handle.
     fn workflow_binding(&self) -> MemoryWorkflowBinding {
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false).with_carrier_collection(
-            self.row.id.as_str(),
-            &self.row.knowledge.collection,
-            &self.row.carrier_entry_id,
-        );
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+            .with_carrier_collection(
+                self.row.id.as_str(),
+                &self.row.knowledge.collection,
+                &self.row.carrier_entry_id,
+            )
+            .with_host_services(self.services.clone());
         match &self.publisher {
             Some(publisher) => {
                 let publisher = Arc::clone(publisher);
@@ -2366,7 +2369,8 @@ impl Mind {
                 "not_retryable",
             );
         }
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false);
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+            .with_host_services(self.services.clone());
         let mut workflows = SpiMindWorkflows::new(binding);
         let authenticated = if let Some(frame) = &self.frame {
             workflows = workflows.with_frame_session(frame.clone());
@@ -2404,11 +2408,13 @@ impl Mind {
                 ))
             }
         };
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false).with_carrier_collection(
-            self.row.id.as_str(),
-            &self.row.knowledge.collection,
-            &self.row.carrier_entry_id,
-        );
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+            .with_carrier_collection(
+                self.row.id.as_str(),
+                &self.row.knowledge.collection,
+                &self.row.carrier_entry_id,
+            )
+            .with_host_services(self.services.clone());
         let workflows = SpiMindWorkflows::new(binding);
         let request = DeliberateRequest {
             space_id: self.row.id.as_str(),
