@@ -1632,7 +1632,12 @@ mod tests {
     #[tokio::test]
     async fn a_broken_fence_is_a_tenant_failure_not_a_skip() {
         let world = world(&["acme"]).await;
-        world.tenants["acme"].db.connection.close().await;
+        world.tenants["acme"]
+            .db
+            .connection
+            .close()
+            .await
+            .expect("the test tenant closes");
         let report = sweeper(&world, 64)
             .run_pass(&|| false)
             .await
