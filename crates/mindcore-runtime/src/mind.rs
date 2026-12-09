@@ -1995,8 +1995,10 @@ impl Mind {
                 },
                 move |cancelled: mindcore_spi::Cancelled, transaction| {
                     let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
-                    // The accepted job owns the panic path: it rolls back here, on the worker,
-                    // before the panic leaves, so `Fence::drop` is only the rejected path.
+                    // The accepted job owns the staging transaction and its panic path: it rolls
+                    // back here, on the worker, before the panic leaves, so `Fence::drop` stays the
+                    // rejected-submission path only. A retained receipt was already durable, so its
+                    // staging is released exactly as the old drop did.
                     let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         publisher(&publish_targets)
                     }));
@@ -2007,10 +2009,6 @@ impl Mind {
                             std::panic::resume_unwind(payload);
                         }
                     };
-                    // The worker owns the staging transaction: it commits on a fresh publication
-                    // that stands and was not cancelled, and rolls back on every other path before
-                    // the connection is let go. A retained receipt was already durable, so its
-                    // staging is released exactly as the old drop did.
                     let completion =
                         fence.complete(fresh && result.is_ok() && !cancelled.is_cancelled());
                     (result, completion)
@@ -2020,8 +2018,13 @@ impl Mind {
         };
         let (published, completion) = match publish {
             Ok(pair) => pair,
-            // The job did not finish, so the transaction it owned is gone with it: the same answer
-            // a failed blocking task had, now carrying the host seam's typed refusal.
+            // The host never answered the publication. A submission it refused before running the
+            // job left the fence to `Fence::drop`, which handed its rollback to the host's executor;
+            // an accepted job that panicked rolled the transaction back on the worker before the
+            // seam answered. A fresh stage has nothing durable to protect, so the host seam's own
+            // refusal travels unchanged — code, fixed message and `blocking_join_failed`/retryable
+            // details included. A retained receipt was durable before this call, so the caller
+            // resolves that outcome instead; it keeps the same exact details as the cause.
             Err(error) => {
                 return recovery_fault(format!("the publication task failed to join: {error}"));
             }

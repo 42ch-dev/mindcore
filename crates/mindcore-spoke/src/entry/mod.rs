@@ -60,12 +60,13 @@ pub(crate) struct SettlementGuard {
 }
 
 impl SettlementGuard {
-    /// Hand the whole bundle to the host's executor: roll the transaction back, then release the
-    /// ownership — never the other way round, and never on the submitting thread.
+    /// Hand the whole bundle to the host's executor: the fence's rollback is queued on the
+    /// connection's own runtime, then the ownership is released — never the other way round, and
+    /// never on a thread that blocks on the database.
     fn abandon(self, services: &mindcore_spi::HostServices) {
         let SettlementGuard { fence, ownership } = self;
         services.completion().abandon(Box::new(move || {
-            let _ = futures_executor::block_on(fence.rollback());
+            drop(fence);
             drop(ownership);
         }));
     }
@@ -77,8 +78,12 @@ impl SettlementGuard {
 /// the job, which commits the fence when the work stands and rolls it back otherwise before letting
 /// the connection go. A submission the host never starts abandons the same bundle through
 /// `Completion::abandon`, so cancelling the waiting call cannot release the exclusion before the
-/// rollback or leave a mutating job unregistered. The answer carries the work's own result and the
-/// completion's, so the caller reports each in its own words.
+/// rollback or leave a mutating job unregistered.
+///
+/// The job is always submitted to the host's worker, never run inside the awaiting task: an
+/// awaiting caller's runtime must stay free to drive the connection return its rollback queues.
+/// The answer carries the work's own result and the completion's, so the caller reports each in
+/// its own words.
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     guard: SettlementGuard,
