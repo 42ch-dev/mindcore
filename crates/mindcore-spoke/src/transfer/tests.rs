@@ -11,7 +11,7 @@ use mindcore_base::ir::{
     RecordState, ReviewReceiptIr,
 };
 use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 use tempfile::TempDir;
 
 use crate::policy;
@@ -151,20 +151,20 @@ fn candidate(
 
 struct Fixture {
     _dir: TempDir,
-    pool: SqlitePool,
+    connection: mindcore_sqlite::ConnectionHandle,
     repository: SqliteMemoryRepository,
 }
 
 impl Fixture {
     async fn open() -> Self {
         let dir = TempDir::new().expect("temporary directory");
-        let pool = MindStore::open(&dir.path().join("memory.db"))
+        let connection = MindStore::open(&dir.path().join("memory.db"))
             .await
             .expect("open store")
-            .pool();
+            .connection();
         let fixture = Self {
             _dir: dir,
-            pool,
+            connection,
             repository: SqliteMemoryRepository,
         };
         fixture.seed().await;
@@ -172,7 +172,8 @@ impl Fixture {
     }
 
     async fn seed(&self) {
-        let mut tx = self.pool.begin().await.expect("begin");
+        let mut lease = self.acquire().await;
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         let space = MemorySpaceRow {
             space_id: SpaceId::new(SPACE),
             display_name: Some("space".to_string()),
@@ -285,10 +286,15 @@ impl Fixture {
             .await
             .expect("seed receipt");
         tx.commit().await.expect("commit seed");
+        drop(lease);
     }
 
-    async fn begin(&self) -> sqlx::Transaction<'_, sqlx::Sqlite> {
-        self.pool.begin().await.expect("begin")
+    /// The tenant's one connection, leased for a fixture statement.
+    async fn acquire(&self) -> mindcore_sqlite::ConnectionLease {
+        self.connection
+            .acquire()
+            .await
+            .expect("the tenant's connection")
     }
 }
 
@@ -383,7 +389,8 @@ fn decode_bundle(bundle: &Value) -> spoke_schemas::MemoryExportBundle {
 #[tokio::test]
 async fn whole_space_bundle_round_trips_and_digests() {
     let fixture = Fixture::open().await;
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let artifact = ok(
         build(
             &fixture.repository,
@@ -394,6 +401,7 @@ async fn whole_space_bundle_round_trips_and_digests() {
         "build export",
     );
     tx.rollback().await.expect("rollback");
+    drop(lease);
 
     let bundle = decode_bundle(&artifact.bundle);
     assert_eq!(bundle.source.authority_generation.get(), 3);
@@ -455,7 +463,8 @@ async fn whole_space_bundle_round_trips_and_digests() {
 #[tokio::test]
 async fn restricted_subject_export_scopes_every_member() {
     let fixture = Fixture::open().await;
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let artifact = ok(
         build(
             &fixture.repository,
@@ -472,6 +481,7 @@ async fn restricted_subject_export_scopes_every_member() {
         "build export",
     );
     tx.rollback().await.expect("rollback");
+    drop(lease);
 
     let bundle = decode_bundle(&artifact.bundle);
     assert_eq!(bundle.subjects.len(), 1);
@@ -540,12 +550,14 @@ async fn reflection_with_an_unverifiable_basis_is_withheld() {
     let mut request = spec(Some("s_1"), PlacementSelection::SubjectAll);
     request.include_reflections = true;
 
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let artifact = ok(
         build(&fixture.repository, &mut tx, &request).await,
         "build export",
     );
     tx.rollback().await.expect("rollback");
+    drop(lease);
     let bundle = decode_bundle(&artifact.bundle);
     assert_eq!(bundle.reflections.len(), 1);
     assert!(
@@ -553,7 +565,8 @@ async fn reflection_with_an_unverifiable_basis_is_withheld() {
         "the pinned basis still verifies"
     );
 
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let mut moved = record("r_1", "s_1", None, true);
     moved.revision = serde_json::Number::from(2);
     fixture
@@ -566,6 +579,7 @@ async fn reflection_with_an_unverifiable_basis_is_withheld() {
         "build export",
     );
     tx.rollback().await.expect("rollback");
+    drop(lease);
     let bundle = decode_bundle(&artifact.bundle);
     assert!(bundle.reflections.is_empty());
 }
@@ -574,7 +588,8 @@ async fn reflection_with_an_unverifiable_basis_is_withheld() {
 async fn a_subject_with_an_unsettled_intent_contributes_nothing() {
     let fixture = Fixture::open().await;
     seed_reflection(&fixture, "ref_1").await;
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     fixture
         .repository
         .insert_journal_intent(
@@ -597,15 +612,18 @@ async fn a_subject_with_an_unsettled_intent_contributes_nothing() {
         .await
         .expect("seed an unsettled intent");
     tx.commit().await.expect("commit intent");
+    drop(lease);
 
     let mut request = spec(None, PlacementSelection::SubjectAll);
     request.include_reflections = true;
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let artifact = ok(
         build(&fixture.repository, &mut tx, &request).await,
         "build export",
     );
     tx.rollback().await.expect("rollback");
+    drop(lease);
 
     let bundle = decode_bundle(&artifact.bundle);
     let subject_ids: Vec<&str> = artifact.bundle["subjects"]
@@ -680,7 +698,8 @@ async fn seed_reflection(fixture: &Fixture, reflection_id: &str) {
         policy::reflection_state_digest(&live, &profiles, &PlacementSelection::SubjectAll, None),
         "state digest",
     );
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let row = MemoryReflectionRow {
         seq: 0,
         reflection_id: reflection_id.to_string(),
@@ -713,6 +732,7 @@ async fn seed_reflection(fixture: &Fixture, reflection_id: &str) {
         .await
         .expect("seed reflection");
     tx.commit().await.expect("commit reflection");
+    drop(lease);
 }
 
 /// A sealed bundle carrying the required members and the given arrays.
@@ -981,7 +1001,8 @@ fn rejected<T: std::fmt::Debug>(
 /// Create a whole-space export as `p_1` and return the committed receipt body.
 async fn create_export(fixture: &Fixture, key: &str) -> Value {
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let body = ready(
         adapter
             .create_export(
@@ -992,12 +1013,14 @@ async fn create_export(fixture: &Fixture, key: &str) -> Value {
             .await,
     );
     tx.commit().await.expect("commit create");
+    drop(lease);
     body
 }
 
 async fn read_page(fixture: &Fixture, export_id: &str, ordinal: u64, as_principal: &str) -> Value {
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let result = adapter
         .get_export(
             &mut tx,
@@ -1006,6 +1029,7 @@ async fn read_page(fixture: &Fixture, export_id: &str, ordinal: u64, as_principa
         )
         .await;
     tx.rollback().await.expect("rollback read");
+    drop(lease);
     ready(result)
 }
 
@@ -1044,7 +1068,7 @@ async fn create_then_page_reassembles_the_same_bundle() {
     assert_eq!(replay["result"]["export_id"], json!(export_id));
     let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_exports WHERE space_id = ?")
         .bind(SPACE)
-        .fetch_one(&fixture.pool)
+        .fetch_one(&mut *fixture.acquire().await)
         .await
         .expect("count exports");
     assert_eq!(stored, 1);
@@ -1054,7 +1078,7 @@ async fn expire(fixture: &Fixture, export_id: &str) {
     sqlx::query("UPDATE memory_exports SET expires_at = ? WHERE export_id = ?")
         .bind("2000-01-01T00:00:00.000Z")
         .bind(export_id)
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("expire the export");
 }
@@ -1070,7 +1094,8 @@ async fn a_read_past_the_retention_window_answers_expired() {
     expire(&fixture, &export_id).await;
 
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let result = adapter
         .get_export(
             &mut tx,
@@ -1079,6 +1104,7 @@ async fn a_read_past_the_retention_window_answers_expired() {
         )
         .await;
     tx.rollback().await.expect("rollback read");
+    drop(lease);
     assert_eq!(
         rejected(&result).code,
         spoke_operations::SpokeRejectCode::ExportExpired
@@ -1134,11 +1160,12 @@ async fn the_next_transfer_write_reclaims_an_expired_export_payload() {
     sqlx::query("UPDATE memory_exports SET expires_at = ? WHERE export_id = ?")
         .bind("2999-01-01T00:00:00.000Z")
         .bind(&expired_id)
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("roll the clock back");
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let result = adapter
         .get_export(
             &mut tx,
@@ -1147,6 +1174,7 @@ async fn the_next_transfer_write_reclaims_an_expired_export_payload() {
         )
         .await;
     tx.rollback().await.expect("rollback read");
+    drop(lease);
     assert_eq!(
         rejected(&result).code,
         spoke_operations::SpokeRejectCode::ExportExpired
@@ -1164,7 +1192,8 @@ async fn a_scope_the_caller_cannot_read_answers_absence_rather_than_expiry() {
     expire(&fixture, &export_id).await;
 
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let result = adapter
         .get_export(
             &mut tx,
@@ -1173,6 +1202,7 @@ async fn a_scope_the_caller_cannot_read_answers_absence_rather_than_expiry() {
         )
         .await;
     tx.rollback().await.expect("rollback read");
+    drop(lease);
     assert_eq!(
         rejected(&result).code,
         spoke_operations::SpokeRejectCode::NotFound
@@ -1183,7 +1213,7 @@ async fn a_scope_the_caller_cannot_read_answers_absence_rather_than_expiry() {
 async fn elevate(fixture: &Fixture) {
     sqlx::query("UPDATE memory_grants SET capabilities_json = ? WHERE grant_id = 'g_1'")
         .bind(r#"["admin","records_read","transfer"]"#)
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("elevate the space-wide grant");
 }
@@ -1196,13 +1226,15 @@ async fn seed_big_record(fixture: &Fixture) {
     if let RecordState::Live { content, .. } = &mut row.state {
         content.text = "x".repeat(300_000);
     }
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     fixture
         .repository
         .insert_record(&mut tx, &row)
         .await
         .expect("seed oversized record");
     tx.commit().await.expect("commit oversized record");
+    drop(lease);
 }
 
 /// Stage one chunk as `p_1`, committing on success and rolling back a refusal so
@@ -1238,7 +1270,8 @@ async fn stage_as(
     header: Option<Value>,
 ) -> spoke_operations::SpokeResult<crate::MemoryStage> {
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let ordinal = chunk["chunk_ordinal"].as_u64().expect("ordinal");
     let mut request = if ordinal == 0 {
         json!({
@@ -1261,8 +1294,10 @@ async fn stage_as(
         .await;
     if matches!(result, spoke_operations::SpokeResult::Ok(_)) {
         tx.commit().await.expect("commit stage");
+        drop(lease);
     } else {
         tx.rollback().await.expect("rollback stage");
+        drop(lease);
     }
     result
 }
@@ -1291,7 +1326,7 @@ async fn staged_source(fixture: &Fixture, key: &str) -> Vec<Value> {
 async fn import_state(fixture: &Fixture, import_id: &str) -> (String, i64) {
     sqlx::query_as("SELECT state, next_ordinal FROM memory_imports WHERE import_id = ?")
         .bind(import_id)
-        .fetch_one(&fixture.pool)
+        .fetch_one(&mut *fixture.acquire().await)
         .await
         .expect("import row")
 }
@@ -1299,7 +1334,7 @@ async fn import_state(fixture: &Fixture, import_id: &str) -> (String, i64) {
 async fn staged_chunk_count(fixture: &Fixture, import_id: &str) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM memory_import_chunks WHERE import_id = ?")
         .bind(import_id)
-        .fetch_one(&fixture.pool)
+        .fetch_one(&mut *fixture.acquire().await)
         .await
         .expect("staged chunk count")
 }
@@ -1356,7 +1391,7 @@ async fn a_valid_single_chunk_sequence_reaches_staged() {
         "SELECT staged_payload_json, staged_report_json FROM memory_imports WHERE import_id = ?",
     )
     .bind(&import_id)
-    .fetch_one(&fixture.pool)
+    .fetch_one(&mut *fixture.acquire().await)
     .await
     .expect("import row");
     assert!(payload.is_some(), "the translated rows are durable");
@@ -1408,16 +1443,19 @@ async fn an_explicit_null_document_is_refused_at_export() {
     if let RecordState::Live { content, .. } = &mut row.state {
         content.structured = Some(Value::Null);
     }
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     fixture
         .repository
         .insert_record(&mut tx, &row)
         .await
         .expect("seed the null-structured record");
     tx.commit().await.expect("commit the seeded record");
+    drop(lease);
 
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let result = adapter
         .create_export(
             &mut tx,
@@ -1426,6 +1464,7 @@ async fn an_explicit_null_document_is_refused_at_export() {
         )
         .await;
     tx.rollback().await.expect("rollback a refused export");
+    drop(lease);
     let reject = rejected(&result);
     assert_eq!(reject.code, spoke_operations::SpokeRejectCode::InvalidInput);
     assert_eq!(
@@ -1448,13 +1487,15 @@ async fn a_nested_null_document_exports_and_reimports() {
     if let RecordState::Live { content, .. } = &mut row.state {
         content.structured = Some(structured.clone());
     }
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     fixture
         .repository
         .insert_record(&mut tx, &row)
         .await
         .expect("seed the nested-null record");
     tx.commit().await.expect("commit the seeded record");
+    drop(lease);
 
     let chunks = staged_source(&fixture, "nested-null-export").await;
     assert_eq!(chunks.len(), 1, "the fixture export is one chunk");
@@ -1496,7 +1537,8 @@ async fn a_bundle_carrying_an_explicit_null_is_refused_at_final_verification() {
     let fixture = Fixture::open().await;
     elevate(&fixture).await;
     target_space(&fixture).await;
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let artifact = ok(
         build(
             &fixture.repository,
@@ -1507,6 +1549,7 @@ async fn a_bundle_carrying_an_explicit_null_is_refused_at_final_verification() {
         "build export",
     );
     tx.rollback().await.expect("rollback build");
+    drop(lease);
 
     let mut bundle = artifact.bundle.clone();
     bundle["records"][0]["content"]["structured"] = Value::Null;
@@ -1778,7 +1821,7 @@ async fn an_expired_import_is_reclaimed_by_the_next_stage_of_its_source_export()
     sqlx::query("UPDATE memory_imports SET expires_at = ? WHERE import_id = ?")
         .bind("2000-01-01T00:00:00.000Z")
         .bind(&import_id)
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("expire the import");
 
@@ -1806,7 +1849,7 @@ async fn an_expired_import_is_reclaimed_by_the_next_stage_of_its_source_export()
          FROM memory_imports WHERE import_id = ?",
     )
     .bind(&import_id)
-    .fetch_one(&fixture.pool)
+    .fetch_one(&mut *fixture.acquire().await)
     .await
     .expect("reclaimed import row");
     assert_eq!(
@@ -1854,7 +1897,7 @@ async fn an_unrelated_reclaim_names_the_dead_import_and_frees_its_source_export(
     sqlx::query("UPDATE memory_imports SET expires_at = ? WHERE import_id = ?")
         .bind("2000-01-01T00:00:00.000Z")
         .bind(&import_id)
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("expire the import");
 
@@ -1865,7 +1908,7 @@ async fn an_unrelated_reclaim_names_the_dead_import_and_frees_its_source_export(
          FROM memory_imports WHERE import_id = ?",
     )
     .bind(&import_id)
-    .fetch_one(&fixture.pool)
+    .fetch_one(&mut *fixture.acquire().await)
     .await
     .expect("reclaimed import row");
     assert_eq!(
@@ -1930,7 +1973,7 @@ async fn a_reclaimed_import_stays_dead_after_the_clock_moves_back() {
     sqlx::query("UPDATE memory_imports SET expires_at = ? WHERE import_id = ?")
         .bind("2000-01-01T00:00:00.000Z")
         .bind(&import_id)
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("expire the import");
     create_export(&fixture, "clock-other").await;
@@ -1942,7 +1985,7 @@ async fn a_reclaimed_import_stays_dead_after_the_clock_moves_back() {
     sqlx::query("UPDATE memory_imports SET expires_at = ? WHERE import_id = ?")
         .bind("2999-01-01T00:00:00.000Z")
         .bind(&import_id)
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("move the expiry past the clock");
 
@@ -2002,7 +2045,7 @@ async fn an_activated_import_past_its_old_deadline_answers_its_state() {
     sqlx::query("UPDATE memory_imports SET expires_at = ? WHERE import_id = ?")
         .bind("2000-01-01T00:00:00.000Z")
         .bind(&import_id)
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("backdate the activated import");
 
@@ -2065,7 +2108,8 @@ async fn an_unreadable_local_source_stages_exactly_like_a_foreign_export() {
     elevate(&fixture).await;
     target_space(&fixture).await;
     {
-        let mut tx = fixture.begin().await;
+        let mut lease = fixture.acquire().await;
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         let mut row = grant("g_target_p2", None, "p_2", &[], false, false);
         row.space_id = SpaceId::new(TARGET);
         row.capabilities = vec![
@@ -2079,18 +2123,21 @@ async fn an_unreadable_local_source_stages_exactly_like_a_foreign_export() {
             .await
             .expect("seed p_2 target grant");
         tx.commit().await.expect("commit p_2 target grant");
+        drop(lease);
     }
     let local = staged_source(&fixture, "stage-key-read").await;
     assert_eq!(local.len(), 1, "the fixture export is one chunk");
 
     let mut foreign_spec = spec(None, PlacementSelection::SubjectAll);
     foreign_spec.export_id = "exp_never_held".to_string();
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let foreign = ok(
         build(&fixture.repository, &mut tx, &foreign_spec).await,
         "build foreign export",
     );
     tx.rollback().await.expect("rollback build");
+    drop(lease);
     assert_eq!(foreign.chunks.len(), 1);
 
     let unreadable =
@@ -2138,7 +2185,8 @@ fn sealed_partition(bundle: &Value) -> Vec<Value> {
 #[tokio::test]
 async fn sequence_verification_rejects_versions_references_and_adoptions() {
     let fixture = Fixture::open().await;
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let artifact = ok(
         build(
             &fixture.repository,
@@ -2149,6 +2197,7 @@ async fn sequence_verification_rejects_versions_references_and_adoptions() {
         "build export",
     );
     tx.rollback().await.expect("rollback build");
+    drop(lease);
 
     let verify = |bundle: &Value, adopted: Value| {
         let chunks = sealed_partition(bundle);
@@ -2203,7 +2252,8 @@ async fn sequence_verification_rejects_versions_references_and_adoptions() {
 #[tokio::test]
 async fn duplicate_subject_record_or_candidate_ids_fail_final_verification() {
     let fixture = Fixture::open().await;
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let artifact = ok(
         build(
             &fixture.repository,
@@ -2214,6 +2264,7 @@ async fn duplicate_subject_record_or_candidate_ids_fail_final_verification() {
         "build export",
     );
     tx.rollback().await.expect("rollback build");
+    drop(lease);
 
     for (array, noun) in [
         ("subjects", "subject"),
@@ -2252,7 +2303,8 @@ async fn duplicate_subject_record_or_candidate_ids_fail_final_verification() {
 #[tokio::test]
 async fn a_grant_summary_principal_ref_is_screened_for_credentials_not_for_our_grammar() {
     let fixture = Fixture::open().await;
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let artifact = ok(
         build(
             &fixture.repository,
@@ -2263,6 +2315,7 @@ async fn a_grant_summary_principal_ref_is_screened_for_credentials_not_for_our_g
         "build export",
     );
     tx.rollback().await.expect("rollback build");
+    drop(lease);
 
     let mut bundle = artifact.bundle.clone();
     let grant = bundle["grants"]
@@ -2314,7 +2367,8 @@ async fn a_grant_summary_principal_ref_is_screened_for_credentials_not_for_our_g
 #[tokio::test]
 async fn the_credential_screen_keeps_plain_prefixed_labels() {
     let fixture = Fixture::open().await;
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let artifact = ok(
         build(
             &fixture.repository,
@@ -2325,6 +2379,7 @@ async fn the_credential_screen_keeps_plain_prefixed_labels() {
         "build export",
     );
     tx.rollback().await.expect("rollback build");
+    drop(lease);
 
     let screen = |label: &str| {
         let mut bundle = artifact.bundle.clone();
@@ -2391,7 +2446,8 @@ async fn the_credential_screen_keeps_plain_prefixed_labels() {
 #[tokio::test]
 async fn a_header_that_omits_empty_extensions_still_reassembles() {
     let fixture = Fixture::open().await;
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let artifact = ok(
         build(
             &fixture.repository,
@@ -2402,6 +2458,7 @@ async fn a_header_that_omits_empty_extensions_still_reassembles() {
         "build export",
     );
     tx.rollback().await.expect("rollback build");
+    drop(lease);
 
     let mut chunks = sealed_partition(&artifact.bundle);
     chunks[0]["header"]
@@ -2427,7 +2484,8 @@ const TARGET: &str = "spc_target";
 
 /// A second, empty space where `p_1` holds `transfer` and `admin`.
 async fn target_space(fixture: &Fixture) {
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let space = MemorySpaceRow {
         space_id: SpaceId::new(TARGET),
         display_name: Some("target".to_string()),
@@ -2456,6 +2514,7 @@ async fn target_space(fixture: &Fixture) {
         .await
         .expect("seed target grant");
     tx.commit().await.expect("commit target space");
+    drop(lease);
 }
 
 async fn count(fixture: &Fixture, sql: &'static str, binds: &[&str]) -> i64 {
@@ -2463,7 +2522,10 @@ async fn count(fixture: &Fixture, sql: &'static str, binds: &[&str]) -> i64 {
     for bind in binds {
         query = query.bind(*bind);
     }
-    query.fetch_one(&fixture.pool).await.expect("count")
+    query
+        .fetch_one(&mut *fixture.acquire().await)
+        .await
+        .expect("count")
 }
 
 async fn activate(
@@ -2490,7 +2552,8 @@ async fn run_import(
     activation: bool,
 ) -> spoke_operations::SpokeResult<crate::MemoryStage> {
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let request = json!({ "space_id": space, "import_id": import_id, "idempotency_key": key });
     let result = if activation {
         adapter
@@ -2503,8 +2566,10 @@ async fn run_import(
     };
     if matches!(result, spoke_operations::SpokeResult::Ok(_)) {
         tx.commit().await.expect("commit import mutation");
+        drop(lease);
     } else {
         tx.rollback().await.expect("rollback import mutation");
+        drop(lease);
     }
     result
 }
@@ -2535,7 +2600,7 @@ async fn activation_reads_a_staged_payload_frozen_before_the_strict_gate() {
     let payload: String =
         sqlx::query_scalar("SELECT staged_payload_json FROM memory_imports WHERE import_id = ?")
             .bind(&import_id)
-            .fetch_one(&fixture.pool)
+            .fetch_one(&mut *fixture.acquire().await)
             .await
             .expect("staged payload");
     let legacy = space_the_timestamps(&payload);
@@ -2546,7 +2611,7 @@ async fn activation_reads_a_staged_payload_frozen_before_the_strict_gate() {
     sqlx::query("UPDATE memory_imports SET staged_payload_json = ? WHERE import_id = ?")
         .bind(&legacy)
         .bind(&import_id)
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("rewrite the frozen payload");
 
@@ -2578,7 +2643,8 @@ async fn activation_applies_the_staged_bundle_exactly_once() {
 
     {
         let adapter = crate::MemoryAdapter::new(false);
-        let mut tx = fixture.begin().await;
+        let mut lease = fixture.acquire().await;
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         ready(
             adapter
                 .activate_import(
@@ -2589,6 +2655,7 @@ async fn activation_applies_the_staged_bundle_exactly_once() {
                 .await,
         );
         tx.rollback().await.expect("rollback activation");
+        drop(lease);
     }
     assert_eq!(
         count(
@@ -2662,7 +2729,7 @@ async fn activation_applies_the_staged_bundle_exactly_once() {
         "SELECT authority_generation, revision FROM memory_spaces WHERE space_id = ?",
     )
     .bind(TARGET)
-    .fetch_one(&fixture.pool)
+    .fetch_one(&mut *fixture.acquire().await)
     .await
     .expect("space row");
     assert_eq!((generation, revision), (2, 2));
@@ -2672,7 +2739,7 @@ async fn activation_applies_the_staged_bundle_exactly_once() {
          FROM memory_imports WHERE import_id = ?",
     )
     .bind(&import_id)
-    .fetch_one(&fixture.pool)
+    .fetch_one(&mut *fixture.acquire().await)
     .await
     .expect("import row");
     assert_eq!(row.0, "activated");
@@ -2758,7 +2825,7 @@ async fn discard_deletes_staging_and_refuses_an_activated_import() {
     let payload: Option<String> =
         sqlx::query_scalar("SELECT staged_payload_json FROM memory_imports WHERE import_id = ?")
             .bind(&import_id)
-            .fetch_one(&fixture.pool)
+            .fetch_one(&mut *fixture.acquire().await)
             .await
             .expect("discarded import row");
     assert!(
@@ -2852,13 +2919,15 @@ async fn seed_translated_record(fixture: &Fixture) {
         content.text = "translated anchor".to_string();
         content.cognition = Some(vec![translated_belief()]);
     }
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     fixture
         .repository
         .insert_record(&mut tx, &row)
         .await
         .expect("seed cognition record");
     tx.commit().await.expect("commit cognition record");
+    drop(lease);
 }
 
 #[tokio::test]
@@ -2891,7 +2960,7 @@ async fn ordinal_zero_translations_and_id_maps_reach_transferred_content() {
         "SELECT reference_translations_json FROM memory_imports WHERE import_id = ?",
     )
     .bind(&import_id)
-    .fetch_one(&fixture.pool)
+    .fetch_one(&mut *fixture.acquire().await)
     .await
     .expect("stored translations");
     assert_eq!(
@@ -2917,7 +2986,7 @@ async fn ordinal_zero_translations_and_id_maps_reach_transferred_content() {
     let records: Vec<String> =
         sqlx::query_scalar("SELECT record_id FROM memory_records WHERE space_id = ?")
             .bind(TARGET)
-            .fetch_all(&fixture.pool)
+            .fetch_all(&mut *fixture.acquire().await)
             .await
             .expect("target record ids");
     let evidence: String = sqlx::query_scalar(
@@ -2926,7 +2995,7 @@ async fn ordinal_zero_translations_and_id_maps_reach_transferred_content() {
          AND json_extract(content_json, '$.cognition') IS NOT NULL",
     )
     .bind(TARGET)
-    .fetch_one(&fixture.pool)
+    .fetch_one(&mut *fixture.acquire().await)
     .await
     .expect("translated evidence reference");
     assert!(
@@ -2962,7 +3031,7 @@ async fn activation_creates_only_the_listed_grants_the_caller_covers() {
          revision FROM memory_grants WHERE space_id = ? AND principal_id = 'p_2'",
     )
     .bind(TARGET)
-    .fetch_one(&fixture.pool)
+    .fetch_one(&mut *fixture.acquire().await)
     .await
     .expect("adopted grant");
     assert!(
@@ -3000,7 +3069,7 @@ async fn adoption_refuses_a_cover_that_would_outlive_the_caller_grant() {
     target_space(&fixture).await;
     sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE grant_id = 'g_target'")
         .bind("2030-01-01T00:00:00.000Z")
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("expire the target grant");
 
@@ -3040,7 +3109,7 @@ async fn adoption_refuses_capabilities_that_only_separate_grants_cover() {
     target_space(&fixture).await;
     sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE grant_id = 'g_target'")
         .bind("2030-01-01T00:00:00.000Z")
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("expire the target admin cover");
     for (grant_id, capability) in [
@@ -3050,13 +3119,15 @@ async fn adoption_refuses_capabilities_that_only_separate_grants_cover() {
         let mut row = grant(grant_id, None, "p_1", &[], false, false);
         row.space_id = SpaceId::new(TARGET);
         row.capabilities = vec![capability.to_string()];
-        let mut tx = fixture.begin().await;
+        let mut lease = fixture.acquire().await;
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         fixture
             .repository
             .insert_grant(&mut tx, &row)
             .await
             .expect("seed a split grant");
         tx.commit().await.expect("commit the split grant");
+        drop(lease);
     }
 
     let chunks = staged_source(&fixture, "split-cover-export").await;
@@ -3112,7 +3183,7 @@ async fn activation_refuses_adoption_when_the_callers_cover_now_expires() {
 
     sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE grant_id = 'g_target'")
         .bind("2030-01-01T00:00:00.000Z")
-        .execute(&fixture.pool)
+        .execute(&mut *fixture.acquire().await)
         .await
         .expect("expire the target cover");
 
@@ -3157,13 +3228,15 @@ async fn activation_rechecks_a_subject_the_target_gained_after_staging() {
 
     let mut row = subject("s_1", "active", &[]);
     row.space_id = SpaceId::new(TARGET);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     fixture
         .repository
         .insert_subject(&mut tx, &row)
         .await
         .expect("ensure the subject");
     tx.commit().await.expect("commit subject");
+    drop(lease);
 
     let result = activate(&fixture, &import_id, "recheck-activate-1").await;
     let reject = rejected(&result);
@@ -3195,7 +3268,8 @@ async fn activating_a_tombstone_inclusive_import_keeps_the_scrubbed_envelope() {
     elevate(&fixture).await;
     target_space(&fixture).await;
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let created = ready(
         adapter
             .create_export(
@@ -3210,6 +3284,7 @@ async fn activating_a_tombstone_inclusive_import_keeps_the_scrubbed_envelope() {
             .await,
     );
     tx.commit().await.expect("commit export");
+    drop(lease);
     let export_id = created["result"]["export_id"]
         .as_str()
         .expect("export id")
@@ -3287,7 +3362,8 @@ async fn a_second_import_keeps_the_original_import_provenance() {
     );
 
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let created = ready(
         adapter
             .create_export(
@@ -3298,6 +3374,7 @@ async fn a_second_import_keeps_the_original_import_provenance() {
             .await,
     );
     tx.commit().await.expect("commit second export");
+    drop(lease);
     let export_id = created["result"]["export_id"]
         .as_str()
         .expect("export id")
@@ -3307,7 +3384,8 @@ async fn a_second_import_keeps_the_original_import_provenance() {
         .expect("chunk count");
     let mut chunks = Vec::new();
     for ordinal in 0..chunk_count {
-        let mut tx = fixture.begin().await;
+        let mut lease = fixture.acquire().await;
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         let page = ready(
             adapter
                 .get_export(
@@ -3318,6 +3396,7 @@ async fn a_second_import_keeps_the_original_import_provenance() {
                 .await,
         );
         tx.rollback().await.expect("rollback page read");
+        drop(lease);
         chunks.push(page["chunk"].clone());
     }
     let mut staged = None;
@@ -3366,7 +3445,7 @@ async fn a_second_import_keeps_the_original_import_provenance() {
     let report: String =
         sqlx::query_scalar("SELECT staged_report_json FROM memory_imports WHERE import_id = ?")
             .bind(&second)
-            .fetch_one(&fixture.pool)
+            .fetch_one(&mut *fixture.acquire().await)
             .await
             .expect("second import report");
     let report: Value = serde_json::from_str(&report).expect("report json");
@@ -3468,7 +3547,8 @@ async fn an_imported_reflection_arrives_stale_with_its_basis() {
     seed_reflection(&fixture, "rfl_1").await;
 
     let adapter = crate::MemoryAdapter::new(false);
-    let mut tx = fixture.begin().await;
+    let mut lease = fixture.acquire().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     let created = ready(
         adapter
             .create_export(
@@ -3483,6 +3563,7 @@ async fn an_imported_reflection_arrives_stale_with_its_basis() {
             .await,
     );
     tx.commit().await.expect("commit export");
+    drop(lease);
     let export_id = created["result"]["export_id"]
         .as_str()
         .expect("export id")
@@ -3511,7 +3592,7 @@ async fn an_imported_reflection_arrives_stale_with_its_basis() {
          FROM memory_reflections WHERE space_id = ? AND subject_id = 's_1'",
     )
     .bind(TARGET)
-    .fetch_one(&fixture.pool)
+    .fetch_one(&mut *fixture.acquire().await)
     .await
     .expect("imported reflection");
     assert!(

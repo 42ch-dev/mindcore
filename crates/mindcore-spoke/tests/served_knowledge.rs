@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use mindcore_sqlite::ConnectionHandle;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
@@ -46,7 +47,7 @@ const SESSION: &str = "1733020800000000000-1";
 /// default grant are exactly what a served face would find.
 struct Harness {
     _dir: TempDir,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     port: MindKnowledgePort,
     routed: Arc<RoutedKnowledgeStore>,
 }
@@ -67,7 +68,12 @@ impl Harness {
             SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
         };
         let store = MindStore::open(&database).await.expect("open store");
-        let mut tx = store.pool().begin().await.expect("begin");
+        let mut lease = store
+            .connection()
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         let created = mindcore_sqlite::minds::create(
             &mut tx,
             &CreateMind {
@@ -82,13 +88,14 @@ impl Harness {
             SpokeResult::Reject(reject) => panic!("seed the mind: {reject:?}"),
         }
         tx.commit().await.expect("commit mind");
+        drop(lease);
 
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&tenants)));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let port = MindKnowledgePort::new(tenants, repos, routed.clone(), routed.clone());
         Self {
             _dir: dir,
-            pool: store.pool(),
+            connection: store.connection(),
             port,
             routed,
         }
@@ -111,7 +118,13 @@ impl Harness {
         .bind(principal)
         .bind(serde_json::to_string(capabilities).expect("capabilities"))
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed grant");
     }
@@ -123,7 +136,13 @@ impl Harness {
         )
         .bind(collection_of(MIND))
         .bind(entry_id)
-        .fetch_one(&self.pool)
+        .fetch_one(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("count entries");
         let records: i64 = sqlx::query_scalar(
@@ -131,7 +150,13 @@ impl Harness {
         )
         .bind(collection_of(MIND))
         .bind(entry_id)
-        .fetch_one(&self.pool)
+        .fetch_one(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("count records");
         let revisions: i64 = sqlx::query_scalar(
@@ -139,7 +164,13 @@ impl Harness {
         )
         .bind(collection_of(MIND))
         .bind(entry_id)
-        .fetch_one(&self.pool)
+        .fetch_one(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("count revisions");
         (entries, records, revisions)

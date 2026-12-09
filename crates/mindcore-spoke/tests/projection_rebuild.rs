@@ -22,9 +22,9 @@ use mindcore_spoke::entry::rebuild;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::derived_views::{read_review_items, write_decision, Decision, DecisionStatus};
 use mindcore_sqlite::projection::{self, StoredProjection};
-use mindcore_sqlite::{TenantAuthorities, TenantDb};
+use mindcore_sqlite::{ConnectionHandle, TenantAuthorities, TenantDb};
 use spoke_operations::SpokeResult;
-use sqlx::{AssertSqlSafe, Connection, SqlitePool};
+use sqlx::{AssertSqlSafe, Connection};
 use tempfile::TempDir;
 
 const TENANT: &str = "acme";
@@ -102,34 +102,37 @@ async fn publish(store: &GitDocumentStore, document: &DocumentRef, first: u64, l
     }
 }
 
-async fn stored(pool: &SqlitePool, document: &DocumentRef) -> Option<StoredProjection> {
+async fn stored(connection: &ConnectionHandle, document: &DocumentRef) -> Option<StoredProjection> {
     expect_ok(
-        projection::read_document(pool, &document.collection, &document.entry_id).await,
+        projection::read_document(connection, &document.collection, &document.entry_id).await,
         "the projection read",
     )
 }
 
-async fn cursor(pool: &SqlitePool, document: &DocumentRef) -> Option<projection::Cursor> {
+async fn cursor(
+    connection: &ConnectionHandle,
+    document: &DocumentRef,
+) -> Option<projection::Cursor> {
     expect_ok(
-        projection::read_cursor(pool, &document.collection, &document.entry_id).await,
+        projection::read_cursor(connection, &document.collection, &document.entry_id).await,
         "the cursor read",
     )
 }
 
 /// One table's rows, each rendered as the storage class of every column and the exact bytes it
 /// holds, so "byte-identical" compares the values SQLite has and not a re-typed reading.
-async fn rows_of(pool: &SqlitePool, table: &str) -> Option<Vec<String>> {
+async fn rows_of(connection: &ConnectionHandle, table: &str) -> Option<Vec<String>> {
     let present: Option<String> =
         sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1")
             .bind(table)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("the table listing");
     present?;
     let columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
             .bind(table)
-            .fetch_all(pool)
+            .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("the table's columns");
     let encoded = columns
@@ -144,7 +147,7 @@ async fn rows_of(pool: &SqlitePool, table: &str) -> Option<Vec<String>> {
         .join(" || '|' || ");
     let mut rows: Vec<String> =
         sqlx::query_scalar(AssertSqlSafe(format!("SELECT {encoded} FROM \"{table}\"")))
-            .fetch_all(pool)
+            .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("the table's rows");
     rows.sort();
@@ -156,7 +159,7 @@ async fn rows_of(pool: &SqlitePool, table: &str) -> Option<Vec<String>> {
 /// `finding_review_decisions` belongs to the derived-views plan's migration (`0006`): the name is
 /// asked for and answered only when that migration has run (compass D17), so this proof is the
 /// same on a tenant that has `0005` alone.
-async fn authoritative(pool: &SqlitePool) -> BTreeMap<String, Vec<String>> {
+async fn authoritative(connection: &ConnectionHandle) -> BTreeMap<String, Vec<String>> {
     let mut snapshot = BTreeMap::new();
     for table in [
         "finding_review_decisions",
@@ -164,7 +167,7 @@ async fn authoritative(pool: &SqlitePool) -> BTreeMap<String, Vec<String>> {
         "memory_receipts",
         "knowledge_claims",
     ] {
-        if let Some(rows) = rows_of(pool, table).await {
+        if let Some(rows) = rows_of(connection, table).await {
             snapshot.insert(table.to_owned(), rows);
         }
     }
@@ -176,7 +179,7 @@ async fn authoritative(pool: &SqlitePool) -> BTreeMap<String, Vec<String>> {
 /// `finding_review_decisions` is the derived-views plan's authoritative table (`0006`), written
 /// here in the migration's own shape, so the proof is the same on every tenant: the decision
 /// survives a rebuild with its row in it rather than skipping the claim.
-async fn seed_authoritative(pool: &SqlitePool) {
+async fn seed_authoritative(connection: &ConnectionHandle) {
     sqlx::query(
         "INSERT INTO finding_review_decisions \
          (collection, owner_kind, owner_identity, document_collection, document_entry_id, \
@@ -184,7 +187,7 @@ async fn seed_authoritative(pool: &SqlitePool) {
          VALUES ('mind_wren', 'document', '[\"mind_wren\",\"spec.a\"]', 'mind_wren', 'spec.a', \
                  '', 'section_deleted', 1, 'accepted', 'peer.acme', 'now')",
     )
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("a review decision");
     for statement in [
@@ -196,7 +199,7 @@ async fn seed_authoritative(pool: &SqlitePool) {
          'pending', 'now')",
     ] {
         sqlx::query(statement)
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("an authoritative row");
     }
@@ -209,7 +212,7 @@ async fn seed_authoritative(pool: &SqlitePool) {
          'now', 'now')",
     )
     .bind(DIGEST)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("a write intent");
 }
@@ -217,9 +220,12 @@ async fn seed_authoritative(pool: &SqlitePool) {
 /// Log every write to the derived and authoritative tables while `run` is awaited, and refuse a
 /// log entry: an equality of before and after snapshots cannot tell a write of equal values from
 /// no write at all, which is the only evidence "writes nothing" accepts.
-async fn with_writes_refused<T>(pool: &SqlitePool, run: impl std::future::Future<Output = T>) -> T {
+async fn with_writes_refused<T>(
+    connection: &ConnectionHandle,
+    run: impl std::future::Future<Output = T>,
+) -> T {
     sqlx::query("CREATE TABLE write_log (what TEXT NOT NULL)")
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the write log");
     let watched = [
@@ -243,7 +249,7 @@ async fn with_writes_refused<T>(pool: &SqlitePool, run: impl std::future::Future
                 "CREATE TRIGGER {name} {event} \"{table}\" \
                  BEGIN INSERT INTO write_log (what) VALUES ('{table}'); END;"
             )))
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("a write watcher");
         }
@@ -252,7 +258,7 @@ async fn with_writes_refused<T>(pool: &SqlitePool, run: impl std::future::Future
     let answer = run.await;
 
     let writes: Vec<String> = sqlx::query_scalar("SELECT what FROM write_log ORDER BY rowid")
-        .fetch_all(pool)
+        .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the write log read");
     for table in &watched {
@@ -260,13 +266,13 @@ async fn with_writes_refused<T>(pool: &SqlitePool, run: impl std::future::Future
             sqlx::query(AssertSqlSafe(format!(
                 "DROP TRIGGER \"{table}_write_log_{suffix}\""
             )))
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("the write watcher removed");
         }
     }
     sqlx::query("DROP TABLE write_log")
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the write log removed");
     assert!(
@@ -281,12 +287,12 @@ async fn with_writes_refused<T>(pool: &SqlitePool, run: impl std::future::Future
 #[tokio::test]
 async fn a_head_that_moved_is_caught_up_by_the_next_access() {
     let tenant = tenant().await;
-    let pool = tenant.db.pool.clone();
+    let connection = tenant.db.connection.clone();
     let document = document(COLLECTION, "spec.a");
     publish(&tenant.store, &document, 1, 1).await;
     expect_ok(
         catch_up(
-            &pool,
+            &connection,
             tenant.store.as_ref(),
             tenant.store.services(),
             &document,
@@ -302,14 +308,16 @@ async fn a_head_that_moved_is_caught_up_by_the_next_access() {
         .expect("the head read")
         .expect("a head");
     assert_eq!(
-        cursor(&pool, &document).await.map(|cursor| cursor.version),
+        cursor(&connection, &document)
+            .await
+            .map(|cursor| cursor.version),
         Some(1),
         "the durable state: the head moved and the projection did not"
     );
 
     let outcome = expect_ok(
         catch_up(
-            &pool,
+            &connection,
             tenant.store.as_ref(),
             tenant.store.services(),
             &document,
@@ -324,10 +332,12 @@ async fn a_head_that_moved_is_caught_up_by_the_next_access() {
         },
         "the next access catches up exactly the lag"
     );
-    let caught_up = stored(&pool, &document).await.expect("projected");
+    let caught_up = stored(&connection, &document).await.expect("projected");
     assert_eq!(caught_up.document.version, head.version);
     assert_eq!(
-        cursor(&pool, &document).await.map(|cursor| cursor.version),
+        cursor(&connection, &document)
+            .await
+            .map(|cursor| cursor.version),
         Some(head.version),
         "the cursor names the head the access caught up to"
     );
@@ -335,12 +345,12 @@ async fn a_head_that_moved_is_caught_up_by_the_next_access() {
     // And the explicit path reproduces the same rows from the same chain. A rebuild that drops
     // the set and does not replay answers `None` here.
     let rebuilt = expect_ok(
-        rebuild::rebuild(&pool, tenant.store.as_ref()).await,
+        rebuild::rebuild(&connection, tenant.store.as_ref()).await,
         "the rebuild",
     );
     assert_eq!(rebuilt.dropped.len(), projection::DERIVED_SET.len());
     assert_eq!(
-        stored(&pool, &document).await,
+        stored(&connection, &document).await,
         Some(caught_up),
         "a rebuild replays every head, so it answers the rows the walk wrote"
     );
@@ -355,12 +365,12 @@ async fn a_head_that_moved_is_caught_up_by_the_next_access() {
 #[tokio::test]
 async fn a_rolled_back_projection_transaction_leaves_the_cursor_and_is_retried() {
     let tenant = tenant().await;
-    let pool = tenant.db.pool.clone();
+    let connection = tenant.db.connection.clone();
     let document = document(COLLECTION, "spec.a");
     publish(&tenant.store, &document, 1, 1).await;
     expect_ok(
         catch_up(
-            &pool,
+            &connection,
             tenant.store.as_ref(),
             tenant.store.services(),
             &document,
@@ -368,10 +378,10 @@ async fn a_rolled_back_projection_transaction_leaves_the_cursor_and_is_retried()
         .await,
         "project v1",
     );
-    let before = stored(&pool, &document).await.expect("projected");
+    let before = stored(&connection, &document).await.expect("projected");
 
     publish(&tenant.store, &document, 2, 2).await;
-    let mut conn = pool.acquire().await.expect("a connection");
+    let mut conn = connection.acquire().await.expect("a connection");
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.expect("a step");
     sqlx::query(
         "UPDATE projection_cursors SET projected_version = 2, \
@@ -395,19 +405,21 @@ async fn a_rolled_back_projection_transaction_leaves_the_cursor_and_is_retried()
     drop(conn);
 
     assert_eq!(
-        stored(&pool, &document).await,
+        stored(&connection, &document).await,
         Some(before),
         "the rollback left every derived row as the crashed step found it"
     );
     assert_eq!(
-        cursor(&pool, &document).await.map(|cursor| cursor.version),
+        cursor(&connection, &document)
+            .await
+            .map(|cursor| cursor.version),
         Some(1),
         "the cursor never moved"
     );
 
     let outcome = expect_ok(
         catch_up(
-            &pool,
+            &connection,
             tenant.store.as_ref(),
             tenant.store.services(),
             &document,
@@ -423,7 +435,9 @@ async fn a_rolled_back_projection_transaction_leaves_the_cursor_and_is_retried()
         "the next access retries the step the crash rolled back"
     );
     assert_eq!(
-        cursor(&pool, &document).await.map(|cursor| cursor.version),
+        cursor(&connection, &document)
+            .await
+            .map(|cursor| cursor.version),
         Some(2)
     );
 }
@@ -434,16 +448,16 @@ async fn a_rolled_back_projection_transaction_leaves_the_cursor_and_is_retried()
 #[tokio::test]
 async fn a_first_head_with_no_cursor_is_adopted_by_the_next_enumeration() {
     let tenant = tenant().await;
-    let pool = tenant.db.pool.clone();
+    let connection = tenant.db.connection.clone();
     let document = document(COLLECTION, "spec.a");
     publish(&tenant.store, &document, 1, 2).await;
     assert!(
-        cursor(&pool, &document).await.is_none(),
+        cursor(&connection, &document).await.is_none(),
         "the fixture published a head with no projection row"
     );
 
     let outcome = expect_ok(
-        catch_up_collection(&pool, tenant.store.as_ref(), COLLECTION).await,
+        catch_up_collection(&connection, tenant.store.as_ref(), COLLECTION).await,
         "the enumeration",
     );
     assert_eq!(outcome.enumerated, 1, "one head, one ref read");
@@ -458,7 +472,7 @@ async fn a_first_head_with_no_cursor_is_adopted_by_the_next_enumeration() {
         "a cursorless head is replayed from its root"
     );
     assert!(
-        cursor(&pool, &document)
+        cursor(&connection, &document)
             .await
             .is_some_and(|cursor| cursor.version == 2 && cursor.index_ready),
         "the adoption left a ready cursor at the head"
@@ -475,12 +489,12 @@ async fn a_first_head_with_no_cursor_is_adopted_by_the_next_enumeration() {
 #[tokio::test]
 async fn a_desync_refuses_and_an_explicit_rebuild_repairs_it() {
     let tenant = tenant().await;
-    let pool = tenant.db.pool.clone();
+    let connection = tenant.db.connection.clone();
     let document = document(COLLECTION, "spec.a");
     publish(&tenant.store, &document, 1, 1).await;
     expect_ok(
         catch_up(
-            &pool,
+            &connection,
             tenant.store.as_ref(),
             tenant.store.services(),
             &document,
@@ -488,7 +502,7 @@ async fn a_desync_refuses_and_an_explicit_rebuild_repairs_it() {
         .await,
         "project v1",
     );
-    seed_authoritative(&pool).await;
+    seed_authoritative(&connection).await;
 
     // Ref surgery: the cursor keeps the head's version and names a commit no chain carries.
     let foreign = "f".repeat(40);
@@ -498,20 +512,20 @@ async fn a_desync_refuses_and_an_explicit_rebuild_repairs_it() {
     .bind(&foreign)
     .bind(COLLECTION)
     .bind("spec.a")
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the cursor rewritten");
-    let derived_before = stored(&pool, &document).await.expect("projected");
-    let authoritative_before = authoritative(&pool).await;
+    let derived_before = stored(&connection, &document).await.expect("projected");
+    let authoritative_before = authoritative(&connection).await;
     assert!(
         authoritative_before.contains_key("write_intents"),
         "the authoritative snapshot is populated, so its equality below is evidence"
     );
 
-    let outcome = with_writes_refused(&pool, async {
+    let outcome = with_writes_refused(&connection, async {
         expect_ok(
             catch_up(
-                &pool,
+                &connection,
                 tenant.store.as_ref(),
                 tenant.store.services(),
                 &document,
@@ -531,23 +545,25 @@ async fn a_desync_refuses_and_an_explicit_rebuild_repairs_it() {
         "the refusal names the document's two commits"
     );
     assert_eq!(
-        stored(&pool, &document).await,
+        stored(&connection, &document).await,
         Some(derived_before),
         "a desync refusal writes no derived row"
     );
     assert_eq!(
-        cursor(&pool, &document).await.map(|cursor| cursor.commit),
+        cursor(&connection, &document)
+            .await
+            .map(|cursor| cursor.commit),
         Some(foreign.clone()),
         "a desync refusal never rewrites the cursor"
     );
     assert_eq!(
-        authoritative(&pool).await,
+        authoritative(&connection).await,
         authoritative_before,
         "a desync refusal writes no authoritative row"
     );
 
     let rebuilt = expect_ok(
-        rebuild::rebuild(&pool, tenant.store.as_ref()).await,
+        rebuild::rebuild(&connection, tenant.store.as_ref()).await,
         "the rebuild",
     );
     assert_eq!(
@@ -556,12 +572,14 @@ async fn a_desync_refuses_and_an_explicit_rebuild_repairs_it() {
         "every present derived name is dropped, and only those"
     );
     assert_eq!(
-        cursor(&pool, &document).await.map(|cursor| cursor.commit),
+        cursor(&connection, &document)
+            .await
+            .map(|cursor| cursor.commit),
         Some(head_commit),
         "the rebuild's replay adopted the head, so the surgery left no cursor behind"
     );
     assert_eq!(
-        authoritative(&pool).await,
+        authoritative(&connection).await,
         authoritative_before,
         "the rebuild left every authoritative table byte-identical"
     );
@@ -575,7 +593,7 @@ async fn a_desync_refuses_and_an_explicit_rebuild_repairs_it() {
 #[tokio::test]
 async fn a_rebuild_reproduces_the_section_and_index_inputs_of_a_sampled_set() {
     let tenant = tenant().await;
-    let pool = tenant.db.pool.clone();
+    let connection = tenant.db.connection.clone();
     let sampled = [
         document(COLLECTION, "spec.a"),
         document(COLLECTION, "spec.b"),
@@ -587,18 +605,18 @@ async fn a_rebuild_reproduces_the_section_and_index_inputs_of_a_sampled_set() {
     publish(&tenant.store, &sampled[1], 2, 3).await;
 
     let outcome = expect_ok(
-        catch_up_collection(&pool, tenant.store.as_ref(), COLLECTION).await,
+        catch_up_collection(&connection, tenant.store.as_ref(), COLLECTION).await,
         "project the first collection",
     );
     assert_eq!(outcome.enumerated, 2);
     let outcome = expect_ok(
-        catch_up_collection(&pool, tenant.store.as_ref(), SECOND_COLLECTION).await,
+        catch_up_collection(&connection, tenant.store.as_ref(), SECOND_COLLECTION).await,
         "project the second collection",
     );
     assert_eq!(outcome.enumerated, 1);
     let mut before = Vec::new();
     for document in &sampled {
-        before.push(stored(&pool, document).await.expect("projected"));
+        before.push(stored(&connection, document).await.expect("projected"));
     }
     assert!(
         before[1].document.version == 3 && before[2].document.version == 1,
@@ -606,7 +624,7 @@ async fn a_rebuild_reproduces_the_section_and_index_inputs_of_a_sampled_set() {
     );
 
     let rebuilt = expect_ok(
-        rebuild::rebuild(&pool, tenant.store.as_ref()).await,
+        rebuild::rebuild(&connection, tenant.store.as_ref()).await,
         "the rebuild",
     );
     assert_eq!(
@@ -656,7 +674,7 @@ async fn a_rebuild_reproduces_the_section_and_index_inputs_of_a_sampled_set() {
 
     for (document, expected) in sampled.iter().zip(before) {
         assert_eq!(
-            stored(&pool, document).await,
+            stored(&connection, document).await,
             Some(expected),
             "the rebuild reproduced {}/{}'s section and index inputs",
             document.collection,
@@ -670,12 +688,12 @@ async fn a_rebuild_reproduces_the_section_and_index_inputs_of_a_sampled_set() {
 #[tokio::test]
 async fn a_rebuild_leaves_every_authoritative_table_byte_identical() {
     let tenant = tenant().await;
-    let pool = tenant.db.pool.clone();
+    let connection = tenant.db.connection.clone();
     let document = document(COLLECTION, "spec.a");
     publish(&tenant.store, &document, 1, 2).await;
     expect_ok(
         catch_up(
-            &pool,
+            &connection,
             tenant.store.as_ref(),
             tenant.store.services(),
             &document,
@@ -683,26 +701,26 @@ async fn a_rebuild_leaves_every_authoritative_table_byte_identical() {
         .await,
         "project",
     );
-    seed_authoritative(&pool).await;
-    let before = authoritative(&pool).await;
+    seed_authoritative(&connection).await;
+    let before = authoritative(&connection).await;
     assert!(
         before.len() >= 3,
         "the fixture seeded every authoritative shape this schema holds: {before:?}"
     );
 
-    let dropped = expect_ok(projection::drop_derived(&pool).await, "the drop");
+    let dropped = expect_ok(projection::drop_derived(&connection).await, "the drop");
     assert_eq!(
         dropped,
         projection::DERIVED_SET.to_vec(),
         "the drop named exactly the derived tables this database holds"
     );
     assert_eq!(
-        authoritative(&pool).await,
+        authoritative(&connection).await,
         before,
         "the drop left every authoritative row byte-identical"
     );
     assert!(
-        stored(&pool, &document).await.is_none(),
+        stored(&connection, &document).await.is_none(),
         "the derived rows are gone, so the equality above is the drop's own result"
     );
 }
@@ -712,7 +730,7 @@ async fn a_rebuild_leaves_every_authoritative_table_byte_identical() {
 #[tokio::test]
 async fn the_rebuild_outcome_names_every_collection_it_replayed() {
     let tenant = tenant().await;
-    let pool = tenant.db.pool.clone();
+    let connection = tenant.db.connection.clone();
     for document in [
         document(COLLECTION, "spec.a"),
         document(SECOND_COLLECTION, "spec.b"),
@@ -720,7 +738,7 @@ async fn the_rebuild_outcome_names_every_collection_it_replayed() {
         publish(&tenant.store, &document, 1, 1).await;
     }
     let outcome = expect_ok(
-        rebuild::rebuild(&pool, tenant.store.as_ref()).await,
+        rebuild::rebuild(&connection, tenant.store.as_ref()).await,
         "the rebuild",
     );
     assert_eq!(outcome.dropped, projection::DERIVED_SET.to_vec());
@@ -743,7 +761,7 @@ async fn the_rebuild_outcome_names_every_collection_it_replayed() {
 
 /// One fact owner anchored to the document's `rule` at `version`, as the evidence computation
 /// reads it.
-async fn insert_anchor(pool: &SqlitePool, entry_id: &str, version: u64) {
+async fn insert_anchor(connection: &ConnectionHandle, entry_id: &str, version: u64) {
     let payload = serde_json::json!({
         "body": {"summary": "an anchored owner"},
         "canonical_name": "ke_a name",
@@ -770,7 +788,7 @@ async fn insert_anchor(pool: &SqlitePool, entry_id: &str, version: u64) {
     )
     .bind(COLLECTION)
     .bind(payload.to_string())
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the owner row");
 }
@@ -787,13 +805,13 @@ async fn a_full_rebuild_restores_the_findings_and_the_decision_still_joins() {
     let doc = document(COLLECTION, "spec.a");
     // v2 rewrites `rule`'s body, so the seed's finding is the modified section at the v1 key.
     publish(&t.store, &doc, 1, 2).await;
-    insert_anchor(&t.db.pool, "spec.a", 1).await;
+    insert_anchor(&t.db.connection, "spec.a", 1).await;
     let records = expect_ok(
         mindcore_spoke::entry::evidence::retained(&t.store).await,
         "the retained records",
     );
     let seeded = expect_ok(
-        mindcore_spoke::entry::evidence::rebuild(&t.db.pool, &t.store, &doc, &records).await,
+        mindcore_spoke::entry::evidence::rebuild(&t.db.connection, &t.store, &doc, &records).await,
         "the findings' first computation",
     );
     assert_eq!(
@@ -804,7 +822,7 @@ async fn a_full_rebuild_restores_the_findings_and_the_decision_still_joins() {
     );
     expect_ok(
         write_decision(
-            &t.db.pool,
+            &t.db.connection,
             &Decision {
                 key: seeded.items[0].evidence.key.clone(),
                 status: DecisionStatus::Accepted,
@@ -816,15 +834,18 @@ async fn a_full_rebuild_restores_the_findings_and_the_decision_still_joins() {
         .await,
         "the review decision",
     );
-    let decisions_before = rows_of(&t.db.pool, "finding_review_decisions")
+    let decisions_before = rows_of(&t.db.connection, "finding_review_decisions")
         .await
         .expect("the decision table");
 
-    expect_ok(rebuild::rebuild(&t.db.pool, &t.store).await, "the rebuild");
+    expect_ok(
+        rebuild::rebuild(&t.db.connection, &t.store).await,
+        "the rebuild",
+    );
 
     // The findings are back, on the same key, and the decision joins them as it was.
     let items = expect_ok(
-        read_review_items(&t.db.pool, COLLECTION, "spec.a").await,
+        read_review_items(&t.db.connection, COLLECTION, "spec.a").await,
         "the rebuilt findings",
     );
     assert_eq!(items.len(), 1, "the seed's key recomputed: {items:?}");
@@ -837,7 +858,7 @@ async fn a_full_rebuild_restores_the_findings_and_the_decision_still_joins() {
         Some(DecisionStatus::Accepted),
         "the decision joined the recomputed key"
     );
-    let decisions_after = rows_of(&t.db.pool, "finding_review_decisions")
+    let decisions_after = rows_of(&t.db.connection, "finding_review_decisions")
         .await
         .expect("the decision table");
     assert_eq!(
@@ -887,11 +908,21 @@ async fn a_rebuild_reports_the_anchors_it_cannot_classify() {
     )
     .bind(COLLECTION)
     .bind(payload.to_string())
-    .execute(&t.db.pool)
+    .execute(
+        &mut *t
+            .db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the owner row");
 
-    let outcome = expect_ok(rebuild::rebuild(&t.db.pool, &t.store).await, "the rebuild");
+    let outcome = expect_ok(
+        rebuild::rebuild(&t.db.connection, &t.store).await,
+        "the rebuild",
+    );
 
     assert_eq!(
         outcome.unclassifiable.len(),
@@ -965,11 +996,21 @@ async fn a_rebuild_keeps_a_targets_obligation_while_a_bound_source_has_a_gap() {
     )
     .bind(COLLECTION)
     .bind(payload.to_string())
-    .execute(&t.db.pool)
+    .execute(
+        &mut *t
+            .db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the owner row");
 
-    let outcome = expect_ok(rebuild::rebuild(&t.db.pool, &t.store).await, "the rebuild");
+    let outcome = expect_ok(
+        rebuild::rebuild(&t.db.connection, &t.store).await,
+        "the rebuild",
+    );
     assert_eq!(
         outcome.unclassifiable.len(),
         1,
@@ -983,7 +1024,7 @@ async fn a_rebuild_keeps_a_targets_obligation_while_a_bound_source_has_a_gap() {
     );
 
     let pending = expect_ok(
-        projection::read_pending_refreshes(&t.db.pool).await,
+        projection::read_pending_refreshes(&t.db.connection).await,
         "the pending rows after the rebuild",
     );
     assert!(
@@ -1001,17 +1042,24 @@ async fn a_rebuild_keeps_a_targets_obligation_while_a_bound_source_has_a_gap() {
 
     // And the retry the row exists for: a later read of the target drains it, and the source's
     // gap is reported again rather than silently dropped.
-    let retry = catch_up(&t.db.pool, t.store.as_ref(), t.store.services(), &target).await;
+    let retry = catch_up(
+        &t.db.connection,
+        t.store.as_ref(),
+        t.store.services(),
+        &target,
+    )
+    .await;
     expect_ok(retry, "the retry's walk");
     let refreshed = mindcore_spoke::entry::evidence::refresh(
-        &t.db.pool,
+        &t.db.connection,
         t.store.as_ref(),
         &[],
         |document, version| {
-            let pool = t.db.pool.clone();
+            let connection = t.db.connection.clone();
             let document = document.clone();
             async move {
-                mindcore_spoke::entry::evidence::projected_shape(&pool, &document, version).await
+                mindcore_spoke::entry::evidence::projected_shape(&connection, &document, version)
+                    .await
             }
         },
     )
@@ -1026,7 +1074,7 @@ async fn a_rebuild_keeps_a_targets_obligation_while_a_bound_source_has_a_gap() {
     );
     assert!(
         expect_ok(
-            projection::read_pending_refreshes(&t.db.pool).await,
+            projection::read_pending_refreshes(&t.db.connection).await,
             "the pending rows after the retry",
         )
         .iter()

@@ -3,13 +3,13 @@
 //! between what the adapter commits and what only the caller may commit.
 
 use serde_json::{json, Number, Value};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Connection as _, Sqlite, Transaction};
 use tempfile::TempDir;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
 use mindcore_spoke::{MemoryAdapter, MemoryStage};
-use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
+use mindcore_sqlite::{ConnectionHandle, ConnectionLease, MindStore, SqliteMemoryRepository};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::Principal;
 
@@ -21,17 +21,18 @@ const NOW: &str = "2026-11-20T09:20:01.123Z";
 
 struct Harness {
     _dir: TempDir,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
 }
 
 impl Harness {
     async fn open() -> Self {
         let dir = TempDir::new().expect("temporary directory");
-        let pool = MindStore::open(&dir.path().join("memory.db"))
+        let connection = MindStore::open(&dir.path().join("memory.db"))
             .await
             .expect("open store")
-            .pool();
-        let mut tx = pool.begin().await.expect("begin");
+            .connection();
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         let space = MemorySpaceRow {
             space_id: SpaceId::new(SPACE),
             display_name: Some("space".to_string()),
@@ -47,6 +48,7 @@ impl Harness {
             .await
             .expect("seed space");
         tx.commit().await.expect("commit space");
+        drop(lease);
         sqlx::query!(
             "INSERT INTO memory_subjects \
              (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
@@ -56,14 +58,21 @@ impl Harness {
             SUBJECT,
             NOW,
         )
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("seed subject");
-        Self { _dir: dir, pool }
+        Self {
+            _dir: dir,
+            connection,
+        }
     }
 
-    async fn begin(&self) -> Transaction<'_, Sqlite> {
-        self.pool.begin().await.expect("begin")
+    /// The tenant's one connection, leased for a fixture transaction.
+    async fn lease(&self) -> ConnectionLease {
+        self.connection
+            .acquire()
+            .await
+            .expect("the tenant's connection")
     }
 
     async fn seed_grant(&self, principal: &str, capabilities: &[&str]) {
@@ -89,7 +98,13 @@ impl Harness {
             expires_at,
             NOW,
         )
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed grant");
     }
@@ -161,7 +176,13 @@ impl Harness {
     async fn count_pool(&self, table: &str) -> i64 {
         let sql = format!("SELECT COUNT(*) FROM {table}");
         sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
-            .fetch_one(&self.pool)
+            .fetch_one(
+                &mut *self
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("count")
     }
@@ -220,7 +241,13 @@ impl Harness {
         .bind(state)
         .bind(NOW)
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed intent");
     }
@@ -262,7 +289,13 @@ impl Harness {
         .bind(error)
         .bind(NOW)
         .bind(completed)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed receipt");
     }
@@ -317,7 +350,11 @@ fn ready(result: SpokeResult<MemoryStage>) -> Value {
 #[tokio::test]
 async fn describe_derives_the_served_surface() {
     let harness = Harness::open().await;
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let request = json!({});
 
     let with_reflection = MemoryAdapter::new(true);
@@ -363,7 +400,11 @@ async fn capture_commits_a_receipt_and_preserves_the_content_subtree() {
         )
         .await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let request = json!({
         "space_id": SPACE,
         "subject_id": SUBJECT,
@@ -388,6 +429,7 @@ async fn capture_commits_a_receipt_and_preserves_the_content_subtree() {
         .expect("candidate id")
         .to_string();
     tx.commit().await.expect("commit");
+    drop(lease_of_tx);
 
     let content: String = sqlx::query_scalar!(
         "SELECT content_json AS \"content_json!\" \
@@ -395,7 +437,13 @@ async fn capture_commits_a_receipt_and_preserves_the_content_subtree() {
         SPACE,
         &candidate_id,
     )
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("stored candidate");
     assert_eq!(
@@ -445,12 +493,22 @@ async fn get_record_round_trips_wire_through_ir() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed record");
 
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let body = ready(
         adapter
             .get_record(
@@ -468,6 +526,7 @@ async fn get_record_round_trips_wire_through_ir() {
     mindcore_base::ir::wire::memory_record_from_wire(record.clone())
         .expect("the rebuilt body decodes to IR");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §6.5: no coverage is `NOT_AUTHORIZED`/terminal and leaves no effect at all.
@@ -476,7 +535,11 @@ async fn unauthorized_capture_rejects_without_an_effect() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["capture"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let request = json!({
         "space_id": SPACE,
         "subject_id": SUBJECT,
@@ -496,6 +559,7 @@ async fn unauthorized_capture_rejects_without_an_effect() {
     assert_eq!(harness.count(&mut tx, "memory_candidates").await, 0);
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 0);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.0.4: a stale expected revision is `REVISION_CONFLICT`/terminal and writes
@@ -505,7 +569,11 @@ async fn stale_space_revision_rejects_and_writes_nothing() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["admin"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let result = adapter
         .freeze_space(
             &mut tx,
@@ -528,6 +596,7 @@ async fn stale_space_revision_rejects_and_writes_nothing() {
             .expect("space");
     assert_eq!(status, "active");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.0.5: the same key with a different payload is `IDEMPOTENCY_CONFLICT`.
@@ -536,7 +605,11 @@ async fn same_key_with_a_different_payload_rejects_as_idempotency_conflict() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["capture"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let first = json!({
         "space_id": SPACE,
         "subject_id": SUBJECT,
@@ -555,6 +628,7 @@ async fn same_key_with_a_different_payload_rejects_as_idempotency_conflict() {
     assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict);
     assert_eq!(retry_class(reject), "terminal");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// O1/O2: a family this build does not serve refuses before touching storage,
@@ -565,7 +639,11 @@ async fn withheld_families_refuse_before_storage() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["admin"]).await;
     let adapter = MemoryAdapter::new(false);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
 
     let state = adapter
         .get_reflection_state(
@@ -591,6 +669,7 @@ async fn withheld_families_refuse_before_storage() {
     assert_eq!(retry_class(refusal), "terminal");
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 0);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §5.2: a journaled mutation stages the effect, the pending receipt and the
@@ -603,7 +682,11 @@ async fn journaled_mutation_stages_and_the_caller_rollback_erases_it() {
         .seed_grant(PRINCIPAL, &["records_write", "records_read"])
         .await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let stage = adapter
         .create_record(
             &mut tx,
@@ -657,6 +740,7 @@ async fn journaled_mutation_stages_and_the_caller_rollback_erases_it() {
         .contains("record_id:"));
 
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
     assert_eq!(harness.count_pool("memory_records").await, 0);
     assert_eq!(harness.count_pool("memory_receipts").await, 0);
     assert_eq!(harness.count_pool("memory_journal").await, 0);
@@ -670,7 +754,11 @@ async fn capture_preserves_original_member_presence() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["capture"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let occurred_at = "2026-11-20T09:20:01.123456+02:00";
     let request = json!({
         "space_id": SPACE,
@@ -744,6 +832,7 @@ async fn capture_preserves_original_member_presence() {
     );
     assert_eq!(stored_occurred_at.as_deref(), Some(occurred_at));
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// The required capture anchor survives an explicit empty list: a capture is not allowed to claim
@@ -753,7 +842,11 @@ async fn capture_with_an_explicit_empty_anchor_list_keeps_the_required_anchor() 
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["capture"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let request = json!({
         "space_id": SPACE,
         "subject_id": SUBJECT,
@@ -792,6 +885,7 @@ async fn capture_with_an_explicit_empty_anchor_list_keeps_the_required_anchor() 
         "an explicit empty list still carries the validated capture anchor"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// A non-array anchor value is refused: it cannot carry the validated capture anchor and would
@@ -801,7 +895,11 @@ async fn capture_with_a_non_array_anchor_list_is_refused_and_stores_nothing() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["capture"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let request = json!({
         "space_id": SPACE,
         "subject_id": SUBJECT,
@@ -818,6 +916,7 @@ async fn capture_with_a_non_array_anchor_list_is_refused_and_stores_nothing() {
     assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
     assert_eq!(harness.count(&mut tx, "memory_candidates").await, 0);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// The same neutral refusal covers `memory.records.create`, which shares the helper.
@@ -828,7 +927,11 @@ async fn records_create_with_a_non_array_anchor_list_is_refused_and_stores_nothi
         .seed_grant(PRINCIPAL, &["records_read", "records_write"])
         .await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let request = json!({
         "space_id": SPACE,
         "subject_id": SUBJECT,
@@ -845,6 +948,7 @@ async fn records_create_with_a_non_array_anchor_list_is_refused_and_stores_nothi
     assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 0);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// An anchor list that already carries the validated capture anchor is not duplicated.
@@ -853,7 +957,11 @@ async fn capture_with_the_required_anchor_already_supplied_does_not_duplicate_it
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["capture"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let required = json!({
         "schema_version": 1,
         "source_id": "test-source",
@@ -893,6 +1001,7 @@ async fn capture_with_the_required_anchor_already_supplied_does_not_duplicate_it
         "the validated anchor is appended only when it is not already present"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.28/Y04: an expired-but-unrevoked grant is not current participation, so
@@ -906,7 +1015,11 @@ async fn expired_grant_is_not_participation() {
         .await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let body = ready(
         adapter
             .capture(
@@ -946,6 +1059,7 @@ async fn expired_grant_is_not_participation() {
     assert_eq!(existing.message, unknown.message);
     assert_eq!(existing.details, unknown.details);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.27/F3: an empty required profile document is not completeness.
@@ -969,7 +1083,13 @@ async fn empty_required_profile_is_incomplete() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed record");
     sqlx::query!(
@@ -982,12 +1102,22 @@ async fn empty_required_profile_is_incomplete() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed empty profile");
 
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let state = ready(
         adapter
             .get_reflection_state(
@@ -1051,6 +1181,7 @@ async fn empty_required_profile_is_incomplete() {
         other => panic!("expected a reflection pending stage, got {other:?}"),
     }
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.24/F4: a supplied expectation for an absent profile is a revision
@@ -1060,7 +1191,11 @@ async fn absent_profile_with_expected_revision_refuses() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["profile_write"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let result = adapter
         .update_profile(
             &mut tx,
@@ -1082,6 +1217,7 @@ async fn absent_profile_with_expected_revision_refuses() {
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 0);
     assert_eq!(harness.count(&mut tx, "memory_journal").await, 0);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.21/F5: a promotion into a fenced context is refused and stages nothing.
@@ -1097,7 +1233,13 @@ async fn promotion_into_fenced_context_refuses() {
         SPACE,
         SUBJECT,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("fence context");
     sqlx::query!(
@@ -1114,12 +1256,22 @@ async fn promotion_into_fenced_context_refuses() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed record");
 
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let result = adapter
         .promote_record(
             &mut tx,
@@ -1147,6 +1299,7 @@ async fn promotion_into_fenced_context_refuses() {
     let (visibility, revision) = (stored.scope_visibility, stored.revision);
     assert_eq!((visibility.as_str(), revision), ("shared", 1));
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.0.5/F6: a committed replay passes the operation's pinned response type;
@@ -1165,24 +1318,39 @@ async fn replayed_receipt_with_tampered_result_rejects() {
         "idempotency_key": "cap-tamper"
     });
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let _ = ready(
         adapter
             .capture(&mut tx, &principal(PRINCIPAL), request.clone())
             .await,
     );
     tx.commit().await.expect("commit");
+    drop(lease_of_tx);
 
     sqlx::query!(
         "UPDATE memory_receipts SET result_json = ? WHERE idempotency_key = ?",
         r#"{"candidate_ids":"not-an-array","classified":1}"#,
         "cap-tamper",
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("tamper");
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let replay = adapter
         .capture(&mut tx, &principal(PRINCIPAL), request)
         .await;
@@ -1192,6 +1360,7 @@ async fn replayed_receipt_with_tampered_result_rejects() {
     assert_eq!(harness.count(&mut tx, "memory_candidates").await, 1);
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 1);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §6.5/F2-residual: expiry is an instant. A `+hh:mm` expiry whose text sorts
@@ -1220,7 +1389,11 @@ async fn grant_expiry_is_compared_as_an_instant() {
         .await;
 
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let body = ready(
         adapter
             .capture(
@@ -1278,6 +1451,7 @@ async fn grant_expiry_is_compared_as_an_instant() {
         "a live offset grant must participate: {read:?}"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §6.1/F1-residual: the idempotency digest covers the original request, so two
@@ -1287,7 +1461,11 @@ async fn digest_binds_the_original_request_not_the_normalized_dto() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["capture"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
 
     let with_null = json!({
         "space_id": SPACE,
@@ -1335,6 +1513,7 @@ async fn digest_binds_the_original_request_not_the_normalized_dto() {
     assert_eq!(harness.count(&mut tx, "memory_candidates").await, 1);
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 1);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §6.5/§7.6/§7.23: a revoked-but-unexpired grant is not live, so subject and
@@ -1348,12 +1527,22 @@ async fn revoked_grant_denies_subject_and_profile_reads() {
         "UPDATE memory_grants SET revoked_at = ? WHERE principal_id = 'p_revoked'",
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("revoke the grant");
 
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
 
     let subject = adapter
         .get_subject(
@@ -1396,6 +1585,7 @@ async fn revoked_grant_denies_subject_and_profile_reads() {
     );
     assert_eq!(profiles["profiles"], json!([]));
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// The public surface compiles with the assignment's exact signature shape.
@@ -1471,15 +1661,24 @@ async fn identical_capture_key_replays_the_stored_receipt() {
         "idempotency_key": "cap-replay"
     });
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let first = ready(
         adapter
             .capture(&mut tx, &principal(PRINCIPAL), request.clone())
             .await,
     );
     tx.commit().await.expect("commit");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let replay = ready(
         adapter
             .capture(&mut tx, &principal(PRINCIPAL), request)
@@ -1490,6 +1689,7 @@ async fn identical_capture_key_replays_the_stored_receipt() {
     assert_eq!(harness.count(&mut tx, "memory_candidates").await, 1);
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 1);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.0.4: a stale expected revision rejects before the write path and the
@@ -1502,7 +1702,11 @@ async fn stale_record_revision_rejects_without_a_second_write() {
         .await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let stage = adapter
         .create_record(
             &mut tx,
@@ -1522,12 +1726,22 @@ async fn stale_record_revision_rejects_without_a_second_write() {
         other => panic!("expected a journal pending stage, got {other:?}"),
     };
     tx.commit().await.expect("commit");
-    let mut tx = harness.begin().await;
+    drop(lease_of_tx);
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let targets = harness.targets(&mut tx, &receipt_id).await;
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
     assert!(harness.publish(&targets).await, "publication must confirm");
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let body = adapter
         .settle_journal(&mut tx, &SpaceId::new(SPACE), &receipt_id)
         .await;
@@ -1540,8 +1754,13 @@ async fn stale_record_revision_rejects_without_a_second_write() {
         .expect("record id")
         .to_string();
     tx.commit().await.expect("commit settle");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let result = adapter
         .update_record(
             &mut tx,
@@ -1568,6 +1787,7 @@ async fn stale_record_revision_rejects_without_a_second_write() {
     .expect("record");
     assert_eq!(revision, 1);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.0.5/Y04: the full sequence — grant, effect, revoke A with B still live.
@@ -1591,7 +1811,11 @@ async fn revoked_coverage_blocks_replay_but_not_poll() {
         "idempotency_key": "cap-y04-seq"
     });
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let granted = ready(
         adapter
             .grant(
@@ -1611,8 +1835,13 @@ async fn revoked_coverage_blocks_replay_but_not_poll() {
         .expect("grant id")
         .to_string();
     tx.commit().await.expect("commit grant");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let body = ready(
         adapter
             .capture(&mut tx, &principal("p_grantee"), capture.clone())
@@ -1620,8 +1849,13 @@ async fn revoked_coverage_blocks_replay_but_not_poll() {
     );
     let receipt_id = body["receipt_id"].as_str().expect("receipt").to_string();
     tx.commit().await.expect("commit capture");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let _ = ready(
         adapter
             .revoke_grant(
@@ -1651,8 +1885,13 @@ async fn revoked_coverage_blocks_replay_but_not_poll() {
             .await,
     );
     tx.commit().await.expect("commit revoke+grant");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let poll = ready(
         adapter
             .get_receipt(
@@ -1691,6 +1930,7 @@ async fn revoked_coverage_blocks_replay_but_not_poll() {
     assert_eq!(known.code, unknown.code);
     assert_eq!(known.message, unknown.message);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §5.2: the caller commits the staged intent, publishes, then a fresh
@@ -1712,7 +1952,11 @@ async fn settle_journal_applies_intent_and_commits_receipt() {
         "idempotency_key": "rec-journal"
     });
 
-    let mut tx1 = harness.begin().await;
+    let mut lease_of_tx1 = harness.lease().await;
+    let mut tx1 = lease_of_tx1
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let stage = adapter
         .create_record(&mut tx1, &principal(PRINCIPAL), request.clone())
         .await;
@@ -1727,8 +1971,13 @@ async fn settle_journal_applies_intent_and_commits_receipt() {
     assert_eq!(refusal.code, SpokeRejectCode::OutcomeUncertain);
     assert_eq!(retry_class(refusal), "uncertain");
     tx1.commit().await.expect("commit stage");
+    drop(lease_of_tx1);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let replay = adapter
         .create_record(&mut tx, &principal(PRINCIPAL), request.clone())
         .await;
@@ -1745,14 +1994,24 @@ async fn settle_journal_applies_intent_and_commits_receipt() {
     assert_eq!(refusal.code, SpokeRejectCode::OutcomeUncertain);
     assert_eq!(retry_class(refusal), "uncertain");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let targets = harness.targets(&mut tx, &receipt_id).await;
     assert!(!targets.is_empty(), "the staged intent owes file targets");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
     assert!(harness.publish(&targets).await, "publication must confirm");
 
-    let mut tx2 = harness.begin().await;
+    let mut lease_of_tx2 = harness.lease().await;
+    let mut tx2 = lease_of_tx2
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let settled = adapter
         .settle_journal(&mut tx2, &SpaceId::new(SPACE), &receipt_id)
         .await;
@@ -1763,12 +2022,19 @@ async fn settle_journal_applies_intent_and_commits_receipt() {
     assert_eq!(body["status"], "committed");
     assert!(harness.targets(&mut tx2, &receipt_id).await.is_empty());
     tx2.commit().await.expect("commit settle");
+    drop(lease_of_tx2);
 
     let applied = sqlx::query!(
         "SELECT state, targets_json FROM memory_journal WHERE receipt_id = ?",
         &receipt_id,
     )
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("intent");
     let (state, targets) = (applied.state, applied.targets_json);
@@ -1778,7 +2044,11 @@ async fn settle_journal_applies_intent_and_commits_receipt() {
         json!([])
     );
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let replay = ready(
         adapter
             .create_record(&mut tx, &principal(PRINCIPAL), request)
@@ -1788,6 +2058,7 @@ async fn settle_journal_applies_intent_and_commits_receipt() {
     assert_eq!(harness.count(&mut tx, "memory_records").await, 1);
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 1);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §5.2: settlement is atomic — an intent that already moved is uncertainty,
@@ -1801,7 +2072,11 @@ async fn settle_journal_reports_mismatch_as_uncertain() {
         .await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let stage = adapter
         .create_record(
             &mut tx,
@@ -1851,8 +2126,13 @@ async fn settle_journal_reports_mismatch_as_uncertain() {
     .await
     .expect("seed orphan pending receipt");
     tx.commit().await.expect("commit");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let orphan = adapter
         .settle_journal(&mut tx, &SpaceId::new(SPACE), "rct_orphan")
         .await;
@@ -1879,6 +2159,7 @@ async fn settle_journal_reports_mismatch_as_uncertain() {
     assert_eq!(refusal.code, SpokeRejectCode::OutcomeUncertain);
     assert_eq!(retry_class(refusal), "uncertain");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
     let pair = sqlx::query!(
         "SELECT j.state, r.status FROM memory_journal j \
@@ -1886,7 +2167,13 @@ async fn settle_journal_reports_mismatch_as_uncertain() {
          WHERE j.receipt_id = ?",
         &pending_id,
     )
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("pair");
     let (state, status) = (pair.state, pair.status);
@@ -1916,7 +2203,13 @@ async fn complete_reflection_settles_only_for_the_same_owner() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed record");
     sqlx::query!(
@@ -1929,12 +2222,22 @@ async fn complete_reflection_settles_only_for_the_same_owner() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed profile");
 
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let state = ready(
         adapter
             .get_reflection_state(
@@ -1968,9 +2271,14 @@ async fn complete_reflection_settles_only_for_the_same_owner() {
     assert_eq!(parked.owner_id.as_deref(), Some(work.owner_id.as_str()));
     assert_eq!(harness.count(&mut tx, "memory_reflections").await, 0);
     tx.commit().await.expect("commit lease");
+    drop(lease_of_tx);
 
     let effect = work.compose();
-    let mut tx2 = harness.begin().await;
+    let mut lease_of_tx2 = harness.lease().await;
+    let mut tx2 = lease_of_tx2
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let completed = adapter.complete_reflection(&mut tx2, effect).await;
     let body = match completed {
         SpokeResult::Ok(body) => body,
@@ -1982,19 +2290,30 @@ async fn complete_reflection_settles_only_for_the_same_owner() {
         .expect("reflection id")
         .to_string();
     tx2.commit().await.expect("commit completion");
+    drop(lease_of_tx2);
 
     let envelope = sqlx::query!(
         "SELECT cost_unit_kind AS \"cost_unit_kind!\", cost_units \
          FROM memory_reflections WHERE reflection_id = ?",
         &reflection_id,
     )
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("envelope");
     assert_eq!(envelope.cost_unit_kind, "basis_record");
     assert_eq!(envelope.cost_units, Some(1.0));
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let replay = ready(
         adapter
             .generate_reflection(&mut tx, &principal(PRINCIPAL), request)
@@ -2006,6 +2325,7 @@ async fn complete_reflection_settles_only_for_the_same_owner() {
     );
     assert_eq!(harness.count(&mut tx, "memory_reflections").await, 1);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.27/F2: a completion whose owner no longer matches the lease settles
@@ -2031,7 +2351,13 @@ async fn cross_owner_reflection_completion_rolls_both_back() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed record");
     sqlx::query!(
@@ -2044,12 +2370,22 @@ async fn cross_owner_reflection_completion_rolls_both_back() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed profile");
 
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let state = ready(
         adapter
             .get_reflection_state(
@@ -2073,34 +2409,51 @@ async fn cross_owner_reflection_completion_rolls_both_back() {
         other => panic!("expected a reflection pending stage, got {other:?}"),
     };
     tx.commit().await.expect("commit lease");
+    drop(lease_of_tx);
 
     let mut effect = work.compose();
     let receipt_id = effect.receipt_id.clone();
     effect.owner_id = "own_other".to_string();
-    let mut tx2 = harness.begin().await;
+    let mut lease_of_tx2 = harness.lease().await;
+    let mut tx2 = lease_of_tx2
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let completed = adapter.complete_reflection(&mut tx2, effect).await;
     let refusal = reject(&completed);
     assert_eq!(refusal.code, SpokeRejectCode::OutcomeUncertain);
     assert_eq!(retry_class(refusal), "uncertain");
     tx2.rollback().await.expect("rollback");
+    drop(lease_of_tx2);
 
     assert_eq!(harness.count_pool("memory_reflections").await, 0);
     let status: String = sqlx::query_scalar!(
         "SELECT status FROM memory_receipts WHERE receipt_id = ?",
         &receipt_id,
     )
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("receipt");
     assert_eq!(status, "pending");
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let replay = adapter
         .generate_reflection(&mut tx, &principal(PRINCIPAL), request)
         .await;
     let refusal = reject(&replay);
     assert_eq!(refusal.code, SpokeRejectCode::OutcomeUncertain);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.0.3 liveness: a generation that crashed after staging leaves a pending
@@ -2127,7 +2480,13 @@ async fn expired_lease_retry_takes_over_and_settles() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed record");
     sqlx::query!(
@@ -2140,12 +2499,22 @@ async fn expired_lease_retry_takes_over_and_settles() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed profile");
 
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let state = ready(
         adapter
             .get_reflection_state(
@@ -2170,17 +2539,28 @@ async fn expired_lease_retry_takes_over_and_settles() {
     };
     let receipt_id = work.receipt_id.clone();
     tx.commit().await.expect("commit lease");
+    drop(lease_of_tx);
 
     sqlx::query!(
         "UPDATE memory_receipts SET lease_expires_at = '2020-01-01T00:00:00.000Z' \
          WHERE receipt_id = ?",
         &receipt_id,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("expire lease");
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let retried = adapter
         .generate_reflection(&mut tx, &principal(PRINCIPAL), request.clone())
         .await;
@@ -2191,32 +2571,53 @@ async fn expired_lease_retry_takes_over_and_settles() {
     assert_eq!(work2.receipt_id, receipt_id);
     assert_ne!(work2.owner_id, work.owner_id);
     tx.commit().await.expect("commit retry probe");
+    drop(lease_of_tx);
 
-    let mut tx_a = harness.begin().await;
+    let mut lease_of_tx_a = harness.lease().await;
+    let mut tx_a = lease_of_tx_a
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let stale = adapter
         .complete_reflection(&mut tx_a, work.clone().compose())
         .await;
     let refusal = reject(&stale);
     assert_eq!(refusal.code, SpokeRejectCode::OutcomeUncertain);
     tx_a.rollback().await.expect("rollback stale settle");
+    drop(lease_of_tx_a);
 
-    let mut tx_c = harness.begin().await;
+    let mut lease_of_tx_c = harness.lease().await;
+    let mut tx_c = lease_of_tx_c
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let third = adapter
         .generate_reflection(&mut tx_c, &principal(PRINCIPAL), request.clone())
         .await;
     let refusal = reject(&third);
     assert_eq!(refusal.code, SpokeRejectCode::OutcomeUncertain);
     tx_c.rollback().await.expect("rollback third retry");
+    drop(lease_of_tx_c);
 
     sqlx::query!(
         "UPDATE memory_receipts SET lease_expires_at = '2020-01-01T00:00:00.000Z' \
          WHERE receipt_id = ?",
         &receipt_id,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("expire takeover lease");
-    let mut tx_a2 = harness.begin().await;
+    let mut lease_of_tx_a2 = harness.lease().await;
+    let mut tx_a2 = lease_of_tx_a2
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let stale = adapter
         .complete_reflection(&mut tx_a2, work.compose())
         .await;
@@ -2226,17 +2627,28 @@ async fn expired_lease_retry_takes_over_and_settles() {
         .rollback()
         .await
         .expect("rollback expired-lease settle");
+    drop(lease_of_tx_a2);
     assert_eq!(harness.count_pool("memory_reflections").await, 0);
     let status: String = sqlx::query_scalar!(
         "SELECT status FROM memory_receipts WHERE receipt_id = ?",
         &receipt_id,
     )
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("receipt");
     assert_eq!(status, "pending");
 
-    let mut tx2 = harness.begin().await;
+    let mut lease_of_tx2 = harness.lease().await;
+    let mut tx2 = lease_of_tx2
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let completed = adapter.complete_reflection(&mut tx2, work2.compose()).await;
     let body = match completed {
         SpokeResult::Ok(body) => body,
@@ -2248,8 +2660,13 @@ async fn expired_lease_retry_takes_over_and_settles() {
         .expect("reflection id")
         .to_string();
     tx2.commit().await.expect("commit completion");
+    drop(lease_of_tx2);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let replay = ready(
         adapter
             .generate_reflection(&mut tx, &principal(PRINCIPAL), request)
@@ -2260,6 +2677,7 @@ async fn expired_lease_retry_takes_over_and_settles() {
         reflection_id
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §5.2: a storage failure mid-staging surfaces as a retryable internal
@@ -2273,7 +2691,11 @@ async fn staging_storage_failure_rolls_back_the_partial_write() {
         .seed_grant(PRINCIPAL, &["records_write", "records_read"])
         .await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
 
     sqlx::query!("DROP TABLE memory_journal")
         .execute(&mut *tx)
@@ -2298,6 +2720,7 @@ async fn staging_storage_failure_rolls_back_the_partial_write() {
     assert_eq!(retry_class(refusal), "retryable");
     assert_eq!(harness.count(&mut tx, "memory_records").await, 1);
     tx.rollback().await.expect("rollback erases the stage");
+    drop(lease_of_tx);
 
     assert_eq!(harness.count_pool("memory_records").await, 0);
     assert_eq!(harness.count_pool("memory_receipts").await, 0);
@@ -2318,7 +2741,11 @@ async fn partial_publish_recovery_keeps_intent_pending_until_republish() {
         .await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let body = ready(
         adapter
             .capture(
@@ -2340,8 +2767,13 @@ async fn partial_publish_recovery_keeps_intent_pending_until_republish() {
         .expect("candidate id")
         .to_string();
     tx.commit().await.expect("commit capture");
+    drop(lease_of_tx);
 
-    let mut tx1 = harness.begin().await;
+    let mut lease_of_tx1 = harness.lease().await;
+    let mut tx1 = lease_of_tx1
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let stage = adapter
         .dismiss_candidate(
             &mut tx1,
@@ -2359,10 +2791,16 @@ async fn partial_publish_recovery_keeps_intent_pending_until_republish() {
         other => panic!("expected a journal pending stage, got {other:?}"),
     };
     tx1.commit().await.expect("commit stage");
+    drop(lease_of_tx1);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let targets = harness.targets(&mut tx, &receipt_id).await;
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
     assert!(!targets.is_empty(), "the staged intent owes file targets");
     assert!(harness.publish(&targets).await, "publication writes land");
     let torn = harness
@@ -2375,7 +2813,11 @@ async fn partial_publish_recovery_keeps_intent_pending_until_republish() {
         "torn bytes fail confirmation"
     );
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     assert_eq!(
         harness.targets(&mut tx, &receipt_id).await.len(),
         targets.len()
@@ -2391,9 +2833,14 @@ async fn partial_publish_recovery_keeps_intent_pending_until_republish() {
     assert_eq!(refusal.code, SpokeRejectCode::OutcomeUncertain);
     assert_eq!(retry_class(refusal), "uncertain");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
     assert!(harness.publish(&targets).await, "republish must confirm");
-    let mut tx2 = harness.begin().await;
+    let mut lease_of_tx2 = harness.lease().await;
+    let mut tx2 = lease_of_tx2
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let settled = adapter
         .settle_journal(&mut tx2, &SpaceId::new(SPACE), &receipt_id)
         .await;
@@ -2404,6 +2851,7 @@ async fn partial_publish_recovery_keeps_intent_pending_until_republish() {
     assert_eq!(body["status"], "committed");
     assert!(harness.targets(&mut tx2, &receipt_id).await.is_empty());
     tx2.commit().await.expect("commit settle");
+    drop(lease_of_tx2);
 }
 
 /// §5.2/F-002: a storage failure inside the settlement transaction — after
@@ -2417,7 +2865,11 @@ async fn settle_journal_storage_failure_reports_uncertain() {
         .await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx1 = harness.begin().await;
+    let mut lease_of_tx1 = harness.lease().await;
+    let mut tx1 = lease_of_tx1
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let stage = adapter
         .create_record(
             &mut tx1,
@@ -2437,13 +2889,23 @@ async fn settle_journal_storage_failure_reports_uncertain() {
         other => panic!("expected a journal pending stage, got {other:?}"),
     };
     tx1.commit().await.expect("commit stage");
+    drop(lease_of_tx1);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let targets = harness.targets(&mut tx, &receipt_id).await;
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
     assert!(harness.publish(&targets).await, "publication must confirm");
 
-    let mut tx2 = harness.begin().await;
+    let mut lease_of_tx2 = harness.lease().await;
+    let mut tx2 = lease_of_tx2
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     sqlx::query!("ALTER TABLE memory_journal RENAME TO memory_journal_broken")
         .execute(&mut *tx2)
         .await
@@ -2457,12 +2919,19 @@ async fn settle_journal_storage_failure_reports_uncertain() {
     tx2.rollback()
         .await
         .expect("rollback erases nothing further");
+    drop(lease_of_tx2);
 
     let state: String = sqlx::query_scalar!(
         "SELECT state FROM memory_journal WHERE receipt_id = ?",
         &receipt_id,
     )
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("intent");
     assert_eq!(state, "pending");
@@ -2491,7 +2960,13 @@ async fn complete_reflection_storage_failure_reports_uncertain() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed record");
     sqlx::query!(
@@ -2504,12 +2979,22 @@ async fn complete_reflection_storage_failure_reports_uncertain() {
         NOW,
         NOW,
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed profile");
 
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let state = ready(
         adapter
             .get_reflection_state(
@@ -2536,10 +3021,15 @@ async fn complete_reflection_storage_failure_reports_uncertain() {
         other => panic!("expected a reflection pending stage, got {other:?}"),
     };
     tx.commit().await.expect("commit lease");
+    drop(lease_of_tx);
 
     let effect = work.compose();
     let receipt_id = effect.receipt_id.clone();
-    let mut tx2 = harness.begin().await;
+    let mut lease_of_tx2 = harness.lease().await;
+    let mut tx2 = lease_of_tx2
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     sqlx::query!("ALTER TABLE memory_reflections RENAME TO memory_reflections_broken")
         .execute(&mut *tx2)
         .await
@@ -2549,12 +3039,19 @@ async fn complete_reflection_storage_failure_reports_uncertain() {
     assert_eq!(refusal.code, SpokeRejectCode::OutcomeUncertain);
     assert_eq!(retry_class(refusal), "uncertain");
     tx2.rollback().await.expect("rollback restores the table");
+    drop(lease_of_tx2);
 
     let status: String = sqlx::query_scalar!(
         "SELECT status FROM memory_receipts WHERE receipt_id = ?",
         &receipt_id,
     )
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("receipt");
     assert_eq!(status, "pending");
@@ -2574,7 +3071,11 @@ async fn canonical_review_decisions_journal_and_legacy_shapes_reject() {
 
     async fn capture(harness: &Harness, key: &str) -> String {
         let adapter = MemoryAdapter::new(true);
-        let mut tx = harness.begin().await;
+        let mut lease_of_tx = harness.lease().await;
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         let body = ready(
             adapter
                 .capture(
@@ -2592,6 +3093,7 @@ async fn canonical_review_decisions_journal_and_legacy_shapes_reject() {
                 .await,
         );
         tx.commit().await.expect("commit capture");
+        drop(lease_of_tx);
         body["result"]["candidate_ids"][0]
             .as_str()
             .expect("candidate id")
@@ -2605,7 +3107,11 @@ async fn canonical_review_decisions_journal_and_legacy_shapes_reject() {
         decision: Value,
         key: &str,
     ) -> SpokeResult<MemoryStage> {
-        let mut tx = harness.begin().await;
+        let mut lease_of_tx = harness.lease().await;
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         let result = adapter
             .review_candidate(
                 &mut tx,
@@ -2620,6 +3126,7 @@ async fn canonical_review_decisions_journal_and_legacy_shapes_reject() {
             )
             .await;
         tx.commit().await.expect("commit");
+        drop(lease_of_tx);
         result
     }
 
@@ -2627,7 +3134,13 @@ async fn canonical_review_decisions_journal_and_legacy_shapes_reject() {
         let result: Option<String> =
             sqlx::query_scalar("SELECT result_json FROM memory_journal WHERE receipt_id = ?")
                 .bind(receipt_id)
-                .fetch_one(&harness.pool)
+                .fetch_one(
+                    &mut *harness
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("journal intent");
         serde_json::from_str(&result.expect("result json")).expect("result json")
@@ -2669,7 +3182,13 @@ async fn canonical_review_decisions_journal_and_legacy_shapes_reject() {
     let content_json: String =
         sqlx::query_scalar("SELECT content_json FROM memory_records WHERE record_id = ?")
             .bind(record_id)
-            .fetch_one(&harness.pool)
+            .fetch_one(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("stored record");
     assert_eq!(
@@ -2738,7 +3257,13 @@ async fn canonical_review_decisions_journal_and_legacy_shapes_reject() {
     assert_eq!(harness.count_pool("memory_candidates").await, 5);
     let consumed: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates WHERE status = 'consumed'")
-            .fetch_one(&harness.pool)
+            .fetch_one(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("count consumed");
     assert_eq!(consumed, 4);
@@ -2762,7 +3287,11 @@ async fn canonical_fence_targets_transition_and_legacy_shapes_reject() {
         revision: u64,
         key: &str,
     ) -> SpokeResult<MemoryStage> {
-        let mut tx = harness.begin().await;
+        let mut lease_of_tx = harness.lease().await;
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         let result = adapter
             .fence_subject(
                 &mut tx,
@@ -2778,6 +3307,7 @@ async fn canonical_fence_targets_transition_and_legacy_shapes_reject() {
             )
             .await;
         tx.commit().await.expect("commit");
+        drop(lease_of_tx);
         result
     }
 
@@ -2863,7 +3393,13 @@ async fn canonical_fence_targets_transition_and_legacy_shapes_reject() {
         "SELECT status, fenced_contexts_json, revision FROM memory_subjects \
          WHERE space_id = 'sp_1' AND subject_id = 's_1'",
     )
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("subject row");
     assert_eq!(status, "fenced");
@@ -2944,7 +3480,11 @@ async fn recall_byte_budget_pages_advance_and_terminate() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["recall"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     seed_record(&mut tx, "rec_a", "aaaaaaaa", "2026-11-20T09:00:03.000Z").await;
     seed_record(
         &mut tx,
@@ -2994,7 +3534,11 @@ async fn recall_byte_budget_pages_advance_and_terminate() {
 
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["recall"]).await;
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     seed_record(&mut tx, "rec_ok", "aaaaaaaa", "2026-11-20T09:00:02.000Z").await;
     seed_record(
         &mut tx,
@@ -3040,6 +3584,7 @@ async fn recall_byte_budget_pages_advance_and_terminate() {
     assert_eq!(body["next_cursor"], Value::Null);
     assert_eq!(body["overflow_record_id"], "rec_tail");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §6.6/BUG-02: a caller-derived scalar carrying a newline cannot inject a
@@ -3049,7 +3594,11 @@ async fn record_projection_escapes_injected_front_matter() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["records_write"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let stage = adapter
         .create_record(
             &mut tx,
@@ -3104,6 +3653,7 @@ async fn record_projection_escapes_injected_front_matter() {
         "ctx\nvisibility: shared"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §6.8/BUG-02: the profile projection escapes both an open-vocabulary
@@ -3116,7 +3666,11 @@ async fn profile_projection_escapes_injected_front_matter() {
         .seed_grant(INJECTED_PRINCIPAL, &["profile_write"])
         .await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let stage = adapter
         .update_profile(
             &mut tx,
@@ -3174,6 +3728,7 @@ async fn profile_projection_escapes_injected_front_matter() {
         INJECTED_PRINCIPAL
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.7/MEM-R024/I-000056: records.update and records.delete run the fresh-effect
@@ -3208,7 +3763,13 @@ async fn update_and_delete_refuse_on_fenced_placement() {
         .bind(context)
         .bind(NOW)
         .bind(NOW)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed record");
     }
@@ -3218,7 +3779,13 @@ async fn update_and_delete_refuse_on_fenced_placement() {
     )
     .bind(SPACE)
     .bind(SUBJECT)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("fence context");
 
@@ -3240,7 +3807,11 @@ async fn update_and_delete_refuse_on_fenced_placement() {
         })
     };
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for result in [
         adapter
             .update_record(
@@ -3295,6 +3866,7 @@ async fn update_and_delete_refuse_on_fenced_placement() {
         SpokeResult::Ok(MemoryStage::JournalPending { .. })
     ));
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
     sqlx::query(
         "UPDATE memory_subjects SET status = 'fenced' \
@@ -3302,10 +3874,20 @@ async fn update_and_delete_refuse_on_fenced_placement() {
     )
     .bind(SPACE)
     .bind(SUBJECT)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("fence subject");
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for result in [
         adapter
             .update_record(
@@ -3329,6 +3911,7 @@ async fn update_and_delete_refuse_on_fenced_placement() {
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 0);
     assert_eq!(harness.count(&mut tx, "memory_journal").await, 0);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
     sqlx::query(
         "UPDATE memory_subjects SET status = 'active' \
@@ -3336,16 +3919,32 @@ async fn update_and_delete_refuse_on_fenced_placement() {
     )
     .bind(SPACE)
     .bind(SUBJECT)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("unfence subject");
     sqlx::query("DELETE FROM memory_subjects WHERE space_id = ? AND subject_id = ?")
         .bind(SPACE)
         .bind(SUBJECT)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("remove subject");
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for result in [
         adapter
             .update_record(
@@ -3368,6 +3967,7 @@ async fn update_and_delete_refuse_on_fenced_placement() {
     }
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 0);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.19/I-000059: deleting an already-tombstoned record under a fresh
@@ -3380,7 +3980,11 @@ async fn delete_of_tombstoned_rejects_and_the_key_still_replays() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["records_write"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     seed_record(&mut tx, "rec_1", "a record to delete", NOW).await;
     let delete = json!({
         "space_id": SPACE,
@@ -3396,18 +4000,33 @@ async fn delete_of_tombstoned_rejects_and_the_key_still_replays() {
         other => panic!("expected a journal pending stage, got {other:?}"),
     };
     tx.commit().await.expect("commit");
-    let mut tx = harness.begin().await;
+    drop(lease_of_tx);
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let targets = harness.targets(&mut tx, &receipt_id).await;
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
     assert!(harness.publish(&targets).await, "publication must confirm");
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let settled = adapter
         .settle_journal(&mut tx, &SpaceId::new(SPACE), &receipt_id)
         .await;
     assert!(matches!(settled, SpokeResult::Ok(_)), "settle: {settled:?}");
     tx.commit().await.expect("commit settle");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let repeat = adapter
         .delete_record(
             &mut tx,
@@ -3435,6 +4054,7 @@ async fn delete_of_tombstoned_rejects_and_the_key_still_replays() {
     let tombstone: Value = serde_json::from_str(&tombstone).expect("tombstone json");
     assert!(tombstone.get("deleted_at").is_some());
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
     sqlx::query(
         "UPDATE memory_subjects SET status = 'fenced' \
@@ -3442,10 +4062,20 @@ async fn delete_of_tombstoned_rejects_and_the_key_still_replays() {
     )
     .bind(SPACE)
     .bind(SUBJECT)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("fence subject");
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let replay = ready(
         adapter
             .delete_record(&mut tx, &principal(PRINCIPAL), delete)
@@ -3454,6 +4084,7 @@ async fn delete_of_tombstoned_rejects_and_the_key_still_replays() {
     assert_eq!(replay["status"], "committed");
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 1);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.13/C-102 parity/I-000050: an existing by-id row the principal's grants do
@@ -3469,7 +4100,11 @@ async fn uncovered_by_id_rows_read_as_not_found() {
     harness.seed_grant(STRANGER, &["records_read"]).await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let before = adapter
         .update_record(
             &mut tx,
@@ -3512,8 +4147,13 @@ async fn uncovered_by_id_rows_read_as_not_found() {
         .expect("candidate id")
         .to_string();
     tx.commit().await.expect("commit seeds");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for result in [
         adapter
             .dismiss_candidate(
@@ -3636,6 +4276,7 @@ async fn uncovered_by_id_rows_read_as_not_found() {
         "an uncovered record must be indistinguishable from a missing one",
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
     for (grant_id, shared_access, contexts) in [
         ("grt_split_shared", 1, "[\"c1\"]"),
@@ -3653,11 +4294,21 @@ async fn uncovered_by_id_rows_read_as_not_found() {
         .bind(contexts)
         .bind(shared_access)
         .bind(NOW)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed split grant");
     }
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for (record_id, key) in [
         ("rec_held", "pro-held-split"),
         ("rec_absent", "pro-absent-split"),
@@ -3685,6 +4336,7 @@ async fn uncovered_by_id_rows_read_as_not_found() {
         assert_eq!(refusal.message, format!("record {record_id} not found"));
     }
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// I-000053/I-000054: a request `filter: null` stages as absent and a selection
@@ -3709,7 +4361,13 @@ async fn null_filter_and_omitted_include_shared_survive_reflections() {
     .bind(SUBJECT)
     .bind(NOW)
     .bind(NOW)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed record");
     sqlx::query(
@@ -3722,7 +4380,13 @@ async fn null_filter_and_omitted_include_shared_survive_reflections() {
     .bind(r#"{"body":"a real personality","format":"markdown"}"#)
     .bind(NOW)
     .bind(NOW)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed profile");
     let adapter = MemoryAdapter::new(true);
@@ -3731,7 +4395,11 @@ async fn null_filter_and_omitted_include_shared_survive_reflections() {
         "context_ids": ["c1"]
     });
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let state = ready(
         adapter
             .get_reflection_state(
@@ -3758,13 +4426,19 @@ async fn null_filter_and_omitted_include_shared_survive_reflections() {
         other => panic!("expected a reflection pending stage, got {other:?}"),
     };
     tx.commit().await.expect("commit lease");
-    let mut tx2 = harness.begin().await;
+    drop(lease_of_tx);
+    let mut lease_of_tx2 = harness.lease().await;
+    let mut tx2 = lease_of_tx2
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let completed = adapter.complete_reflection(&mut tx2, work.compose()).await;
     let body = match completed {
         SpokeResult::Ok(body) => body,
         SpokeResult::Reject(reject) => panic!("completion rejected: {reject:?}"),
     };
     tx2.commit().await.expect("commit completion");
+    drop(lease_of_tx2);
     let reflection_id = body["result"]["reflection_id"]
         .as_str()
         .expect("reflection id")
@@ -3773,18 +4447,34 @@ async fn null_filter_and_omitted_include_shared_survive_reflections() {
     let stored_filter: Option<String> =
         sqlx::query_scalar("SELECT filter_json FROM memory_reflections WHERE reflection_id = ?")
             .bind(&reflection_id)
-            .fetch_one(&harness.pool)
+            .fetch_one(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("stored filter");
     assert_eq!(stored_filter.as_deref(), None);
 
     sqlx::query("UPDATE memory_reflections SET filter_json = 'null' WHERE reflection_id = ?")
         .bind(&reflection_id)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("null filter fixture");
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let listed = ready(
         adapter
             .list_reflections(
@@ -3812,6 +4502,7 @@ async fn null_filter_and_omitted_include_shared_survive_reflections() {
     assert_eq!(state["last_reflection_id"], reflection_id);
     assert_eq!(state["stale"], false);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// I-000055: a served operation that accepts the `cognition_filter` member in
@@ -3823,7 +4514,11 @@ async fn null_filter_and_omitted_include_shared_survive_reflections() {
 async fn cognition_filter_presence_rejects_at_every_pinned_boundary() {
     let harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
 
     let check = |label: &str, result: SpokeResult<MemoryStage>| {
         let refusal = reject(&result);
@@ -3919,6 +4614,7 @@ async fn cognition_filter_presence_rejects_at_every_pinned_boundary() {
         "memory.reflections.state"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// I-000061: the recall byte budget charges the serialized `Content` object,
@@ -3929,7 +4625,11 @@ async fn recall_byte_budget_charges_content_cognition() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["recall"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
 
     let reference =
         |id: &str| json!({ "kind": "knowledge_entry", "id": id, "namespace": "mindcore" });
@@ -4006,6 +4706,7 @@ async fn recall_byte_budget_charges_content_cognition() {
     assert_eq!(third["truncated"], false);
     assert_eq!(third["next_cursor"], Value::Null);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// The exact refusal every guarded read leaves while the subject has an
@@ -4144,7 +4845,11 @@ async fn unsettled_intent_withholds_guarded_reads() {
         .await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     seed_record(&mut tx, "rec_held", "a withheld record", NOW).await;
     let captured = ready(
         adapter
@@ -4167,8 +4872,13 @@ async fn unsettled_intent_withholds_guarded_reads() {
         .expect("candidate id")
         .to_string();
     tx.commit().await.expect("commit seeds");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for (op, result) in guarded_reads(&adapter, &mut tx, SPACE, SUBJECT, &candidate_id).await {
         assert!(
             matches!(result, SpokeResult::Ok(_)),
@@ -4176,19 +4886,31 @@ async fn unsettled_intent_withholds_guarded_reads() {
         );
     }
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
     for (index, state) in ["pending", "deferred", "quarantined"].iter().enumerate() {
         harness
             .seed_intent(&format!("rct_withheld_{index}"), SPACE, SUBJECT, state)
             .await;
-        let mut tx = harness.begin().await;
+        let mut lease_of_tx = harness.lease().await;
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         for (op, result) in guarded_reads(&adapter, &mut tx, SPACE, SUBJECT, &candidate_id).await {
             assert_unreconciled(op, &result, SUBJECT);
         }
         tx.rollback().await.expect("rollback");
+        drop(lease_of_tx);
         sqlx::query("UPDATE memory_journal SET state = 'applied' WHERE receipt_id = ?")
             .bind(format!("rct_withheld_{index}"))
-            .execute(&harness.pool)
+            .execute(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("apply intent");
     }
@@ -4199,7 +4921,11 @@ async fn unsettled_intent_withholds_guarded_reads() {
     harness
         .seed_intent("rct_other_space", "sp_2", SUBJECT, "pending")
         .await;
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for (op, result) in guarded_reads(&adapter, &mut tx, SPACE, SUBJECT, &candidate_id).await {
         assert!(
             matches!(result, SpokeResult::Ok(_)),
@@ -4207,15 +4933,21 @@ async fn unsettled_intent_withholds_guarded_reads() {
         );
     }
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
     harness
         .seed_intent("rct_reopened", SPACE, SUBJECT, "pending")
         .await;
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for (op, result) in guarded_reads(&adapter, &mut tx, SPACE, SUBJECT, &candidate_id).await {
         assert_unreconciled(op, &result, SUBJECT);
     }
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// An unsettled intent whose `targets_json` cannot decode still withholds:
@@ -4233,7 +4965,11 @@ async fn corrupt_unsettled_payload_still_refuses_unreconciled() {
         .await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     seed_record(&mut tx, "rec_held", "a withheld record", NOW).await;
     let captured = ready(
         adapter
@@ -4256,6 +4992,7 @@ async fn corrupt_unsettled_payload_still_refuses_unreconciled() {
         .expect("candidate id")
         .to_string();
     tx.commit().await.expect("commit seeds");
+    drop(lease_of_tx);
 
     harness
         .seed_intent("rct_corrupt", SPACE, SUBJECT, "pending")
@@ -4264,15 +5001,26 @@ async fn corrupt_unsettled_payload_still_refuses_unreconciled() {
         "UPDATE memory_journal SET targets_json = '{\"not\":\"array\"}' \
                  WHERE receipt_id = 'rct_corrupt'",
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("corrupt targets");
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for (op, result) in guarded_reads(&adapter, &mut tx, SPACE, SUBJECT, &candidate_id).await {
         assert_unreconciled(op, &result, SUBJECT);
     }
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §5.2/D-10 (F-001): a by-ID record read whose stored `content_json` cannot
@@ -4286,22 +5034,37 @@ async fn corrupt_record_content_still_refuses_unreconciled() {
     harness.seed_grant(PRINCIPAL, &["records_read"]).await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     seed_record(&mut tx, "rec_corrupt", "a withheld record", NOW).await;
     tx.commit().await.expect("commit seeds");
+    drop(lease_of_tx);
 
     sqlx::query(
         "UPDATE memory_records SET content_json = 'not json' \
                  WHERE record_id = 'rec_corrupt'",
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("corrupt content");
     harness
         .seed_intent("rct_corrupt_rec", SPACE, SUBJECT, "pending")
         .await;
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let result = adapter
         .get_record(
             &mut tx,
@@ -4311,12 +5074,23 @@ async fn corrupt_record_content_still_refuses_unreconciled() {
         .await;
     assert_unreconciled("memory.records.get", &result, SUBJECT);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
     sqlx::query("UPDATE memory_journal SET state = 'applied' WHERE receipt_id = 'rct_corrupt_rec'")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("apply intent");
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let result = adapter
         .get_record(
             &mut tx,
@@ -4332,6 +5106,7 @@ async fn corrupt_record_content_still_refuses_unreconciled() {
     );
     assert_eq!(retry_class(refusal), "retryable");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §5.2/D-10 (F-001): a by-ID candidate read whose stored `content_json`
@@ -4345,7 +5120,11 @@ async fn corrupt_candidate_content_still_refuses_unreconciled() {
     harness.seed_grant(PRINCIPAL, &["capture", "review"]).await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let captured = ready(
         adapter
             .capture(
@@ -4367,17 +5146,28 @@ async fn corrupt_candidate_content_still_refuses_unreconciled() {
         .expect("candidate id")
         .to_string();
     tx.commit().await.expect("commit seeds");
+    drop(lease_of_tx);
 
     sqlx::query("UPDATE memory_candidates SET content_json = 'not json' WHERE candidate_id = ?")
         .bind(candidate_id.as_str())
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("corrupt content");
     harness
         .seed_intent("rct_corrupt_cnd", SPACE, SUBJECT, "pending")
         .await;
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let result = adapter
         .get_candidate(
             &mut tx,
@@ -4387,12 +5177,23 @@ async fn corrupt_candidate_content_still_refuses_unreconciled() {
         .await;
     assert_unreconciled("memory.candidates.get", &result, SUBJECT);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
     sqlx::query("UPDATE memory_journal SET state = 'applied' WHERE receipt_id = 'rct_corrupt_cnd'")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("apply intent");
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let result = adapter
         .get_candidate(
             &mut tx,
@@ -4408,6 +5209,7 @@ async fn corrupt_candidate_content_still_refuses_unreconciled() {
     );
     assert_eq!(retry_class(refusal), "retryable");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// I-000050 wins over withholding: a nonexistent id, an uncovered row and a
@@ -4426,7 +5228,13 @@ async fn concealment_and_authorization_precede_the_withhold_probe() {
     .bind(PRINCIPAL)
     .bind(serde_json::to_string(&["records_read"]).expect("capabilities"))
     .bind(NOW)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed grant");
     sqlx::query(
@@ -4439,12 +5247,22 @@ async fn concealment_and_authorization_precede_the_withhold_probe() {
     .bind(PRINCIPAL)
     .bind(serde_json::to_string(&["capture"]).expect("capabilities"))
     .bind(NOW)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed capture grant");
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     sqlx::query(
         "INSERT INTO memory_records \
          (record_id, space_id, subject_id, kind, content_json, scope_visibility, \
@@ -4500,11 +5318,16 @@ async fn concealment_and_authorization_precede_the_withhold_probe() {
         .expect("candidate id")
         .to_string();
     tx.commit().await.expect("commit seeds");
+    drop(lease_of_tx);
 
     harness
         .seed_intent("rct_pending", SPACE, SUBJECT, "pending")
         .await;
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for (label, result) in [
         (
             "absent record id",
@@ -4584,6 +5407,7 @@ async fn concealment_and_authorization_precede_the_withhold_probe() {
         "a caller with no grant is refused before any existence check",
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// `memory.receipts.get` is never withheld: a pending intent for the same
@@ -4610,7 +5434,11 @@ async fn receipts_poll_serves_regardless_of_unsettled_intents() {
         .await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let committed_body = ready(
         adapter
             .capture(
@@ -4628,12 +5456,17 @@ async fn receipts_poll_serves_regardless_of_unsettled_intents() {
             .await,
     );
     tx.commit().await.expect("commit capture");
+    drop(lease_of_tx);
     let committed_receipt = committed_body["receipt_id"]
         .as_str()
         .expect("receipt id")
         .to_string();
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let pending = adapter
         .get_receipt(
             &mut tx,
@@ -4692,6 +5525,7 @@ async fn receipts_poll_serves_regardless_of_unsettled_intents() {
     assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized);
     assert_eq!(retry_class(refusal), "terminal");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// Mind admission (one served surface serves many Minds): admission runs before any existence
@@ -4713,14 +5547,24 @@ async fn unknown_ungranted_and_frozen_minds_answer_one_refusal() {
         .bind(space)
         .bind(status)
         .bind(NOW)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed space");
     }
 
     let mut envelopes: Vec<(String, serde_json::Value)> = Vec::new();
     for space in ["sp_absent", "sp_ungranted", "sp_frozen"] {
-        let mut tx = harness.begin().await;
+        let mut lease_of_tx = harness.lease().await;
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         for (op, result) in guarded_reads(&adapter, &mut tx, space, SUBJECT, "cnd_any").await {
             let refusal = reject(&result);
             assert_eq!(
@@ -4830,6 +5674,7 @@ async fn unknown_ungranted_and_frozen_minds_answer_one_refusal() {
             "nothing is staged in {space}"
         );
         tx.rollback().await.expect("rollback");
+        drop(lease_of_tx);
     }
     let messages: std::collections::HashSet<&serde_json::Value> =
         envelopes.iter().map(|(_, value)| value).collect();
@@ -4847,10 +5692,20 @@ async fn unknown_ungranted_and_frozen_minds_answer_one_refusal() {
     )
     .bind(PRINCIPAL)
     .bind(NOW)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed grant");
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let recall = adapter
         .recall(
             &mut tx,
@@ -4865,6 +5720,7 @@ async fn unknown_ungranted_and_frozen_minds_answer_one_refusal() {
         "a granted caller reads a frozen Mind: {recall:?}"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// `memory.spaces.list` takes its set from the registry's join: only the Minds
@@ -4882,7 +5738,11 @@ async fn spaces_list_returns_only_admitted_minds() {
     harness.seed_grant(PRINCIPAL, &["recall"]).await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for (id, owner) in [
         ("mind_beta", "o_list"),
         ("mind_alpha", "o_list"),
@@ -4907,8 +5767,13 @@ async fn spaces_list_returns_only_admitted_minds() {
         .await
         .expect("freeze mind_beta");
     tx.commit().await.expect("commit minds");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let body = ready(
         adapter
             .list_spaces(&mut tx, &principal("o_list"), json!({}))
@@ -4963,6 +5828,7 @@ async fn spaces_list_returns_only_admitted_minds() {
         "a space with no registry row is excluded even under a live grant"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// Mind admission reads only the caller's own grant rows: a stranger's malformed row in an
@@ -4982,13 +5848,23 @@ async fn a_strangers_malformed_grant_row_cannot_leak_a_mind() {
     .bind(SPACE)
     .bind(STRANGER)
     .bind(NOW)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed the stranger's malformed grant");
 
     let mut messages: std::collections::HashSet<String> = std::collections::HashSet::new();
     for space in [SPACE, "sp_absent"] {
-        let mut tx = harness.begin().await;
+        let mut lease_of_tx = harness.lease().await;
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         for (op, result) in guarded_reads(&adapter, &mut tx, space, SUBJECT, "cnd_any").await {
             let refusal = reject(&result);
             assert_eq!(
@@ -5033,6 +5909,7 @@ async fn a_strangers_malformed_grant_row_cannot_leak_a_mind() {
             "nothing is staged in {space}"
         );
         tx.rollback().await.expect("rollback");
+        drop(lease_of_tx);
     }
     assert_eq!(
         messages.len(),
@@ -5041,7 +5918,11 @@ async fn a_strangers_malformed_grant_row_cannot_leak_a_mind() {
     );
 
     harness.seed_grant(PRINCIPAL, &["recall"]).await;
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let pack = ready(
         adapter
             .recall(
@@ -5055,6 +5936,7 @@ async fn a_strangers_malformed_grant_row_cannot_leak_a_mind() {
     );
     assert!(pack["records"].is_array(), "{pack}");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// `memory.spaces.list` projects only Minds admission would admit: a Mind whose only live grant
@@ -5069,7 +5951,11 @@ async fn spaces_list_skips_a_mind_whose_only_grant_is_undecodable() {
     let harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
     let owner = "o_list";
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for id in ["mind_broken", "mind_extra", "mind_whole"] {
         let created = minds::create(
             &mut tx,
@@ -5110,8 +5996,13 @@ async fn spaces_list_skips_a_mind_whose_only_grant_is_undecodable() {
         .expect("corrupt one grant");
     }
     tx.commit().await.expect("commit minds");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let body = ready(
         adapter
             .list_spaces(&mut tx, &principal(owner), json!({}))
@@ -5158,6 +6049,7 @@ async fn spaces_list_skips_a_mind_whose_only_grant_is_undecodable() {
         "a live decodable row admits beside a broken one: {mixed:?}"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// An undecodable grant row is invisible, not fatal: admission decodes row by row, so a good row
@@ -5178,12 +6070,22 @@ async fn a_good_grant_after_an_undecodable_row_still_admits() {
              VALUES ('{grant_id}', '{SPACE}', NULL, '{PRINCIPAL}', {capabilities}, '[]', 0, \
               NULL, NULL, 1, '{NOW}')"
         )))
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("insert grant");
     }
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let pack = ready(
         adapter
             .recall(
@@ -5200,6 +6102,7 @@ async fn a_good_grant_after_an_undecodable_row_still_admits() {
         "the good row after the bad one still admits the caller: {pack}"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// A create against an existing space needs space-wide `admin`, and its refusal is the fixed
@@ -5211,7 +6114,11 @@ async fn create_of_an_existing_space_without_admin_answers_the_admission_refusal
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["recall"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
 
     let refused = adapter
         .create_space(
@@ -5257,6 +6164,7 @@ async fn create_of_an_existing_space_without_admin_answers_the_admission_refusal
         "the shared coverage refusal is unchanged: {freeze_reject:?}"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// A create of a new id needs no grant — an authenticated principal creates — and it writes the
@@ -5266,7 +6174,11 @@ async fn create_of_an_existing_space_without_admin_answers_the_admission_refusal
 async fn create_of_a_new_id_writes_the_creators_one_default_grant() {
     let harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
 
     let body = ready(
         adapter
@@ -5332,6 +6244,7 @@ async fn create_of_a_new_id_writes_the_creators_one_default_grant() {
     );
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 1);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// The dedup probe answers before the grant and freeze checks (`ports.rs:333-339`): after the
@@ -5343,24 +6256,45 @@ async fn a_retained_create_receipt_answers_before_the_grant_and_freeze_checks() 
     let adapter = MemoryAdapter::new(true);
     let request = json!({ "space_id": "sp_replay", "idempotency_key": "create-replay" });
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let first = ready(
         adapter
             .create_space(&mut tx, &principal(PRINCIPAL), request.clone())
             .await,
     );
     tx.commit().await.expect("commit");
+    drop(lease_of_tx);
 
     sqlx::query("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = 'sp_replay'")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("freeze the mind");
     sqlx::query("DELETE FROM memory_grants WHERE space_id = 'sp_replay'")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("revoke the creator's grant");
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let replay = ready(
         adapter
             .create_space(&mut tx, &principal(PRINCIPAL), request)
@@ -5382,6 +6316,7 @@ async fn a_retained_create_receipt_answers_before_the_grant_and_freeze_checks() 
     );
     assert_eq!(harness.count(&mut tx, "memory_receipts").await, 1);
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// §7.0.5 on the create path: the same key with a different payload is `IDEMPOTENCY_CONFLICT` and
@@ -5392,7 +6327,11 @@ async fn a_create_key_reused_with_a_different_display_name_rejects_as_idempotenc
     let harness = Harness::open().await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     ready(
         adapter
             .create_space(
@@ -5407,8 +6346,13 @@ async fn a_create_key_reused_with_a_different_display_name_rejects_as_idempotenc
             .await,
     );
     tx.commit().await.expect("commit");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let before = harness.count(&mut tx, "memory_receipts").await;
     let refused = adapter
         .create_space(
@@ -5437,6 +6381,7 @@ async fn a_create_key_reused_with_a_different_display_name_rejects_as_idempotenc
         "a conflicting key writes no second space"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// A frozen space under a caller holding space-wide `admin` answers `SPACE_FROZEN`, and stages no
@@ -5447,11 +6392,21 @@ async fn create_of_a_frozen_space_under_admin_answers_space_frozen() {
     harness.seed_grant(PRINCIPAL, &["admin"]).await;
     sqlx::query("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
         .bind(SPACE)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("freeze the space");
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
 
     let refused = adapter
         .create_space(
@@ -5474,6 +6429,7 @@ async fn create_of_a_frozen_space_under_admin_answers_space_frozen() {
         "the seeded admin row is the only grant: create added none"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// A repeat create by an admin under a fresh key changes no space, grant or revision, and leaves
@@ -5488,7 +6444,11 @@ async fn a_repeat_create_under_a_fresh_key_writes_one_receipt_and_nothing_else()
     harness.seed_grant(PRINCIPAL, &["admin"]).await;
     let adapter = MemoryAdapter::new(true);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let first = ready(
         adapter
             .create_space(
@@ -5503,6 +6463,7 @@ async fn a_repeat_create_under_a_fresh_key_writes_one_receipt_and_nothing_else()
             .await,
     );
     tx.commit().await.expect("commit");
+    drop(lease_of_tx);
     assert_eq!(first["result"]["created"], json!(true));
     assert_eq!(first["result"]["revision"], json!(1));
     assert_eq!(first["result"]["status"], json!("active"));
@@ -5512,7 +6473,11 @@ async fn a_repeat_create_under_a_fresh_key_writes_one_receipt_and_nothing_else()
         "the first key recorded one receipt"
     );
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let before = harness.mind_rows(&mut tx, "sp_repeat").await;
     assert!(
         before.0.is_some() && before.1.is_some() && before.2.is_some(),
@@ -5549,8 +6514,13 @@ async fn a_repeat_create_under_a_fresh_key_writes_one_receipt_and_nothing_else()
     );
     assert_eq!(creator["expires_at"], Value::Null, "never expiring");
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let repeat = ready(
         adapter
             .create_space(
@@ -5592,6 +6562,7 @@ async fn a_repeat_create_under_a_fresh_key_writes_one_receipt_and_nothing_else()
         "one receipt per key, nothing more"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// `admitted_mind` is the Mind admission the three faces share: an unknown Mind, an unadmitted
@@ -5616,7 +6587,13 @@ async fn admitted_mind_answers_one_refusal_and_names_the_registered_collection()
         .bind(space)
         .bind(status)
         .bind(NOW)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed space");
     }
@@ -5628,13 +6605,13 @@ async fn admitted_mind_answers_one_refusal_and_names_the_registered_collection()
     )
     .bind(STRANGER)
     .bind(NOW)
-    .execute(&harness.pool)
+    .execute(&mut *harness.connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("seed the stranger's grant");
 
     let mut refusals = Vec::new();
     for space in ["sp_absent", "sp_ungranted", "sp_frozen", SPACE] {
-        let refused = mindcore_spoke::admitted_mind(&harness.pool, PRINCIPAL, space)
+        let refused = mindcore_spoke::admitted_mind(&harness.connection, PRINCIPAL, space)
             .await
             .expect_err("the Mind is not admitted");
         assert_eq!(
@@ -5655,7 +6632,11 @@ async fn admitted_mind_answers_one_refusal_and_names_the_registered_collection()
         );
     }
 
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let created = minds::create(
         &mut tx,
         &CreateMind {
@@ -5667,8 +6648,9 @@ async fn admitted_mind_answers_one_refusal_and_names_the_registered_collection()
     .await;
     assert!(matches!(created, SpokeResult::Ok(_)), "create: {created:?}");
     tx.commit().await.expect("commit mind");
+    drop(lease_of_tx);
 
-    let admitted = mindcore_spoke::admitted_mind(&harness.pool, PRINCIPAL, "mind_admitted")
+    let admitted = mindcore_spoke::admitted_mind(&harness.connection, PRINCIPAL, "mind_admitted")
         .await
         .expect("an admitted Mind is answered");
     assert_eq!(
@@ -5682,7 +6664,7 @@ async fn admitted_mind_answers_one_refusal_and_names_the_registered_collection()
         "the admission names the carrier entry the create wrote"
     );
     assert_eq!(
-        mindcore_spoke::admitted_carrier_entry(&harness.pool, PRINCIPAL, "mind_admitted")
+        mindcore_spoke::admitted_carrier_entry(&harness.connection, PRINCIPAL, "mind_admitted")
             .await
             .expect("the carrier entry is answered"),
         admitted.carrier_entry_id,
@@ -5697,7 +6679,11 @@ async fn capture_preserves_a_full_document_quote_span_and_derives_the_wire_span(
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["capture"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let quote_span = json!({
         "document_ref": { "collection": "mind:spc_wren", "entry_id": "spec.rules" },
         "version": 2,
@@ -5743,6 +6729,7 @@ async fn capture_preserves_a_full_document_quote_span_and_derives_the_wire_span(
         "the full quote span is preserved and the wire span derived from its byte range"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }
 
 /// AC: a legacy `{start, end}` capture anchor stays stored unchanged — it keeps the derived
@@ -5752,7 +6739,11 @@ async fn legacy_minimal_capture_anchor_stays_stored_and_unpromoted() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["capture"]).await;
     let adapter = MemoryAdapter::new(true);
-    let mut tx = harness.begin().await;
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let request = json!({
         "space_id": SPACE,
         "subject_id": SUBJECT,
@@ -5790,4 +6781,5 @@ async fn legacy_minimal_capture_anchor_stays_stored_and_unpromoted() {
         "the legacy quote span is preserved, never promoted to a full document anchor"
     );
     tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
 }

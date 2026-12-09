@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use sqlx::{Row, SqlitePool};
+use sqlx::Row;
 use tempfile::TempDir;
 
 use mindcore_knowledge::{CanonicalCompiler, VERSION};
@@ -24,7 +24,7 @@ use mindcore_spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
 use mindcore_sqlite::projection::{
     replace_document, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow,
 };
-use mindcore_sqlite::MindStore;
+use mindcore_sqlite::{ConnectionHandle, MindStore};
 use spoke_operations::SpokeResult;
 
 const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -166,11 +166,11 @@ async fn store_fence_tracks_the_published_commit_and_version() {
 async fn rule_reader_rejects_projection_from_another_commit_at_the_same_version() {
     let temp = TempDir::new().unwrap();
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compile()),
     )
     .await;
@@ -179,10 +179,10 @@ async fn rule_reader_rejects_projection_from_another_commit_at_the_same_version(
     };
     assert!(matches!(
         load_hard_rules(
-            &pool,
+            &connection,
             &documents,
             "mind_a",
-            &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+            &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
             &fence,
         )
         .await,
@@ -196,9 +196,9 @@ async fn store(temp: &TempDir) -> MindStore {
         .expect("a migrated store");
     // Migration `0008` owns `revoked_at`; assert the real migration applied instead of
     // repairing the schema in the test, so a broken `0008` cannot stay invisible.
-    let pool = store.pool();
+    let connection = store.connection();
     let columns = sqlx::query("SELECT name FROM pragma_table_info('knowledge_entries')")
-        .fetch_all(&pool)
+        .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the entry table's columns");
     assert!(
@@ -307,8 +307,8 @@ fn compile_of(bytes: &[u8]) -> Compilation {
     compiled
 }
 
-async fn seed(pool: &SqlitePool, rows: &ProjectionRows) {
-    match replace_document(pool, None, rows).await {
+async fn seed(connection: &ConnectionHandle, rows: &ProjectionRows) {
+    match replace_document(connection, None, rows).await {
         SpokeResult::Ok(true) => {}
         SpokeResult::Ok(false) => panic!("the fixture write was fenced"),
         SpokeResult::Reject(reject) => panic!("the fixture rows were refused: {reject:?}"),
@@ -316,7 +316,7 @@ async fn seed(pool: &SqlitePool, rows: &ProjectionRows) {
 }
 
 async fn entry(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
     payload: Value,
@@ -331,20 +331,20 @@ async fn entry(
     .bind(entry_id)
     .bind(payload.to_string())
     .bind(superseded_by)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the fixture entry");
 }
 
 async fn admission(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     suppression: &dyn RuleSuppression,
 ) -> FrameAdmission {
     let mut admission = FrameAdmission::default();
     let sections = sqlx::query("SELECT entry_id, section_id FROM sections WHERE collection = ?")
         .bind(collection)
-        .fetch_all(pool)
+        .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .unwrap();
     for row in sections {
@@ -363,7 +363,7 @@ async fn admission(
          AND superseded_by IS NULL AND revoked_at IS NULL AND json_extract(payload, '$.entry_type') = 'rule'",
     )
     .bind(collection)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .unwrap();
     for row in facts {
@@ -380,13 +380,21 @@ async fn admission(
 }
 
 async fn load(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &MemoryDocumentStore,
     collection: &str,
     suppression: &dyn RuleSuppression,
 ) -> RuleSet {
-    let admission = admission(pool, collection, suppression).await;
-    match load_hard_rules(pool, store, collection, &admission, &SyntheticFence::new()).await {
+    let admission = admission(connection, collection, suppression).await;
+    match load_hard_rules(
+        connection,
+        store,
+        collection,
+        &admission,
+        &SyntheticFence::new(),
+    )
+    .await
+    {
         SpokeResult::Ok(rules) => rules,
         SpokeResult::Reject(reject) => panic!("the rules were refused: {reject:?}"),
     }
@@ -414,17 +422,23 @@ fn expect_rule_fact<'a>(rules: &'a RuleSet, entry_id: &str) -> &'a RuleFact {
 async fn hard_rule_sections_are_loaded_whole_at_the_pinned_version() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert_eq!(rules.rules.len(), 2, "{:?}", rules.rules);
     assert!(rules.conflicts.is_empty());
     for section in &compiled.sections {
@@ -452,17 +466,23 @@ async fn hard_rule_sections_are_loaded_whole_at_the_pinned_version() {
 async fn procedures_are_loaded_whole_in_position_order_beside_the_rules() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish_bytes(&documents, "mind_a", "spec.proc", PROCEDURE_BYTES).await;
     let compiled = compile_of(PROCEDURE_BYTES);
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.proc", version, PROCEDURE_BYTES, &compiled),
     )
     .await;
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert_eq!(rules.rules.len(), 1, "{:?}", rules.rules);
     assert_eq!(
         rules
@@ -499,12 +519,12 @@ async fn procedures_are_loaded_whole_in_position_order_beside_the_rules() {
 async fn an_unprovable_procedure_is_named_and_skipped_not_refused() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish_bytes(&documents, "mind_a", "spec.proc", PROCEDURE_BYTES).await;
     let compiled = compile_of(PROCEDURE_BYTES);
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.proc", version, PROCEDURE_BYTES, &compiled),
     )
     .await;
@@ -515,11 +535,17 @@ async fn an_unprovable_procedure_is_named_and_skipped_not_refused() {
     .bind("0".repeat(32))
     .bind("mind_a")
     .bind("spec.proc")
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the tampered row");
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert_eq!(rules.rules.len(), 1);
     assert_eq!(
         rules
@@ -547,12 +573,12 @@ async fn an_unprovable_procedure_is_named_and_skipped_not_refused() {
 async fn a_procedure_without_an_obtainable_head_is_named_and_the_load_succeeds() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish_bytes(&documents, "mind_a", "spec.proc-only", PROCEDURE_ONLY_BYTES).await;
     let compiled = compile_of(PROCEDURE_ONLY_BYTES);
     seed(
-        &pool,
+        &connection,
         &rows(
             "mind_a",
             "spec.proc-only",
@@ -564,15 +590,22 @@ async fn a_procedure_without_an_obtainable_head_is_named_and_the_load_succeeds()
     .await;
 
     let suppression = SyntheticSuppression::new();
-    let procedure_admission = admission(&pool, "mind_a", &suppression).await;
+    let procedure_admission = admission(&connection, "mind_a", &suppression).await;
     let absent = SyntheticFence::new().without("mind_a", "spec.proc-only");
-    let rules =
-        match load_hard_rules(&pool, &documents, "mind_a", &procedure_admission, &absent).await {
-            SpokeResult::Ok(rules) => rules,
-            SpokeResult::Reject(reject) => {
-                panic!("a procedure without a published head refused the load: {reject:?}")
-            }
-        };
+    let rules = match load_hard_rules(
+        &connection,
+        &documents,
+        "mind_a",
+        &procedure_admission,
+        &absent,
+    )
+    .await
+    {
+        SpokeResult::Ok(rules) => rules,
+        SpokeResult::Reject(reject) => {
+            panic!("a procedure without a published head refused the load: {reject:?}")
+        }
+    };
     assert!(rules.rules.is_empty());
     assert!(rules.procedures.is_empty());
     assert_eq!(
@@ -587,13 +620,13 @@ async fn a_procedure_without_an_obtainable_head_is_named_and_the_load_succeeds()
     let version = publish_bytes(&documents, "mind_a", "spec.rules", BYTES).await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
-    let rules_admission = admission(&pool, "mind_a", &suppression).await;
+    let rules_admission = admission(&connection, "mind_a", &suppression).await;
     let absent = SyntheticFence::new().without("mind_a", "spec.rules");
-    match load_hard_rules(&pool, &documents, "mind_a", &rules_admission, &absent).await {
+    match load_hard_rules(&connection, &documents, "mind_a", &rules_admission, &absent).await {
         SpokeResult::Ok(rules) => panic!("a rule without a published head was served: {rules:?}"),
         SpokeResult::Reject(reject) => {
             assert!(
@@ -611,19 +644,19 @@ async fn a_procedure_without_an_obtainable_head_is_named_and_the_load_succeeds()
 async fn a_suppressed_procedure_is_not_loaded() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish_bytes(&documents, "mind_a", "spec.proc", PROCEDURE_BYTES).await;
     let compiled = compile_of(PROCEDURE_BYTES);
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.proc", version, PROCEDURE_BYTES, &compiled),
     )
     .await;
 
     let suppression =
         SyntheticSuppression::new().with("spec.proc", "first", Suppression::Suppressed);
-    let rules = load(&pool, &documents, "mind_a", &suppression).await;
+    let rules = load(&connection, &documents, "mind_a", &suppression).await;
     assert_eq!(
         rules
             .procedures
@@ -641,7 +674,7 @@ async fn a_suppressed_procedure_is_not_loaded() {
 async fn a_section_whose_bytes_do_not_hash_to_its_digest_is_refused() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
@@ -653,12 +686,12 @@ async fn a_section_whose_bytes_do_not_hash_to_its_digest_is_refused() {
         .expect("the rule section");
     rule.byte_end += 1;
 
-    seed(&pool, &rows).await;
+    seed(&connection, &rows).await;
     match load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
-        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+        &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
         &SyntheticFence::new(),
     )
     .await
@@ -679,12 +712,12 @@ async fn a_section_whose_bytes_do_not_hash_to_its_digest_is_refused() {
 async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
@@ -692,14 +725,14 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
     sqlx::query(
         "UPDATE projection_cursors SET projected_version = 2 WHERE entry_id = 'spec.rules'",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("move the cursor off its row");
     match load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
-        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+        &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
         &SyntheticFence::new(),
     )
     .await
@@ -714,14 +747,14 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
     }
 
     sqlx::query("DELETE FROM projection_cursors WHERE entry_id = 'spec.rules'")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("drop the cursor row");
     match load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
-        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+        &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
         &SyntheticFence::new(),
     )
     .await
@@ -744,12 +777,12 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
 async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
@@ -763,10 +796,10 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
         },
     );
     match load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
-        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+        &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
         &advanced,
     )
     .await
@@ -791,10 +824,10 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
         },
     );
     match load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
-        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+        &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
         &rewritten,
     )
     .await
@@ -811,7 +844,13 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
     }
 
     // The published head naming the projected version and commit keeps the pinned hydration.
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert_eq!(rules.rules.len(), 2, "{:?}", rules.rules);
     assert!(rules.rules.iter().all(|section| section.version == version));
 }
@@ -823,12 +862,16 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
 async fn a_hidden_rule_behind_the_head_neither_refuses_nor_leaks_into_the_load() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let compiled = compile();
     for entry_id in ["spec.a", "spec.hidden"] {
         let version = publish(&documents, "mind_a", entry_id).await;
-        seed(&pool, &rows("mind_a", entry_id, version, BYTES, &compiled)).await;
+        seed(
+            &connection,
+            &rows("mind_a", entry_id, version, BYTES, &compiled),
+        )
+        .await;
     }
 
     let fence = SyntheticFence::new().with(
@@ -842,8 +885,8 @@ async fn a_hidden_rule_behind_the_head_neither_refuses_nor_leaks_into_the_load()
     let suppression = SyntheticSuppression::new()
         .with("spec.hidden", "keep", Suppression::Suppressed)
         .with("spec.hidden", "optional", Suppression::Conflict);
-    let admission = admission(&pool, "mind_a", &suppression).await;
-    let rules = match load_hard_rules(&pool, &documents, "mind_a", &admission, &fence).await {
+    let admission = admission(&connection, "mind_a", &suppression).await;
+    let rules = match load_hard_rules(&connection, &documents, "mind_a", &admission, &fence).await {
         SpokeResult::Ok(rules) => rules,
         SpokeResult::Reject(reject) => panic!("a hidden stale head refused the load: {reject:?}"),
     };
@@ -873,19 +916,19 @@ async fn a_hidden_rule_behind_the_head_neither_refuses_nor_leaks_into_the_load()
 async fn a_valid_successor_suppresses_the_old_rule() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
 
     let suppression =
         SyntheticSuppression::new().with("spec.rules", "keep", Suppression::Suppressed);
-    let rules = load(&pool, &documents, "mind_a", &suppression).await;
+    let rules = load(&connection, &documents, "mind_a", &suppression).await;
     assert!(rules.conflicts.is_empty());
     assert!(
         rules
@@ -904,17 +947,21 @@ async fn a_valid_successor_suppresses_the_old_rule() {
 async fn an_unadmitted_stale_rule_neither_refuses_nor_leaks_into_the_load() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let compiled = compile();
     for (entry_id, stale) in [("spec.a", false), ("spec.hidden", true)] {
         let version = publish(&documents, "mind_a", entry_id).await;
-        seed(&pool, &rows("mind_a", entry_id, version, BYTES, &compiled)).await;
+        seed(
+            &connection,
+            &rows("mind_a", entry_id, version, BYTES, &compiled),
+        )
+        .await;
         if stale {
             sqlx::query(
                 "UPDATE projection_cursors SET projected_version = 2 WHERE entry_id = 'spec.hidden'",
             )
-            .execute(&pool)
+            .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("move the hidden rule's cursor off its row");
         }
@@ -925,7 +972,7 @@ async fn an_unadmitted_stale_rule_neither_refuses_nor_leaks_into_the_load() {
     let suppression = SyntheticSuppression::new()
         .with("spec.hidden", "keep", Suppression::Suppressed)
         .with("spec.hidden", "optional", Suppression::Suppressed);
-    let rules = load(&pool, &documents, "mind_a", &suppression).await;
+    let rules = load(&connection, &documents, "mind_a", &suppression).await;
     assert!(rules.conflicts.is_empty());
     assert_eq!(
         rules.rules.len(),
@@ -952,18 +999,18 @@ async fn an_unadmitted_stale_rule_neither_refuses_nor_leaks_into_the_load() {
 async fn a_conflicting_suppression_is_reported_not_returned() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
 
     let suppression = SyntheticSuppression::new().with("spec.rules", "keep", Suppression::Conflict);
-    let rules = load(&pool, &documents, "mind_a", &suppression).await;
+    let rules = load(&connection, &documents, "mind_a", &suppression).await;
     assert!(
         rules
             .rules
@@ -989,10 +1036,10 @@ async fn a_conflicting_suppression_is_reported_not_returned() {
 async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "rule.keep",
         json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "keep"}),
@@ -1000,7 +1047,7 @@ async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
     )
     .await;
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "rule.old",
         json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "old"}),
@@ -1008,7 +1055,7 @@ async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
     )
     .await;
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "note.soft",
         json!({"entry_type": "note", "canonical_name": "soft"}),
@@ -1016,7 +1063,7 @@ async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
     )
     .await;
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "rule.gone",
         json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "gone"}),
@@ -1027,11 +1074,17 @@ async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
         "UPDATE knowledge_entries SET revoked_at = '2026-12-02T00:00:00Z' \
          WHERE collection = 'mind_a' AND entry_id = 'rule.gone'",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the revocation marker");
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert_eq!(rules.facts.len(), 1, "{:?}", rules.facts);
     assert_eq!(
         expect_rule_fact(&rules, "rule.keep").payload["entry_type"],
@@ -1048,7 +1101,7 @@ async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
 async fn a_fact_anchor_round_trips_unchanged() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let anchor = json!({
         "schema_version": 1,
@@ -1066,9 +1119,15 @@ async fn a_fact_anchor_round_trips_unchanged() {
         "canonical_name": "keep",
         "source_anchor": anchor.clone(),
     });
-    entry(&pool, "mind_a", "rule.keep", payload.clone(), None).await;
+    entry(&connection, "mind_a", "rule.keep", payload.clone(), None).await;
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     let fact = expect_rule_fact(&rules, "rule.keep");
     assert_eq!(fact.source_anchor, Some(anchor));
     assert_eq!(fact.payload, payload);
@@ -1078,16 +1137,16 @@ async fn a_fact_anchor_round_trips_unchanged() {
 async fn fact_admission_is_independent_of_section_suppression() {
     let temp = TempDir::new().unwrap();
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compile()),
     )
     .await;
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "spec.rules",
         json!({
@@ -1096,13 +1155,13 @@ async fn fact_admission_is_independent_of_section_suppression() {
         None,
     )
     .await;
-    let mut decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    let mut decision = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
     let admitted = decision
         .facts
         .remove(&("mind_a".into(), "spec.rules".into()))
         .unwrap();
     let result = load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
         &decision,
@@ -1120,7 +1179,7 @@ async fn fact_admission_is_independent_of_section_suppression() {
         .values_mut()
         .for_each(|value| *value = Suppression::Suppressed);
     let result = load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
         &decision,
@@ -1132,10 +1191,10 @@ async fn fact_admission_is_independent_of_section_suppression() {
     );
 
     sqlx::query("UPDATE knowledge_entries SET payload = json_set(payload, '$.disclosure', 'owner-private'), revision = revision + 1 WHERE collection = 'mind_a' AND entry_id = 'spec.rules'")
-        .execute(&pool).await.unwrap();
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection")).await.unwrap();
     assert!(matches!(
         load_hard_rules(
-            &pool,
+            &connection,
             &documents,
             "mind_a",
             &decision,
@@ -1150,26 +1209,26 @@ async fn fact_admission_is_independent_of_section_suppression() {
 async fn admitted_fact_changed_to_non_rule_or_deleted_refuses() {
     let temp = TempDir::new().unwrap();
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "rule.keep",
         json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "keep"}),
         None,
     )
     .await;
-    let decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    let decision = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
     assert!(matches!(
-        load_hard_rules(&pool, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
+        load_hard_rules(&connection, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
         SpokeResult::Ok(rules) if rules.facts.len() == 1 && rules.facts[0].entry_id == "rule.keep"
     ));
     sqlx::query("UPDATE knowledge_entries SET revoked_at = '2026-12-02T00:00:00Z' WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
-        .execute(&pool).await.unwrap();
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection")).await.unwrap();
     assert!(matches!(
         load_hard_rules(
-            &pool,
+            &connection,
             &documents,
             "mind_a",
             &decision,
@@ -1179,12 +1238,12 @@ async fn admitted_fact_changed_to_non_rule_or_deleted_refuses() {
         SpokeResult::Reject(_)
     ));
     sqlx::query("UPDATE knowledge_entries SET revoked_at = NULL WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
-        .execute(&pool).await.unwrap();
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection")).await.unwrap();
     sqlx::query("UPDATE knowledge_entries SET payload = json_set(payload, '$.entry_type', 'note'), revision = revision + 1 WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
-        .execute(&pool).await.unwrap();
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection")).await.unwrap();
     assert!(matches!(
         load_hard_rules(
-            &pool,
+            &connection,
             &documents,
             "mind_a",
             &decision,
@@ -1194,27 +1253,27 @@ async fn admitted_fact_changed_to_non_rule_or_deleted_refuses() {
         SpokeResult::Reject(_)
     ));
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "rule.delete",
         json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "delete"}),
         None,
     )
     .await;
-    let decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    let decision = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
     assert!(matches!(
-        load_hard_rules(&pool, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
+        load_hard_rules(&connection, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
         SpokeResult::Ok(rules) if rules.facts.len() == 1 && rules.facts[0].entry_id == "rule.delete"
     ));
     sqlx::query(
         "DELETE FROM knowledge_entries WHERE collection = 'mind_a' AND entry_id = 'rule.delete'",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .unwrap();
     assert!(matches!(
         load_hard_rules(
-            &pool,
+            &connection,
             &documents,
             "mind_a",
             &decision,
@@ -1231,18 +1290,18 @@ async fn admitted_fact_changed_to_non_rule_or_deleted_refuses() {
 async fn the_reader_names_one_collection_and_reads_nothing_outside_it() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let compiled = compile();
     for (collection, entry_id) in [("mind_a", "spec.a"), ("mind_b", "spec.b")] {
         let version = publish(&documents, collection, entry_id).await;
         seed(
-            &pool,
+            &connection,
             &rows(collection, entry_id, version, BYTES, &compiled),
         )
         .await;
         entry(
-            &pool,
+            &connection,
             collection,
             "rule.keep",
             json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "keep"}),
@@ -1251,7 +1310,13 @@ async fn the_reader_names_one_collection_and_reads_nothing_outside_it() {
         .await;
     }
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert!(rules
         .rules
         .iter()

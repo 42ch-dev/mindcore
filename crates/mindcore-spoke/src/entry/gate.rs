@@ -2239,7 +2239,7 @@ mod tests {
                 .with_host_services(bare_services().clone()),
         );
         let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
-        expect_ok(activation::activate(&db.pool).await, "activation");
+        expect_ok(activation::activate(&db.connection).await, "activation");
         Fixture {
             _temp: temp,
             authorities,
@@ -2261,7 +2261,7 @@ mod tests {
             crate::entry::TenantRepos::new(Arc::clone(&authorities)).with_host_services(services),
         );
         let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
-        expect_ok(activation::activate(&db.pool).await, "activation");
+        expect_ok(activation::activate(&db.connection).await, "activation");
         Fixture {
             _temp: temp,
             authorities,
@@ -2285,6 +2285,18 @@ mod tests {
         }
     }
 
+    impl Fixture {
+        /// The tenant's one connection, leased for one fixture statement: the temporary lease
+        /// returns to the handle when the statement it drives ends.
+        async fn lease(&self) -> mindcore_sqlite::ConnectionLease {
+            self.db
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection")
+        }
+    }
+
     /// Q01-AC2: a normal labelled write stages, publishes and reads on the host's worker — the
     /// hand-off is not reserved for the replay and settlement paths.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2305,7 +2317,7 @@ mod tests {
         };
 
         let receipt =
-            match super::write(&fixture.db.pool, &fixture.store, &request, &services).await {
+            match super::write(&fixture.db.connection, &fixture.store, &request, &services).await {
                 SpokeResult::Ok(receipt) => receipt,
                 SpokeResult::Reject(reject) => panic!("the write: {reject:?}"),
             };
@@ -2348,7 +2360,7 @@ mod tests {
         };
 
         let receipt =
-            match super::write(&fixture.db.pool, &fixture.store, &request, &services).await {
+            match super::write(&fixture.db.connection, &fixture.store, &request, &services).await {
                 SpokeResult::Ok(receipt) => receipt,
                 SpokeResult::Reject(reject) => panic!("the write: {reject:?}"),
             };
@@ -2360,7 +2372,7 @@ mod tests {
         );
         // The worker committed the fence through the host executor, so the connection is back.
         let fence = expect_ok(
-            super::publish_fence(&fixture.db.pool).await,
+            crate::entry::acquire(&fixture.db.connection).await,
             "the fence after the publication",
         );
         drop(fence);
@@ -2374,11 +2386,14 @@ mod tests {
         use std::time::Duration;
 
         let fixture = fixture().await;
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let (services, gate) = crate::entry::host_fixture::gated();
-        let fence = expect_ok(super::publish_fence(&pool).await, "the publication fence");
+        let fence = expect_ok(
+            crate::entry::acquire(&connection).await,
+            "the publication fence",
+        );
         let guard = crate::entry::SettlementGuard {
-            fence,
+            lease: fence,
             ownership: mindcore_knowledge::store::StoreOwnership {
                 registration: None,
                 exclusion: fixture.store.acquire_writer_exclusion().await,
@@ -2390,6 +2405,7 @@ mod tests {
                 guard,
                 || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
                 None,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
             )
             .await
         });
@@ -2402,16 +2418,19 @@ mod tests {
 
         // The caller is gone; the fence is not: the worker still owns it.
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), super::publish_fence(&pool))
-                .await
-                .is_err(),
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                crate::entry::acquire(&connection)
+            )
+            .await
+            .is_err(),
             "a cancelled publication released the fence under its worker"
         );
 
         gate.release();
         // The worker rolls its own transaction back, so the connection comes back.
         let fence = expect_ok(
-            tokio::time::timeout(Duration::from_secs(5), super::publish_fence(&pool))
+            tokio::time::timeout(Duration::from_secs(5), crate::entry::acquire(&connection))
                 .await
                 .expect("the worker ended and released the connection"),
             "the fence after the job",
@@ -2431,7 +2450,7 @@ mod tests {
             let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
             root_gate.arm(&key);
 
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             let write_store = fixture.store.clone();
             let write_services = services.clone();
             let request_id_for_write = request_id.clone();
@@ -2446,7 +2465,7 @@ mod tests {
                     .collect();
                 let digest = digest(10 + count as u8);
                 super::write(
-                    &pool,
+                    &connection,
                     &write_store,
                     &GateRequest {
                         principal_id: PRINCIPAL,
@@ -2476,7 +2495,7 @@ mod tests {
             assert!(
                 tokio::time::timeout(
                     std::time::Duration::from_millis(100),
-                    super::publish_fence(&fixture.db.pool),
+                    crate::entry::acquire(&fixture.db.connection),
                 )
                 .await
                 .is_err(),
@@ -2486,7 +2505,7 @@ mod tests {
             root_gate.release(&key);
             let fence = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                super::publish_fence(&fixture.db.pool),
+                crate::entry::acquire(&fixture.db.connection),
             )
             .await
             .expect("the worker ended and released the connection");
@@ -2539,13 +2558,13 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm(&key);
 
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let write_store = fixture.store.clone();
         let write_services = services.clone();
         let writing = tokio::spawn(async move {
             let bytes = document("spec.a", "first", "saturated");
             super::write(
-                &pool,
+                &connection,
                 &write_store,
                 &GateRequest {
                     principal_id: PRINCIPAL,
@@ -2611,13 +2630,13 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm(&key);
 
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let write_store = fixture.store.clone();
         let write_services = services.clone();
         let writing = tokio::spawn(async move {
             let bytes = document("spec.a", "first", "current thread");
             super::write(
-                &pool,
+                &connection,
                 &write_store,
                 &GateRequest {
                     principal_id: PRINCIPAL,
@@ -2685,13 +2704,13 @@ mod tests {
         root_gate.arm(worker_key);
         root_gate.arm(&unwind_key);
 
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let write_store = fixture.store.clone();
         let write_services = services.clone();
         let first = tokio::spawn(async move {
             let bytes = document("spec.a", "first", "competing");
             super::write(
-                &pool,
+                &connection,
                 &write_store,
                 &GateRequest {
                     principal_id: PRINCIPAL,
@@ -2727,18 +2746,18 @@ mod tests {
         .await
         .expect("the cleanup park waiter");
         let recovered = expect_ok(
-            super::publish_fence(&fixture.db.pool).await,
+            crate::entry::acquire(&fixture.db.connection).await,
             "the fence after the rollback",
         );
         drop(recovered);
 
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let second_store = fixture.store.clone();
         let second_services = services.clone();
         let mut second = tokio::spawn(async move {
             let bytes = document("spec.b", "first", "competing");
             super::write(
-                &pool,
+                &connection,
                 &second_store,
                 &GateRequest {
                     principal_id: PRINCIPAL,
@@ -2848,13 +2867,13 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm(&park);
 
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let write_store = store.clone();
         let write_services = services.clone();
         let writing = tokio::spawn(async move {
             let bytes = document("spec.a", "first", "rejected");
             super::write(
-                &pool,
+                &connection,
                 &write_store,
                 &GateRequest {
                     principal_id: PRINCIPAL,
@@ -2911,7 +2930,7 @@ mod tests {
             "the abandoned cleanup revoked the attempt it installed"
         );
         let claim = expect_ok(
-            mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, "spec.a").await,
+            mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, "spec.a").await,
             "the claim",
         );
         assert!(claim.is_none(), "the reservation was released by I3");
@@ -3075,7 +3094,7 @@ mod tests {
             .with_host_services(services.clone());
         let operation = operation_id(PRINCIPAL, "req-second-probe").expect("an operation id");
         let refusal = expect_reject(
-            settle_own_batch(&fixture.db.pool, &store, &operation, &services, None).await,
+            settle_own_batch(&fixture.db.connection, &store, &operation, &services, None).await,
             "the second probe",
         );
         assert_eq!(refusal.code, SpokeRejectCode::InternalError);
@@ -3180,11 +3199,11 @@ mod tests {
         let job_ran = Arc::clone(&ran);
         let exclusion = store.acquire_writer_exclusion().await;
         let fence = expect_ok(
-            super::publish_fence(&fixture.db.pool).await,
+            crate::entry::acquire(&fixture.db.connection).await,
             "the settlement fence",
         );
         let guard = crate::entry::SettlementGuard {
-            fence,
+            lease: fence,
             ownership: mindcore_knowledge::store::StoreOwnership {
                 registration: None,
                 exclusion,
@@ -3198,6 +3217,7 @@ mod tests {
                 Ok::<(), KnowledgeError>(())
             },
             None,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
         )
         .await;
         assert!(refused.is_err(), "the host refused the settlement");
@@ -3237,7 +3257,7 @@ mod tests {
         drop(exclusion);
         let mut recovered = None;
         for _ in 0..500 {
-            match super::publish_fence(&fixture.db.pool).await {
+            match crate::entry::acquire(&fixture.db.connection).await {
                 SpokeResult::Ok(fence) => {
                     recovered = Some(fence);
                     break;
@@ -3270,7 +3290,7 @@ mod tests {
             lease_expires_at: LEASE,
         };
         let refusal = expect_reject(
-            super::write(&fixture.db.pool, &fixture.store, &request, &services).await,
+            super::write(&fixture.db.connection, &fixture.store, &request, &services).await,
             "the mixed gate",
         );
         assert_eq!(refusal.code, SpokeRejectCode::InternalError);
@@ -3304,13 +3324,13 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm(&key);
 
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let write_store = store.clone();
         let write_services = services.clone();
         let writing = tokio::spawn(async move {
             let bytes = document(PATH_A, "part", "A.");
             super::write(
-                &pool,
+                &connection,
                 &write_store,
                 &GateRequest {
                     principal_id: PRINCIPAL,
@@ -3489,13 +3509,13 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm(&key);
 
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let write_store = store.clone();
         let write_services = services.clone();
         let writing = tokio::spawn(async move {
             let bytes = document(PATH_A, "part", "A.");
             super::write(
-                &pool,
+                &connection,
                 &write_store,
                 &GateRequest {
                     principal_id: PRINCIPAL,
@@ -3522,14 +3542,19 @@ mod tests {
 
         let authority: String =
             sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
-                .fetch_one(&fixture.db.pool)
+                .fetch_one(&mut *fixture.lease().await)
                 .await
                 .expect("the authority database path");
+        use sqlx::Connection as _;
         let second = mindcore_sqlite::MindStore::open(std::path::Path::new(&authority))
             .await
             .expect("a second connection");
-        let locked = second
-            .pool()
+        let mut second_lease = second
+            .connection()
+            .acquire()
+            .await
+            .expect("the second connection");
+        let locked = second_lease
             .begin_with("BEGIN IMMEDIATE")
             .await
             .expect("the competing write lock");
@@ -3602,13 +3627,13 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm(&key);
 
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let write_store = store.clone();
         let write_services = services.clone();
         let writing = tokio::spawn(async move {
             let bytes = document(PATH_A, "part", "A.");
             super::write(
-                &pool,
+                &connection,
                 &write_store,
                 &GateRequest {
                     principal_id: PRINCIPAL,
@@ -3634,7 +3659,7 @@ mod tests {
         // The Git stage has landed; the witness row has not been written yet.
         let staged_before: Vec<_> = expect_ok(
             mindcore_sqlite::entry::read_staged_commits(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 PRINCIPAL,
                 "req-witness",
                 COLLECTION,
@@ -3654,7 +3679,7 @@ mod tests {
         let mut recorded = Vec::new();
         for _ in 0..500 {
             if let SpokeResult::Ok(rows) = mindcore_sqlite::entry::read_staged_commits(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 PRINCIPAL,
                 "req-witness",
                 COLLECTION,
@@ -3697,14 +3722,14 @@ mod tests {
         let i2_key = format!("settle-i2:{PRINCIPAL}/req-batch");
         root_gate.arm(&i2_key);
 
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let write_store = store.clone();
         let write_services = services.clone();
         let writing = tokio::spawn(async move {
             let first = document(PATH_A, "part", "A.");
             let second = document("docs/spec.b", "part", "B.");
             super::write(
-                &pool,
+                &connection,
                 &write_store,
                 &GateRequest {
                     principal_id: PRINCIPAL,
@@ -3769,12 +3794,12 @@ mod tests {
         let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let job_ran = Arc::clone(&ran);
         let fence = expect_ok(
-            super::publish_fence(&fixture.db.pool).await,
+            crate::entry::acquire(&fixture.db.connection).await,
             "the settlement fence",
         );
         let exclusion = store.acquire_writer_exclusion().await;
         let guard = crate::entry::SettlementGuard {
-            fence,
+            lease: fence,
             ownership: mindcore_knowledge::store::StoreOwnership {
                 registration: None,
                 exclusion,
@@ -3786,13 +3811,17 @@ mod tests {
             move || {
                 Err::<(), KnowledgeError>(KnowledgeError::ProviderFailed("settle failed".into()))
             },
-            Some(Box::new(move || {
+            Some(Box::new(move |_: &mut mindcore_sqlite::ConnectionLease| {
                 job_ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             })),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
         )
         .await
         .expect("the submission");
-        assert!(settled.is_err(), "the settlement failed");
+        assert!(
+            settled.expect("the settlement ran").is_err(),
+            "the settlement failed"
+        );
         assert!(completion.is_ok(), "the rollback completed");
         assert_eq!(
             ran.load(std::sync::atomic::Ordering::SeqCst),
@@ -3801,7 +3830,7 @@ mod tests {
         );
         // The rolled-back fence returned its connection and the tenant is writable.
         let again = expect_ok(
-            super::publish_fence(&fixture.db.pool).await,
+            crate::entry::acquire(&fixture.db.connection).await,
             "the fence after the rollback",
         );
         drop(again);
@@ -3828,12 +3857,12 @@ mod tests {
         let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let job_ran = Arc::clone(&ran);
         let fence = expect_ok(
-            super::publish_fence(&fixture.db.pool).await,
+            crate::entry::acquire(&fixture.db.connection).await,
             "the settlement fence",
         );
         let exclusion = store.acquire_writer_exclusion().await;
         let guard = crate::entry::SettlementGuard {
-            fence,
+            lease: fence,
             ownership: mindcore_knowledge::store::StoreOwnership {
                 registration: None,
                 exclusion,
@@ -3844,9 +3873,10 @@ mod tests {
                 &services,
                 guard,
                 || Ok::<(), KnowledgeError>(()),
-                Some(Box::new(move || {
+                Some(Box::new(move |_: &mut mindcore_sqlite::ConnectionLease| {
                     job_ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 })),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
             )
             .await
         });
@@ -3860,7 +3890,7 @@ mod tests {
         gate.release();
         let mut frontier = None;
         for _ in 0..500 {
-            match super::publish_fence(&fixture.db.pool).await {
+            match crate::entry::acquire(&fixture.db.connection).await {
                 SpokeResult::Ok(fence) => {
                     frontier = Some(fence);
                     break;
@@ -3937,7 +3967,7 @@ mod tests {
         }
 
         let fixture = fixture().await;
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let abandoned = Arc::new(AtomicUsize::new(0));
         let services = HostServices::new(Arc::new(Pending), Arc::new(Rejecting)).with_completion(
             Arc::new(Recording {
@@ -3945,9 +3975,9 @@ mod tests {
                 handle: tokio::runtime::Handle::current(),
             }),
         );
-        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let fence = expect_ok(crate::entry::acquire(&connection).await, "the fence");
         let guard = crate::entry::SettlementGuard {
-            fence,
+            lease: fence,
             ownership: mindcore_knowledge::store::StoreOwnership {
                 registration: None,
                 exclusion: fixture.store.acquire_writer_exclusion().await,
@@ -3958,6 +3988,7 @@ mod tests {
             guard,
             || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
             None,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
         ));
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
@@ -3985,7 +4016,7 @@ mod tests {
         // acquirable again.
         let mut recovered = None;
         for _ in 0..500 {
-            match super::publish_fence(&pool).await {
+            match crate::entry::acquire(&connection).await {
                 SpokeResult::Ok(fence) => {
                     recovered = Some(fence);
                     break;
@@ -4008,13 +4039,13 @@ mod tests {
     #[tokio::test]
     async fn an_inline_composition_completes_its_fence_without_an_executor() {
         let fixture = fixture().await;
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let services = HostServices::single_threaded();
         assert!(services.completion_is_inline(), "the bare composition");
 
-        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let fence = expect_ok(crate::entry::acquire(&connection).await, "the fence");
         let guard = crate::entry::SettlementGuard {
-            fence,
+            lease: fence,
             ownership: mindcore_knowledge::store::StoreOwnership {
                 registration: None,
                 exclusion: fixture.store.acquire_writer_exclusion().await,
@@ -4025,17 +4056,24 @@ mod tests {
             guard,
             || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
             None,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
         )
         .await
         .unwrap_or_else(|reject| panic!("the inline settlement: {reject:?}"));
-        assert!(answer.is_ok(), "the settlement stood");
+        assert!(
+            answer.expect("the settlement ran").is_ok(),
+            "the settlement stood"
+        );
         assert!(
             completion.is_ok(),
             "the fence committed without an executor: {completion:?}"
         );
 
         // The committed fence returned the tenant's one connection.
-        let fence = expect_ok(super::publish_fence(&pool).await, "the fence after the job");
+        let fence = expect_ok(
+            crate::entry::acquire(&connection).await,
+            "the fence after the job",
+        );
         drop(fence);
     }
 
@@ -4045,11 +4083,11 @@ mod tests {
     #[tokio::test]
     async fn an_inline_composition_rolls_its_fence_back_and_reports_the_result() {
         let fixture = fixture().await;
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let services = HostServices::single_threaded();
-        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let fence = expect_ok(crate::entry::acquire(&connection).await, "the fence");
         let guard = crate::entry::SettlementGuard {
-            fence,
+            lease: fence,
             ownership: mindcore_knowledge::store::StoreOwnership {
                 registration: None,
                 exclusion: fixture.store.acquire_writer_exclusion().await,
@@ -4064,10 +4102,14 @@ mod tests {
                 ))
             },
             None,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
         )
         .await
         .unwrap_or_else(|reject| panic!("the refused settlement: {reject:?}"));
-        assert!(answer.is_err(), "the settlement was refused");
+        assert!(
+            answer.expect("the settlement ran").is_err(),
+            "the settlement was refused"
+        );
         assert!(
             completion.is_ok(),
             "the observed rollback is a completed fence: {completion:?}"
@@ -4076,7 +4118,7 @@ mod tests {
         let fence = expect_ok(
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                super::publish_fence(&pool),
+                crate::entry::acquire(&connection),
             )
             .await
             .expect("the inline rollback did not strand the connection"),
@@ -4109,7 +4151,13 @@ mod tests {
     }
 
     async fn gate(fixture: &Fixture, request: &GateRequest<'_>) -> SpokeResult<Receipt> {
-        super::write(&fixture.db.pool, &fixture.store, request, bare_services()).await
+        super::write(
+            &fixture.db.connection,
+            &fixture.store,
+            request,
+            bare_services(),
+        )
+        .await
     }
 
     /// The test host: a plain-thread worker plus the host completion executor.
@@ -4238,7 +4286,8 @@ mod tests {
 
     async fn read_intent(fixture: &Fixture, request_id: &str) -> Option<WriteIntent> {
         expect_ok(
-            mindcore_sqlite::entry::read_intent(&fixture.db.pool, PRINCIPAL, request_id).await,
+            mindcore_sqlite::entry::read_intent(&fixture.db.connection, PRINCIPAL, request_id)
+                .await,
             "the intent row",
         )
     }
@@ -4739,7 +4788,7 @@ mod tests {
         let fixture = fixture().await;
         sqlx::query("DELETE FROM memory_provider_meta WHERE key = ?")
             .bind(mindcore_sqlite::entry::ACTIVATION_KEY)
-            .execute(&fixture.db.pool)
+            .execute(&mut *fixture.lease().await)
             .await
             .expect("clear the marker");
         let request = GateRequest {
@@ -4765,7 +4814,7 @@ mod tests {
     #[tokio::test]
     async fn a_legacy_occupied_claim_refuses_the_write() {
         let fixture = fixture().await;
-        let mut conn = fixture.db.pool.acquire().await.expect("connection");
+        let mut conn = fixture.db.connection.acquire().await.expect("connection");
         expect_ok(
             reserve_claim_row(
                 &mut conn,
@@ -4786,7 +4835,7 @@ mod tests {
         )
         .bind(COLLECTION)
         .bind("spec.a")
-        .execute(&fixture.db.pool)
+        .execute(&mut *fixture.lease().await)
         .await
         .expect("the legacy claim");
 
@@ -4925,7 +4974,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_another_request_reserved_refuses_as_retryable() {
         let fixture = fixture().await;
-        let mut conn = fixture.db.pool.acquire().await.expect("connection");
+        let mut conn = fixture.db.connection.acquire().await.expect("connection");
         expect_ok(
             reserve_claim_row(
                 &mut conn,
@@ -4969,7 +5018,7 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm(&key);
         let gate = tokio::spawn({
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             let store = Arc::clone(&fixture.store);
             let targets = vec![
                 target("spec.a", None, &document(PATH_A, "part", "A.")),
@@ -4987,7 +5036,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request, bare_services()).await
+                super::write(&connection, &store, &request, bare_services()).await
             }
         });
         root_gate.wait_until_parked(&key);
@@ -5074,7 +5123,7 @@ mod tests {
         };
         expect_ok(gate(&fixture, &request).await, "the create");
         let row = |entry_id: &str| {
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             let entry_id = entry_id.to_string();
             async move {
                 sqlx::query_scalar::<_, i64>(
@@ -5083,7 +5132,7 @@ mod tests {
                 )
                 .bind(COLLECTION)
                 .bind(&entry_id)
-                .fetch_one(&pool)
+                .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
                 .await
                 .expect("the row count")
             }
@@ -5093,7 +5142,7 @@ mod tests {
         // The document the write path never reached: published, its record lost.
         sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.a'")
             .bind(COLLECTION)
-            .execute(&fixture.db.pool)
+            .execute(&mut *fixture.lease().await)
             .await
             .expect("the removed row");
         assert_eq!(row("spec.a").await, 0);
@@ -5115,7 +5164,7 @@ mod tests {
              WHERE collection = ? AND entry_id = 'spec.a'",
         )
         .bind(COLLECTION)
-        .fetch_one(&fixture.db.pool)
+        .fetch_one(&mut *fixture.lease().await)
         .await
         .expect("the metadata row's type");
         assert_eq!(entry_type, "spec");
@@ -5140,12 +5189,11 @@ mod tests {
         expect_ok(gate(&fixture, &delete).await, "the delete");
         assert_eq!(row("spec.a").await, 0, "the delete removed the row");
         expect_ok(
-            super::super::review::write_document_metadata(
-                &fixture.db.pool,
+            crate::entry::host_fixture::write_document_metadata(
+                &fixture.db.connection,
                 COLLECTION,
                 super::document_metadata_entry("spec.a"),
-            )
-            .await,
+            ),
             "a stray metadata row over the tombstone",
         );
         assert_eq!(row("spec.a").await, 1);
@@ -5176,17 +5224,17 @@ mod tests {
         expect_ok(gate(&fixture, &request).await, "the create");
         sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.a'")
             .bind(COLLECTION)
-            .execute(&fixture.db.pool)
+            .execute(&mut *fixture.lease().await)
             .await
             .expect("the removed row");
         let row = || {
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             async move {
                 sqlx::query_scalar::<_, i64>(
                     "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.a'",
                 )
                 .bind(COLLECTION)
-                .fetch_one(&pool)
+                .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
                 .await
                 .expect("the row count")
             }
@@ -5201,7 +5249,7 @@ mod tests {
         );
         // The guard a row-writing face holds while it reads a head and commits against it.
         let fence = expect_ok(
-            super::publish_fence(&fixture.db.pool).await,
+            crate::entry::acquire(&fixture.db.connection).await,
             "the publication fence",
         );
         let report = tokio::time::timeout(
@@ -5247,21 +5295,21 @@ mod tests {
             expect_ok(gate(&fixture, &request).await, "the create");
         }
         let rows = || {
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             async move {
                 sqlx::query_scalar::<_, i64>(
                     "SELECT COUNT(*) FROM knowledge_entries \
                      WHERE collection = ? AND json_extract(payload, '$.entry_type') = 'spec'",
                 )
                 .bind(COLLECTION)
-                .fetch_one(&pool)
+                .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
                 .await
                 .expect("the row count")
             }
         };
         sqlx::query("DELETE FROM knowledge_entries WHERE collection = ?")
             .bind(COLLECTION)
-            .execute(&fixture.db.pool)
+            .execute(&mut *fixture.lease().await)
             .await
             .expect("the removed rows");
         assert_eq!(rows().await, 0);
@@ -5319,17 +5367,17 @@ mod tests {
         expect_ok(gate(&fixture, &request).await, "the create");
         sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.a'")
             .bind(COLLECTION)
-            .execute(&fixture.db.pool)
+            .execute(&mut *fixture.lease().await)
             .await
             .expect("the removed row");
         let row = || {
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             async move {
                 sqlx::query_scalar::<_, i64>(
                     "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.a'",
                 )
                 .bind(COLLECTION)
-                .fetch_one(&pool)
+                .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
                 .await
                 .expect("the row count")
             }
@@ -5356,7 +5404,7 @@ mod tests {
         let take_fence = async {
             let _ = reached.recv().await;
             let fence = expect_ok(
-                super::publish_fence(&fixture.db.pool).await,
+                crate::entry::acquire(&fixture.db.connection).await,
                 "the publication fence",
             );
             let _ = release.send(());
@@ -5404,7 +5452,7 @@ mod tests {
             )
             .bind(COLLECTION)
             .bind(entry_id)
-            .execute(&fixture.db.pool)
+            .execute(&mut *fixture.lease().await)
             .await
             .expect("the published claim");
         }
@@ -5481,7 +5529,7 @@ mod tests {
         );
         // The guard a row-writing face holds while it reads a head and commits against it.
         let fence = expect_ok(
-            super::publish_fence(&fixture.db.pool).await,
+            crate::entry::acquire(&fixture.db.connection).await,
             "the publication fence",
         );
         // The head lock was the only other reason the roll-forward stayed busy.
@@ -5568,7 +5616,7 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm("gate-stage:req-revoked");
         let gate = tokio::spawn({
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             let store = Arc::clone(&fixture.store);
             let targets = vec![target("spec.a", None, &document(PATH_A, "part", "A."))];
             let request_digest = digest(30);
@@ -5583,7 +5631,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request, bare_services()).await
+                super::write(&connection, &store, &request, bare_services()).await
             }
         });
         root_gate.wait_until_parked("gate-stage:req-revoked");
@@ -5753,7 +5801,7 @@ mod tests {
         }];
         expect_ok(
             mindcore_sqlite::entry::insert_intent(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &NewIntent {
                     collection: COLLECTION,
                     principal_id: PRINCIPAL,
@@ -5874,7 +5922,7 @@ mod tests {
             lease_expires_at: LEASE,
         };
         let reject = expect_reject(
-            super::write(&fixture.db.pool, &fixture.store, &request, &services).await,
+            super::write(&fixture.db.connection, &fixture.store, &request, &services).await,
             "the lost install",
         );
         assert_eq!(
@@ -5930,7 +5978,7 @@ mod tests {
             lease_expires_at: LEASE,
         };
         let gate = tokio::spawn({
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             let store = Arc::clone(&fixture.store);
             let targets = vec![
                 target("spec.a", None, &document(PATH_A, "part", "A.")),
@@ -5948,7 +5996,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request, bare_services()).await
+                super::write(&connection, &store, &request, bare_services()).await
             }
         });
         root_gate.wait_until_parked(key);
@@ -6008,7 +6056,8 @@ mod tests {
         // Both claims are published — no reservation was deleted for a document that has a head.
         for entry_id in ["spec.a", "spec.b"] {
             let claim = expect_ok(
-                mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, entry_id).await,
+                mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, entry_id)
+                    .await,
                 "the claim",
             );
             assert_eq!(
@@ -6087,7 +6136,7 @@ mod tests {
             "a failure is never written as a success"
         );
         let claim = expect_ok(
-            mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, "spec.a").await,
+            mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, "spec.a").await,
             "the claim",
         );
         assert_eq!(
@@ -6113,7 +6162,7 @@ mod tests {
 
         // The repair wrote the terminal rows: claim promoted, intent settled.
         let claim = expect_ok(
-            mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, "spec.a").await,
+            mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, "spec.a").await,
             "the claim",
         );
         assert_eq!(
@@ -6171,7 +6220,7 @@ mod tests {
         ];
         expect_ok(
             insert_intent(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &NewIntent {
                     collection: COLLECTION,
                     principal_id: PRINCIPAL,
@@ -6328,7 +6377,7 @@ mod tests {
         }];
         expect_ok(
             mindcore_sqlite::entry::insert_intent(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &NewIntent {
                     collection: COLLECTION,
                     principal_id: PRINCIPAL,
@@ -6348,7 +6397,14 @@ mod tests {
         let my_attempt = fixture.store.begin_attempt().await.expect("my attempt");
         let observed = row(&fixture, "req-mine").await;
         expect_ok(
-            intent::retry(&fixture.db.pool, &observed, &my_attempt.0, live, &mine).await,
+            intent::retry(
+                &fixture.db.connection,
+                &observed,
+                &my_attempt.0,
+                live,
+                &mine,
+            )
+            .await,
             "my install",
         );
 
@@ -6410,7 +6466,7 @@ mod tests {
 
         // A different request holds `spec.b`, and the reused id now names `spec.b` with different
         // bytes. The claim conflict must not mask the reuse.
-        let mut conn = fixture.db.pool.acquire().await.expect("connection");
+        let mut conn = fixture.db.connection.acquire().await.expect("connection");
         expect_ok(
             reserve_claim_row(
                 &mut conn,
@@ -6462,7 +6518,7 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm("gate-stage:req-missing");
         let gate = tokio::spawn({
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             let store = Arc::clone(&fixture.store);
             let targets = vec![target("spec.a", None, &document(PATH_A, "part", "A."))];
             let request_digest = digest(36);
@@ -6477,7 +6533,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request, bare_services()).await
+                super::write(&connection, &store, &request, bare_services()).await
             }
         });
         root_gate.wait_until_parked("gate-stage:req-missing");
@@ -6530,7 +6586,7 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm("gate-publish:peer.acme/req-loser");
         let loser = tokio::spawn({
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             let store = Arc::clone(&fixture.store);
             let targets = vec![target(
                 "spec.a",
@@ -6549,7 +6605,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request, bare_services()).await
+                super::write(&connection, &store, &request, bare_services()).await
             }
         });
         root_gate.wait_until_parked("gate-publish:peer.acme/req-loser");
@@ -6714,7 +6770,7 @@ mod tests {
             .as_ref()
             .clone()
             .with_host_services(services.clone());
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let replay = {
             let services = services.clone();
             tokio::spawn(async move {
@@ -6732,7 +6788,7 @@ mod tests {
                     dependencies: None,
                     lease_expires_at: LEASE,
                 };
-                super::write(&pool, &store, &request, &services).await
+                super::write(&connection, &store, &request, &services).await
             })
         };
         let root_for_wait = fixture.store.repository_path().to_path_buf();
@@ -6846,7 +6902,7 @@ mod tests {
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm("gate-install:peer.acme/req-lost");
         let loser = tokio::task::spawn_blocking({
-            let pool = fixture.db.pool.clone();
+            let connection = fixture.db.connection.clone();
             let store = Arc::clone(&fixture.store);
             move || {
                 let request_digest = digest(34);
@@ -6861,7 +6917,7 @@ mod tests {
                         dependencies: None,
                         lease_expires_at: LEASE,
                     };
-                    super::write(&pool, &store, &request, bare_services()).await
+                    super::write(&connection, &store, &request, bare_services()).await
                 })
             }
         });
@@ -6883,7 +6939,14 @@ mod tests {
             operation: TargetOperation::Create,
         }];
         let installed = expect_ok(
-            intent::retry(&fixture.db.pool, &observed, &winner.0, LEASE, &admitted).await,
+            intent::retry(
+                &fixture.db.connection,
+                &observed,
+                &winner.0,
+                LEASE,
+                &admitted,
+            )
+            .await,
             "the winner's install",
         );
         // The winner's release, through the two production primitives the gate's unwind uses
@@ -6895,7 +6958,7 @@ mod tests {
             .expect("the winner revokes its attempt");
         let winning = row(&fixture, "req-lost").await;
         let released_row_is_winner = expect_ok(
-            intent::release(&fixture.db.pool, &winning).await,
+            intent::release(&fixture.db.connection, &winning).await,
             "the winner's release",
         );
         let released = row(&fixture, "req-lost").await;

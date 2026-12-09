@@ -8,6 +8,7 @@
 //! - no release happens while a head exists (a `reserved` id with a head is not freed);
 //! - a `reserved` id with no head reads absent and refuses a second create as retryable.
 
+use sqlx::Connection as _;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -31,7 +32,9 @@ use mindcore_sqlite::entry::{
     NewIntent, ReceiptState, TargetOperation, CLAIM_RESERVED,
 };
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
-use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities};
+use mindcore_sqlite::{
+    bind_caller, ConnectionHandle, MindStore, RoutedKnowledgeStore, TenantAuthorities,
+};
 use spoke_operations::{ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::{KnowledgeEntry, Scope};
@@ -76,11 +79,9 @@ struct Harness {
     dir: TempDir,
     authorities: Arc<TenantAuthorities>,
     repos: Arc<TenantRepos>,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     port: MindKnowledgePort,
 }
-
-use sqlx::SqlitePool;
 
 impl Harness {
     /// The tenant, its Mind and the writer's grants — and **no repository**.
@@ -101,7 +102,9 @@ impl Harness {
         };
         let database = db.directory.join("authority.sqlite3");
         let mind_store = MindStore::open(&database).await.expect("open store");
-        let mut tx = mind_store.pool().begin().await.expect("begin");
+        let connection = mind_store.connection();
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         let created = mindcore_sqlite::minds::create(
             &mut tx,
             &CreateMind {
@@ -116,13 +119,9 @@ impl Harness {
             SpokeResult::Reject(reject) => panic!("seed the mind: {reject:?}"),
         }
         tx.commit().await.expect("commit mind");
-        seed_grant(
-            &mind_store.pool(),
-            WRITER,
-            &["knowledge_read", "knowledge_write"],
-        )
-        .await;
-        seed_grant(&mind_store.pool(), STRANGER, &["memory_recall"]).await;
+        drop(lease);
+        seed_grant(&connection, WRITER, &["knowledge_read", "knowledge_write"]).await;
+        seed_grant(&connection, STRANGER, &["memory_recall"]).await;
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let port = MindKnowledgePort::new(
@@ -135,7 +134,7 @@ impl Harness {
             dir,
             authorities,
             repos,
-            pool: mind_store.pool().clone(),
+            connection,
             port,
         }
     }
@@ -163,7 +162,7 @@ impl Harness {
         }];
         let digest = "0".repeat(64);
         let admitted = intent::admit(
-            &self.pool,
+            &self.connection,
             &NewIntent {
                 collection: &self.collection(),
                 principal_id: principal,
@@ -274,7 +273,7 @@ impl Harness {
 
     async fn claim(&self) -> Option<mindcore_sqlite::entry::Claim> {
         expect_ok(
-            read_claim(&self.pool, &self.collection(), ENTRY).await,
+            read_claim(&self.connection, &self.collection(), ENTRY).await,
             "the claim",
         )
     }
@@ -302,8 +301,11 @@ impl Harness {
     }
 
     async fn observed_intent(&self) -> mindcore_sqlite::entry::WriteIntent {
-        expect_ok(read_intent(&self.pool, WRITER, REQUEST).await, "the intent")
-            .expect("the intent the caller observes")
+        expect_ok(
+            read_intent(&self.connection, WRITER, REQUEST).await,
+            "the intent",
+        )
+        .expect("the intent the caller observes")
     }
 
     /// A second create of [`ENTRY`] by the writer, which is the refused retry AC6 names.
@@ -315,7 +317,7 @@ impl Harness {
         }];
         let digest = "1".repeat(64);
         let admitted = intent::admit(
-            &self.pool,
+            &self.connection,
             &NewIntent {
                 collection: &self.collection(),
                 principal_id: WRITER,
@@ -374,7 +376,7 @@ impl Harness {
         }];
         let digest = "2".repeat(64);
         let admitted = intent::admit(
-            &self.pool,
+            &self.connection,
             &NewIntent {
                 collection: &self.collection(),
                 principal_id: WRITER,
@@ -507,7 +509,13 @@ impl Harness {
         .bind(self.collection())
         .bind(owner_id)
         .bind(payload.to_string())
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the owner row");
     }
@@ -523,11 +531,11 @@ impl Harness {
 /// The source's whole stored projection, compared whole so "the refresh rewrote nothing here" is
 /// a value equality over every column of its document and section rows.
 async fn source_projection(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
 ) -> mindcore_sqlite::projection::StoredProjection {
     expect_ok(
-        mindcore_sqlite::projection::read_document(pool, collection, ENTRY).await,
+        mindcore_sqlite::projection::read_document(connection, collection, ENTRY).await,
         "the projection read",
     )
     .expect("the source is projected")
@@ -549,12 +557,12 @@ fn source_document(collection: &str, entry_id: &str) -> DocumentRef {
 
 /// The stored findings of one document, as `(kind, detail)` pairs.
 async fn stored_findings(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> Vec<(String, Value)> {
     let items = expect_ok(
-        read_review_items(pool, collection, entry_id).await,
+        read_review_items(connection, collection, entry_id).await,
         "the stored findings",
     );
     items
@@ -563,7 +571,7 @@ async fn stored_findings(
         .collect()
 }
 
-async fn seed_grant(pool: &SqlitePool, principal: &str, capabilities: &[&str]) {
+async fn seed_grant(connection: &ConnectionHandle, principal: &str, capabilities: &[&str]) {
     sqlx::query(
         "INSERT INTO memory_grants \
          (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -575,7 +583,7 @@ async fn seed_grant(pool: &SqlitePool, principal: &str, capabilities: &[&str]) {
     .bind(principal)
     .bind(serde_json::to_string(capabilities).expect("capabilities"))
     .bind("2026-11-26T09:00:00.000Z")
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("seed grant");
 }
@@ -667,7 +675,7 @@ async fn no_release_happens_while_a_head_exists() {
     harness.publish_update(WRITER, REQUEST, SECOND_BYTES).await;
 
     let observed = expect_ok(
-        read_intent(&harness.pool, WRITER, REQUEST).await,
+        read_intent(&harness.connection, WRITER, REQUEST).await,
         "the intent",
     )
     .expect("the intent the release is driven from");
@@ -675,7 +683,7 @@ async fn no_release_happens_while_a_head_exists() {
 
     let store = harness.store().await;
     let release = expect_ok(
-        sweep::release(&harness.pool, &store, &observed).await,
+        sweep::release(&harness.connection, &store, &observed).await,
         "the release",
     );
     assert_eq!(
@@ -690,7 +698,7 @@ async fn no_release_happens_while_a_head_exists() {
         "a head forces the repair, and a repaired claim is never deleted"
     );
     let settled = expect_ok(
-        read_intent(&harness.pool, WRITER, REQUEST).await,
+        read_intent(&harness.connection, WRITER, REQUEST).await,
         "the intent after the release",
     )
     .expect("the intent row the release settled");
@@ -750,7 +758,13 @@ async fn a_legacy_occupied_claim_routes_the_read_to_sqlite() {
     .bind(ENTRY)
     .bind("2026-11-26T09:00:00.000Z")
     .bind("2026-11-26T09:00:00.000Z")
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed the legacy claim");
     let mut entry = entry_of(ENTRY);
@@ -765,7 +779,13 @@ async fn a_legacy_occupied_claim_routes_the_read_to_sqlite() {
     .bind(serde_json::to_string(&entry).expect("payload"))
     .bind("2026-11-26T09:00:00.000Z")
     .bind("2026-11-26T09:00:00.000Z")
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("seed the legacy row");
 
@@ -835,7 +855,7 @@ async fn an_external_head_is_served_but_its_claim_stays_reserved_and_the_sweeper
     let observed = harness.observed_intent().await;
     let store = harness.store().await;
     let release = expect_ok(
-        sweep::release(&harness.pool, &store, &observed).await,
+        sweep::release(&harness.connection, &store, &observed).await,
         "the release",
     );
     assert_eq!(
@@ -881,7 +901,13 @@ async fn a_claim_query_failure_is_answered_as_the_fixed_refusal_not_as_storage()
     harness.reserve(WRITER, REQUEST).await;
     // The claim table is gone, so the claim read fails for every caller from here on.
     sqlx::query("DROP TABLE knowledge_claims")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("drop the claim table");
 
@@ -908,7 +934,7 @@ async fn an_unopenable_repository_refuses_instead_of_answering_absent() {
     harness.publish_head().await;
     expect_ok(
         publish_claim(
-            &harness.pool,
+            &harness.connection,
             WRITER,
             REQUEST,
             &ClaimTarget {
@@ -948,7 +974,7 @@ async fn an_unresolvable_repository_leaf_refuses_instead_of_answering_absent() {
     harness.publish_head().await;
     expect_ok(
         publish_claim(
-            &harness.pool,
+            &harness.connection,
             WRITER,
             REQUEST,
             &ClaimTarget {
@@ -990,7 +1016,7 @@ async fn a_repository_leaf_swapped_for_another_tenants_store_refuses_instead_of_
     harness.publish_head().await;
     expect_ok(
         publish_claim(
-            &harness.pool,
+            &harness.connection,
             WRITER,
             REQUEST,
             &ClaimTarget {
@@ -1078,7 +1104,7 @@ async fn a_leaf_swapped_for_a_dangling_link_refuses_instead_of_answering_absent(
     harness.publish_head().await;
     expect_ok(
         publish_claim(
-            &harness.pool,
+            &harness.connection,
             WRITER,
             REQUEST,
             &ClaimTarget {
@@ -1121,7 +1147,7 @@ async fn a_gitfile_at_the_leaf_refuses_whatever_it_points_at() {
     harness.publish_head().await;
     expect_ok(
         publish_claim(
-            &harness.pool,
+            &harness.connection,
             WRITER,
             REQUEST,
             &ClaimTarget {
@@ -1217,7 +1243,7 @@ async fn a_directory_leaf_hiding_a_gitfile_refuses_instead_of_serving_the_named_
     harness.publish_head().await;
     expect_ok(
         publish_claim(
-            &harness.pool,
+            &harness.connection,
             WRITER,
             REQUEST,
             &ClaimTarget {
@@ -1302,7 +1328,7 @@ async fn a_leaf_whose_commondir_redirects_to_another_tenant_refuses_instead_of_s
     harness.publish_head().await;
     expect_ok(
         publish_claim(
-            &harness.pool,
+            &harness.connection,
             WRITER,
             REQUEST,
             &ClaimTarget {
@@ -1390,7 +1416,7 @@ async fn an_alternates_link_to_another_tenants_objects_refuses_instead_of_servin
     harness.publish_head().await;
     expect_ok(
         publish_claim(
-            &harness.pool,
+            &harness.connection,
             WRITER,
             REQUEST,
             &ClaimTarget {
@@ -1463,7 +1489,7 @@ async fn a_dangling_alternates_symlink_refuses_instead_of_serving() {
     harness.publish_head().await;
     expect_ok(
         publish_claim(
-            &harness.pool,
+            &harness.connection,
             WRITER,
             REQUEST,
             &ClaimTarget {
@@ -1537,7 +1563,8 @@ async fn a_served_document_is_filtered_by_the_effective_scope_before_it_is_retur
     // The projection is the read discipline's mutation, so it is the other half of "mutated
     // nothing": a refused read must not have projected the document it declined to serve.
     let after_refusal = expect_ok(
-        mindcore_sqlite::projection::read_cursor(&harness.pool, &harness.collection(), ENTRY).await,
+        mindcore_sqlite::projection::read_cursor(&harness.connection, &harness.collection(), ENTRY)
+            .await,
         "the cursor after the refused read",
     );
     assert!(
@@ -1558,7 +1585,8 @@ async fn a_served_document_is_filtered_by_the_effective_scope_before_it_is_retur
         "the served read repaired the claim"
     );
     let after_serving = expect_ok(
-        mindcore_sqlite::projection::read_cursor(&harness.pool, &harness.collection(), ENTRY).await,
+        mindcore_sqlite::projection::read_cursor(&harness.connection, &harness.collection(), ENTRY)
+            .await,
         "the cursor after the served read",
     );
     assert!(
@@ -1585,11 +1613,11 @@ fn revision(marker: &str) -> String {
 
 /// One document's stored projection, read at one snapshot — what the read discipline wrote.
 async fn projected_rows(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
 ) -> mindcore_sqlite::projection::StoredProjection {
     expect_ok(
-        mindcore_sqlite::projection::read_document(pool, collection, ENTRY).await,
+        mindcore_sqlite::projection::read_document(connection, collection, ENTRY).await,
         "the projection",
     )
     .expect("the document is projected")
@@ -1617,7 +1645,7 @@ async fn a_served_by_id_read_projects_the_document_to_the_head_it_served() {
     );
 
     let collection = harness.collection();
-    let projected = projected_rows(&harness.pool, &collection).await;
+    let projected = projected_rows(&harness.connection, &collection).await;
     let cursor = projected.cursor.as_ref().expect("the read projected");
     assert_eq!(
         cursor.version, 2,
@@ -1656,7 +1684,7 @@ async fn a_collection_read_catches_a_lagging_document_up_before_ranking() {
     expect_ok(harness.read().await, "project v1");
 
     let collection = harness.collection();
-    let before = projected_rows(&harness.pool, &collection).await;
+    let before = projected_rows(&harness.connection, &collection).await;
     assert_eq!(
         before.cursor.as_ref().map(|cursor| cursor.version),
         Some(1),
@@ -1674,7 +1702,7 @@ async fn a_collection_read_catches_a_lagging_document_up_before_ranking() {
         "the collection read",
     );
 
-    let projected = projected_rows(&harness.pool, &collection).await;
+    let projected = projected_rows(&harness.connection, &collection).await;
     assert_eq!(
         projected.cursor.as_ref().map(|cursor| cursor.version),
         Some(2),
@@ -1717,9 +1745,9 @@ async fn an_unready_document_is_repaired_before_it_is_served_or_ranked() {
     // The repair is observed on both read paths: the by-id read answers the document, and the
     // collection read ranks it.
     for (path, read) in [("served", true), ("ranked", false)] {
-        unready(&harness.pool, &collection).await;
+        unready(&harness.connection, &collection).await;
         assert!(
-            !projected_rows(&harness.pool, &collection)
+            !projected_rows(&harness.connection, &collection)
                 .await
                 .cursor
                 .expect("a cursor")
@@ -1742,7 +1770,7 @@ async fn an_unready_document_is_repaired_before_it_is_served_or_ranked() {
             );
         }
 
-        let projected = projected_rows(&harness.pool, &collection).await;
+        let projected = projected_rows(&harness.connection, &collection).await;
         assert!(
             projected.cursor.expect("a cursor").index_ready,
             "{path}: the access repaired the index rows"
@@ -1761,7 +1789,7 @@ async fn an_unready_document_is_repaired_before_it_is_served_or_ranked() {
 
 /// The durable state a step with an incomplete index row set leaves: the cursor names the head's
 /// version and commit, and neither index table holds a row.
-async fn unready(pool: &SqlitePool, collection: &str) {
+async fn unready(connection: &ConnectionHandle, collection: &str) {
     for statement in [
         "UPDATE projection_cursors SET index_ready = 0 WHERE collection = ? AND entry_id = ?",
         "DELETE FROM document_index WHERE collection = ? AND entry_id = ?",
@@ -1770,7 +1798,7 @@ async fn unready(pool: &SqlitePool, collection: &str) {
         sqlx::query(statement)
             .bind(collection)
             .bind(ENTRY)
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("the unready state");
     }
@@ -1788,7 +1816,7 @@ async fn a_published_claim_with_no_head_answers_absent_without_initialising_a_re
     harness.reserve(WRITER, REQUEST).await;
     expect_ok(
         publish_claim(
-            &harness.pool,
+            &harness.connection,
             WRITER,
             REQUEST,
             &ClaimTarget {
@@ -1829,7 +1857,7 @@ async fn a_desynced_document_refuses_the_by_id_read() {
     harness.publish_head().await;
     expect_ok(harness.read().await, "project v1");
     let collection = harness.collection();
-    let head = projected_rows(&harness.pool, &collection)
+    let head = projected_rows(&harness.connection, &collection)
         .await
         .document
         .commit;
@@ -1841,7 +1869,13 @@ async fn a_desynced_document_refuses_the_by_id_read() {
     .bind(&foreign)
     .bind(&collection)
     .bind(ENTRY)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the cursor surgery §2.2 refuses");
 
@@ -1862,7 +1896,7 @@ async fn a_desynced_document_refuses_the_by_id_read() {
         "the marker distinguishes corruption from a torn page"
     );
     assert_eq!(
-        expected_commit(&harness.pool, &collection).await,
+        expected_commit(&harness.connection, &collection).await,
         foreign,
         "a refusal rewrites nothing: the explicit rebuild in §5.3 is the repair"
     );
@@ -1886,7 +1920,13 @@ async fn a_desynced_document_refuses_the_collection_read() {
     .bind(&foreign)
     .bind(&collection)
     .bind(ENTRY)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the cursor surgery §2.2 refuses");
 
@@ -1906,9 +1946,9 @@ async fn a_desynced_document_refuses_the_collection_read() {
 }
 
 /// The cursor's commit as the projection holds it, for the "nothing was rewritten" assertion.
-async fn expected_commit(pool: &SqlitePool, collection: &str) -> String {
+async fn expected_commit(connection: &ConnectionHandle, collection: &str) -> String {
     expect_ok(
-        mindcore_sqlite::projection::read_cursor(pool, collection, ENTRY).await,
+        mindcore_sqlite::projection::read_cursor(connection, collection, ENTRY).await,
         "the cursor",
     )
     .expect("the cursor the refusal left in place")
@@ -1922,7 +1962,7 @@ async fn expected_commit(pool: &SqlitePool, collection: &str) -> String {
 /// and both read paths must refuse — the by-id read before it answers, the collection read before
 /// it ranks. The other root's repository holds a head for the same key, so a guard that let the
 /// projection through would write the foreign chain into the *selected* tenant's database (the
-/// pool a projection always uses) and that is what the two cursor assertions below rule out. No
+/// connection a projection always uses) and that is what the two cursor assertions below rule out. No
 /// cursor means no rows: the §2.1 fence runs first, and rows are never written under a lost fence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repository_cache_over_another_root_refuses_both_read_paths() {
@@ -1940,7 +1980,7 @@ async fn a_repository_cache_over_another_root_refuses_both_read_paths() {
     // The other root's own database, read after the reads: the guard refuses before it projects
     // anywhere, so this is the half of the claim the selected tenant's cursor cannot show.
     let foreign_pool = match foreign.for_tenant(TENANT).await {
-        SpokeResult::Ok(db) => db.pool.clone(),
+        SpokeResult::Ok(db) => db.connection.clone(),
         SpokeResult::Reject(reject) => panic!("the other root's tenant: {reject:?}"),
     };
     // The other root's repository holds a head for the same key, so a port that projected through
@@ -2004,15 +2044,15 @@ async fn a_repository_cache_over_another_root_refuses_both_read_paths() {
         listed.message
     );
 
-    // A cross-root projection writes the foreign chain into this tenant's pool, so this is the
+    // A cross-root projection writes the foreign chain into this tenant's connection, so this is the
     // assertion the guard exists for; the cache's own root is checked beside it so the claim
     // covers both databases rather than only the one the reads selected.
-    for (root, pool) in [
-        ("the selected tenant", &harness.pool),
+    for (root, connection) in [
+        ("the selected tenant", &harness.connection),
         ("the cache's root", &foreign_pool),
     ] {
         let cursor = expect_ok(
-            mindcore_sqlite::projection::read_cursor(pool, &collection, ENTRY).await,
+            mindcore_sqlite::projection::read_cursor(connection, &collection, ENTRY).await,
             "the cursor",
         );
         assert!(cursor.is_none(), "neither read path projected into {root}");
@@ -2043,12 +2083,12 @@ async fn a_real_catch_up_refreshes_the_source_finding_and_keeps_its_rows() {
     let collection = harness.collection();
 
     expect_ok(harness.read().await, "the first read projects the source");
-    let unpublished = stored_findings(&harness.pool, &collection, ENTRY).await;
+    let unpublished = stored_findings(&harness.connection, &collection, ENTRY).await;
     assert!(
         !names_the_successor(&unpublished),
         "the successor is unpublished before the target moves: {unpublished:?}"
     );
-    let source_before = source_projection(&harness.pool, &collection).await;
+    let source_before = source_projection(&harness.connection, &collection).await;
 
     harness.reserve_and_publish_target().await;
     expect_ok(
@@ -2056,13 +2096,13 @@ async fn a_real_catch_up_refreshes_the_source_finding_and_keeps_its_rows() {
         "the target's read is the walk that refreshes the source",
     );
 
-    let refreshed = stored_findings(&harness.pool, &collection, ENTRY).await;
+    let refreshed = stored_findings(&harness.connection, &collection, ENTRY).await;
     assert!(
         names_the_successor(&refreshed),
         "the refresh resolved the successor from the target's chain: {refreshed:?}"
     );
     assert_eq!(
-        source_projection(&harness.pool, &collection).await,
+        source_projection(&harness.connection, &collection).await,
         source_before,
         "the refresh never rewrote the source's projection"
     );
@@ -2089,7 +2129,7 @@ async fn a_by_id_read_ensures_each_bound_target_before_it_recomputes() {
     let collection = harness.collection();
 
     let target_before = expect_ok(
-        mindcore_sqlite::projection::read_document(&harness.pool, &collection, TARGET).await,
+        mindcore_sqlite::projection::read_document(&harness.connection, &collection, TARGET).await,
         "the target's projection read",
     );
     assert!(
@@ -2100,7 +2140,7 @@ async fn a_by_id_read_ensures_each_bound_target_before_it_recomputes() {
     expect_ok(harness.read().await, "the by-id read of the source");
 
     let target_after = expect_ok(
-        mindcore_sqlite::projection::read_document(&harness.pool, &collection, TARGET).await,
+        mindcore_sqlite::projection::read_document(&harness.connection, &collection, TARGET).await,
         "the target's projection read",
     )
     .expect("the read ensured the bound target");
@@ -2108,7 +2148,7 @@ async fn a_by_id_read_ensures_each_bound_target_before_it_recomputes() {
         target_after.document.version, 1,
         "the ensure ran the walk, so the target is projected at its head"
     );
-    let items = stored_findings(&harness.pool, &collection, ENTRY).await;
+    let items = stored_findings(&harness.connection, &collection, ENTRY).await;
     assert!(
         names_the_successor(&items),
         "the ensure ran before the recompute, so the successor resolved: {items:?}"
@@ -2147,18 +2187,18 @@ async fn a_rebuild_at_cursor_triggers_no_refresh() {
         harness.read_target().await,
         "the target applies and the refresh runs",
     );
-    let refreshed = stored_findings(&harness.pool, &collection, ENTRY).await;
+    let refreshed = stored_findings(&harness.connection, &collection, ENTRY).await;
     assert!(
         names_the_successor(&refreshed),
         "the apply's refresh wrote the successor: {refreshed:?}"
     );
-    let source_before = source_projection(&harness.pool, &collection).await;
+    let source_before = source_projection(&harness.connection, &collection).await;
 
     // The target's advance is discharged by the refresh that resolved it. An obligation left
     // behind here would be a genuine debt and the read below would rightly drain it, so state it.
     assert!(
         expect_ok(
-            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.connection).await,
             "the pending rows after the apply",
         )
         .is_empty(),
@@ -2170,14 +2210,26 @@ async fn a_rebuild_at_cursor_triggers_no_refresh() {
 
     // Any later rewrite of the source's stored findings is recorded, row by row.
     sqlx::query("CREATE TABLE finding_deletes (entry_id TEXT NOT NULL)")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the deletion log");
     sqlx::query(
         "CREATE TRIGGER finding_delete_log AFTER DELETE ON finding_evidence \
          BEGIN INSERT INTO finding_deletes (entry_id) VALUES (OLD.document_entry_id); END",
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the deletion trigger");
 
@@ -2188,7 +2240,13 @@ async fn a_rebuild_at_cursor_triggers_no_refresh() {
     )
     .bind(&collection)
     .bind(TARGET)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the cursor rewind");
 
@@ -2196,7 +2254,13 @@ async fn a_rebuild_at_cursor_triggers_no_refresh() {
 
     let deletions: Vec<String> =
         sqlx::query_scalar("SELECT entry_id FROM finding_deletes ORDER BY entry_id")
-            .fetch_all(&harness.pool)
+            .fetch_all(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the deletion log");
     assert!(
@@ -2204,7 +2268,7 @@ async fn a_rebuild_at_cursor_triggers_no_refresh() {
         "a rebuild-at-cursor refreshed the source's findings: {deletions:?}"
     );
     assert_eq!(
-        source_projection(&harness.pool, &collection).await,
+        source_projection(&harness.connection, &collection).await,
         source_before,
         "the source's projection is untouched by the rebuild of another document"
     );
@@ -2241,7 +2305,13 @@ async fn an_ensured_target_that_is_desynced_refuses_the_source_read() {
     .bind("0".repeat(40))
     .bind(&collection)
     .bind(TARGET)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the cursor corruption");
 
@@ -2286,7 +2356,7 @@ async fn an_ensure_that_advances_a_shared_target_refreshes_the_other_source() {
         for document in [ENTRY, other] {
             expect_ok(
                 mindcore_spoke::entry::catchup::catch_up(
-                    &harness.pool,
+                    &harness.connection,
                     store.as_ref(),
                     store.services(),
                     &source_document(&collection, document),
@@ -2296,7 +2366,7 @@ async fn an_ensure_that_advances_a_shared_target_refreshes_the_other_source() {
             );
             expect_ok(
                 mindcore_spoke::entry::evidence::rebuild(
-                    &harness.pool,
+                    &harness.connection,
                     store.as_ref(),
                     &source_document(&collection, document),
                     &records,
@@ -2310,7 +2380,7 @@ async fn an_ensure_that_advances_a_shared_target_refreshes_the_other_source() {
     expect_ok(harness.read().await, "the read of the first source");
 
     // The other source was not the read one; only the ensure's refresh could have patched it.
-    let other_findings = stored_findings(&harness.pool, &collection, other).await;
+    let other_findings = stored_findings(&harness.connection, &collection, other).await;
     assert!(
         names_the_successor(&other_findings),
         "the shared target's advance refreshed the other source: {other_findings:?}"
@@ -2332,7 +2402,7 @@ async fn an_ensure_that_advances_a_shared_target_refreshes_the_other_source() {
     let ghost = expect_refused(harness.read().await, "the read with the ghost anchor");
     assert_eq!(reason(&ghost), Some("evidence_unclassifiable"));
 
-    let other_after = stored_findings(&harness.pool, &collection, other).await;
+    let other_after = stored_findings(&harness.connection, &collection, other).await;
     assert!(
         other_after.iter().any(|(kind, detail)| {
             kind == "section_deleted"
@@ -2380,7 +2450,7 @@ async fn a_refresh_that_cannot_classify_refuses_and_a_source_read_repairs() {
     expect_ok(harness.read_target().await, "the target read again");
 
     let collection = harness.collection();
-    let repaired = stored_findings(&harness.pool, &collection, ENTRY).await;
+    let repaired = stored_findings(&harness.connection, &collection, ENTRY).await;
     assert!(
         names_the_successor(&repaired),
         "the source read recomputed the successor: {repaired:?}"
@@ -2411,7 +2481,7 @@ async fn a_source_read_classifies_an_anchor_that_was_never_calibrated() {
     // The anchor classified on the rebuild path — the projection compiled the cited version —
     // and the successor resolved against the target's chain.
     let collection = harness.collection();
-    let findings = stored_findings(&harness.pool, &collection, ENTRY).await;
+    let findings = stored_findings(&harness.connection, &collection, ENTRY).await;
     assert!(
         names_the_successor(&findings),
         "the never-calibrated anchor classified: {findings:?}"
@@ -2439,7 +2509,7 @@ async fn a_self_referential_binding_survives_the_first_source_read() {
     expect_ok(harness.read().await, "the first source read");
 
     let collection = harness.collection();
-    let findings = stored_findings(&harness.pool, &collection, ENTRY).await;
+    let findings = stored_findings(&harness.connection, &collection, ENTRY).await;
     assert!(
         !findings.is_empty(),
         "the rebuild classified the anchored source: {findings:?}"
@@ -2489,7 +2559,7 @@ async fn an_ensure_refusal_after_an_advance_still_refreshes_the_other_source() {
             let source = source_document(&collection, document);
             expect_ok(
                 mindcore_spoke::entry::catchup::catch_up(
-                    &harness.pool,
+                    &harness.connection,
                     store.as_ref(),
                     store.services(),
                     &source,
@@ -2499,7 +2569,7 @@ async fn an_ensure_refusal_after_an_advance_still_refreshes_the_other_source() {
             );
             expect_ok(
                 mindcore_spoke::entry::evidence::rebuild(
-                    &harness.pool,
+                    &harness.connection,
                     store.as_ref(),
                     &source,
                     &records,
@@ -2517,7 +2587,7 @@ async fn an_ensure_refusal_after_an_advance_still_refreshes_the_other_source() {
         let store = harness.store().await;
         expect_ok(
             mindcore_spoke::entry::catchup::catch_up(
-                &harness.pool,
+                &harness.connection,
                 store.as_ref(),
                 store.services(),
                 &source_document(&collection, second),
@@ -2533,7 +2603,13 @@ async fn an_ensure_refusal_after_an_advance_still_refreshes_the_other_source() {
     .bind("0".repeat(40))
     .bind(&collection)
     .bind(second)
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the cursor corruption");
 
@@ -2543,7 +2619,7 @@ async fn an_ensure_refusal_after_an_advance_still_refreshes_the_other_source() {
     );
     assert_eq!(reason(&refused), Some("projection_desync"));
 
-    let patched = stored_findings(&harness.pool, &collection, other).await;
+    let patched = stored_findings(&harness.connection, &collection, other).await;
     assert!(
         names_the_successor(&patched),
         "the first target's advance refreshed the other source: {patched:?}"
@@ -2587,7 +2663,7 @@ async fn an_ensure_index_failure_after_a_walk_advance_leaves_the_obligation() {
             let source = source_document(&collection, document);
             expect_ok(
                 mindcore_spoke::entry::catchup::catch_up(
-                    &harness.pool,
+                    &harness.connection,
                     store.as_ref(),
                     store.services(),
                     &source,
@@ -2597,7 +2673,7 @@ async fn an_ensure_index_failure_after_a_walk_advance_leaves_the_obligation() {
             );
             expect_ok(
                 mindcore_spoke::entry::evidence::rebuild(
-                    &harness.pool,
+                    &harness.connection,
                     store.as_ref(),
                     &source,
                     &records,
@@ -2614,7 +2690,13 @@ async fn an_ensure_index_failure_after_a_walk_advance_leaves_the_obligation() {
         "CREATE TRIGGER refuse_index BEFORE INSERT ON lineage_inbound \
          BEGIN SELECT RAISE(ABORT, 'the index write is refused'); END",
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the failing index write");
     harness.publish_named(ENTRY, SOURCE_V2).await;
@@ -2622,7 +2704,7 @@ async fn an_ensure_index_failure_after_a_walk_advance_leaves_the_obligation() {
     expect_refused(harness.read().await, "the read whose index write fails");
 
     let owed = expect_ok(
-        mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+        mindcore_sqlite::projection::read_pending_refreshes(&harness.connection).await,
         "the pending rows",
     );
     assert!(
@@ -2632,13 +2714,19 @@ async fn an_ensure_index_failure_after_a_walk_advance_leaves_the_obligation() {
 
     // The repair: the index writes again, the next read refreshes, and the row is discharged.
     sqlx::query("DROP TRIGGER refuse_index")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the index writes again");
     expect_ok(harness.read().await, "the read after the repair");
     assert!(
         expect_ok(
-            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.connection).await,
             "the pending rows after the repair",
         )
         .is_empty(),
@@ -2677,7 +2765,7 @@ async fn a_retry_that_advances_nothing_still_drains_the_obligation() {
             let source = source_document(&collection, document);
             expect_ok(
                 mindcore_spoke::entry::catchup::catch_up(
-                    &harness.pool,
+                    &harness.connection,
                     store.as_ref(),
                     store.services(),
                     &source,
@@ -2687,7 +2775,7 @@ async fn a_retry_that_advances_nothing_still_drains_the_obligation() {
             );
             expect_ok(
                 mindcore_spoke::entry::evidence::rebuild(
-                    &harness.pool,
+                    &harness.connection,
                     store.as_ref(),
                     &source,
                     &records,
@@ -2705,7 +2793,7 @@ async fn a_retry_that_advances_nothing_still_drains_the_obligation() {
     let first = expect_refused(harness.read().await, "the read that fails");
     assert_eq!(reason(&first), Some("evidence_unclassifiable"));
     let owed = expect_ok(
-        mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+        mindcore_sqlite::projection::read_pending_refreshes(&harness.connection).await,
         "the pending rows after the failure",
     );
     assert!(
@@ -2716,14 +2804,20 @@ async fn a_retry_that_advances_nothing_still_drains_the_obligation() {
     // The repair the refusal names for the recoverable shape; the invalid anchor is dropped, so
     // the next read can finish.
     sqlx::query("DELETE FROM knowledge_entries WHERE entry_id = 'ke_ghost'")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("drop the invalid anchor");
 
     // The retry: its walk finds every head `Current`, so it advances nothing at all.
     expect_ok(harness.read().await, "the retry");
 
-    let drained = stored_findings(&harness.pool, &collection, other).await;
+    let drained = stored_findings(&harness.connection, &collection, other).await;
     assert!(
         names_the_successor(&drained),
         "the retry drained the obligation the failed pass left: {drained:?}"
@@ -2736,7 +2830,7 @@ async fn a_retry_that_advances_nothing_still_drains_the_obligation() {
     );
     assert!(
         expect_ok(
-            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.connection).await,
             "the pending rows after the retry",
         )
         .is_empty(),
@@ -2781,7 +2875,7 @@ async fn a_collection_read_with_no_new_advance_drains_the_obligation() {
             let source = source_document(&collection, document);
             expect_ok(
                 mindcore_spoke::entry::catchup::catch_up(
-                    &harness.pool,
+                    &harness.connection,
                     store.as_ref(),
                     store.services(),
                     &source,
@@ -2791,7 +2885,7 @@ async fn a_collection_read_with_no_new_advance_drains_the_obligation() {
             );
             expect_ok(
                 mindcore_spoke::entry::evidence::rebuild(
-                    &harness.pool,
+                    &harness.connection,
                     store.as_ref(),
                     &source,
                     &records,
@@ -2804,7 +2898,7 @@ async fn a_collection_read_with_no_new_advance_drains_the_obligation() {
         // advances nothing at all — which is the whole point of the case.
         expect_ok(
             mindcore_spoke::entry::catchup::catch_up_collection(
-                &harness.pool,
+                &harness.connection,
                 store.as_ref(),
                 &collection,
             )
@@ -2819,7 +2913,7 @@ async fn a_collection_read_with_no_new_advance_drains_the_obligation() {
     let refused = expect_refused(harness.read().await, "the read that fails");
     assert_eq!(reason(&refused), Some("evidence_unclassifiable"));
     let owed = expect_ok(
-        mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+        mindcore_sqlite::projection::read_pending_refreshes(&harness.connection).await,
         "the pending rows after the failure",
     );
     assert!(
@@ -2828,7 +2922,13 @@ async fn a_collection_read_with_no_new_advance_drains_the_obligation() {
     );
     // The failing anchor goes away, so the collection read can finish.
     sqlx::query("DELETE FROM knowledge_entries WHERE entry_id = 'ke_ghost'")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("drop the invalid anchor");
 
@@ -2842,14 +2942,14 @@ async fn a_collection_read_with_no_new_advance_drains_the_obligation() {
         "the collection read",
     );
 
-    let drained = stored_findings(&harness.pool, &collection, other).await;
+    let drained = stored_findings(&harness.connection, &collection, other).await;
     assert!(
         names_the_successor(&drained),
         "the collection read drained the obligation: {drained:?}"
     );
     assert!(
         expect_ok(
-            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.connection).await,
             "the pending rows after the collection read",
         )
         .is_empty(),
@@ -2885,7 +2985,13 @@ async fn a_recoverable_gap_names_the_read_that_supplies_it() {
          json_set(payload, '$.source_anchor.extensions.mindcore.document_anchor.section', 'rule'), \
          created_at, updated_at FROM knowledge_entries WHERE entry_id = 'ke_moved'",
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the second anchor");
     // The target publishes: its advance triggers the refresh, which reads v1's partial shape.
@@ -2938,7 +3044,13 @@ async fn an_invalid_reference_names_itself_and_does_not_promise_a_repair() {
          WHERE collection = ? AND entry_id = 'ke_ghost'",
     )
     .bind(harness.collection())
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the unclassifiable anchor");
 
@@ -3020,7 +3132,7 @@ async fn a_refresh_that_fails_after_an_advance_is_reported() {
         let source = source_document(&collection, other);
         expect_ok(
             mindcore_spoke::entry::catchup::catch_up(
-                &harness.pool,
+                &harness.connection,
                 store.as_ref(),
                 store.services(),
                 &source,
@@ -3030,7 +3142,7 @@ async fn a_refresh_that_fails_after_an_advance_is_reported() {
         );
         expect_ok(
             mindcore_spoke::entry::evidence::rebuild(
-                &harness.pool,
+                &harness.connection,
                 store.as_ref(),
                 &source,
                 &records,

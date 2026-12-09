@@ -443,7 +443,7 @@ mod tests {
             lease_expires_at: LEASE,
         };
         let admission = expect_ok(
-            crate::entry::intent::admit(&fixture.db.pool, &intent).await,
+            crate::entry::intent::admit(&fixture.db.connection, &intent).await,
             "the admission",
         );
         assert_eq!(admission, crate::entry::intent::Admission::Fresh);
@@ -452,7 +452,7 @@ mod tests {
 
     async fn reload(fixture: &Fixture) -> WriteIntent {
         expect_ok(
-            read_intent(&fixture.db.pool, PRINCIPAL, REQUEST).await,
+            read_intent(&fixture.db.connection, PRINCIPAL, REQUEST).await,
             "the intent",
         )
         .expect("the admitted intent")
@@ -470,8 +470,14 @@ mod tests {
             .expect("the write's attempt");
         let targets = [target("spec.ours")];
         let advanced = expect_ok(
-            crate::entry::intent::retry(&fixture.db.pool, observed, &attempt.0, LEASE, &targets)
-                .await,
+            crate::entry::intent::retry(
+                &fixture.db.connection,
+                observed,
+                &attempt.0,
+                LEASE,
+                &targets,
+            )
+            .await,
             "the attempt fence",
         );
         assert_eq!(advanced, Some(1));
@@ -592,7 +598,14 @@ mod tests {
         let stored: String =
             sqlx::query_scalar("SELECT dependencies FROM write_intents WHERE request_id = ?")
                 .bind(REQUEST)
-                .fetch_one(&fixture.db.pool)
+                .fetch_one(
+                    &mut *fixture
+                        .db
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("the stored dependencies");
         assert_eq!(
@@ -775,7 +788,7 @@ mod tests {
         outcomes: &[PublishOutcome],
         moves: &[DependencyMove],
     ) -> SpokeResult<()> {
-        let rows = match read_intent(&fixture.db.pool, principal_id, request_id).await {
+        let rows = match read_intent(&fixture.db.connection, principal_id, request_id).await {
             SpokeResult::Ok(Some(intent)) => intent.targets,
             SpokeResult::Ok(None) => Vec::new(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -826,7 +839,7 @@ mod tests {
             findings: &findings,
             moves,
         };
-        match settle_intent(&fixture.db.pool, &settlement).await {
+        match settle_intent(&fixture.db.connection, &settlement).await {
             SpokeResult::Ok(true) => SpokeResult::Ok(()),
             SpokeResult::Ok(false) => SpokeResult::Ok(()),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -883,7 +896,7 @@ mod tests {
             "the post-publication check",
         );
         let findings = expect_ok(
-            read_findings(&fixture.db.pool, PRINCIPAL, REQUEST).await,
+            read_findings(&fixture.db.connection, PRINCIPAL, REQUEST).await,
             "the findings",
         );
         assert_eq!(findings.len(), 1, "exactly one finding for one document");
@@ -914,7 +927,7 @@ mod tests {
         );
         assert_eq!(
             expect_ok(
-                read_findings(&fixture.db.pool, PRINCIPAL, REQUEST).await,
+                read_findings(&fixture.db.connection, PRINCIPAL, REQUEST).await,
                 "the findings after a repeat",
             )
             .len(),
@@ -962,7 +975,7 @@ mod tests {
         );
         assert!(
             expect_ok(
-                read_findings(&fixture.db.pool, PRINCIPAL, REQUEST).await,
+                read_findings(&fixture.db.connection, PRINCIPAL, REQUEST).await,
                 "the findings",
             )
             .is_empty(),
@@ -990,7 +1003,7 @@ mod tests {
             "the post-publication check over an unpublished target",
         );
         assert!(expect_ok(
-            read_findings(&fixture.db.pool, PRINCIPAL, REQUEST).await,
+            read_findings(&fixture.db.connection, PRINCIPAL, REQUEST).await,
             "the findings after an unpublished target",
         )
         .is_empty());
@@ -1049,7 +1062,7 @@ mod tests {
         // earlier settle wrote, so nothing of the failing call survived it.
         assert!(
             expect_ok(
-                read_findings(&fixture.db.pool, PRINCIPAL, REQUEST).await,
+                read_findings(&fixture.db.connection, PRINCIPAL, REQUEST).await,
                 "the findings after the rollback",
             )
             .is_empty(),
