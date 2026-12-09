@@ -29,6 +29,82 @@ fn identifiers(source: &str) -> impl Iterator<Item = &str> {
         .filter(|token| !token.is_empty())
 }
 
+/// Every identifier beside the byte offset it starts at, so a declaration can be traced to the
+/// `impl` block that holds it.
+fn located_identifiers(source: &str) -> Vec<(&str, usize)> {
+    let mut located = Vec::new();
+    let mut start = None;
+    for (index, character) in source.char_indices() {
+        if character.is_ascii_alphanumeric() || character == '_' {
+            start.get_or_insert(index);
+        } else if let Some(from) = start.take() {
+            located.push((&source[from..index], from));
+        }
+    }
+    if let Some(from) = start {
+        located.push((&source[from..], from));
+    }
+    located
+}
+
+/// The type of the `impl` block that encloses the declaration at `offset`.
+///
+/// Only a top-level header counts: `cargo fmt` puts `impl …` and the block's closing brace at
+/// column 0, so the innermost one above the declaration is the one it belongs to.
+fn enclosing_type(code: &str, offset: usize) -> Option<&str> {
+    let mut owner = None;
+    for line in code[..offset].lines() {
+        if let Some(header) = line.strip_prefix("impl") {
+            owner = impl_type(header);
+        } else if line.starts_with('}') {
+            owner = None;
+        }
+    }
+    owner
+}
+
+/// The implemented type's name from one `impl` header: the type after `for` when a trait is
+/// implemented, otherwise the first type after the header's own generic parameters.
+fn impl_type(header: &str) -> Option<&str> {
+    let header = skip_generics(header);
+    let target = header
+        .split_once(" for ")
+        .map_or(header, |(_, target)| target);
+    target
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .find(|token| token.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
+fn skip_generics(header: &str) -> &str {
+    let header = header.trim_start();
+    if !header.starts_with('<') {
+        return header;
+    }
+    let mut depth = 0usize;
+    for (index, character) in header.char_indices() {
+        match character {
+            '<' => depth += 1,
+            '>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return header[index + 1..].trim_start();
+                }
+            }
+            _ => {}
+        }
+    }
+    header
+}
+
+/// The owned connection's guard owns one transaction's terminal; exactly its own `commit` and
+/// `rollback` in `impl TransactionGuard` are exempt. A same-named declaration on any other type —
+/// the same file included — stays a violation.
+fn sanctioned_guard_terminal(relative: &str, code: &str, offset: usize, declaration: &str) -> bool {
+    relative.ends_with("mindcore-sqlite/src/connection.rs")
+        && matches!(declaration, "commit" | "rollback")
+        && enclosing_type(code, offset) == Some("TransactionGuard")
+}
+
 fn forbidden(source: &str, banned: &[&str]) -> Vec<String> {
     identifiers(source)
         .filter(|token| banned.iter().any(|name| token.eq_ignore_ascii_case(name)))
@@ -101,9 +177,9 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ),
         ("mindcore-runtime/src/scoped_read.rs", "delete write_receipt write_receipt_value"),
         ("mindcore-sqlite/src/cognition.rs", "write_carrier"),
-        // The owned connection's own transaction termini: the lease seam, and the guard's two
-        // consuming terminals that every migrated caller drives.
-        ("mindcore-sqlite/src/connection.rs", "commit commit_transaction rollback"),
+        // The owned connection's own transaction terminus: the lease seam every migrated caller
+        // drives. The guard's `commit`/`rollback` are exempt by their own type below.
+        ("mindcore-sqlite/src/connection.rs", "commit_transaction"),
         ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),
         ("mindcore-sqlite/src/batch.rs", "admit_batch settle_item"),
         ("mindcore-sqlite/src/entry.rs", "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row settle_intent settle_intent_row settle_intent_on"),
@@ -163,25 +239,31 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
                 .map(|line| line.split("//").next().unwrap())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let tokens: Vec<_> = identifiers(&code).chain(["", ""]).collect();
-            for tokens in tokens.windows(5) {
-                let declaration = match tokens {
-                    ["pub", "fn", name, ..]
-                    | ["pub", "async" | "unsafe" | "const", "fn", name, ..]
-                    | ["pub", "async" | "const", "unsafe", "fn", name] => name
-                        .split('_')
-                        .any(|part| verbs.contains(&part))
-                        .then_some(*name),
-                    ["pub", name, "SqlitePool" | "SqliteConnection" | "File", ..] => Some(*name),
-                    _ => None,
-                };
-                if let Some(declaration) = declaration {
-                    if !allowed.iter().any(|(file, names)| {
-                        *file == relative
-                            && names.split_whitespace().any(|name| name == declaration)
-                    }) {
-                        violations.push(format!("{relative}: {declaration}"));
+            let mut located = located_identifiers(&code);
+            // Two empty neighbours keep the last declaration in a five-token window.
+            located.push(("", code.len()));
+            located.push(("", code.len()));
+            for window in located.windows(5) {
+                let tokens: Vec<&str> = window.iter().map(|(token, _)| *token).collect();
+                let (declaration, at, is_store_type) = match tokens.as_slice() {
+                    ["pub", "fn", name, ..] => (*name, window[2].1, false),
+                    ["pub", "async" | "unsafe" | "const", "fn", name, ..] => {
+                        (*name, window[3].1, false)
                     }
+                    ["pub", "async" | "const", "unsafe", "fn", name] => (*name, window[4].1, false),
+                    ["pub", name, "SqlitePool" | "SqliteConnection" | "File", ..] => {
+                        (*name, window[1].1, true)
+                    }
+                    _ => continue,
+                };
+                if !is_store_type && !declaration.split('_').any(|part| verbs.contains(&part)) {
+                    continue;
+                }
+                if !allowed.iter().any(|(file, names)| {
+                    *file == relative && names.split_whitespace().any(|name| name == declaration)
+                }) && !sanctioned_guard_terminal(relative, &code, at, declaration)
+                {
+                    violations.push(format!("{relative}: {declaration}"));
                 }
             }
             for declaration in code.split("pub ").skip(1) {
@@ -273,6 +355,40 @@ fn seeded_violation_is_detected() {
     assert_eq!(
         forbidden("struct ActiveRecallRouter;", &["ActiveRecallRouter"]),
         ["ActiveRecallRouter"]
+    );
+}
+
+/// The guard's exemption is its own type, not its file and a name: a `commit` declared by another
+/// type in the same file is still a write declaration.
+#[test]
+fn a_same_named_terminal_outside_the_guard_is_a_seeded_violation() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in CRATES {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+    }
+    fs::write(
+        temp.path().join("mindcore-sqlite/src/connection.rs"),
+        "impl<'a> TransactionGuard<'a> {\n    pub async fn commit(self) -> Result<(), Error> {}\n\
+         }\n\nimpl StrayWriter {\n    pub async fn commit(self) -> Result<(), Error> {}\n}\n",
+    )
+    .unwrap();
+    let path = temp.path().join("mindcore-sqlite/src/connection.rs");
+    let source = fs::read_to_string(&path).unwrap();
+    let guard = source.find("pub async fn commit").unwrap();
+    let stray = source.rfind("pub async fn commit").unwrap();
+    let relative = "mindcore-sqlite/src/connection.rs";
+    assert!(
+        sanctioned_guard_terminal(relative, &source, guard, "commit"),
+        "the guard's own terminal is exempt"
+    );
+    assert!(
+        !sanctioned_guard_terminal(relative, &source, stray, "commit"),
+        "the same declaration on another type is not"
+    );
+    assert_eq!(
+        unexpected_write_declarations(temp.path()),
+        ["mindcore-sqlite/src/connection.rs: commit"],
+        "the stray terminal stays a violation"
     );
 }
 
