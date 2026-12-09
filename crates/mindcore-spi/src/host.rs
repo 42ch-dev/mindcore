@@ -107,20 +107,72 @@ pub trait Blocking: Send + Sync {
     ) -> BlockingOutcome<Box<dyn Any + Send>>;
 }
 
-/// The timer and worker seams one host boundary owns.
+/// The host's async executor, for the one kind of job that must finish on a runtime.
 ///
-/// Cloning keeps the same two implementations: the value names no service it
-/// did not receive, so two clones cannot disagree about where work runs.
+/// A pooled database transaction is that kind: its driver returns the connection through the
+/// runtime that owns the pool, so completing it on a worker thread without that runtime would
+/// strand the connection. The completion seam hands the host's runtime to the worker without the
+/// library ever looking one up.
+pub trait Completion: Send + Sync {
+    /// Run `task` on the host's executor and wait here for it.
+    ///
+    /// The caller is a worker thread — never the executor's own runtime thread — so blocking here
+    /// is safe and the caller's cancellation never reaches this wait. A task that panicked is a
+    /// host contract failure and answers its join payload.
+    fn complete(
+        &self,
+        task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> Result<(), BlockingJoin>;
+}
+
+/// The inline completion: a standard-library driver for a host with no runtime of its own.
+///
+/// It runs the task on the calling thread. That is enough for a bare or owned driver; a pooled
+/// transaction's connection returns through the driver's runtime, which this driver does not own,
+/// so a pooled fence that reaches it fails loudly in the driver rather than stranding silently.
+struct InlineCompletion;
+
+impl Completion for InlineCompletion {
+    fn complete(
+        &self,
+        task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> Result<(), BlockingJoin> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_executor::block_on(task)
+        }))
+        .map_err(BlockingJoin::new)
+    }
+}
+
+/// The timer, worker and completion seams one host boundary owns.
+///
+/// Cloning keeps the same implementations: the value names no service it did
+/// not receive, so two clones cannot disagree about where work runs.
 #[derive(Clone)]
 pub struct HostServices {
     timer: Arc<dyn Timer>,
     blocking: Arc<dyn Blocking>,
+    completion: Arc<dyn Completion>,
 }
 
 impl HostServices {
-    /// Compose the host's own seams.
+    /// Compose the host's timer and worker; completion stays the inline driver.
     pub fn new(timer: Arc<dyn Timer>, blocking: Arc<dyn Blocking>) -> Self {
-        Self { timer, blocking }
+        Self {
+            timer,
+            blocking,
+            completion: Arc::new(InlineCompletion),
+        }
+    }
+
+    /// Install the host's async executor: the one seam that completes a pooled transaction.
+    ///
+    /// A host whose pool belongs to a runtime must supply it here; a host with no runtime keeps the
+    /// inline driver, which can complete a bare driver only.
+    #[must_use]
+    pub fn with_completion(mut self, completion: Arc<dyn Completion>) -> Self {
+        self.completion = completion;
+        self
     }
 
     /// The explicit runtime-free composition for bare synchronous hosts.
@@ -142,6 +194,11 @@ impl HostServices {
     /// The composed worker seam.
     pub fn blocking(&self) -> &dyn Blocking {
         self.blocking.as_ref()
+    }
+
+    /// The composed async executor.
+    pub fn completion(&self) -> &dyn Completion {
+        self.completion.as_ref()
     }
 }
 

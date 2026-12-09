@@ -530,14 +530,14 @@ pub(crate) async fn settle_tenant(
 ) -> Result<Settlement, SpokeReject> {
     let fence = match wait {
         FenceWait::Wait => match super::gate::publish_fence(pool).await {
-            SpokeResult::Ok(fence) => mindcore_sqlite::Fence::new(fence),
+            SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => return Err(reject),
         },
         FenceWait::Skip => {
             match tokio::time::timeout(SETTLEMENT_FENCE_WAIT, super::gate::publish_fence(pool))
                 .await
             {
-                Ok(SpokeResult::Ok(fence)) => mindcore_sqlite::Fence::new(fence),
+                Ok(SpokeResult::Ok(fence)) => fence,
                 Ok(SpokeResult::Reject(reject)) => return Err(reject),
                 Err(_) => return Ok(Settlement::Busy),
             }
@@ -1156,12 +1156,21 @@ mod tests {
             "the composed worker settles the decided batch: {report:?}"
         );
         assert_eq!(report.failures, 0, "{report:?}");
-        let ran = ran_on.lock().expect("worker record");
-        assert!(!ran.is_empty(), "the settlement ran on the host's worker");
-        assert!(
-            ran.iter().all(|id| *id != awaiting),
-            "every blocking job ran off the awaiting task: {ran:?}"
+        {
+            let ran = ran_on.lock().expect("worker record");
+            assert!(!ran.is_empty(), "the settlement ran on the host's worker");
+            assert!(
+                ran.iter().all(|id| *id != awaiting),
+                "every blocking job ran off the awaiting task: {ran:?}"
+            );
+        }
+        // The worker completed its fence through the host executor, so the tenant's one
+        // connection is back before the pass returns.
+        let fence = expect_ok(
+            crate::entry::gate::publish_fence(&world.tenants["acme"].db.pool).await,
+            "the fence after the settlement",
         );
+        drop(fence);
     }
 
     /// The park key one tenant pass uses for one row: the store's own root, so two fixtures in

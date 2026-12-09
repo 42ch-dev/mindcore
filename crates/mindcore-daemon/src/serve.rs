@@ -621,6 +621,7 @@ async fn activate_tenants(
 /// so one served call never mixes two owners.
 fn host_services() -> HostServices {
     HostServices::new(Arc::new(TokioTimer), Arc::new(TokioWorker))
+        .with_completion(Arc::new(mindcore_runtime::TokioCompletion::current()))
 }
 
 /// A waking timer: the runtime's time driver completes the future, so a parked task is repolled

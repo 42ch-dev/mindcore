@@ -3599,6 +3599,11 @@ pub fn layer_refusal<T>(error: KnowledgeError, entry_id: &str) -> SpokeResult<T>
 /// no-detail refusal, a vanished document answers absent-like, a named budget rule keeps its
 /// reason, and a moved projection is the protocol's stale fence.
 fn entry_refusal<T>(error: KnowledgeError, entry_id: &str) -> SpokeResult<T> {
+    // A blocking job that did not finish keeps the host's own refusal: its message and retryable
+    // details are what a caller can act on, not the served face's fixed storage sentence.
+    if let Some(reject) = error.host_blocking_refusal() {
+        return SpokeResult::Reject(reject);
+    }
     match error {
         KnowledgeError::CapabilityUnavailable(_) => refuse(),
         KnowledgeError::NotFound(_) => absent(entry_id),
@@ -3967,6 +3972,47 @@ impl ScopedKnowledgePort for MindKnowledgePort {
             );
         }
         SpokeResult::Ok(entries)
+    }
+}
+
+/// Q01-AC18: the served knowledge face keeps a host blocking failure's own refusal.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_join_failure_keeps_the_hosts_refusal() {
+        let mut details = serde_json::Map::new();
+        details.insert(
+            "kind".to_owned(),
+            serde_json::Value::String("blocking_join_failed".to_owned()),
+        );
+        details.insert(
+            "retry_class".to_owned(),
+            serde_json::Value::String("retryable".to_owned()),
+        );
+        let error = KnowledgeError::HostBlockingFailed {
+            message: "the host blocking service failed to finish a job".to_owned(),
+            details,
+        };
+        let reject = match entry_refusal::<()>(error, "spec.a") {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("a failed worker cannot answer"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
     }
 }
 
