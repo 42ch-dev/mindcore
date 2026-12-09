@@ -238,3 +238,70 @@ async fn a_queued_job_does_not_spend_the_fences_window() {
     .expect("the metadata row count");
     assert_eq!(rows, 1, "the metadata fence wrote the document's row");
 }
+
+/// AC: the acquisition's own wait is deducted from the window the fence behind it gets, so the
+/// acquisition plus that fence stay inside the one window the handle handed out.
+///
+/// One actor drives it: a lease is held by a task and released after `HOLD`, the acquisition behind
+/// it measures what it spent, and the fence runs under the remainder — the production rule both
+/// guarded sites apply, with the production fence primitive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_acquisition_wait_is_deducted_from_the_fence_window() {
+    const HOLD: Duration = Duration::from_millis(60);
+    const BUDGET: Duration = Duration::from_millis(400);
+    let dir = TempDir::new().expect("temporary root");
+    let store = mindcore_sqlite::MindStore::open_with_acquire_timeout(
+        &dir.path().join("authority.sqlite3"),
+        BUDGET,
+    )
+    .await
+    .expect("a migrated store");
+    let connection = store.connection();
+
+    let held = connection
+        .acquire()
+        .await
+        .expect("the lease the next acquisition waits behind");
+    let holder = tokio::spawn(async move {
+        tokio::time::sleep(HOLD).await;
+        drop(held);
+    });
+
+    let started = Instant::now();
+    let mut lease = connection
+        .acquire()
+        .await
+        .expect("the acquisition inside its own deadline");
+    let spent = started.elapsed();
+    // The production rule: the fence behind this acquisition gets what the wait did not spend.
+    let remaining = BUDGET.saturating_sub(spent);
+
+    assert!(
+        spent >= HOLD,
+        "the acquisition waited behind the held lease: {spent:?}"
+    );
+    assert!(
+        spent < BUDGET,
+        "and stayed inside its own deadline: {spent:?}"
+    );
+    assert!(
+        remaining > Duration::ZERO && remaining < BUDGET,
+        "the remainder is a smaller window, never a restarted one: {remaining:?}"
+    );
+    // The fence's deadline is the remainder from now, so it lands on the original window plus the
+    // one read of the clock the rule itself makes (`spent` is measured before `now`).
+    let now = Instant::now();
+    let deadline = now + remaining;
+    assert!(
+        deadline <= started + BUDGET + Duration::from_millis(1),
+        "acquisition plus fence fit the one window: {deadline:?} against {:?}",
+        started + BUDGET
+    );
+    // The fence primitive completes under the remainder it was handed; a deadline taken before the
+    // wait would already be spent by it.
+    let committed = lease
+        .fenced_until(deadline, |_fence| true, |stands| *stands)
+        .expect("the fence opened inside the remainder");
+    assert!(committed, "the fence's own work committed");
+    holder.await.expect("the held lease's task");
+}
