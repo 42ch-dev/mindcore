@@ -427,6 +427,18 @@ pub struct GitDocumentStore {
     /// prove a path compiled nothing, never a decision input. Per handle for the same reason as the
     /// tally above. A lock is affordable here because a blob read is one object read, not a hot path.
     blob_reads: Arc<std::sync::Mutex<std::collections::BTreeMap<(String, String), usize>>>,
+    /// The execution seams this handle was composed with.
+    ///
+    /// The async [`DocumentStore`] methods this store implements — [`DocumentStore::stage`],
+    /// [`DocumentStore::publish`] and [`DocumentStore::publish_batch`] — run their body inline on
+    /// the calling thread today; this value does not offload them by itself. The async composition
+    /// that owns the handle runs the `*_sync` forms (`stage_attributed_sync`, `publish_sync`,
+    /// `publish_batch_typed_sync`) through these seams — `git_job`/`off_caller` for a plain Git
+    /// job, `fenced_job`/`off_caller_guarded` when a publication fence travels with it. Where that
+    /// work runs is the worker seam's answer: the default `HostServices::single_threaded()` worker
+    /// runs it inline on the awaiting caller, and only a host that injects a worker-backed
+    /// `Blocking` implementation moves it to another thread. A clone keeps the same value.
+    services: mindcore_spi::HostServices,
 }
 
 /// A document's head commit and the write attribution that commit carries.
@@ -484,6 +496,7 @@ impl GitDocumentStore {
             repo: Arc::new(Repo::init(path)?),
             ancestry_queries: Arc::default(),
             blob_reads: Arc::default(),
+            services: mindcore_spi::HostServices::single_threaded(),
         };
         recovery::recover(store.repo())?;
         Ok(store)
@@ -503,6 +516,7 @@ impl GitDocumentStore {
             repo: Arc::new(Repo::open(path)?),
             ancestry_queries: Arc::default(),
             blob_reads: Arc::default(),
+            services: mindcore_spi::HostServices::single_threaded(),
         })
     }
 
@@ -513,6 +527,87 @@ impl GitDocumentStore {
     /// methods on this type (QC1-03).
     pub(crate) fn repo(&self) -> &Repo {
         &self.repo
+    }
+
+    /// Compose the execution seams this handle runs its Git jobs through.
+    ///
+    /// It installs the value; it does not change where the async [`DocumentStore`] methods run.
+    /// The async composition that owns the handle is what submits the `*_sync` forms through these
+    /// seams (`git_job`/`off_caller`, or `fenced_job`/`off_caller_guarded` for a fenced
+    /// publication). Whether that leaves the awaiting caller is the worker seam's decision: the
+    /// default `HostServices::single_threaded()` worker runs inline on the caller, and only an
+    /// injected worker-backed `Blocking` runs it elsewhere.
+    #[must_use]
+    pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
+        self.services = services;
+        self
+    }
+
+    /// The worker seam this handle was composed with.
+    pub fn services(&self) -> &mindcore_spi::HostServices {
+        &self.services
+    }
+
+    /// Run one synchronous store body on the host's worker.
+    ///
+    /// The seam's own answer is the body's; a worker that did not finish is the provider failure
+    /// that names it, never a silent inline retry on the awaiting thread.
+    async fn offloaded<U: Send + 'static>(
+        &self,
+        job: impl FnOnce(&GitDocumentStore) -> Result<U, KnowledgeError> + Send + 'static,
+    ) -> Result<U, KnowledgeError> {
+        let owned = self.clone();
+        match mindcore_spi::off_caller(self.services(), move || job(&owned)).await {
+            Ok(answer) => answer,
+            Err(error) => Err(KnowledgeError::ProviderFailed(error.to_string())),
+        }
+    }
+
+    /// The synchronous body behind [`DocumentStore::begin_attempt`], for a blocking job.
+    pub fn begin_attempt_sync(&self) -> Result<AttemptCredential, KnowledgeError> {
+        stage::begin_attempt(&self.repo)
+    }
+
+    /// The synchronous body behind [`DocumentStore::head`], for a blocking job.
+    pub fn head_sync(
+        &self,
+        document: &DocumentRef,
+    ) -> Result<Option<DocumentHead>, KnowledgeError> {
+        history::head(&self.repo, document)
+    }
+
+    /// The synchronous body behind [`DocumentStore::blob`], for a blocking job.
+    pub fn blob_sync(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
+        let bytes = history::blob(&self.repo, version)?;
+        *self
+            .blob_reads
+            .lock()
+            .expect("the blob tally")
+            .entry((
+                version.document.collection.clone(),
+                version.document.entry_id.clone(),
+            ))
+            .or_insert(0) += 1;
+        Ok(bytes)
+    }
+
+    /// The synchronous body behind [`DocumentStore::changes`], for a blocking job.
+    pub fn changes_sync(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+        history::changes(&self.repo, document)
+    }
+
+    /// The synchronous body behind [`DocumentStore::discard`], for a blocking job.
+    pub fn discard_sync(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+        stage::discard(&self.repo, attempt)
+    }
+
+    /// The synchronous body behind [`DocumentStore::publish`], for a blocking job.
+    pub fn publish_sync(
+        &self,
+        attempt: &AttemptCredential,
+        candidate: &StagedCandidate,
+    ) -> Result<DocumentVersion, KnowledgeError> {
+        publish::publish(&self.repo, attempt, candidate)
     }
 
     /// Stage with the host-attested attribution the candidate commit carries.
@@ -526,7 +621,16 @@ impl GitDocumentStore {
         request: StageRequest<'_>,
         attribution: &Attribution,
     ) -> Result<StagedCandidate, KnowledgeError> {
-        stage::stage(&self.repo, request, attribution).await
+        self.stage_attributed_sync(request, attribution)
+    }
+
+    /// [`Self::stage_attributed`]'s synchronous body: a blocking job calls this directly.
+    pub fn stage_attributed_sync(
+        &self,
+        request: StageRequest<'_>,
+        attribution: &Attribution,
+    ) -> Result<StagedCandidate, KnowledgeError> {
+        stage::stage(&self.repo, request, attribution)
     }
 
     /// Publish a decided batch under a shape-carrying operation id.
@@ -543,6 +647,18 @@ impl GitDocumentStore {
         lineage: Option<&LineageRecord>,
         require_atomic: bool,
     ) -> Result<BatchOutcome, KnowledgeError> {
+        self.publish_batch_typed_sync(operation, attempt, candidates, lineage, require_atomic)
+    }
+
+    /// [`Self::publish_batch_typed`]'s synchronous body: a blocking job calls this directly.
+    pub fn publish_batch_typed_sync(
+        &self,
+        operation: &OperationId,
+        attempt: &AttemptCredential,
+        candidates: &[StagedCandidate],
+        lineage: Option<&LineageRecord>,
+        require_atomic: bool,
+    ) -> Result<BatchOutcome, KnowledgeError> {
         batch::publish_batch_typed(
             &self.repo,
             operation,
@@ -551,7 +667,6 @@ impl GitDocumentStore {
             lineage,
             require_atomic,
         )
-        .await
     }
 
     /// Settle every decided batch that has no settled record, in ascending ref order.
@@ -858,29 +973,22 @@ impl DocumentStore for GitDocumentStore {
     }
 
     async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
-        stage::begin_attempt(&self.repo).await
+        self.offloaded(|store| store.begin_attempt_sync()).await
     }
 
     async fn head(&self, document: &DocumentRef) -> Result<Option<DocumentHead>, KnowledgeError> {
-        history::head(&self.repo, document).await
+        let document = document.clone();
+        self.offloaded(move |store| store.head_sync(&document))
+            .await
     }
 
     async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
-        let bytes = history::blob(&self.repo, version).await?;
-        *self
-            .blob_reads
-            .lock()
-            .expect("the blob tally")
-            .entry((
-                version.document.collection.clone(),
-                version.document.entry_id.clone(),
-            ))
-            .or_insert(0) += 1;
-        Ok(bytes)
+        let version = version.clone();
+        self.offloaded(move |store| store.blob_sync(&version)).await
     }
 
     async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError> {
-        stage::stage(&self.repo, request, &Attribution::none()).await
+        stage::stage(&self.repo, request, &Attribution::none())
     }
 
     async fn publish(
@@ -888,7 +996,7 @@ impl DocumentStore for GitDocumentStore {
         attempt: &AttemptCredential,
         candidate: &StagedCandidate,
     ) -> Result<DocumentVersion, KnowledgeError> {
-        publish::publish(&self.repo, attempt, candidate).await
+        self.publish_sync(attempt, candidate)
     }
 
     async fn publish_batch(
@@ -911,23 +1019,30 @@ impl DocumentStore for GitDocumentStore {
             lineage,
             require_atomic,
         )
-        .await
     }
 
     async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
-        stage::discard(&self.repo, attempt).await
+        let attempt = attempt.clone();
+        self.offloaded(move |store| store.discard_sync(&attempt))
+            .await
     }
 
     async fn lineage(&self, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError> {
-        lineage::read(&self.repo, operation_id).await
+        let operation_id = operation_id.to_owned();
+        self.offloaded(move |store| lineage::read(&store.repo, &operation_id))
+            .await
     }
 
     async fn write_lineage(&self, record: &LineageRecord) -> Result<(), KnowledgeError> {
-        lineage::write(&self.repo, record).await
+        let record = record.clone();
+        self.offloaded(move |store| lineage::write(&store.repo, &record))
+            .await
     }
 
     async fn changes(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
-        history::changes(&self.repo, document).await
+        let document = document.clone();
+        self.offloaded(move |store| store.changes_sync(&document))
+            .await
     }
 
     async fn log(
@@ -935,7 +1050,10 @@ impl DocumentStore for GitDocumentStore {
         from: &DocumentVersion,
         to: &DocumentVersion,
     ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
-        history::log(&self.repo, from, to).await
+        let from = from.clone();
+        let to = to.clone();
+        self.offloaded(move |store| history::log(&store.repo, &from, &to))
+            .await
     }
 
     async fn diff(
@@ -943,7 +1061,10 @@ impl DocumentStore for GitDocumentStore {
         from: &DocumentVersion,
         to: &DocumentVersion,
     ) -> Result<DocumentDiff, KnowledgeError> {
-        history::diff(&self.repo, from, to).await
+        let from = from.clone();
+        let to = to.clone();
+        self.offloaded(move |store| history::diff(&store.repo, &from, &to))
+            .await
     }
 }
 

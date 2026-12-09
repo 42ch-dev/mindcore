@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_spi::{off_caller, HostServices, SpiError};
+use mindcore_spi::{off_caller_owned, HostServices, SpiError};
 use mindcore_sqlite::{directory_leaf, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use tokio::sync::Mutex;
@@ -137,7 +137,7 @@ impl TenantRepos {
         if let SpokeResult::Reject(reject) = directory_leaf(&path) {
             return SpokeResult::Reject(reject);
         }
-        let claim = match self.authorities.claim_leaf(tenant, &path) {
+        let claim = match self.authorities.claim_leaf_owned(tenant, &path) {
             SpokeResult::Ok(claim) => claim,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -146,19 +146,28 @@ impl TenantRepos {
         #[cfg(test)]
         note_claim_at_init(&self.authorities, &path);
         // Init runs recovery, which is filesystem and object work: the host's worker owns it, so a
-        // served write's first labelled call does not block the worker that awaits this open.
-        let initialized = off_caller(&self.services, move || GitDocumentStore::init(&path)).await;
-        let store = match initialized {
-            Ok(Ok(store)) => {
-                claim.commit();
-                Arc::new(store)
-            }
-            Ok(Err(error)) => {
+        // served write's first labelled call does not block the worker that awaits this open. The
+        // claim travels with the job and is handed back with the store, so cancelling this open
+        // releases neither: the identity stays taken until `init` ends, and it serializes the next
+        // open of the same leaf.
+        let initialized = off_caller_owned(&self.services, move |_cancelled| {
+            (claim, GitDocumentStore::init(&path))
+        })
+        .await;
+        let (claim, initialized) = match initialized {
+            Ok(pair) => pair,
+            Err(SpiError::Settlement(reject)) => return SpokeResult::Reject(reject),
+            Err(error) => {
                 let reason =
                     format!("the document store for tenant {tenant} could not be opened: {error}");
                 return spoke_reject(SpokeRejectCode::InternalError, reason, None);
             }
-            Err(SpiError::Settlement(reject)) => return SpokeResult::Reject(reject),
+        };
+        let store = match initialized {
+            Ok(store) => {
+                claim.commit();
+                Arc::new(store.with_host_services(self.services.clone()))
+            }
             Err(error) => {
                 let reason =
                     format!("the document store for tenant {tenant} could not be opened: {error}");
@@ -262,6 +271,96 @@ mod tests {
         assert!(
             ran.iter().all(|id| *id != awaiting),
             "every blocking job ran off the awaiting task: {ran:?}"
+        );
+    }
+
+    /// Q01-AC10, cancellation: a cancelled open keeps its identity claim until `init` actually
+    /// ends — the submitted job owns it — and dropping the awaiting future never waits for the
+    /// worker. Once the job ends, the final owner releases the identity.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_open_keeps_the_claim_until_initialization_ends() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let (services, gate) = crate::entry::host_fixture::gated();
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities)).with_host_services(services.clone()),
+        );
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        let worker_gate = gate.clone();
+        let worker_repos = Arc::clone(&repos);
+        let cancelling = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                let mut future = Box::pin(worker_repos.for_tenant("acme"));
+                loop {
+                    if std::future::Future::poll(future.as_mut(), &mut cx).is_ready() {
+                        return std::time::Duration::ZERO;
+                    }
+                    if worker_gate.wait_started(std::time::Duration::from_millis(10)) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                // Cancelled: only the mark is raised. The claim is the worker's until `init` ends.
+                let began = std::time::Instant::now();
+                drop(future);
+                let elapsed = began.elapsed();
+                cancelled_tx.send(elapsed).expect("the test is waiting");
+                elapsed
+            })
+        });
+
+        cancelled_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the open was cancelled while `init` ran");
+        // The identity is still taken: another tenant cannot claim the leaf while the job runs.
+        match authorities.claim_leaf("initech", &acme.repo_path) {
+            SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InternalError),
+            SpokeResult::Ok(_) => {
+                panic!("a cancelled open released its identity while `init` still ran")
+            }
+        }
+
+        gate.release();
+        let elapsed = cancelling.join().expect("the open thread");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "cancelling waited for the worker instead of marking it: {elapsed:?}"
+        );
+
+        // The job ended, so its final owner released the claim: the identity is free again.
+        let mut reclaim = None;
+        for _ in 0..500 {
+            match authorities.claim_leaf("initech", &acme.repo_path) {
+                SpokeResult::Ok(claim) => {
+                    reclaim = Some(claim);
+                    break;
+                }
+                SpokeResult::Reject(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+            }
+        }
+        let claim = reclaim.expect("the cancelled open never released its claim");
+        drop(claim);
+        assert!(
+            acme.repo_path.join("HEAD").is_file(),
+            "the cancelled open's job still initialized the repository"
         );
     }
 

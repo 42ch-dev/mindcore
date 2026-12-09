@@ -96,7 +96,7 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-sqlite/src/vectors.rs", "delete_identity_vectors delete_record_vectors"),
         ("mindcore-knowledge/src/store/batch.rs", "publish_batch"),
         ("mindcore-knowledge/src/store/lineage.rs", "write"),
-        ("mindcore-knowledge/src/store/mod.rs", "cas_delete publish_batch_typed settle_pending"),
+        ("mindcore-knowledge/src/store/mod.rs", "cas_delete publish_batch_typed publish_batch_typed_sync publish_sync settle_pending"),
         ("mindcore-knowledge/src/store/objects.rs", "record_commit_with_tree write write_document write_document_attributed write_record_document"),
         ("mindcore-knowledge/src/store/publish.rs", "publish"),
         ("mindcore-knowledge/src/store/recovery.rs", "settle settle_pending"),

@@ -11,7 +11,8 @@
 use std::any::Any;
 use std::future::{poll_fn, ready, Future};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -93,28 +94,119 @@ impl<T> BlockingOutcome<T> {
 /// back. A job must own everything it reads — it cannot borrow the caller's
 /// stack — and the host resolves a caught panic as [`BlockingJoin`].
 pub trait Blocking: Send + Sync {
-    /// Submit one job. It runs off the awaiting caller's thread and the
-    /// returned future resolves to its value or its join failure.
+    /// Submit one job. It must start before this call returns and run off the
+    /// awaiting caller's thread; the returned future only reports completion.
+    ///
+    /// Eager submission is the host's own obligation: nothing in
+    /// [`off_caller`] or [`off_caller_owned`] can observe a job an adapter keeps
+    /// until its returned future is polled, so an adapter that does that is
+    /// unsupported and must refuse loudly instead of letting protected work wait
+    /// for a poll. The future resolves to the job's value or its join failure.
     fn call(
         &self,
         job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
     ) -> BlockingOutcome<Box<dyn Any + Send>>;
 }
 
-/// The timer and worker seams one host boundary owns.
+/// The host's async executor, for the one kind of job that must finish on a runtime.
 ///
-/// Cloning keeps the same two implementations: the value names no service it
+/// A pooled database transaction is that kind: its driver returns the connection through the
+/// runtime that owns the pool, so completing it on a worker thread without that runtime would
+/// strand the connection. The completion seam hands the host's runtime to the worker without the
+/// library ever looking one up.
+pub trait Completion: Send + Sync {
+    /// Run `task` on the host's executor and wait here for it.
+    ///
+    /// The caller is a worker thread — never the executor's own runtime thread — so blocking here
+    /// is safe and the caller's cancellation never reaches this wait. A task that panicked is a
+    /// host contract failure and answers its join payload.
+    fn complete(
+        &self,
+        task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> Result<(), BlockingJoin>;
+
+    /// Schedule `cleanup` on the host's executor and return without waiting.
+    ///
+    /// This is the path of a submission the host never accepted: the guard a job would have owned
+    /// must still be released, but the thread that submitted it may be the executor's own runtime
+    /// thread, so the cleanup is moved there instead of run here. A host that has no executor runs
+    /// it where it stands; that is the runtime-free composition, which never holds a pooled fence.
+    fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>);
+}
+
+/// The inline completion: a standard-library driver for a host that installs no executor.
+///
+/// It runs the task on the calling thread, which is enough for a composition whose worker is that
+/// same thread — a single-threaded host running finite work inline. A pooled fence can complete
+/// here, but only while nothing else needs the calling thread: when that thread is the only driver
+/// of the pool's runtime, blocking it stalls the connection return the completion waits for. An
+/// async host therefore installs its own executor ([`HostServices::with_completion`]), and a worker
+/// thread completes its fence there instead of on the caller's runtime thread.
+struct InlineCompletion;
+
+impl Completion for InlineCompletion {
+    fn complete(
+        &self,
+        task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> Result<(), BlockingJoin> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_executor::block_on(task)
+        }))
+        .map_err(BlockingJoin::new)
+    }
+
+    fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+        // The inline driver has no executor of its own: it runs the cleanup here, which is the
+        // same thread the host already accepted for its blocking work.
+        cleanup();
+    }
+}
+
+/// The timer, worker and completion seams one host boundary owns.
+///
+/// Cloning keeps the same implementations: the value names no service it
 /// did not receive, so two clones cannot disagree about where work runs.
 #[derive(Clone)]
 pub struct HostServices {
     timer: Arc<dyn Timer>,
     blocking: Arc<dyn Blocking>,
+    completion: Arc<dyn Completion>,
+    /// Whether `completion` is the inline driver below. Derived from how the value was composed,
+    /// never from the seam's behavior: only [`HostServices::with_completion`] installs an executor.
+    inline_completion: bool,
 }
 
 impl HostServices {
-    /// Compose the host's own seams.
+    /// Compose the host's timer and worker; completion stays the inline driver.
     pub fn new(timer: Arc<dyn Timer>, blocking: Arc<dyn Blocking>) -> Self {
-        Self { timer, blocking }
+        Self {
+            timer,
+            blocking,
+            completion: Arc::new(InlineCompletion),
+            inline_completion: true,
+        }
+    }
+
+    /// Install the host's async executor: the one seam that completes a pooled transaction.
+    ///
+    /// An async host whose pool belongs to a runtime must supply it here: the inline driver runs
+    /// its task on the calling thread, and completing a pooled fence there stalls the connection
+    /// return whenever that thread is the only driver of the pool's runtime. A host with no runtime
+    /// keeps the inline driver, whose worker is the thread already holding the pool.
+    #[must_use]
+    pub fn with_completion(mut self, completion: Arc<dyn Completion>) -> Self {
+        self.completion = completion;
+        self.inline_completion = false;
+        self
+    }
+
+    /// Whether completion is the inline driver that has no executor of its own.
+    ///
+    /// A task it is handed runs on the calling thread, so a caller that owns a runtime must await
+    /// its pooled SQL there instead of routing it through this seam. A host that installed its own
+    /// executor with [`Self::with_completion`] answers `false`.
+    pub fn completion_is_inline(&self) -> bool {
+        self.inline_completion
     }
 
     /// The explicit runtime-free composition for bare synchronous hosts.
@@ -137,13 +229,20 @@ impl HostServices {
     pub fn blocking(&self) -> &dyn Blocking {
         self.blocking.as_ref()
     }
+
+    /// The composed async executor.
+    pub fn completion(&self) -> &dyn Completion {
+        self.completion.as_ref()
+    }
 }
 
 /// Run one finite blocking job on the host's worker seam and answer its value unchanged.
 ///
 /// The job owns everything it reads: it cannot borrow the caller's stack. A join
-/// failure — or a worker that handed back another type — answers the fixed retryable
-/// internal refusal; the panic payload never reaches a caller.
+/// failure answers the fixed retryable internal refusal, and the panic payload never
+/// reaches a caller. A worker that hands back another type is a host contract
+/// violation, not a refusal: it panics with a fixed diagnostic rather than telling
+/// the caller to retry a broken host.
 pub async fn off_caller<T: Send + 'static>(
     services: &HostServices,
     job: impl FnOnce() -> T + Send + 'static,
@@ -153,12 +252,188 @@ pub async fn off_caller<T: Send + 'static>(
         .call(Box::new(move || Box::new(job()) as Box<dyn Any + Send>))
         .into_future()
         .await;
+    into_result(outcome)
+}
+
+/// The cancellation mark of one submitted job.
+///
+/// The awaiting side raises it when its future is dropped; the job reads it before
+/// it completes the state it owns. It is a flag, never a handshake: no side waits
+/// for the other.
+#[derive(Clone)]
+pub struct Cancelled(Arc<AtomicBool>);
+
+impl Cancelled {
+    /// Whether the awaiting future was dropped before the job finished.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Run one finite blocking job that owns the state protecting it, and answer its value.
+///
+/// The job receives the cancellation mark, and the guard — a publication fence, a
+/// repository claim — travels into the job: it completes that guard itself before it
+/// returns, so the worker is the only owner until it is done. Dropping the awaiting
+/// future only raises the mark: nothing waits, joins, or completes the guard on the
+/// caller's thread, and a job that already started still finishes its own cleanup.
+pub async fn off_caller_owned<T: Send + 'static>(
+    services: &HostServices,
+    job: impl FnOnce(Cancelled) -> T + Send + 'static,
+) -> Result<T, SpiError> {
+    let cancelled = Cancelled(Arc::new(AtomicBool::new(false)));
+    let marker = cancelled.clone();
+    let outcome = Marking {
+        future: services
+            .blocking()
+            .call(Box::new(move || {
+                Box::new(job(marker)) as Box<dyn Any + Send>
+            }))
+            .into_future(),
+        cancelled,
+    }
+    .await;
+    into_result(outcome)
+}
+
+/// Run one finite blocking job whose guard is released by the host when it is never accepted.
+///
+/// The job receives the cancellation mark and the guard; the guard travels into the job, which
+/// completes it before returning. A worker that refuses the job before its first statement — a
+/// host that drops the queued callback, or an answer that never ran it — leaves the guard in a
+/// shared owner whose `Drop` is the one ownership transfer: it moves the guard into
+/// [`Completion::abandon`] on the host's executor exactly once, whichever of the frame and the
+/// callback is destroyed last. The thread that made the submission never drives a pooled
+/// transaction, so the host must have installed its own executor: a composition whose completion
+/// is the inline driver must run the job on its caller instead.
+pub async fn off_caller_guarded<T, G>(
+    services: &HostServices,
+    guard: G,
+    release: impl FnOnce(G) + Send + 'static,
+    job: impl FnOnce(Cancelled, G) -> T + Send + 'static,
+) -> Result<T, SpiError>
+where
+    T: Send + 'static,
+    G: Send + 'static,
+{
+    let cancelled = Cancelled(Arc::new(AtomicBool::new(false)));
+    let marker = cancelled.clone();
+    let owner = Arc::new(GuardOwner::new(guard, Box::new(release), services.clone()));
+    let job_owner = Arc::clone(&owner);
+    let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        services.blocking().call(Box::new(move || {
+            let guard = job_owner.take().expect("a guarded job runs once");
+            Box::new(job(marker, guard)) as Box<dyn Any + Send>
+        }))
+    }));
+    let outcome = match submission {
+        Ok(outcome) => {
+            Marking {
+                future: outcome.into_future(),
+                cancelled,
+            }
+            .await
+        }
+        // A submission that panicked never took the guard: this frame's owner abandons it as it
+        // drops, on the host's executor.
+        Err(_) => return Err(join_failed()),
+    };
+    // A host answers only once its job returned or its callback was dropped. A guard still held
+    // here was never claimed, and the owner hands it to `abandon` as this call returns.
+    if owner.is_held() {
+        return Err(join_failed());
+    }
+    into_result(outcome)
+}
+
+/// The shared guard slot: its `Drop` is the one transfer of an unclaimed guard to the host.
+///
+/// The awaiting frame and the queued callback each hold one `Arc`; whichever drops last runs this
+/// `Drop`. A job that took the guard empties the slot, so the transfer happens exactly once.
+type Guarded<G> = Option<(G, Box<dyn FnOnce(G) + Send>)>;
+
+struct GuardOwner<G: Send + 'static> {
+    slot: Mutex<Guarded<G>>,
+    services: HostServices,
+}
+
+impl<G: Send + 'static> GuardOwner<G> {
+    fn new(guard: G, release: Box<dyn FnOnce(G) + Send>, services: HostServices) -> Self {
+        Self {
+            slot: Mutex::new(Some((guard, release))),
+            services,
+        }
+    }
+
+    /// Take the guard for the job that owns it from now on.
+    fn take(&self) -> Option<G> {
+        self.slot
+            .lock()
+            .expect("the guarded job slot")
+            .take()
+            .map(|(guard, _release)| guard)
+    }
+
+    fn is_held(&self) -> bool {
+        self.slot.lock().expect("the guarded job slot").is_some()
+    }
+}
+
+impl<G: Send + 'static> Drop for GuardOwner<G> {
+    fn drop(&mut self) {
+        let slot = match self.slot.get_mut() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some((guard, release)) = slot.take() else {
+            return;
+        };
+        self.services
+            .completion()
+            .abandon(Box::new(move || release(guard)));
+    }
+}
+
+/// The downcast back to the job's own type.
+fn into_result<T: 'static>(
+    outcome: Result<Box<dyn Any + Send>, BlockingJoin>,
+) -> Result<T, SpiError> {
     match outcome {
-        Ok(value) => value
-            .downcast::<T>()
-            .map(|value| *value)
-            .map_err(|_| join_failed()),
+        Ok(value) => match value.downcast::<T>() {
+            Ok(value) => Ok(*value),
+            Err(_) => {
+                panic!("the host blocking service answered another type than its job returned")
+            }
+        },
         Err(_) => Err(join_failed()),
+    }
+}
+
+/// One submitted job's erased answer.
+type ErasedOutcome = Result<Box<dyn Any + Send>, BlockingJoin>;
+
+/// One submitted job's future, as the worker seam hands it out.
+type ErasedFuture = Pin<Box<dyn Future<Output = ErasedOutcome> + Send>>;
+
+/// One submitted job's future, with the cancellation mark its abandonment raises.
+struct Marking {
+    future: ErasedFuture,
+    cancelled: Cancelled,
+}
+
+impl Future for Marking {
+    type Output = ErasedOutcome;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.get_mut().future.as_mut().poll(cx)
+    }
+}
+
+impl Drop for Marking {
+    fn drop(&mut self) {
+        // A dropped future is a cancellation and nothing more: the job owns whatever
+        // must be released, so this thread neither waits nor completes it.
+        self.cancelled.0.store(true, Ordering::SeqCst);
     }
 }
 

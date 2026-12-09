@@ -21,7 +21,7 @@ use super::stage::{self, resolve};
 use super::{refs, Cas, Precondition, Repo};
 
 /// `publish` for one document.
-pub async fn publish(
+pub fn publish(
     repo: &Repo,
     attempt: &AttemptCredential,
     candidate: &Candidate,

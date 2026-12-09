@@ -17,6 +17,7 @@ serde_json.workspace = true
 chrono.workspace = true
 async-trait.workspace = true
 blake3 = "1"
+futures-executor.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

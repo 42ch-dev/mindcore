@@ -32,7 +32,7 @@ use mindcore_spi::knowledge::{
     DocumentVersion, Finding, HydratedSpan, KnowledgeError, MemoryReadBinding, ReadAdmission,
     ReadBinding, ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
 };
-use mindcore_spi::{off_caller, HostServices};
+use mindcore_spi::{off_caller, HostServices, SpiError};
 use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VisibleSet};
 use mindcore_sqlite::entry::{read_claim, read_intent_in, Claim, ClaimTarget};
 use mindcore_sqlite::retrieval::SqliteRetrieval;
@@ -598,9 +598,14 @@ impl MindKnowledgePort {
         .await
         {
             Ok(answer) => answer,
-            // A worker that did not finish is a storage fault here, exactly as a failed blocking
-            // pool was before: the read this face owes answered nothing.
-            Err(_) => storage_unavailable(),
+            // A worker that did not finish answers the wrapper's frozen refusal — code, message and
+            // details unchanged — so a consumer reads a retryable host failure, not an absent head.
+            Err(SpiError::Settlement(reject)) => SpokeResult::Reject(reject),
+            Err(error) => spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the document store could not answer the head: {error}"),
+                None,
+            ),
         }
     }
 
@@ -2702,9 +2707,15 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let head = match store.head(document).await {
-            Ok(head) => head,
-            Err(_) => return storage_unavailable(),
+        let head = match crate::entry::git_job(&store, {
+            let document = document.clone();
+            move |store| store.head_sync(&document)
+        })
+        .await
+        {
+            Ok(Ok(head)) => head,
+            Ok(Err(_)) => return storage_unavailable(),
+            Err(reject) => return SpokeResult::Reject(reject),
         };
         // A retry that observes the tombstone (or no head at all) reconciles the request's intent
         // instead of answering the uniform absence: the first call recorded the intent before it
@@ -2789,10 +2800,15 @@ impl MindKnowledgePort {
                     .await
                 {
                     SpokeResult::Ok(Some(deleted)) => SpokeResult::Ok(deleted),
-                    SpokeResult::Ok(None) => match store.head(document).await {
-                        Ok(Some(head)) if !head.deleted => SpokeResult::Reject(reject),
-                        Ok(_) => document_not_found(document),
-                        Err(_) => SpokeResult::Reject(reject),
+                    SpokeResult::Ok(None) => match crate::entry::git_job(&store, {
+                        let document = document.clone();
+                        move |store| store.head_sync(&document)
+                    })
+                    .await
+                    {
+                        Ok(Ok(Some(head))) if !head.deleted => SpokeResult::Reject(reject),
+                        Ok(Ok(_)) => document_not_found(document),
+                        Ok(Err(_)) | Err(_) => SpokeResult::Reject(reject),
                     },
                     SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
                 }
@@ -4052,6 +4068,59 @@ mod tests {
         assert_eq!(windows, 2, "forty children take two bounded windows");
     }
 
+    /// Q01-AC3: a served-head probe whose worker does not finish answers the wrapper's frozen
+    /// refusal — code, fixed message and `blocking_join_failed`/`retryable` details — never an
+    /// invented storage fault and never an absent head.
+    #[tokio::test]
+    async fn a_failed_head_worker_answers_the_frozen_refusal() {
+        let dir = tempfile::TempDir::new().expect("temporary root");
+        let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        let authority = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities))
+                .with_host_services(crate::entry::host_fixture::failing()),
+        );
+        let port = MindKnowledgePort::new(
+            Arc::clone(&authorities),
+            repos,
+            Arc::new(UnusedStore),
+            Arc::new(UnusedStore),
+        );
+        let admitted = Admitted {
+            principal: "p_wren".to_string(),
+            authority,
+        };
+
+        let reject = match port
+            .served_head(&admitted, "mind_wren", "spec.policy")
+            .await
+        {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("a failed worker answered a head"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the host's worker,
     /// not on the async task that awaits it.
     ///
@@ -4059,7 +4128,6 @@ mod tests {
     /// awaiting task's own id is read in the test. A read that ran inline would record the
     /// awaiting thread's id — the mutation this case catches is `served_head` calling `read_head`
     /// directly, or composing the bare inline worker.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_claimed_head_read_runs_on_the_host_worker() {
         let dir = tempfile::TempDir::new().expect("temporary root");
         let authorities = match TenantAuthorities::open(dir.path().join("root")).await {

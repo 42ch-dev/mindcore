@@ -15,7 +15,10 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer};
+use mindcore_spi::{
+    off_caller, off_caller_owned, Blocking, BlockingJoin, BlockingOutcome, Cancelled,
+    DeadlineTimer, HostServices, Timer,
+};
 
 /// A bare poll loop: poll, and while still pending wait a millisecond and poll
 /// again. No executor, no waker delivery, so a timer that only reads a clock is
@@ -238,6 +241,33 @@ fn a_cloned_handle_keeps_the_composed_seams() {
     );
 }
 
+/// A worker that answers another type than its job returned is a host contract violation, not a
+/// workflow refusal: the seam fails loudly instead of telling the caller to retry a broken host.
+#[test]
+fn a_worker_answering_another_type_is_a_contract_violation() {
+    struct WrongType;
+
+    impl Blocking for WrongType {
+        fn call(
+            &self,
+            _job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            BlockingOutcome::new(Box::pin(std::future::ready(Ok(
+                Box::new("not a number") as Box<dyn Any + Send>
+            ))))
+        }
+    }
+
+    let services = HostServices::new(Arc::new(PendingTimer), Arc::new(WrongType));
+    let violation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drive(off_caller::<u32>(&services, || 7))
+    }));
+    assert!(
+        violation.is_err(),
+        "a downcast mismatch must not become a retryable join failure"
+    );
+}
+
 /// Compile-time: the deadline wait and a submitted job cross a `Send` boundary,
 /// and the timer needs no `Sync` future.
 #[test]
@@ -250,4 +280,170 @@ fn the_service_values_cross_a_send_boundary() {
         .blocking()
         .call(Box::new(|| Box::new(1_u32) as Box<dyn Any + Send>));
     assert_send(&outcome);
+}
+
+/// A worker that starts the job at once and holds it until the test releases it.
+struct HeldWorker {
+    released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    started: Arc<AtomicUsize>,
+}
+
+impl Blocking for HeldWorker {
+    fn call(
+        &self,
+        job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+    ) -> BlockingOutcome<Box<dyn Any + Send>> {
+        let released = Arc::clone(&self.released);
+        let started = Arc::clone(&self.started);
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            {
+                let (lock, wake) = &*released;
+                let mut done = lock.lock().expect("the release gate");
+                while !*done {
+                    done = wake.wait(done).expect("the release gate");
+                }
+            }
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            let _ = sender.send(outcome.map_err(BlockingJoin::new));
+        });
+        BlockingOutcome::new(Box::pin(std::future::poll_fn(move |_| {
+            match receiver.try_recv() {
+                Ok(outcome) => Poll::Ready(outcome),
+                Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+                Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(Err(BlockingJoin::new(
+                    Box::new("the worker thread vanished"),
+                ))),
+            }
+        })))
+    }
+}
+
+/// Q01-AC10: dropping the awaiting future only raises the cancellation mark. The
+/// drop returns while the job is still held, and the job — which owns whatever the
+/// caller would otherwise release — reads the mark when it finishes.
+#[test]
+fn a_dropped_awaiting_future_marks_the_job_cancelled_without_waiting() {
+    let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let started = Arc::new(AtomicUsize::new(0));
+    let services = HostServices::new(
+        Arc::new(PendingTimer),
+        Arc::new(HeldWorker {
+            released: Arc::clone(&released),
+            started: Arc::clone(&started),
+        }),
+    );
+    let saw_cancelled = Arc::new(Mutex::new(None));
+    let observed = Arc::clone(&saw_cancelled);
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut future = Box::pin(off_caller_owned(&services, move |cancelled: Cancelled| {
+        *observed.lock().expect("the cancellation record") = Some(cancelled.is_cancelled());
+    }));
+    assert!(
+        matches!(future.as_mut().poll(&mut context), Poll::Pending),
+        "the submitted job has not finished"
+    );
+    for _ in 0..2000 {
+        if started.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        1,
+        "the job starts at submission, not when its result is polled again"
+    );
+
+    let began = Instant::now();
+    drop(future);
+    assert!(
+        began.elapsed() < Duration::from_millis(500),
+        "cancelling waits for the job instead of marking it: {:?}",
+        began.elapsed()
+    );
+
+    {
+        let (lock, wake) = &*released;
+        *lock.lock().expect("the release gate") = true;
+        wake.notify_all();
+    }
+    for _ in 0..2000 {
+        if saw_cancelled
+            .lock()
+            .expect("the cancellation record")
+            .is_some()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        *saw_cancelled.lock().expect("the cancellation record"),
+        Some(true),
+        "the job saw the cancellation its caller raised"
+    );
+}
+
+/// Q01-AC12: the seam submits the job inside the awaiting future's first poll — the job has
+/// started before that poll returns, and no second poll is needed to make it run. Eager
+/// submission itself is the host's obligation (see `Blocking::call`); what this pins is that
+/// the seam never defers the submission into the returned future.
+#[test]
+fn a_submitted_job_starts_inside_the_awaiting_future_s_first_poll() {
+    /// Records each submission and starts the job on its own thread before `call` returns.
+    struct RecordingWorker {
+        started: Arc<AtomicUsize>,
+    }
+
+    impl Blocking for RecordingWorker {
+        fn call(
+            &self,
+            job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            let (sender, receiver) = mpsc::channel();
+            let started = Arc::clone(&self.started);
+            let worker = Arc::clone(&self.started);
+            thread::spawn(move || {
+                worker.fetch_add(1, Ordering::SeqCst);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                let _ = sender.send(outcome.map_err(BlockingJoin::new));
+            });
+            // `call` returns only once the job runs, so the flag is the submission's own fact.
+            for _ in 0..2000 {
+                if started.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            BlockingOutcome::new(Box::pin(std::future::poll_fn(move |_| {
+                match receiver.try_recv() {
+                    Ok(outcome) => Poll::Ready(outcome),
+                    Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+                    Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(Err(BlockingJoin::new(
+                        Box::new("the worker thread vanished"),
+                    ))),
+                }
+            })))
+        }
+    }
+
+    let started = Arc::new(AtomicUsize::new(0));
+    let services = HostServices::new(
+        Arc::new(PendingTimer),
+        Arc::new(RecordingWorker {
+            started: Arc::clone(&started),
+        }),
+    );
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut future = Box::pin(off_caller_owned(&services, |_cancelled: Cancelled| ()));
+    let _ = future.as_mut().poll(&mut context);
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        1,
+        "the seam submitted the job in its first poll, not in a later one"
+    );
 }

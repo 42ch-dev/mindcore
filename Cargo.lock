@@ -3097,6 +3097,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "futures-executor",
  "mindcore-base",
  "mindcore-knowledge",
  "serde",
