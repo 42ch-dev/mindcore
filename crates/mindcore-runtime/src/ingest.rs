@@ -3623,7 +3623,7 @@ mod legacy_replay_tests {
             SpokeResult::Reject(reject) => panic!("the tenant did not open: {reject:?}"),
         };
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
-        match mindcore_spoke::entry::activation::activate(&authority.pool).await {
+        match mindcore_spoke::entry::activation::activate(&authority.connection).await {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the tenant did not activate: {reject:?}"),
         }

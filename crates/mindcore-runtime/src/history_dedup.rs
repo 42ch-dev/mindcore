@@ -675,7 +675,7 @@ mod tests {
     const OTHER_COLLECTION: &str = "mind:spc_mora";
 
     /// One fresh database file through the production open path, with one registered Mind and the
-    /// store bound to its pool. The store resolves its namespace from the registry, so no test
+    /// store bound to its connection. The store resolves its namespace from the registry, so no test
     /// passes a collection in.
     async fn open(dir: &TempDir) -> (MindStore, SqliteHistoryDedupStore) {
         // Single-tenant fixture: the authority root holds one tenant, and the fixture's writer
@@ -735,8 +735,11 @@ mod tests {
                     )])),
                     "seed the registry: {reject:?}"
                 );
-                let registered =
-                    mindcore_sqlite::minds::registered_collection(&store.pool(), mind).await;
+                let registered = mindcore_sqlite::minds::registered_collection(
+                    &mut *store.connection().acquire().await.expect("conn"),
+                    mind,
+                )
+                .await;
                 match registered {
                     SpokeResult::Ok(Some(registered)) => assert_eq!(registered, collection),
                     other => panic!("a seeded Mind reads back its collection: {other:?}"),
@@ -748,7 +751,7 @@ mod tests {
     async fn row_count(store: &MindStore, namespace: &str) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM history_dedup WHERE namespace = ?")
             .bind(namespace)
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("count the namespace's rows")
     }
@@ -759,7 +762,7 @@ mod tests {
         )
         .bind(namespace)
         .bind(principal)
-        .fetch_one(&store.pool())
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("count the principal's rows")
     }
@@ -964,7 +967,7 @@ mod tests {
         .bind(stored)
         .bind(COLLECTION)
         .bind(key)
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("install an invalid outcome");
     }
@@ -1159,7 +1162,7 @@ mod tests {
 
         let columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('history_dedup') ORDER BY cid")
-                .fetch_all(&store.pool())
+                .fetch_all(&mut *store.connection().acquire().await.expect("conn"))
                 .await
                 .expect("read the table's columns");
         assert_eq!(
@@ -1203,7 +1206,7 @@ mod tests {
              WHEN NEW.payload_digest IS NOT NULL \
              BEGIN SELECT RAISE(ABORT, 'settlement refused'); END",
         )
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("install the settlement fault");
 
@@ -1241,7 +1244,7 @@ mod tests {
             "the failed settlement neither wrote an outcome nor left a claim"
         );
         sqlx::query("DROP TRIGGER refuse_settlement")
-            .execute(&store.pool())
+            .execute(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("remove the settlement fault");
         assert_eq!(
@@ -1384,7 +1387,7 @@ mod tests {
         let key = key_for("prn_one", "key-one");
         assert_eq!(dedup.lookup(&key).await, HistoryDedupLookup::Unseen);
         sqlx::query("DROP TABLE minds")
-            .execute(&store.pool())
+            .execute(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("drop the registry");
 
