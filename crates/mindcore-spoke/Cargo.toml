@@ -8,6 +8,11 @@ repository.workspace = true
 description = "SPOKE protocol adapter and write entry over the MIND core and its SQLite store"
 include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
 
+[features]
+default = []
+# The served memory and history faces: the only items that implement Connect roles.
+serving = ["mindcore-sqlite/serving", "dep:spoke-connect", "spoke-connect/remote-adapter"]
+
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
 mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1" }
@@ -22,9 +27,10 @@ blake3 = "1"
 sha2 = "0.10"
 # RFC 8785 canonical bytes, pinned to the version `spoke-operations` itself digests with: the
 # document digest writes those same bytes into SHA-256 instead of a `Value` per payload byte.
-serde_jcs = "0.3"
+serde_jcs = "0.4"
 base64 = "0.23"
-spoke-connect = { workspace = true, features = ["remote-adapter"] }
+# The served faces bind it; every other module is transport-free.
+spoke-connect = { workspace = true, optional = true }
 spoke-schemas.workspace = true
 spoke-operations.workspace = true
 serde.workspace = true
@@ -39,3 +45,10 @@ tokio = { workspace = true, features = ["time"] }
 [dev-dependencies]
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# The served history suite is `#![cfg(feature = "serving")]`, so a feature-off invocation would
+# compile it to zero tests and pass: the declared requirement makes the invocation refuse.
+[[test]]
+name = "served_history"
+path = "tests/served_history.rs"
+required-features = ["serving"]

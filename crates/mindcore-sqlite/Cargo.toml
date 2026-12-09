@@ -18,6 +18,11 @@ include = [
     "LICENSE",
 ]
 
+[features]
+default = []
+# The Connect integration tests opt in; the storage modules themselves stay neutral.
+serving = ["dep:spoke-connect", "spoke-connect/remote-adapter"]
+
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
 mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1" }
@@ -27,7 +32,7 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 blake3 = "1"
-serde_jcs = "0.3"
+serde_jcs = "0.4"
 sha2 = "0.10"
 async-trait.workspace = true
 futures-executor.workspace = true
@@ -40,10 +45,11 @@ libsqlite3-sys = "=0.40.0"
 # `O_NOFOLLOW`/`O_NONBLOCK` on the open lock artifact: the existing-name check and the open cannot
 # observe each other atomically through the path alone.
 libc = "0.2"
+# Only the Connect composition tests name it; `serving` enables it.
+spoke-connect = { workspace = true, optional = true }
 
 [dev-dependencies]
 ed25519-dalek = "3"
-spoke-connect = { workspace = true, features = ["remote-adapter"] }
 tempfile = "3.27.0"
 # settle-parity Task 1: the embed_parity harness drives `MemoryAdapter` +
 # `SqliteMemoryRepository` on a caller-held transaction. Test-only edge.
@@ -54,3 +60,15 @@ mindcore-spoke = { path = "../mindcore-spoke" }
 log = "0.4"
 tracing = "0.1"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+# The Connect composition suites are `#![cfg(feature = "serving")]`, so a feature-off invocation
+# would compile them to zero tests and pass: the declared requirement makes the invocation refuse.
+[[test]]
+name = "connect_knowledge_only"
+path = "tests/connect_knowledge_only.rs"
+required-features = ["serving"]
+
+[[test]]
+name = "connect_memory_only"
+path = "tests/connect_memory_only.rs"
+required-features = ["serving"]

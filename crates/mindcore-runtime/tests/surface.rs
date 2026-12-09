@@ -1,3 +1,4 @@
+#![cfg(feature = "serving")]
 //! Fixture wiring for the serving surface: the manifest follows the composed faces and the tool
 //! registrations, the un-routed faces are absent rather than stubbed, and the ports compose no
 //! baseline provider.

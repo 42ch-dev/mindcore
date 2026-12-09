@@ -1,3 +1,4 @@
+#![cfg(feature = "serving")]
 //! The served history port's per-operation authorization: compass D10.
 //!
 //! `serving-seam.md` says history grants no access the knowledge face does not. The port is driven

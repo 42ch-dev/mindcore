@@ -3039,6 +3039,9 @@ mod tests {
         };
         let id = attempt.credential().0.clone();
         // The caller keeps the ready result and never installs it.
+        // The uninstalled attempt's revocation and exclusion are handed to the host executor. The
+        // settlement below therefore waits for that exclusion; it is not released synchronously
+        // by this drop, and no path here may re-acquire it while the detached cleanup owns it.
         drop(attempt);
         let mut revoked = false;
         for _ in 0..500 {

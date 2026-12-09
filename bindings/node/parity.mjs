@@ -214,6 +214,8 @@ function paritySeeder() {
       '--locked',
       '-p',
       'mindcore-runtime',
+      '--features',
+      'serving',
       '--test',
       'scoped_parity',
       '--no-run',

@@ -68,8 +68,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crate::frame::FrameComposition;
+use crate::providers::workflow_reject;
 use crate::scoped_read::{ContainerAfter, ScopedKnowledge};
-use crate::tools::workflow_reject;
 
 /// The host's journal publisher: the handle never invents one.
 type JournalPublisher = dyn Fn(&[Value]) -> Result<(), SpiError> + Send + Sync;
