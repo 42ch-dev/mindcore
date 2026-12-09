@@ -45,3 +45,10 @@ tokio = { workspace = true, features = ["time"] }
 [dev-dependencies]
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# The served history suite is `#![cfg(feature = "serving")]`, so a feature-off invocation would
+# compile it to zero tests and pass: the declared requirement makes the invocation refuse.
+[[test]]
+name = "served_history"
+path = "tests/served_history.rs"
+required-features = ["serving"]
