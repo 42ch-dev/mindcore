@@ -155,55 +155,43 @@ fn admission() -> MemoryAdmission {
     })
 }
 
-/// A store pool with the `minds` table the carrier resolution reads: the handler looks the
-/// carrier entry id up in the registry row of the request's space, so the probe seeds the one
-/// row the tests name.
-async fn registry_pool() -> SqlitePool {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
+/// A store connection seeded with the registry rows the carrier resolution reads: the handler
+/// looks the carrier entry id up in the registry row of the request's space, so the probe seeds
+/// the one row the tests name.
+async fn registry_connection() -> ConnectionHandle {
+    let dir = tempfile::TempDir::new().expect("a scratch directory");
+    let store = mindcore_sqlite::MindStore::open(&dir.path().join("registry.db"))
         .await
-        .expect("in-memory sqlite");
-    sqlx::query(
-        "CREATE TABLE minds (space_id TEXT PRIMARY KEY, knowledge_collection TEXT NOT NULL, carrier_entry_id TEXT NOT NULL)",
-    )
-    .execute(&pool)
-    .await
-    .expect("create minds");
+        .expect("a migrated store");
+    let connection = store.connection();
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    // The lease's transaction seam is pending: the shared guard replaces this
+    // `begin_with`/`commit` sequence.
+    let mut transaction = lease
+        .begin_with("BEGIN")
+        .await
+        .expect("the seed transaction");
+    // The registry rows, the entries they name and the grants are seeded in one order that the
+    // deferred keys settle at commit, so no statement depends on the order of the seed.
+    sqlx::query("PRAGMA defer_foreign_keys = ON")
+        .execute(&mut *transaction)
+        .await
+        .expect("defer the seed's foreign keys");
     sqlx::query(
         "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) VALUES ('spc_1', 'wren', 'ke_wren')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed mind row");
-    sqlx::query(
-        "CREATE TABLE memory_grants (\
-            grant_id TEXT PRIMARY KEY, space_id TEXT NOT NULL, subject_id TEXT, \
-            principal_id TEXT NOT NULL, capabilities_json TEXT NOT NULL, \
-            context_ids_json TEXT NOT NULL, shared_access INTEGER NOT NULL, \
-            expires_at TEXT, revoked_at TEXT, revision INTEGER NOT NULL, created_at TEXT NOT NULL)",
-    )
-    .execute(&pool)
-    .await
-    .expect("create memory_grants");
     sqlx::query(
         "INSERT INTO memory_grants \
          (grant_id, space_id, subject_id, principal_id, capabilities_json, \
           context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
          VALUES ('grt_probe', 'spc_1', NULL, 'prn_driver', '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, '2026-11-21T00:00:00Z')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed probe grant");
-    sqlx::query(
-        "CREATE TABLE knowledge_entries (collection TEXT NOT NULL, entry_id TEXT NOT NULL, \
-         revision INTEGER NOT NULL, payload TEXT NOT NULL, superseded_by TEXT, \
-         revoked_at TEXT, \
-         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (collection, entry_id))",
-    )
-    .execute(&pool)
-    .await
-    .expect("create knowledge_entries");
     sqlx::query(
         "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
          VALUES ('wren', 'ke_wren', 1, ?, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
@@ -222,17 +210,9 @@ async fn registry_pool() -> SqlitePool {
         })
         .to_string(),
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the carrier entry");
-    sqlx::query(
-        "CREATE TABLE cognition_records (collection TEXT NOT NULL, entry_id TEXT NOT NULL, \
-         append_seq INTEGER NOT NULL, record_id TEXT NOT NULL, payload TEXT NOT NULL, \
-         append_prior_shape INTEGER, PRIMARY KEY (collection, entry_id, append_seq))",
-    )
-    .execute(&pool)
-    .await
-    .expect("create cognition_records");
     sqlx::query(
         "INSERT INTO cognition_records (collection, entry_id, append_seq, record_id, payload, \
          append_prior_shape) VALUES ('wren', 'ke_wren', 1, 'cog_1', ?, NULL)",
@@ -242,14 +222,14 @@ async fn registry_pool() -> SqlitePool {
             .expect("the cognition fixture serializes")
             .to_string(),
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the committed judgment");
     sqlx::query(
         "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) \
          VALUES ('spc_2', 'mora', 'ke_mora')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the fresh mind row");
     sqlx::query(
@@ -258,7 +238,7 @@ async fn registry_pool() -> SqlitePool {
           context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
          VALUES ('grt_fresh', 'spc_2', NULL, 'prn_driver', '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, '2026-11-21T00:00:00Z')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the fresh grant");
     sqlx::query(
@@ -280,14 +260,14 @@ async fn registry_pool() -> SqlitePool {
         })
         .to_string(),
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the fresh carrier entry");
     sqlx::query(
         "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) \
          VALUES ('spc_3', 'ghost', 'ke_ghost')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the ghost mind row");
     sqlx::query(
@@ -296,14 +276,36 @@ async fn registry_pool() -> SqlitePool {
           context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
          VALUES ('grt_ghost', 'spc_3', NULL, 'prn_other', '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, '2026-11-21T00:00:00Z')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the ghost grant");
+    sqlx::query(
+        "INSERT INTO knowledge_entries \
+         (collection, entry_id, revision, payload, superseded_by, created_at, updated_at) \
+         VALUES ('ghost', 'ke_ghost', 1, ?, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
+    )
+    .bind(
+        serde_json::json!({
+            "schema_version": 1,
+            "entry_id": "ke_ghost",
+            "entry_type": "note",
+            "canonical_name": "ghost's carrier",
+            "status": "confirmed",
+            "revision": 1,
+            "body": { "summary": "a holder only another principal is admitted to" },
+            "modules": { "cognition": { "records": [], "world_facts": [], "extensions": {} } },
+            "extensions": {},
+        })
+        .to_string(),
+    )
+    .execute(&mut *transaction)
+    .await
+    .expect("seed the ghost carrier entry");
     sqlx::query(
         "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) \
          VALUES ('spc_4', 'ash', 'ke_ash')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the underprivileged mind row");
     sqlx::query(
@@ -312,7 +314,7 @@ async fn registry_pool() -> SqlitePool {
           context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
          VALUES ('grt_recall_only', 'spc_4', NULL, 'prn_driver', '[\"recall\"]', '[]', 0, NULL, NULL, 1, '2026-11-21T00:00:00Z')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the underprivileged grant");
     sqlx::query(
@@ -334,24 +336,9 @@ async fn registry_pool() -> SqlitePool {
         })
         .to_string(),
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the underprivileged carrier entry");
-    sqlx::query(
-        "CREATE TABLE memory_spaces (space_id TEXT PRIMARY KEY, display_name TEXT, \
-         authority_host_id TEXT NOT NULL, authority_generation INTEGER NOT NULL, \
-         status TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL)",
-    )
-    .execute(&pool)
-    .await
-    .expect("create memory_spaces");
-    sqlx::query(
-        "CREATE TABLE memory_receipts (receipt_id TEXT PRIMARY KEY, space_id TEXT NOT NULL, \
-         status TEXT NOT NULL)",
-    )
-    .execute(&pool)
-    .await
-    .expect("create memory_receipts");
     for space in ["spc_1", "spc_2", "spc_3", "spc_4"] {
         sqlx::query(
             "INSERT INTO memory_spaces \
@@ -360,24 +347,25 @@ async fn registry_pool() -> SqlitePool {
              VALUES (?, NULL, 'host_1', 1, 'active', 1, '2026-11-21T00:00:00Z')",
         )
         .bind(space)
-        .execute(&pool)
+        .execute(&mut *transaction)
         .await
         .expect("seed the space row");
     }
-    pool
+    transaction.commit().await.expect("the seed commits");
+    connection
 }
 
 async fn tools(fake: Arc<Fake>) -> WorkflowTools {
-    tools_over(fake, registry_pool().await).await
+    tools_over(fake, registry_connection().await).await
 }
 
-async fn tools_over(fake: Arc<Fake>, pool: SqlitePool) -> WorkflowTools {
+async fn tools_over(fake: Arc<Fake>, connection: ConnectionHandle) -> WorkflowTools {
     WorkflowTools::new(
         fake,
         admission(),
         MindProviders::default(),
         mindcore_spi::HostServices::single_threaded(),
-        pool,
+        connection,
     )
 }
 
