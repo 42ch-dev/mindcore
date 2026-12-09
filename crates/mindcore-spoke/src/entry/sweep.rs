@@ -1972,9 +1972,19 @@ mod tests {
             SpokeResult::Reject(reject) => reject,
             other => panic!("the host executor owned I3, so the release refuses: {other:?}"),
         };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
         assert_eq!(
             reject.message,
-            "the host completion service failed to finish the cleanup"
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the fixed details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
         );
         assert_eq!(
             read_row(&tenant.db, PRINCIPAL, "req-worker").await.state,
