@@ -33,13 +33,6 @@ fn mask_literals(source: &str) -> String {
     let mut masked = bytes.to_vec();
     let mut index = 0;
     while index < bytes.len() {
-        // A raw identifier (`r#impl`) is code: keep it one token by hiding the `#` from the
-        // tokenizer, without moving any offset and without treating its keyword part as `impl`.
-        if is_raw_identifier(bytes, index) {
-            masked[index + 1] = b'_';
-            index += 2;
-            continue;
-        }
         let start = index;
         let literal = match bytes[index] {
             b'/' if bytes.get(index + 1) == Some(&b'/') => {
@@ -86,17 +79,6 @@ fn mask_literals(source: &str) -> String {
         }
     }
     String::from_utf8(masked).expect("masking keeps the source's UTF-8")
-}
-
-/// Whether the `r#…` at `index` is a raw identifier (`r#impl`), not the prefix of a raw string,
-/// and not the head of a raw lifetime (`'r#a`), which is code and stays verbatim.
-fn is_raw_identifier(bytes: &[u8], index: usize) -> bool {
-    bytes.get(index) == Some(&b'r')
-        && bytes.get(index + 1) == Some(&b'#')
-        && bytes
-            .get(index + 2)
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        && bytes.get(index.wrapping_sub(1)) != Some(&b'\'')
 }
 
 /// Whether a raw string starts at `index`, `prefix` bytes in: `r"`, `r#"…"#`, `br"`, `br#"…"#`.
@@ -188,22 +170,101 @@ fn identifiers(source: &str) -> impl Iterator<Item = &str> {
         .filter(|token| !token.is_empty())
 }
 
-/// Every identifier beside the byte offset it starts at, so a declaration can be traced to the
-/// `impl` block that holds it.
-fn located_identifiers(source: &str) -> Vec<(&str, usize)> {
-    let mut located = Vec::new();
-    let mut start = None;
-    for (index, character) in source.char_indices() {
-        if character.is_ascii_alphanumeric() || character == '_' {
-            start.get_or_insert(index);
-        } else if let Some(from) = start.take() {
-            located.push((&source[from..index], from));
+/// One identifier the scan reads: the source text, the name it declares, and where it starts.
+///
+/// A raw identifier's `r#` is notation, not part of its name, so `r#commit` declares `commit`; a
+/// raw lifetime stays one token whose name is the whole lifetime, never its keyword suffix.
+struct Token<'a> {
+    text: &'a str,
+    name: &'a str,
+    at: usize,
+}
+
+/// One lexical item: an identifier, or the structure the `impl` walk needs (with its offset).
+enum Item<'a> {
+    Token(Token<'a>),
+    Open(usize),
+    Close,
+    Semi,
+}
+
+/// Every identifier and structural item of `source`, in order.
+fn items(source: &str) -> Vec<Item<'_>> {
+    let bytes = source.as_bytes();
+    let mut items = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\'' {
+            // Literals are masked, so a `'` opens a lifetime: one token, raw or not.
+            let mut cursor = index + 1;
+            if bytes.get(cursor) == Some(&b'r') && bytes.get(cursor + 1) == Some(&b'#') {
+                cursor += 2;
+            }
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+            {
+                cursor += 1;
+            }
+            let end = cursor.max(index + 1);
+            items.push(Item::Token(Token {
+                text: &source[index..end],
+                name: &source[index..end],
+                at: index,
+            }));
+            index = end;
+            continue;
         }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            let mut name = &source[start..index];
+            if name == "r"
+                && bytes.get(index) == Some(&b'#')
+                && bytes
+                    .get(index + 1)
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+            {
+                let from = index + 1;
+                index = from;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                name = &source[from..index];
+            }
+            items.push(Item::Token(Token {
+                text: &source[start..index],
+                name,
+                at: start,
+            }));
+            continue;
+        }
+        match byte {
+            b'{' => items.push(Item::Open(index)),
+            b'}' => items.push(Item::Close),
+            b';' => items.push(Item::Semi),
+            _ => {}
+        }
+        index += 1;
     }
-    if let Some(from) = start {
-        located.push((&source[from..], from));
-    }
-    located
+    items
+}
+
+/// The identifiers of `source`, in order.
+fn source_tokens(source: &str) -> Vec<Token<'_>> {
+    items(source)
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Token(token) => Some(token),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The type of the innermost `impl` block that encloses the declaration at `offset`.
@@ -214,24 +275,20 @@ fn enclosing_type(code: &str, offset: usize) -> Option<&str> {
     // The type of each open block: `Some` for an `impl` block, `None` for anything else.
     let mut blocks: Vec<Option<&str>> = Vec::new();
     let mut header = None;
-    let mut token = None;
-    for (index, character) in code[..offset].char_indices() {
-        if character.is_ascii_alphanumeric() || character == '_' {
-            token.get_or_insert(index);
-            continue;
-        }
-        if let Some(from) = token.take() {
-            if &code[from..index] == "impl" {
-                header = Some(from + "impl".len());
+    for item in items(&code[..offset]) {
+        match item {
+            // Only the keyword opens an impl: `r#impl` is a name, and `'r#impl` is a lifetime.
+            Item::Token(token) if token.text == "impl" => {
+                header = Some(token.at + token.text.len())
             }
-        }
-        match character {
-            '{' => blocks.push(header.take().and_then(|from| impl_type(&code[from..index]))),
-            '}' => {
+            Item::Token(_) => {}
+            Item::Open(at) => {
+                blocks.push(header.take().and_then(|from| impl_type(&code[from..at])))
+            }
+            Item::Close => {
                 blocks.pop();
             }
-            ';' => header = None,
-            _ => {}
+            Item::Semi => header = None,
         }
     }
     blocks.into_iter().rev().find_map(|owner| owner)
@@ -244,9 +301,10 @@ fn impl_type(header: &str) -> Option<&str> {
     let target = header
         .split_once(" for ")
         .map_or(header, |(_, target)| target);
-    target
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .find(|token| token.starts_with(|c: char| c.is_ascii_uppercase()))
+    source_tokens(target)
+        .into_iter()
+        .map(|token| token.name)
+        .find(|name| name.starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
 fn skip_generics(header: &str) -> &str {
@@ -409,20 +467,30 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
             let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
             let source = fs::read_to_string(&path).unwrap();
             let code = mask_literals(&source);
-            let mut located = located_identifiers(&code);
+            let mut tokens = source_tokens(&code);
             // Two empty neighbours keep the last declaration in a five-token window.
-            located.push(("", code.len()));
-            located.push(("", code.len()));
-            for window in located.windows(5) {
-                let tokens: Vec<&str> = window.iter().map(|(token, _)| *token).collect();
-                let (declaration, at, is_store_type) = match tokens.as_slice() {
-                    ["pub", "fn", name, ..] => (*name, window[2].1, false),
-                    ["pub", "async" | "unsafe" | "const", "fn", name, ..] => {
-                        (*name, window[3].1, false)
+            tokens.push(Token {
+                text: "",
+                name: "",
+                at: code.len(),
+            });
+            tokens.push(Token {
+                text: "",
+                name: "",
+                at: code.len(),
+            });
+            for window in tokens.windows(5) {
+                let texts: Vec<&str> = window.iter().map(|token| token.text).collect();
+                let (declaration, at, is_store_type) = match texts.as_slice() {
+                    ["pub", "fn", _, ..] => (window[2].name, window[2].at, false),
+                    ["pub", "async" | "unsafe" | "const", "fn", _, ..] => {
+                        (window[3].name, window[3].at, false)
                     }
-                    ["pub", "async" | "const", "unsafe", "fn", name] => (*name, window[4].1, false),
-                    ["pub", name, "SqlitePool" | "SqliteConnection" | "File", ..] => {
-                        (*name, window[1].1, true)
+                    ["pub", "async" | "const", "unsafe", "fn", _] => {
+                        (window[4].name, window[4].at, false)
+                    }
+                    ["pub", _, "SqlitePool" | "SqliteConnection" | "File", ..] => {
+                        (window[1].name, window[1].at, true)
                     }
                     _ => continue,
                 };
@@ -647,29 +715,29 @@ fn a_literal_that_spells_an_impl_is_not_an_impl() {
     );
 }
 
-/// A raw identifier whose keyword part is `impl` stays one token: it opens no block, and the free
-/// terminal after it is still reported. A raw lifetime keeps its `#`, since it is code too.
+/// A raw identifier is code and keeps its bytes: one token, whose logical name is what it declares
+/// (`r#impl` declares `impl`), so no keyword appears to the scan. The free terminal after it is
+/// still reported.
 #[test]
 fn a_raw_identifier_is_not_a_raw_string() {
     let source = "fn shadow(r#impl: usize) -> usize {\n    r#impl\n}\n\npub async fn commit() -> Result<(), Error> { Ok(()) }\n";
     let masked = mask_literals(source);
-    assert_eq!(
-        masked,
-        "fn shadow(r_impl: usize) -> usize {\n    r_impl\n}\n\npub async fn commit() -> Result<(), Error> { Ok(()) }\n",
-        "the identifier stays one token and no offset moves"
-    );
+    assert_eq!(masked, source, "masking keeps a raw identifier's bytes");
     assert_eq!(masked.len(), source.len(), "masking keeps every offset");
+
+    let tokens = source_tokens(&masked);
+    let raw: Vec<&Token<'_>> = tokens
+        .iter()
+        .filter(|token| token.text == "r#impl")
+        .collect();
+    assert_eq!(raw.len(), 2, "each spelling is one token");
+    assert_eq!(raw[0].name, "impl", "its logical name is what it declares");
     assert!(
-        !identifiers(&masked).any(|token| token == "impl"),
-        "no keyword the identifier hides becomes a token"
+        tokens.iter().all(|token| token.text != "impl"),
+        "no token is the keyword"
     );
     let stray = masked.find("pub async fn commit").unwrap();
     assert_eq!(enclosing_type(&masked, stray), None, "no block was opened");
-    assert_eq!(
-        mask_literals("fn f<'r#a>(x: &'r#a str) -> &'r#a str { \"lit\" }"),
-        "fn f<'r#a>(x: &'r#a str) -> &'r#a str {       }",
-        "a raw lifetime is code and stays verbatim"
-    );
 
     let temp = tempfile::tempdir().unwrap();
     for name in CRATES {
@@ -684,6 +752,80 @@ fn a_raw_identifier_is_not_a_raw_string() {
         unexpected_write_declarations(temp.path()),
         ["mindcore-sqlite/src/connection.rs: commit"],
         "the free terminal is reported"
+    );
+}
+
+/// A raw lifetime keeps its bytes and stays one non-keyword token, so the scan reaches the source
+/// and reports the free terminal rather than a phantom `impl` block.
+#[test]
+fn a_raw_lifetime_is_one_token() {
+    let source = "fn borrow<'r#impl>(value: &'r#impl str) -> &'r#impl str {\n    value\n}\n\npub async fn commit() -> Result<(), Error> { Ok(()) }\n";
+    assert_eq!(
+        mask_literals("fn f<'r#a>(x: &'r#a str) -> &'r#a str { \"lit\" }"),
+        "fn f<'r#a>(x: &'r#a str) -> &'r#a str {       }",
+        "a raw lifetime is code and stays verbatim"
+    );
+    let masked = mask_literals(source);
+    assert_eq!(masked, source, "masking keeps a raw lifetime's bytes");
+    let tokens = source_tokens(&masked);
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|token| token.name == "'r#impl")
+            .count(),
+        3,
+        "each raw lifetime is one token"
+    );
+    assert!(
+        tokens.iter().all(|token| token.text != "impl"),
+        "the lifetime's keyword suffix is never a token"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    for name in CRATES {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+    }
+    fs::write(
+        temp.path().join("mindcore-sqlite/src/connection.rs"),
+        source,
+    )
+    .unwrap();
+    assert_eq!(
+        unexpected_write_declarations(temp.path()),
+        ["mindcore-sqlite/src/connection.rs: commit"],
+        "the free terminal is reported, and no lifetime opened a block"
+    );
+}
+
+/// A raw identifier declares its logical name: `r#commit` is the guard's own terminal, and
+/// `r#commit_transaction` is the lease's allowed terminus. A name allowlist or a guard exemption
+/// therefore matches them, while a different type's raw terminal would not.
+#[test]
+fn a_raw_terminal_keeps_its_logical_name() {
+    let source = "impl<'a> TransactionGuard<'a> {\n    pub async fn r#commit(self) -> Result<(), Error> {}\n}\n\nimpl ConnectionLease {\n    pub fn r#commit_transaction(&self) -> Result<(), Error> {}\n}\n";
+    let masked = mask_literals(source);
+    assert_eq!(masked, source, "masking keeps raw identifiers' bytes");
+    let tokens = source_tokens(&masked);
+    let names: Vec<&str> = tokens.iter().map(|token| token.name).collect();
+    assert!(names.contains(&"commit"), "the guard's terminal's name");
+    assert!(
+        names.contains(&"commit_transaction"),
+        "the lease's terminus's name"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    for name in CRATES {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+    }
+    fs::write(
+        temp.path().join("mindcore-sqlite/src/connection.rs"),
+        source,
+    )
+    .unwrap();
+    assert_eq!(
+        unexpected_write_declarations(temp.path()),
+        Vec::<String>::new(),
+        "both are the declarations their logical names say"
     );
 }
 
