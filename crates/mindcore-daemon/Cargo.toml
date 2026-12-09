@@ -21,11 +21,14 @@ async-trait.workspace = true
 # `shutdown(2)` on the socket's own descriptor: teardown must not queue behind a blocked writer.
 libc = "0.2"
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
-mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-alpha.1" }
-mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1" }
+# The daemon is the one crate that owns a listener and a transport, so it is the one host that
+# activates the Connect surface: the runtime assembles it, the spoke library supplies the served
+# faces, and the store's composition tests follow. Its `serving` features are Cargo-only.
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-alpha.1", features = ["serving"] }
+mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1", features = ["serving"] }
 # The `export` subcommand runs `mindcore_spoke::entry::export`; the runtime holds the same edge
 # for its served faces, so this adds no third-party crate.
-mindcore-spoke = { path = "../mindcore-spoke", version = "0.2.0-alpha.1" }
+mindcore-spoke = { path = "../mindcore-spoke", version = "0.2.0-alpha.1", features = ["serving"] }
 serde.workspace = true
 serde_json.workspace = true
 spoke-connect = { workspace = true, features = ["remote-adapter"] }
