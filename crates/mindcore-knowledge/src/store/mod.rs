@@ -430,11 +430,17 @@ pub struct GitDocumentStore {
     /// prove a path compiled nothing, never a decision input. Per handle for the same reason as the
     /// tally above. A lock is affordable here because a blob read is one object read, not a hot path.
     blob_reads: Arc<std::sync::Mutex<std::collections::BTreeMap<(String, String), usize>>>,
-    /// The host's execution seams for this handle. The synchronous write primitives this store
-    /// exposes — [`GitDocumentStore::stage`], [`GitDocumentStore::publish`] and
-    /// [`GitDocumentStore::publish_batch`] — run inline on the calling thread by design: they are
-    /// the sync forms. The async composition that owns the handle runs every Git job, including
-    /// their `*_sync` counterparts, through this value's worker. A clone keeps the same value.
+    /// The execution seams this handle was composed with.
+    ///
+    /// The async [`DocumentStore`] methods this store implements — [`DocumentStore::stage`],
+    /// [`DocumentStore::publish`] and [`DocumentStore::publish_batch`] — run their body inline on
+    /// the calling thread today; this value does not offload them by itself. The async composition
+    /// that owns the handle runs the `*_sync` forms (`stage_attributed_sync`, `publish_sync`,
+    /// `publish_batch_typed_sync`) through these seams — `git_job`/`off_caller` for a plain Git
+    /// job, `fenced_job`/`off_caller_guarded` when a publication fence travels with it. Where that
+    /// work runs is the worker seam's answer: the default `HostServices::single_threaded()` worker
+    /// runs it inline on the awaiting caller, and only a host that injects a worker-backed
+    /// `Blocking` implementation moves it to another thread. A clone keeps the same value.
     services: mindcore_spi::HostServices,
     /// The host's drain registry, when this store was opened by a mutating host.
     mutating_work: Option<Arc<dyn mindcore_spi::MutatingWorkRegistry>>,
@@ -712,8 +718,14 @@ impl GitDocumentStore {
         &self.repo
     }
 
-    /// Compose the host's worker seam: the async composition that owns this handle submits every
-    /// synchronous Git job here, so none of it runs on the awaiting caller's thread.
+    /// Compose the execution seams this handle runs its Git jobs through.
+    ///
+    /// It installs the value; it does not change where the async [`DocumentStore`] methods run.
+    /// The async composition that owns the handle is what submits the `*_sync` forms through these
+    /// seams (`git_job`/`off_caller`, or `fenced_job`/`off_caller_guarded` for a fenced
+    /// publication). Whether that leaves the awaiting caller is the worker seam's decision: the
+    /// default `HostServices::single_threaded()` worker runs inline on the caller, and only an
+    /// injected worker-backed `Blocking` runs it elsewhere.
     #[must_use]
     pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
         self.services = services;
