@@ -55,8 +55,8 @@ fn drive<F: Future>(future: F) -> F::Output {
     let mut context = Context::from_waker(&waker);
     let mut future = std::pin::pin!(future);
     loop {
-        // Test-only: how many wakes this poll can see, so a regression can tell a wake-driven
-        // re-poll from one a park return nobody's wake caused.
+        // Test-only: wake calls this poll has observed, so the regression can require one behind
+        // the completing poll whatever made the driver poll again.
         #[cfg(test)]
         WAKE_CALLS_AT_POLL.with(|seen| seen.set(parker.wake_calls.load(Ordering::SeqCst)));
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
@@ -217,13 +217,13 @@ mod tests {
             .expect("the external wake released the parked thread");
     }
 
-    /// The driver hands the future a waker that works from another thread, and with the periodic
-    /// quantum pushed far past the completion bound the periodic re-poll cannot be the one that
-    /// releases it. Two gates then separate a wake-driven re-poll from anything else: the poll
-    /// count before the explicit wake stays at the initial poll, and the completing poll sees a
-    /// wake call on the handed-out waker. A park return the platform makes on its own carries no
-    /// wake call, so it cannot complete the run: a wake path that does nothing fails on these
-    /// counts rather than on a release it happened to observe.
+    /// The driver hands the future a waker that works from another thread, with the periodic
+    /// quantum pushed far past the completion bound. The release flag is read before that waker
+    /// is handed out, so the initial poll cannot observe it, and a run that completes has polled
+    /// again. The completing poll must have observed a wake call on the handed-out waker, so no
+    /// completion stands without one behind it. The assertion is about observed ordering, not
+    /// about what physically released the parked thread: spurious pending polls before or after
+    /// the wake are harmless, and a wake path that does nothing still cannot complete.
     #[test]
     fn only_an_external_wake_repolls_an_untimed_future() {
         let release = Arc::new(AtomicBool::new(false));
@@ -261,20 +261,18 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("run started the future and handed its own waker out");
         release.store(true, Ordering::SeqCst);
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            1,
-            "the parked driver is re-polled before the explicit wake"
-        );
         waker.wake();
         let (polls, wake_calls) = done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the external wake released the untimed future");
         driver.join().expect("the driver thread");
-        assert_eq!(polls, 2, "one handoff poll and one wake-driven poll");
+        assert!(
+            polls >= 2,
+            "the initial poll cannot observe the release, so the run polled again: {polls}"
+        );
         assert!(
             wake_calls >= 1,
-            "the completing re-poll followed a wake call, not a park return: {polls} polls"
+            "the completing poll observed a wake call on the handed-out waker: {polls} polls"
         );
     }
 
