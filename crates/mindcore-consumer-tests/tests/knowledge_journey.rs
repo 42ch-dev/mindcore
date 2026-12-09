@@ -67,7 +67,7 @@ async fn host() -> Host {
     let tenant = ok(authorities.for_tenant(TENANT).await);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant(TENANT).await);
-    ok(activation::activate(&tenant.pool).await);
+    ok(activation::activate(&tenant.connection).await);
     let store_path = authority_database(&tenant);
     let store = MindStore::open(&store_path)
         .await
@@ -120,7 +120,7 @@ impl Host {
 }
 
 /// Drop the store and every authority it was opened through, then rebuild them from the same
-/// root, so nothing below the handle answers from the tenant pool the journey wrote through.
+/// root, so nothing below the handle answers from the tenant connection the journey wrote through.
 async fn reopen(host: Host) -> Host {
     let Host {
         _dir,
