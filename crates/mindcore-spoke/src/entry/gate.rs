@@ -5653,6 +5653,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lost_install_race_refuses_instead_of_reporting_a_write() {
         let fixture = fixture().await;
+        // A second handle over the same repository carries its own tenant exclusion: the parked
+        // loser holds this handle's, so the winner publishes through the one the gate cannot see.
+        let winner_store =
+            GitDocumentStore::open(fixture.store.repository_path()).expect("a second handle");
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm("gate-install:peer.acme/req-lost");
         let loser = tokio::task::spawn_blocking({
@@ -5683,8 +5687,7 @@ mod tests {
 
         // The winner: I1′ installs its attempt on the observed generation, then the production
         // release returns that generation to `released` with its attempt revoked.
-        let winner = fixture
-            .store
+        let winner = winner_store
             .begin_attempt()
             .await
             .expect("the winner's attempt");
@@ -5699,10 +5702,9 @@ mod tests {
         );
         // The winner's release, through the two production primitives the gate's unwind uses
         // (revoke the attempt, then transaction I3). `sweep::release` would take the tenant writer
-        // exclusion this parked loser's mint guard still holds, and that is the fixture's own
+        // exclusion the parked loser's mint guard still holds, and that is the fixture's own
         // ordering, not the race under test.
-        fixture
-            .store
+        winner_store
             .discard_sync(&winner)
             .expect("the winner revokes its attempt");
         let winning = row(&fixture, "req-lost").await;
