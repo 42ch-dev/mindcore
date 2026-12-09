@@ -7358,6 +7358,136 @@ mod tests {
         );
     }
 
+    /// Q02 `I-000371`/`I-000379`: a writer held past the fence keeps the ordered release out of its
+    /// own transaction, and that cleanup's refusal — not the fence's message — is the answer. The
+    /// same request then publishes once the writer is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_writer_makes_the_cleanup_refusal_the_answer() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let request_id = "req-held-writer";
+        let park = format!("release:{PRINCIPAL}:{request_id}");
+        let root = fixture.store.repository_path().to_path_buf();
+        let root_gate = receipt::gate::RootGuard::new(&root);
+        root_gate.arm(&park);
+        fixture
+            .db
+            .connection
+            .set_acquire_timeout(std::time::Duration::from_millis(200))
+            .expect("a short window");
+        let writer = Independent::new(&fixture);
+        let anchor = format!("gate-fence:{PRINCIPAL}/{request_id}");
+        root_gate.arm(&anchor);
+
+        let connection = fixture.db.connection.clone();
+        let write_store = fixture.store.clone();
+        let write_services = services.clone();
+        let writing = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "held writer");
+            super::write(
+                &connection,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(49),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        wait_parked(root.clone(), anchor.clone()).await;
+        writer.hold_fence();
+        root_gate.release(&anchor);
+        // The fence's `BEGIN` failed on the writer's lock and the worker entered its ordered
+        // release; the park proves the cleanup started, and the writer stays held.
+        wait_parked(root, park.clone()).await;
+        root_gate.release(&park);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), writing)
+            .await
+            .expect("the cleanup did not answer under the held writer")
+            .expect("the write task");
+        let reject = expect_reject(answer, "the held writer's publication");
+        // The cleanup's own refusal is the answer: observed under the held writer as
+        // "the release transaction: … database is locked", never the fence's message.
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "the cleanup's refusal is typed: {reject:?}"
+        );
+        assert!(
+            reject.message.starts_with("the release transaction: "),
+            "the cleanup's own refusal did not reach the caller: {reject:?}"
+        );
+        assert!(
+            !reject
+                .message
+                .contains("the publication fence could not be completed"),
+            "the fence's message masked the cleanup's refusal: {reject:?}"
+        );
+        // And the row it could not touch: still the caller's pending attempt, nothing released.
+        assert_eq!(
+            writer.intent(request_id),
+            Some(("staging".to_owned(), String::new())),
+            "the refused cleanup changed the intent it could not transact on"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "reserved"),
+            1,
+            "the refused cleanup released a reservation it never owned the transaction for"
+        );
+        assert_eq!(writer.claims("spec.a", "published"), 0);
+
+        writer.release_fence();
+        let bytes = document("spec.a", "first", "held writer");
+        let replayed = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::write(
+                &fixture.db.connection,
+                &fixture.store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(49),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &services,
+            ),
+        )
+        .await
+        .expect("the recovery write did not answer");
+        assert!(
+            matches!(replayed, SpokeResult::Ok(Receipt::Committed(_))),
+            "the request the refused cleanup left behind is publishable: {replayed:?}"
+        );
+        assert!(head(&fixture, "spec.a").await.is_some(), "the write landed");
+        assert_eq!(
+            writer.intent(request_id),
+            Some(("settled".to_owned(), "committed".to_owned())),
+            "the recovered request carries its terminal receipt"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "reserved"),
+            0,
+            "the recovery released the reservation the refused cleanup left"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "published"),
+            1,
+            "the recovered publication settled its claim"
+        );
+    }
+
     /// Q02 `I-000372`: a cancellation observed while the Git phase runs and while the fence's
     /// terminal is still undecided leaves one durable answer — the worker rolls its fence back, its
     /// release settles the publication the Git half made, and no claim is stranded.
