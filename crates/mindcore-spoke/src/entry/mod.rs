@@ -83,6 +83,7 @@ pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     guard: SettlementGuard,
     job: impl FnOnce() -> Result<T, E> + Send + 'static,
+    after_commit: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(Result<T, E>, Result<(), String>), spoke_operations::SpokeReject>
 where
     T: Send + 'static,
@@ -104,6 +105,14 @@ where
             match answer {
                 Ok(answer) => {
                     let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
+                    // A post-commit step runs in this same worker, after the fence committed and
+                    // before the ownership is released: a decided batch's I2 is submitted here, so
+                    // a caller that disappears cannot leave the settlement without its receipt.
+                    if completion.is_ok() {
+                        if let Some(after_commit) = after_commit {
+                            after_commit();
+                        }
+                    }
                     (answer, completion)
                 }
                 Err(payload) => {
@@ -315,7 +324,7 @@ pub(crate) mod host_fixture {
     }
 
     /// The host's executor: one runtime for every case, kept for the process.
-    fn host_completion() -> Arc<dyn Completion> {
+    pub(crate) fn host_completion() -> Arc<dyn Completion> {
         static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
             std::sync::LazyLock::new(|| {
                 tokio::runtime::Builder::new_multi_thread()

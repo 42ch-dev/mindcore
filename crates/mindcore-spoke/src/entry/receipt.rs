@@ -709,9 +709,52 @@ async fn repair(
     state: ReceiptState,
     outcomes: &[Outcome],
 ) -> SpokeResult<bool> {
-    // Git first: the moved set is data by the time I2 opens.
-    let moves = ok!(deps::observe_dependency_moves(store, intent).await);
-    settle_proven(pool, intent, state, outcomes, &moves).await
+    // I2 is a mutating statement: the tenant exclusion and the drain registration are taken first,
+    // and the Git half plus the settlement run as one surviving job, so a caller that disappears
+    // after the worker answered cannot skip the SQL finish. The runtime-free composition has no
+    // separate worker — the caller is the host — so it awaits its own SQL with the guards held.
+    let ownership = mindcore_knowledge::store::StoreOwnership {
+        registration: store
+            .mutating_work_registry()
+            .map(|registry| registry.register()),
+        exclusion: store.acquire_writer_exclusion().await,
+    };
+    if store
+        .services()
+        .same_composition(&mindcore_spi::HostServices::single_threaded())
+    {
+        let _ownership = ownership;
+        let moves = ok!(deps::observe_dependency_moves(store, intent).await);
+        return settle_proven(pool, intent, state, outcomes, &moves).await;
+    }
+    let worker_pool = pool.clone();
+    let worker_intent = intent.clone();
+    let worker_outcomes = outcomes.to_vec();
+    let (wrote, _ownership) = match super::git_job(store, move |store| {
+        let result = match deps::observe_dependency_moves_sync(store, &worker_intent) {
+            SpokeResult::Ok(moves) => super::on_host(store.services(), async move {
+                settle_proven(
+                    &worker_pool,
+                    &worker_intent,
+                    state,
+                    &worker_outcomes,
+                    &moves,
+                )
+                .await
+            }),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        };
+        (result, ownership)
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(reject) => return SpokeResult::Reject(reject),
+    };
+    match wrote {
+        SpokeResult::Ok(wrote) => SpokeResult::Ok(wrote),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
 }
 
 /// Transaction I2 over owned inputs: the terminal receipt, the claims it proves, and the prepared
@@ -810,7 +853,7 @@ fn document<T>(result: Result<T, KnowledgeError>) -> SpokeResult<T> {
     }
 }
 
-fn internal_reject(message: &str) -> SpokeReject {
+pub(crate) fn internal_reject(message: &str) -> SpokeReject {
     SpokeReject {
         code: SpokeRejectCode::InternalError,
         message: message.to_string(),
