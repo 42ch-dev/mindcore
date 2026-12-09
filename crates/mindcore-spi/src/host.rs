@@ -12,7 +12,7 @@ use std::any::Any;
 use std::future::{poll_fn, ready, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -124,6 +124,14 @@ pub trait Completion: Send + Sync {
         &self,
         task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
     ) -> Result<(), BlockingJoin>;
+
+    /// Schedule `cleanup` on the host's executor and return without waiting.
+    ///
+    /// This is the path of a submission the host never accepted: the guard a job would have owned
+    /// must still be released, but the thread that submitted it may be the executor's own runtime
+    /// thread, so the cleanup is moved there instead of run here. A host that has no executor runs
+    /// it where it stands; that is the runtime-free composition, which never holds a pooled fence.
+    fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>);
 }
 
 /// The inline completion: a standard-library driver for a host with no runtime of its own.
@@ -143,6 +151,12 @@ impl Completion for InlineCompletion {
         }))
         .map_err(BlockingJoin::new)
     }
+
+    fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+        // The inline driver has no executor of its own: it runs the cleanup here, which is the
+        // same thread the host already accepted for its blocking work.
+        cleanup();
+    }
 }
 
 /// The timer, worker and completion seams one host boundary owns.
@@ -154,6 +168,9 @@ pub struct HostServices {
     timer: Arc<dyn Timer>,
     blocking: Arc<dyn Blocking>,
     completion: Arc<dyn Completion>,
+    /// Whether `completion` is the inline driver below. Derived from how the value was composed,
+    /// never from the seam's behavior: only [`HostServices::with_completion`] installs an executor.
+    inline_completion: bool,
 }
 
 impl HostServices {
@@ -163,6 +180,7 @@ impl HostServices {
             timer,
             blocking,
             completion: Arc::new(InlineCompletion),
+            inline_completion: true,
         }
     }
 
@@ -173,7 +191,17 @@ impl HostServices {
     #[must_use]
     pub fn with_completion(mut self, completion: Arc<dyn Completion>) -> Self {
         self.completion = completion;
+        self.inline_completion = false;
         self
+    }
+
+    /// Whether completion is the inline driver that has no executor of its own.
+    ///
+    /// A task it is handed runs on the calling thread, so a caller that owns a runtime must await
+    /// its pooled SQL there instead of routing it through this seam. A host that installed its own
+    /// executor with [`Self::with_completion`] answers `false`.
+    pub fn completion_is_inline(&self) -> bool {
+        self.inline_completion
     }
 
     /// The explicit runtime-free composition for bare synchronous hosts.
@@ -261,6 +289,104 @@ pub async fn off_caller_owned<T: Send + 'static>(
     }
     .await;
     into_result(outcome)
+}
+
+/// Run one finite blocking job whose guard is released by the host when it is never accepted.
+///
+/// The job receives the cancellation mark and the guard; the guard travels into the job, which
+/// completes it before returning. A worker that refuses the job before its first statement — a
+/// host that drops the queued callback, or an answer that never ran it — leaves the guard in a
+/// shared owner whose `Drop` is the one ownership transfer: it moves the guard into
+/// [`Completion::abandon`] on the host's executor exactly once, whichever of the frame and the
+/// callback is destroyed last. The thread that made the submission never drives a pooled
+/// transaction, so the host must have installed its own executor: a composition whose completion
+/// is the inline driver must run the job on its caller instead.
+pub async fn off_caller_guarded<T, G>(
+    services: &HostServices,
+    guard: G,
+    release: impl FnOnce(G) + Send + 'static,
+    job: impl FnOnce(Cancelled, G) -> T + Send + 'static,
+) -> Result<T, SpiError>
+where
+    T: Send + 'static,
+    G: Send + 'static,
+{
+    let cancelled = Cancelled(Arc::new(AtomicBool::new(false)));
+    let marker = cancelled.clone();
+    let owner = Arc::new(GuardOwner::new(guard, Box::new(release), services.clone()));
+    let job_owner = Arc::clone(&owner);
+    let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        services.blocking().call(Box::new(move || {
+            let guard = job_owner.take().expect("a guarded job runs once");
+            Box::new(job(marker, guard)) as Box<dyn Any + Send>
+        }))
+    }));
+    let outcome = match submission {
+        Ok(outcome) => {
+            Marking {
+                future: outcome.into_future(),
+                cancelled,
+            }
+            .await
+        }
+        // A submission that panicked never took the guard: this frame's owner abandons it as it
+        // drops, on the host's executor.
+        Err(_) => return Err(join_failed()),
+    };
+    // A host answers only once its job returned or its callback was dropped. A guard still held
+    // here was never claimed, and the owner hands it to `abandon` as this call returns.
+    if owner.is_held() {
+        return Err(join_failed());
+    }
+    into_result(outcome)
+}
+
+/// The shared guard slot: its `Drop` is the one transfer of an unclaimed guard to the host.
+///
+/// The awaiting frame and the queued callback each hold one `Arc`; whichever drops last runs this
+/// `Drop`. A job that took the guard empties the slot, so the transfer happens exactly once.
+type Guarded<G> = Option<(G, Box<dyn FnOnce(G) + Send>)>;
+
+struct GuardOwner<G: Send + 'static> {
+    slot: Mutex<Guarded<G>>,
+    services: HostServices,
+}
+
+impl<G: Send + 'static> GuardOwner<G> {
+    fn new(guard: G, release: Box<dyn FnOnce(G) + Send>, services: HostServices) -> Self {
+        Self {
+            slot: Mutex::new(Some((guard, release))),
+            services,
+        }
+    }
+
+    /// Take the guard for the job that owns it from now on.
+    fn take(&self) -> Option<G> {
+        self.slot
+            .lock()
+            .expect("the guarded job slot")
+            .take()
+            .map(|(guard, _release)| guard)
+    }
+
+    fn is_held(&self) -> bool {
+        self.slot.lock().expect("the guarded job slot").is_some()
+    }
+}
+
+impl<G: Send + 'static> Drop for GuardOwner<G> {
+    fn drop(&mut self) {
+        let slot = match self.slot.get_mut() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some((guard, release)) = slot.take() else {
+            return;
+        };
+        self.services
+            .completion()
+            .abandon(Box::new(move || release(guard)));
+    }
 }
 
 /// The downcast back to the job's own type.

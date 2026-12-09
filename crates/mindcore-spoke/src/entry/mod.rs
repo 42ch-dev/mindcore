@@ -38,29 +38,45 @@ pub(crate) async fn git_job<T: Send + 'static>(
 
 /// Run `job` under the tenant's publication fence on the host's worker.
 ///
-/// The fence travels into the job, where the worker takes completion over: it commits the fence
-/// when the work stands and rolls it back otherwise — before the connection is let go — so
-/// cancelling the waiting call neither releases the fence under a running job nor leaves the
-/// connection stranded. A host that never starts the job leaves the unowned fence to the awaiting
-/// side, whose drop queues the rollback on the connection's own runtime instead of blocking the
-/// caller. The answer carries the work's own result and the completion's, so the caller reports
-/// each in its own words.
+/// The fence travels into the job, where the accepted worker owns completion: it commits the fence
+/// when the work stands and rolls it back otherwise before letting the connection go, and it owns
+/// the panic path too, so cancelling the waiting call cannot release the fence under a running job.
+/// A submission the host never starts abandons the fence through `Completion::abandon`, so the
+/// rollback is handed to the host's executor instead of being driven by the submitting thread.
+///
+/// The job is always submitted to the host's worker, never run inside the awaiting task: an
+/// awaiting caller's runtime must stay free to drive the connection return its rollback queues.
+/// The answer carries the work's own result and the completion's, so the caller reports each in
+/// its own words.
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
-    fence: sqlx::Transaction<'static, sqlx::Sqlite>,
+    fence: mindcore_sqlite::Fence,
     job: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<(Result<T, E>, Result<(), String>), spoke_operations::SpokeReject>
 where
     T: Send + 'static,
     E: Send + 'static,
 {
-    let fence = mindcore_sqlite::Fence::new(fence, services.clone());
-    mindcore_spi::off_caller_owned(services, move |cancelled: mindcore_spi::Cancelled| {
-        let mut fence = fence.owned();
-        let answer = job();
-        let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
-        (answer, completion)
-    })
+    mindcore_spi::off_caller_guarded(
+        services,
+        fence,
+        |fence| fence.abandon(),
+        move |cancelled: mindcore_spi::Cancelled, fence: mindcore_sqlite::Fence| {
+            let mut fence = fence;
+            // The accepted job owns the panic path: it rolls back before the panic leaves this
+            // worker, so `Fence::drop` stays the rejected-submission path only.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                Ok(answer) => {
+                    let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
+                    (answer, completion)
+                }
+                Err(payload) => {
+                    let _ = fence.complete(false);
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        },
+    )
     .await
     .map_err(host_failure)
 }
@@ -82,12 +98,11 @@ fn host_failure(error: mindcore_spi::SpiError) -> spoke_operations::SpokeReject 
 #[cfg(test)]
 pub(crate) mod host_fixture {
     use std::any::Any;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-
-    use std::future::Future;
-    use std::pin::Pin;
 
     use mindcore_spi::{
         Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices, Timer,
@@ -128,6 +143,12 @@ pub(crate) mod host_fixture {
                     "the completion executor vanished",
                 ))),
             }
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            // The host's blocking pool carries the runtime context the pooled connection return
+            // needs; this call never waits for the cleanup.
+            self.handle.spawn_blocking(cleanup);
         }
     }
 

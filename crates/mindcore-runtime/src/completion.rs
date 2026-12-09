@@ -49,4 +49,10 @@ impl Completion for TokioCompletion {
             ))),
         }
     }
+
+    fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+        // The host's blocking pool carries the runtime context the pooled connection return needs;
+        // this call never waits for the cleanup.
+        self.handle.spawn_blocking(cleanup);
+    }
 }
