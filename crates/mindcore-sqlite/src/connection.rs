@@ -14,7 +14,6 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::pin::Pin;
-#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -74,7 +73,8 @@ pub struct ConnectionLease {
     transaction_owed: bool,
     /// Set from the moment a `BEGIN` is issued until its answer arrives. An unobserved answer may
     /// still open a transaction on the worker, so the lease's return closes the handle instead of
-    /// serving the connection or driving a statement that would wait on that worker.
+    /// serving the connection or driving a statement that would wait on that worker; a later
+    /// `begin_transaction` on that same lease quarantines it instead of issuing a statement.
     begin_unproven: bool,
     /// Counts terminal statements driven to their answer; test-only, so a regression can tell an
     /// observed terminal from SQLx's destructor-queued rollback.
@@ -318,14 +318,45 @@ impl ConnectionLease {
     /// interval returns a connection the worker may still open a transaction on, so [`Drop`]
     /// closes the handle instead of serving or waiting on it.
     ///
+    /// An unproven begin outlives its cancelled caller: a later call on the same lease cannot know
+    /// what the first statement left behind, so it quarantines the lease and answers
+    /// [`sqlx::Error::Protocol`] without touching the connection. Only the connection closing ends
+    /// that state.
+    ///
     /// A `BEGIN` the database answered with a refusal left no transaction open, so the lease stays
     /// unretired and usable, exactly as [`Self::fenced_until`]'s failed begin does.
     #[doc(hidden)]
     pub async fn begin_transaction(&mut self, mode: &'static str) -> Result<(), sqlx::Error> {
+        if self.begin_unproven {
+            // A second statement here would answer inside the transaction the first one may have
+            // left open, and its own refusal would clear the only record of that. Close instead.
+            self.retired = true;
+            return Err(sqlx::Error::Protocol(
+                "the lease's earlier BEGIN was cancelled before its answer, so its transaction \
+                 state is unknown; the lease is quarantined"
+                    .into(),
+            ));
+        }
         self.begin_unproven = true;
-        let begun = sqlx::query(sqlx::AssertSqlSafe(mode))
-            .execute(self.as_connection())
-            .await;
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("a live lease holds its connection");
+        let handoffs = &self.inner.begin_handoffs;
+        let mut handed_off = false;
+        let mut statement =
+            std::pin::pin!(sqlx::query(sqlx::AssertSqlSafe(mode)).execute(connection));
+        // The handoff is the first suspension of the statement's future: the command is in the
+        // connection worker's queue and only its answer can settle the transaction from there.
+        let begun = std::future::poll_fn(move |context: &mut Context<'_>| {
+            let poll = statement.as_mut().poll(context);
+            if !handed_off && poll.is_pending() {
+                handed_off = true;
+                handoffs.fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        })
+        .await;
         // The answer is in hand, so the state is proven from here on: either the transaction is
         // owed or the database refused it and nothing is open.
         self.begin_unproven = false;
@@ -595,6 +626,7 @@ impl ConnectionHandle {
         }
         let (commands, receiver) = mpsc::channel();
         let inner = Arc::new(ConnectionInner {
+            begin_handoffs: AtomicUsize::new(0),
             state: Mutex::new(State {
                 commands,
                 acquire_timeout,
@@ -626,11 +658,25 @@ impl ConnectionHandle {
     fn waiting(&self) -> usize {
         self.inner.lock().queue.len()
     }
+
+    /// How many `BEGIN` statements this handle handed to its connection worker.
+    ///
+    /// Test seam: a count is recorded at the moment the statement's future first suspends, which is
+    /// the earliest stage this lease can prove — only the worker's answer settles the transaction
+    /// from there. A regression waits for that handoff instead of inferring it from a pending poll.
+    #[doc(hidden)]
+    pub fn begin_handoffs(&self) -> usize {
+        self.inner.begin_handoffs.load(Ordering::SeqCst)
+    }
 }
 
 /// The shared control block: one connection, one queue, one worker.
 struct ConnectionInner {
     state: Mutex<State>,
+    /// How many `BEGIN` statements this handle has handed to the connection worker, i.e. how many
+    /// reached the first `Pending` poll where only the worker's answer can settle them. Read by the
+    /// regressions through [`ConnectionHandle::begin_handoffs`].
+    begin_handoffs: AtomicUsize,
 }
 
 /// What one worker command asks for.
