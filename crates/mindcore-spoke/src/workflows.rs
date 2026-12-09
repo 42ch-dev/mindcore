@@ -246,6 +246,10 @@ pub struct MemoryWorkflowBinding {
     /// row of the request's `space_id` instead.
     carrier_binding: Option<(String, String, String)>,
     frame_authorization_time: Option<chrono::DateTime<Utc>>,
+    /// A case's post-handover step: it runs once the settlement's lease is in hand and before the
+    /// deadline re-check, so expiry can be forced after an observed handover rather than raced.
+    #[cfg(test)]
+    after_acquire: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// Drives the terminal statement of one lease-owned transaction.
@@ -286,6 +290,8 @@ impl MemoryWorkflowBinding {
             services: mindcore_spi::HostServices::single_threaded(),
             carrier_binding: None,
             frame_authorization_time: None,
+            #[cfg(test)]
+            after_acquire: None,
         }
     }
 
@@ -313,6 +319,15 @@ impl MemoryWorkflowBinding {
     #[must_use]
     pub fn with_frame_authorization_time(mut self, now: chrono::DateTime<Utc>) -> Self {
         self.frame_authorization_time = Some(now);
+        self
+    }
+
+    /// Run `step` once a settlement's lease is in hand, before the deadline re-check: the seam a
+    /// case uses to force expiry after a handover it has observed.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_after_acquire(mut self, step: impl Fn() + Send + Sync + 'static) -> Self {
+        self.after_acquire = Some(Box::new(step));
         self
     }
 
@@ -1274,19 +1289,19 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             .filter(|_| !fills.is_empty())
             .and_then(|identity| vector_identity(identity).ok());
         let mut lease = self.lease().await?;
-        let mut transaction = Self::begin(
-            &mut lease,
-            match identity_hash {
+        // The release leg answers SQLite's own begin cause: `Self::begin` would add the generic
+        // begin wording, and its settlement Display would add a second refusal around it.
+        let mut transaction = lease
+            .begin_with(match identity_hash {
                 Some(_) => "BEGIN IMMEDIATE",
                 None => "BEGIN",
-            },
-        )
-        .await
-        .map_err(|error| {
-            internal(format!(
-                "recall release transaction could not begin: {error}"
-            ))
-        })?;
+            })
+            .await
+            .map_err(|error| {
+                internal(format!(
+                    "recall release transaction could not begin: {error}"
+                ))
+            })?;
         let released = async {
             let records = self
                 .authorized_page(&mut transaction, principal, request)
@@ -1534,6 +1549,10 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     "cognition settlement connection could not open: {other}"
                 )),
             })?;
+        #[cfg(test)]
+        if let Some(step) = &self.after_acquire {
+            step();
+        }
         deadline_still_open(std::time::Instant::now(), deadline)?;
         let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
         let cognition = async {
@@ -1997,5 +2016,65 @@ mod tests {
         );
         assert!(reject.message.contains("rct_update, rct_dismiss"));
         assert!(reject.message.contains("the medium is read-only"));
+    }
+
+    /// A lease can arrive with the caller's deadline already past: the settle acquired it and only
+    /// the re-check refuses. The seam proves the handover happened — a case that merely outlives
+    /// the deadline is refused at acquisition, which is why it would pass with the re-check
+    /// deleted.
+    #[tokio::test]
+    async fn a_lease_in_hand_after_the_deadline_is_refused() {
+        let dir = tempfile::TempDir::new().expect("temporary directory");
+        let connection = mindcore_sqlite::MindStore::open(&dir.path().join("workflows.db"))
+            .await
+            .expect("open store")
+            .connection();
+        // The window starts once the store is open: its migration must not eat the deadline.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let handed_over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let binding = MemoryWorkflowBinding::new(connection, false).with_after_acquire({
+            let handed_over = Arc::clone(&handed_over);
+            move || {
+                handed_over.store(true, std::sync::atomic::Ordering::SeqCst);
+                while std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        });
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": "prn_1",
+            "extensions": {},
+        }))
+        .expect("principal");
+        let holder: CognitionReference = serde_json::from_value(json!({
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ent_carrier",
+        }))
+        .expect("holder");
+
+        let error = binding
+            .commit_cognition(
+                &principal,
+                "spc_1",
+                None,
+                &holder,
+                1,
+                json!({ "record_id": "rec_1" }),
+                &[],
+                deadline,
+            )
+            .await
+            .expect_err("a lease in hand after the deadline refuses the settle");
+        assert!(matches!(error, SpiError::DeadlineExceeded), "got {error:?}");
+        assert!(
+            handed_over.load(std::sync::atomic::Ordering::SeqCst),
+            "the re-check refused a lease the settle had already acquired"
+        );
+        binding
+            .connection
+            .acquire()
+            .await
+            .expect("a refused settle hands the connection back");
     }
 }
