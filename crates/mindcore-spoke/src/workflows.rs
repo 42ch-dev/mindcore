@@ -246,10 +246,11 @@ pub struct MemoryWorkflowBinding {
     /// row of the request's `space_id` instead.
     carrier_binding: Option<(String, String, String)>,
     frame_authorization_time: Option<chrono::DateTime<Utc>>,
-    /// A case's post-handover step: it runs once the settlement's lease is in hand and before the
-    /// deadline re-check, so expiry can be forced after an observed handover rather than raced.
+    /// A case's post-handover step: it runs with the caller's own absolute deadline once the
+    /// settlement's lease is in hand and before the deadline re-check, so expiry can be forced
+    /// after an observed handover rather than raced.
     #[cfg(test)]
-    after_acquire: Option<Box<dyn Fn() + Send + Sync>>,
+    after_acquire: Option<Box<dyn Fn(std::time::Instant) + Send + Sync>>,
 }
 
 /// Drives the terminal statement of one lease-owned transaction.
@@ -322,11 +323,14 @@ impl MemoryWorkflowBinding {
         self
     }
 
-    /// Run `step` once a settlement's lease is in hand, before the deadline re-check: the seam a
-    /// case uses to force expiry after a handover it has observed.
+    /// Run `step` with the caller's absolute deadline once a settlement's lease is in hand, before
+    /// the same deadline's re-check: the seam a case uses to observe the handover and force expiry.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn with_after_acquire(mut self, step: impl Fn() + Send + Sync + 'static) -> Self {
+    pub(crate) fn with_after_acquire(
+        mut self,
+        step: impl Fn(std::time::Instant) + Send + Sync + 'static,
+    ) -> Self {
         self.after_acquire = Some(Box::new(step));
         self
     }
@@ -1551,7 +1555,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             })?;
         #[cfg(test)]
         if let Some(step) = &self.after_acquire {
-            step();
+            step(deadline);
         }
         deadline_still_open(std::time::Instant::now(), deadline)?;
         let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
@@ -2019,9 +2023,10 @@ mod tests {
     }
 
     /// A lease can arrive with the caller's deadline already past: the settle acquired it and only
-    /// the re-check refuses. The seam proves the handover happened — a case that merely outlives
-    /// the deadline is refused at acquisition, which is why it would pass with the re-check
-    /// deleted.
+    /// the re-check refuses. The seam receives the caller's own absolute deadline and records the
+    /// instant the lease was in hand, so the case proves the handover happened with time left —
+    /// merely outliving the deadline is refused at acquisition, which is why the settle would pass
+    /// with the re-check deleted.
     #[tokio::test]
     async fn a_lease_in_hand_after_the_deadline_is_refused() {
         let dir = tempfile::TempDir::new().expect("temporary directory");
@@ -2031,12 +2036,17 @@ mod tests {
             .connection();
         // The window starts once the store is open: its migration must not eat the deadline.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-        let handed_over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handover: Arc<std::sync::Mutex<Option<std::time::Instant>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let binding = MemoryWorkflowBinding::new(connection, false).with_after_acquire({
-            let handed_over = Arc::clone(&handed_over);
-            move || {
-                handed_over.store(true, std::sync::atomic::Ordering::SeqCst);
-                while std::time::Instant::now() < deadline {
+            let handover = Arc::clone(&handover);
+            move |seam_deadline| {
+                assert_eq!(
+                    seam_deadline, deadline,
+                    "the seam and the re-check share the caller's absolute deadline"
+                );
+                *handover.lock().expect("handover") = Some(std::time::Instant::now());
+                while std::time::Instant::now() < seam_deadline {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
@@ -2066,11 +2076,15 @@ mod tests {
             )
             .await
             .expect_err("a lease in hand after the deadline refuses the settle");
-        assert!(matches!(error, SpiError::DeadlineExceeded), "got {error:?}");
+        let handover = handover
+            .lock()
+            .expect("handover")
+            .expect("the settle acquired its lease before the re-check");
         assert!(
-            handed_over.load(std::sync::atomic::Ordering::SeqCst),
-            "the re-check refused a lease the settle had already acquired"
+            handover < deadline,
+            "the lease arrived with time left: handover {handover:?} vs deadline {deadline:?}"
         );
+        assert!(matches!(error, SpiError::DeadlineExceeded), "got {error:?}");
         binding
             .connection
             .acquire()
