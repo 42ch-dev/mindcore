@@ -7770,9 +7770,15 @@ mod tests {
         root_gate.release(&park);
         // The registry is read in the very poll that completes close, so a close that resolved while
         // its worker was still parked or cleaning up fails there and not in a later state.
-        registration_at_close(&mut closing.as_mut(), &live)
-            .await
-            .expect("the close");
+        // The bound only keeps a broken close from hanging the suite; it does not schedule the close
+        // or the worker, whose order is what the assertions above pin.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            registration_at_close(&mut closing.as_mut(), &live),
+        )
+        .await
+        .expect("the close did not finish")
+        .expect("the close");
         assert_eq!(
             writer.intent(request_id),
             Some(("settled".to_owned(), "committed".to_owned())),
@@ -7878,9 +7884,15 @@ mod tests {
         let _ = writing.await;
         root_gate.release(&park);
 
-        registration_at_close(&mut closing.as_mut(), &live)
-            .await
-            .expect("the close");
+        // The bound only keeps a broken close from hanging the suite; it does not schedule the close
+        // or the worker, whose order is what the assertions above pin.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            registration_at_close(&mut closing.as_mut(), &live),
+        )
+        .await
+        .expect("the close did not finish")
+        .expect("the close");
         assert_eq!(
             writer.intent(request_id),
             Some(("settled".to_owned(), "committed".to_owned())),
@@ -7982,9 +7994,15 @@ mod tests {
 
         root_gate.release(&park);
         // The registry is read in the very poll that completes close.
-        registration_at_close(&mut closing.as_mut(), &live)
-            .await
-            .expect("the close");
+        // The bound only keeps a broken close from hanging the suite; it does not schedule the close
+        // or the worker, whose order is what the assertions above pin.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            registration_at_close(&mut closing.as_mut(), &live),
+        )
+        .await
+        .expect("the close did not finish")
+        .expect("the close");
         assert_eq!(
             writer.intent(request_id).map(|(state, _)| state),
             Some("released".to_owned()),
