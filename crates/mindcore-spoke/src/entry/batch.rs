@@ -3552,10 +3552,7 @@ mod tests {
             .await
             .expect("grant");
         }
-        let workflows = SpiMindWorkflows::with_host_services(
-            MemoryWorkflowBinding::new(pool.clone(), true),
-            bare_services().clone(),
-        );
+        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(pool.clone(), true));
         let authority = TenantDb {
             tenant: TENANT.to_owned(),
             pool: pool.clone(),

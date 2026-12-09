@@ -47,13 +47,6 @@ const MOVED_DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: R
 const NOTES_SOURCE: &str = "notes.only";
 const NOTES_DOCUMENT: &[u8] = b"---\ncanonical_path: docs/notes.only\nsummary: Notes\n---\n\n# Notes\n\n## Body {#body kind=note}\n\nMARKER-NOTES-BODY-DO-NOT-LEAK Remember this.\n";
 
-/// The explicit runtime-free services a fixture composes: inline work, no thread.
-fn bare_services() -> &'static mindcore_spi::HostServices {
-    static SERVICES: std::sync::LazyLock<mindcore_spi::HostServices> =
-        std::sync::LazyLock::new(mindcore_spi::HostServices::single_threaded);
-    &SERVICES
-}
-
 fn principal() -> Principal {
     serde_json::from_value(json!({
         "principal_id": OWNER,
@@ -370,9 +363,8 @@ impl Fixture {
             freshness: &Unreachable,
             documents: &documents,
         };
-        let workflows = mindcore_spi::SpiMindWorkflows::with_host_services(
+        let workflows = mindcore_spi::SpiMindWorkflows::new(
             mindcore_spoke::MemoryWorkflowBinding::new(self.pool.clone(), false),
-            bare_services().clone(),
         )
         .with_frame_session(session);
         match workflows
@@ -448,7 +440,6 @@ impl Fixture {
             &self.repos,
             &self.pool,
             false,
-            bare_services(),
             self.arguments(now),
         )
         .await
@@ -2589,35 +2580,4 @@ async fn an_authenticated_open_refuses_two_host_compositions() {
         SpokeResult::Reject(other) => panic!("unexpected refusal: {other:?}"),
         SpokeResult::Ok(_) => panic!("a mixed composition must never build a handle"),
     }
-}
-
-#[tokio::test]
-async fn with_host_services_realigns_a_plain_handle_and_refuses_an_authenticated_one() {
-    let fixture = Fixture::open().await;
-    let authenticated =
-        ok(Mind::open_authenticated(&fixture.store, principal(), MIND, &fixture.repos).await);
-    let refused = authenticated.with_host_services(custom_services());
-    match refused {
-        Err(SpokeReject {
-            code: SpokeRejectCode::InternalError,
-            message,
-            ..
-        }) => assert_eq!(
-            message,
-            "this handle cannot realign an authenticated composition"
-        ),
-        Err(other) => panic!("unexpected refusal: {other:?}"),
-        Ok(_) => panic!("an authenticated handle cannot be realigned from its handle"),
-    }
-
-    let plain = ok(Mind::open(
-        &fixture.store,
-        &CallerId::new(OWNER),
-        &mindcore_base::ids::MindId::new(MIND),
-    )
-    .await);
-    assert!(
-        plain.with_host_services(custom_services()).is_ok(),
-        "a plain handle has no retained component, so the override aligns it"
-    );
 }

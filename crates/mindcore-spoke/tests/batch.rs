@@ -3750,10 +3750,8 @@ mod cognition {
         identity: &BatchIdentity,
         items: &[CognitionItem<'_>],
     ) -> SpokeResult<BatchReceipt> {
-        let workflows = SpiMindWorkflows::with_host_services(
-            MemoryWorkflowBinding::new(fixture.pool.clone(), true),
-            bare_services().clone(),
-        );
+        let workflows =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(fixture.pool.clone(), true));
         let reasoner = FixedReasoner(verdict());
         let policy = AutoPolicy;
         let caps = MindCapabilities {
@@ -4085,10 +4083,7 @@ mod cross {
             store,
             revocation,
         );
-        let workflows = SpiMindWorkflows::with_host_services(
-            MemoryWorkflowBinding::new(db.pool.clone(), true),
-            bare_services().clone(),
-        );
+        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(db.pool.clone(), true));
         Fixture {
             _dir: dir,
             pool: db.pool.clone(),
