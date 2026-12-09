@@ -954,6 +954,13 @@ async fn steps(
         } = held
             .take()
             .expect("an installed attempt holds the write's ownership");
+        // A host that does not answer the job is this call's refusal like any other: I1
+        // installed the intent row and its claims, and only the release below takes them back.
+        #[cfg(test)]
+        let panic_key = format!(
+            "gate-publish-panic:{}/{}",
+            request.principal_id, request.request_id
+        );
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
             let candidate = candidate.clone();
@@ -964,12 +971,21 @@ async fn steps(
                 observed.clone(),
                 PublicationGuard { fence, exclusion },
                 registration,
-                move || owned.publish_sync(&attempt, &candidate),
+                move || {
+                    #[cfg(test)]
+                    if faults::fires(&panic_key) {
+                        panic!("the publication job panicked");
+                    }
+                    owned.publish_sync(&attempt, &candidate)
+                },
             )
             .await
             {
                 Ok(result) => result,
-                Err(reject) => return SpokeResult::Reject(reject),
+                Err(reject) => {
+                    ok!(unwind(pool, store, &observed, None).await);
+                    return SpokeResult::Reject(reject);
+                }
             };
             (
                 Published::Single(result.answer),
@@ -989,13 +1005,20 @@ async fn steps(
                 PublicationGuard { fence, exclusion },
                 registration,
                 move || {
+                    #[cfg(test)]
+                    if faults::fires(&panic_key) {
+                        panic!("the publication job panicked");
+                    }
                     owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
                 },
             )
             .await
             {
                 Ok(result) => result,
-                Err(reject) => return SpokeResult::Reject(reject),
+                Err(reject) => {
+                    ok!(unwind(pool, store, &observed, None).await);
+                    return SpokeResult::Reject(reject);
+                }
             };
             (
                 Published::Batch(result.answer),
@@ -4104,6 +4127,43 @@ mod tests {
         assert_eq!(
             row(&fixture, "req-fenced-refusal").await.state,
             IntentState::Released
+        );
+    }
+
+    // A host that does not answer the publication job is this call's refusal like any other, and
+    // it releases through the same post-I1 path: the intent row and its reserved claims do not wait
+    // for the lease, and the same key is admitted again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publication_the_host_never_answers_releases_its_claim() {
+        let fixture = fixture().await;
+        faults::arm(&format!(
+            "gate-publish-panic:{PRINCIPAL}/req-lost-publication"
+        ));
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-lost-publication",
+            request_digest: &digest(60),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the host failure");
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert!(head(&fixture, "spec.a").await.is_none(), "no head moved");
+        assert_eq!(
+            row(&fixture, "req-lost-publication").await.state,
+            IntentState::Released,
+            "I1's claims are released, not left for the lease"
+        );
+
+        // A reserved row would refuse this write; the released one publishes it.
+        let published = expect_ok(gate(&fixture, &request).await, "the retry");
+        assert!(matches!(published, Receipt::Committed(_)), "{published:?}");
+        assert!(
+            head(&fixture, "spec.a").await.is_some(),
+            "the retry published"
         );
     }
 
