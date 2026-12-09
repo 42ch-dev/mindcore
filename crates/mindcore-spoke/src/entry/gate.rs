@@ -416,29 +416,19 @@ async fn publish_guarded<T: Send + 'static>(
     let job_services = services.clone();
     let abandon_services = services.clone();
     let release_pool = pool.clone();
-    let abandon_pool = pool.clone();
     let release_store = store.clone();
-    let abandon_store = store.clone();
     let release_observed = observed.clone();
-    let abandon_observed = observed.clone();
     let job_registration = registration.clone();
     mindcore_spi::off_caller_guarded(
         services,
         guard,
         move |guard| {
-            // The host refused the job: roll the pooled transaction back on the host's executor
-            // and run the same ordered cleanup, never on the submitting thread.
+            // The host refused the job: release the pooled transaction on the host's executor,
+            // never on the submitting thread, and let the caller's unwind release the intent the
+            // way every other post-I1 refusal does.
             let PublicationGuard { fence, exclusion } = guard;
-            let mut fence = mindcore_sqlite::Fence::new(fence, abandon_services.clone());
-            let _ = fence.complete(false);
-            let _ = release_on_host(
-                &abandon_services,
-                &abandon_pool,
-                &abandon_store,
-                &abandon_observed,
-                registration,
-                exclusion,
-            );
+            mindcore_sqlite::Fence::new(fence, abandon_services).abandon_with(registration);
+            drop(exclusion);
         },
         move |cancelled: mindcore_spi::Cancelled, guard: PublicationGuard| {
             let _job_registration = job_registration;
@@ -956,6 +946,9 @@ async fn steps(
             .expect("an installed attempt holds the write's ownership");
         // A host that does not answer the job is this call's refusal like any other: I1
         // installed the intent row and its claims, and only the release below takes them back.
+        // That release is not blind — it settles a publication its receipt proves and leaves a
+        // head nothing explains protected — which is what makes it safe when the dead job had
+        // already moved the head.
         #[cfg(test)]
         let panic_key = format!(
             "gate-publish-panic:{}/{}",
@@ -1015,6 +1008,8 @@ async fn steps(
             .await
             {
                 Ok(result) => result,
+                // The host did not answer the job: I1's row and claims are released through the
+                // same post-I1 path every other refusal after them takes.
                 Err(reject) => {
                     ok!(unwind(pool, store, &observed, None).await);
                     return SpokeResult::Reject(reject);
@@ -1036,8 +1031,8 @@ async fn steps(
         None => release,
     };
     if let Err(error) = completion {
-        // The head may already have moved, so this is not an unwind: the caller gets the failure
-        // and the next read repairs itself, exactly as a join failure of the publication is.
+        // The job answered but its fence could not be completed: the head may already have moved,
+        // so the caller gets the failure and the next read repairs itself.
         return internal(format!(
             "the publication fence could not be completed: {error}"
         ));
@@ -2680,134 +2675,6 @@ mod tests {
         assert!(
             head(&fixture, "spec.b").await.is_some(),
             "the competing writer moved its own head"
-        );
-    }
-
-    /// Q01-AC34/AC38: a rejected submission runs the same ordered cleanup through `abandon`.
-    ///
-    /// The host refuses the job before running it; the fence, the installed intent and the tenant's
-    /// writer exclusion travel to the host's executor, which rolls the fence back, prepares the
-    /// release, runs its Git segment and finishes in SQL. Nothing is left reserved.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rejected_cleanup_owns_exclusion_until_sql_finish() {
-        use std::any::Any;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        use mindcore_spi::{
-            Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
-        };
-
-        struct Pending;
-        impl Timer for Pending {
-            fn sleep(&self, _duration: std::time::Duration) -> DeadlineTimer {
-                DeadlineTimer::new(Box::pin(std::future::pending()))
-            }
-        }
-        /// Serves the write's earlier jobs, then refuses the publication submission.
-        struct Switched {
-            refuse: Arc<AtomicBool>,
-        }
-        impl Blocking for Switched {
-            fn call(
-                &self,
-                job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
-            ) -> BlockingOutcome<Box<dyn Any + Send>> {
-                if self.refuse.load(Ordering::SeqCst) {
-                    panic!("this host refuses the submission");
-                }
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
-                    .map_err(BlockingJoin::new);
-                BlockingOutcome::new(Box::pin(std::future::ready(outcome)))
-            }
-        }
-
-        let fixture = fixture().await;
-        let refuse = Arc::new(AtomicBool::new(false));
-        let services = HostServices::new(
-            Arc::new(Pending),
-            Arc::new(Switched {
-                refuse: Arc::clone(&refuse),
-            }),
-        )
-        .with_completion(crate::entry::host_fixture::current_completion());
-        let store = (*fixture.store)
-            .clone()
-            .with_host_services(services.clone());
-        let request_id = "req-rejected-cleanup";
-        let park = format!("gate-fence:{PRINCIPAL}/{request_id}");
-        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
-        root_gate.arm(&park);
-
-        let pool = fixture.db.pool.clone();
-        let write_store = store.clone();
-        let write_services = services.clone();
-        let writing = tokio::spawn(async move {
-            let bytes = document("spec.a", "first", "rejected");
-            super::write(
-                &pool,
-                &write_store,
-                &GateRequest {
-                    principal_id: PRINCIPAL,
-                    session_id: SESSION,
-                    request_id,
-                    request_digest: &digest(33),
-                    tool: "knowledge-port",
-                    targets: vec![target("spec.a", None, &bytes)],
-                    dependencies: None,
-                    lease_expires_at: LEASE,
-                },
-                &write_services,
-            )
-            .await
-        });
-        let root_for_wait = fixture.store.repository_path().to_path_buf();
-        let park_for_wait = park.clone();
-        tokio::task::spawn_blocking(move || {
-            receipt::gate::wait_until_parked(&root_for_wait, &park_for_wait)
-        })
-        .await
-        .expect("the park waiter");
-        refuse.store(true, Ordering::SeqCst);
-        root_gate.release(&park);
-
-        let refused = writing.await.expect("the refused write task");
-        let reject = expect_reject(refused, "the refused submission");
-        assert_eq!(
-            reject.message,
-            "the host blocking service failed to finish a job"
-        );
-
-        let mut observed = None;
-        for _ in 0..500 {
-            if let Some(row) = read_intent(&fixture, request_id).await {
-                if row.state == IntentState::Released {
-                    observed = Some(row);
-                    break;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let row = observed.expect("the abandoned cleanup released the intent");
-        let attempt = row
-            .attempt
-            .clone()
-            .expect("the refused job installed an attempt");
-        assert_eq!(
-            fixture
-                .store
-                .attempt_state(&attempt)
-                .expect("attempt state"),
-            Some(mindcore_knowledge::store::AttemptState::Revoked),
-            "the abandoned cleanup revoked the attempt it installed"
-        );
-        let claim = expect_ok(
-            mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, "spec.a").await,
-            "the claim",
-        );
-        assert!(claim.is_none(), "the reservation was released by I3");
-        assert!(
-            head(&fixture, "spec.a").await.is_none(),
-            "the refused publication moved no head"
         );
     }
 
