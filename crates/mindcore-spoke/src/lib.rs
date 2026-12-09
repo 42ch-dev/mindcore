@@ -211,6 +211,18 @@ pub struct MemoryAdapter {
     reflections: bool,
 }
 
+/// The clone is allocation-free and connection-free: the repository is a unit value, so it is
+/// reconstructed rather than copied, and only the policy flag travels with it. A publication job
+/// can therefore capture its own adapter without a handle, an `Arc` or a second connection.
+impl Clone for MemoryAdapter {
+    fn clone(&self) -> Self {
+        Self {
+            repository: SqliteMemoryRepository,
+            reflections: self.reflections,
+        }
+    }
+}
+
 impl MemoryAdapter {
     /// `reflections` is the instance's own policy switch: it decides both what
     /// `describe` advertises and whether §7.25–§7.27 are served.

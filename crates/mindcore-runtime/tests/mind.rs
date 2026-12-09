@@ -520,9 +520,10 @@ async fn a_refused_publication_leaves_nothing_staged_and_the_same_key_then_settl
     );
 }
 
-/// Q01-AC3: a journal publication whose worker does not finish answers the wrapper's frozen
-/// refusal — code, fixed message and `blocking_join_failed`/`retryable` details — on a fresh
-/// stage, and commits nothing.
+/// Q01-AC3 under R1's refusal fidelity: a journal publication whose worker does not finish never
+/// ran its staging, so fresh versus retained is unknowable. The answer is uncertainty carrying the
+/// publication's join message and the host's own `blocking_join_failed`/`retryable` details, and it
+/// commits nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_journal_worker_answers_the_frozen_refusal() {
     let (dir, store) = fixture().await;
@@ -546,10 +547,13 @@ async fn a_failed_journal_worker_answers_the_frozen_refusal() {
             .review(&candidate_id, &promote(), "rev-join-publish")
             .await,
     );
-    assert_eq!(reject.code, SpokeRejectCode::InternalError);
-    assert_eq!(
-        reject.message,
-        "the host blocking service failed to finish a job"
+    assert_eq!(reject.code, SpokeRejectCode::OutcomeUncertain);
+    assert!(
+        reject
+            .message
+            .contains("the publication task failed to join"),
+        "the refusal names the join: {}",
+        reject.message
     );
     let details = reject.details.expect("the frozen details");
     assert_eq!(
@@ -3673,6 +3677,9 @@ mod frame_refusal {
             SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
         }
         tx.commit().await.unwrap();
+        // The handle owns one connection: the frame assembly's own admission waits for this lease,
+        // so the disclosure write has to give it back before the frame runs.
+        drop(lease);
         let foreign_doc = DocumentRef {
             collection: mindcore_sqlite::minds::knowledge_collection_of(&foreign.id),
             entry_id: "private.doc".into(),
