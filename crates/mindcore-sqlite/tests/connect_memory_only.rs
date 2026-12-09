@@ -1,3 +1,4 @@
+#![cfg(feature = "serving")]
 //! Memory-only Connect composition proof against the pinned SPOKE `spoke-connect`
 //! (`remote-adapter` feature).
 //!

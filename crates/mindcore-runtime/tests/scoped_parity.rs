@@ -1,3 +1,4 @@
+#![cfg(feature = "serving")]
 //! M25 wp2 three-form parity: the shared P1–P20 vectors on the in-process facade and the
 //! composed SPOKE responder, plus the generated-type round trips of the wp1 conformance
 //! vectors (V1–V4, V21).

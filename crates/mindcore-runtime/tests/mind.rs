@@ -1,3 +1,5 @@
+// The one serving assertion and its fixture compile only with `serving`; the rest stay default.
+#![cfg_attr(not(feature = "serving"), allow(dead_code))]
 //! The Mind handle `mindcore_runtime::Mind`: `open` through the registry under the caller's
 //! live grants, the registry's own `NotFound` for a Mind the caller cannot see, and a frozen
 //! Mind opening because the handle acts on no status from the row.
@@ -3549,6 +3551,7 @@ mod frame_refusal {
         ));
     }
 
+    #[cfg(feature = "serving")]
     #[tokio::test]
     async fn authenticated_entries_return_memory_and_knowledge() {
         use mindcore_spi::frame_binding::FrameItem;

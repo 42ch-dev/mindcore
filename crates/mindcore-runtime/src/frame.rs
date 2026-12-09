@@ -1206,6 +1206,7 @@ mod tests {
     };
     use mindcore_sqlite::TenantAuthorities;
 
+    #[cfg(feature = "serving")]
     fn ok<T>(answer: SpokeResult<T>) -> T {
         match answer {
             SpokeResult::Ok(value) => value,
@@ -1222,6 +1223,7 @@ mod tests {
     }
 
     /// Q01-AC46: the serve assembly validates one composition even when no override builder runs.
+    #[cfg(feature = "serving")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_serve_assembly_refuses_two_host_compositions() {
         use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, HostServices};
@@ -1456,6 +1458,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "serving")]
     #[tokio::test]
     async fn serve_factory_uses_its_tenant_repositories() {
         let temp = tempfile::TempDir::new().unwrap();
