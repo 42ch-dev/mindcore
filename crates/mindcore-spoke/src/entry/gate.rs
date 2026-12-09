@@ -340,6 +340,76 @@ async fn publish_guarded<T: Send + 'static>(
     guard: PublicationGuard,
     job: impl FnOnce() -> Result<T, KnowledgeError> + Send + 'static,
 ) -> Result<PublishedJob<T>, SpokeReject> {
+    if services.completion_is_inline() {
+        // This composition has no executor of its own: the caller owns the runtime, so the job and
+        // the release it may owe run here. Submitting them through the inline completion would park
+        // this very task on a driver only it can poll.
+        let PublicationGuard { fence, ownership } = guard;
+        let mut fence = mindcore_sqlite::Fence::new(fence, services.clone());
+        #[cfg(test)]
+        receipt::gate::park_armed(
+            store.repository_path(),
+            &format!("publication-worker:{}", observed.request_id),
+        );
+        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        let answer = match published {
+            Ok(answer) => answer,
+            Err(payload) => {
+                let _ = fence.complete(false);
+                let _ = sweep::release_holding(
+                    &pool,
+                    &store,
+                    &observed,
+                    Some(ownership),
+                    sweep::FenceWait::Wait,
+                    None,
+                )
+                .await;
+                std::panic::resume_unwind(payload);
+            }
+        };
+        let completion = fence.complete(answer.is_ok());
+        // A replay's AlreadyExists is settled by the caller, not unwound. Every other refusal
+        // releases the intent after the fence rollback.
+        let release = if completion.is_ok() && answer.is_err() {
+            if matches!(answer, Err(KnowledgeError::AlreadyExists(_))) {
+                None
+            } else {
+                Some(
+                    sweep::release_holding(
+                        &pool,
+                        &store,
+                        &observed,
+                        Some(ownership),
+                        sweep::FenceWait::Wait,
+                        None,
+                    )
+                    .await,
+                )
+            }
+        } else {
+            None
+        };
+        #[cfg(test)]
+        publication_trace::record(
+            &observed.request_id,
+            publication_trace::Trace {
+                cancelled: false,
+                answer_ok: answer.is_ok(),
+                already_exists: matches!(answer, Err(KnowledgeError::AlreadyExists(_))),
+                completion_ok: completion.is_ok(),
+                release: release.as_ref().and_then(|answer| match answer {
+                    SpokeResult::Ok(release) => Some(*release),
+                    SpokeResult::Reject(_) => None,
+                }),
+            },
+        );
+        return Ok(PublishedJob {
+            answer,
+            completion,
+            release,
+        });
+    }
     let completion_services = services.clone();
     let job_services = services.clone();
     let abandon_services = services.clone();
@@ -688,6 +758,13 @@ async fn steps(
         // before the settlement below, and never hand it to a detached abandon that settlement
         // would then wait on. `revoke` holds the exclusion until the marker is rewritten and
         // releases it before this call's next statement.
+        match super::git_job(store, move |_| attempt.revoke()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return SpokeResult::Reject(store_refusal(error, "the uninstalled attempt"))
+            }
+            Err(reject) => return SpokeResult::Reject(reject),
+        }
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
         // so its receipt is the answer. `unknown` says no durable record proves this request
         // published — the put boundary refuses it rather than echo the submitted entry.
