@@ -33,7 +33,7 @@ use async_trait::async_trait;
 use chrono::{Duration, SecondsFormat, Utc};
 use serde_json::{Map, Value};
 
-use crate::served_knowledge::ScopedKnowledgeBoundary;
+use crate::served_knowledge::{storage_unavailable, ScopedKnowledgeBoundary};
 use mindcore_sqlite::entry::{DOCUMENT_REF_MISMATCH, REQUEST_ID_REQUIRED};
 use mindcore_sqlite::minds::registered_collection;
 use mindcore_sqlite::{
@@ -166,10 +166,15 @@ impl SplitKnowledgePort {
         {
             return SpokeResult::Reject(reject);
         }
+        #[cfg(test)]
+        connection_fault::close_armed(&admitted.tenant, &admitted.authority.connection).await;
         let registered = {
+            // Only a missing registration is an authorization answer: a connection this caller
+            // could not acquire is a storage refusal, exactly as the registered-collection read
+            // reports it everywhere else.
             let mut lease = match admitted.authority.connection.acquire().await {
                 Ok(lease) => lease,
-                Err(_) => return not_authorized(),
+                Err(_) => return storage_unavailable(),
             };
             match registered_collection(&mut *lease, &scope.scope_id).await {
                 SpokeResult::Ok(Some(collection)) => collection,
@@ -466,10 +471,15 @@ impl SplitKnowledgePort {
         {
             return SpokeResult::Reject(reject);
         }
+        #[cfg(test)]
+        connection_fault::close_armed(&admitted.tenant, &admitted.authority.connection).await;
         let registered = {
+            // Only a missing registration is an authorization answer: a connection this caller
+            // could not acquire is a storage refusal, exactly as the registered-collection read
+            // reports it everywhere else.
             let mut lease = match admitted.authority.connection.acquire().await {
                 Ok(lease) => lease,
-                Err(_) => return not_authorized(),
+                Err(_) => return storage_unavailable(),
             };
             match registered_collection(&mut *lease, &scope.scope_id).await {
                 SpokeResult::Ok(Some(collection)) => collection,
@@ -791,6 +801,43 @@ fn not_authorized<T>() -> SpokeResult<T> {
     )
 }
 
+/// The one acquisition the split owns, opened to a unit test.
+///
+/// A tenant armed here has its connection closed after activation has answered and before the
+/// registration read acquires it, so a test observes this block's own refusal instead of the
+/// activation read's. Keyed by tenant so parallel tests cannot consume each other's arm; production
+/// builds carry nothing at all.
+#[cfg(test)]
+mod connection_fault {
+    use mindcore_sqlite::ConnectionHandle;
+
+    static ARMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn arm(tenant: &str) {
+        ARMED
+            .lock()
+            .expect("the fault lock")
+            .push(tenant.to_owned());
+    }
+
+    /// Closes the tenant's connection once, when that tenant is armed.
+    pub(super) async fn close_armed(tenant: &str, connection: &ConnectionHandle) {
+        let armed = {
+            let mut armed = ARMED.lock().expect("the fault lock");
+            match armed.iter().position(|armed| armed == tenant) {
+                Some(position) => {
+                    armed.remove(position);
+                    true
+                }
+                None => false,
+            }
+        };
+        if armed {
+            let _ = connection.close().await;
+        }
+    }
+}
+
 /// A composition fault: this port's authority set and its document-store cache name two roots.
 ///
 /// No wire member selects a tenant authority or a repository, so reaching this guard is a host
@@ -984,6 +1031,155 @@ mod tests {
             !left.path().join("root/tenants/acme").exists()
                 && !right.path().join("root/tenants/acme").exists(),
             "neither root was opened for a write that could never settle"
+        );
+    }
+
+    const MIND: &str = "spc_wren";
+    const WRITER: &str = "p_writer";
+    const SESSION: &str = "1733020800000000000-1";
+
+    /// One activated tenant with the production write split. `register_mind` decides whether the
+    /// Mind's collection registration exists, which is the one authorization answer this block owns.
+    struct Tenants {
+        _dir: tempfile::TempDir,
+        split: SplitKnowledgePort,
+    }
+
+    async fn tenants(name: &str, register_mind: bool) -> Tenants {
+        let dir = tempfile::TempDir::new().expect("a temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(dir.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("the authority root: {reject:?}"),
+            },
+        );
+        let db = match authorities.for_tenant(name).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("the tenant: {reject:?}"),
+        };
+        if register_mind {
+            let mut lease = db.connection.acquire().await.expect("a connection");
+            let mut tx = lease.transaction().await.expect("begin");
+            if let SpokeResult::Reject(reject) = mindcore_sqlite::minds::create(
+                &mut tx,
+                &mindcore_sqlite::minds::CreateMind {
+                    mind_id: Some(mindcore_base::ids::MindId::new(MIND)),
+                    display_name: None,
+                    owner: mindcore_base::boundary::CallerId::new(WRITER),
+                },
+            )
+            .await
+            {
+                panic!("the Mind: {reject:?}");
+            }
+            tx.commit().await.expect("commit the Mind");
+        }
+        if let SpokeResult::Reject(reject) = activation::activate(&db.connection).await {
+            panic!("the activation: {reject:?}");
+        }
+        let legacy: Arc<dyn ScopedKnowledgeBoundary> = Arc::new(
+            mindcore_sqlite::RoutedKnowledgeStore::new(Arc::clone(&authorities)),
+        );
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        Tenants {
+            _dir: dir,
+            split: SplitKnowledgePort::new(authorities, legacy, repos),
+        }
+    }
+
+    fn bound(name: &str) -> Scope {
+        let mut scope: Scope = serde_json::from_value(serde_json::json!({ "scope_id": MIND }))
+            .expect("scope JSON matches the schema");
+        mindcore_sqlite::bind_caller(&mut scope, WRITER, name, SESSION);
+        scope
+    }
+
+    fn document(request_id: &str) -> KnowledgeEntry {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "entry_id": ENTRY,
+            "entry_type": DOCUMENT_TYPE,
+            "canonical_name": "policy",
+            "status": "confirmed",
+            "body": {},
+            "extensions": { "mindcore": { "request_id": request_id } },
+        }))
+        .expect("entry JSON matches the schema")
+    }
+
+    /// The storage text this block answers a connection it could not take, and the activation read
+    /// does not: asserting it proves the refusal came from the registration block itself.
+    const STORAGE: &str = "knowledge storage is unavailable";
+
+    /// Activation has already answered, so only this block's own acquisition can refuse: a
+    /// connection it cannot take is a storage refusal, never the authorization an absent
+    /// registration is.
+    #[tokio::test]
+    async fn a_document_put_that_cannot_acquire_the_connection_is_a_storage_refusal() {
+        let tenant = "acme_put_refusal";
+        let fixture = tenants(tenant, true).await;
+        super::connection_fault::arm(tenant);
+        let reject = expect_reject(
+            fixture
+                .split
+                .put_scoped_knowledge_entry(&bound(tenant), document("req-put"), None)
+                .await,
+            "a put whose connection is closed",
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "a connection is storage, not authority: {reject:?}"
+        );
+        assert_eq!(reject.message, STORAGE);
+    }
+
+    /// The batch path takes the same decision point and owns its own acquisition: it answers the same
+    /// storage refusal, not an authorization one.
+    #[tokio::test]
+    async fn a_document_batch_that_cannot_acquire_the_connection_is_a_storage_refusal() {
+        let tenant = "acme_batch_refusal";
+        let fixture = tenants(tenant, true).await;
+        super::connection_fault::arm(tenant);
+        let entry = document("req-batch");
+        let targets = [DocumentTarget {
+            entry: &entry,
+            collection: None,
+            expected_base: None,
+            bytes: Some(b"---\ncanonical_path: docs/spec.policy\nsummary: Batch\n---\n\n# Batch\n"),
+        }];
+        let reject = expect_reject(
+            fixture
+                .split
+                .publish_documents(&bound(tenant), "req-batch", "digest", &targets, None)
+                .await,
+            "a batch whose connection is closed",
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "a connection is storage, not authority: {reject:?}"
+        );
+        assert_eq!(reject.message, STORAGE);
+    }
+
+    /// The distinction the refusal must preserve: a Mind this tenant never registered is the one
+    /// authorization answer here.
+    #[tokio::test]
+    async fn an_absent_registration_is_not_authorized() {
+        let tenant = "acme_unregistered";
+        let fixture = tenants(tenant, false).await;
+        let reject = expect_reject(
+            fixture
+                .split
+                .put_scoped_knowledge_entry(&bound(tenant), document("req-absent"), None)
+                .await,
+            "a put for a Mind this tenant never registered",
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::NotAuthorized,
+            "an absent registration is the authorization answer: {reject:?}"
         );
     }
 }

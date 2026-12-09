@@ -4,7 +4,7 @@
 //! and names the steps; this module drives them. Every store read and every compile happens
 //! before the step that needs it is applied, and each step is one
 //! [`projection::replace_document`] transaction, so no file-store call is ever issued while the
-//! tenant's single pool connection is held (§5.4, compass D19).
+//! tenant's one owned connection is held (§5.4, compass D19).
 //!
 //! A cursor naming another compiler version is rebuilt at its own cursor before any step runs
 //! (§3.2, compass D13): the rebuild is the walk's precondition, not its first step, so no step is
@@ -88,12 +88,12 @@ async fn catch_up_bare(
 /// lost fences: a competitor that writes inside every pass's decision window makes every pass
 /// reclassify, and the fourth exhausted pass ends the invocation. That answer is the §2.1 provider
 /// failure with its marker, because a persistent competing writer is what the tenant's
-/// single-connection pool (`tenants.rs`) admits only from a second process.
+/// single-connection authority (`tenants.rs`) admits only from a second process.
 const PASSES: u8 = 4;
 
 /// Ensure one document is projected to its head.
 ///
-/// `pool` is the tenant's authority pool and `store` the tenant's document store, both resolved by
+/// `connection` is the tenant's authority connection and `store` the tenant's document store, both resolved by
 /// the caller from one tenant selection. The answer is the walk's outcome; a `Desync` is not a
 /// storage failure — it is the corruption §2.2 refuses, and the caller decides what serving means
 /// for a document whose projection disagrees with its head.
@@ -407,7 +407,7 @@ async fn rebuild(
 /// Count one lost fence (§2.1) and answer whether the invocation may re-plan.
 ///
 /// One retry, shared by a lost step, a lost reindex and a lost rebuild: a second loss on one
-/// invocation is a competing writer from a second process, which the tenant's single-connection pool
+/// invocation is a competing writer from a second process, which the tenant's single connection
 /// (only then two connections) admits, and spinning would not outlast it.
 fn retry(losses: &mut u8) -> bool {
     *losses += 1;
@@ -763,7 +763,7 @@ fn tokens(text: &str) -> String {
 /// nothing at all.
 #[cfg(test)]
 pub(crate) mod step_seam {
-    use sqlx::SqlitePool;
+    use mindcore_sqlite::ConnectionHandle;
     use tokio::sync::mpsc;
 
     pub(crate) type Pair = (
@@ -771,26 +771,30 @@ pub(crate) mod step_seam {
         mpsc::UnboundedReceiver<&'static str>,
     );
 
-    /// One slot per pool: parallel tests drive different tenants, so a keyed slot cannot consume
-    /// another's step.
+    /// One slot per handle binding: parallel tests drive different handles, so a keyed slot cannot
+    /// consume another's step. The handle type offers no identity of its own, and the test and the
+    /// driver it spawns borrow the same binding, so that reference is the key.
     static SLOTS: std::sync::Mutex<std::collections::BTreeMap<usize, Pair>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
 
     fn key(connection: &ConnectionHandle) -> usize {
-        std::ptr::from_ref(pool) as usize
+        std::ptr::from_ref(connection) as usize
     }
 
-    /// Install the test's channels: the pool's next pass suspends after its cursor read.
+    /// Install the test's channels: the handle's next pass suspends after its cursor read.
     pub(crate) fn install(connection: &ConnectionHandle, pair: Pair) {
         SLOTS
             .lock()
             .expect("step seam lock")
-            .insert(key(pool), pair);
+            .insert(key(connection), pair);
     }
 
     /// Suspend the walk until the test answers, if a test installed a seam.
     pub(crate) async fn interleave(connection: &ConnectionHandle) {
-        let installed = SLOTS.lock().expect("step seam lock").remove(&key(pool));
+        let installed = SLOTS
+            .lock()
+            .expect("step seam lock")
+            .remove(&key(connection));
         let (to_test, mut from_test) = match installed {
             Some(pair) => pair,
             None => return,
@@ -808,6 +812,7 @@ mod tests {
     use mindcore_knowledge::store::GitDocumentStore;
     use mindcore_spi::knowledge::StageRequest;
     use mindcore_sqlite::MindStore;
+    use sqlx::Connection as _;
 
     use tempfile::TempDir;
 
@@ -835,15 +840,19 @@ mod tests {
         std::sync::Arc::new(GitDocumentStore::init(path).expect("a bare repository"))
     }
 
-    /// The pool behind an `Arc`, so a test and the driver it spawns key the same pool: a
-    /// moved `SqlitePool` lives inside its future, and a pointer key would not survive the move.
-    async fn pool_on(path: &std::path::Path) -> std::sync::Arc<SqlitePool> {
-        std::sync::Arc::new(
-            MindStore::open(path)
-                .await
-                .expect("a migrated store")
-                .pool(),
-        )
+    /// The test's own handle on the store, so a test and the driver it spawns borrow one binding
+    /// and the seam keyed by that reference reaches this test's pass and no other's.
+    async fn connection_on(path: &std::path::Path) -> ConnectionHandle {
+        MindStore::open(path)
+            .await
+            .expect("a migrated store")
+            .connection()
+    }
+
+    /// One acquisition for a fixture statement: the durable state a walk leaves is written
+    /// directly, and no fixture statement may hold the connection across a walk.
+    async fn lease(connection: &ConnectionHandle) -> mindcore_sqlite::ConnectionLease {
+        connection.acquire().await.expect("a connection")
     }
 
     /// Publish every version from `first` through `last`, each one marker further along.
@@ -919,28 +928,33 @@ mod tests {
         assert_eq!(carried.len(), 1, "a read chain is carried unchanged");
     }
 
-    /// The pool holds one connection per tenant (§3.1): while a step's transaction is open no
+    /// The handle holds one connection per tenant (§3.1): while a step's transaction is open no
     /// other read can take one, which is why the walk issues every store read before the step
     /// that needs it. The guard is asserted, never awaited to a hang.
     #[tokio::test]
-    async fn a_step_open_on_the_tenant_pool_leaves_no_connection_for_a_read() {
+    async fn a_step_open_on_the_tenant_connection_leaves_none_for_a_read() {
         let temp = TempDir::with_prefix("catchup-guard").expect("a temporary root");
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
 
-        let tx = pool
+        let mut step = connection.acquire().await.expect("a step's lease");
+        let tx = step
             .begin_with("BEGIN IMMEDIATE")
             .await
             .expect("a step's transaction");
         assert!(
-            pool.try_acquire().is_none(),
+            connection
+                .acquire_with_timeout(std::time::Duration::from_millis(25))
+                .await
+                .is_err(),
             "the guard: a read issued while a step is open finds no connection"
         );
         tx.rollback().await.expect("the step ends");
+        drop(step);
 
         // The connection returns with the step; acquiring it is the same read the walk issues
         // after a step, and it answers rather than hangs.
         assert!(
-            pool.acquire().await.is_ok(),
+            connection.acquire().await.is_ok(),
             "the connection returns when the step ends"
         );
     }
@@ -956,7 +970,7 @@ mod tests {
         publish(&store, &document, 1, 1).await;
         let outcome = expect_ok(
             catch_up_bare(
-                pool_on(&temp.path().join("lag.sqlite3")).await.as_ref(),
+                &connection_on(&temp.path().join("lag.sqlite3")).await,
                 store.as_ref(),
                 &document,
             )
@@ -971,9 +985,9 @@ mod tests {
         );
 
         publish(&store, &document, 2, 3).await;
-        let lag_pool = pool_on(&temp.path().join("lag.sqlite3")).await;
+        let lagged = connection_on(&temp.path().join("lag.sqlite3")).await;
         let outcome = expect_ok(
-            catch_up_bare(&lag_pool, store.as_ref(), &document).await,
+            catch_up_bare(&lagged, store.as_ref(), &document).await,
             "catch-up",
         );
         assert_eq!(
@@ -984,13 +998,13 @@ mod tests {
             "the walk is bounded by the lag: one step per version it moved"
         );
         let incremental = expect_ok(
-            read_document(&lag_pool, &document).await,
+            read_document(&lagged, &document).await,
             "the lag projection",
         )
         .expect("the document is projected");
 
         // A replay from root, into a database the walk has never touched, over the same commits.
-        let fresh = pool_on(&temp.path().join("replay.sqlite3")).await;
+        let fresh = connection_on(&temp.path().join("replay.sqlite3")).await;
         let outcome = expect_ok(
             catch_up_bare(&fresh, store.as_ref(), &document).await,
             "replay",
@@ -1020,11 +1034,11 @@ mod tests {
     async fn a_reindex_rewrites_only_the_index_rows() {
         let temp = TempDir::with_prefix("catchup-reindex").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
         expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "project v1",
         );
 
@@ -1035,19 +1049,19 @@ mod tests {
         )
         .bind(COLLECTION)
         .bind(ENTRY)
-        .execute(pool.as_ref())
+        .execute(&mut *lease(&connection).await)
         .await
         .expect("the cursor unreadied");
         sqlx::query("DELETE FROM document_index WHERE collection = ?1 AND entry_id = ?2")
             .bind(COLLECTION)
             .bind(ENTRY)
-            .execute(pool.as_ref())
+            .execute(&mut *lease(&connection).await)
             .await
             .expect("the document index dropped");
         sqlx::query("DELETE FROM section_index WHERE collection = ?1 AND entry_id = ?2")
             .bind(COLLECTION)
             .bind(ENTRY)
-            .execute(pool.as_ref())
+            .execute(&mut *lease(&connection).await)
             .await
             .expect("the section index dropped");
         // Every content table, every event: a same-bytes rewrite is a write, and only a
@@ -1066,18 +1080,20 @@ mod tests {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE TRIGGER {name} {event} BEGIN SELECT RAISE(ABORT, 'a reindex wrote `sections`'); END;"
             )))
-            .execute(pool.as_ref())
+            .execute(&mut *lease(&connection).await)
             .await
             .expect("the content-row guard armed");
         }
-        let before = expect_ok(read_document(&pool, &document).await, "before").expect("projected");
+        let before =
+            expect_ok(read_document(&connection, &document).await, "before").expect("projected");
 
         let outcome = expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "reindex",
         );
         assert_eq!(outcome, CatchUpOutcome::Reindexed);
-        let after = expect_ok(read_document(&pool, &document).await, "after").expect("projected");
+        let after =
+            expect_ok(read_document(&connection, &document).await, "after").expect("projected");
 
         // The reindex committed under the armed triggers, so no `sections` statement ran.
         assert_eq!(
@@ -1116,7 +1132,7 @@ mod tests {
     #[tokio::test]
     async fn a_history_that_moved_under_a_read_is_never_applied() {
         let temp = TempDir::with_prefix("catchup-pairing").expect("a temporary root");
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
 
         // The cursor sits at v1, so the plan is the single step v2 -> a2. The schema stores a
@@ -1133,7 +1149,7 @@ mod tests {
             .expect("the canonical compiler never refuses bytes");
         expect_ok(
             projection::replace_document(
-                &pool,
+                &connection,
                 None,
                 &rows(&document, &v1, &bytes_v1, &compiled_v1),
             )
@@ -1149,14 +1165,20 @@ mod tests {
             resolved: BTreeMap::from([(2, id("b2"))]),
         };
 
-        let rejected = expect_rejected(catch_up_bare(&pool, &scripted, &document).await, "moved");
+        let rejected = expect_rejected(
+            catch_up_bare(&connection, &scripted, &document).await,
+            "moved",
+        );
         assert_eq!(rejected.code, SpokeRejectCode::InternalError,);
         assert!(
             rejected.message.starts_with("provider failed:"),
             "the wire answer carries the KnowledgeError vocabulary, colon included",
         );
-        let stored = expect_ok(read_document(&pool, &document).await, "after the refusal")
-            .expect("v1 is still projected");
+        let stored = expect_ok(
+            read_document(&connection, &document).await,
+            "after the refusal",
+        )
+        .expect("v1 is still projected");
         assert_eq!(
             stored.document.version, 1,
             "the stale step was never applied"
@@ -1168,7 +1190,10 @@ mod tests {
 
         // The agreeing history applies: the pairing check must not over-refuse.
         scripted.resolved.insert(2, commits[1].clone());
-        let outcome = expect_ok(catch_up_bare(&pool, &scripted, &document).await, "agreeing");
+        let outcome = expect_ok(
+            catch_up_bare(&connection, &scripted, &document).await,
+            "agreeing",
+        );
         assert_eq!(
             outcome,
             CatchUpOutcome::Applied {
@@ -1186,8 +1211,8 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 1).await;
         let shared = temp.path().join("authority.sqlite3");
-        let winner = pool_on(&shared).await;
-        let loser = pool_on(&shared).await;
+        let winner = connection_on(&shared).await;
+        let loser = connection_on(&shared).await;
         expect_ok(
             catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
@@ -1227,8 +1252,8 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 1).await;
         let shared = temp.path().join("authority.sqlite3");
-        let winner = pool_on(&shared).await;
-        let loser = pool_on(&shared).await;
+        let winner = connection_on(&shared).await;
+        let loser = connection_on(&shared).await;
         expect_ok(
             catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
@@ -1289,7 +1314,7 @@ mod tests {
     /// would: its own chain read, its own compile, one transaction.
     async fn apply_version(
         store: &GitDocumentStore,
-        pool: &SqlitePool,
+        connection: &ConnectionHandle,
         document: &DocumentRef,
         version: u64,
         predecessor: Option<&CursorFence>,
@@ -1308,7 +1333,7 @@ mod tests {
         let step = Step { version, commit };
         expect_ok(
             projection::replace_document(
-                pool,
+                connection,
                 predecessor,
                 &rows(document, &step, &body, &compiled),
             )
@@ -1448,11 +1473,11 @@ mod tests {
     async fn a_desync_writes_nothing() {
         let temp = TempDir::with_prefix("catchup-desync").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
         publish(&store, &document, 1, 2).await;
         expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "project v2",
         );
 
@@ -1465,16 +1490,18 @@ mod tests {
         .bind(&foreign)
         .bind(COLLECTION)
         .bind(ENTRY)
-        .execute(pool.as_ref())
+        .execute(&mut *lease(&connection).await)
         .await
         .expect("the cursor rewritten");
-        let before = expect_ok(read_document(&pool, &document).await, "before").expect("projected");
+        let before =
+            expect_ok(read_document(&connection, &document).await, "before").expect("projected");
 
         let outcome = expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "refused",
         );
-        let after = expect_ok(read_document(&pool, &document).await, "after").expect("projected");
+        let after =
+            expect_ok(read_document(&connection, &document).await, "after").expect("projected");
         assert_eq!(
             outcome,
             CatchUpOutcome::Desync {
@@ -1494,7 +1521,7 @@ mod tests {
     #[tokio::test]
     async fn a_partial_walk_that_refuses_still_records_its_advance() {
         let temp = TempDir::with_prefix("catchup-partial").expect("a temporary root");
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
 
         let id = |name: &str| format!("{name}{}", "0".repeat(40 - name.len()));
@@ -1509,7 +1536,7 @@ mod tests {
             .expect("the canonical compiler never refuses bytes");
         expect_ok(
             projection::replace_document(
-                &pool,
+                &connection,
                 None,
                 &rows(&document, &v1, &bytes_v1, &compiled_v1),
             )
@@ -1519,8 +1546,11 @@ mod tests {
         // v1's own seed owes a refresh nobody ran; clear it so the assertion below can only see the
         // row this walk records.
         expect_ok(
-            projection::clear_refreshes(&pool, &[(COLLECTION.to_owned(), ENTRY.to_owned(), 1)])
-                .await,
+            projection::clear_refreshes(
+                &connection,
+                &[(COLLECTION.to_owned(), ENTRY.to_owned(), 1)],
+            )
+            .await,
             "clear the seed's obligation",
         );
 
@@ -1536,16 +1566,16 @@ mod tests {
             resolved: BTreeMap::from([(2, commits[1].clone()), (3, commits[2].clone())]),
         };
         expect_rejected(
-            catch_up_bare(&pool, &scripted, &document).await,
+            catch_up_bare(&connection, &scripted, &document).await,
             "the refused second step",
         );
 
-        let cursor =
-            expect_ok(read_cursor(&pool, &document).await, "the cursor").expect("v2 committed");
+        let cursor = expect_ok(read_cursor(&connection, &document).await, "the cursor")
+            .expect("v2 committed");
         assert_eq!(cursor.version, 2, "the first step's advance stands");
         assert_eq!(
             expect_ok(
-                projection::read_pending_refreshes(&pool).await,
+                projection::read_pending_refreshes(&connection).await,
                 "the pending rows"
             ),
             vec![(COLLECTION.to_owned(), ENTRY.to_owned(), 2)],
@@ -1565,7 +1595,7 @@ mod tests {
     async fn a_failing_obligation_write_rolls_the_advance_back() {
         let temp = TempDir::with_prefix("catchup-obligation").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
         publish(&store, &document, 1, 2).await;
 
@@ -1574,42 +1604,46 @@ mod tests {
             "CREATE TRIGGER refuse_pending BEFORE INSERT ON projection_refresh_pending \
              BEGIN SELECT RAISE(ABORT, 'the obligation write is refused'); END",
         )
-        .execute(pool.as_ref())
+        .execute(&mut *lease(&connection).await)
         .await
         .expect("the failing obligation write");
 
         expect_rejected(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "the walk",
         );
 
         assert!(
-            expect_ok(read_cursor(&pool, &document).await, "the cursor read").is_none(),
+            expect_ok(read_cursor(&connection, &document).await, "the cursor read").is_none(),
             "the cursor did not commit without its obligation"
         );
         assert!(
-            expect_ok(read_document(&pool, &document).await, "the projection read").is_none(),
+            expect_ok(
+                read_document(&connection, &document).await,
+                "the projection read"
+            )
+            .is_none(),
             "no projection row was written either"
         );
 
         // With the trigger gone the same walk commits both together.
         sqlx::query("DROP TRIGGER refuse_pending")
-            .execute(pool.as_ref())
+            .execute(&mut *lease(&connection).await)
             .await
             .expect("the obligation writes again");
         expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "the walk",
         );
         assert_eq!(
-            expect_ok(read_cursor(&pool, &document).await, "the cursor read")
+            expect_ok(read_cursor(&connection, &document).await, "the cursor read")
                 .map(|cursor| cursor.version),
             Some(2),
             "the cursor advanced once the obligation could be recorded"
         );
         assert!(
             expect_ok(
-                projection::read_pending_refreshes(&pool).await,
+                projection::read_pending_refreshes(&connection).await,
                 "the pending rows",
             )
             .contains(&(COLLECTION.to_owned(), ENTRY.to_owned(), 2)),
@@ -1622,7 +1656,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     async fn apply_at_compiler(
         store: &GitDocumentStore,
-        pool: &SqlitePool,
+        connection: &ConnectionHandle,
         document: &DocumentRef,
         version: u64,
         compiler: &str,
@@ -1637,13 +1671,13 @@ mod tests {
         let mut applied = rows(document, &step, &body, &compiled);
         applied.document.compiler = compiler.to_owned();
         expect_ok(
-            projection::replace_document(pool, predecessor, &applied).await,
+            projection::replace_document(connection, predecessor, &applied).await,
             "the competing apply",
         );
         applied
     }
 
-    /// Arm the pool's next pass and answer the sender whose drop releases it: the walk is parked at
+    /// Arm the connection's next pass and answer the sender whose drop releases it: the walk is parked at
     /// the seam the moment it has delivered its signal, so the test's write lands before the walk
     /// reads again, and dropping the sender is what lets it go on.
     /// The next seam signal, or a failure: a walk that finishes without parking must fail the test
@@ -1657,11 +1691,11 @@ mod tests {
     }
 
     fn arm(
-        pool: &SqlitePool,
+        connection: &ConnectionHandle,
         signal: &tokio::sync::mpsc::UnboundedSender<&'static str>,
     ) -> tokio::sync::mpsc::UnboundedSender<&'static str> {
         let (release, resume_rx) = tokio::sync::mpsc::unbounded_channel();
-        step_seam::install(pool, (signal.clone(), resume_rx));
+        step_seam::install(connection, (signal.clone(), resume_rx));
         release
     }
 
@@ -1676,8 +1710,8 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 1).await;
         let shared = temp.path().join("authority.sqlite3");
-        let winner = pool_on(&shared).await;
-        let loser = pool_on(&shared).await;
+        let winner = connection_on(&shared).await;
+        let loser = connection_on(&shared).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -1750,8 +1784,8 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 2).await;
         let shared = temp.path().join("authority.sqlite3");
-        let winner = pool_on(&shared).await;
-        let loser = pool_on(&shared).await;
+        let winner = connection_on(&shared).await;
+        let loser = connection_on(&shared).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -1806,8 +1840,8 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 3).await;
         let shared = temp.path().join("authority.sqlite3");
-        let winner = pool_on(&shared).await;
-        let loser = pool_on(&shared).await;
+        let winner = connection_on(&shared).await;
+        let loser = connection_on(&shared).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -1870,8 +1904,8 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 1).await;
         let shared = temp.path().join("authority.sqlite3");
-        let winner = pool_on(&shared).await;
-        let loser = pool_on(&shared).await;
+        let winner = connection_on(&shared).await;
+        let loser = connection_on(&shared).await;
         expect_ok(
             catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
@@ -1889,7 +1923,7 @@ mod tests {
             )
             .bind(COLLECTION)
             .bind(ENTRY)
-            .execute(winner.as_ref())
+            .execute(&mut *lease(&winner).await)
             .await
             .expect("the index readiness moved");
             drop(release);
@@ -1923,8 +1957,8 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 1).await;
         let shared = temp.path().join("authority.sqlite3");
-        let winner = pool_on(&shared).await;
-        let loser = pool_on(&shared).await;
+        let winner = connection_on(&shared).await;
+        let loser = connection_on(&shared).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -2000,8 +2034,8 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 3).await;
         let shared = temp.path().join("authority.sqlite3");
-        let winner = pool_on(&shared).await;
-        let loser = pool_on(&shared).await;
+        let winner = connection_on(&shared).await;
+        let loser = connection_on(&shared).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -2048,8 +2082,8 @@ mod tests {
         let document = document();
         publish(&store, &document, 1, 1).await;
         let shared = temp.path().join("authority.sqlite3");
-        let winner = pool_on(&shared).await;
-        let loser = pool_on(&shared).await;
+        let winner = connection_on(&shared).await;
+        let loser = connection_on(&shared).await;
         // v1 is projected at the active compiler and the head is two versions on, so the loser's
         // first pass is a plain walk — the pass that will lose its fence.
         expect_ok(
@@ -2105,17 +2139,20 @@ mod tests {
     async fn a_document_with_no_head_writes_nothing() {
         let temp = TempDir::with_prefix("catchup-absent").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         publish(&store, &document(), 1, 1).await; // a head for a different entry only
 
         let other = DocumentRef {
             collection: COLLECTION.to_owned(),
             entry_id: "spec.b".to_owned(),
         };
-        let outcome = expect_ok(catch_up_bare(&pool, store.as_ref(), &other).await, "absent");
+        let outcome = expect_ok(
+            catch_up_bare(&connection, store.as_ref(), &other).await,
+            "absent",
+        );
         assert_eq!(outcome, CatchUpOutcome::Current);
         assert!(
-            expect_ok(read_cursor(&pool, &other).await, "the cursor").is_none(),
+            expect_ok(read_cursor(&connection, &other).await, "the cursor").is_none(),
             "an absent document is never projected"
         );
     }
@@ -2130,14 +2167,15 @@ mod tests {
     async fn a_current_document_is_not_written_again() {
         let temp = TempDir::with_prefix("catchup-current").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
         expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "project",
         );
-        let before = expect_ok(read_document(&pool, &document).await, "before").expect("projected");
+        let before =
+            expect_ok(read_document(&connection, &document).await, "before").expect("projected");
 
         const GUARDED: &[&str] = &[
             "documents",
@@ -2147,17 +2185,17 @@ mod tests {
             "vectors",
             "projection_cursors",
         ];
-        guard(&pool, GUARDED).await;
+        guard(&connection, GUARDED).await;
         let outcome = expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "again",
         );
-        unguard(&pool, GUARDED).await;
+        unguard(&connection, GUARDED).await;
 
         assert_eq!(outcome, CatchUpOutcome::Current);
         assert_eq!(
             Some(before),
-            expect_ok(read_document(&pool, &document).await, "after"),
+            expect_ok(read_document(&connection, &document).await, "after"),
             "no compile, no write"
         );
     }
@@ -2171,16 +2209,16 @@ mod tests {
     async fn a_head_with_no_cursor_is_adopted_from_its_root_by_the_next_enumeration() {
         let temp = TempDir::with_prefix("catchup-adopt").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
         publish(&store, &document, 1, 2).await;
         assert!(
-            expect_ok(read_cursor(&pool, &document).await, "the cursor").is_none(),
+            expect_ok(read_cursor(&connection, &document).await, "the cursor").is_none(),
             "the fixture publishes with no projection row"
         );
 
         let outcome = expect_ok(
-            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            catch_up_collection(&connection, store.as_ref(), COLLECTION).await,
             "the enumeration",
         );
         assert_eq!(outcome.enumerated, 1, "one head, one ref read");
@@ -2194,7 +2232,7 @@ mod tests {
             )],
             "a cursorless head is replayed from its root, not from its head"
         );
-        let cursor = expect_ok(read_cursor(&pool, &document).await, "the cursor")
+        let cursor = expect_ok(read_cursor(&connection, &document).await, "the cursor")
             .expect("the adoption wrote a cursor");
         assert_eq!(cursor.version, 2, "the cursor names the head it adopted");
         assert!(cursor.index_ready, "the adoption wrote the index rows too");
@@ -2207,12 +2245,12 @@ mod tests {
     async fn a_document_published_after_an_enumeration_is_found_by_the_next_one() {
         let temp = TempDir::with_prefix("catchup-window").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let first = document();
         publish(&store, &first, 1, 1).await;
 
         let before = expect_ok(
-            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            catch_up_collection(&connection, store.as_ref(), COLLECTION).await,
             "the enumeration that precedes the publication",
         );
         assert_eq!(before.enumerated, 1);
@@ -2225,12 +2263,16 @@ mod tests {
         };
         publish(&store, &second, 1, 1).await;
         assert!(
-            expect_ok(read_cursor(&pool, &second).await, "the unenumerated cursor").is_none(),
+            expect_ok(
+                read_cursor(&connection, &second).await,
+                "the unenumerated cursor"
+            )
+            .is_none(),
             "the missed enumeration projected nothing, and nothing failed either"
         );
 
         let after = expect_ok(
-            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            catch_up_collection(&connection, store.as_ref(), COLLECTION).await,
             "the next enumeration",
         );
         assert_eq!(after.enumerated, 2, "both heads are in the inventory");
@@ -2248,8 +2290,11 @@ mod tests {
             "the late document is adopted, the projected one is not rewritten"
         );
         assert!(
-            expect_ok(read_cursor(&pool, &second).await, "the adopted cursor")
-                .is_some_and(|cursor| cursor.version == 1),
+            expect_ok(
+                read_cursor(&connection, &second).await,
+                "the adopted cursor"
+            )
+            .is_some_and(|cursor| cursor.version == 1),
             "the document found by the next enumeration is projected"
         );
     }
@@ -2261,7 +2306,7 @@ mod tests {
     async fn the_enumerated_count_is_the_head_inventory_not_the_walk() {
         let temp = TempDir::with_prefix("catchup-count").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let current = document();
         let lagging = DocumentRef {
             collection: COLLECTION.to_owned(),
@@ -2276,17 +2321,17 @@ mod tests {
         }
         // One head projected to its head, one behind its head, one with no cursor at all.
         expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &current).await,
+            catch_up_bare(&connection, store.as_ref(), &current).await,
             "current",
         );
         expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &lagging).await,
+            catch_up_bare(&connection, store.as_ref(), &lagging).await,
             "lag one",
         );
         publish(&store, &lagging, 2, 2).await;
 
         let outcome = expect_ok(
-            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            catch_up_collection(&connection, store.as_ref(), COLLECTION).await,
             "the enumeration",
         );
         assert_eq!(
@@ -2318,10 +2363,10 @@ mod tests {
     async fn an_empty_collection_enumerates_nothing_and_writes_nothing() {
         let temp = TempDir::with_prefix("catchup-empty").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
 
         let outcome = expect_ok(
-            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            catch_up_collection(&connection, store.as_ref(), COLLECTION).await,
             "an empty collection",
         );
         assert_eq!(
@@ -2346,7 +2391,7 @@ mod tests {
         let temp = TempDir::with_prefix("catchup-listing").expect("a temporary root");
         let root = temp.path().join("knowledge.git");
         let store = store_on(&root).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         publish(&store, &document(), 1, 1).await;
 
         // The ref name `heads` reads, naming one object id the repository does not hold.
@@ -2360,7 +2405,7 @@ mod tests {
         std::fs::write(&head, format!("{}\n", "d".repeat(40))).expect("the dangling ref written");
 
         let rejected = expect_rejected(
-            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            catch_up_collection(&connection, store.as_ref(), COLLECTION).await,
             "a dangling head ref",
         );
         assert_eq!(
@@ -2384,7 +2429,7 @@ mod tests {
     async fn one_desync_leaves_the_other_documents_processed() {
         let temp = TempDir::with_prefix("catchup-desync-collection").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let good = document();
         let broken = DocumentRef {
             collection: COLLECTION.to_owned(),
@@ -2393,7 +2438,7 @@ mod tests {
         publish(&store, &good, 1, 1).await;
         publish(&store, &broken, 1, 2).await;
         expect_ok(
-            catch_up_bare(&pool, &*store, &broken).await,
+            catch_up_bare(&connection, &*store, &broken).await,
             "project the future desync",
         );
 
@@ -2406,12 +2451,12 @@ mod tests {
         .bind(&foreign)
         .bind(COLLECTION)
         .bind("spec.b")
-        .execute(pool.as_ref())
+        .execute(&mut *lease(&connection).await)
         .await
         .expect("the cursor rewritten");
 
         let outcome = expect_ok(
-            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            catch_up_collection(&connection, store.as_ref(), COLLECTION).await,
             "one refused document does not abort the invocation",
         );
         assert_eq!(outcome.enumerated, 2, "both heads are still enumerated");
@@ -2429,10 +2474,13 @@ mod tests {
                     CatchUpOutcome::Desync {
                         cursor_commit: foreign.clone(),
                         head_commit: Some(
-                            expect_ok(read_document(&pool, &broken).await, "the refused rows")
-                                .expect("a projection")
-                                .document
-                                .commit,
+                            expect_ok(
+                                read_document(&connection, &broken).await,
+                                "the refused rows"
+                            )
+                            .expect("a projection")
+                            .document
+                            .commit,
                         ),
                     },
                 ),
@@ -2440,26 +2488,29 @@ mod tests {
             "the healthy head is projected and the refused one is reported, not thrown"
         );
         assert_eq!(
-            expect_ok(read_cursor(&pool, &broken).await, "the refused cursor")
-                .expect("a cursor")
-                .commit,
+            expect_ok(
+                read_cursor(&connection, &broken).await,
+                "the refused cursor"
+            )
+            .expect("a cursor")
+            .commit,
             foreign,
             "the refusal rewrote nothing"
         );
     }
 
     async fn read_document(
-        pool: &SqlitePool,
+        connection: &ConnectionHandle,
         document: &DocumentRef,
     ) -> SpokeResult<Option<projection::StoredProjection>> {
-        projection::read_document(pool, &document.collection, &document.entry_id).await
+        projection::read_document(connection, &document.collection, &document.entry_id).await
     }
 
     async fn read_cursor(
-        pool: &SqlitePool,
+        connection: &ConnectionHandle,
         document: &DocumentRef,
     ) -> SpokeResult<Option<projection::Cursor>> {
-        projection::read_cursor(pool, &document.collection, &document.entry_id).await
+        projection::read_cursor(connection, &document.collection, &document.entry_id).await
     }
 
     /// The compiler version a previous release wrote, so a fixture can build the state §3.2
@@ -2491,7 +2542,7 @@ mod tests {
     /// document survives from the foreign build, so the fixture must carry rows a rebuild has to
     /// remove — section ids and an index token the active compiler would never emit.
     async fn seed_older_compiler(
-        pool: &SqlitePool,
+        connection: &ConnectionHandle,
         store: &GitDocumentStore,
         document: &DocumentRef,
         version: u64,
@@ -2537,7 +2588,7 @@ mod tests {
             byte_size: 0,
         });
         expect_ok(
-            projection::replace_document(pool, None, &rows).await,
+            projection::replace_document(connection, None, &rows).await,
             "the previous release's projection",
         );
         // A row the active compiler could never produce, so the rebuild's replacement — not a
@@ -2550,7 +2601,7 @@ mod tests {
         .bind(&document.collection)
         .bind(&document.entry_id)
         .bind(FOREIGN_DIGEST)
-        .execute(pool)
+        .execute(&mut *lease(connection).await)
         .await
         .expect("the planted row written");
         sqlx::query(
@@ -2560,7 +2611,7 @@ mod tests {
         .bind(&document.collection)
         .bind(&document.entry_id)
         .bind(format!(r#"{{"{OLD_TOKEN}":[9]}}"#))
-        .execute(pool)
+        .execute(&mut *lease(connection).await)
         .await
         .expect("the planted index row written");
         // The embedding the previous compiler's provider wrote: one f32, under its own identity.
@@ -2572,15 +2623,18 @@ mod tests {
         .bind(&document.collection)
         .bind(&document.entry_id)
         .bind(0f32.to_le_bytes().to_vec())
-        .execute(pool)
+        .execute(&mut *lease(connection).await)
         .await
         .expect("the planted vector row written");
-        stamp(pool, OLD_COMPILER).await;
+        stamp(connection, OLD_COMPILER).await;
     }
 
     /// Every section id, index token and span digest the previous compiler left behind, so a test
     /// can assert that none of them survived the rebuild.
-    async fn foreign_rows_left(pool: &SqlitePool, document: &DocumentRef) -> Vec<String> {
+    async fn foreign_rows_left(
+        connection: &ConnectionHandle,
+        document: &DocumentRef,
+    ) -> Vec<String> {
         let mut left = Vec::new();
         for (select, what) in [
             (
@@ -2627,7 +2681,7 @@ mod tests {
             let values: Vec<String> = sqlx::query_scalar(select)
                 .bind(&document.collection)
                 .bind(&document.entry_id)
-                .fetch_all(pool)
+                .fetch_all(&mut *lease(connection).await)
                 .await
                 .expect("the derived rows read");
             for value in values {
@@ -2647,21 +2701,21 @@ mod tests {
     }
 
     /// Write `projection_meta` the way a previous release left it.
-    async fn stamp(pool: &SqlitePool, compiler: &str) {
+    async fn stamp(connection: &ConnectionHandle, compiler: &str) {
         sqlx::query(
             "INSERT INTO projection_meta (key, value, updated_at) \
              VALUES ('compiler', ?1, 'now') \
              ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = 'now'",
         )
         .bind(compiler)
-        .execute(pool)
+        .execute(&mut *lease(connection).await)
         .await
         .expect("the stamp written");
     }
 
-    async fn stamp_value(pool: &SqlitePool) -> Option<String> {
+    async fn stamp_value(connection: &ConnectionHandle) -> Option<String> {
         sqlx::query_scalar("SELECT value FROM projection_meta WHERE key = 'compiler'")
-            .fetch_optional(pool)
+            .fetch_optional(&mut *lease(connection).await)
             .await
             .expect("the stamp read")
     }
@@ -2669,7 +2723,7 @@ mod tests {
     /// Record every write of the stamp and of the `documents` row, so "rebuilt exactly once, and
     /// before any step" is observed as an order rather than inferred from a final value two
     /// different orders would leave identical.
-    async fn log_writes(pool: &SqlitePool) {
+    async fn log_writes(connection: &ConnectionHandle) {
         for statement in [
             "CREATE TABLE write_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, what TEXT NOT NULL)",
             "CREATE TRIGGER log_stamp_insert AFTER INSERT ON projection_meta \
@@ -2680,22 +2734,22 @@ mod tests {
              BEGIN INSERT INTO write_log (what) VALUES ('documents'); END",
         ] {
             sqlx::query(statement)
-                .execute(pool)
+                .execute(&mut *lease(connection).await)
                 .await
                 .expect("the write log armed");
         }
     }
 
-    async fn writes(pool: &SqlitePool) -> Vec<String> {
+    async fn writes(connection: &ConnectionHandle) -> Vec<String> {
         sqlx::query_scalar("SELECT what FROM write_log ORDER BY seq")
-            .fetch_all(pool)
+            .fetch_all(&mut *lease(connection).await)
             .await
             .expect("the write log read")
     }
 
     /// Refuse every write to the named tables for the duration of a statement, so "not written" is
     /// observed as an abort rather than as an unchanged value (the reindex test's shape).
-    async fn guard(pool: &SqlitePool, tables: &[&str]) {
+    async fn guard(connection: &ConnectionHandle, tables: &[&str]) {
         for table in tables {
             for (name, event) in [
                 (format!("{table}_guard_delete"), "BEFORE DELETE ON"),
@@ -2706,20 +2760,20 @@ mod tests {
                     "CREATE TRIGGER {name} {event} {table} \
                      BEGIN SELECT RAISE(ABORT, 'a write reached `{table}`'); END;"
                 )))
-                .execute(pool)
+                .execute(&mut *lease(connection).await)
                 .await
                 .expect("the write guard armed");
             }
         }
     }
 
-    async fn unguard(pool: &SqlitePool, tables: &[&str]) {
+    async fn unguard(connection: &ConnectionHandle, tables: &[&str]) {
         for table in tables {
             for suffix in ["delete", "insert", "update"] {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DROP TRIGGER {table}_guard_{suffix}"
                 )))
-                .execute(pool)
+                .execute(&mut *lease(connection).await)
                 .await
                 .expect("the write guard disarmed");
             }
@@ -2739,23 +2793,23 @@ mod tests {
     async fn an_older_compiler_is_rebuilt_before_the_next_step() {
         let temp = TempDir::with_prefix("catchup-stamp").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
         publish(&store, &document, 1, 2).await;
-        seed_older_compiler(&pool, store.as_ref(), &document, 1).await;
+        seed_older_compiler(&connection, store.as_ref(), &document, 1).await;
         assert_eq!(
-            stamp_value(&pool).await.as_deref(),
+            stamp_value(&connection).await.as_deref(),
             Some(OLD_COMPILER),
             "before the rebuild the stamp names the previous version"
         );
         assert!(
-            !foreign_rows_left(&pool, &document).await.is_empty(),
+            !foreign_rows_left(&connection, &document).await.is_empty(),
             "the fixture carries rows only the previous compiler produced"
         );
-        log_writes(&pool).await;
+        log_writes(&connection).await;
 
         let outcome = expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "catch up",
         );
         assert_eq!(
@@ -2766,7 +2820,7 @@ mod tests {
             "the rebuild is a precondition, not a step: only v2 advanced"
         );
         assert_eq!(
-            writes(&pool).await,
+            writes(&connection).await,
             vec![
                 "documents".to_string(),
                 format!("stamp:{VERSION}"),
@@ -2776,13 +2830,13 @@ mod tests {
              row replacement precedes the step's, and no stamp write accompanies the step"
         );
         assert_eq!(
-            stamp_value(&pool).await.as_deref(),
+            stamp_value(&connection).await.as_deref(),
             Some(VERSION),
             "after the rebuild the stamp names the active version"
         );
 
         let stored =
-            expect_ok(read_document(&pool, &document).await, "the rows").expect("projected");
+            expect_ok(read_document(&connection, &document).await, "the rows").expect("projected");
         assert_eq!(
             stored.document.compiler, VERSION,
             "`documents` carries the active version"
@@ -2803,7 +2857,7 @@ mod tests {
             ),
         ] {
             let versions: Vec<String> = sqlx::query_scalar(select)
-                .fetch_all(pool.as_ref())
+                .fetch_all(&mut *lease(&connection).await)
                 .await
                 .expect("the distinct versions");
             assert_eq!(
@@ -2816,13 +2870,13 @@ mod tests {
         // §3.2's structural guarantee: the rebuild replaces every row kind of the document rather
         // than annotating them, so nothing the previous compiler wrote is still reachable.
         assert_eq!(
-            foreign_rows_left(&pool, &document).await,
+            foreign_rows_left(&connection, &document).await,
             Vec::<String>::new(),
             "no section, digest or index row of the foreign build survived the rebuild"
         );
 
         // The walk's result equals a replay from root at the active version.
-        let fresh = pool_on(&temp.path().join("replay.sqlite3")).await;
+        let fresh = connection_on(&temp.path().join("replay.sqlite3")).await;
         expect_ok(
             catch_up_bare(&fresh, store.as_ref(), &document).await,
             "replay",
@@ -2845,19 +2899,19 @@ mod tests {
     async fn a_head_version_cursor_with_an_older_compiler_is_rebuilt_in_place() {
         let temp = TempDir::with_prefix("catchup-stamp-head").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
-        seed_older_compiler(&pool, store.as_ref(), &document, 1).await;
-        log_writes(&pool).await;
+        seed_older_compiler(&connection, store.as_ref(), &document, 1).await;
+        log_writes(&connection).await;
 
         let outcome = expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "rebuild",
         );
         assert_eq!(outcome, CatchUpOutcome::Rebuilt, "no version advanced");
         let rebuilt =
-            expect_ok(read_document(&pool, &document).await, "the rows").expect("projected");
+            expect_ok(read_document(&connection, &document).await, "the rows").expect("projected");
         assert_eq!(
             rebuilt.document.version, 1,
             "the rebuild stays at the cursor"
@@ -2867,21 +2921,21 @@ mod tests {
             "the rows were replaced, not just annotated"
         );
         assert_eq!(
-            writes(&pool).await,
+            writes(&connection).await,
             vec!["documents".to_string(), format!("stamp:{VERSION}")],
             "one rebuild: one row replacement and one stamp write"
         );
         assert_eq!(
-            foreign_rows_left(&pool, &document).await,
+            foreign_rows_left(&connection, &document).await,
             Vec::<String>::new(),
             "the in-place rebuild replaced the rows: nothing the previous compiler wrote survived"
         );
 
         // A document already at the active version is never rebuilt: every write to the derived
         // rows and to the stamp aborts, and the invocation still answers current.
-        guard(&pool, &["documents", "sections", "projection_meta"]).await;
+        guard(&connection, &["documents", "sections", "projection_meta"]).await;
         let outcome = expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "current",
         );
         assert_eq!(
@@ -2889,7 +2943,7 @@ mod tests {
             CatchUpOutcome::Current,
             "no compiler mismatch, no rebuild"
         );
-        unguard(&pool, &["documents", "sections", "projection_meta"]).await;
+        unguard(&connection, &["documents", "sections", "projection_meta"]).await;
     }
 
     /// An interrupted rebuild rolls back: the cursor still names the old compiler and every row is
@@ -2899,17 +2953,18 @@ mod tests {
     async fn an_interrupted_rebuild_leaves_the_cursor_and_is_retried() {
         let temp = TempDir::with_prefix("catchup-stamp-interrupted").expect("a temporary root");
         let store = store_on(&temp.path().join("knowledge.git")).await;
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
-        seed_older_compiler(&pool, store.as_ref(), &document, 1).await;
-        let before = expect_ok(read_document(&pool, &document).await, "before").expect("projected");
+        seed_older_compiler(&connection, store.as_ref(), &document, 1).await;
+        let before =
+            expect_ok(read_document(&connection, &document).await, "before").expect("projected");
 
         // The rebuild writes `sections` after it advances the fence, so aborting there is a failure
         // inside the rebuild's transaction — the crash window §6's second row names.
-        guard(&pool, &["sections"]).await;
+        guard(&connection, &["sections"]).await;
         let rejected = expect_rejected(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "aborted",
         );
         assert_eq!(
@@ -2917,26 +2972,29 @@ mod tests {
             SpokeRejectCode::InternalError,
             "a failed rebuild is a storage failure, not a refusal"
         );
-        unguard(&pool, &["sections"]).await;
+        unguard(&connection, &["sections"]).await;
 
         assert_eq!(
             Some(before),
-            expect_ok(read_document(&pool, &document).await, "after the abort"),
+            expect_ok(
+                read_document(&connection, &document).await,
+                "after the abort"
+            ),
             "the interrupted rebuild rolled back to the rows and cursor it found"
         );
         assert_eq!(
-            stamp_value(&pool).await.as_deref(),
+            stamp_value(&connection).await.as_deref(),
             Some(OLD_COMPILER),
             "the stamp did not move with the rolled-back transaction"
         );
 
         let outcome = expect_ok(
-            catch_up_bare(&pool, store.as_ref(), &document).await,
+            catch_up_bare(&connection, store.as_ref(), &document).await,
             "retry",
         );
         assert_eq!(outcome, CatchUpOutcome::Rebuilt, "the next access rebuilds");
         assert_eq!(
-            stamp_value(&pool).await.as_deref(),
+            stamp_value(&connection).await.as_deref(),
             Some(VERSION),
             "the retried rebuild stamped the active version"
         );
@@ -2977,14 +3035,14 @@ mod offload_tests {
             .await
             .expect("a published version");
 
-        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+        let connection = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
             .await
             .expect("a migrated store")
-            .pool();
+            .connection();
         let (services, ran_on) = crate::entry::host_fixture::threaded();
         let watched = store.with_host_services(services);
         let awaiting = std::thread::current().id();
-        let outcome = match catch_up_bare(&pool, &watched, &document).await {
+        let outcome = match catch_up_bare(&connection, &watched, &document).await {
             SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(reject) => panic!("the catch-up: {reject:?}"),
         };
@@ -3041,15 +3099,15 @@ mod compile_tests {
         let path = temp.path().join("knowledge.git");
         let store = GitDocumentStore::init(&path).expect("a bare repository");
         let (document, _staged, _attempt) = published(&store).await;
-        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+        let connection = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
             .await
             .expect("a migrated store")
-            .pool();
+            .connection();
         let (services, _ran_on) = crate::entry::host_fixture::threaded();
         let watched = store.with_host_services(services.clone());
         let awaiting = std::thread::current().id();
         let _ = crate::entry::compile_probe::take();
-        let outcome = match catch_up(&pool, &watched, &services, &document).await {
+        let outcome = match catch_up(&connection, &watched, &services, &document).await {
             SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(reject) => panic!("the catch-up: {reject:?}"),
         };
@@ -3071,15 +3129,15 @@ mod compile_tests {
         let path = temp.path().join("knowledge.git");
         let store = GitDocumentStore::init(&path).expect("a bare repository");
         let (document, _staged, _attempt) = published(&store).await;
-        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+        let connection = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
             .await
             .expect("a migrated store")
-            .pool();
+            .connection();
         // The chain reads pass and the compile does not: the walk's own read count is what this
         // composition fails after.
         let services = crate::entry::host_fixture::fail_after(2);
         let watched = store.with_host_services(services.clone());
-        let reject = match catch_up(&pool, &watched, &services, &document).await {
+        let reject = match catch_up(&connection, &watched, &services, &document).await {
             SpokeResult::Reject(reject) => reject,
             SpokeResult::Ok(outcome) => panic!("the walk must refuse: {outcome:?}"),
         };
@@ -3134,14 +3192,14 @@ mod refusal_tests {
             .publish(&attempt, &staged)
             .await
             .expect("a published version");
-        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+        let connection = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
             .await
             .expect("a migrated store")
-            .pool();
+            .connection();
 
         // One job passes (the chain), the next (the blob) refuses.
         let watched = store.with_host_services(crate::entry::host_fixture::fail_after(1));
-        let reject = match catch_up_bare(&pool, &watched, &document).await {
+        let reject = match catch_up_bare(&connection, &watched, &document).await {
             SpokeResult::Reject(reject) => reject,
             SpokeResult::Ok(outcome) => panic!("a failed blob cannot answer: {outcome:?}"),
         };
@@ -3167,15 +3225,15 @@ mod refusal_tests {
         let store = GitDocumentStore::init(temp.path().join("knowledge.git"))
             .expect("a store")
             .with_host_services(crate::entry::host_fixture::failing());
-        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+        let connection = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
             .await
             .expect("a migrated store")
-            .pool();
+            .connection();
         let document = DocumentRef {
             collection: "c1".to_owned(),
             entry_id: "spec.a".to_owned(),
         };
-        let reject = match catch_up_bare(&pool, &store, &document).await {
+        let reject = match catch_up_bare(&connection, &store, &document).await {
             SpokeResult::Reject(reject) => reject,
             SpokeResult::Ok(outcome) => panic!("a failed worker cannot answer: {outcome:?}"),
         };

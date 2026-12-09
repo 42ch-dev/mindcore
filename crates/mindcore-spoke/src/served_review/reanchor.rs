@@ -238,6 +238,9 @@ impl MindReviewDecisions {
             }
         }
         drop(probe);
+        // The put below runs in the boundary's own transaction, which acquires this same tenant
+        // connection: the probe's lease must be back in the handle before the boundary asks for it.
+        drop(lease);
 
         #[cfg(test)]
         faults::park(faults::BEFORE_GUARD, &park_root).await;
