@@ -388,12 +388,34 @@ async fn publish_guarded<T: Send + 'static>(
                         if faults::fires(&panic_key) {
                             panic!("the publication job panicked");
                         }
+                        // The Git phase's own entry: the fence opened, so a test parked here has
+                        // observed the `BEGIN` complete and the publication's Git work not yet run.
+                        #[cfg(test)]
+                        receipt::gate::park_armed(
+                            store.repository_path(),
+                            &format!(
+                                "publication-git:{}/{}",
+                                observed.principal_id, observed.request_id
+                            ),
+                        );
                         let answer = job();
                         let stands = answer.is_ok();
                         answered = Some(answer);
                         stands
                     },
-                    |stands| *stands && !cancelled.is_cancelled(),
+                    |stands| {
+                        // The terminal decision's own entry: the Git work returned and the fence's
+                        // commit or rollback has not been issued yet.
+                        #[cfg(test)]
+                        receipt::gate::park_armed(
+                            store.repository_path(),
+                            &format!(
+                                "publication-terminal:{}/{}",
+                                observed.principal_id, observed.request_id
+                            ),
+                        );
+                        *stands && !cancelled.is_cancelled()
+                    },
                 )
             }));
             match fenced {
@@ -401,6 +423,18 @@ async fn publish_guarded<T: Send + 'static>(
                     let answer = answered
                         .take()
                         .expect("a completed fence carries its job's answer");
+                    // The receipt phase's own entry: the fence stands and the worker's I2 has not
+                    // run yet, so a test parked here has observed both.
+                    #[cfg(test)]
+                    if committed {
+                        receipt::gate::park_armed(
+                            store.repository_path(),
+                            &format!(
+                                "publication-i2:{}/{}",
+                                observed.principal_id, observed.request_id
+                            ),
+                        );
+                    }
                     // The post-commit I2 runs here, on the lease and the ownership this worker still
                     // holds: the fence has committed and neither guard has been dropped, so no
                     // caller cancellation or competing writer can enter between them.
@@ -7045,6 +7079,804 @@ mod tests {
         assert_eq!(
             after.receipt, None,
             "no receipt was written for a write that never happened"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Q02 publication proofs: the worker's phases, the independent writer, and close/drain.
+    // ---------------------------------------------------------------------------------------
+
+    /// The tenant's authority database, which a second connection opens as an independent writer.
+    fn database(fixture: &Fixture) -> PathBuf {
+        fixture.db.directory.join("authority.sqlite3")
+    }
+
+    /// A second connection to the tenant's database: the independent writer a daemon meets, and the
+    /// reader that observes durable rows while the worker still holds the tenant's one lease.
+    struct Independent {
+        path: PathBuf,
+        connection: Arc<std::sync::Mutex<Option<sqlx::SqliteConnection>>>,
+    }
+
+    impl Independent {
+        fn new(fixture: &Fixture) -> Self {
+            Self {
+                path: database(fixture),
+                connection: Arc::default(),
+            }
+        }
+
+        fn with<T>(&self, run: impl FnOnce(&mut sqlx::SqliteConnection) -> T) -> T {
+            let mut slot = self.connection.lock().expect("the independent connection");
+            if slot.is_none() {
+                let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.path);
+                *slot = Some(
+                    mindcore_sqlite::LocalExecutor::run(
+                        <sqlx::SqliteConnection as sqlx::Connection>::connect_with(&options),
+                    )
+                    .expect("open the independent connection"),
+                );
+            }
+            run(slot.as_mut().expect("an opened connection"))
+        }
+
+        /// Take SQLite's write lock, as a second process contends for it, and keep it until released.
+        fn hold_fence(&self) {
+            self.with(|connection| {
+                mindcore_sqlite::LocalExecutor::run(
+                    sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection),
+                )
+                .expect("the independent writer takes the fence");
+            });
+        }
+
+        fn release_fence(&self) {
+            self.with(|connection| {
+                mindcore_sqlite::LocalExecutor::run(
+                    sqlx::query("ROLLBACK").execute(&mut *connection),
+                )
+                .expect("the independent writer releases the fence");
+            });
+        }
+
+        /// This request's intent row, as `(state, receipt)`.
+        fn intent(&self, request_id: &str) -> Option<(String, String)> {
+            self.with(|connection| {
+                let row = mindcore_sqlite::LocalExecutor::run(
+                    sqlx::query(
+                        "SELECT state, COALESCE(receipt, '') AS receipt FROM write_intents \
+                         WHERE request_id = ?",
+                    )
+                    .bind(request_id)
+                    .fetch_optional(&mut *connection),
+                )
+                .expect("read the intent row")?;
+                Some((
+                    sqlx::Row::get::<String, _>(&row, 0),
+                    sqlx::Row::get::<String, _>(&row, 1),
+                ))
+            })
+        }
+
+        /// How many claims this document id carries in `state`.
+        fn claims(&self, entry_id: &str, state: &str) -> i64 {
+            self.with(|connection| {
+                mindcore_sqlite::LocalExecutor::run(
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM knowledge_claims \
+                         WHERE entry_id = ? AND state = ?",
+                    )
+                    .bind(entry_id)
+                    .bind(state)
+                    .fetch_one(&mut *connection),
+                )
+                .expect("count the claims")
+            })
+        }
+    }
+
+    /// Block until a worker is parked at `key`, failing instead of hanging if none arrives.
+    async fn wait_parked(root: PathBuf, key: String) {
+        let named = key.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            receipt::gate::wait_until_parked_timeout(
+                &root,
+                &key,
+                std::time::Duration::from_secs(10),
+            )
+        })
+        .await
+        .expect("the park waiter");
+        outcome.unwrap_or_else(|error| panic!("{error} ({named})"));
+    }
+
+    /// The trace one publication worker records when it finishes its cleanup.
+    async fn trace_of(request_id: &str) -> publication_trace::Trace {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(trace) = publication_trace::take(request_id) {
+                    break trace;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the worker finished its cleanup")
+    }
+
+    /// One phase a cancellation can be observed in, at that phase's own entry.
+    ///
+    /// The fence's `BEGIN` is not among them: no seam on this branch can announce that the real
+    /// `BEGIN` statement has been polled, and the lease's ownership is not evidence enough to
+    /// cancel inside it.
+    #[derive(Clone, Copy, Debug)]
+    enum Phase {
+        /// The fence opened and the publication's Git work has not run.
+        Git,
+        /// The Git work returned and the fence's terminal has not been decided.
+        Terminal,
+    }
+
+    impl Phase {
+        fn request_id(self) -> &'static str {
+            match self {
+                Self::Git => "req-cancel-phase-git",
+                Self::Terminal => "req-cancel-phase-terminal",
+            }
+        }
+
+        /// The park this phase is entered at.
+        fn park(self) -> String {
+            match self {
+                Self::Git => format!("publication-git:{PRINCIPAL}/{}", self.request_id()),
+                Self::Terminal => format!("publication-terminal:{PRINCIPAL}/{}", self.request_id()),
+            }
+        }
+    }
+
+    /// One published write, cancelled at `phase`, run against a real host worker.
+    ///
+    /// Every phase parks the worker at the phase's entry — after the fence opened, or after the Git
+    /// half returned — and the test asserts the caller is still awaiting that job before it
+    /// cancels, so no counter or elapsed time stands in for the phase.
+    async fn cancel_at(phase: Phase) {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let request_id = phase.request_id();
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        let park = phase.park();
+        root_gate.arm(&park);
+        let writer = Independent::new(&fixture);
+
+        let connection = fixture.db.connection.clone();
+        let write_store = fixture.store.clone();
+        let write_services = services.clone();
+        let mut writing = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "cancelled at its own phase");
+            super::write(
+                &connection,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(41),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        let root = fixture.store.repository_path().to_path_buf();
+        wait_parked(root, park.clone()).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut writing)
+                .await
+                .is_err(),
+            "{phase:?}: the write returned before the caller was cancelled"
+        );
+        writing.abort();
+        let _ = writing.await;
+
+        root_gate.release(&park);
+        // The worker finishes on the lease it still holds, exactly as an uncancelled one would.
+        let trace = trace_of(request_id).await;
+        assert!(
+            trace.cancelled,
+            "{phase:?}: the worker did not observe the caller's cancellation: {trace:?}"
+        );
+        assert!(
+            trace.completion_ok && trace.answer_ok,
+            "{phase:?}: the fence did not complete its job's answer: {trace:?}"
+        );
+        // The Git half already ran before the rollback, so the release settles the publication it
+        // proves: no reservation outlives the worker and nothing is left to a later recovery pass.
+        assert_eq!(
+            writer.intent(request_id),
+            Some(("settled".to_owned(), "committed".to_owned())),
+            "{phase:?}: the cancelled publication left no terminal receipt"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "published"),
+            1,
+            "{phase:?}: the publication's claim did not settle with its receipt"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "reserved"),
+            0,
+            "{phase:?}: a reservation was stranded"
+        );
+        assert!(
+            head(&fixture, "spec.a").await.is_some(),
+            "{phase:?}: the Git half the receipt records does not stand"
+        );
+    }
+
+    /// Q02 `I-000372`: a cancellation observed while the Git phase runs and while the fence's
+    /// terminal is still undecided leaves one durable answer — the worker rolls its fence back, its
+    /// release settles the publication the Git half made, and no claim is stranded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancellation_at_the_git_and_terminal_phases_settles_the_receipt() {
+        for phase in [Phase::Git, Phase::Terminal] {
+            cancel_at(phase).await;
+        }
+    }
+
+    /// Q02 `I-000372`: a caller cancelled while the fence's own `BEGIN` is in flight — the statement
+    /// polled with its answer withheld by the handle's begin gate, and SQLite's write lock held by an
+    /// independent writer — is finished by the worker on that same lease.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_while_the_fence_begin_is_in_flight_settles_the_receipt() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let request_id = "req-cancel-begin";
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        // The fence's `BEGIN` can only be kept busy after I1 is committed, so the writer takes the
+        // lock at the step before the lease; the gate then withholds the statement's answer.
+        let anchor = format!("gate-fence:{PRINCIPAL}/{request_id}");
+        root_gate.arm(&anchor);
+        let writer = Independent::new(&fixture);
+        let hold = fixture.db.connection.hold_next_begin();
+
+        let connection = fixture.db.connection.clone();
+        let write_store = fixture.store.clone();
+        let write_services = services.clone();
+        let mut writing = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "cancelled inside its begin");
+            super::write(
+                &connection,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(46),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        let root = fixture.store.repository_path().to_path_buf();
+        wait_parked(root.clone(), anchor.clone()).await;
+        writer.hold_fence();
+        root_gate.release(&anchor);
+        // The real `BEGIN` was polled and its answer is withheld: the phase is observed, not inferred.
+        hold.entered().await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut writing)
+                .await
+                .is_err(),
+            "the write returned before the caller was cancelled"
+        );
+        writing.abort();
+        let _ = writing.await;
+        hold.release();
+        writer.release_fence();
+
+        let trace = trace_of(request_id).await;
+        assert!(
+            trace.cancelled,
+            "the worker did not observe the caller's cancellation: {trace:?}"
+        );
+        assert!(
+            trace.completion_ok && trace.answer_ok,
+            "the fence did not complete its job's answer: {trace:?}"
+        );
+        assert_eq!(
+            writer.intent(request_id),
+            Some(("settled".to_owned(), "committed".to_owned())),
+            "the cancelled publication left no terminal receipt"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "published"),
+            1,
+            "the publication's claim did not settle with its receipt"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "reserved"),
+            0,
+            "a reservation was stranded"
+        );
+        assert!(
+            head(&fixture, "spec.a").await.is_some(),
+            "the Git half the receipt records does not stand"
+        );
+    }
+
+    /// Q02 `I-000371`/`I-000379`: a fence the deadline stops under an independent writer answers a
+    /// typed refusal, runs its ordered release on the lease it still holds once the writer goes, and
+    /// leaves the intent terminal with no reservation — the same request then publishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_begin_releases_on_its_own_lease_once_the_writer_goes() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let request_id = "req-begin-handover";
+        let park = format!("release:{PRINCIPAL}:{request_id}");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&park);
+        fixture
+            .db
+            .connection
+            .set_acquire_timeout(std::time::Duration::from_millis(200))
+            .expect("a short window");
+        let writer = Independent::new(&fixture);
+        // The fence's `BEGIN` can only be kept busy after I1 is committed and the attempt staged,
+        // so the writer takes the lock at that step instead of before the write.
+        let anchor = format!("gate-fence:{PRINCIPAL}/{request_id}");
+        root_gate.arm(&anchor);
+
+        let connection = fixture.db.connection.clone();
+        let write_store = fixture.store.clone();
+        let write_services = services.clone();
+        let writing = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "failed begin");
+            super::write(
+                &connection,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(42),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        let root = fixture.store.repository_path().to_path_buf();
+        wait_parked(root.clone(), anchor.clone()).await;
+        writer.hold_fence();
+        root_gate.release(&anchor);
+        // The fence's `BEGIN` failed on the writer's lock and the worker entered its ordered release.
+        wait_parked(root, park.clone()).await;
+        // The cleanup runs on the lease the failed fence left, so no other caller can take it.
+        let lease = fixture
+            .db
+            .connection
+            .acquire_with_timeout(std::time::Duration::from_millis(50))
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(&lease, Err(mindcore_sqlite::StoreError::AcquireTimeout)),
+            "the cleanup did not run on the worker's own lease: {lease:?}"
+        );
+        // The writer goes while the cleanup is still in flight: its last transaction can acquire.
+        writer.release_fence();
+        root_gate.release(&park);
+
+        let reject = expect_reject(writing.await.expect("the write task"), "the failed fence");
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "a fence the deadline stopped is a typed refusal: {reject:?}"
+        );
+        assert!(
+            reject
+                .message
+                .starts_with("the publication fence could not be completed"),
+            "the release succeeded, so the fence's own failure is the answer: {reject:?}"
+        );
+        assert_eq!(
+            writer.intent(request_id).map(|(state, _)| state),
+            Some("released".to_owned()),
+            "the cleanup did not reach its terminal intent state"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "reserved"),
+            0,
+            "the released intent kept a reservation"
+        );
+        assert_eq!(writer.claims("spec.a", "published"), 0);
+        assert!(
+            head(&fixture, "spec.a").await.is_none(),
+            "a fence that never opened moved no head"
+        );
+
+        // Nothing is left for a recovery pass: the same request publishes on the connection alone.
+        let bytes = document("spec.a", "first", "failed begin");
+        let replayed = super::write(
+            &fixture.db.connection,
+            &fixture.store,
+            &GateRequest {
+                principal_id: PRINCIPAL,
+                session_id: SESSION,
+                request_id,
+                request_digest: &digest(42),
+                tool: "knowledge-port",
+                targets: vec![target("spec.a", None, &bytes)],
+                dependencies: None,
+                lease_expires_at: LEASE,
+            },
+            &services,
+        )
+        .await;
+        assert!(
+            matches!(replayed, SpokeResult::Ok(Receipt::Committed(_))),
+            "the request whose fence failed is publishable: {replayed:?}"
+        );
+        assert!(head(&fixture, "spec.a").await.is_some(), "the write landed");
+    }
+
+    /// Q02 `I-000372`: a cancellation observed while the worker's ordered release is in flight is
+    /// finished by that worker — the intent releases, its reservation goes, and the registration
+    /// drains — so no cleanup is stranded behind a caller that disappeared.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_inside_the_release_finishes_the_cleanup() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_mutating_work_registry(Arc::new(CountingRegistry {
+                live: Arc::clone(&live),
+            }));
+        let request_id = "req-cancel-release";
+        let park = format!("release:{PRINCIPAL}:{request_id}");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&park);
+        // The publication panics inside its fence: its rollback is observed, then the worker's own
+        // ordered release runs on the lease it holds.
+        faults::arm(&format!("gate-publish-panic:{PRINCIPAL}/{request_id}"));
+
+        let connection = fixture.db.connection.clone();
+        let write_store = store.clone();
+        let write_services = services.clone();
+        let mut writing = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "cancelled in its release");
+            super::write(
+                &connection,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(43),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        let root = fixture.store.repository_path().to_path_buf();
+        wait_parked(root, park.clone()).await;
+        let lease = fixture
+            .db
+            .connection
+            .acquire_with_timeout(std::time::Duration::from_millis(50))
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(&lease, Err(mindcore_sqlite::StoreError::AcquireTimeout)),
+            "the release did not run on the worker's own lease: {lease:?}"
+        );
+        let writer = Independent::new(&fixture);
+        assert_eq!(
+            writer.intent(request_id).map(|(state, _)| state),
+            Some("staging".to_owned()),
+            "the release wrote its terminal row before the cancellation"
+        );
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the worker was not registered while its cleanup was in flight"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut writing)
+                .await
+                .is_err(),
+            "the write returned before the caller was cancelled"
+        );
+        writing.abort();
+        let _ = writing.await;
+
+        root_gate.release(&park);
+        // The registration ends with the cleanup's last statement, so it is the drain's own proof.
+        let mut drained = false;
+        for _ in 0..500 {
+            if live.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(drained, "the cancelled caller's registration never drained");
+        assert_eq!(
+            writer.intent(request_id).map(|(state, _)| state),
+            Some("released".to_owned()),
+            "the cleanup the caller abandoned did not release the intent"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "reserved"),
+            0,
+            "the abandoned cleanup kept the reservation"
+        );
+        assert!(
+            head(&fixture, "spec.a").await.is_none(),
+            "a publication that panicked moved no head"
+        );
+    }
+
+    /// Q02 `I-000373`: `close` cannot overtake a publication worker parked before its receipt. The
+    /// drain registration is live then, and the receipt is durable before `close` resolves.
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_waits_for_a_publication_parked_before_its_receipt() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_mutating_work_registry(Arc::new(CountingRegistry {
+                live: Arc::clone(&live),
+            }));
+        let request_id = "req-close-i2";
+        let park = format!("publication-i2:{PRINCIPAL}/{request_id}");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&park);
+
+        let connection = fixture.db.connection.clone();
+        let write_store = store.clone();
+        let write_services = services.clone();
+        let mut writing = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "closed before its receipt");
+            super::write(
+                &connection,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(44),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        let root = fixture.store.repository_path().to_path_buf();
+        wait_parked(root, park.clone()).await;
+        let writer = Independent::new(&fixture);
+        assert_eq!(
+            writer.intent(request_id).map(|(state, _)| state),
+            Some("staging".to_owned()),
+            "the receipt is not written before I2"
+        );
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the worker was not registered while it ran"
+        );
+
+        // The original close future runs concurrently with the worker and is awaited once.
+        let closer = fixture.db.connection.clone();
+        let mut closing = tokio::spawn(async move { closer.close().await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut closing)
+                .await
+                .is_err(),
+            "close overtook the worker and its lease"
+        );
+        // An external handle is dropped while close is pending: the worker, its registration and
+        // the request outlive it. (The fixture's own handle belongs to this tree's scaffolding and
+        // cannot be dropped without removing the temporary root the worker is writing to.)
+        drop(fixture.db.connection.clone());
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "dropping an external handle ended the worker's registration"
+        );
+        assert_eq!(
+            writer.intent(request_id).map(|(state, _)| state),
+            Some("staging".to_owned()),
+            "the receipt was written while close was still waiting"
+        );
+        // The caller goes while its fence already stands: the receipt is still the worker's, and the
+        // caller's own post-receipt discard can no longer add a registration to this registry.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut writing)
+                .await
+                .is_err(),
+            "the write returned before the caller was cancelled"
+        );
+        writing.abort();
+        let _ = writing.await;
+
+        root_gate.release(&park);
+        tokio::time::timeout(std::time::Duration::from_secs(10), closing)
+            .await
+            .expect("the close future resolved after the worker exited")
+            .expect("the close task")
+            .expect("the close");
+        // Read first and without yielding: the worker's own registration must already be gone, so a
+        // close that returned while its worker was still parked or cleaning up fails here.
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "close resolved while the worker was still registered"
+        );
+        assert_eq!(
+            writer.intent(request_id),
+            Some(("settled".to_owned(), "committed".to_owned())),
+            "close resolved before the receipt was durable"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "published"),
+            1,
+            "the claim settled with the receipt"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "reserved"),
+            0,
+            "close resolved with a reservation still recorded"
+        );
+        let trace = trace_of(request_id).await;
+        assert!(
+            trace.cancelled && trace.completion_ok && trace.answer_ok,
+            "the worker did not finish the receipt a closed handle waited for: {trace:?}"
+        );
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the worker's registrations did not drain"
+        );
+    }
+
+    /// Q02 `I-000373`: `close` cannot overtake the worker's ordered release either: the worker is
+    /// parked inside its cleanup with the lease and its registration held, and the released intent
+    /// is durable before `close` resolves.
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_waits_for_a_publication_parked_inside_its_release() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_mutating_work_registry(Arc::new(CountingRegistry {
+                live: Arc::clone(&live),
+            }));
+        let request_id = "req-close-release";
+        let park = format!("release:{PRINCIPAL}:{request_id}");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&park);
+        faults::arm(&format!("gate-publish-panic:{PRINCIPAL}/{request_id}"));
+
+        let connection = fixture.db.connection.clone();
+        let write_store = store.clone();
+        let write_services = services.clone();
+        let writing = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "closed inside its release");
+            super::write(
+                &connection,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(45),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        let root = fixture.store.repository_path().to_path_buf();
+        wait_parked(root, park.clone()).await;
+        let lease = fixture
+            .db
+            .connection
+            .acquire_with_timeout(std::time::Duration::from_millis(50))
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(&lease, Err(mindcore_sqlite::StoreError::AcquireTimeout)),
+            "the release did not run on the worker's own lease: {lease:?}"
+        );
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the worker was not registered while its cleanup was in flight"
+        );
+
+        let closer = fixture.db.connection.clone();
+        let mut closing = tokio::spawn(async move { closer.close().await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut closing)
+                .await
+                .is_err(),
+            "close overtook the worker's release"
+        );
+        // An external handle is dropped while the release is in flight; the request survives it.
+        drop(fixture.db.connection.clone());
+        let writer = Independent::new(&fixture);
+        assert_eq!(
+            writer.intent(request_id).map(|(state, _)| state),
+            Some("staging".to_owned()),
+            "the release wrote its terminal row while close was still waiting"
+        );
+
+        root_gate.release(&park);
+        tokio::time::timeout(std::time::Duration::from_secs(10), closing)
+            .await
+            .expect("the close future resolved after the worker exited")
+            .expect("the close task")
+            .expect("the close");
+        // Read first and without yielding: the release worker's registration is gone, so a close
+        // that returned while its cleanup was still running fails here.
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "close resolved while the release worker was still registered"
+        );
+        assert_eq!(
+            writer.intent(request_id).map(|(state, _)| state),
+            Some("released".to_owned()),
+            "close resolved before the release was durable"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "reserved"),
+            0,
+            "close resolved before the reservation was released"
+        );
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "close resolved before the worker's registration drained"
+        );
+        let reject = expect_reject(writing.await.expect("the write task"), "the panicked write");
+        assert_eq!(
+            reject.message, "the host blocking service failed to finish a job",
+            "the panic is contained as the host's own refusal: {reject:?}"
         );
     }
 }

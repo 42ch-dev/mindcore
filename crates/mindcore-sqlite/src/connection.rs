@@ -295,6 +295,31 @@ impl ConnectionLease {
         // From here the connection is on the deadline's policy: the lease's return is the last
         // place it can be put back, so it is recorded before the fence opens.
         self.bounded_busy = Some(configured);
+        // Test seam: the fence's `BEGIN` is the publication's own begin, so the handle's gate
+        // reaches it exactly as it reaches `TransactionGuard::begin`. The hold is read before the
+        // lease's connection is borrowed for the statement.
+        #[cfg(any(test, feature = "test-begin-gate"))]
+        let gate = BeginGate {
+            hold: self.inner.armed_begin_hold(),
+            inner: Arc::clone(&self.inner),
+        };
+        #[cfg(any(test, feature = "test-begin-gate"))]
+        let begin = {
+            let mut begin = std::pin::pin!(connection.begin_with("BEGIN IMMEDIATE"));
+            let first = LocalExecutor::run(first_begin_poll(
+                begin.as_mut(),
+                &gate.inner.begin_suspensions,
+            ));
+            if let Some(hold) = gate.hold {
+                hold.reach();
+                LocalExecutor::run(hold.held());
+            }
+            match first {
+                Some(answer) => answer,
+                None => LocalExecutor::run(begin),
+            }
+        };
+        #[cfg(not(any(test, feature = "test-begin-gate")))]
         let begin = LocalExecutor::run(connection.begin_with("BEGIN IMMEDIATE"));
         #[cfg(test)]
         if injected_begin_panic {
@@ -709,6 +734,13 @@ async fn first_begin_poll<F: Future>(
         })
     })
     .await
+}
+
+/// The armed hold and the handle it belongs to, read before a statement borrows the connection.
+#[cfg(any(test, feature = "test-begin-gate"))]
+struct BeginGate {
+    hold: Option<BeginHold>,
+    inner: Arc<ConnectionInner>,
 }
 
 /// One held `BEGIN`, armed by [`ConnectionHandle::hold_next_begin`] and read under the state lock.
