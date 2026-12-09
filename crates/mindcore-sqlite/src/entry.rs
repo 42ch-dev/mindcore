@@ -13,14 +13,15 @@
 //! outside, then calls the transaction that records the outcome.
 //!
 //! The tables carry no tenant column — the database file is the tenant — so each function takes
-//! the tenant's pool and nothing else selects rows.
+//! the tenant's one connection and nothing else selects rows.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{Sqlite, SqliteConnection};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Connection as _, Row};
+
+use crate::connection::{ConnectionHandle, ConnectionLease};
 
 /// Unwrap a [`SpokeResult`], returning its refusal from the enclosing function.
 ///
@@ -280,8 +281,12 @@ pub struct DependencyMove {
 /// write the gate refused leaves no intent and no reservation behind. A target whose operation
 /// updates or deletes a document whose claim already reads `published` keeps that claim: I1
 /// inserts no `reserved` row and never rewrites `published` back.
-pub async fn insert_intent(pool: &SqlitePool, intent: &NewIntent<'_>) -> SpokeResult<()> {
-    let mut tx = ok!(begin(pool, "the write intent transaction").await);
+pub async fn insert_intent(
+    connection: &ConnectionHandle,
+    intent: &NewIntent<'_>,
+) -> SpokeResult<()> {
+    let mut lease = ok!(acquire(connection).await);
+    let mut tx = ok!(begin(&mut lease, "the write intent transaction").await);
     ok!(insert_intent_row(&mut tx, intent).await);
     for target in intent.targets {
         ok!(admit_claim_row(
@@ -418,7 +423,7 @@ pub async fn insert_intent_row(
 /// The comparison is on the stored addresses only, because the stored target carries no operation:
 /// an operation kind is what the gate resolved for this request, and admission reads it per target.
 pub async fn advance_intent(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
     expected_attempt_seq: i64,
@@ -426,6 +431,7 @@ pub async fn advance_intent(
     lease_expires_at: &str,
     targets: &[AdmittedTarget<'_>],
 ) -> SpokeResult<Option<i64>> {
+    let mut lease = ok!(acquire(connection).await);
     let Some(collection) = targets.first().map(|target| target.collection) else {
         return refusal(
             SpokeRejectCode::InvalidInput,
@@ -433,7 +439,7 @@ pub async fn advance_intent(
             "the retry names no target",
         );
     };
-    let mut tx = ok!(begin(pool, "the attempt transaction").await);
+    let mut tx = ok!(begin(&mut lease, "the attempt transaction").await);
     let Some(declared) =
         (ok!(read_intent_targets(&mut tx, collection, principal_id, request_id).await))
     else {
@@ -575,11 +581,12 @@ pub async fn advance_intent_row(
 /// A request id recorded under another Mind is invisible: the caller's own id is not an oracle for
 /// another Mind's operation, and the two may coexist as independent writes.
 pub async fn read_intent_in(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     principal_id: &str,
     request_id: &str,
 ) -> SpokeResult<Option<WriteIntent>> {
+    let mut lease = ok!(acquire(connection).await);
     let row = sqlx::query(
         "SELECT collection, principal_id, request_id, session_id, request_digest, tool, compiler, \
                 targets, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
@@ -589,7 +596,7 @@ pub async fn read_intent_in(
     .bind(collection)
     .bind(principal_id)
     .bind(request_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     let row = match row {
         Ok(row) => row,
@@ -606,10 +613,11 @@ pub async fn read_intent_in(
 
 /// Read one intent by its key, or `None` when the key holds no row.
 pub async fn read_intent(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
 ) -> SpokeResult<Option<WriteIntent>> {
+    let mut lease = ok!(acquire(connection).await);
     // Unscoped compatibility read: one row for a single-Mind database. Production paths decide a
     // write through [`read_intent_in`], which filters by the target Mind.
     let row = sqlx::query(
@@ -620,7 +628,7 @@ pub async fn read_intent(
     )
     .bind(principal_id)
     .bind(request_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     let row = match row {
         Ok(row) => row,
@@ -647,16 +655,17 @@ pub async fn read_intent(
 /// A row that moved answers `false`, and the caller must treat that as "this attempt no longer owns
 /// step 4b", not retry the insert.
 pub async fn record_staged_commits(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
     attempt_seq: i64,
     commits: &[StagedCommit],
 ) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
     let Some(collection) = commits.first().map(|commit| commit.collection.as_str()) else {
         return SpokeResult::Ok(true);
     };
-    let mut tx = ok!(begin(pool, "the witness transaction").await);
+    let mut tx = ok!(begin(&mut lease, "the witness transaction").await);
     let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "SELECT attempt_seq FROM write_intents \
          WHERE collection = ? AND principal_id = ? AND request_id = ? AND state = 'staging'",
@@ -706,7 +715,19 @@ pub async fn record_staged_commits(
 /// The read is per `(request, collection, entry)` because the witness is append-only: a retry adds
 /// candidates beside the earlier attempt's, and the decider must see all of them.
 pub async fn read_staged_commits(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
+    principal_id: &str,
+    request_id: &str,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<Vec<StagedCommit>> {
+    let mut lease = ok!(acquire(connection).await);
+    read_staged_commits_on(&mut lease, principal_id, request_id, collection, entry_id).await
+}
+
+/// The staged witnesses of one target on a lease the caller already holds.
+pub async fn read_staged_commits_on(
+    lease: &mut ConnectionLease,
     principal_id: &str,
     request_id: &str,
     collection: &str,
@@ -723,7 +744,7 @@ pub async fn read_staged_commits(
     .bind(request_id)
     .bind(collection)
     .bind(entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut **lease)
     .await;
     let rows = match rows {
         Ok(rows) => rows,
@@ -745,11 +766,11 @@ pub async fn read_staged_commits(
 ///
 /// The order is total, so every sweeper pass makes progress and no row starves.
 pub async fn expired_intents(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     now: &str,
     limit: i64,
 ) -> SpokeResult<Vec<(String, String, String, Option<String>)>> {
-    match expired_intents_after(pool, now, None, limit).await {
+    match expired_intents_after(connection, now, None, limit).await {
         SpokeResult::Ok(rows) => SpokeResult::Ok(
             rows.into_iter()
                 .map(|(collection, principal_id, request_id, attempt, _)| {
@@ -768,13 +789,14 @@ pub async fn expired_intents(
 /// next keyset cursor. A busy row a sweep skips does not consume its budget, and this is how the
 /// pass reaches the rows behind it without an offset that a concurrent release could shift.
 pub async fn expired_intents_after(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     now: &str,
     after: Option<(&str, &str, &str, &str)>,
     limit: i64,
 ) -> SpokeResult<Vec<(String, String, String, Option<String>, String)>> {
+    let mut lease = ok!(acquire(connection).await);
     let rows = match after {
-        Some((lease, collection, principal_id, request_id)) => {
+        Some((after_lease, collection, principal_id, request_id)) => {
             sqlx::query(
                 "SELECT collection, principal_id, request_id, attempt, lease_expires_at \
                  FROM write_intents \
@@ -787,18 +809,18 @@ pub async fn expired_intents_after(
              ORDER BY lease_expires_at, collection, principal_id, request_id LIMIT ?",
             )
             .bind(now)
-            .bind(lease)
-            .bind(lease)
+            .bind(after_lease)
+            .bind(after_lease)
             .bind(collection)
-            .bind(lease)
+            .bind(after_lease)
             .bind(collection)
             .bind(principal_id)
-            .bind(lease)
+            .bind(after_lease)
             .bind(collection)
             .bind(principal_id)
             .bind(request_id)
             .bind(limit)
-            .fetch_all(pool)
+            .fetch_all(&mut *lease)
             .await
         }
         None => {
@@ -810,7 +832,7 @@ pub async fn expired_intents_after(
             )
             .bind(now)
             .bind(limit)
-            .fetch_all(pool)
+            .fetch_all(&mut *lease)
             .await
         }
     };
@@ -844,10 +866,11 @@ pub async fn expired_intents_after(
 /// disclosure record, and a pass reconciles the two. The page is keyset-bounded like the release
 /// scan, so a pass reconciles at most `limit` documents and resumes from the last key it saw.
 pub async fn published_claims_after(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     cursor: Option<(&str, &str)>,
     limit: i64,
 ) -> SpokeResult<Vec<(String, String)>> {
+    let mut lease = ok!(acquire(connection).await);
     let (collection, entry_id) = cursor.unwrap_or(("", ""));
     let rows: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
         "SELECT collection, entry_id FROM knowledge_claims \
@@ -858,7 +881,7 @@ pub async fn published_claims_after(
     .bind(collection)
     .bind(entry_id)
     .bind(limit)
-    .fetch_all(pool)
+    .fetch_all(&mut *lease)
     .await;
     match rows {
         Ok(rows) => SpokeResult::Ok(rows),
@@ -926,12 +949,12 @@ pub async fn reserve_claim_row(
 
 /// Read one claim, or `None` when the id is unclaimed.
 pub async fn read_claim(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<Option<Claim>> {
-    let mut conn = ok!(connection(pool).await);
-    read_claim_row(&mut conn, collection, entry_id).await
+    let mut lease = ok!(acquire(connection).await);
+    read_claim_row(&mut lease, collection, entry_id).await
 }
 
 /// Read one claim through the caller's connection.
@@ -1066,7 +1089,26 @@ pub async fn publish_claim_row(
 /// moves nothing and deletes nothing, so it can never free the reservation of a newer attempt that
 /// does hold this request id. The answer is whether the intent moved to `released`.
 pub async fn release_claims(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
+    principal_id: &str,
+    request_id: &str,
+    expected_attempt_seq: i64,
+    targets: &[ClaimTarget<'_>],
+) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
+    release_claims_on(
+        &mut lease,
+        principal_id,
+        request_id,
+        expected_attempt_seq,
+        targets,
+    )
+    .await
+}
+
+/// Transaction I3 on a lease the caller already holds.
+pub async fn release_claims_on(
+    lease: &mut ConnectionLease,
     principal_id: &str,
     request_id: &str,
     expected_attempt_seq: i64,
@@ -1075,7 +1117,7 @@ pub async fn release_claims(
     let Some(collection) = targets.first().map(|target| target.collection) else {
         return SpokeResult::Ok(false);
     };
-    let mut tx = ok!(begin(pool, "the release transaction").await);
+    let mut tx = ok!(begin(lease, "the release transaction").await);
     let released = ok!(release_intent_row(
         &mut tx,
         collection,
@@ -1156,12 +1198,13 @@ pub async fn release_claim_rows(
 /// target that a later request then publishes, and this rule would report success for the earlier
 /// request. The caller (the decider) owns the check; this rule cannot see the Git refs.
 pub async fn publish_claim(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
     target: &ClaimTarget<'_>,
 ) -> SpokeResult<()> {
-    let mut tx = ok!(begin(pool, "the publish transaction").await);
+    let mut lease = ok!(acquire(connection).await);
+    let mut tx = ok!(begin(&mut lease, "the publish transaction").await);
     ok!(publish_claim_row(&mut tx, principal_id, request_id, target).await);
     ok!(commit(tx, "the publish transaction").await);
     SpokeResult::Ok(())
@@ -1218,9 +1261,24 @@ pub struct Settlement<'a> {
 /// claim moved on — released by a lease expiry, or taken by a later request — and rewriting it would
 /// be wrong either way. Refusing instead would turn the one repair path into a permanent rejection
 /// of a write whose evidence is already durable.
-pub async fn settle_intent(pool: &SqlitePool, settlement: &Settlement<'_>) -> SpokeResult<bool> {
+pub async fn settle_intent(
+    connection: &ConnectionHandle,
+    settlement: &Settlement<'_>,
+) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
+    settle_intent_on(&mut lease, settlement).await
+}
+
+/// Transaction I2 on a lease the caller already holds.
+///
+/// A publication or release worker owns one connection from its fence to its last statement, so it
+/// settles there instead of reacquiring the handle it is holding.
+pub async fn settle_intent_on(
+    lease: &mut ConnectionLease,
+    settlement: &Settlement<'_>,
+) -> SpokeResult<bool> {
     let collection = settlement.collection;
-    let mut tx = ok!(begin(pool, "the receipt transaction").await);
+    let mut tx = ok!(begin(lease, "the receipt transaction").await);
     let settled = ok!(settle_intent_row(
         &mut tx,
         collection,
@@ -1382,10 +1440,11 @@ pub(crate) async fn insert_finding_row(
 
 /// Every finding recorded for one principal's `request_id`, in document order.
 pub async fn read_findings(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
 ) -> SpokeResult<Vec<WriteFinding>> {
+    let mut lease = ok!(acquire(connection).await);
     let rows = sqlx::query(
         "SELECT principal_id, request_id, document_collection, document_entry_id, \
                 document_version, document_commit, moves, created_at \
@@ -1394,7 +1453,7 @@ pub async fn read_findings(
     )
     .bind(principal_id)
     .bind(request_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *lease)
     .await;
     let rows = match rows {
         Ok(rows) => rows,
@@ -1421,11 +1480,12 @@ pub async fn read_findings(
 /// The active value is the fact (`write-entry-orchestration.md` §6.3), and [`activate`] reads the
 /// same one: a row carrying anything else is a marker the seed never wrote, so it neither admits a
 /// document write here nor ends the transaction there — the re-run seeds and overwrites it.
-pub async fn is_activated(pool: &SqlitePool) -> SpokeResult<bool> {
+pub async fn is_activated(connection: &ConnectionHandle) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
     let marker: Result<Option<String>, sqlx::Error> =
         sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
             .bind(ACTIVATION_KEY)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *lease)
             .await;
     match marker {
         // Presence alone is not activation. A marker carrying any other value — hand-written, or
@@ -1443,8 +1503,9 @@ pub async fn is_activated(pool: &SqlitePool) -> SpokeResult<bool> {
 ///
 /// A second run reads the marker inside the same reservation and writes nothing. The single writer
 /// serializes two processes, so both cannot activate: the second reads the marker.
-pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
-    let mut tx = ok!(begin(pool, "the activation transaction").await);
+pub async fn activate(connection: &ConnectionHandle) -> SpokeResult<u64> {
+    let mut lease = ok!(acquire(connection).await);
+    let mut tx = ok!(begin(&mut lease, "the activation transaction").await);
     let marker: Result<Option<String>, sqlx::Error> =
         sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
             .bind(ACTIVATION_KEY)
@@ -1497,11 +1558,11 @@ pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
 }
 
 /// One rule's transaction: the reservation that makes its statements one atomic unit.
-async fn begin(
-    pool: &SqlitePool,
+async fn begin<'a>(
+    lease: &'a mut ConnectionLease,
     context: &str,
-) -> SpokeResult<sqlx::Transaction<'static, Sqlite>> {
-    match pool.begin_with("BEGIN IMMEDIATE").await {
+) -> SpokeResult<sqlx::Transaction<'a, Sqlite>> {
+    match lease.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => SpokeResult::Ok(tx),
         Err(error) => storage(context, &error),
     }
@@ -1514,11 +1575,15 @@ async fn commit(tx: sqlx::Transaction<'_, Sqlite>, context: &str) -> SpokeResult
     }
 }
 
-/// One pooled connection for a single statement outside a rule's transaction.
-async fn connection(pool: &SqlitePool) -> SpokeResult<PoolConnection<Sqlite>> {
-    match pool.acquire().await {
-        Ok(conn) => SpokeResult::Ok(conn),
-        Err(error) => storage("a connection could not be taken from the pool", &error),
+/// Takes the store's one connection, or answers the shared refusal for a contended store.
+async fn acquire(connection: &ConnectionHandle) -> SpokeResult<ConnectionLease> {
+    match connection.acquire().await {
+        Ok(lease) => SpokeResult::Ok(lease),
+        Err(error) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the store connection could not be acquired: {error}"),
+            None,
+        ),
     }
 }
 

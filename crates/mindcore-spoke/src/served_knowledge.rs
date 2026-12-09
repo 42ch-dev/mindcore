@@ -16,7 +16,7 @@
 use async_trait::async_trait;
 use chrono::{Duration, SecondsFormat, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Connection as _, Sqlite, Transaction};
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -380,11 +380,15 @@ impl MindKnowledgePort {
         }
     }
 
-    /// The caller's own live grant covering every named capability, on the tenant's pool.
+    /// The caller's own live grant covering every named capability, on the tenant's connection.
     async fn granted(admitted: &Admitted, scope: &Scope, capabilities: &[&str]) -> SpokeResult<()> {
         let selected = &admitted.authority;
         let space = SpaceId::new(scope.scope_id.as_str());
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -418,7 +422,7 @@ impl MindKnowledgePort {
             SpokeResult::Ok(collection) => collection,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let claim = read_claim(&admitted.authority.pool, &collection, entry_id).await;
+        let claim = read_claim(&admitted.authority.connection, &collection, entry_id).await;
         if let SpokeResult::Reject(reject) =
             Self::granted(&admitted, scope, &[KNOWLEDGE_READ]).await
         {
@@ -521,8 +525,10 @@ impl MindKnowledgePort {
         if reference.collection == primary {
             return self.read(scope, &reference.entry_id).await;
         }
-        let admission =
-            SqliteReadAdmission::new(admitted.authority.pool.clone(), admitted.principal.clone());
+        let admission = SqliteReadAdmission::new(
+            admitted.authority.connection.clone(),
+            admitted.principal.clone(),
+        );
         let routing = ReadScope {
             mind: scope.scope_id.clone(),
             collection: reference.collection.clone(),
@@ -652,7 +658,7 @@ impl MindKnowledgePort {
         };
         let document = document(collection, entry_id);
         match catchup::catch_up(
-            &admitted.authority.pool,
+            &admitted.authority.connection,
             store.as_ref(),
             store.services(),
             &document,
@@ -702,15 +708,17 @@ impl MindKnowledgePort {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let source = document(collection, entry_id);
-        let pool = admitted.authority.pool.clone();
+        let connection = admitted.authority.connection.clone();
         let advanced_tally = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ensure = |target: &DocumentRef| {
             let store = Arc::clone(&store);
-            let pool = pool.clone();
+            let connection = connection.clone();
             let target = target.clone();
             let advanced = Arc::clone(&advanced_tally);
             async move {
-                match catchup::catch_up(&pool, store.as_ref(), store.services(), &target).await {
+                match catchup::catch_up(&connection, store.as_ref(), store.services(), &target)
+                    .await
+                {
                     SpokeResult::Ok(CatchUpOutcome::Applied { advanced: moved }) => {
                         advanced
                             .lock()
@@ -733,14 +741,15 @@ impl MindKnowledgePort {
             }
         };
         let shape_of = |document: &DocumentRef, version: u64| {
-            let pool = pool.clone();
+            let connection = connection.clone();
             let document = document.clone();
-            async move { evidence::projected_shape(&pool, &document, version).await }
+            async move { evidence::projected_shape(&connection, &document, version).await }
         };
-        let ensured = match evidence::ensure_targets(&pool, store.as_ref(), &source, ensure).await {
-            SpokeResult::Ok(ensured) => ensured,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
+        let ensured =
+            match evidence::ensure_targets(&connection, store.as_ref(), &source, ensure).await {
+                SpokeResult::Ok(ensured) => ensured,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
         // The tally is taken whatever happened to the walk: every advance in it is committed, and
         // the refresh below is the only thing that pays for them.
         let mut ensured_advances = advanced;
@@ -750,12 +759,13 @@ impl MindKnowledgePort {
         // The rebuild first — its stored shapes are what the refresh reads — then the union
         // refresh, on every exit path past this point: an ensured advance is committed whatever
         // this read answers, and only the refresh can repair the sources bound to it.
-        let rebuilt = evidence::rebuild(&pool, store.as_ref(), &source, &ensured.records).await;
+        let rebuilt =
+            evidence::rebuild(&connection, store.as_ref(), &source, &ensured.records).await;
         let rebuild_refusal = match rebuilt {
             SpokeResult::Ok(rebuild) => unclassifiable(rebuild.unclassifiable.iter()),
             SpokeResult::Reject(reject) => Some(reject),
         };
-        match refresh_union(&pool, store.as_ref(), &ensured_advances, shape_of).await {
+        match refresh_union(&connection, store.as_ref(), &ensured_advances, shape_of).await {
             // The refresh's own failure is reported, never masked by the refusal it was paying
             // for: its named anchors are the state an operator repairs, and the ensure's refusal
             // replays on the next read of this source.
@@ -782,16 +792,16 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        Self::ensure_collection(&admitted.authority.pool, store.as_ref(), collection).await
+        Self::ensure_collection(&admitted.authority.connection, store.as_ref(), collection).await
     }
 
     /// Bring a tenant collection's projection and derived lineage up to its published heads.
     pub async fn ensure_collection(
-        pool: &sqlx::SqlitePool,
+        connection: &mindcore_sqlite::ConnectionHandle,
         store: &mindcore_knowledge::store::GitDocumentStore,
         collection: &str,
     ) -> SpokeResult<()> {
-        let outcome = match catchup::catch_up_collection(pool, store, collection).await {
+        let outcome = match catchup::catch_up_collection(connection, store, collection).await {
             SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -819,10 +829,10 @@ impl MindKnowledgePort {
         // obligation. A pass that failed after committing an advance left a row in
         // `projection_refresh_pending`, and only a refresh that reads the table discharges it —
         // this walk finding every head `Current` means no *new* advance, never no debt.
-        match evidence::refresh(pool, store, &advanced, |document, version| {
-            let pool = pool.clone();
+        match evidence::refresh(connection, store, &advanced, |document, version| {
+            let connection = connection.clone();
             let document = document.clone();
-            async move { evidence::projected_shape(&pool, &document, version).await }
+            async move { evidence::projected_shape(&connection, &document, version).await }
         })
         .await
         {
@@ -857,7 +867,7 @@ impl MindKnowledgePort {
             entry_id,
         };
         let _ = mindcore_sqlite::entry::publish_claim(
-            &admitted.authority.pool,
+            &admitted.authority.connection,
             principal,
             request,
             &target,
@@ -875,7 +885,7 @@ impl MindKnowledgePort {
 /// `NotFound`, exactly like an absent document, so hidden existence does not leak. The port holds
 /// the caller the face admitted; `ReadScope` itself is routing data, never proof of authority.
 pub struct SqliteReadAdmission {
-    pool: SqlitePool,
+    connection: mindcore_sqlite::ConnectionHandle,
     principal: String,
     /// The trusted host clock a frame bound; `None` evaluates each grant at the wall clock.
     clock: Option<Arc<dyn mindcore_spi::frame::FrameClock>>,
@@ -883,9 +893,12 @@ pub struct SqliteReadAdmission {
 
 impl SqliteReadAdmission {
     /// The admission port for one admitted caller, over the tenant's authority pool.
-    pub fn new(pool: SqlitePool, principal: impl Into<String>) -> Self {
+    pub fn new(
+        connection: mindcore_sqlite::ConnectionHandle,
+        principal: impl Into<String>,
+    ) -> Self {
         Self {
-            pool,
+            connection,
             principal: principal.into(),
             clock: None,
         }
@@ -915,7 +928,12 @@ impl SqliteReadAdmission {
     /// version ahead of the head, a tombstoned head — answers `NotFound`, exactly like an absent
     /// document.
     async fn verify(&self, mind: &str, versions: &[DocumentVersion]) -> Result<(), KnowledgeError> {
-        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
+        let mut tx = lease.begin().await.map_err(|_| read_unavailable())?;
         if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
@@ -977,7 +995,12 @@ impl SqliteReadAdmission {
         collection: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), KnowledgeError> {
-        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
+        let mut tx = lease.begin().await.map_err(|_| read_unavailable())?;
         if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
@@ -1037,7 +1060,12 @@ impl SqliteReadAdmission {
         scope: &ReadScope,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<DocumentVersion>, KnowledgeError> {
-        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
+        let mut tx = lease.begin().await.map_err(|_| read_unavailable())?;
         if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
@@ -1188,15 +1216,18 @@ struct SectionFact {
 /// host.
 pub struct ProjectionReadBinding {
     memory: MemoryReadBinding,
-    pool: SqlitePool,
+    connection: mindcore_sqlite::ConnectionHandle,
 }
 
 impl ProjectionReadBinding {
     /// The binding over one tenant's Git store and its authority pool.
-    pub fn new(pool: SqlitePool, documents: Arc<dyn DocumentStore>) -> Self {
+    pub fn new(
+        connection: mindcore_sqlite::ConnectionHandle,
+        documents: Arc<dyn DocumentStore>,
+    ) -> Self {
         Self {
             memory: MemoryReadBinding::new(documents, Arc::new(CanonicalCompiler)),
-            pool,
+            connection,
         }
     }
 
@@ -1224,10 +1255,15 @@ impl ProjectionReadBinding {
         }
         let pairs = serde_json::to_string(pinned)
             .map_err(|_| KnowledgeError::ProviderFailed("the pinned set".into()))?;
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
         let rows = sqlx::query(ADMITTED_SECTIONS)
             .bind(collection)
             .bind(&pairs)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *lease)
             .await
             .map_err(|_| read_unavailable())?;
         let mut canonical = String::new();
@@ -1309,7 +1345,7 @@ impl ProjectionReadBinding {
             pauses[0].notified().await;
         }
 
-        let retrieval = SqliteRetrieval::new(self.pool.clone());
+        let retrieval = SqliteRetrieval::new(self.connection.clone());
         let mut ranked: Vec<(f64, String, String, String)> = Vec::new();
         for (collection, sections) in &sets {
             let input = RetrievalInput {
@@ -1843,7 +1879,11 @@ impl ServedLayeredRead {
     /// The Mind's registered knowledge collection: the one collection a layer view addresses.
     /// A Mind the registry no longer names answers not-found, never an empty view.
     pub async fn registered_collection(&self) -> Result<String, KnowledgeError> {
-        match mindcore_sqlite::minds::registered_collection(&self.binding.pool, &self.mind).await {
+        let mut lease = match self.binding.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return Err(read_unavailable()),
+        };
+        match mindcore_sqlite::minds::registered_collection(&mut *lease, &self.mind).await {
             SpokeResult::Ok(Some(collection)) => Ok(collection),
             SpokeResult::Ok(None) => Err(KnowledgeError::NotFound(self.mind.clone())),
             SpokeResult::Reject(_) => Err(read_unavailable()),
@@ -1893,10 +1933,16 @@ impl ServedLayeredRead {
         if pairs.is_empty() {
             return Ok(());
         }
+        let mut lease = self
+            .binding
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
         let unready: i64 = sqlx::query_scalar(PROJECTION_READY)
             .bind(collection)
             .bind(pinned_json(pairs)?)
-            .fetch_one(&self.binding.pool)
+            .fetch_one(&mut *lease)
             .await
             .map_err(|_| read_unavailable())?;
         if unready > 0 {
@@ -1944,10 +1990,16 @@ impl ServedLayeredRead {
             return Ok(Vec::new());
         }
         self.require_ready_projection(collection, &pairs).await?;
+        let mut lease = self
+            .binding
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
         let rows = sqlx::query(L0_CARDS)
             .bind(collection)
             .bind(pinned_json(&pairs)?)
-            .fetch_all(&self.binding.pool)
+            .fetch_all(&mut *lease)
             .await
             .map_err(|_| read_unavailable())?;
         let terms = layer_terms(query);
@@ -1981,10 +2033,16 @@ impl ServedLayeredRead {
             return Ok(None);
         }
         self.require_ready_projection(collection, &pairs).await?;
+        let mut lease = self
+            .binding
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
         let rows = sqlx::query(L0_CARDS)
             .bind(collection)
             .bind(pinned_json(&pairs)?)
-            .fetch_all(&self.binding.pool)
+            .fetch_all(&mut *lease)
             .await
             .map_err(|_| read_unavailable())?;
         Ok(rows.first().map(|row| l0_card(collection, row)))
@@ -2009,12 +2067,13 @@ impl ServedLayeredRead {
         // One transaction: the target-container candidates, the readiness check, the aggregates and
         // every page window are one snapshot, so the card, rows, omitted count and cursor cannot
         // describe two different projections.
-        let mut tx = self
+        let mut lease = self
             .binding
-            .pool
-            .begin()
+            .connection
+            .acquire()
             .await
             .map_err(|_| read_unavailable())?;
+        let mut tx = lease.begin().await.map_err(|_| read_unavailable())?;
         let candidates = self
             .admission
             .candidates_under_in(&mut tx, &scope, path, None, None)
@@ -2214,12 +2273,13 @@ impl ServedLayeredRead {
             .await?;
         // One read transaction: the version decision and the section read see one snapshot, so a
         // concurrent reprojection cannot answer a newer version's rows under the pin.
-        let mut tx = self
+        let mut lease = self
             .binding
-            .pool
-            .begin()
+            .connection
+            .acquire()
             .await
             .map_err(|_| read_unavailable())?;
+        let mut tx = lease.begin().await.map_err(|_| read_unavailable())?;
         let projected: Option<i64> = sqlx::query_scalar(
             "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
         )
@@ -2600,11 +2660,11 @@ impl MindKnowledgePort {
         };
         SpokeResult::Ok(ServedLayeredRead {
             binding: ProjectionReadBinding::new(
-                admitted.authority.pool.clone(),
+                admitted.authority.connection.clone(),
                 store.clone() as Arc<dyn DocumentStore>,
             ),
             admission: SqliteReadAdmission::new(
-                admitted.authority.pool.clone(),
+                admitted.authority.connection.clone(),
                 admitted.principal.clone(),
             ),
             mind: scope.scope_id.clone(),
@@ -2643,7 +2703,7 @@ impl MindKnowledgePort {
         // The lookup is Mind-scoped: a request recorded under another Mind is invisible and answers
         // exactly what a never-seen id answers, before any digest is judged.
         let intent = match read_intent_in(
-            &admitted.authority.pool,
+            &admitted.authority.connection,
             &registered,
             &admitted.principal,
             request_id,
@@ -2666,7 +2726,9 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        match crate::entry::receipt::receipt_of(&admitted.authority.pool, &store, &intent).await {
+        match crate::entry::receipt::receipt_of(&admitted.authority.connection, &store, &intent)
+            .await
+        {
             SpokeResult::Ok((receipt, written)) => {
                 SpokeResult::Ok(ServedWriteReceipt { receipt, written })
             }
@@ -2788,8 +2850,13 @@ impl MindKnowledgePort {
             dependencies: None,
             lease_expires_at: &lease,
         };
-        match crate::entry::gate::write(&admitted.authority.pool, &store, &request, &self.services)
-            .await
+        match crate::entry::gate::write(
+            &admitted.authority.connection,
+            &store,
+            &request,
+            &self.services,
+        )
+        .await
         {
             SpokeResult::Ok(receipt) => deleted_from(&store, receipt, document).await,
             SpokeResult::Reject(reject) if delete_target_race(&reject) => {
@@ -2842,7 +2909,7 @@ impl MindKnowledgePort {
         digest: &str,
     ) -> SpokeResult<Option<DeletedDocument>> {
         let intent = match read_intent_in(
-            &admitted.authority.pool,
+            &admitted.authority.connection,
             registered,
             &admitted.principal,
             request_id,
@@ -2857,7 +2924,8 @@ impl MindKnowledgePort {
             return SpokeResult::Reject(request_digest_mismatch());
         }
         let (receipt, _) =
-            match crate::entry::receipt::receipt_of(&admitted.authority.pool, store, &intent).await
+            match crate::entry::receipt::receipt_of(&admitted.authority.connection, store, &intent)
+                .await
             {
                 SpokeResult::Ok(answer) => answer,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -3118,7 +3186,11 @@ struct Admitted {
 
 /// The Mind's registered knowledge collection, on the tenant's authority.
 async fn registered_collection(authority: &TenantDb, mind: &str) -> SpokeResult<String> {
-    match mindcore_sqlite::minds::registered_collection(&authority.pool, mind).await {
+    let mut lease = match authority.connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage_unavailable(),
+    };
+    match mindcore_sqlite::minds::registered_collection(&mut *lease, mind).await {
         SpokeResult::Ok(Some(collection)) => SpokeResult::Ok(collection),
         SpokeResult::Ok(None) => refuse(),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -3325,7 +3397,7 @@ where
 /// One refresh over the union of everything a read advanced — the walk and the ensures alike —
 /// with the anchors it could not classify reported (D25). An empty list is no refresh at all.
 async fn refresh_union<G, Sh>(
-    pool: &sqlx::SqlitePool,
+    connection: &mindcore_sqlite::ConnectionHandle,
     store: &mindcore_knowledge::store::GitDocumentStore,
     advanced: &[(DocumentRef, u64)],
     shape_of: G,
@@ -3338,7 +3410,7 @@ where
     // A previous pass may have left a row in `projection_refresh_pending`, and it is only ever
     // discharged by a refresh that reads the table — an empty list here means "nothing new by this
     // read", never "nothing owed".
-    match evidence::refresh(pool, store, advanced, shape_of).await {
+    match evidence::refresh(connection, store, advanced, shape_of).await {
         SpokeResult::Ok(rebuilt) => {
             match unclassifiable(
                 rebuilt

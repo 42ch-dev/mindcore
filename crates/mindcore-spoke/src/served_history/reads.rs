@@ -14,6 +14,8 @@ use spoke_schemas::{Principal, Scope};
 
 use crate::entry::TenantRepos;
 use crate::served_knowledge::{authorize_knowledge, refuse, storage_unavailable};
+use sqlx::Connection as _;
+
 use crate::KNOWLEDGE_READ;
 
 /// One document version replayed from the chain: the version it was asked for, whether that
@@ -211,7 +213,11 @@ impl MindHistoryReads {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };

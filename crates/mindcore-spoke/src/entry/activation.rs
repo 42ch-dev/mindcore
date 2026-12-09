@@ -23,8 +23,8 @@
 //! closes it is named.
 
 use mindcore_sqlite::entry;
+use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::SqlitePool;
 
 /// `details.reason` of a document write refused because its tenant has not activated.
 pub const ACTIVATION_REQUIRED: &str = "ACTIVATION_REQUIRED";
@@ -33,8 +33,8 @@ pub const ACTIVATION_REQUIRED: &str = "ACTIVATION_REQUIRED";
 ///
 /// Zero answers either an already-active tenant or one with no `spec.` row to seed; both leave the
 /// marker in place, so a caller that needs to know which case it was reads the marker first.
-pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
-    entry::activate(pool).await
+pub async fn activate(connection: &ConnectionHandle) -> SpokeResult<u64> {
+    entry::activate(connection).await
 }
 
 /// Refuse a document write unless this tenant's activation marker holds the active value
@@ -43,8 +43,8 @@ pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
 /// The gate and the activation transaction agree on the same rule: only [`entry::ACTIVATION_ACTIVE`]
 /// is activation, and a row carrying anything else is one the seed never wrote — so `activate`
 /// repairs it by seeding and overwriting rather than treating it as done.
-pub async fn require_activated(pool: &SqlitePool) -> SpokeResult<()> {
-    match entry::is_activated(pool).await {
+pub async fn require_activated(connection: &ConnectionHandle) -> SpokeResult<()> {
+    match entry::is_activated(connection).await {
         SpokeResult::Ok(true) => SpokeResult::Ok(()),
         SpokeResult::Ok(false) => {
             let mut details = serde_json::Map::new();

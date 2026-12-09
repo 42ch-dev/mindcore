@@ -23,11 +23,11 @@
 //! `settled` is terminal, so [`retry`] answers `None` and the caller decides from the row again.
 
 use mindcore_sqlite::entry::{
-    advance_intent, insert_intent, read_intent_in, release_claims, AdmittedTarget, ClaimTarget,
+    advance_intent, insert_intent, read_intent_in, release_claims_on, AdmittedTarget, ClaimTarget,
     NewIntent, WriteIntent,
 };
+use mindcore_sqlite::{ConnectionHandle, ConnectionLease};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::SqlitePool;
 
 #[cfg(test)]
 use mindcore_sqlite::entry::read_intent;
@@ -58,13 +58,16 @@ pub enum Admission {
 /// `write-entry-orchestration.md` §2.4) and different bytes are an `IDEMPOTENCY_CONFLICT`, leaving
 /// the first intent untouched. The insert reserves nothing a replay keeps — its transaction rolls
 /// back as a whole — so a replayed request writes no row and moves no claim.
-pub async fn admit(pool: &SqlitePool, intent: &NewIntent<'_>) -> SpokeResult<Admission> {
-    match insert_intent(pool, intent).await {
+pub async fn admit(
+    connection: &ConnectionHandle,
+    intent: &NewIntent<'_>,
+) -> SpokeResult<Admission> {
+    match insert_intent(connection, intent).await {
         SpokeResult::Ok(()) => SpokeResult::Ok(Admission::Fresh),
         SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::IdempotencyConflict => {
             // The only conflict I1 answers is the intent key: the bytes decide what it meant.
             match read_intent_in(
-                pool,
+                connection,
                 intent.collection,
                 intent.principal_id,
                 intent.request_id,
@@ -111,7 +114,7 @@ fn same_request(existing: &WriteIntent, request_digest: &str) -> SpokeResult<Adm
 /// step. The caller's targets must be the observed row's own set; the statement layer refuses
 /// anything else.
 pub async fn retry(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     observed: &WriteIntent,
     attempt: &str,
     lease_expires_at: &str,
@@ -121,7 +124,7 @@ pub async fn retry(
     #[cfg(test)]
     retry_probe::enter(&observed.request_id);
     advance_intent(
-        pool,
+        connection,
         &observed.principal_id,
         &observed.request_id,
         observed.attempt_seq,
@@ -195,7 +198,19 @@ pub(crate) mod retry_probe {
 /// targets are the write's identity and never change — which is why the release deletes every
 /// claim this request holds and no other. A `settled` intent, an intent another pass already
 /// released, and an absent key all answer `false`.
-pub async fn release(pool: &SqlitePool, observed: &WriteIntent) -> SpokeResult<bool> {
+pub async fn release(connection: &ConnectionHandle, observed: &WriteIntent) -> SpokeResult<bool> {
+    let mut lease = match crate::entry::acquire(connection).await {
+        SpokeResult::Ok(lease) => lease,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    release_on(&mut lease, observed).await
+}
+
+/// Transaction I3 on a lease the release worker already holds.
+pub(crate) async fn release_on(
+    lease: &mut ConnectionLease,
+    observed: &WriteIntent,
+) -> SpokeResult<bool> {
     let targets: Vec<ClaimTarget<'_>> = observed
         .targets
         .iter()
@@ -204,8 +219,8 @@ pub async fn release(pool: &SqlitePool, observed: &WriteIntent) -> SpokeResult<b
             entry_id: &target.entry_id,
         })
         .collect();
-    release_claims(
-        pool,
+    release_claims_on(
+        lease,
         &observed.principal_id,
         &observed.request_id,
         observed.attempt_seq,

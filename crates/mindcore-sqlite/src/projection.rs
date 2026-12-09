@@ -11,12 +11,14 @@
 //! fence that did not hold, and a lost fence commits nothing.
 //!
 //! The tables carry no tenant column — the database file is the tenant — so each function takes the
-//! tenant's pool and nothing else selects rows. No store read happens here: the caller supplies the
+//! tenant's one connection and nothing else selects rows. No store read happens here: the caller supplies the
 //! compiled rows, so a file-store call is never issued while a transaction is open.
 
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::{Sqlite, SqliteConnection};
-use sqlx::{AssertSqlSafe, Connection, Row, SqlitePool};
+use sqlx::{AssertSqlSafe, Connection, Row};
+
+use crate::connection::{ConnectionHandle, ConnectionLease};
 
 /// The seam a unit test uses to hold one projection read between its document row and its
 /// sections, so a replacement committed in that window proves the read is one snapshot.
@@ -216,22 +218,20 @@ pub struct StoredProjection {
 /// replacement committed by another process between them is never half-visible: the caller sees
 /// every row of one version or the state that preceded it, never old documents beside new sections.
 ///
-/// **Never call this from inside a transaction on the same single-connection pool.** It takes its
-/// own connection for the read's duration, and a tenant pool holds one (`tenants.rs`), so a caller
-/// already inside a transaction deadlocks against itself — a failure it cannot see from outside.
+/// **Never call this from inside a transaction on the same single connection.** It takes its own
+/// lease for the read's duration, and a tenant handle owns one connection (`tenants.rs`), so a
+/// caller already inside a transaction deadlocks against itself — a failure it cannot see from
+/// outside.
 /// A caller holding a transaction calls [`read_document_in`] instead.
 ///
 /// `None` when the document has no projected row.
 pub async fn read_document(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<Option<StoredProjection>> {
-    let mut conn = match pool.acquire().await {
-        Ok(conn) => conn,
-        Err(error) => return storage("a connection could not be taken from the pool", &error),
-    };
-    let mut tx = match conn.begin_with("BEGIN DEFERRED").await {
+    let mut lease = ok!(acquire(connection).await);
+    let mut tx = match lease.begin_with("BEGIN DEFERRED").await {
         Ok(tx) => tx,
         Err(error) => return storage("the projection read could not be started", &error),
     };
@@ -419,17 +419,18 @@ pub async fn read_document_in(
 /// derived rows were dropped — the state a rebuild starts from — still answers here, and the
 /// classification it feeds must see it.
 pub async fn read_cursor(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<Option<Cursor>> {
+    let mut lease = ok!(acquire(connection).await);
     let row = sqlx::query(
         "SELECT projected_version, projected_commit, compiler_version, index_ready \
          FROM projection_cursors WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     match row {
         Ok(Some(row)) => SpokeResult::Ok(Some(Cursor {
@@ -560,12 +561,15 @@ pub async fn record_refresh(
 }
 
 /// Every target whose derived refresh is still owed, in key order.
-pub async fn read_pending_refreshes(pool: &SqlitePool) -> SpokeResult<Vec<(String, String, u64)>> {
+pub async fn read_pending_refreshes(
+    connection: &ConnectionHandle,
+) -> SpokeResult<Vec<(String, String, u64)>> {
+    let mut lease = ok!(acquire(connection).await);
     let rows = sqlx::query(
         "SELECT collection, entry_id, version FROM projection_refresh_pending \
          ORDER BY collection, entry_id",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *lease)
     .await;
     let rows = match rows {
         Ok(rows) => rows,
@@ -585,13 +589,14 @@ pub async fn read_pending_refreshes(pool: &SqlitePool) -> SpokeResult<Vec<(Strin
 /// this call names a different version, so its obligation survives — deleting by target alone
 /// would discard work no refresh has done.
 pub async fn clear_refreshes(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     discharged: &[(String, String, u64)],
 ) -> SpokeResult<()> {
     if discharged.is_empty() {
         return SpokeResult::Ok(());
     }
-    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
+    let mut lease = ok!(acquire(connection).await);
+    let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => tx,
         Err(error) => return storage("the refresh transaction could not be started", &error),
     };
@@ -634,13 +639,14 @@ pub async fn clear_refreshes(
 /// names a rebuild that rolled back and no reader sees rows at one compiler beside a stamp for
 /// another.
 ///
-/// No file-store call is issued here — the caller supplies the compiled rows — so the pool's single
+/// No file-store call is issued here — the caller supplies the compiled rows — so the tenant's one
 /// connection is never held across store I/O.
 pub async fn replace_document(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     predecessor: Option<&CursorFence>,
     rows: &ProjectionRows,
 ) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
     let document = &rows.document;
     let next = Cursor {
         version: document.version,
@@ -648,7 +654,7 @@ pub async fn replace_document(
         compiler: document.compiler.clone(),
         index_ready: index_ready(rows),
     };
-    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => tx,
         Err(error) => return storage("the projection transaction could not be started", &error),
     };
@@ -889,10 +895,11 @@ async fn write_index(conn: &mut SqliteConnection, rows: &ProjectionRows) -> Spok
 /// the fence still runs first, so an apply that landed in the meantime wins and this commits
 /// nothing.
 pub async fn replace_index(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     predecessor: Option<&CursorFence>,
     rows: &ProjectionRows,
 ) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
     let document = &rows.document;
     let next = Cursor {
         version: document.version,
@@ -900,7 +907,7 @@ pub async fn replace_index(
         compiler: document.compiler.clone(),
         index_ready: index_ready(rows),
     };
-    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => tx,
         Err(error) => return storage("the reindex transaction could not be started", &error),
     };
@@ -959,11 +966,13 @@ pub async fn replace_index(
 /// The names are `DERIVED_SET ∩ sqlite_master`: a name listed before its migration landed is
 /// skipped rather than refused, so a rebuild is safe on a tenant that has `0005` without `0006`
 /// (compass D17). Authoritative tables are not in the constant, so no drop here can reach one.
-pub async fn drop_derived(pool: &SqlitePool) -> SpokeResult<Vec<String>> {
-    let present: Result<Vec<String>, sqlx::Error> =
+pub async fn drop_derived(connection: &ConnectionHandle) -> SpokeResult<Vec<String>> {
+    let present: Result<Vec<String>, sqlx::Error> = {
+        let mut lease = ok!(acquire(connection).await);
         sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .fetch_all(pool)
-            .await;
+            .fetch_all(&mut *lease)
+            .await
+    };
     let present = match present {
         Ok(names) => names,
         Err(error) => return storage("the database's table names could not be listed", &error),
@@ -973,7 +982,7 @@ pub async fn drop_derived(pool: &SqlitePool) -> SpokeResult<Vec<String>> {
         .copied()
         .filter(|name| present.iter().any(|present| present == name))
         .collect();
-    drop_tables(pool, &held).await
+    drop_tables(connection, &held).await
 }
 
 /// Delete every named table's rows in one transaction, so a drop is all-or-nothing.
@@ -981,11 +990,12 @@ pub async fn drop_derived(pool: &SqlitePool) -> SpokeResult<Vec<String>> {
 /// A drop that commits table by table leaves an interrupted rebuild with documents but no
 /// sections — a state `read_document` would answer as projected. One transaction means a failure
 /// anywhere leaves every derived row exactly as it was.
-async fn drop_tables(pool: &SqlitePool, names: &[&str]) -> SpokeResult<Vec<String>> {
+async fn drop_tables(connection: &ConnectionHandle, names: &[&str]) -> SpokeResult<Vec<String>> {
     if names.is_empty() {
         return SpokeResult::Ok(Vec::new());
     }
-    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
+    let mut lease = ok!(acquire(connection).await);
+    let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => tx,
         Err(error) => return storage("the rebuild transaction could not be started", &error),
     };
@@ -1067,6 +1077,18 @@ fn corrupt<T>(column: &str, value: &str) -> SpokeResult<T> {
         format!("stored {column} {value:?} is not a value this layer writes"),
         None,
     )
+}
+
+/// Takes the store's one connection, or answers the shared refusal for a contended store.
+async fn acquire(connection: &ConnectionHandle) -> SpokeResult<ConnectionLease> {
+    match connection.acquire().await {
+        Ok(lease) => SpokeResult::Ok(lease),
+        Err(error) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the store connection could not be acquired: {error}"),
+            None,
+        ),
+    }
 }
 
 fn storage<T>(context: &str, error: &sqlx::Error) -> SpokeResult<T> {

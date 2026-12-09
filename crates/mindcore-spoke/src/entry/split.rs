@@ -162,16 +162,21 @@ impl SplitKnowledgePort {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if let SpokeResult::Reject(reject) =
-            activation::require_activated(&admitted.authority.pool).await
+            activation::require_activated(&admitted.authority.connection).await
         {
             return SpokeResult::Reject(reject);
         }
-        let registered =
-            match registered_collection(&admitted.authority.pool, &scope.scope_id).await {
+        let registered = {
+            let mut lease = match admitted.authority.connection.acquire().await {
+                Ok(lease) => lease,
+                Err(_) => return not_authorized(),
+            };
+            match registered_collection(&mut *lease, &scope.scope_id).await {
                 SpokeResult::Ok(Some(collection)) => collection,
                 SpokeResult::Ok(None) => return not_authorized(),
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
+            }
+        };
         let mut written = Vec::with_capacity(targets.len());
         for target in targets {
             let referenced = target
@@ -217,7 +222,13 @@ impl SplitKnowledgePort {
             dependencies,
             lease_expires_at: &lease,
         };
-        gate::write(&admitted.authority.pool, &store, &request, repos.services()).await
+        gate::write(
+            &admitted.authority.connection,
+            &store,
+            &request,
+            repos.services(),
+        )
+        .await
     }
 
     /// The digest `identity` is already bound to on this tenant, if any. It reads the same two
@@ -236,7 +247,7 @@ impl SplitKnowledgePort {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if let SpokeResult::Reject(reject) =
-            activation::require_activated(&admitted.authority.pool).await
+            activation::require_activated(&admitted.authority.connection).await
         {
             return SpokeResult::Reject(reject);
         }
@@ -245,7 +256,7 @@ impl SplitKnowledgePort {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         mindcore_sqlite::batch::recorded_request_digest(
-            &admitted.authority.pool,
+            &admitted.authority.connection,
             &mindcore_sqlite::batch::Declaration {
                 principal_id: &admitted.principal,
                 scope_id: &scope.scope_id,
@@ -291,7 +302,7 @@ impl SplitKnowledgePort {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if let SpokeResult::Reject(reject) =
-            activation::require_activated(&admitted.authority.pool).await
+            activation::require_activated(&admitted.authority.connection).await
         {
             return SpokeResult::Reject(reject);
         }
@@ -308,7 +319,9 @@ impl SplitKnowledgePort {
             mechanism,
             gate_request_id: &gate_request_id,
         };
-        match mindcore_sqlite::batch::declare_batch(&admitted.authority.pool, &declaration).await {
+        match mindcore_sqlite::batch::declare_batch(&admitted.authority.connection, &declaration)
+            .await
+        {
             SpokeResult::Ok(
                 mindcore_sqlite::batch::Declared::Fresh
                 | mindcore_sqlite::batch::Declared::Replayed,
@@ -402,8 +415,8 @@ impl SplitKnowledgePort {
 
     /// The authority identity the scope resolves to, for the in-process execution guard.
     ///
-    /// The tenant database file names one authority; two roots that share a tenant name resolve
-    /// to different files and therefore different guard keys.
+    /// The tenant's own directory names one authority; two roots that share a tenant name resolve
+    /// to different directories and therefore different guard keys.
     ///
     /// The unpaired refusal runs before `admitted`: a port the constructor rejected must refuse
     /// without opening the tenant, because `for_tenant` creates the tenant directory, database and
@@ -413,15 +426,9 @@ impl SplitKnowledgePort {
             return unpaired();
         }
         match self.admitted(scope).await {
-            SpokeResult::Ok(admitted) => SpokeResult::Ok(
-                admitted
-                    .authority
-                    .pool
-                    .connect_options()
-                    .get_filename()
-                    .display()
-                    .to_string(),
-            ),
+            SpokeResult::Ok(admitted) => {
+                SpokeResult::Ok(admitted.authority.directory.display().to_string())
+            }
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
@@ -455,16 +462,21 @@ impl SplitKnowledgePort {
         // §3.3 row 1 before any statement that opens a store: a cold tenant refuses without its
         // repository ever being created, and an initialization failure cannot mask the refusal.
         if let SpokeResult::Reject(reject) =
-            activation::require_activated(&admitted.authority.pool).await
+            activation::require_activated(&admitted.authority.connection).await
         {
             return SpokeResult::Reject(reject);
         }
-        let registered =
-            match registered_collection(&admitted.authority.pool, &scope.scope_id).await {
+        let registered = {
+            let mut lease = match admitted.authority.connection.acquire().await {
+                Ok(lease) => lease,
+                Err(_) => return not_authorized(),
+            };
+            match registered_collection(&mut *lease, &scope.scope_id).await {
                 SpokeResult::Ok(Some(collection)) => collection,
                 SpokeResult::Ok(None) => return not_authorized(),
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
+            }
+        };
         let request_id = match namespace.get(REQUEST_ID_MEMBER).and_then(Value::as_str) {
             Some(id) if !id.is_empty() && id.len() <= 128 => id.to_string(),
             _ => {
@@ -517,11 +529,17 @@ impl SplitKnowledgePort {
         };
         // §2.3 step 1b and §3.4: `unknown` is a receipt-lookup state, not a put result, and the gate
         // refuses it before answering — a put that published nothing never leaves here as `Ok`.
-        let receipt =
-            match gate::write(&admitted.authority.pool, &store, &request, repos.services()).await {
-                SpokeResult::Ok(receipt) => receipt,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
+        let receipt = match gate::write(
+            &admitted.authority.connection,
+            &store,
+            &request,
+            repos.services(),
+        )
+        .await
+        {
+            SpokeResult::Ok(receipt) => receipt,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         answer(entry, &request_id, &digest, receipt)
     }
 }

@@ -62,6 +62,8 @@ use crate::served_knowledge::{
     authorize_knowledge, refuse, storage_unavailable, MindKnowledgePort, ScopedKnowledgeTx,
 };
 use crate::ScopedPutGuard;
+use sqlx::Connection as _;
+
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
 pub mod admission;
@@ -219,7 +221,7 @@ impl MindReviewDecisions {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let rebuilt = match rebuild(
-            &admitted.db.pool,
+            &admitted.db.connection,
             admitted.store.as_ref(),
             document,
             &records,
@@ -232,7 +234,11 @@ impl MindReviewDecisions {
         // The listing is filtered by both halves of the read scope: the owner's collection must be in
         // the Mind's read set, and the owner row must be disclosed to this caller — the same predicate
         // the re-anchor applies before it writes. A hidden owner is not listed and cannot be decided.
-        let mut transaction = match admitted.db.pool.begin().await {
+        let mut lease = match admitted.db.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut transaction = match lease.begin().await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };

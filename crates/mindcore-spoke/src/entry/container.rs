@@ -42,7 +42,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
-use sqlx::SqlitePool;
+use mindcore_sqlite::ConnectionHandle;
 
 use mindcore_base::ir::MemoryGrantRow;
 use mindcore_knowledge::compiler;
@@ -251,22 +251,22 @@ impl Derivation {
 /// composes another identity and therefore misses here. A hit answers the row, never a wire shape:
 /// the fingerprint it carries stays server-side.
 pub async fn cached(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     derivation: &Derivation,
     binding: &Binding<'_>,
 ) -> SpokeResult<Option<CacheIdentity>> {
-    read_cache_identity(pool, &derivation.identity(binding).identity).await
+    read_cache_identity(connection, &derivation.identity(binding).identity).await
 }
 
 /// Prewarms the cache under `binding`, answering the identity it wrote: the write half of the same
 /// composition `cached` reads with.
 pub async fn remember(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     derivation: &Derivation,
     binding: &Binding<'_>,
 ) -> SpokeResult<CacheIdentity> {
     let identity = derivation.identity(binding);
-    match write_cache_identity(pool, &identity).await {
+    match write_cache_identity(connection, &identity).await {
         SpokeResult::Ok(()) => SpokeResult::Ok(identity),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }

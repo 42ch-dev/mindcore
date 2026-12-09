@@ -95,7 +95,11 @@ impl MindReviewDecisions {
         // a written operation, and the finish of this operation's proven write — and rolls back for the
         // one that must put. The put itself runs in the boundary's transaction (`ScopedKnowledgeTx`),
         // whose guard re-reads and re-validates the operation before it writes.
-        let mut probe = match admitted.db.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match admitted.db.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut probe = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(probe) => probe,
             Err(_) => return storage_unavailable(),
         };

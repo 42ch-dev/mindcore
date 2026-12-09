@@ -36,13 +36,13 @@ use mindcore_knowledge::store::{
 };
 use mindcore_spi::knowledge::{DocumentRef, KnowledgeError};
 use mindcore_sqlite::entry::{
-    read_intent_in, read_staged_commits, settle_intent, ClaimTarget, DependencyMove, FindingRow,
+    read_intent_in, read_staged_commits, settle_intent_on, ClaimTarget, DependencyMove, FindingRow,
     IntentTarget, ReceiptState, Settlement, StagedCommit, WriteIntent,
 };
 use serde::{Deserialize, Serialize};
 
+use mindcore_sqlite::{ConnectionHandle, ConnectionLease};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::SqlitePool;
 
 #[cfg(test)]
 use mindcore_sqlite::entry::read_intent;
@@ -93,13 +93,13 @@ pub enum Receipt {
 ///
 /// The reads are the spec's, in its order, each stopping before the next is attempted.
 pub async fn receipt(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     collection: &str,
     principal_id: &str,
     request_id: &str,
 ) -> SpokeResult<Receipt> {
-    match receipt_with(pool, store, collection, principal_id, request_id).await {
+    match receipt_with(connection, store, collection, principal_id, request_id).await {
         SpokeResult::Ok((answer, _)) => SpokeResult::Ok(answer),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
@@ -111,7 +111,7 @@ pub async fn receipt(
 /// answered from a receipt a concurrent repair wrote (or from one that was stored before the call
 /// began), so a caller that counts settlements must not count it as its own work.
 pub async fn receipt_with(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     collection: &str,
     principal_id: &str,
@@ -120,11 +120,11 @@ pub async fn receipt_with(
     // 1. The intent row for this principal's request in this Mind. An absent key is unknown before
     //    the store is consulted at all: another principal's records, and another Mind's row under
     //    the same id, are not this request's.
-    let intent = ok!(read_intent_in(pool, collection, principal_id, request_id).await);
+    let intent = ok!(read_intent_in(connection, collection, principal_id, request_id).await);
     let Some(intent) = intent else {
         return SpokeResult::Ok((Receipt::Unknown, false));
     };
-    receipt_of(pool, store, &intent).await
+    receipt_of(connection, store, &intent).await
 }
 
 /// Where one receipt decision's Git reads run.
@@ -155,7 +155,7 @@ impl ProofReads<'_> {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum WitnessSource<'a> {
     /// Read per target, as an ordinary receipt read always has.
-    Live(&'a SqlitePool),
+    Live(&'a ConnectionHandle),
     /// Read by the caller's SQL-only preparation, in target order.
     Prepared(&'a [Vec<StagedCommit>]),
 }
@@ -168,9 +168,9 @@ impl WitnessSource<'_> {
         target: &IntentTarget,
     ) -> SpokeResult<Vec<StagedCommit>> {
         match self {
-            Self::Live(pool) => {
+            Self::Live(connection) => {
                 read_staged_commits(
-                    pool,
+                    connection,
                     &intent.principal_id,
                     &intent.request_id,
                     &target.collection,
@@ -295,12 +295,12 @@ impl ProofReads<'_> {
 /// D41's freshness is untouched: the closing row read compares `attempt_seq`, so a row that moved
 /// after the caller's read answers `in_flight` exactly as it would behind a fresh read.
 pub(crate) async fn receipt_of(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     intent: &WriteIntent,
 ) -> SpokeResult<(Receipt, bool)> {
     let reads = ProofReads::Offloaded(store);
-    let witness = WitnessSource::Live(pool);
+    let witness = WitnessSource::Live(connection);
     let decision = match decide(&reads, &witness, intent).await {
         SpokeResult::Ok(decision) => decision,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -309,15 +309,22 @@ pub(crate) async fn receipt_of(
         Decision::Stored(stored) => {
             SpokeResult::Ok((answer(stored, ok!(stored_outcomes(intent))), false))
         }
-        Decision::Record(record) => settle_from_record(pool, store, intent, &record).await,
+        Decision::Record(record) => settle_from_record(connection, store, intent, &record).await,
         Decision::Proven(outcomes) => {
-            let wrote = ok!(repair(pool, store, intent, ReceiptState::Committed, &outcomes).await);
+            let wrote = ok!(repair(
+                connection,
+                store,
+                intent,
+                ReceiptState::Committed,
+                &outcomes
+            )
+            .await);
             SpokeResult::Ok((Receipt::Committed(outcomes), wrote))
         }
         Decision::InFlight => SpokeResult::Ok((Receipt::InFlight, false)),
         Decision::Undecided => {
             let closing = ok!(read_intent_in(
-                pool,
+                connection,
                 &intent.collection,
                 &intent.principal_id,
                 &intent.request_id,
@@ -336,14 +343,14 @@ pub(crate) async fn receipt_of(
 /// `false` on the flag means a concurrent repair won the guarded settle and this call only read
 /// the receipt it wrote.
 async fn settle_from_record(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     intent: &WriteIntent,
     record: &SettledRecord,
 ) -> SpokeResult<(Receipt, bool)> {
     let outcomes = ok!(outcomes_from_record(intent, record));
     let state = terminal_state(&outcomes);
-    let wrote = ok!(repair(pool, store, intent, state, &outcomes).await);
+    let wrote = ok!(repair(connection, store, intent, state, &outcomes).await);
     SpokeResult::Ok((answer(state, outcomes), wrote))
 }
 
@@ -703,7 +710,7 @@ fn operation(principal_id: &str, collection: &str, request_id: &str) -> SpokeRes
 /// published targets are exactly those the outcomes report published; the unpublished ones still
 /// hold this request's reservation when the record settles them, and I2 deletes exactly those.
 async fn repair(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     intent: &WriteIntent,
     state: ReceiptState,
@@ -728,16 +735,16 @@ async fn repair(
     {
         let _ownership = ownership;
         let moves = ok!(deps::observe_dependency_moves(store, intent).await);
-        return settle_proven(pool, intent, state, outcomes, &moves).await;
+        return settle_proven(connection, intent, state, outcomes, &moves).await;
     }
-    let worker_pool = pool.clone();
+    let worker_connection = connection.clone();
     let worker_intent = intent.clone();
     let worker_outcomes = outcomes.to_vec();
     let (wrote, _ownership) = match super::git_job(store, move |store| {
         let result = match deps::observe_dependency_moves_sync(store, &worker_intent) {
             SpokeResult::Ok(moves) => super::on_host(store.services(), async move {
                 settle_proven(
-                    &worker_pool,
+                    &worker_connection,
                     &worker_intent,
                     state,
                     &worker_outcomes,
@@ -767,7 +774,25 @@ async fn repair(
 /// its own — the release cleanup submits exactly this after its direct Git segment. `true` means
 /// this call wrote the terminal row.
 pub(crate) async fn settle_proven(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
+    intent: &WriteIntent,
+    state: ReceiptState,
+    outcomes: &[Outcome],
+    moves: &[DependencyMove],
+) -> SpokeResult<bool> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage_reject(),
+    };
+    settle_proven_on(&mut lease, intent, state, outcomes, moves).await
+}
+
+/// Transaction I2 on a lease the caller already holds.
+///
+/// The release cleanup and the fence's worker own one connection from `BEGIN` through their last
+/// statement, so they run I2 there instead of reacquiring the handle they are holding.
+pub(crate) async fn settle_proven_on(
+    lease: &mut ConnectionLease,
     intent: &WriteIntent,
     state: ReceiptState,
     outcomes: &[Outcome],
@@ -797,8 +822,8 @@ pub(crate) async fn settle_proven(
             ))
         }
     };
-    let wrote = ok!(settle_intent(
-        pool,
+    let wrote = ok!(settle_intent_on(
+        lease,
         &Settlement {
             collection: &intent.collection,
             principal_id: &intent.principal_id,
@@ -862,6 +887,15 @@ pub(crate) fn internal_reject(message: &str) -> SpokeReject {
         message: message.to_string(),
         details: None,
     }
+}
+
+/// The shared refusal for a contended or closed tenant connection.
+fn storage_reject<T>() -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        "mind storage is unavailable",
+        None,
+    )
 }
 
 /// The test-only per-root park registry shared by receipts, publication and sweep hooks.

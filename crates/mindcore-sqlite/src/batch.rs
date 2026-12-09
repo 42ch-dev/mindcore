@@ -7,13 +7,15 @@
 //! across a boundary write.
 //!
 //! The tables carry no tenant column — the database file is the tenant — so every function takes
-//! the tenant's pool and nothing else selects rows.
+//! the tenant's one connection and nothing else selects rows.
 
 use chrono::Utc;
 use serde_json::{Map, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
+use sqlx::{Connection as _, Row, Sqlite, SqliteConnection, Transaction};
+
+use crate::connection::{ConnectionHandle, ConnectionLease};
 
 macro_rules! ok {
     ($result:expr) => {
@@ -202,11 +204,15 @@ const SELECT_ONE: &str =
 /// its first row, so the caller compares `list_digest`: equal is a resume, different is an
 /// identity conflict. J1 is all-or-nothing, so an existing row means every row of that batch
 /// exists.
-pub async fn admit_batch(pool: &SqlitePool, rows: &[NewItem<'_>]) -> SpokeResult<Admit> {
+pub async fn admit_batch(
+    connection: &ConnectionHandle,
+    rows: &[NewItem<'_>],
+) -> SpokeResult<Admit> {
+    let mut lease = ok!(acquire(connection).await);
     let Some(first) = rows.first() else {
         return invalid("the batch declares no item");
     };
-    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
+    let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
         Ok(transaction) => transaction,
         Err(_) => return storage(),
     };
@@ -302,9 +308,10 @@ pub struct Declaration<'a> {
 /// the gate's own write intent an upgraded store carries from before that table existed. `None`
 /// means the identity is unbound, so a fresh declaration may bind it.
 pub async fn recorded_request_digest(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     declaration: &Declaration<'_>,
 ) -> SpokeResult<Option<String>> {
+    let mut lease = ok!(acquire(connection).await);
     let collection = crate::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(
         declaration.scope_id,
     ));
@@ -316,7 +323,7 @@ pub async fn recorded_request_digest(
     .bind(declaration.scope_id)
     .bind(declaration.batch_id)
     .bind(declaration.correction_round)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     match recorded {
         Ok(Some((digest,))) => return SpokeResult::Ok(Some(digest)),
@@ -330,7 +337,7 @@ pub async fn recorded_request_digest(
     .bind(&collection)
     .bind(declaration.principal_id)
     .bind(declaration.gate_request_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     match gate {
         Ok(gate) => SpokeResult::Ok(gate.map(|(digest,)| digest)),
@@ -376,16 +383,17 @@ pub enum Declared {
 ///   declaration and not admitted yet — so an identity recorded without an intent stays the
 ///   gate's until its own record says released.
 pub async fn declare_batch(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     declaration: &Declaration<'_>,
 ) -> SpokeResult<Declared> {
+    let mut lease = ok!(acquire(connection).await);
     if declaration.mechanism != GATE_MECHANISM && declaration.mechanism != SEQUENCE_MECHANISM {
         return invalid("unknown declaration mechanism");
     }
     let collection = crate::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(
         declaration.scope_id,
     ));
-    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
+    let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
         Ok(transaction) => transaction,
         Err(_) => return storage(),
     };
@@ -553,17 +561,18 @@ pub async fn declare_batch(
 /// `false` when the row was neither `prepared` nor `refused` — a caller that moved it owns it, and
 /// the caller answers from a re-read.
 pub async fn settle_item(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     key: &ItemKey<'_>,
     state: ItemState,
     evidence: &Map<String, Value>,
 ) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
     let encoded = match serde_json::to_string(evidence) {
         Ok(encoded) => encoded,
         Err(error) => return internal(format!("the evidence could not be encoded: {error}")),
     };
     let now = timestamp();
-    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
+    let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
         Ok(transaction) => transaction,
         Err(_) => return storage(),
     };
@@ -595,20 +604,21 @@ pub async fn settle_item(
 
 /// Every row of one batch in declared order.
 pub async fn read_batch(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     scope_id: &str,
     family: JournalFamily,
     batch_id: &str,
     correction_round: i64,
 ) -> SpokeResult<Vec<ItemRow>> {
+    let mut lease = ok!(acquire(connection).await);
     let rows: Result<Vec<SqliteRow>, sqlx::Error> = sqlx::query(SELECT_BATCH)
         .bind(principal_id)
         .bind(scope_id)
         .bind(family.name())
         .bind(batch_id)
         .bind(correction_round)
-        .fetch_all(pool)
+        .fetch_all(&mut *lease)
         .await;
     match rows {
         Ok(rows) => {
@@ -736,6 +746,18 @@ fn invalid<T>(message: &str) -> SpokeResult<T> {
 
 fn storage<T>() -> SpokeResult<T> {
     internal("mind storage is unavailable")
+}
+
+/// Takes the store's one connection, or answers the shared refusal for a contended store.
+async fn acquire(connection: &ConnectionHandle) -> SpokeResult<ConnectionLease> {
+    match connection.acquire().await {
+        Ok(lease) => SpokeResult::Ok(lease),
+        Err(error) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the store connection could not be acquired: {error}"),
+            None,
+        ),
+    }
 }
 
 #[cfg(test)]

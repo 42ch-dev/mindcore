@@ -11,13 +11,15 @@
 //! Evidence and a decision meet on one seven-member key, [`FindingKey`], so a recompute replaces
 //! the evidence row and leaves the decision joined to it (`D14`).
 //!
-//! Every statement takes the tenant's pool: the tables carry no tenant column, because the database
-//! file is the tenant.
+//! Every statement takes the tenant's one connection: the tables carry no tenant column, because
+//! the database file is the tenant.
 
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::Sqlite;
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{Connection as _, Row, SqliteConnection};
+
+use crate::connection::{ConnectionHandle, ConnectionLease};
 
 /// An anchor's owner, one fixed identity shape per kind (`derived-views-and-review.md` §3.3).
 ///
@@ -315,12 +317,13 @@ pub struct CitedShape {
 /// function of what was classified, never of what survived. Only the derived-set drop removes
 /// shapes.
 pub async fn write_cited_shapes(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     document_collection: &str,
     document_entry_id: &str,
     shapes: &[CitedShape],
 ) -> SpokeResult<()> {
-    let mut tx = ok!(begin(pool, "the cited shape write transaction").await);
+    let mut lease = ok!(acquire(connection).await);
+    let mut tx = ok!(begin(&mut lease, "the cited shape write transaction").await);
     for shape in shapes {
         let written = sqlx::query(
             "INSERT INTO anchor_cited_shapes \
@@ -347,10 +350,11 @@ pub async fn write_cited_shapes(
 
 /// Every stored cited shape of one document, ascending by version then section.
 pub async fn read_cited_shapes(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     document_collection: &str,
     document_entry_id: &str,
 ) -> SpokeResult<Vec<CitedShape>> {
+    let mut lease = ok!(acquire(connection).await);
     let rows = sqlx::query(
         "SELECT cited_version, section_id, fingerprint, digest \
          FROM anchor_cited_shapes \
@@ -359,7 +363,7 @@ pub async fn read_cited_shapes(
     )
     .bind(document_collection)
     .bind(document_entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *lease)
     .await;
     let rows = match rows {
         Ok(rows) => rows,
@@ -384,11 +388,12 @@ pub async fn read_cited_shapes(
 /// row it produces again keeps its key, so a joined decision stays joined. A row naming another
 /// document is refused rather than written, because it would survive the next replace.
 pub async fn replace_evidence(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     document_collection: &str,
     document_entry_id: &str,
     rows: &[Evidence],
 ) -> SpokeResult<()> {
+    let mut lease = ok!(acquire(connection).await);
     for row in rows {
         if row.key.document_collection != document_collection
             || row.key.document_entry_id != document_entry_id
@@ -400,7 +405,7 @@ pub async fn replace_evidence(
             );
         }
     }
-    let mut tx = ok!(begin(pool, "the evidence replace transaction").await);
+    let mut tx = ok!(begin(&mut lease, "the evidence replace transaction").await);
     let cleared = sqlx::query(
         "DELETE FROM finding_evidence WHERE document_collection = ? AND document_entry_id = ?",
     )
@@ -448,15 +453,12 @@ pub async fn replace_evidence(
 /// The join is on all seven members, so a decision left on a key the recompute no longer produces
 /// appears in no item here — it is retained and reads as orphaned through [`read_decisions`].
 pub async fn read_review_items(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     document_collection: &str,
     document_entry_id: &str,
 ) -> SpokeResult<Vec<ReviewItem>> {
-    let mut connection = match pool.acquire().await {
-        Ok(connection) => connection,
-        Err(error) => return storage("the review items could not be read", &error),
-    };
-    read_review_items_on(&mut connection, document_collection, document_entry_id).await
+    let mut lease = ok!(acquire(connection).await);
+    read_review_items_on(&mut lease, document_collection, document_entry_id).await
 }
 
 /// The review items on the caller's connection: a face that already holds the tenant's connection
@@ -537,8 +539,9 @@ pub async fn read_review_items_on(
 }
 
 /// Writes one review decision, replacing an earlier decision on the same key.
-pub async fn write_decision(pool: &SqlitePool, decision: &Decision) -> SpokeResult<()> {
-    let mut tx = ok!(begin(pool, "the review decision transaction").await);
+pub async fn write_decision(connection: &ConnectionHandle, decision: &Decision) -> SpokeResult<()> {
+    let mut lease = ok!(acquire(connection).await);
+    let mut tx = ok!(begin(&mut lease, "the review decision transaction").await);
     let written = upsert_decision(&mut tx, decision).await;
     if let Err(error) = written {
         return storage("the review decision could not be written", &error);
@@ -593,10 +596,11 @@ async fn upsert_decision(
 
 /// Every decision recorded for one document, orphans included.
 pub async fn read_decisions(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     document_collection: &str,
     document_entry_id: &str,
 ) -> SpokeResult<Vec<Decision>> {
+    let mut lease = ok!(acquire(connection).await);
     let rows = sqlx::query(
         "SELECT collection, owner_kind, owner_identity, document_collection, document_entry_id, \
                 section_id, finding_kind, document_version, status, reviewer, decided_at, note \
@@ -606,7 +610,7 @@ pub async fn read_decisions(
     )
     .bind(document_collection)
     .bind(document_entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *lease)
     .await;
     let rows = match rows {
         Ok(rows) => rows,
@@ -828,8 +832,9 @@ pub async fn finish_reanchor(
 
 /// The whole inbound index in one transaction: the index is a function of the retained records, so
 /// a pass replaces it rather than merging into it.
-pub async fn replace_inbound(pool: &SqlitePool, rows: &[Inbound]) -> SpokeResult<()> {
-    let mut tx = ok!(begin(pool, "the inbound index replace transaction").await);
+pub async fn replace_inbound(connection: &ConnectionHandle, rows: &[Inbound]) -> SpokeResult<()> {
+    let mut lease = ok!(acquire(connection).await);
+    let mut tx = ok!(begin(&mut lease, "the inbound index replace transaction").await);
     let cleared = sqlx::query("DELETE FROM lineage_inbound")
         .execute(&mut *tx)
         .await;
@@ -861,8 +866,12 @@ pub async fn replace_inbound(pool: &SqlitePool, rows: &[Inbound]) -> SpokeResult
 
 /// The whole `Supersedes` index in one transaction: like the inbound index it is a function of the
 /// retained records, so a pass replaces it rather than merging into it.
-pub async fn replace_supersedes(pool: &SqlitePool, rows: &[Supersedes]) -> SpokeResult<()> {
-    let mut tx = ok!(begin(pool, "the supersedes index replace transaction").await);
+pub async fn replace_supersedes(
+    connection: &ConnectionHandle,
+    rows: &[Supersedes],
+) -> SpokeResult<()> {
+    let mut lease = ok!(acquire(connection).await);
+    let mut tx = ok!(begin(&mut lease, "the supersedes index replace transaction").await);
     let cleared = sqlx::query("DELETE FROM supersedes_index")
         .execute(&mut *tx)
         .await;
@@ -895,21 +904,21 @@ pub async fn replace_supersedes(pool: &SqlitePool, rows: &[Supersedes]) -> Spoke
 
 /// Every inbound binding naming one target document.
 pub async fn read_inbound(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     target_collection: &str,
     target_entry_id: &str,
 ) -> SpokeResult<Vec<Inbound>> {
-    read_inbound_rows(pool, INBOUND_ROWS, target_collection, target_entry_id).await
+    read_inbound_rows(connection, INBOUND_ROWS, target_collection, target_entry_id).await
 }
 
 /// Every inbound binding whose source document is this one: the targets a finding read ensures.
 pub async fn read_inbound_by_source(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     source_collection: &str,
     source_entry_id: &str,
 ) -> SpokeResult<Vec<Inbound>> {
     read_inbound_rows(
-        pool,
+        connection,
         INBOUND_ROWS_BY_SOURCE,
         source_collection,
         source_entry_id,
@@ -935,15 +944,16 @@ const INBOUND_ROWS_BY_SOURCE: &str = "SELECT target_collection, target_entry_id,
 
 /// Runs one of the two inbound reads and decodes its rows.
 async fn read_inbound_rows(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     sql: &'static str,
     first: &str,
     second: &str,
 ) -> SpokeResult<Vec<Inbound>> {
+    let mut lease = ok!(acquire(connection).await);
     let rows = sqlx::query(sql)
         .bind(first)
         .bind(second)
-        .fetch_all(pool)
+        .fetch_all(&mut *lease)
         .await;
     let rows = match rows {
         Ok(rows) => rows,
@@ -964,7 +974,11 @@ async fn read_inbound_rows(
 }
 
 /// Writes one container cache identity, replacing an earlier row with the same identity.
-pub async fn write_cache_identity(pool: &SqlitePool, identity: &CacheIdentity) -> SpokeResult<()> {
+pub async fn write_cache_identity(
+    connection: &ConnectionHandle,
+    identity: &CacheIdentity,
+) -> SpokeResult<()> {
+    let mut lease = ok!(acquire(connection).await);
     let written = sqlx::query(
         "INSERT INTO container_cache_keys (\
              identity, path, visible_children, metadata, authorization_fingerprint, \
@@ -981,7 +995,7 @@ pub async fn write_cache_identity(pool: &SqlitePool, identity: &CacheIdentity) -
     .bind(identity.metadata.to_string())
     .bind(&identity.authorization_fingerprint)
     .bind(&identity.compiler_version)
-    .execute(pool)
+    .execute(&mut *lease)
     .await;
     match written {
         Ok(_) => SpokeResult::Ok(()),
@@ -995,16 +1009,17 @@ pub async fn write_cache_identity(pool: &SqlitePool, identity: &CacheIdentity) -
 /// cache populated at high privilege cannot serve a read at lower privilege, because the identities
 /// differ.
 pub async fn read_cache_identity(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     identity: &str,
 ) -> SpokeResult<Option<CacheIdentity>> {
+    let mut lease = ok!(acquire(connection).await);
     let row = sqlx::query(
         "SELECT identity, path, visible_children, metadata, authorization_fingerprint, \
                 compiler_version \
          FROM container_cache_keys WHERE identity = ?",
     )
     .bind(identity)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     let row = match row {
         Ok(row) => row,
@@ -1075,11 +1090,11 @@ fn stored_integer(value: u64, column: &str) -> SpokeResult<i64> {
     }
 }
 
-async fn begin(
-    pool: &SqlitePool,
+async fn begin<'a>(
+    lease: &'a mut ConnectionLease,
     context: &str,
-) -> SpokeResult<sqlx::Transaction<'static, Sqlite>> {
-    match pool.begin_with("BEGIN IMMEDIATE").await {
+) -> SpokeResult<sqlx::Transaction<'a, Sqlite>> {
+    match lease.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => SpokeResult::Ok(tx),
         Err(error) => storage(context, &error),
     }
@@ -1089,6 +1104,18 @@ async fn commit(tx: sqlx::Transaction<'_, Sqlite>, context: &str) -> SpokeResult
     match tx.commit().await {
         Ok(()) => SpokeResult::Ok(()),
         Err(error) => storage(context, &error),
+    }
+}
+
+/// Takes the store's one connection, or answers the shared refusal for a contended store.
+async fn acquire(connection: &ConnectionHandle) -> SpokeResult<ConnectionLease> {
+    match connection.acquire().await {
+        Ok(lease) => SpokeResult::Ok(lease),
+        Err(error) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the store connection could not be acquired: {error}"),
+            None,
+        ),
     }
 }
 

@@ -38,8 +38,8 @@ use mindcore_spi::HostServices;
 use mindcore_sqlite::projection::{
     self, CursorFence, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow,
 };
+use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::SqlitePool;
 
 /// What one catch-up did with one document, for its caller and the derived refresh (compass D16).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,11 +67,17 @@ pub enum CatchUpOutcome {
 /// The walk over a bare host, for the crate's own tests: the compiler runs where it is submitted.
 #[cfg(test)]
 async fn catch_up_bare(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &dyn DocumentStore,
     document: &DocumentRef,
 ) -> SpokeResult<CatchUpOutcome> {
-    catch_up(pool, store, &HostServices::single_threaded(), document).await
+    catch_up(
+        connection,
+        store,
+        &HostServices::single_threaded(),
+        document,
+    )
+    .await
 }
 
 /// How many times one invocation re-reads the chain and the cursor before it gives up.
@@ -92,7 +98,7 @@ const PASSES: u8 = 4;
 /// storage failure — it is the corruption §2.2 refuses, and the caller decides what serving means
 /// for a document whose projection disagrees with its head.
 pub async fn catch_up(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &dyn DocumentStore,
     services: &HostServices,
     document: &DocumentRef,
@@ -113,7 +119,9 @@ pub async fn catch_up(
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let stored =
-            match projection::read_cursor(pool, &document.collection, &document.entry_id).await {
+            match projection::read_cursor(connection, &document.collection, &document.entry_id)
+                .await
+            {
                 SpokeResult::Ok(stored) => stored,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
@@ -121,7 +129,7 @@ pub async fn catch_up(
         // so a competing writer's apply — a step, a reindex or a rebuild back onto an older
         // compiler — lands here and is what the rest of the pass re-plans against.
         #[cfg(test)]
-        step_seam::interleave(pool).await;
+        step_seam::interleave(connection).await;
         let classified = planner::plan(stored.as_ref().map(classified_cursor).as_ref(), &chain);
         // §3.2 (compass D13): a compiler mismatch is the walk's precondition, not its first step.
         // The cursor's own version's blob is compiled outside any transaction and its rows are
@@ -134,7 +142,7 @@ pub async fn catch_up(
                 // snapshot: the seam window above is exactly where a competing writer lands, and
                 // a stale decision here would either rebuild on a foreign stamp or refuse a
                 // document another writer has moved.
-                let unchanged = match decided_on(pool, document, cursor).await {
+                let unchanged = match decided_on(connection, document, cursor).await {
                     SpokeResult::Ok(unchanged) => unchanged,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
@@ -156,7 +164,7 @@ pub async fn catch_up(
                         ),
                     );
                 }
-                match rebuild(pool, store, services, document, cursor).await {
+                match rebuild(connection, store, services, document, cursor).await {
                     SpokeResult::Ok(true) => {
                         rebuilt = true;
                         rebuilt_at = Some((cursor.version, cursor.commit.clone()));
@@ -184,7 +192,7 @@ pub async fn catch_up(
                     // No cursor at either read: the document exists at neither side, so there is
                     // nothing a competitor could have moved under this pass.
                     None => true,
-                    Some(cursor) => match decided_on(pool, document, cursor).await {
+                    Some(cursor) => match decided_on(connection, document, cursor).await {
                         SpokeResult::Ok(unchanged) => unchanged,
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     },
@@ -210,7 +218,9 @@ pub async fn catch_up(
             }
             Plan::Reindex { version, commit } => {
                 let rows =
-                    match reindex_rows(pool, store, services, document, version, &commit).await {
+                    match reindex_rows(connection, store, services, document, version, &commit)
+                        .await
+                    {
                         SpokeResult::Ok(Some(rows)) => rows,
                         SpokeResult::Ok(None) => {
                             if !retry(&mut losses) {
@@ -221,7 +231,8 @@ pub async fn catch_up(
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
                 let predecessor = stored.as_ref().map(|cursor| cursor.fence());
-                let held = match projection::replace_index(pool, predecessor.as_ref(), &rows).await
+                let held = match projection::replace_index(connection, predecessor.as_ref(), &rows)
+                    .await
                 {
                     SpokeResult::Ok(held) => held,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -252,12 +263,13 @@ pub async fn catch_up(
                         }
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
-                    let held = match projection::replace_document(pool, predecessor.as_ref(), &rows)
-                        .await
-                    {
-                        SpokeResult::Ok(held) => held,
-                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                    };
+                    let held =
+                        match projection::replace_document(connection, predecessor.as_ref(), &rows)
+                            .await
+                        {
+                            SpokeResult::Ok(held) => held,
+                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                        };
                     if !held {
                         lost = true;
                         break;
@@ -313,7 +325,7 @@ pub struct CollectionOutcome {
 /// than aborting the collection — §2.2 refuses one document, not the invocation — while a storage
 /// refusal propagates, because a listing that failed is not an empty collection.
 pub async fn catch_up_collection(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     collection: &str,
 ) -> SpokeResult<CollectionOutcome> {
@@ -331,7 +343,7 @@ pub async fn catch_up_collection(
     };
     let mut documents = Vec::with_capacity(heads.len());
     for head in &heads {
-        match catch_up(pool, store, store.services(), &head.document).await {
+        match catch_up(connection, store, store.services(), &head.document).await {
             SpokeResult::Ok(outcome) => documents.push((head.document.clone(), outcome)),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
@@ -350,11 +362,11 @@ pub async fn catch_up_collection(
 /// The rebuild and the `Plan::None` answer decide on this read; a step or a reindex needs it not,
 /// because its write carries the §2.1 fence, which is the decision.
 async fn decided_on(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     document: &DocumentRef,
     stored: &projection::Cursor,
 ) -> SpokeResult<bool> {
-    match projection::read_cursor(pool, &document.collection, &document.entry_id).await {
+    match projection::read_cursor(connection, &document.collection, &document.entry_id).await {
         SpokeResult::Ok(Some(fresh)) => SpokeResult::Ok(
             fresh.version == stored.version
                 && fresh.commit == stored.commit
@@ -374,7 +386,7 @@ async fn decided_on(
 /// advances, through the same fence as an apply. `false` is a lost fence or a history that moved
 /// under the read, which the caller answers by re-planning rather than writing.
 async fn rebuild(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &dyn DocumentStore,
     services: &HostServices,
     document: &DocumentRef,
@@ -389,7 +401,7 @@ async fn rebuild(
         SpokeResult::Ok(None) => return SpokeResult::Ok(false),
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    projection::replace_document(pool, Some(&cursor.fence()), &rows).await
+    projection::replace_document(connection, Some(&cursor.fence()), &rows).await
 }
 
 /// Count one lost fence (§2.1) and answer whether the invocation may re-plan.
@@ -580,7 +592,7 @@ async fn step_rows(
 /// and it is not a licence to re-derive content: the caller writes the two index tables and
 /// nothing else. `None` means the history moved under the read, exactly as for a step.
 async fn reindex_rows(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &dyn DocumentStore,
     services: &HostServices,
     document: &DocumentRef,
@@ -633,7 +645,8 @@ async fn reindex_rows(
     // Readiness is coverage of the sections the stored step wrote, and the content rows the cursor
     // names are carried through untouched: only the two index tables are rewritten.
     let stored =
-        match projection::read_document(pool, &document.collection, &document.entry_id).await {
+        match projection::read_document(connection, &document.collection, &document.entry_id).await
+        {
             SpokeResult::Ok(stored) => stored,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -763,12 +776,12 @@ pub(crate) mod step_seam {
     static SLOTS: std::sync::Mutex<std::collections::BTreeMap<usize, Pair>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-    fn key(pool: &SqlitePool) -> usize {
+    fn key(connection: &ConnectionHandle) -> usize {
         std::ptr::from_ref(pool) as usize
     }
 
     /// Install the test's channels: the pool's next pass suspends after its cursor read.
-    pub(crate) fn install(pool: &SqlitePool, pair: Pair) {
+    pub(crate) fn install(connection: &ConnectionHandle, pair: Pair) {
         SLOTS
             .lock()
             .expect("step seam lock")
@@ -776,7 +789,7 @@ pub(crate) mod step_seam {
     }
 
     /// Suspend the walk until the test answers, if a test installed a seam.
-    pub(crate) async fn interleave(pool: &SqlitePool) {
+    pub(crate) async fn interleave(connection: &ConnectionHandle) {
         let installed = SLOTS.lock().expect("step seam lock").remove(&key(pool));
         let (to_test, mut from_test) = match installed {
             Some(pair) => pair,

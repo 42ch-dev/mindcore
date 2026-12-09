@@ -36,7 +36,11 @@ impl MindReviewDecisions {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match db.pool.begin().await {
+        let mut lease = match db.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };

@@ -46,7 +46,11 @@ impl MindReviewDecisions {
         };
         // One transaction re-checks admission, disclosure and the evidence, and writes the decision:
         // a withdrawal or a removed finding between the probe and this write leaves no mutation.
-        let mut transaction = match admitted.db.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match admitted.db.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
