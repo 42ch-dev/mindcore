@@ -37,7 +37,10 @@ use mindcore_spi::knowledge::DocumentRef;
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort, ScopedKnowledgeBoundary};
-use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, StoreError, TenantAuthorities};
+use mindcore_sqlite::{
+    ConnectionHandle, MindStore, RoutedKnowledgeStore, StoreError, TenantAuthorities,
+    TransactionGuard,
+};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::memory_candidates_review_request::Decision as ReviewDecision;
 use spoke_schemas::{
@@ -262,10 +265,10 @@ pub struct MindView {
 /// One client: the store handle every call shares, the caller it admits and the journal root its
 /// Minds publish under. It has no JavaScript constructor either — `openClient` is the one way.
 ///
-/// There is no `close`: a client lives as long as its host holds it, and the store pool is closed
-/// when the client is garbage-collected and the process exits. A host that must release a database
-/// file drops every client and view over it; nothing here can do that on the host's behalf, because
-/// the store is shared with the views it handed out.
+/// There is no `close`: a client lives as long as its host holds it, and the store's connection is
+/// closed when the client is garbage-collected and the process exits. A host that must release a
+/// database file drops every client and view over it; nothing here can do that on the host's behalf,
+/// because the store is shared with the views it handed out.
 #[napi]
 pub struct MindcoreClient {
     store: Arc<MindStore>,
@@ -423,7 +426,7 @@ fn store_path_refusal(path: &Path, error: &std::io::Error) -> SpokeReject {
 /// What a store that failed to open actually reported, as the refusal's two members.
 ///
 /// The kind is the failure's own: the io error's `ErrorKind` when sqlx hands one through,
-/// otherwise the pool, migration or database error's name, and for a database error its SQLite
+/// otherwise the migration, protocol or database error's name, and for a database error its SQLite
 /// code — the one fact a host can act on. `"other"` is never invented in place of a real answer.
 ///
 /// A schema refusal never reaches this projection: it has its own envelope (`into_spoke_reject`),
@@ -452,14 +455,45 @@ fn store_open_details(path: &Path, error: &sqlx::Error) -> Option<Map<String, Va
     Some(details)
 }
 
+/// A store `MindStore::open` refused, as the refusal the addon answers.
+///
+/// A schema refusal keeps its own envelope. Every other failure is the open's, named with the path
+/// the host is to fix: `store_open_details` projects a sqlx failure's kind, and a store state
+/// outside that set answers its own message as the kind, exactly as that projection's fallback
+/// does.
+fn store_open_refusal(path: &Path, error: StoreError) -> SpokeReject {
+    match error {
+        StoreError::Schema(refusal) => refusal.into_spoke_reject(),
+        StoreError::Sqlx(sqlx_error) => SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message: format!(
+                "storePath {} could not be opened: {sqlx_error}",
+                path.display()
+            ),
+            details: store_open_details(path, &sqlx_error),
+        },
+        other => SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message: format!("storePath {} could not be opened: {other}", path.display()),
+            details: Some(Map::from_iter([
+                (
+                    "storePath".to_string(),
+                    Value::String(path.display().to_string()),
+                ),
+                ("kind".to_string(), Value::String(other.to_string())),
+            ])),
+        },
+    }
+}
+
 /// The io failure that makes `path` unusable as a store file, if any.
 ///
 /// Two probes, both synchronous and cheap. The first follows any symlink and refuses a name that
 /// resolves to something that is not a file — a directory, a device — which SQLite would answer
 /// with a generic "unable to open database file" naming neither the path nor the reason. The second opens the path for writing and closes it
-/// again, which is exactly what building the pool does: a parent that refuses writes, or a
-/// read-only file, is the caller's own path and is reported as such before any pool exists. The
-/// empty file this probe creates is a database SQLite initializes normally.
+/// again, which is exactly what opening the store's connection does: a parent that refuses writes,
+/// or a read-only file, is the caller's own path and is reported as such before any connection
+/// exists. The empty file this probe creates is a database SQLite initializes normally.
 ///
 /// Whatever survives both probes and still fails is not about the name: a database another process
 /// holds locked, a migration that refuses the file, a full disk. That is the environment's.
@@ -519,15 +553,7 @@ pub async fn open_client(options: ClientOptions) -> ClientResult {
             journal_root,
             authenticated: None,
         }),
-        Err(StoreError::Schema(refusal)) => ClientResult::refused(&refusal.into_spoke_reject()),
-        Err(StoreError::Sqlx(error)) => ClientResult::refused(&SpokeReject {
-            code: SpokeRejectCode::InternalError,
-            message: format!(
-                "storePath {} could not be opened: {error}",
-                store_path.display()
-            ),
-            details: store_open_details(&store_path, &error),
-        }),
+        Err(error) => ClientResult::refused(&store_open_refusal(&store_path, error)),
     }
 }
 
@@ -570,7 +596,7 @@ async fn prepared_journal_root(journal_dir: Option<&str>) -> Result<Option<PathB
 ///
 /// The caller names the authority root and the tenant once, at open; the binding opens the
 /// tenant's authority database and repository through [`TenantAuthorities`], opens the Mind
-/// store on the very database the tenant's pool serves, performs the served host's activation
+/// store on the very database the tenant's connection serves, performs the served host's activation
 /// duty (open the repository leaf, seed the tenant's knowledge claims) and builds the same
 /// routed knowledge port the served face composes. No later call selects a principal, a tenant,
 /// a repository or a scope, and the binding adds no admission rule of its own:
@@ -600,25 +626,13 @@ pub async fn open_authenticated_client(options: AuthenticatedClientOptions) -> C
         SpokeResult::Ok(authority) => authority,
         SpokeResult::Reject(reject) => return ClientResult::refused(&reject),
     };
-    let database = match authority_database(&authority.pool).await {
+    let database = match authority_database(&authority.connection).await {
         SpokeResult::Ok(database) => database,
         SpokeResult::Reject(reject) => return ClientResult::refused(&reject),
     };
     let store = match MindStore::open(&database).await {
         Ok(store) => store,
-        Err(StoreError::Schema(refusal)) => {
-            return ClientResult::refused(&refusal.into_spoke_reject())
-        }
-        Err(StoreError::Sqlx(error)) => {
-            return ClientResult::refused(&SpokeReject {
-                code: SpokeRejectCode::InternalError,
-                message: format!(
-                    "storePath {} could not be opened: {error}",
-                    database.display()
-                ),
-                details: store_open_details(&database, &error),
-            })
-        }
+        Err(error) => return ClientResult::refused(&store_open_refusal(&database, error)),
     };
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     // The served host's activation duty, in its order: open the tenant's repository leaf, then
@@ -628,7 +642,7 @@ pub async fn open_authenticated_client(options: AuthenticatedClientOptions) -> C
         return ClientResult::refused(&reject);
     }
     if let SpokeResult::Reject(reject) =
-        mindcore_spoke::entry::activation::activate(&authority.pool).await
+        mindcore_spoke::entry::activation::activate(&authority.connection).await
     {
         return ClientResult::refused(&reject);
     }
@@ -669,15 +683,25 @@ pub async fn open_authenticated_client(options: AuthenticatedClientOptions) -> C
     })
 }
 
-/// The authority database file a tenant's pool serves.
+/// The authority database file a tenant's connection serves.
 ///
 /// `Mind::open_authenticated` requires the Mind store and the composition's authority to name
-/// one file; deriving it from the tenant's own live pool is what proves that pairing from the
-/// opened store rather than trusting a second spelling of the path.
-async fn authority_database(pool: &sqlx::SqlitePool) -> SpokeResult<PathBuf> {
+/// one file; deriving it from the tenant's own live connection is what proves that pairing from
+/// the opened store rather than trusting a second spelling of the path.
+async fn authority_database(connection: &ConnectionHandle) -> SpokeResult<PathBuf> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(error) => {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the tenant authority database cannot be read: {error}"),
+                None,
+            )
+        }
+    };
     let file: Result<String, sqlx::Error> =
         sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
-            .fetch_one(pool)
+            .fetch_one(&mut *lease)
             .await;
     match file {
         Ok(file) if !file.is_empty() => SpokeResult::Ok(PathBuf::from(file)),
@@ -759,7 +783,7 @@ pub async fn client_get_mind(client: &MindcoreClient, id: String) -> MindResult 
 }
 
 /// Provision the subject row a memory write needs, the duty an embedding host performs before
-/// `capture`: one transaction of the client's pool, committed.
+/// `capture`: one transaction on the client's connection, committed.
 #[napi]
 pub async fn client_ensure_subject(
     client: &MindcoreClient,
@@ -770,8 +794,18 @@ pub async fn client_ensure_subject(
         SpokeResult::Ok(principal) => principal,
         SpokeResult::Reject(reject) => return settle::<()>(SpokeResult::Reject(reject)),
     };
-    let mut tx = match client.store.pool().begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
+    let mut lease = match client.store.connection().acquire().await {
+        Ok(lease) => lease,
+        Err(error) => {
+            return settle::<()>(spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the subject write cannot start: {error}"),
+                None,
+            ))
+        }
+    };
+    let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+        Ok(transaction) => transaction,
         Err(error) => {
             return settle::<()>(spoke_reject(
                 SpokeRejectCode::InternalError,
@@ -783,13 +817,13 @@ pub async fn client_ensure_subject(
     let adapter = MemoryAdapter::new(false);
     let stage = adapter
         .ensure_subject(
-            &mut tx,
+            &mut transaction,
             &principal,
             json!({ "space_id": mind_id, "subject_id": subject_id }),
         )
         .await;
     let settled = match stage {
-        SpokeResult::Ok(MemoryStage::Ready(_)) => match tx.commit().await {
+        SpokeResult::Ok(MemoryStage::Ready(_)) => match transaction.commit().await {
             Ok(()) => SpokeResult::Ok(()),
             Err(error) => SpokeResult::Reject(SpokeReject {
                 code: SpokeRejectCode::InternalError,
@@ -797,12 +831,20 @@ pub async fn client_ensure_subject(
                 details: None,
             }),
         },
-        SpokeResult::Ok(stage) => SpokeResult::Reject(SpokeReject {
-            code: SpokeRejectCode::InternalError,
-            message: format!("the adapter answered an unexpected stage: {stage:?}"),
-            details: None,
-        }),
-        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        SpokeResult::Ok(stage) => {
+            // A stage the adapter never ended still wrote on this transaction: end it here so the
+            // refusal leaves no rows behind and the connection stays servable.
+            let _ = transaction.rollback().await;
+            SpokeResult::Reject(SpokeReject {
+                code: SpokeRejectCode::InternalError,
+                message: format!("the adapter answered an unexpected stage: {stage:?}"),
+                details: None,
+            })
+        }
+        SpokeResult::Reject(reject) => {
+            let _ = transaction.rollback().await;
+            SpokeResult::Reject(reject)
+        }
     };
     settle(settled)
 }
@@ -1754,7 +1796,7 @@ mod tests {
     /// written is refused by the write probe. Both name `storePath`.
     #[cfg(unix)]
     #[test]
-    fn a_store_path_that_is_not_a_file_is_refused_before_the_pool() {
+    fn a_store_path_that_is_not_a_file_is_refused_before_the_connection() {
         let scratch = tempfile::TempDir::new().expect("a scratch directory");
         let scratch_path = canonical(scratch.path());
 
@@ -1955,6 +1997,8 @@ mod tests {
     /// kind and version sets travel in `details`, not as an opaque internal error.
     #[test]
     fn a_newer_store_is_refused_by_name_at_the_addon_boundary() {
+        use sqlx::Connection as _;
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -1968,24 +2012,22 @@ mod tests {
                 .expect("create the store")
                 .close()
                 .await;
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(
-                    sqlx::sqlite::SqliteConnectOptions::new()
-                        .filename(&store_path)
-                        .create_if_missing(true),
-                )
-                .await
-                .expect("open a raw pool on the store file");
+            let mut connection = sqlx::sqlite::SqliteConnection::connect_with(
+                &sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&store_path)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("open a raw connection on the store file");
             sqlx::query(
                 "INSERT INTO _sqlx_migrations \
                  (version, description, success, checksum, execution_time) \
                  VALUES (9999, 'newer than this build', TRUE, x'00', -1)",
             )
-            .execute(&pool)
+            .execute(&mut connection)
             .await
             .expect("record a version this build does not embed");
-            pool.close().await;
+            connection.close().await.expect("close the raw connection");
         });
 
         let result = runtime.block_on(open_client(ClientOptions {
@@ -2023,6 +2065,8 @@ mod tests {
     /// byte-identical instead of being rewritten and reported as an untyped internal error.
     #[test]
     fn a_newer_tenant_authority_is_refused_by_name_before_wal_rewrites_it() {
+        use sqlx::Connection as _;
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -2034,22 +2078,20 @@ mod tests {
         let database = tenant_dir.join("authority.sqlite3");
 
         runtime.block_on(async {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(
-                    sqlx::sqlite::SqliteConnectOptions::new()
-                        .filename(&database)
-                        .create_if_missing(true),
-                )
-                .await
-                .expect("open a raw pool on the authority file");
+            let mut connection = sqlx::sqlite::SqliteConnection::connect_with(
+                &sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&database)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("open a raw connection on the authority file");
             sqlx::query(
                 "CREATE TABLE _sqlx_migrations (\
                  version BIGINT PRIMARY KEY, description TEXT NOT NULL, \
                  installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
                  success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)",
             )
-            .execute(&pool)
+            .execute(&mut connection)
             .await
             .expect("the migration table a newer build writes");
             sqlx::query(
@@ -2057,23 +2099,23 @@ mod tests {
                  (version, description, success, checksum, execution_time) \
                  VALUES (9999, 'newer than this build', TRUE, x'00', -1)",
             )
-            .execute(&pool)
+            .execute(&mut connection)
             .await
             .expect("record a version this build does not embed");
-            pool.close().await;
+            connection.close().await.expect("close the raw connection");
         });
         let before = std::fs::read(&database).expect("read the authority file");
         let journal_mode: String = runtime.block_on(async {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
-                .await
-                .expect("read the journal mode");
+            let mut connection = sqlx::sqlite::SqliteConnection::connect_with(
+                &sqlx::sqlite::SqliteConnectOptions::new().filename(&database),
+            )
+            .await
+            .expect("read the journal mode");
             let mode = sqlx::query_scalar("PRAGMA journal_mode")
-                .fetch_one(&pool)
+                .fetch_one(&mut connection)
                 .await
                 .expect("read the journal mode");
-            pool.close().await;
+            connection.close().await.expect("close the raw connection");
             mode
         });
         assert_eq!(journal_mode, "delete", "the fixture is a non-WAL database");
@@ -2124,6 +2166,7 @@ mod tests {
                 Err(mindcore_sqlite::StoreError::Schema(refusal)) => {
                     panic!("garbage is a storage failure, not a schema refusal: {refusal:?}")
                 }
+                Err(other) => panic!("garbage is not a database: {other}"),
             }
         });
         let details = store_open_details(&store_path, &error).expect("details");
@@ -2529,7 +2572,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the tenant repository: {reject:?}"),
         };
         match mindcore_spoke::entry::catchup::catch_up_collection(
-            &client.store.pool(),
+            &client.store.connection(),
             store.as_ref(),
             &collection,
         )
@@ -2715,7 +2758,8 @@ mod tests {
         );
         // The open performed the served host's activation duty: a gate write below needs it, and
         // nothing in this test seeds it.
-        match mindcore_spoke::entry::activation::require_activated(&client.store.pool()).await {
+        match mindcore_spoke::entry::activation::require_activated(&client.store.connection()).await
+        {
             SpokeResult::Ok(()) => {}
             SpokeResult::Reject(reject) => {
                 panic!("the authenticated open did not activate the tenant: {reject:?}")
