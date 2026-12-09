@@ -331,12 +331,12 @@ where
         }
         // A submission that panicked never took the guard: this frame's owner abandons it as it
         // drops, on the host's executor.
-        Err(_) => return Err(blocking_failure()),
+        Err(_) => return Err(join_failed()),
     };
     // A host answers only once its job returned or its callback was dropped. A guard still held
     // here was never claimed, and the owner hands it to `abandon` as this call returns.
     if owner.is_held() {
-        return Err(blocking_failure());
+        return Err(join_failed());
     }
     into_result(outcome)
 }
@@ -400,7 +400,7 @@ fn into_result<T: 'static>(
                 panic!("the host blocking service answered another type than its job returned")
             }
         },
-        Err(_) => Err(blocking_failure()),
+        Err(_) => Err(join_failed()),
     }
 }
 
@@ -435,10 +435,8 @@ impl Drop for Marking {
 /// The one refusal a blocking job that did not finish answers.
 ///
 /// Fixed message and details on purpose: nothing from the worker's internals — the
-/// panic payload included — may reach the caller's refusal. A host composition that runs a
-/// job on its caller instead of a worker answers this same refusal when the job panicked, so
-/// one fact has one shape wherever it is observed.
-pub fn blocking_failure() -> SpiError {
+/// panic payload included — may reach the caller's refusal.
+fn join_failed() -> SpiError {
     let mut details = Map::new();
     details.insert("kind".to_string(), json!("blocking_join_failed"));
     details.insert("retry_class".to_string(), json!("retryable"));

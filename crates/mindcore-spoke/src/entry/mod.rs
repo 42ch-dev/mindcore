@@ -42,13 +42,12 @@ pub(crate) async fn git_job<T: Send + 'static>(
 /// when the work stands and rolls it back otherwise before letting the connection go, and it owns
 /// the panic path too, so cancelling the waiting call cannot release the fence under a running job.
 /// A submission the host never starts abandons the fence through `Completion::abandon`, so the
-/// rollback is moved to the host's executor instead of being driven by the submitting thread.
+/// rollback is handed to the host's executor instead of being driven by the submitting thread.
 ///
-/// A composition whose completion is the inline driver has no executor of its own: the caller owns
-/// the runtime, so the job and the fence completion run here. Submitting them through that driver
-/// would park this very task on a driver only it can poll, which a single-connection tenant cannot
-/// survive. The answer carries the work's own result and the completion's, so the caller reports
-/// each in its own words.
+/// The job is always submitted to the host's worker, never run inside the awaiting task: an
+/// awaiting caller's runtime must stay free to drive the connection return its rollback queues.
+/// The answer carries the work's own result and the completion's, so the caller reports each in
+/// its own words.
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     fence: mindcore_sqlite::Fence,
@@ -58,21 +57,6 @@ where
     T: Send + 'static,
     E: Send + 'static,
 {
-    if services.completion_is_inline() {
-        let mut fence = fence;
-        return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
-            Ok(answer) => {
-                let completion = fence.complete(answer.is_ok());
-                Ok((answer, completion))
-            }
-            Err(_) => {
-                // A publication that panicked is this call's own refusal, never a silent success:
-                // the fence is rolled back here and the caller releases the intent it installed.
-                let _ = fence.complete(false);
-                Err(host_failure(mindcore_spi::blocking_failure()))
-            }
-        };
-    }
     mindcore_spi::off_caller_guarded(
         services,
         fence,

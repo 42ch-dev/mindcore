@@ -1975,12 +1975,12 @@ mod tests {
         drop(recovered);
     }
 
-    /// A composition whose completion is the inline driver has no executor: the publication runs
-    /// on the caller that awaits it and its fence is completed there. A current-thread runtime
-    /// cannot poll a driver only its own blocked task can reach, so this is the no-deadlock case
-    /// for the tenant's one connection.
+    /// A composition whose completion is the inline driver has no executor of its own: the
+    /// publication still goes through the host's worker seam, and the fence's rollback is queued
+    /// on the connection instead of being driven by a blocking wait here. No thread blocks on the
+    /// tenant's one connection, so a current-thread runtime cannot deadlock on it.
     #[tokio::test]
-    async fn an_inline_composition_completes_the_publication_on_the_caller() {
+    async fn an_inline_composition_completes_its_fence_without_an_executor() {
         let fixture = fixture().await;
         let pool = fixture.db.pool.clone();
         let services = HostServices::single_threaded();
@@ -1997,11 +1997,49 @@ mod tests {
         assert!(answer.is_ok(), "the publication stood");
         assert!(
             completion.is_ok(),
-            "the fence committed on the caller: {completion:?}"
+            "the fence committed without an executor: {completion:?}"
         );
 
         // The committed fence returned the tenant's one connection.
         let fence = expect_ok(super::publish_fence(&pool).await, "the fence after the job");
+        drop(fence);
+    }
+
+    /// A refused publication on an inline composition rolls its fence back by queuing the rollback
+    /// on the connection: the completion returns without blocking the awaiting task, and the
+    /// tenant's one connection is acquirable again.
+    #[tokio::test]
+    async fn an_inline_composition_rolls_its_fence_back_without_blocking_the_caller() {
+        let fixture = fixture().await;
+        let pool = fixture.db.pool.clone();
+        let services = HostServices::single_threaded();
+        let fence = expect_ok(super::publish_fence(&pool).await, "the fence");
+        let (answer, completion) = crate::entry::fenced_job(
+            &services,
+            mindcore_sqlite::Fence::new(fence, services.clone()),
+            || {
+                Err::<(), _>(mindcore_spi::knowledge::KnowledgeError::AlreadyExists(
+                    "the publication was refused".to_owned(),
+                ))
+            },
+        )
+        .await
+        .unwrap_or_else(|reject| panic!("the refused publication: {reject:?}"));
+        assert!(answer.is_err(), "the publication was refused");
+        assert!(
+            completion.is_ok(),
+            "the queued rollback is a completed fence: {completion:?}"
+        );
+
+        let fence = expect_ok(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                super::publish_fence(&pool),
+            )
+            .await
+            .expect("the inline rollback did not strand the connection"),
+            "the fence after the refused publication",
+        );
         drop(fence);
     }
 
