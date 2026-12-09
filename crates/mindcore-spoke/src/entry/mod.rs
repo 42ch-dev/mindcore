@@ -65,7 +65,9 @@ impl SettlementGuard {
     fn abandon(self, services: &mindcore_spi::HostServices) {
         let SettlementGuard { fence, ownership } = self;
         services.completion().abandon(Box::new(move || {
-            let _ = futures_executor::block_on(fence.rollback());
+            // An unowned fence queues its rollback on the connection's own runtime; the abandon
+            // worker never blocks on the database.
+            drop(fence);
             drop(ownership);
         }));
     }
@@ -108,7 +110,7 @@ where
                     // also "completes", so the post-commit step is gated on the commit itself —
                     // never on the completion alone.
                     let committed = answer.is_ok() && !cancelled.is_cancelled();
-                    let completion = fence.complete(committed);
+                    let completion = fence.complete(committed).map_err(|error| error.to_string());
                     // A post-commit step runs in this same worker, after the fence committed and
                     // before the ownership is released: a decided batch's I2 is submitted here, so
                     // a caller that disappears cannot leave the settlement without its receipt.

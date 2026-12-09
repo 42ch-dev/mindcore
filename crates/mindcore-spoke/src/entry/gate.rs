@@ -284,6 +284,22 @@ struct PublicationGuard {
     ownership: mindcore_knowledge::store::StoreOwnership,
 }
 
+/// The refusal a publication job that never answered raises: the host seam's own fixed refusal,
+/// so nothing from the worker's internals — the panic payload included — reaches the caller.
+fn join_failure() -> SpokeReject {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "kind".to_string(),
+        serde_json::json!("blocking_join_failed"),
+    );
+    details.insert("retry_class".to_string(), serde_json::json!("retryable"));
+    SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: "the host blocking service failed to finish a job".into(),
+        details: Some(details),
+    }
+}
+
 /// Run the three-segment release: SQL preparation, direct Git cleanup on this worker, SQL finish.
 ///
 /// The Git segment uses the store's synchronous primitives directly, so a saturated single-slot
@@ -351,10 +367,25 @@ async fn publish_guarded<T: Send + 'static>(
             store.repository_path(),
             &format!("publication-worker:{}", observed.request_id),
         );
-        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        #[cfg(test)]
+        let panic_key = format!(
+            "gate-publish-panic:{}/{}",
+            observed.principal_id, observed.request_id
+        );
+        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            #[cfg(test)]
+            if faults::fires(&panic_key) {
+                panic!("the publication job panicked");
+            }
+            job()
+        }));
         let answer = match published {
             Ok(answer) => answer,
-            Err(payload) => {
+            Err(_payload) => {
+                // A publication the host never answered is this call's own refusal, never a silent
+                // success: I1 installed the row and its claims, and the release below takes them
+                // back — settling a publication its receipt proves, leaving an unexplained head
+                // protected — before the caller is told the job failed.
                 let _ = fence.complete(false);
                 let _ = sweep::release_holding(
                     &pool,
@@ -365,7 +396,7 @@ async fn publish_guarded<T: Send + 'static>(
                     None,
                 )
                 .await;
-                std::panic::resume_unwind(payload);
+                return Err(join_failure());
             }
         };
         let completion = fence.complete(answer.is_ok());
@@ -445,7 +476,18 @@ async fn publish_guarded<T: Send + 'static>(
                 release_store.repository_path(),
                 &format!("publication-worker:{}", release_observed.request_id),
             );
-            let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            #[cfg(test)]
+            let panic_key = format!(
+                "gate-publish-panic:{}/{}",
+                release_observed.principal_id, release_observed.request_id
+            );
+            let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                #[cfg(test)]
+                if faults::fires(&panic_key) {
+                    panic!("the publication job panicked");
+                }
+                job()
+            }));
             let answer = match published {
                 Ok(answer) => answer,
                 Err(payload) => {
@@ -4890,6 +4932,43 @@ mod tests {
         assert_eq!(
             row(&fixture, "req-fenced-refusal").await.state,
             IntentState::Released
+        );
+    }
+
+    // A host that does not answer the publication job is this call's refusal like any other, and
+    // it releases through the same post-I1 path: the intent row and its reserved claims do not wait
+    // for the lease, and the same key is admitted again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publication_the_host_never_answers_releases_its_claim() {
+        let fixture = fixture().await;
+        faults::arm(&format!(
+            "gate-publish-panic:{PRINCIPAL}/req-lost-publication"
+        ));
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-lost-publication",
+            request_digest: &digest(60),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the host failure");
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert!(head(&fixture, "spec.a").await.is_none(), "no head moved");
+        assert_eq!(
+            row(&fixture, "req-lost-publication").await.state,
+            IntentState::Released,
+            "I1's claims are released, not left for the lease"
+        );
+
+        // A reserved row would refuse this write; the released one publishes it.
+        let published = expect_ok(gate(&fixture, &request).await, "the retry");
+        assert!(matches!(published, Receipt::Committed(_)), "{published:?}");
+        assert!(
+            head(&fixture, "spec.a").await.is_some(),
+            "the retry published"
         );
     }
 
