@@ -1696,6 +1696,11 @@ fn text(row: &sqlx::sqlite::SqliteRow, name: &str) -> SpokeResult<String> {
 }
 
 fn store_refusal<T>(context: &str, error: &KnowledgeError) -> SpokeResult<T> {
+    // A blocking job that did not finish keeps its cause: the host's fixed message and its
+    // retryable details reach the caller instead of a flattened storage sentence.
+    if let Some(reject) = error.host_blocking_refusal() {
+        return SpokeResult::Reject(reject);
+    }
     spoke_reject(
         SpokeRejectCode::InternalError,
         format!("{context}: {error}"),
@@ -1975,6 +1980,40 @@ mod offload_tests {
         assert!(
             ran.iter().all(|id| *id != awaiting),
             "the lineage was read off the awaiting task: {ran:?}"
+        );
+    }
+}
+
+/// Q01-AC18: the retained-lineage read is a Git job; a job that did not finish answers the host's
+/// own refusal, details included.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn a_join_failure_keeps_the_hosts_refusal() {
+        let temp = TempDir::new().expect("temporary root");
+        let store = GitDocumentStore::init(temp.path().join("knowledge.git"))
+            .expect("a store")
+            .with_host_services(crate::entry::host_fixture::failing());
+        let reject = match retained(&store).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(records) => panic!("a failed worker cannot answer: {records:?}"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
         );
     }
 }

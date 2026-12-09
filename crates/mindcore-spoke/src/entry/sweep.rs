@@ -1156,12 +1156,21 @@ mod tests {
             "the composed worker settles the decided batch: {report:?}"
         );
         assert_eq!(report.failures, 0, "{report:?}");
-        let ran = ran_on.lock().expect("worker record");
-        assert!(!ran.is_empty(), "the settlement ran on the host's worker");
-        assert!(
-            ran.iter().all(|id| *id != awaiting),
-            "every blocking job ran off the awaiting task: {ran:?}"
+        {
+            let ran = ran_on.lock().expect("worker record");
+            assert!(!ran.is_empty(), "the settlement ran on the host's worker");
+            assert!(
+                ran.iter().all(|id| *id != awaiting),
+                "every blocking job ran off the awaiting task: {ran:?}"
+            );
+        }
+        // The worker completed its fence through the host executor, so the tenant's one
+        // connection is back before the pass returns.
+        let fence = expect_ok(
+            crate::entry::gate::publish_fence(&world.tenants["acme"].db.pool).await,
+            "the fence after the settlement",
         );
+        drop(fence);
     }
 
     /// The park key one tenant pass uses for one row: the store's own root, so two fixtures in

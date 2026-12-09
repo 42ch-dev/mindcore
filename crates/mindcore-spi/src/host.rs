@@ -164,8 +164,8 @@ impl Completion for InlineCompletion {
 
 /// The timer, worker and completion seams one host boundary owns.
 ///
-/// Cloning keeps the same implementations: the value names no service it
-/// did not receive, so two clones cannot disagree about where work runs.
+/// Cloning keeps the same implementations: the value names no service it did
+/// not receive, so two clones cannot disagree about where work runs.
 #[derive(Clone)]
 pub struct HostServices {
     timer: Arc<dyn Timer>,

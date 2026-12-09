@@ -53,10 +53,38 @@ pub enum KnowledgeError {
     /// The provider or its underlying medium failed.
     #[error("provider failed: {0}")]
     ProviderFailed(String),
+    /// The host's blocking service did not finish a Git job.
+    ///
+    /// The cause travels unchanged so a consumer sees the seam's fixed message and its
+    /// `blocking_join_failed`/`retryable` details — never a flattened provider failure.
+    #[error("{message}")]
+    HostBlockingFailed {
+        message: String,
+        details: serde_json::Map<String, serde_json::Value>,
+    },
     /// A ref edit lost to a concurrent writer's lock. Retryable: the caller skips and tries
     /// again on a later pass, and no durable state was changed by the refused step.
     #[error("ref lock is busy")]
     RefBusy,
+}
+
+impl KnowledgeError {
+    /// The refusal a host blocking service answered, when this failure is one.
+    ///
+    /// The message and structured details are the seam's own; the code is fixed to
+    /// [`spoke_operations::SpokeRejectCode::InternalError`]. A consumer boundary can project the
+    /// failure without flattening its message or details, but must not expect another code through
+    /// this variant.
+    pub fn host_blocking_refusal(&self) -> Option<spoke_operations::SpokeReject> {
+        match self {
+            Self::HostBlockingFailed { message, details } => Some(spoke_operations::SpokeReject {
+                code: spoke_operations::SpokeRejectCode::InternalError,
+                message: message.clone(),
+                details: Some(details.clone()),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// A document's address. Collection-scoped: the same id may exist in a Mind

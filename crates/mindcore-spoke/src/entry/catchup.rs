@@ -434,11 +434,14 @@ fn chain(read: Result<Vec<ChangeEntry>, KnowledgeError>) -> SpokeResult<Vec<Chan
     match read {
         Ok(chain) => SpokeResult::Ok(chain),
         Err(KnowledgeError::NotFound(_)) => SpokeResult::Ok(Vec::new()),
-        Err(error) => spoke_reject(
-            SpokeRejectCode::InternalError,
-            format!("the document chain could not be read: {error}"),
-            None,
-        ),
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => SpokeResult::Reject(reject),
+            None => spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the document chain could not be read: {error}"),
+                None,
+            ),
+        },
     }
 }
 
@@ -477,14 +480,17 @@ async fn names_the_commit(
                 && entries[0].commit.0 == step.commit,
         ),
         Err(KnowledgeError::NotFound(_)) => SpokeResult::Ok(false),
-        Err(error) => spoke_reject(
-            SpokeRejectCode::InternalError,
-            format!(
-                "version {}'s commit could not be confirmed against the chain: {error}",
-                step.version
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => SpokeResult::Reject(reject),
+            None => spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!(
+                    "version {}'s commit could not be confirmed against the chain: {error}",
+                    step.version
+                ),
+                None,
             ),
-            None,
-        ),
+        },
     }
 }
 
@@ -506,16 +512,19 @@ async fn step_rows(
         .await
     {
         Ok(bytes) => bytes,
-        Err(error) => {
-            return spoke_reject(
-                SpokeRejectCode::InternalError,
-                format!(
-                    "version {}'s bytes could not be read: {error}",
-                    step.version
-                ),
-                None,
-            );
-        }
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => return SpokeResult::Reject(reject),
+            None => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!(
+                        "version {}'s bytes could not be read: {error}",
+                        step.version
+                    ),
+                    None,
+                );
+            }
+        },
     };
     let agrees = match names_the_commit(store, document, step).await {
         SpokeResult::Ok(agrees) => agrees,
@@ -565,13 +574,16 @@ async fn reindex_rows(
         .await
     {
         Ok(bytes) => bytes,
-        Err(error) => {
-            return spoke_reject(
-                SpokeRejectCode::InternalError,
-                format!("version {version}'s bytes could not be read: {error}"),
-                None,
-            );
-        }
+        Err(error) => match error.host_blocking_refusal() {
+            Some(reject) => return SpokeResult::Reject(reject),
+            None => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!("version {version}'s bytes could not be read: {error}"),
+                    None,
+                );
+            }
+        },
     };
     let agrees = match names_the_commit(store, document, &step).await {
         SpokeResult::Ok(agrees) => agrees,
@@ -2890,6 +2902,102 @@ mod offload_tests {
         assert!(
             ran.iter().all(|id| *id != awaiting),
             "the chain was read off the awaiting task: {ran:?}"
+        );
+    }
+}
+
+/// Q01-AC18: a Git read whose blocking job did not finish keeps the host's own refusal — the exact
+/// message and the `blocking_join_failed`/`retryable` details — through the catch-up boundary.
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use mindcore_spi::StageRequest;
+    use tempfile::TempDir;
+
+    /// Q01-AC21: the chain read succeeds and the *blob* job then fails; the blob's context must not
+    /// overwrite the host's own refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_blob_failure_keeps_the_hosts_refusal() {
+        let temp = TempDir::new().expect("temporary root");
+        let store = GitDocumentStore::init(temp.path().join("knowledge.git")).expect("a store");
+        let document = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.a".to_owned(),
+        };
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let bytes = b"---\ncanonical_path: docs/spec.a.md\nsummary: one\n---\n\n# spec.a\n\n## rule {#rule kind=policy}\n\nkeep one days.\n";
+        let staged = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.a.md",
+                bytes,
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged candidate");
+        store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published version");
+        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+            .await
+            .expect("a migrated store")
+            .pool();
+
+        // One job passes (the chain), the next (the blob) refuses.
+        let watched = store.with_host_services(crate::entry::host_fixture::fail_after(1));
+        let reject = match catch_up(&pool, &watched, &document).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(outcome) => panic!("a failed blob cannot answer: {outcome:?}"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_failure_keeps_the_hosts_refusal() {
+        let temp = TempDir::new().expect("temporary root");
+        let store = GitDocumentStore::init(temp.path().join("knowledge.git"))
+            .expect("a store")
+            .with_host_services(crate::entry::host_fixture::failing());
+        let pool = mindcore_sqlite::MindStore::open(&temp.path().join("minds.db"))
+            .await
+            .expect("a migrated store")
+            .pool();
+        let document = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.a".to_owned(),
+        };
+        let reject = match catch_up(&pool, &store, &document).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(outcome) => panic!("a failed worker cannot answer: {outcome:?}"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            reject.message,
+            "the host blocking service failed to finish a job"
+        );
+        let details = reject.details.expect("the frozen details");
+        assert_eq!(
+            details.get("kind").and_then(|value| value.as_str()),
+            Some("blocking_join_failed")
+        );
+        assert_eq!(
+            details.get("retry_class").and_then(|value| value.as_str()),
+            Some("retryable")
         );
     }
 }

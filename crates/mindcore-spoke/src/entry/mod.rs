@@ -100,6 +100,7 @@ pub(crate) mod host_fixture {
     use std::any::Any;
     use std::future::Future;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -202,6 +203,7 @@ pub(crate) mod host_fixture {
     pub(crate) struct Gate {
         started: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
         released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        starts: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Gate {
@@ -212,6 +214,11 @@ pub(crate) mod host_fixture {
                 .expect("gate")
                 .recv_timeout(timeout)
                 .is_ok()
+        }
+
+        /// How many jobs the worker has started.
+        pub(crate) fn starts(&self) -> usize {
+            self.starts.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         /// Let every waiting job run.
@@ -225,6 +232,7 @@ pub(crate) mod host_fixture {
     struct GatedWorker {
         started: std::sync::mpsc::Sender<()>,
         released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        starts: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Blocking for GatedWorker {
@@ -234,8 +242,10 @@ pub(crate) mod host_fixture {
         ) -> BlockingOutcome<Box<dyn Any + Send>> {
             let started = self.started.clone();
             let released = Arc::clone(&self.released);
+            let starts = Arc::clone(&self.starts);
             let (send, recv) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
+                starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = started.send(());
                 {
                     let (lock, wake) = &*released;
@@ -271,18 +281,56 @@ pub(crate) mod host_fixture {
         }
     }
 
+    /// A worker that runs its first `pass` jobs and refuses every later one: the deterministic way
+    /// to fail a *later* job of one call rather than its first read.
+    pub(crate) fn fail_after(pass: usize) -> HostServices {
+        struct FailsAfter {
+            pass: usize,
+            seen: Arc<AtomicUsize>,
+        }
+
+        impl Blocking for FailsAfter {
+            fn call(
+                &self,
+                job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                let seen = self.seen.fetch_add(1, Ordering::SeqCst);
+                let outcome = if seen < self.pass {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        .map_err(BlockingJoin::new)
+                } else {
+                    drop(job);
+                    Err(BlockingJoin::new(Box::new(())))
+                };
+                BlockingOutcome::new(Box::pin(std::future::ready(outcome)))
+            }
+        }
+
+        HostServices::new(
+            Arc::new(NeverTimer),
+            Arc::new(FailsAfter {
+                pass,
+                seen: Arc::default(),
+            }),
+        )
+        .with_completion(host_completion())
+    }
+
     /// The composed value whose every job answers a join failure.
     pub(crate) fn failing() -> HostServices {
         HostServices::new(Arc::new(NeverTimer), Arc::new(FailingWorker))
+            .with_completion(host_completion())
     }
 
     /// A composed value whose jobs hold until [`Gate::release`], and the gate itself.
     pub(crate) fn gated() -> (HostServices, Gate) {
         let (started, receiver) = std::sync::mpsc::channel();
         let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker = GatedWorker {
             started,
             released: Arc::clone(&released),
+            starts: Arc::clone(&starts),
         };
         (
             HostServices::new(Arc::new(NeverTimer), Arc::new(worker))
@@ -290,6 +338,7 @@ pub(crate) mod host_fixture {
             Gate {
                 started: Arc::new(Mutex::new(receiver)),
                 released,
+                starts,
             },
         )
     }
