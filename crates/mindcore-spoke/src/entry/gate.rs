@@ -7800,6 +7800,109 @@ mod tests {
         );
     }
 
+    /// Q02 `I-000373`: a second external handle on the same database — opened through the public
+    /// store API, not a clone of the fixture's own — neither keeps `close` pending nor is needed for
+    /// the worker to finish; dropping it while `close` waits leaves the close, the receipt and the
+    /// drain untouched.
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_is_independent_of_an_external_handle_on_the_same_database() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_mutating_work_registry(Arc::new(CountingRegistry {
+                live: Arc::clone(&live),
+            }));
+        let request_id = "req-close-external";
+        let park = format!("publication-i2:{PRINCIPAL}/{request_id}");
+        let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
+        root_gate.arm(&park);
+        // The second handle is opened before the fence takes the write lock, which it would
+        // otherwise have to wait out.
+        let external = mindcore_sqlite::MindStore::open(&database(&fixture))
+            .await
+            .expect("a second handle on the tenant's database");
+
+        let connection = fixture.db.connection.clone();
+        let write_store = store.clone();
+        let write_services = services.clone();
+        let mut writing = tokio::spawn(async move {
+            let bytes = document("spec.a", "first", "closed with an external handle");
+            super::write(
+                &connection,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(47),
+                    tool: "knowledge-port",
+                    targets: vec![target("spec.a", None, &bytes)],
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        let root = fixture.store.repository_path().to_path_buf();
+        wait_parked(root, park.clone()).await;
+        let writer = Independent::new(&fixture);
+        assert_eq!(
+            writer.intent(request_id).map(|(state, _)| state),
+            Some("staging".to_owned()),
+            "the receipt is not written before I2"
+        );
+        let closer = fixture.db.connection.clone();
+        let mut closing = Box::pin(async move { closer.close().await });
+        assert!(
+            poll_close_once(&mut closing.as_mut()).await,
+            "close answered while the worker still held its lease"
+        );
+        // The external handle is the one this case drops; the close future, its request and the
+        // worker are not touched by it.
+        drop(external);
+        // The caller goes at the receipt boundary, so the registry holds only the worker's ownership
+        // at the moment close resolves.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut writing)
+                .await
+                .is_err(),
+            "the write returned before the caller was cancelled"
+        );
+        writing.abort();
+        let _ = writing.await;
+        root_gate.release(&park);
+
+        registration_at_close(&mut closing.as_mut(), &live)
+            .await
+            .expect("the close");
+        assert_eq!(
+            writer.intent(request_id),
+            Some(("settled".to_owned(), "committed".to_owned())),
+            "close resolved before the receipt was durable"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "published"),
+            1,
+            "the claim settled with the receipt"
+        );
+        assert_eq!(
+            writer.claims("spec.a", "reserved"),
+            0,
+            "close resolved with a reservation still recorded"
+        );
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the worker's registrations did not drain"
+        );
+    }
+
     /// Q02 `I-000373`: `close` cannot overtake the worker's ordered release either: the worker is
     /// parked inside its cleanup with the lease and its registration held, and the released intent
     /// is durable before `close` resolves.
