@@ -7175,6 +7175,48 @@ mod tests {
         }
     }
 
+    /// Reads the worker registrations in the very poll that completes `closing`.
+    ///
+    /// Hand-polled, never spawned: a task of its own could be scheduled between the readiness and the
+    /// read, which is the window a close regression must not be allowed to hide in.
+    async fn registration_at_close<F>(
+        closing: &mut std::pin::Pin<&mut F>,
+        live: &std::sync::atomic::AtomicUsize,
+    ) -> Result<(), mindcore_sqlite::StoreError>
+    where
+        F: std::future::Future<Output = Result<(), mindcore_sqlite::StoreError>>,
+    {
+        let mut observed = None;
+        let closed = std::future::poll_fn(|context: &mut std::task::Context<'_>| {
+            let ready = closing.as_mut().poll(context);
+            if ready.is_ready() {
+                observed = Some(live.load(std::sync::atomic::Ordering::SeqCst));
+            }
+            ready
+        })
+        .await;
+        assert_eq!(
+            observed,
+            Some(0),
+            "close resolved while the worker was still registered"
+        );
+        closed
+    }
+
+    /// Polls a close future once, without spawning it: it must still be pending.
+    ///
+    /// The close request is recorded before the first `Pending`, so this single poll is what a later
+    /// release completes; nothing else runs between it and the caller's next statement.
+    async fn poll_close_once<F>(closing: &mut std::pin::Pin<&mut F>) -> bool
+    where
+        F: std::future::Future<Output = Result<(), mindcore_sqlite::StoreError>>,
+    {
+        std::future::poll_fn(|context: &mut std::task::Context<'_>| {
+            std::task::Poll::Ready(closing.as_mut().poll(context).is_pending())
+        })
+        .await
+    }
+
     /// Block until a worker is parked at `key`, failing instead of hanging if none arrives.
     async fn wait_parked(root: PathBuf, key: String) {
         let named = key.clone();
@@ -7692,14 +7734,13 @@ mod tests {
             "the worker was not registered while it ran"
         );
 
-        // The original close future runs concurrently with the worker and is awaited once.
+        // The original close future is polled by hand and awaited once: no task of its own can run
+        // between its readiness and the registration read below.
         let closer = fixture.db.connection.clone();
-        let mut closing = tokio::spawn(async move { closer.close().await });
+        let mut closing = Box::pin(async move { closer.close().await });
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), &mut closing)
-                .await
-                .is_err(),
-            "close overtook the worker and its lease"
+            poll_close_once(&mut closing.as_mut()).await,
+            "close answered while the worker still held its lease"
         );
         // An external handle is dropped while close is pending: the worker, its registration and
         // the request outlive it. (The fixture's own handle belongs to this tree's scaffolding and
@@ -7727,18 +7768,11 @@ mod tests {
         let _ = writing.await;
 
         root_gate.release(&park);
-        tokio::time::timeout(std::time::Duration::from_secs(10), closing)
+        // The registry is read in the very poll that completes close, so a close that resolved while
+        // its worker was still parked or cleaning up fails there and not in a later state.
+        registration_at_close(&mut closing.as_mut(), &live)
             .await
-            .expect("the close future resolved after the worker exited")
-            .expect("the close task")
             .expect("the close");
-        // Read first and without yielding: the worker's own registration must already be gone, so a
-        // close that returned while its worker was still parked or cleaning up fails here.
-        assert_eq!(
-            live.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "close resolved while the worker was still registered"
-        );
         assert_eq!(
             writer.intent(request_id),
             Some(("settled".to_owned(), "committed".to_owned())),
@@ -7829,12 +7863,10 @@ mod tests {
         );
 
         let closer = fixture.db.connection.clone();
-        let mut closing = tokio::spawn(async move { closer.close().await });
+        let mut closing = Box::pin(async move { closer.close().await });
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), &mut closing)
-                .await
-                .is_err(),
-            "close overtook the worker's release"
+            poll_close_once(&mut closing.as_mut()).await,
+            "close answered while the release still held its lease"
         );
         // An external handle is dropped while the release is in flight; the request survives it.
         drop(fixture.db.connection.clone());
@@ -7846,18 +7878,10 @@ mod tests {
         );
 
         root_gate.release(&park);
-        tokio::time::timeout(std::time::Duration::from_secs(10), closing)
+        // The registry is read in the very poll that completes close.
+        registration_at_close(&mut closing.as_mut(), &live)
             .await
-            .expect("the close future resolved after the worker exited")
-            .expect("the close task")
             .expect("the close");
-        // Read first and without yielding: the release worker's registration is gone, so a close
-        // that returned while its cleanup was still running fails here.
-        assert_eq!(
-            live.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "close resolved while the release worker was still registered"
-        );
         assert_eq!(
             writer.intent(request_id).map(|(state, _)| state),
             Some("released".to_owned()),
