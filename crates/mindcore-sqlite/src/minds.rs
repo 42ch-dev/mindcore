@@ -10,7 +10,7 @@ use std::future::poll_fn;
 use chrono::Utc;
 use serde_json::{Map, Number, Value};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Connection as _, Executor, Row, Sqlite, Transaction};
+use sqlx::{Executor, Row, Sqlite, Transaction};
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{mint, MindId, SpaceId};
@@ -20,6 +20,7 @@ use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::KnowledgeEntry;
 
+use crate::connection::TransactionGuard;
 use crate::knowledge::{internal, write_entry};
 use crate::repository::SqliteMemoryRepository;
 use crate::store::MindStore;
@@ -563,14 +564,17 @@ impl MindStore {
             Ok(lease) => lease,
             Err(_) => return storage_unavailable(),
         };
-        let mut transaction = match lease.begin_with("BEGIN IMMEDIATE").await {
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
         let created = create(&mut transaction, request).await;
         let mind = match created {
             SpokeResult::Ok(mind) => mind,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if transaction.commit().await.is_err() {
             return storage_unavailable();

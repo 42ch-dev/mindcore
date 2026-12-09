@@ -181,9 +181,11 @@ async fn the_knowledge_list_hydrates_a_page_in_one_statement() {
     put(&port, "ke_1").await;
     let (one, hydrated_one) = list_cost(&port).await;
     assert_eq!(hydrated_one, [1], "the listing hydrates the stored record");
+    // The two the listing owns — the payload page and the one records page — plus the guard's
+    // fixed seam: its drain statement and the terminal. Neither is per-entry.
     assert_eq!(
-        one, 2,
-        "one payload statement and one records statement list an entry"
+        one, 4,
+        "one payload statement and one records statement list an entry, over the guard's fixed two"
     );
 
     for index in 2..=4 {
