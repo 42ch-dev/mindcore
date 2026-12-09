@@ -104,11 +104,15 @@ where
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             match answer {
                 Ok(answer) => {
-                    let completion = fence.complete(answer.is_ok() && !cancelled.is_cancelled());
+                    // The fence commits only for a standing answer from a live caller. A rollback
+                    // also "completes", so the post-commit step is gated on the commit itself —
+                    // never on the completion alone.
+                    let committed = answer.is_ok() && !cancelled.is_cancelled();
+                    let completion = fence.complete(committed);
                     // A post-commit step runs in this same worker, after the fence committed and
                     // before the ownership is released: a decided batch's I2 is submitted here, so
                     // a caller that disappears cannot leave the settlement without its receipt.
-                    if completion.is_ok() {
+                    if committed && completion.is_ok() {
                         if let Some(after_commit) = after_commit {
                             after_commit();
                         }

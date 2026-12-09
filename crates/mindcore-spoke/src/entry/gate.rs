@@ -1556,7 +1556,7 @@ async fn unwind(
     observed: &WriteIntent,
     held: Option<mindcore_knowledge::store::StoreOwnership>,
 ) -> SpokeResult<()> {
-    match sweep::release_holding(pool, store, observed, held, sweep::FenceWait::Wait).await {
+    match sweep::release_holding(pool, store, observed, held, sweep::FenceWait::Wait, None).await {
         SpokeResult::Ok(_) => SpokeResult::Ok(()),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
@@ -3401,6 +3401,7 @@ mod tests {
             ),
             "the write entered intent::retry"
         );
+        intent::retry_probe::take("req-retry-cancel");
         assert!(
             !writing.is_finished(),
             "the retry is pending on the held write lock"
@@ -3611,6 +3612,129 @@ mod tests {
         assert!(
             receipt.is_some(),
             "the settlement owner wrote the decided row's I2 after the caller was cancelled"
+        );
+    }
+
+    /// PR #163 must-fix: the post-commit step is gated on the fence **committing**. A rollback also
+    /// "completes"; a failed settlement must roll back and submit no I2.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rolled_back_settlement_never_runs_its_i2() {
+        let fixture = fixture().await;
+        let services = bare_services().clone();
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(services.clone());
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let job_ran = Arc::clone(&ran);
+        let fence = expect_ok(
+            super::publish_fence(&fixture.db.pool).await,
+            "the settlement fence",
+        );
+        let exclusion = store.acquire_writer_exclusion().await;
+        let guard = crate::entry::SettlementGuard {
+            fence,
+            ownership: mindcore_knowledge::store::StoreOwnership {
+                registration: None,
+                exclusion,
+            },
+        };
+        let (settled, completion) = crate::entry::fenced_job(
+            &services,
+            guard,
+            move || {
+                Err::<(), KnowledgeError>(KnowledgeError::ProviderFailed("settle failed".into()))
+            },
+            Some(Box::new(move || {
+                job_ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })),
+        )
+        .await
+        .expect("the submission");
+        assert!(settled.is_err(), "the settlement failed");
+        assert!(completion.is_ok(), "the rollback completed");
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a rolled-back settlement never submits its I2"
+        );
+        // The rolled-back fence returned its connection and the tenant is writable.
+        let again = expect_ok(
+            super::publish_fence(&fixture.db.pool).await,
+            "the fence after the rollback",
+        );
+        drop(again);
+        let exclusion = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.acquire_writer_exclusion(),
+        )
+        .await
+        .expect("the ownership released after the rollback");
+        drop(exclusion);
+    }
+
+    /// PR #163 must-fix, cancellation half: a settlement whose caller is gone commits nothing, so
+    /// the fence rolls back and no I2 is submitted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_settlement_rolls_back_without_its_i2() {
+        let fixture = fixture().await;
+        let (services, gate) = crate::entry::host_fixture::gated();
+        let store = fixture
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(services.clone());
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let job_ran = Arc::clone(&ran);
+        let fence = expect_ok(
+            super::publish_fence(&fixture.db.pool).await,
+            "the settlement fence",
+        );
+        let exclusion = store.acquire_writer_exclusion().await;
+        let guard = crate::entry::SettlementGuard {
+            fence,
+            ownership: mindcore_knowledge::store::StoreOwnership {
+                registration: None,
+                exclusion,
+            },
+        };
+        let settling = tokio::spawn(async move {
+            crate::entry::fenced_job(
+                &services,
+                guard,
+                || Ok::<(), KnowledgeError>(()),
+                Some(Box::new(move || {
+                    job_ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+            .await
+        });
+        assert!(
+            gate.wait_started(std::time::Duration::from_secs(5)),
+            "the settlement job was submitted"
+        );
+        settling.abort();
+        let _ = settling.await;
+        // The job runs after the gate opens, with its caller already gone.
+        gate.release();
+        let mut frontier = None;
+        for _ in 0..500 {
+            match super::publish_fence(&fixture.db.pool).await {
+                SpokeResult::Ok(fence) => {
+                    frontier = Some(fence);
+                    break;
+                }
+                SpokeResult::Reject(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+            }
+        }
+        assert!(frontier.is_some(), "the cancelled settlement rolled back");
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a cancelled settlement never submits its I2"
         );
     }
 

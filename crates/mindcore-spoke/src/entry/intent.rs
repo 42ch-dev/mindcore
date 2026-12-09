@@ -139,24 +139,30 @@ pub async fn retry(
 /// then aborts the caller.
 #[cfg(test)]
 pub(crate) mod retry_probe {
+    use std::collections::HashSet;
     use std::sync::{Condvar, LazyLock, Mutex};
 
-    static STATE: LazyLock<(Mutex<Option<String>>, Condvar)> =
-        LazyLock::new(|| (Mutex::new(None), Condvar::new()));
+    /// Every request whose retry has entered its statement and has not yet been observed. A keyed
+    /// set, not one global slot: tests run in parallel and must never observe each other's retry.
+    static STATE: LazyLock<(Mutex<HashSet<String>>, Condvar)> =
+        LazyLock::new(|| (Mutex::new(HashSet::new()), Condvar::new()));
 
     pub(crate) fn enter(request_id: &str) {
         let (state, signal) = &*STATE;
-        *state.lock().expect("the retry probe") = Some(request_id.to_owned());
+        state
+            .lock()
+            .expect("the retry probe")
+            .insert(request_id.to_owned());
         signal.notify_all();
     }
 
-    /// Wait (bounded) until that request's retry entered its statement.
+    /// Wait (bounded) until **that** request's retry entered its statement.
     pub(crate) fn wait_entered(request_id: &str, timeout: std::time::Duration) -> bool {
         let (state, signal) = &*STATE;
         let deadline = std::time::Instant::now() + timeout;
         let mut seen = state.lock().expect("the retry probe");
         loop {
-            if seen.as_deref() == Some(request_id) {
+            if seen.contains(request_id) {
                 return true;
             }
             let now = std::time::Instant::now();
@@ -167,10 +173,16 @@ pub(crate) mod retry_probe {
                 .wait_timeout(seen, deadline - now)
                 .expect("the retry probe");
             seen = guard;
-            if outcome.timed_out() && seen.as_deref() != Some(request_id) {
+            if outcome.timed_out() && !seen.contains(request_id) {
                 return false;
             }
         }
+    }
+
+    /// Forget the observed entry, so a later test with a reused id starts clean.
+    pub(crate) fn take(request_id: &str) {
+        let (state, _) = &*STATE;
+        state.lock().expect("the retry probe").remove(request_id);
     }
 }
 

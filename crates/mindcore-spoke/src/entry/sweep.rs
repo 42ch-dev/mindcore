@@ -234,6 +234,9 @@ impl Sweeper {
         // total order the selection already uses.
         let mut cursor: Option<(String, String, String, String)> = None;
         let mut handled = 0usize;
+        // One acquisition budget for the whole release scan: the first row that has to wait
+        // spends it, and every later row in this pass skips immediately instead of re-timing.
+        let release_deadline = std::time::Instant::now() + SETTLEMENT_FENCE_WAIT;
         while handled < self.pass_budget {
             let remaining = i64::try_from(self.pass_budget - handled).unwrap_or(i64::MAX);
             let rows = match expired_intents_after(
@@ -354,7 +357,7 @@ impl Sweeper {
                 let _registration = store
                     .mutating_work_registry()
                     .map(|registry| registry.register());
-                match release_background(&db.pool, &store, &observed).await {
+                match release_background(&db.pool, &store, &observed, release_deadline).await {
                     SpokeResult::Ok(Release::Released) => {
                         report.released.push(request_id);
                         handled += 1;
@@ -766,7 +769,7 @@ pub async fn release(
     store: &GitDocumentStore,
     observed: &WriteIntent,
 ) -> SpokeResult<Release> {
-    release_holding(pool, store, observed, None, FenceWait::Wait).await
+    release_holding(pool, store, observed, None, FenceWait::Wait, None).await
 }
 
 /// The background pass's release: it waits for the tenant exclusion with the same bounded patience
@@ -776,8 +779,9 @@ pub(crate) async fn release_background(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     observed: &WriteIntent,
+    deadline: std::time::Instant,
 ) -> SpokeResult<Release> {
-    release_holding(pool, store, observed, None, FenceWait::Skip).await
+    release_holding(pool, store, observed, None, FenceWait::Skip, Some(deadline)).await
 }
 
 /// The same release for a caller that already holds the tenant ownership.
@@ -791,6 +795,7 @@ pub(crate) async fn release_holding(
     observed: &WriteIntent,
     held: Option<mindcore_knowledge::store::StoreOwnership>,
     wait: FenceWait,
+    deadline: Option<std::time::Instant>,
 ) -> SpokeResult<Release> {
     if let Some(answer) = ReleaseCleanup::terminal(observed) {
         return SpokeResult::Ok(answer);
@@ -805,12 +810,17 @@ pub(crate) async fn release_holding(
             let exclusion = match wait {
                 FenceWait::Wait => store.acquire_writer_exclusion().await,
                 FenceWait::Skip => {
-                    match tokio::time::timeout(
-                        SETTLEMENT_FENCE_WAIT,
-                        store.acquire_writer_exclusion(),
-                    )
-                    .await
-                    {
+                    // One patience for the whole release scan: each row spends what the scan has
+                    // left, and an exhausted scan skips every remaining row without re-timing.
+                    let left = deadline
+                        .map(|deadline| {
+                            deadline.saturating_duration_since(std::time::Instant::now())
+                        })
+                        .unwrap_or(SETTLEMENT_FENCE_WAIT);
+                    if left.is_zero() {
+                        return SpokeResult::Ok(Release::Skipped);
+                    }
+                    match tokio::time::timeout(left, store.acquire_writer_exclusion()).await {
                         Ok(exclusion) => exclusion,
                         // A held exclusion is the same contention a held fence is: the row waits
                         // for the next pass rather than stalling this one.
@@ -1907,10 +1917,12 @@ mod tests {
         );
     }
 
-    /// QC3-2: a held staging lock is local to its intent. The pass skips that row — no tenant
-    /// failure, no budget consumed — and still releases the rows behind it in the same pass.
+    /// QC3-2 / PR #163: a held staging lock is local to its intent. The pass skips that row — no
+    /// tenant failure, no release budget consumed — but the release scan spends one acquisition
+    /// window for the whole pass: a row whose release attempt exhausts it (the busy ref wait here)
+    /// leaves the rows behind it for the next pass instead of re-timing per row.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_busy_staging_ref_skips_its_row_and_a_later_row_releases_in_the_same_pass() {
+    async fn a_busy_staging_ref_skips_its_row_and_the_scan_window_is_spent_once() {
         let world = world(&["acme"]).await;
         let tenant = &world.tenants["acme"];
         for (request, entry) in [("req-one", "alpha"), ("req-two", "beta")] {
@@ -1946,12 +1958,12 @@ mod tests {
             without_metadata(&report),
             SweepReport {
                 settled: Vec::new(),
-                released: vec!["req-two".to_string()],
-                skipped: vec!["req-one".to_string()],
+                released: Vec::new(),
+                skipped: vec!["req-one".to_string(), "req-two".to_string()],
                 failures: 0,
                 ..SweepReport::default()
             },
-            "the busy row is skipped and the later row releases in the same pass"
+            "the busy row spends the scan's one acquisition window; the row behind it waits"
         );
         assert_eq!(
             read_row(&tenant.db, PRINCIPAL, "req-one").await.state,
@@ -1960,7 +1972,8 @@ mod tests {
         );
         assert_eq!(
             read_row(&tenant.db, PRINCIPAL, "req-two").await.state,
-            IntentState::Released
+            IntentState::Staging,
+            "the deferred row keeps its reservation for a later pass"
         );
         assert!(
             expect_ok(
@@ -1971,10 +1984,12 @@ mod tests {
             "nothing released a claim the busy row still owns"
         );
         std::fs::remove_file(&guard).expect("release the staging lock");
+        let mut released = sweep(&sweeper(&world, 64)).await.released;
+        released.sort();
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await.released,
-            vec!["req-one".to_string()],
-            "the next pass releases the row the lock blocked"
+            released,
+            vec!["req-one".to_string(), "req-two".to_string()],
+            "the next pass, with a fresh window, releases both rows"
         );
     }
 

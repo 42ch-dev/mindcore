@@ -713,11 +713,14 @@ async fn repair(
     // and the Git half plus the settlement run as one surviving job, so a caller that disappears
     // after the worker answered cannot skip the SQL finish. The runtime-free composition has no
     // separate worker — the caller is the host — so it awaits its own SQL with the guards held.
+    // The exclusion is acquired first, then the drain registration is taken: a repair queued
+    // behind another writer must not hold a registration that blocks shutdown while it waits.
+    let exclusion = store.acquire_writer_exclusion().await;
     let ownership = mindcore_knowledge::store::StoreOwnership {
         registration: store
             .mutating_work_registry()
             .map(|registry| registry.register()),
-        exclusion: store.acquire_writer_exclusion().await,
+        exclusion,
     };
     if store
         .services()
