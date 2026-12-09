@@ -34,8 +34,8 @@ use mindcore_spoke::{
     MindHistoryPort, ServedMemory, StandardKnowledgeSource, TRANSFER_OPERATIONS,
 };
 use mindcore_sqlite::{
-    bind_caller, principal_tenant, validate_admission_scope, vectors, ConnectionHandle, MindStore,
-    RoutedKnowledgeStore, TenantAuthorities, TenantDb, TransactionGuard,
+    bind_caller, principal_tenant, validate_admission_scope, vectors, ConnectionHandle,
+    LocalExecutor, MindStore, RoutedKnowledgeStore, TenantAuthorities, TenantDb, TransactionGuard,
 };
 use spoke_connect::core::{
     CAPABILITY_SPOKE_HISTORY, CAPABILITY_SPOKE_JUDGMENT, CAPABILITY_SPOKE_KNOWLEDGE,
@@ -56,7 +56,6 @@ use spoke_operations::{
 };
 use spoke_schemas::host_capability_manifest::{ExtensionKey, ToolDescriptor};
 use spoke_schemas::{HostCapabilityManifest, Principal, Scope};
-use tokio::runtime::Handle;
 
 use crate::adoption::AdoptionRoute;
 use crate::base_scope;
@@ -574,7 +573,7 @@ fn selected_tenant(
             details: None,
         });
     };
-    match Handle::current().block_on(tenants.for_tenant(tenant)) {
+    match LocalExecutor::run(tenants.for_tenant(tenant)) {
         SpokeResult::Ok(db) => SpokeResult::Ok(db),
         SpokeResult::Reject(reject) => fault_out_of_admission(&reject),
     }
@@ -589,7 +588,7 @@ fn admitted_mind_in(
     principal: &str,
     scope_id: &str,
 ) -> SpokeResult<()> {
-    match Handle::current().block_on(admitted_mind(connection, principal, scope_id)) {
+    match LocalExecutor::run(admitted_mind(connection, principal, scope_id)) {
         Ok(_) => SpokeResult::Ok(()),
         Err(reject) if is_mind_admission_refusal(&reject) => SpokeResult::Reject(reject),
         Err(reject) => fault_out_of_admission(&reject),
@@ -607,7 +606,7 @@ fn admit_adoption_grant(
     principal: &str,
     scope_id: &str,
 ) -> SpokeResult<()> {
-    Handle::current().block_on(async {
+    LocalExecutor::run(async {
         let mut lease = match connection.acquire().await {
             Ok(lease) => lease,
             Err(_) => return admission_storage_unavailable(),
@@ -891,9 +890,8 @@ pub struct ServeFaces {
     /// the ownership conjunct — rather than silently served with the member dropped.
     ///
     /// The admission callback is synchronous and Connect runs it on its blocking pool, so it
-    /// drives the admission through [`Handle::block_on`]: the host must run the responder on a
-    /// **multi-thread** runtime. A single-thread runtime cannot run the callback's store read,
-    /// and the callback would panic (contained by Connect as `INTERNAL_ERROR`).
+    /// drives the admission through the runtime-free [`LocalExecutor`]: the callback's store read
+    /// runs on the calling thread, whatever executor the host runs the responder on.
     pub knowledge: bool,
     /// Whether the per-Mind history face is composed. Requires [`ServeFaces::knowledge`]: both
     /// history operations admit through that face's callbacks, so `true` here with `false` there

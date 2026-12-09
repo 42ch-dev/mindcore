@@ -112,7 +112,7 @@ pub(crate) struct TenantIndex {
     authorities: Arc<TenantAuthorities>,
     /// Every tenant this connection has opened, cached for its life. A tenant absent from here is
     /// opened on first use, and only that tenant's failure can answer `None` for its principals.
-    opened: tokio::sync::Mutex<BTreeMap<String, Arc<TenantDb>>>,
+    opened: std::sync::Mutex<BTreeMap<String, Arc<TenantDb>>>,
 }
 
 impl TenantIndex {
@@ -123,7 +123,7 @@ impl TenantIndex {
         Self {
             by_principal,
             authorities,
-            opened: tokio::sync::Mutex::new(BTreeMap::new()),
+            opened: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -135,13 +135,15 @@ impl TenantIndex {
     /// into a refusal.
     async fn authority(&self, principal: &str) -> Option<Arc<TenantDb>> {
         let tenant = self.by_principal.get(principal)?;
-        let mut opened = self.opened.lock().await;
-        if let Some(db) = opened.get(tenant) {
+        if let Some(db) = self.opened.lock().expect("the opened tenants").get(tenant) {
             return Some(Arc::clone(db));
         }
         match self.authorities.for_tenant(tenant).await {
             SpokeResult::Ok(db) => {
-                opened.insert(tenant.clone(), Arc::clone(&db));
+                self.opened
+                    .lock()
+                    .expect("the opened tenants")
+                    .insert(tenant.clone(), Arc::clone(&db));
                 Some(db)
             }
             SpokeResult::Reject(reject) => {
@@ -267,7 +269,7 @@ fn is_storage_fault(code: SpokeRejectCode) -> bool {
 /// the caller its prune settled while a same-key retry reads the claim back as
 /// `RECEIPT_EXPIRED` — an acknowledged outcome that does not exist. Connect's own fault channel
 /// is the same one the runtime's admission uses: the whole served invoke runs in a detached
-/// `tokio::spawn` and the responder receives its result over a oneshot
+/// the host's detached task and the responder receives its result over a oneshot
 /// (`responder.rs:2286-2300`), so a panic here drops that channel, and the responder answers the
 /// prune `OUTCOME_UNCERTAIN` with `details.retry_class = "uncertain"` rather than any success
 /// (`responder.rs:1006-1016`). The prune may well have committed; the transport says so instead

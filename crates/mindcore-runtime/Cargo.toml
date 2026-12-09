@@ -11,13 +11,22 @@ include = ["src/**/*.rs", "src/schemas/*.json", "Cargo.toml", "LICENSE"]
 [features]
 default = []
 # The Connect serving surface is opt-in: the default crate links no transport.
-serving = ["mindcore-spoke/serving", "mindcore-sqlite/serving", "dep:spoke-connect", "spoke-connect/remote-adapter"]
+serving = [
+    "mindcore-spoke/serving",
+    "mindcore-sqlite/serving",
+    "dep:spoke-connect",
+    "spoke-connect/remote-adapter",
+    "tokio-completion",
+]
+# The host-selected async executor adapter. Off by default: the default closure is runtime-free.
+tokio-completion = ["dep:tokio"]
 
 [dependencies]
 async-trait.workspace = true
 base64 = "0.23"
 blake3 = "1"
 chrono.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
 mindcore-knowledge = { path = "../mindcore-knowledge", version = "0.2.0-alpha.1" }
 mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1" }
@@ -29,7 +38,7 @@ spoke-connect = { workspace = true, optional = true, features = ["remote-adapter
 spoke-operations.workspace = true
 spoke-schemas.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 ed25519-dalek = "3"
@@ -38,7 +47,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 # The signed standard list proves each handle digest is the real section-byte sha256.
 sha2 = "0.10"
 tempfile = "3.27.0"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 # The parity harness builds the composed responder as well as the in-process facade, so a
 # feature-off invocation must refuse rather than select zero tests.

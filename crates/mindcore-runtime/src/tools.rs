@@ -11,8 +11,10 @@
 //! provider internals never reach the wire message.
 
 use std::collections::BTreeMap;
+use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -1385,6 +1387,27 @@ fn remaining_budget(budget: Duration, spent: Duration) -> Option<Duration> {
     budget.checked_sub(spent).filter(|left| !left.is_zero())
 }
 
+/// Wait `left` on the host's own clock for `work`, dropping it at the deadline: the runtime-free
+/// replacement for a timed await. `None` is the deadline, never the work's own answer.
+async fn within<T>(
+    timer: &dyn mindcore_spi::Timer,
+    left: Duration,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let mut work = Box::pin(work);
+    let mut delay = timer.sleep(left);
+    poll_fn(move |cx| {
+        if let Poll::Ready(output) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        if delay.poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 async fn deliberate(
     workflows: &dyn MindWorkflows,
     principal: &Principal,
@@ -1399,7 +1422,8 @@ async fn deliberate(
     };
     let budget = Duration::from_millis(arguments.timeout_ms.get() as u64);
     let started = Instant::now();
-    let carrier_entry_id = match tokio::time::timeout(
+    let carrier_entry_id = match within(
+        services.timer(),
         budget,
         mindcore_spoke::admitted_carrier_entry(
             connection,
@@ -1409,9 +1433,9 @@ async fn deliberate(
     )
     .await
     {
-        Ok(Ok(carrier_entry_id)) => carrier_entry_id,
-        Ok(Err(reject)) => return SpokeResult::Reject(reject),
-        Err(_elapsed) => return SpokeResult::Reject(workflow_retryable("deadline_exceeded")),
+        Some(Ok(carrier_entry_id)) => carrier_entry_id,
+        Some(Err(reject)) => return SpokeResult::Reject(reject),
+        None => return SpokeResult::Reject(workflow_retryable("deadline_exceeded")),
     };
     let Some(timeout) = remaining_budget(budget, started.elapsed()) else {
         return SpokeResult::Reject(workflow_retryable("deadline_exceeded"));

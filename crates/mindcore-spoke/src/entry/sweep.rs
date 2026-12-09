@@ -28,7 +28,9 @@
 //! worker seam, and its SQLite reads are awaited like any other async call, so a pass never takes
 //! the executor's thread for filesystem work.
 
+use std::future::{poll_fn, Future};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
@@ -455,7 +457,8 @@ impl Sweeper {
             // A writer holding the tenant's connection is ordinary contention for this page too: wait
             // the settlement's patience and leave the whole scan for the next pass instead of queueing
             // behind it — another tenant's pass and the daemon's shutdown must not wait on this read.
-            let claims = match tokio::time::timeout(
+            let claims = match within(
+                self.services.timer(),
                 SETTLEMENT_FENCE_WAIT,
                 mindcore_sqlite::entry::published_claims_after(
                     &db.connection,
@@ -467,9 +470,9 @@ impl Sweeper {
             )
             .await
             {
-                Ok(SpokeResult::Ok(claims)) => claims,
-                Ok(SpokeResult::Reject(reject)) => return Err(reject),
-                Err(_) => {
+                Some(SpokeResult::Ok(claims)) => claims,
+                Some(SpokeResult::Reject(reject)) => return Err(reject),
+                None => {
                     report.metadata_deferred += 1;
                     break;
                 }
@@ -531,6 +534,27 @@ impl Sweeper {
 /// sweeper tick.
 pub(crate) const SETTLEMENT_FENCE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Wait `left` on the host's own clock for `work`, dropping it at the deadline: the runtime-free
+/// replacement for a timed await. `None` is the deadline, never the work's own answer.
+async fn within<T>(
+    timer: &dyn mindcore_spi::Timer,
+    left: Duration,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let mut work = Box::pin(work);
+    let mut delay = timer.sleep(left);
+    poll_fn(move |cx| {
+        if let Poll::Ready(output) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        if delay.poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// Who is asking for the settlement, and so how a held fence is answered.
 pub(crate) enum FenceWait {
     /// A caller that owes an answer: wait for the fence.
@@ -578,9 +602,9 @@ pub(crate) async fn settle_tenant(
     if left.is_zero() {
         return Ok(Settlement::Busy);
     }
-    let exclusion = match tokio::time::timeout(left, store.acquire_writer_exclusion()).await {
-        Ok(exclusion) => exclusion,
-        Err(_) => return Ok(Settlement::Busy),
+    let exclusion = match within(services.timer(), left, store.acquire_writer_exclusion()).await {
+        Some(exclusion) => exclusion,
+        None => return Ok(Settlement::Busy),
     };
     // The connection is taken inside the same window: `BEGIN IMMEDIATE` opens on it inside the
     // accepted worker, so the fence carries what the exclusion and the lease left of the deadline.
@@ -816,11 +840,17 @@ pub(crate) async fn release_holding(
                     if left.is_zero() {
                         return SpokeResult::Ok(Release::Skipped);
                     }
-                    match tokio::time::timeout(left, store.acquire_writer_exclusion()).await {
-                        Ok(exclusion) => exclusion,
+                    match within(
+                        store.services().timer(),
+                        left,
+                        store.acquire_writer_exclusion(),
+                    )
+                    .await
+                    {
+                        Some(exclusion) => exclusion,
                         // A held exclusion is the same contention a held fence is: the row waits
                         // for the next pass rather than stalling this one.
-                        Err(_) => return SpokeResult::Ok(Release::Skipped),
+                        None => return SpokeResult::Ok(Release::Skipped),
                     }
                 }
             };

@@ -3073,6 +3073,7 @@ dependencies = [
  "blake3",
  "chrono",
  "ed25519-dalek 3.0.0",
+ "futures-util",
  "mindcore-base",
  "mindcore-knowledge",
  "mindcore-spi",

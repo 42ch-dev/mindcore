@@ -7,14 +7,16 @@
 //! gate decision into several.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::task::JoinSet;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::SpaceId;
@@ -2584,7 +2586,7 @@ struct RoleCalls<'a> {
     documents: &'a BTreeMap<&'a str, Arc<String>>,
     pending: std::vec::IntoIter<RoleCall<'a>>,
     reasoner: Arc<dyn Reasoner>,
-    set: JoinSet<RoleReply>,
+    set: FuturesUnordered<Pin<Box<dyn Future<Output = RoleReply> + Send>>>,
 }
 
 impl<'a> RoleCalls<'a> {
@@ -2605,7 +2607,7 @@ impl<'a> RoleCalls<'a> {
             documents,
             pending: pending.into_iter(),
             reasoner,
-            set: JoinSet::new(),
+            set: FuturesUnordered::new(),
         }
     }
 
@@ -2638,20 +2640,16 @@ impl<'a> RoleCalls<'a> {
             let ordinal = chunk.ordinal;
             let role = self.role;
             let reasoner = Arc::clone(&self.reasoner);
-            self.set.spawn(async move {
+            self.set.push(Box::pin(async move {
                 let request = match role {
                     Role::Extractor => methodology::extract_request(&payload),
                     Role::Reviewer => methodology::review_request(&payload),
                 };
                 let reply = reasoner.reason_structured(request).await;
                 (ordinal, claims, reply)
-            });
+            }));
         }
-        match self.set.join_next().await {
-            Some(Ok(reply)) => Some(SpokeResult::Ok(reply)),
-            Some(Err(error)) => Some(internal(format!("a role call failed to join: {error}"))),
-            None => None,
-        }
+        self.set.next().await.map(SpokeResult::Ok)
     }
 }
 
