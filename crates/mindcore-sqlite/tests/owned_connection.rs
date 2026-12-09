@@ -921,7 +921,8 @@ fn a_fenced_commit_keeps_the_connection_serving() {
 
     let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
     lease
-        .fenced(
+        .fenced_until(
+            Instant::now() + Duration::from_secs(5),
             |transaction| {
                 futures_executor::block_on(
                     sqlx::query("INSERT INTO commit_probe (v) VALUES (7)")
@@ -959,7 +960,8 @@ fn a_fenced_rollback_discards_the_staged_row() {
 
     let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
     lease
-        .fenced(
+        .fenced_until(
+            Instant::now() + Duration::from_secs(5),
             |transaction| {
                 futures_executor::block_on(
                     sqlx::query("INSERT INTO rollback_decision (v) VALUES (7)")
@@ -998,7 +1000,8 @@ fn a_failed_commit_is_reported_and_retires_the_connection() {
     );
 
     let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
-    let outcome = lease.fenced(
+    let outcome = lease.fenced_until(
+        Instant::now() + Duration::from_secs(5),
         |transaction| {
             futures_executor::block_on(
                 sqlx::query("INSERT INTO child (id, parent) VALUES (1, 99)")
@@ -1048,7 +1051,8 @@ fn a_panicking_fenced_job_rolls_back_first() {
 
     let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let _ = lease.fenced(
+        let _ = lease.fenced_until(
+            Instant::now() + Duration::from_secs(5),
             |transaction| {
                 futures_executor::block_on(
                     sqlx::query("INSERT INTO panic_probe (v) VALUES (7)")
@@ -1083,7 +1087,8 @@ fn a_panicking_fenced_decision_rolls_back_before_resuming() {
 
     let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let _ = lease.fenced(
+        let _ = lease.fenced_until(
+            Instant::now() + Duration::from_secs(5),
             |transaction| {
                 futures_executor::block_on(
                     sqlx::query("INSERT INTO decision_probe (v) VALUES (7)")
@@ -1139,15 +1144,16 @@ fn a_failed_begin_leaves_the_lease_unretired_and_usable() {
 
     let ran = Arc::new(AtomicUsize::new(0));
     let ran_in_work = Arc::clone(&ran);
-    let outcome = lease.fenced(
+    let outcome = lease.fenced_until(
+        Instant::now() + Duration::from_millis(150),
         move |_| {
             ran_in_work.fetch_add(1, Ordering::SeqCst);
         },
         |_| true,
     );
     assert!(
-        matches!(outcome, Err(StoreError::Sqlx(_))),
-        "the busy BEGIN is reported"
+        matches!(outcome, Err(StoreError::FenceTimeout)),
+        "the busy BEGIN is reported as the fence's own deadline"
     );
     assert_eq!(
         ran.load(Ordering::SeqCst),
@@ -1168,7 +1174,8 @@ fn a_failed_begin_leaves_the_lease_unretired_and_usable() {
         blocker.close().await.expect("close the blocker");
     });
     lease
-        .fenced(
+        .fenced_until(
+            Instant::now() + Duration::from_secs(5),
             |transaction| {
                 futures_executor::block_on(
                     sqlx::query("CREATE TABLE begin_probe (v INTEGER NOT NULL)")
@@ -1183,6 +1190,95 @@ fn a_failed_begin_leaves_the_lease_unretired_and_usable() {
     assert!(
         !handle.is_closed(),
         "a failed BEGIN does not retire the handle"
+    );
+    LocalExecutor::run(store.close());
+}
+
+/// The caller's deadline — not the connection's configured busy policy — bounds the wait for the
+/// write fence, and the configured policy is back before the work would have run.
+#[test]
+fn a_contended_begin_is_bounded_by_the_fence_deadline_and_restores_the_timeout() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open(&path);
+    let handle = store.connection();
+
+    let mut blocker = futures_executor::block_on(async {
+        let mut connection =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                .await
+                .expect("open the blocking connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut connection)
+            .await
+            .expect("the blocker takes the write fence");
+        connection
+    });
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    // A policy that would answer a busy BEGIN at once: only a deadline handed to SQLite can make
+    // this wait, so an immediate answer would prove the deadline never reached the fence.
+    futures_executor::block_on(sqlx::query("PRAGMA busy_timeout = 0").execute(&mut *lease))
+        .expect("configure the connection's own policy");
+
+    let started = Instant::now();
+    let outcome = lease.fenced_until(
+        Instant::now() + Duration::from_millis(250),
+        |_| panic!("a fence that never opened must not run its work"),
+        |_| true,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(outcome, Err(StoreError::FenceTimeout)),
+        "the contended BEGIN answers the fence's own deadline"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "the fence waited for the caller's deadline instead of the configured policy: {elapsed:?}"
+    );
+    assert!(
+        elapsed <= Duration::from_millis(250) + Duration::from_secs(1),
+        "the fence did not outlive the caller's deadline by more than its margin: {elapsed:?}"
+    );
+    assert!(
+        !lease.is_retired(),
+        "a fence the deadline stopped leaves the connection provable"
+    );
+    drop(lease);
+    // The connection is served again only on its own policy: the deadline's is displaced for the
+    // `BEGIN` alone, and the lease's return restores the configured one.
+    assert_eq!(
+        query_i64(&handle, "PRAGMA busy_timeout"),
+        0,
+        "the configured busy timeout is restored before the connection is served again"
+    );
+
+    // The blocker clears: the connection, on its own policy, opens and commits a fence.
+    futures_executor::block_on(async {
+        sqlx::query("ROLLBACK")
+            .execute(&mut blocker)
+            .await
+            .expect("release the write fence");
+        blocker.close().await.expect("close the blocker");
+    });
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    lease
+        .fenced_until(
+            Instant::now() + Duration::from_millis(250),
+            |transaction| {
+                futures_executor::block_on(
+                    sqlx::query("CREATE TABLE deadline_probe (v INTEGER NOT NULL)")
+                        .execute(&mut **transaction),
+                )
+                .expect("stage the statement");
+            },
+            |_| true,
+        )
+        .expect("the lease still begins and commits");
+    drop(lease);
+    assert!(
+        !handle.is_closed(),
+        "a fence the deadline stopped does not retire the handle"
     );
     LocalExecutor::run(store.close());
 }

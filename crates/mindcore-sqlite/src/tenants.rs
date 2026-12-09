@@ -749,6 +749,7 @@ fn open_failure<T>(path: &Path, error: StoreError) -> SpokeResult<T> {
         StoreError::Schema(refusal) => SpokeResult::Reject(refusal.into_spoke_reject()),
         StoreError::Sqlx(error) => unopenable(path, &error.to_string()),
         StoreError::AcquireTimeout
+        | StoreError::FenceTimeout
         | StoreError::ConnectionClosed
         | StoreError::InvalidAcquireTimeout => unopenable(path, &error.to_string()),
     }

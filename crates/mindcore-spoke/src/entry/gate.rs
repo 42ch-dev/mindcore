@@ -266,14 +266,19 @@ mod publication_trace {
     }
 }
 
-/// One publication job's answer, its fence completion, and the worker-owned release.
+/// One completed publication: the job's own answer, the worker-owned release and the I2 that
+/// worker wrote on the lease it still held.
 struct PublishedJob<T> {
-    /// The job's own answer. Absent only when the fence could not be completed at all, which the
-    /// completion carries; a caller reports that failure and never reads this.
-    answer: Option<Result<T, KnowledgeError>>,
-    completion: Result<(), String>,
+    /// The job's own answer. The fence that carries it completed, so it is always present.
+    answer: Result<T, KnowledgeError>,
     release: Option<SpokeResult<sweep::Release>>,
+    /// The single document's post-commit I2, written before the worker dropped the lease.
+    i2: Option<SpokeResult<()>>,
 }
+
+/// The post-commit step one publication worker runs on the lease it still holds.
+type PublishedAfterCommit<T> =
+    Box<dyn FnOnce(&mut mindcore_sqlite::ConnectionLease, &T) -> SpokeResult<()> + Send>;
 
 /// The state one publication's worker owns: the tenant's leased connection and its exclusion.
 ///
@@ -284,6 +289,9 @@ struct PublicationGuard {
     lease: mindcore_sqlite::ConnectionLease,
     /// The tenant exclusion and drain registration this write already holds.
     ownership: mindcore_knowledge::store::StoreOwnership,
+    /// The one deadline the lease was taken under: it bounds the `BEGIN IMMEDIATE` that opens the
+    /// fence, so a writer holding SQLite's lock cannot outlast it.
+    deadline: std::time::Instant,
 }
 
 /// Publish under the fence with worker-owned cleanup.
@@ -295,11 +303,19 @@ struct PublicationGuard {
 /// durable commit never unwinds. A panic takes the same rollback/release path before it leaves the
 /// worker. The submission itself is guarded too: a host that refuses it before running the job
 /// drops the unopened lease and releases the same ownership once.
+///
+/// A committed publication runs `after_commit` on the same lease before the ownership goes, so its
+/// receipt cannot be left to a caller that disappears after the head moved.
+///
+/// A fence that never completes is an `Err`, never a job answer: no caller can read an answer the
+/// fence did not produce, and a cleanup that itself refused is that `Err`, because it describes the
+/// row the fence left behind.
 async fn publish_guarded<T: Send + 'static>(
     services: &HostServices,
     store: GitDocumentStore,
     observed: WriteIntent,
     guard: PublicationGuard,
+    after_commit: Option<PublishedAfterCommit<T>>,
     job: impl FnOnce() -> Result<T, KnowledgeError> + Send + 'static,
 ) -> Result<PublishedJob<T>, SpokeReject> {
     let abandon_store = store.clone();
@@ -314,6 +330,7 @@ async fn publish_guarded<T: Send + 'static>(
             let PublicationGuard {
                 mut lease,
                 ownership,
+                ..
             } = guard;
             let _ = sweep::release_owned(
                 &mut lease,
@@ -327,6 +344,7 @@ async fn publish_guarded<T: Send + 'static>(
             let PublicationGuard {
                 mut lease,
                 ownership,
+                deadline,
             } = guard;
             #[cfg(test)]
             receipt::gate::park_armed(
@@ -343,7 +361,8 @@ async fn publish_guarded<T: Send + 'static>(
             // runs only on a connection the database proved.
             let mut answered: Option<Result<T, KnowledgeError>> = None;
             let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lease.fenced(
+                lease.fenced_until(
+                    deadline,
                     |_fence| {
                         #[cfg(test)]
                         if faults::fires(&panic_key) {
@@ -362,6 +381,15 @@ async fn publish_guarded<T: Send + 'static>(
                     let answer = answered
                         .take()
                         .expect("a completed fence carries its job's answer");
+                    // The post-commit I2 runs here, on the lease and the ownership this worker still
+                    // holds: the fence has committed and neither guard has been dropped, so no
+                    // caller cancellation or competing writer can enter between them.
+                    let i2 = match (&answer, after_commit) {
+                        (Ok(value), Some(after_commit)) if committed => {
+                            Some(after_commit(&mut lease, value))
+                        }
+                        _ => None,
+                    };
                     // A replay's `AlreadyExists` is settled by the caller, never unwound. Every
                     // other refusal or cancellation releases the intent after the rollback.
                     let release =
@@ -391,26 +419,27 @@ async fn publish_guarded<T: Send + 'static>(
                         },
                     );
                     Ok(PublishedJob {
-                        answer: Some(answer),
-                        completion: Ok(()),
+                        answer,
                         release,
+                        i2,
                     })
                 }
                 Ok(Err(error)) => {
                     // A failed `BEGIN` starts no transaction and leaves the lease usable, so the
                     // ordered release still runs on this connection. A failed commit or rollback
-                    // retired it, and nothing may run there.
-                    if answered.is_none() && !lease.is_retired() {
-                        let _ = sweep::release_owned(
+                    // retired it, and nothing may run there. Either way the job has no answer, so
+                    // this is a refusal to report and never an answer to unwrap.
+                    let release = if answered.is_none() && !lease.is_retired() {
+                        Some(sweep::release_owned(
                             &mut lease,
                             &store,
                             &observed,
                             ownership,
                             sweep::FenceWait::Wait,
-                        );
-                    }
-                    // A commit or rollback the database did not answer: the lease is retired and
-                    // the handle closes, so no cleanup statement may run on this connection.
+                        ))
+                    } else {
+                        None
+                    };
                     #[cfg(test)]
                     publication_trace::record(
                         &observed.request_id,
@@ -421,14 +450,20 @@ async fn publish_guarded<T: Send + 'static>(
                                 matches!(answer, Err(KnowledgeError::AlreadyExists(_)))
                             }),
                             completion_ok: false,
-                            release: None,
+                            release: release.as_ref().and_then(|answer| match answer {
+                                SpokeResult::Ok(release) => Some(*release),
+                                SpokeResult::Reject(_) => None,
+                            }),
                         },
                     );
-                    Ok(PublishedJob {
-                        answer: answered.take(),
-                        completion: Err(error.to_string()),
-                        release: None,
-                    })
+                    // The cleanup's own refusal describes the row the fence left behind, so it is
+                    // the answer; otherwise the fence's failure is.
+                    match release {
+                        Some(SpokeResult::Reject(reject)) => Err(reject),
+                        _ => Err(receipt::internal_reject(&format!(
+                            "the publication fence could not be completed: {error}"
+                        ))),
+                    }
                 }
                 Err(payload) => {
                     // A retired lease already proved nothing can run on it; the connection closes
@@ -898,8 +933,20 @@ async fn steps(
         store.repository_path(),
         &format!("gate-fence:{}/{}", request.principal_id, request.request_id),
     );
-    let (published, completion, release) = {
-        let lease = match connection.acquire().await {
+    // One window covers the lease and the fence that opens on it: a writer holding SQLite's write
+    // lock past it answers the fence's own timeout instead of stalling this call. The moved set is
+    // Git, so the single document's is read here, before the fence, and carried into the worker
+    // that writes it with that document's receipt on the lease it already holds.
+    let window = connection.acquire_timeout();
+    let deadline = std::time::Instant::now() + window;
+    let single = candidates.len() == 1;
+    let moves = if single {
+        ok!(deps::observe_dependency_moves(store, &observed).await)
+    } else {
+        Vec::new()
+    };
+    let (published, release, i2) = {
+        let lease = match connection.acquire_with_timeout(window).await {
             Ok(lease) => lease,
             Err(_) => {
                 // Nothing was submitted: the ownership is still this frame's, and no lease was
@@ -912,65 +959,70 @@ async fn steps(
         let ownership = held
             .take()
             .expect("an installed attempt holds the write's ownership");
+        let guard = PublicationGuard {
+            lease,
+            ownership,
+            deadline,
+        };
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
             let candidate = candidate.clone();
-            let result = match publish_guarded(
+            let after_commit = Some(Box::new({
+                let observed = observed.clone();
+                let moves = moves.clone();
+                let candidate = candidate.clone();
+                move |lease: &mut mindcore_sqlite::ConnectionLease, version: &DocumentVersion| {
+                    let outcome = Outcome {
+                        collection: candidate.document.collection.clone(),
+                        entry_id: candidate.document.entry_id.clone(),
+                        published: true,
+                        version: Some(version.version),
+                        commit: Some(candidate.commit.0.clone()),
+                        reason: None,
+                    };
+                    settle_publication_i2(lease, &observed, &[outcome], &moves)
+                }
+            }) as PublishedAfterCommit<DocumentVersion>);
+            let done = match publish_guarded(
                 services,
                 store.clone(),
                 observed.clone(),
-                PublicationGuard { lease, ownership },
+                guard,
+                after_commit,
                 move || owned.publish_sync(&attempt, &candidate),
             )
             .await
             {
-                Ok(result) => result,
+                Ok(done) => done,
                 Err(reject) => return SpokeResult::Reject(reject),
             };
-            (
-                Published::Single(
-                    result
-                        .answer
-                        .expect("a completed fence carries its job's answer"),
-                ),
-                result.completion,
-                result.release,
-            )
+            (Published::Single(done.answer), done.release, done.i2)
         } else {
             let operation = operation.clone();
             let attempt = attempt.clone();
             let candidates = candidates.clone();
-            let result = match publish_guarded(
+            let done = match publish_guarded(
                 services,
                 store.clone(),
                 observed.clone(),
-                PublicationGuard { lease, ownership },
+                guard,
+                None,
                 move || {
                     owned.publish_batch_typed_sync(&operation, &attempt, &candidates, None, false)
                 },
             )
             .await
             {
-                Ok(result) => result,
+                Ok(done) => done,
                 Err(reject) => return SpokeResult::Reject(reject),
             };
-            (
-                Published::Batch(
-                    result
-                        .answer
-                        .expect("a completed fence carries its job's answer"),
-                ),
-                result.completion,
-                result.release,
-            )
+            (Published::Batch(done.answer), done.release, done.i2)
         }
     };
-    if let Err(error) = completion {
-        // The head may already have moved, so this is not an unwind: the caller gets the failure
-        // and the next read repairs itself, exactly as a join failure of the publication is.
-        return internal(format!(
-            "the publication fence could not be completed: {error}"
-        ));
+    // The worker's own I2 answer decides this call: a failed durable write must surface, never hide
+    // behind a Git head that moved.
+    if let Some(SpokeResult::Reject(reject)) = i2 {
+        return SpokeResult::Reject(reject);
     }
     let outcomes = match published {
         Published::Single(Err(error)) => {
@@ -1052,19 +1104,24 @@ async fn steps(
         }],
     };
 
-    // Step 7: I2. The moved set is observed before the transaction opens, so the tenant's single
-    // connection is never held across a Git read.
-    let moves = ok!(deps::observe_dependency_moves(store, &observed).await);
     let state = if outcomes.iter().all(|outcome| outcome.published) {
         ReceiptState::Committed
     } else {
         ReceiptState::Incomplete
     };
-    // Step 7's write. §2.3 gives this row `INTERNAL_ERROR`: the commit and the settlement stand,
-    // and the answer is the refusal this call got — never a success a caller could not tell from
-    // a clean write. The row is repaired by the **next** receipt read, which is why the read-repair
-    // path has a real caller; nothing here retries or masks the failure.
-    ok!(terminal(connection, request, state, &outcomes, &moves).await);
+    // Step 7: I2. The single document's ran in its publication worker, on the lease that worker held
+    // through the commit and before it gave the ownership up; a batch's runs here, and its moved set
+    // is observed before this transaction opens so the tenant's single connection is never held
+    // across a Git read.
+    //
+    // §2.3 gives this row `INTERNAL_ERROR`: the commit and the settlement stand, and the answer is
+    // the refusal this call got — never a success a caller could not tell from a clean write. The
+    // row is repaired by the **next** receipt read, which is why the read-repair path has a real
+    // caller; nothing here retries or masks the failure.
+    if !single {
+        let moves = ok!(deps::observe_dependency_moves(store, &observed).await);
+        ok!(terminal(connection, request, state, &outcomes, &moves).await);
+    }
     if candidates.len() == 1 {
         // The discard mutates refs after I2. It runs as one registered cleanup job: the drain
         // registration lives inside the job, so a shutdown or a cancelled caller cannot have the
@@ -1159,12 +1216,12 @@ pub(crate) async fn reconcile_document_metadata(
         super::sweep::FenceWait::Skip => Some(super::sweep::SETTLEMENT_FENCE_WAIT),
     };
     let answer = super::git_job(store, move |store| {
-        let lease = match patience {
-            Some(left) => {
-                mindcore_sqlite::LocalExecutor::run(owned_connection.acquire_with_timeout(left))
-            }
-            None => mindcore_sqlite::LocalExecutor::run(owned_connection.acquire()),
-        };
+        // One window covers the lease and the fence that opens on it, so a writer that holds
+        // SQLite's write lock past the caller's patience leaves this document to the next pass.
+        let window = patience.unwrap_or_else(|| owned_connection.acquire_timeout());
+        let deadline = std::time::Instant::now() + window;
+        let lease =
+            mindcore_sqlite::LocalExecutor::run(owned_connection.acquire_with_timeout(window));
         let mut lease = match lease {
             Ok(lease) => lease,
             Err(_) if patience.is_some() => return Reconciled::Skipped,
@@ -1172,7 +1229,8 @@ pub(crate) async fn reconcile_document_metadata(
         };
         // The fence holds the head read and the row write together: a stale reader cannot recreate
         // a deleted document's row, and a pass cannot remove the row a republish just earned.
-        let fused = lease.fenced(
+        let fused = lease.fenced_until(
+            deadline,
             |fence| {
                 let head = match store.head_sync(&document) {
                     Ok(head) => head,
@@ -1232,6 +1290,11 @@ pub(crate) async fn reconcile_document_metadata(
         );
         match fused {
             Ok(answer) => answer,
+            // A fence the deadline stopped is the contention a lease it could not take already
+            // answers `Skipped` for: nothing moved, and the next pass reads the head again.
+            Err(mindcore_sqlite::StoreError::FenceTimeout) if patience.is_some() => {
+                Reconciled::Skipped
+            }
             // A terminal statement the database did not answer leaves this document to the next
             // pass, on a connection the handle now closes instead of reusing.
             Err(_) => Reconciled::Failed,
@@ -1505,6 +1568,25 @@ fn attribution(request: &GateRequest<'_>, declared: &[Dependency]) -> Attributio
                 version: dependency.version,
             })
             .collect(),
+    }
+}
+
+/// The single document's I2, on the lease its publication worker still holds.
+///
+/// The Git half — the moved set — was observed before the fence opened, so this is SQL only and
+/// needs no second acquisition of the connection the worker is holding.
+fn settle_publication_i2(
+    lease: &mut mindcore_sqlite::ConnectionLease,
+    intent: &WriteIntent,
+    outcomes: &[Outcome],
+    moves: &[DependencyMove],
+) -> SpokeResult<()> {
+    let state = receipt::terminal_state(outcomes);
+    match mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_on(
+        lease, intent, state, outcomes, moves,
+    )) {
+        SpokeResult::Ok(_) => SpokeResult::Ok(()),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }
 

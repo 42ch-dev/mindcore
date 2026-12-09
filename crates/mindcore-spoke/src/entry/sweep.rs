@@ -563,45 +563,38 @@ pub(crate) async fn settle_tenant(
     services: &HostServices,
     decided: Option<(OperationId, WriteIntent)>,
 ) -> Result<Settlement, SpokeReject> {
-    // One acquisition window for a background pass: the writer exclusion and the connection share
-    // one `SETTLEMENT_FENCE_WAIT` deadline, so a held exclusion cannot stall a pass — it answers
-    // `Busy` without ever touching the fence or the Git work behind it. The order stays exclusion
-    // before fence for both callers.
-    let deadline = std::time::Instant::now() + SETTLEMENT_FENCE_WAIT;
+    // One window covers the whole pass — the writer exclusion, the connection and the fence that
+    // opens on it — so neither a held exclusion nor a writer holding SQLite's write lock can stall
+    // it: the pass answers `Busy` without ever running the Git work behind them. A background pass
+    // spends `SETTLEMENT_FENCE_WAIT`, and a caller that owes an answer spends the handle's own
+    // acquisition window. The order stays exclusion before fence for both.
+    let window = match wait {
+        FenceWait::Wait => connection.acquire_timeout(),
+        FenceWait::Skip => SETTLEMENT_FENCE_WAIT,
+    };
+    let deadline = std::time::Instant::now() + window;
     let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
-    let exclusion = match wait {
-        FenceWait::Wait => store.acquire_writer_exclusion().await,
-        FenceWait::Skip => {
-            let left = remaining();
-            if left.is_zero() {
-                return Ok(Settlement::Busy);
-            }
-            match tokio::time::timeout(left, store.acquire_writer_exclusion()).await {
-                Ok(exclusion) => exclusion,
-                Err(_) => return Ok(Settlement::Busy),
-            }
-        }
+    let left = remaining();
+    if left.is_zero() {
+        return Ok(Settlement::Busy);
+    }
+    let exclusion = match tokio::time::timeout(left, store.acquire_writer_exclusion()).await {
+        Ok(exclusion) => exclusion,
+        Err(_) => return Ok(Settlement::Busy),
     };
     // The connection is taken inside the same window: `BEGIN IMMEDIATE` opens on it inside the
-    // accepted worker, so the fence and its deadline cover the same work.
-    let lease = match wait {
-        FenceWait::Wait => match connection.acquire().await {
-            Ok(lease) => lease,
-            Err(_) => {
-                return Err(internal(
-                    "the tenant's publication fence could not be taken",
-                ))
-            }
-        },
-        FenceWait::Skip => {
-            let left = remaining();
-            if left.is_zero() {
-                return Ok(Settlement::Busy);
-            }
-            match connection.acquire_with_timeout(left).await {
-                Ok(lease) => lease,
-                Err(_) => return Ok(Settlement::Busy),
-            }
+    // accepted worker, so the fence carries what the exclusion and the lease left of the deadline.
+    let left = remaining();
+    if left.is_zero() {
+        return Ok(Settlement::Busy);
+    }
+    let lease = match connection.acquire_with_timeout(left).await {
+        Ok(lease) => lease,
+        Err(mindcore_sqlite::StoreError::AcquireTimeout) => return Ok(Settlement::Busy),
+        Err(_) => {
+            return Err(internal(
+                "the tenant's publication fence could not be taken",
+            ))
         }
     };
     // The fence is held across the settlement on purpose: the heads move inside it, on the host's
@@ -642,7 +635,7 @@ pub(crate) async fn settle_tenant(
         guard,
         move || settling.settle_pending(),
         after_commit,
-        matches!(wait, FenceWait::Skip).then_some(deadline),
+        deadline,
     )
     .await
     {
@@ -650,6 +643,11 @@ pub(crate) async fn settle_tenant(
         Err(reject) => return Err(reject),
     };
     if let Err(error) = completion {
+        // A fence the deadline stopped is the writer contention the acquisition window already
+        // answers `Busy` for: nothing moved, and the decisions wait for the next pass.
+        if matches!(error, mindcore_sqlite::StoreError::FenceTimeout) {
+            return Ok(Settlement::Busy);
+        }
         return Err(internal(format!(
             "the publication fence could not be completed: {error}"
         )));

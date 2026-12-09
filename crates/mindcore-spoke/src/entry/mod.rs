@@ -100,18 +100,25 @@ impl SettlementGuard {
 /// handle this job is holding. A submission the host never starts abandons the same bundle through
 /// `Completion::abandon`: the unopened connection returns and the ownership follows.
 ///
-/// The job is always submitted to the host's worker seam, never run inside the awaiting task: an
-/// awaiting caller's runtime stays free while the worker drives the connection's own SQL worker.
+/// The job is submitted to the host's worker seam, which is what keeps an awaiting caller's
+/// runtime free while the worker drives the connection's own SQL worker. A host whose seam runs
+/// the job on the calling thread is that host's composition, not a second path here.
 /// The answer carries the work's own result and the fence's, so the caller reports each in its own
-/// words. `patience` bounds a background pass: a fence this worker only got after that instant is
-/// rolled back and the job is not run.
+/// words. `deadline` bounds the fence itself: a `BEGIN` SQLite cannot open before it answers
+/// [`mindcore_sqlite::StoreError::FenceTimeout`], and the job is not run.
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     guard: SettlementGuard,
     job: impl FnOnce() -> Result<T, E> + Send + 'static,
     after_commit: Option<AfterCommit>,
-    patience: Option<std::time::Instant>,
-) -> Result<(Option<Result<T, E>>, Result<(), String>), spoke_operations::SpokeReject>
+    deadline: std::time::Instant,
+) -> Result<
+    (
+        Option<Result<T, E>>,
+        Result<(), mindcore_sqlite::StoreError>,
+    ),
+    spoke_operations::SpokeReject,
+>
 where
     T: Send + 'static,
     E: Send + 'static,
@@ -131,14 +138,9 @@ where
             // before the unwind leaves this worker.
             let mut answered: Option<Result<T, E>> = None;
             let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lease.fenced(
+                lease.fenced_until(
+                    deadline,
                     |_fence| {
-                        // A background pass that spent its patience waiting for the fence (an
-                        // external writer holds it past the deadline) rolls back instead of moving
-                        // heads on behalf of a pass the caller already answers `Busy`.
-                        if patience.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-                            return false;
-                        }
                         let answer = job();
                         let stands = answer.is_ok();
                         answered = Some(answer);
@@ -159,7 +161,7 @@ where
                     }
                     Ok((answered, Ok(())))
                 }
-                Ok(Err(error)) => Ok((answered, Err(error.to_string()))),
+                Ok(Err(error)) => Ok((answered, Err(error))),
                 Err(payload) => std::panic::resume_unwind(payload),
             }
         },

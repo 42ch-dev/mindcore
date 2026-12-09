@@ -37,6 +37,10 @@ pub enum StoreError {
     Schema(#[from] SchemaRefusal),
     #[error("the store connection acquisition deadline elapsed")]
     AcquireTimeout,
+    /// The write fence itself never opened before the caller's deadline: SQLite answered the
+    /// contention its busy handler gave up on. Ordinary writer contention, not a storage failure.
+    #[error("the store connection fence deadline elapsed before the transaction opened")]
+    FenceTimeout,
     #[error("the store connection is closed")]
     ConnectionClosed,
     #[error("the store connection acquisition timeout must be nonzero")]
@@ -61,6 +65,10 @@ pub struct ConnectionLease {
     /// Set when the database did not prove this connection's terminal state: its return closes
     /// the handle instead of parking the connection for another acquisition.
     retired: bool,
+    /// The connection's own busy policy while a deadline displaces it. A fence puts it back before
+    /// its work runs; a fence the deadline stopped leaves it here, and the lease's return restores
+    /// it before the connection can be served again.
+    bounded_busy: Option<i64>,
     /// Counts terminal statements driven to their answer; test-only, so a regression can tell an
     /// observed terminal from SQLx's destructor-queued rollback.
     #[cfg(test)]
@@ -83,9 +91,9 @@ impl ConnectionLease {
     /// Quarantines this connection: returning the lease closes the handle instead of parking the
     /// connection, so no later acquisition runs on a state the database did not prove.
     ///
-    /// This is the failure boundary of [`Self::fenced`] and of any caller that could not observe a
-    /// terminal statement. It never undoes work that already stands; it only prevents reuse. The
-    /// caller must not run further statements on a retired lease.
+    /// This is the failure boundary of [`Self::fenced_until`] and of any caller that could not
+    /// observe a terminal statement. It never undoes work that already stands; it only prevents
+    /// reuse. The caller must not run further statements on a retired lease.
     #[doc(hidden)]
     pub fn retire(&mut self) {
         self.retired = true;
@@ -102,13 +110,14 @@ impl ConnectionLease {
         self.retired
     }
 
-    /// Test-only: makes the next [`Self::fenced`] panic right after a successful `BEGIN`.
+    /// Test-only: makes the next [`Self::fenced_until`] panic right after a successful `BEGIN`.
     #[cfg(test)]
     fn inject_begin_panic(&mut self) {
         self.panic_after_begin = true;
     }
 
-    /// Runs one `BEGIN IMMEDIATE` fence on this lease and observes its terminal statement.
+    /// Runs one `BEGIN IMMEDIATE` fence on this lease, bounded by `deadline`, and observes its
+    /// terminal statement.
     ///
     /// `work` runs on the calling thread with the whole lease held and the write fence open, so
     /// another lease of this handle cannot interleave with the work. `commit` decides the terminal
@@ -116,6 +125,12 @@ impl ConnectionLease {
     /// [`LocalExecutor::run`] on this thread while SQLx executes it on the connection's own worker,
     /// and its answer is observed: a `Transaction` that is merely dropped only queues a rollback,
     /// which is not evidence that the connection is clean.
+    ///
+    /// Waiting for the write lock is SQLite's own busy policy, so the deadline is handed to it:
+    /// `busy_timeout` becomes what is left of the deadline for the `BEGIN` and is restored to its
+    /// configured value before `work` runs. A fence that cannot open in time answers
+    /// [`StoreError::FenceTimeout`]; a fence that opens only after the deadline is rolled back,
+    /// observed, and answered the same way, so late work never runs on it.
     ///
     /// A panic in `work` or `commit` rolls the transaction back and observes that rollback before
     /// the panic is resumed. A panic while driving `BEGIN` leaves the transaction state unproven,
@@ -126,8 +141,9 @@ impl ConnectionLease {
     /// A failed `BEGIN` leaves no open transaction and does not retire the lease. Must not run on a
     /// thread already inside [`LocalExecutor::run`].
     #[doc(hidden)]
-    pub fn fenced<T>(
+    pub fn fenced_until<T>(
         &mut self,
+        deadline: Instant,
         work: impl FnOnce(&mut Transaction<'_, Sqlite>) -> T,
         commit: impl FnOnce(&T) -> bool,
     ) -> Result<T, StoreError> {
@@ -145,15 +161,67 @@ impl ConnectionLease {
             .connection
             .as_mut()
             .expect("a live lease holds its connection");
+        let configured = LocalExecutor::run(
+            sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout").fetch_one(&mut *connection),
+        )?;
+        let bounded = i64::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(i64::MAX)
+        .max(1);
+        // The only dynamic value is an integer this call derived from its own deadline, never a
+        // caller's text: a pragma value cannot be bound, so the statement is asserted safe.
+        LocalExecutor::run(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA busy_timeout = {bounded}"
+            )))
+            .execute(&mut *connection),
+        )?;
+        // From here the connection is on the deadline's policy: the lease's return is the last
+        // place it can be put back, so it is recorded before the fence opens.
+        self.bounded_busy = Some(configured);
         let begin = LocalExecutor::run(connection.begin_with("BEGIN IMMEDIATE"));
         #[cfg(test)]
         if injected_begin_panic {
             panic!("the test injected a panic while driving BEGIN");
         }
         begin_probe.proven = true;
-        drop(begin_probe);
-        // A failed `BEGIN` leaves no open transaction and does not retire the lease.
-        let mut transaction = begin?;
+        // A failed `BEGIN` leaves no open transaction and does not retire the lease. The connection
+        // it owns keeps the deadline's policy until the lease returns, so that fence's own cleanup
+        // fails fast too; `bounded_busy` is what puts the configured policy back before reuse.
+        let mut transaction = match begin {
+            Ok(transaction) => transaction,
+            Err(error) => return Err(fence_refusal(error)),
+        };
+        // The configured policy goes back before any work runs: only the `BEGIN` above was bounded
+        // by the deadline, and the connection's own policy governs everything after it.
+        let restored = LocalExecutor::run(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA busy_timeout = {configured}"
+            )))
+            .execute(&mut *transaction),
+        );
+        if let Err(error) = restored {
+            // The connection's own policy is no longer provable: close it rather than reuse it,
+            // with the transaction rolled back first so its state is decided here.
+            let _ = LocalExecutor::run(transaction.rollback());
+            begin_probe.quarantine();
+            return Err(StoreError::Sqlx(error));
+        }
+        self.bounded_busy = None;
+        if Instant::now() >= deadline {
+            // The busy handler answered at the edge of the deadline and the fence opened anyway.
+            // Nothing protected runs on a fence that arrived late; the rollback is observed first.
+            return match LocalExecutor::run(transaction.rollback()) {
+                Ok(()) => Err(StoreError::FenceTimeout),
+                Err(error) => {
+                    begin_probe.quarantine();
+                    Err(StoreError::Sqlx(error))
+                }
+            };
+        }
         #[cfg(test)]
         let observed = &self.observed_terminals;
         let decision = catch_unwind(AssertUnwindSafe(|| {
@@ -175,7 +243,7 @@ impl ConnectionLease {
                     answer
                 }));
                 if !matches!(rolled_back, Ok(Ok(()))) {
-                    self.retire();
+                    begin_probe.quarantine();
                 }
                 resume_unwind(panic);
             }
@@ -200,11 +268,11 @@ impl ConnectionLease {
             Ok(Err(error)) => {
                 // A failed commit or rollback can leave an open transaction, and closing is the
                 // only terminal state that is provable without another statement on this handle.
-                self.retire();
+                begin_probe.quarantine();
                 Err(StoreError::Sqlx(error))
             }
             Err(panic) => {
-                self.retire();
+                begin_probe.quarantine();
                 resume_unwind(panic);
             }
         }
@@ -217,11 +285,35 @@ impl ConnectionLease {
     }
 }
 
-/// Retires a lease when a panic interrupts `BEGIN`: the transaction state was never established,
-/// so the connection is closed instead of reused once the unwind returns the lease.
+/// The typed answer for a `BEGIN` the database never opened.
+///
+/// SQLite reports the writer contention its busy handler gave up on as `SQLITE_BUSY` (5) or
+/// `SQLITE_LOCKED` (6). That is the fence's deadline talking, so the caller can answer contention
+/// instead of a storage failure.
+fn fence_refusal(error: sqlx::Error) -> StoreError {
+    match &error {
+        sqlx::Error::Database(database)
+            if matches!(database.code().as_deref(), Some("5" | "6")) =>
+        {
+            StoreError::FenceTimeout
+        }
+        _ => StoreError::Sqlx(error),
+    }
+}
+
+/// Holds the lease's retirement flag for the whole fence: it retires the lease when a panic
+/// interrupts `BEGIN` (the transaction state was never established), and it is the only handle on
+/// the flag while the transaction borrows the connection.
 struct BeginProbe<'a> {
     retired: &'a mut bool,
     proven: bool,
+}
+
+impl BeginProbe<'_> {
+    /// Closes the connection instead of reusing a state the database did not prove.
+    fn quarantine(&mut self) {
+        *self.retired = true;
+    }
 }
 
 impl Drop for BeginProbe<'_> {
@@ -252,9 +344,19 @@ impl DerefMut for ConnectionLease {
 
 impl Drop for ConnectionLease {
     fn drop(&mut self) {
-        let Some(connection) = self.connection.take() else {
+        let Some(mut connection) = self.connection.take() else {
             return;
         };
+        // A fence the deadline stopped leaves the connection on the deadline's own policy: the
+        // configured one goes back before it can be served again.
+        if let Some(configured) = self.bounded_busy.take() {
+            let _ = LocalExecutor::run(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "PRAGMA busy_timeout = {configured}"
+                )))
+                .execute(&mut connection),
+            );
+        }
         let wakers = {
             let mut state = self.inner.lock();
             // A retired connection is never served again: the handle closes instead of parking a
@@ -614,6 +716,7 @@ impl Future for Acquire {
                         connection: Some(connection),
                         inner: Arc::clone(&this.inner),
                         retired: false,
+                        bounded_busy: None,
                         #[cfg(test)]
                         observed_terminals: AtomicUsize::new(0),
                         #[cfg(test)]
@@ -1010,7 +1113,8 @@ mod tests {
         .expect("create the table");
 
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let _ = lease.fenced(
+            let _ = lease.fenced_until(
+                Instant::now() + Duration::from_secs(5),
                 |transaction| {
                     futures_executor::block_on(
                         sqlx::query("INSERT INTO work_probe (v) VALUES (7)")
@@ -1052,7 +1156,8 @@ mod tests {
         .expect("create the table");
 
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let _ = lease.fenced(
+            let _ = lease.fenced_until(
+                Instant::now() + Duration::from_secs(5),
                 |transaction| {
                     futures_executor::block_on(
                         sqlx::query("INSERT INTO decision_probe (v) VALUES (7)")
@@ -1091,7 +1196,7 @@ mod tests {
         lease.inject_begin_panic();
 
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let _ = lease.fenced(|_| (), |_| true);
+            let _ = lease.fenced_until(Instant::now() + Duration::from_secs(5), |_| (), |_| true);
         }));
         assert!(outcome.is_err(), "the begin panic resumes to the caller");
         assert!(
