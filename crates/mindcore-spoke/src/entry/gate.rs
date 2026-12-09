@@ -770,8 +770,22 @@ async fn steps(
         return internal("this attempt no longer owns the witness of its own staging");
     }
 
-    // Step 5: the declared dependencies, once, after the last stage.
-    if let SpokeResult::Reject(reject) = deps::check_dependencies(store, &observed).await {
+    // Step 5: the declared dependencies, once, after the last stage. The check and the revocation
+    // a moved set needs are Git work, so they run on the worker that already carries this call's
+    // tenant ownership; a second acquisition here would deadlock the call against itself.
+    let checked = match super::git_job(store, {
+        let observed = observed.clone();
+        move |store| deps::check_dependencies_sync(store, &observed)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(reject) => {
+            ok!(unwind(pool, store, &observed, held.take()).await);
+            return SpokeResult::Reject(reject);
+        }
+    };
+    if let SpokeResult::Reject(reject) = checked {
         ok!(unwind(pool, store, &observed, held.take()).await);
         return SpokeResult::Reject(reject);
     }
@@ -3090,6 +3104,15 @@ mod tests {
         &SERVICES
     }
 
+    /// A second handle over the fixture's repository: its own tenant exclusion, the way a second
+    /// host process holds one. Open it before a call is parked, because recovery takes the attempt
+    /// fences that call will hold.
+    fn second_handle(fixture: &Fixture) -> GitDocumentStore {
+        GitDocumentStore::open(fixture.store.repository_path())
+            .expect("a second handle")
+            .with_host_services(bare_services().clone())
+    }
+
     async fn head(
         fixture: &Fixture,
         entry_id: &str,
@@ -3920,6 +3943,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_batch_refused_after_the_fence_still_releases() {
         let fixture = fixture().await;
+        let revoker = second_handle(&fixture);
         let key = format!("gate-publish:{PRINCIPAL}/req-fenced-refusal");
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm(&key);
@@ -3953,8 +3977,7 @@ mod tests {
             .next()
             .and_then(|path| path.file_name()?.to_str().map(str::to_owned))
             .expect("the gate created its attempt marker");
-        fixture
-            .store
+        revoker
             .discard(&AttemptCredential(attempt))
             .await
             .expect("the revocation");
@@ -4480,6 +4503,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_revoked_attempt_refuses_the_stage() {
         let fixture = fixture().await;
+        let revoker = second_handle(&fixture);
         // The gate parks right after I1′ installed the attempt, so this call's own attempt is the
         // one to revoke — and it is read from the attempt refs, because the parked call holds the
         // tenant's only SQLite connection for the length of the park.
@@ -4511,8 +4535,7 @@ mod tests {
             .next()
             .and_then(|path| path.file_name()?.to_str().map(str::to_owned))
             .expect("the gate created its attempt marker");
-        fixture
-            .store
+        revoker
             .discard(&AttemptCredential(attempt))
             .await
             .expect("the revocation");
@@ -5425,11 +5448,14 @@ mod tests {
     // F6: a competing update between the fence and the publication is refused by the store's own
     // compare-and-swap, and the loser's reservation is released.
     //
-    // The competitor writes through the store directly: the gate holds the tenant's only SQLite
-    // connection for the length of its park, so a second *gate* call could not run beside it.
+    // The competitor writes through its own handle: the parked gate holds this handle's tenant
+    // exclusion and its only SQLite connection, so a second call on the same handle could not run
+    // beside it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_lost_publication_compare_and_swap_releases_the_reservation() {
         let fixture = fixture().await;
+        // Opened before the park: recovery takes the attempt fences the parked publication holds.
+        let rival_store = second_handle(&fixture);
         let seed = GateRequest {
             principal_id: PRINCIPAL,
             session_id: SESSION,
@@ -5470,9 +5496,9 @@ mod tests {
         });
         root_gate.wait_until_parked("gate-publish:peer.acme/req-loser");
 
-        // The competing writer: its own attempt, its own version 2, published directly.
-        let rival = fixture
-            .store
+        // The competing writer: another handle, its own attempt, its own version 2, published
+        // directly. The parked loser holds this handle's tenant exclusion, not that one's.
+        let rival = rival_store
             .begin_attempt()
             .await
             .expect("the rival attempt");
@@ -5481,8 +5507,7 @@ mod tests {
             entry_id: "spec.a".to_string(),
         };
         let rival_bytes = document(PATH_A, "part", "A, from the rival.");
-        let candidate = fixture
-            .store
+        let candidate = rival_store
             .stage(StageRequest {
                 document: &rival_document,
                 path: PATH_A,
@@ -5492,8 +5517,7 @@ mod tests {
             })
             .await
             .expect("the rival candidate");
-        fixture
-            .store
+        rival_store
             .publish(&rival, &candidate)
             .await
             .expect("the rival publication");

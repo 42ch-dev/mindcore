@@ -2614,9 +2614,15 @@ mod tests {
         .await;
         let candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-window", "alpha").await;
         let operation = operation(PRINCIPAL, "req-window");
+        // A second handle is the writer that can publish beside this pass: the pass holds this
+        // handle's tenant exclusion, not that one's. Opened before the park, because recovery
+        // takes the attempt fences the parked release will hold.
+        let writer = GitDocumentStore::open(tenant.store.repository_path())
+            .expect("a second handle")
+            .with_host_services(crate::entry::host_fixture::threaded().0);
 
-        // Park the release between its proof and R1, publish from here — the write wins the
-        // attempt fence and the head while this pass holds nothing — then let it run.
+        // Park the release between its proof and R1, publish from the other handle — the write
+        // wins the attempt fence and the head — then let it run.
         let key = format!("release:{PRINCIPAL}:req-window");
         let root_gate = gate::RootGuard::new(tenant.store.repository_path());
         root_gate.arm(&key);
@@ -2631,7 +2637,7 @@ mod tests {
             root_gate.release(&key);
             panic!("{error}");
         }
-        let published = tenant.store.publish(&attempt, &candidate).await;
+        let published = writer.publish(&attempt, &candidate).await;
         root_gate.release(&key);
         published.expect("the publication that queued behind the pass");
 
