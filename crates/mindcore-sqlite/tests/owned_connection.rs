@@ -1572,9 +1572,10 @@ fn a_cancelled_begin_closes_the_connection_without_waiting_on_the_worker() {
         poll_once(&mut begin, &waker).is_pending(),
         "the fence holds the BEGIN on the worker, its answer unread"
     );
-    // Wait for the library's own handoff record instead of inferring it from the pending poll: the
-    // connection worker owns the statement from here, so only its answer settles the transaction.
-    wait_until(|| handle.begin_handoffs() >= 1);
+    // Wait for the library's own stage record instead of inferring it from the poll. The `PRAGMA`
+    // above ran to completion, so the connection's command stream is drained in this case and the
+    // first suspension is the handoff; the counter itself only counts suspensions.
+    wait_until(|| handle.begin_suspensions() >= 1);
     // Cancelled like an outer deadline would, with the fence still held.
     drop(begin);
 
@@ -1616,9 +1617,9 @@ fn a_panic_while_begin_is_in_flight_closes_the_connection_without_waiting_on_the
             poll_once(&mut begin, &waker).is_pending(),
             "the fence holds the BEGIN on the worker, its answer unread"
         );
-        // The connection worker owns the statement before the unwind interrupts it; only its
-        // answer could have settled the transaction.
-        wait_until(|| probe.begin_handoffs() >= 1);
+        // The `PRAGMA` before this scope ran to completion, so the command stream is drained here
+        // and the first suspension is the handoff; the counter itself only counts suspensions.
+        wait_until(|| probe.begin_suspensions() >= 1);
         panic!("the helper panicked while BEGIN was in flight");
     }));
     let waited = returning.elapsed();
@@ -1692,7 +1693,8 @@ fn a_second_begin_on_an_unproven_lease_quarantines_it() {
         poll_once(&mut begin, &waker).is_pending(),
         "the fence holds the BEGIN on the worker, its answer unread"
     );
-    wait_until(|| handle.begin_handoffs() >= 1);
+    // The `PRAGMA` above drained the command stream, so the first suspension is the handoff here.
+    wait_until(|| handle.begin_suspensions() >= 1);
     drop(begin);
 
     // The fence clears with the lease still held, so the worker opens the transaction whose answer

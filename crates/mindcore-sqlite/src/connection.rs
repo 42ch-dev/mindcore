@@ -342,17 +342,17 @@ impl ConnectionLease {
             .connection
             .as_mut()
             .expect("a live lease holds its connection");
-        let handoffs = &self.inner.begin_handoffs;
-        let mut handed_off = false;
+        let suspensions = &self.inner.begin_suspensions;
+        let mut recorded = false;
         let mut statement =
             std::pin::pin!(sqlx::query(sqlx::AssertSqlSafe(mode)).execute(connection));
-        // The handoff is the first suspension of the statement's future: the command is in the
-        // connection worker's queue and only its answer can settle the transaction from there.
+        // Records the statement future's first suspension. The send may itself be pending on SQLx's
+        // bounded channel, so this marks the stage the lease reached, not a delivered command.
         let begun = std::future::poll_fn(move |context: &mut Context<'_>| {
             let poll = statement.as_mut().poll(context);
-            if !handed_off && poll.is_pending() {
-                handed_off = true;
-                handoffs.fetch_add(1, Ordering::SeqCst);
+            if !recorded && poll.is_pending() {
+                recorded = true;
+                suspensions.fetch_add(1, Ordering::SeqCst);
             }
             poll
         })
@@ -626,7 +626,7 @@ impl ConnectionHandle {
         }
         let (commands, receiver) = mpsc::channel();
         let inner = Arc::new(ConnectionInner {
-            begin_handoffs: AtomicUsize::new(0),
+            begin_suspensions: AtomicUsize::new(0),
             state: Mutex::new(State {
                 commands,
                 acquire_timeout,
@@ -659,24 +659,25 @@ impl ConnectionHandle {
         self.inner.lock().queue.len()
     }
 
-    /// How many `BEGIN` statements this handle handed to its connection worker.
+    /// How many `BEGIN` statement futures on this handle reached their first suspension.
     ///
-    /// Test seam: a count is recorded at the moment the statement's future first suspends, which is
-    /// the earliest stage this lease can prove — only the worker's answer settles the transaction
-    /// from there. A regression waits for that handoff instead of inferring it from a pending poll.
+    /// Test seam. It counts a suspension, not a delivery: SQLx's bounded command channel can make
+    /// the send itself pending, so the worker may not hold the statement yet. A regression whose
+    /// earlier statements drained that channel sees its first suspension as the handoff.
     #[doc(hidden)]
-    pub fn begin_handoffs(&self) -> usize {
-        self.inner.begin_handoffs.load(Ordering::SeqCst)
+    pub fn begin_suspensions(&self) -> usize {
+        self.inner.begin_suspensions.load(Ordering::SeqCst)
     }
 }
 
 /// The shared control block: one connection, one queue, one worker.
 struct ConnectionInner {
     state: Mutex<State>,
-    /// How many `BEGIN` statements this handle has handed to the connection worker, i.e. how many
-    /// reached the first `Pending` poll where only the worker's answer can settle them. Read by the
-    /// regressions through [`ConnectionHandle::begin_handoffs`].
-    begin_handoffs: AtomicUsize,
+    /// How many `BEGIN` statement futures on this handle reached their first suspension. A
+    /// suspension is not by itself a handoff: a send on SQLx's bounded command channel can be
+    /// pending too, so this counts the stage the lease reached, never a delivery the worker
+    /// acknowledged. Read by the regressions through [`ConnectionHandle::begin_suspensions`].
+    begin_suspensions: AtomicUsize,
 }
 
 /// What one worker command asks for.
