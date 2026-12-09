@@ -176,6 +176,48 @@ pub async fn observe_dependency_moves(
     moved_dependencies(store, &intent.dependencies).await
 }
 
+/// The same observation for a worker that already owns the Git cleanup.
+///
+/// The release's direct Git segment runs on the publication worker, so it reads the heads with the
+/// store's synchronous primitive instead of submitting to the queue it is occupying.
+pub(crate) fn observe_dependency_moves_sync(
+    store: &GitDocumentStore,
+    intent: &WriteIntent,
+) -> SpokeResult<Vec<DependencyMove>> {
+    if intent.dependencies.is_empty() {
+        return SpokeResult::Ok(Vec::new());
+    }
+    let mut moved = Vec::new();
+    for dependency in &intent.dependencies {
+        let document = DocumentRef {
+            collection: dependency.collection.clone(),
+            entry_id: dependency.entry_id.clone(),
+        };
+        let observed = match store.head_sync(&document) {
+            Ok(Some(head)) => head.version,
+            Ok(None) => 0,
+            Err(error) => {
+                if let Some(reject) = error.host_blocking_refusal() {
+                    return SpokeResult::Reject(reject);
+                }
+                return internal(format!(
+                    "the head of dependency {}/{} could not be read: {error}",
+                    dependency.collection, dependency.entry_id
+                ));
+            }
+        };
+        if observed != dependency.version {
+            moved.push(DependencyMove {
+                collection: dependency.collection.clone(),
+                entry_id: dependency.entry_id.clone(),
+                declared_version: dependency.version,
+                observed_version: observed,
+            });
+        }
+    }
+    SpokeResult::Ok(moved)
+}
+
 /// Every declared dependency whose head version differs from the declared one, in declaration
 /// order. An absent head counts as version 0, which no declaration may name.
 async fn moved_dependencies(

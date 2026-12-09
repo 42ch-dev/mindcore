@@ -79,8 +79,11 @@ pub use refs::{operation_id, operation_of, OperationId};
 pub use recovery::SettledRecord;
 pub use stage::AttemptState;
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use gix::hash::ObjectId;
@@ -432,6 +435,79 @@ pub struct GitDocumentStore {
     services: mindcore_spi::HostServices,
     /// The host's drain registry, when this store was opened by a mutating host.
     mutating_work: Option<Arc<dyn mindcore_spi::MutatingWorkRegistry>>,
+    /// This tenant's writer exclusion: no connection, no runtime, shared by every clone.
+    writer: Arc<WriterGate>,
+}
+
+/// The per-tenant writer exclusion one publication holds from its fence through SQL cleanup.
+///
+/// It is connection-free and runtime-free on purpose: the publication fence is a pooled
+/// transaction that must return its connection before cleanup starts, so a competitor cannot be
+/// kept out by the fence itself. The gate is acquired before the fence and held by the worker
+/// until the release's last SQL statement, so a competing writer waits for the whole unwind rather
+/// than for the rollback.
+pub struct WriterExclusion {
+    gate: Arc<WriterGate>,
+}
+
+impl Drop for WriterExclusion {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+/// One waiter for a tenant's writer exclusion.
+pub struct WriterWait {
+    gate: Arc<WriterGate>,
+}
+
+impl Future for WriterWait {
+    type Output = WriterExclusion;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.gate.state.lock().expect("the writer gate");
+        if state.held {
+            if !state
+                .waiters
+                .iter()
+                .any(|waker| waker.will_wake(cx.waker()))
+            {
+                state.waiters.push(cx.waker().clone());
+            }
+            return std::task::Poll::Pending;
+        }
+        state.held = true;
+        std::task::Poll::Ready(WriterExclusion {
+            gate: Arc::clone(&self.gate),
+        })
+    }
+}
+
+#[derive(Default)]
+struct WriterGate {
+    state: std::sync::Mutex<WriterGateState>,
+}
+
+#[derive(Default)]
+struct WriterGateState {
+    held: bool,
+    waiters: Vec<std::task::Waker>,
+}
+
+impl WriterGate {
+    fn acquire(self: &Arc<Self>) -> WriterWait {
+        WriterWait {
+            gate: Arc::clone(self),
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().expect("the writer gate");
+        state.held = false;
+        for waker in state.waiters.drain(..) {
+            waker.wake();
+        }
+    }
 }
 
 /// A document's head commit and the write attribution that commit carries.
@@ -537,6 +613,7 @@ impl GitDocumentStore {
         let store = Self {
             repo: Arc::new(Repo::init(path)?),
             ancestry_queries: Arc::default(),
+            writer: Arc::default(),
             blob_reads: Arc::default(),
             services: mindcore_spi::HostServices::single_threaded(),
             mutating_work: None,
@@ -558,6 +635,7 @@ impl GitDocumentStore {
         Ok(Self {
             repo: Arc::new(Repo::open(path)?),
             ancestry_queries: Arc::default(),
+            writer: Arc::default(),
             blob_reads: Arc::default(),
             services: mindcore_spi::HostServices::single_threaded(),
             mutating_work: None,
@@ -607,6 +685,15 @@ impl GitDocumentStore {
     /// The host's drain registry, when this store belongs to a mutating host.
     pub fn mutating_work_registry(&self) -> Option<&Arc<dyn mindcore_spi::MutatingWorkRegistry>> {
         self.mutating_work.as_ref()
+    }
+
+    /// Wait for this tenant's writer exclusion.
+    ///
+    /// The guard holds no connection and no runtime: a publication takes it **before** its pooled
+    /// fence and its worker keeps it until the release's last SQL statement, so a competing writer
+    /// waits for the whole unwind rather than for the rollback that frees the connection.
+    pub fn acquire_writer_exclusion(&self) -> WriterWait {
+        self.writer.acquire()
     }
 
     /// Run one synchronous store body on the host's worker.

@@ -30,6 +30,9 @@ spoke-operations.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+# The release cleanup drives its direct Git segment from a plain worker thread that has no
+# runtime, so the receipt decision it runs there is polled by a standard-library executor.
+futures-executor.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["time"] }
 

@@ -98,6 +98,36 @@ where
     .map_err(host_failure)
 }
 
+/// Run one SQL-only task on the host's executor and hand its typed answer back.
+///
+/// This is the seam a worker uses for the SQL half of a cleanup: it blocks the worker (never the
+/// executor's own runtime thread) and submits nothing to the `Blocking` queue the worker occupies.
+pub(crate) fn on_host<T, F>(
+    services: &mindcore_spi::HostServices,
+    task: F,
+) -> spoke_operations::SpokeResult<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = spoke_operations::SpokeResult<T>> + Send + 'static,
+{
+    let task: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Box<dyn std::any::Any + Send>> + Send>,
+    > = Box::pin(async move { Box::new(task.await) as Box<dyn std::any::Any + Send> });
+    match services.completion().complete_erased(task) {
+        Ok(value) => match value.downcast::<spoke_operations::SpokeResult<T>>() {
+            Ok(answer) => *answer,
+            Err(_) => {
+                panic!("the host completion service answered another type than its job returned")
+            }
+        },
+        Err(_) => spoke_operations::SpokeResult::Reject(spoke_operations::SpokeReject {
+            code: spoke_operations::SpokeRejectCode::InternalError,
+            message: "the host completion service failed to finish the cleanup".to_owned(),
+            details: None,
+        }),
+    }
+}
+
 /// The refusal a host seam that could not answer its job raises: the seam's own typed
 /// settlement refusal when it has one, the existing internal failure otherwise.
 pub(crate) fn host_failure(error: mindcore_spi::SpiError) -> spoke_operations::SpokeReject {
@@ -377,6 +407,63 @@ pub(crate) mod host_fixture {
                 starts,
             },
         )
+    }
+
+    /// A host with one worker: a job that submits another and waits for it never finishes.
+    ///
+    /// This is the conformance fixture for "cleanup never resubmits to the queue it runs on": a
+    /// nested submission is queued behind the job that is waiting for it, so a regression hangs
+    /// instead of passing.
+    pub(crate) fn single_slot() -> HostServices {
+        single_slot_on(host_completion())
+    }
+
+    /// The same one-worker host, completed by the executor `completion` names.
+    ///
+    /// A current-thread host hands its own runtime here: the worker must still finish, so cleanup
+    /// may neither block that executor nor wait for a job queued behind itself.
+    pub(crate) fn single_slot_on(completion: Arc<dyn Completion>) -> HostServices {
+        struct OneSlot {
+            jobs: std::sync::mpsc::Sender<Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>>,
+        }
+
+        impl Blocking for OneSlot {
+            fn call(
+                &self,
+                job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+            ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                let (send, recv) = tokio::sync::oneshot::channel();
+                let _ = self.jobs.send(Box::new(move || {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        .map_err(BlockingJoin::new);
+                    let _ = send.send(outcome);
+                    Box::new(()) as Box<dyn Any + Send>
+                }));
+                BlockingOutcome::new(Box::pin(async move {
+                    match recv.await {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(BlockingJoin::new(Box::new(()))),
+                    }
+                }))
+            }
+        }
+
+        let (jobs, queue) =
+            std::sync::mpsc::channel::<Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>>();
+        std::thread::spawn(move || {
+            while let Ok(job) = queue.recv() {
+                job();
+            }
+        });
+        HostServices::new(Arc::new(NeverTimer), Arc::new(OneSlot { jobs }))
+            .with_completion(completion)
+    }
+
+    /// The calling runtime as this host's completion executor.
+    pub(crate) fn current_completion() -> Arc<dyn Completion> {
+        Arc::new(HostCompletion {
+            handle: tokio::runtime::Handle::current(),
+        })
     }
 
     /// The composed value and the threads its jobs ran on, in submission order.

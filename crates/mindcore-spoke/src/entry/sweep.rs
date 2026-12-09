@@ -13,13 +13,15 @@
 //! before it accepts, ticks it on an interval, and joins it before the pools close
 //! (`knowledge-write-admission` task 6). Nothing else constructs one.
 //!
-//! [`release`] asks the receipt decider's proof and this request's reserved-target head at both
-//! ends of the revocation — before R1 and again after R2, immediately before I3 (QC1-01) — then
-//! runs the same order the retry path calls: revoke the
-//! attempt marker, delete the staging set, then transaction I3. R2 runs on every pass, including
-//! one whose marker is already revoked, through `discard_staging` (§5.3, "Collection is not
-//! revocation"). The intent snapshot the revocation ran against is the one handed to I3's guarded
-//! update, so a retry that advanced the row after the observation cannot be released by this pass.
+//! [`release`] asks the receipt decider's proof and this request's reserved-target head once, then
+//! runs the same order the retry path calls: revoke the attempt marker, delete the staging set,
+//! then transaction I3. R2 runs on every pass, including one whose marker is already revoked,
+//! through `discard_staging` (§5.3, "Collection is not revocation"). One ref read after the
+//! revocation re-asks only the reserved-target head — never the receipt decision — because a
+//! publication that won the attempt fence before R1 is the last one that can land and leaving its
+//! claim reserved is what keeps a published head from being released. The intent snapshot the
+//! revocation ran against is the one handed to I3's guarded update, so a retry that advanced the
+//! row after the observation cannot be released by this pass.
 //!
 //! The pass runs on the caller's async driver. Its blocking settlement is handed to the host's
 //! worker seam, and its SQLite reads are awaited like any other async call, so a pass never takes
@@ -33,13 +35,14 @@ use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore, Op
 use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, KnowledgeError};
 use mindcore_spi::HostServices;
 use mindcore_sqlite::entry::{
-    expired_intents_after, read_claim, read_intent_in, ClaimState, IntentState, WriteIntent,
+    expired_intents_after, read_claim, read_intent_in, ClaimState, IntentState, ReceiptState,
+    WriteIntent,
 };
 use mindcore_sqlite::TenantAuthorities;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
 
-use super::receipt::{receipt_of, Receipt};
+use super::receipt;
 use super::{intent, TenantRepos};
 
 /// The counts one pass reports (§5.1).
@@ -74,11 +77,9 @@ pub struct SweepReport {
 pub enum Release {
     /// R1/R2 revoked the attempt (or none existed) and transaction I3 released the intent.
     Released,
-    /// The receipt decider proved this request's publication, so its repair wrote the row's
-    /// terminal receipt (transaction I2) and promoted its claims: the row became `settled` and
-    /// left the expiry queue. I3 never ran. On the post-revocation boundary the marker and staging
-    /// set may already be revoked and collected, which is safe: the row is terminal, and nothing
-    /// Git-side the receipt needs survives the revocation.
+    /// The receipt decider proved this request's publication, so transaction I2 wrote the row's
+    /// terminal receipt and promoted its claims: the row became `settled` and left the expiry
+    /// queue. I3 never ran.
     Settled,
     /// A ref R1/R2 must edit is locked. The stable invariant is that **I3 did not run**: the row
     /// stays `staging` and its claims stay `reserved`. R1 may already have revoked the marker and R2
@@ -88,11 +89,10 @@ pub enum Release {
     Skipped,
     /// The row moved before I3 (a retry or another release won), so this pass changed nothing.
     NotReleased,
-    /// The row cannot be released by any pass: a target has a head no durable evidence explains.
-    /// The row stays `staging` and its claims stay `reserved`; the attempt is still live on the
-    /// pre-revocation boundary (the write that produced the head can finish) and already revoked
-    /// on the post-revocation one, where the head can move no further. Either way the row needs a
-    /// person.
+    /// The row cannot be released by any pass: a target this request reserves has a head the proof
+    /// could not explain. The row stays `staging` and its claims stay `reserved`. Between the proof and R1
+    /// the attempt is still live (the write that produced the head can finish); after R1 it is
+    /// revoked and the head can move no further. Either way the row needs a person.
     NeedsDecision,
 }
 
@@ -306,8 +306,9 @@ impl Sweeper {
                         )))
                     }
                 };
+                let reads = receipt::ProofReads::Offloaded(&store);
                 let operation = match crate::entry::receipt::decided_operation(
-                    &store,
+                    &reads,
                     scoped,
                     legacy,
                     &collection,
@@ -602,14 +603,11 @@ pub(crate) async fn settle_tenant(
 /// sequence the revocation was based on is the only one the guarded update accepts, so a retry that
 /// advanced the row keeps its reservation.
 ///
-/// The proof and the reserved-target head are asked **twice** — before the revocation, and again
-/// after it, immediately before I3 (QC1-01). The first answer keeps an unexplainable head
-/// observable with its attempt live, so the write that produced the head can still finish. The
-/// second is the boundary I3 trusts: `discard` and `publish` take the same attempt fence, so a
-/// single create that won its head compare-and-swap before the revocation acquired the fence holds
-/// a head the first answer could not see, and after R1 returns no publication under this attempt
-/// can land. Whatever the second answer says is therefore final: a proven publication is finished
-/// by its own receipt (I2), an unexplained head leaves the row protected, and only neither runs I3.
+/// The receipt proof and the reserved-target head are asked **once**, before R1. The revocation is
+/// what makes the answer final: `discard` and `publish` take the same attempt fence, so after R1
+/// returns no publication under this attempt can land, and a head the first answer could not
+/// explain is left protected rather than released. A retry that advanced the row in between is
+/// caught by I3's own `attempt_seq` guard, which is why the proof never has to be asked twice.
 ///
 /// A `None` attempt never reached the store, so R1/R2 are skipped and R3 alone releases the row. An
 /// attempt this store never issued has no marker and no staging set, so nothing can publish and R3
@@ -619,116 +617,294 @@ pub async fn release(
     store: &GitDocumentStore,
     observed: &WriteIntent,
 ) -> SpokeResult<Release> {
-    if observed.state != IntentState::Staging {
-        return SpokeResult::Ok(Release::NotReleased);
+    if let Some(answer) = ReleaseCleanup::terminal(observed) {
+        return SpokeResult::Ok(answer);
     }
-    match release_boundary_phase(pool, store, observed).await {
-        SpokeResult::Ok(Some(answer)) => return SpokeResult::Ok(answer),
-        SpokeResult::Ok(None) => {}
+    let preparation = match ReleaseCleanup::prepare(pool, observed).await {
+        SpokeResult::Ok(preparation) => preparation,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    }
-    #[cfg(test)]
-    gate::park(
-        store.repository_path(),
-        &format!("release:{}:{}", observed.principal_id, observed.request_id),
-    )
-    .await;
-    if let Some(attempt) = &observed.attempt {
-        let credential = AttemptCredential(attempt.clone());
-        let marker = match super::git_job(store, {
-            let attempt = attempt.clone();
-            move |store| store.attempt_state(&attempt)
-        })
-        .await
-        {
-            Ok(Ok(marker)) => marker,
-            Ok(Err(error)) => {
-                return SpokeResult::Reject(internal(format!(
-                    "the attempt of {} could not be read: {error}",
-                    observed.request_id
-                )))
+    };
+    let proof = match super::git_job(store, move |store| {
+        ReleaseCleanup::proof(store, &preparation)
+    })
+    .await
+    {
+        Ok(proof) => proof,
+        Err(reject) => return SpokeResult::Reject(reject),
+    };
+    match proof {
+        SpokeResult::Ok(Proof::Terminal(answer)) => SpokeResult::Ok(answer),
+        // The I2 half is SQL: on this path it runs on the caller's own runtime, which already
+        // owns the pool, so it needs no completion hand-off.
+        SpokeResult::Ok(Proof::Proven { state, outcomes }) => {
+            let moves = match super::deps::observe_dependency_moves(store, observed).await {
+                SpokeResult::Ok(moves) => moves,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            match receipt::settle_proven(pool, observed, state, &outcomes, &moves).await {
+                SpokeResult::Ok(true) => SpokeResult::Ok(Release::Settled),
+                SpokeResult::Ok(false) => SpokeResult::Ok(Release::NotReleased),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
             }
-            Err(reject) => return SpokeResult::Reject(reject),
-        };
-        if marker == Some(AttemptState::Live) {
-            match super::git_job(store, {
-                let credential = credential.clone();
-                move |store| store.discard_sync(&credential)
-            })
+        }
+        SpokeResult::Ok(Proof::Continue(Some(answer))) => SpokeResult::Ok(answer),
+        SpokeResult::Ok(Proof::Continue(None)) => ReleaseCleanup::finish(pool, observed).await,
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The receipt proof segment's answer, before any settlement is written.
+pub(crate) enum Proof {
+    /// The row needs no further segment.
+    Terminal(Release),
+    /// This request published: transaction I2 must run before the answer.
+    Proven {
+        state: ReceiptState,
+        outcomes: Vec<receipt::Outcome>,
+    },
+    /// Nothing proven and nothing reserved; `Some` already decided this pass.
+    Continue(Option<Release>),
+}
+
+/// One release's SQL-only preparation: the facts Git proof and the final transaction need.
+///
+/// Nothing here reads Git or decides anything. The reserved targets are the ones whose SQL claim is
+/// still this request's reservation; the witness rows are the staged candidates of every target.
+pub(crate) struct ReleasePreparation {
+    pub observed: WriteIntent,
+    /// Targets whose SQL claim is still this request's `reserved` claim.
+    pub reserved_targets: Vec<DocumentRef>,
+    pub sql_facts: ReleaseSqlFacts,
+}
+
+/// The owned SQL facts a release's worker carries: the staged witness rows of every target.
+pub(crate) struct ReleaseSqlFacts {
+    /// The staged witness candidates of each target, in target order.
+    witness: Vec<Vec<mindcore_sqlite::entry::StagedCommit>>,
+}
+
+/// The three-segment cleanup one publication runs after its fence is completed.
+pub(crate) struct ReleaseCleanup;
+
+impl ReleaseCleanup {
+    /// The answer that needs no cleanup at all: a row that is not `staging`, or one that already
+    /// carries its terminal receipt, has nothing left to release or settle.
+    pub(crate) fn terminal(observed: &WriteIntent) -> Option<Release> {
+        (observed.state != IntentState::Staging || observed.receipt.is_some())
+            .then_some(Release::NotReleased)
+    }
+
+    /// Segment one: SQL only. Read the receipt/intent facts, the claim state and the witness rows.
+    pub(crate) async fn prepare(
+        pool: &SqlitePool,
+        observed: &WriteIntent,
+    ) -> SpokeResult<ReleasePreparation> {
+        let mut reserved_targets = Vec::new();
+        let mut witness = Vec::with_capacity(observed.targets.len());
+        for target in &observed.targets {
+            match mindcore_sqlite::entry::read_staged_commits(
+                pool,
+                &observed.principal_id,
+                &observed.request_id,
+                &target.collection,
+                &target.entry_id,
+            )
             .await
             {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    if matches!(error, KnowledgeError::RefBusy) {
-                        return SpokeResult::Ok(Release::Skipped);
+                SpokeResult::Ok(rows) => witness.push(rows),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+            let document = DocumentRef {
+                collection: target.collection.clone(),
+                entry_id: target.entry_id.clone(),
+            };
+            match read_claim(pool, &target.collection, &target.entry_id).await {
+                SpokeResult::Ok(Some(claim)) => {
+                    if claim.state == ClaimState::Reserved
+                        && claim.principal_id.as_deref() == Some(observed.principal_id.as_str())
+                        && claim.request_id.as_deref() == Some(observed.request_id.as_str())
+                    {
+                        reserved_targets.push(document);
                     }
-                    return SpokeResult::Reject(internal(format!(
-                        "the attempt of {} could not be revoked: {error}",
-                        observed.request_id
-                    )));
                 }
-                Err(reject) => return SpokeResult::Reject(reject),
+                SpokeResult::Ok(None) => {}
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
         }
-        match super::git_job(store, {
-            let credential = credential.clone();
-            move |store| store.discard_staging(&credential)
+        SpokeResult::Ok(ReleasePreparation {
+            observed: observed.clone(),
+            reserved_targets,
+            sql_facts: ReleaseSqlFacts { witness },
         })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                if matches!(error, KnowledgeError::RefBusy) {
-                    return SpokeResult::Ok(Release::Skipped);
-                }
-                return SpokeResult::Reject(internal(format!(
-                    "the staging set of {} could not be collected: {error}",
-                    observed.request_id
-                )));
+    }
+
+    /// Segment two, worker form: every Git proof and mutation, then the proven settlement's SQL.
+    ///
+    /// The only thing that leaves this worker is the settlement, which is pure SQL and must run
+    /// where the pool's runtime lives; it is submitted through the store's own completion seam, so
+    /// nothing here touches the `Blocking` queue the worker occupies.
+    pub(crate) fn git(
+        store: &GitDocumentStore,
+        pool: &SqlitePool,
+        preparation: ReleasePreparation,
+    ) -> SpokeResult<Option<Release>> {
+        match Self::proof(store, &preparation) {
+            SpokeResult::Ok(Proof::Terminal(answer)) => SpokeResult::Ok(Some(answer)),
+            SpokeResult::Ok(Proof::Proven { state, outcomes }) => {
+                settle_on_worker(store, pool, &preparation.observed, state, &outcomes)
             }
-            Err(reject) => return SpokeResult::Reject(reject),
-        }
-        match release_boundary_phase(pool, store, observed).await {
-            SpokeResult::Ok(Some(answer)) => return SpokeResult::Ok(answer),
-            SpokeResult::Ok(None) => {}
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Ok(Proof::Continue(answer)) => SpokeResult::Ok(answer),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
-    release_finish(pool, observed).await
+
+    /// The Git half of the release: the receipt decision, the reserved-head proof, and R1/R2.
+    ///
+    /// It reads and mutates Git only, with the store's synchronous primitives, so it can run on the
+    /// worker that already owns the publication — and it must, because that worker's queue may be
+    /// saturated with itself.
+    pub(crate) fn proof(
+        store: &GitDocumentStore,
+        preparation: &ReleasePreparation,
+    ) -> SpokeResult<Proof> {
+        let observed = &preparation.observed;
+        let reads = receipt::ProofReads::Direct(store);
+        let witness = receipt::WitnessSource::Prepared(&preparation.sql_facts.witness);
+        let decision = match futures_executor::block_on(receipt::decide(&reads, &witness, observed))
+        {
+            SpokeResult::Ok(decision) => decision,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match decision {
+            receipt::Decision::Stored(_) => SpokeResult::Ok(Proof::Terminal(Release::NotReleased)),
+            receipt::Decision::Record(record) => {
+                let outcomes = match receipt::outcomes_from_record(observed, &record) {
+                    SpokeResult::Ok(outcomes) => outcomes,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                let state = receipt::terminal_state(&outcomes);
+                SpokeResult::Ok(Proof::Proven { state, outcomes })
+            }
+            receipt::Decision::Proven(outcomes) => SpokeResult::Ok(Proof::Proven {
+                state: ReceiptState::Committed,
+                outcomes,
+            }),
+            receipt::Decision::InFlight | receipt::Decision::Undecided => {
+                match reserved_head(store, preparation) {
+                    SpokeResult::Ok(true) => {
+                        return SpokeResult::Ok(Proof::Terminal(Release::NeedsDecision))
+                    }
+                    SpokeResult::Ok(false) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+                #[cfg(test)]
+                super::receipt::gate::park_armed(
+                    store.repository_path(),
+                    &format!("release:{}:{}", observed.principal_id, observed.request_id),
+                );
+                let revoked = match revoke(store, observed) {
+                    SpokeResult::Ok(answer) => answer,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                if revoked.is_some() || observed.attempt.is_none() {
+                    return SpokeResult::Ok(Proof::Continue(revoked));
+                }
+                // Revocation is what makes this answer final: `discard` and `publish` take the
+                // same attempt fence, so a head that appeared between the proof and R1 is the last
+                // one this attempt can produce. It is checked again — a cheap ref read, not a
+                // second receipt decision — because releasing a reservation over a head is exactly
+                // what the claim rule forbids.
+                match reserved_head(store, preparation) {
+                    SpokeResult::Ok(true) => {
+                        SpokeResult::Ok(Proof::Terminal(Release::NeedsDecision))
+                    }
+                    SpokeResult::Ok(false) => SpokeResult::Ok(Proof::Continue(None)),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
+        }
+    }
+
+    /// Segment three: SQL only. Transaction I3, and never the boundary again.
+    pub(crate) async fn finish(pool: &SqlitePool, observed: &WriteIntent) -> SpokeResult<Release> {
+        match intent::release(pool, observed).await {
+            SpokeResult::Ok(true) => SpokeResult::Ok(Release::Released),
+            SpokeResult::Ok(false) => SpokeResult::Ok(Release::NotReleased),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
 }
 
-/// The SQL half of the I3 boundary, submitted alone so a worker can run it without the Git reads.
-pub(crate) async fn release_boundary_phase(
+/// The proven publication's settlement for a worker: its Git half is already observed, so only I2
+/// travels to the host's executor, exactly the way the fence completion did.
+fn settle_on_worker(
+    store: &GitDocumentStore,
     pool: &SqlitePool,
-    store: &GitDocumentStore,
     observed: &WriteIntent,
+    state: ReceiptState,
+    outcomes: &[receipt::Outcome],
 ) -> SpokeResult<Option<Release>> {
-    release_boundary(pool, store, observed).await
+    #[cfg(test)]
+    super::receipt::gate::park_armed(
+        store.repository_path(),
+        &format!("release:{}:{}", observed.principal_id, observed.request_id),
+    );
+    let moves = match super::deps::observe_dependency_moves_sync(store, observed) {
+        SpokeResult::Ok(moves) => moves,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let pool = pool.clone();
+    let intent = observed.clone();
+    let outcomes = outcomes.to_vec();
+    let service = store.services().clone();
+    let wrote = match super::on_host(&service, async move {
+        receipt::settle_proven(&pool, &intent, state, &outcomes, &moves).await
+    }) {
+        SpokeResult::Ok(wrote) => wrote,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    SpokeResult::Ok(Some(if wrote {
+        Release::Settled
+    } else {
+        Release::NotReleased
+    }))
 }
 
-/// The Git-only release segment, run directly on the worker that owns the fence.
+/// Whether a target this request still reserves already has a head.
 ///
-/// It performs no `Blocking::call` and waits for no other job: a saturated worker queue cannot
-/// deadlock it. `RefBusy` skips this pass, exactly as the offloaded path does.
-pub(crate) fn release_git_direct(
-    store: &GitDocumentStore,
-    observed: &WriteIntent,
-) -> SpokeResult<Option<Release>> {
+/// The reserved set is the SQL preparation's, so this is one ref read per reserved target and no
+/// claim read at all: a head over a reservation this request owns is exactly the state a person has
+/// to decide, and releasing it would leave a published document with no claim.
+fn reserved_head(store: &GitDocumentStore, preparation: &ReleasePreparation) -> SpokeResult<bool> {
+    for document in &preparation.reserved_targets {
+        match store.head_sync(document) {
+            Ok(Some(_)) => {
+                eprintln!(
+                    "mindcore sweeper: {} needs a decision: a target's head names no live request",
+                    preparation.observed.request_id
+                );
+                return SpokeResult::Ok(true);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return SpokeResult::Reject(internal(format!(
+                    "the head of {}/{} could not be read: {error}",
+                    document.collection, document.entry_id
+                )))
+            }
+        }
+    }
+    SpokeResult::Ok(false)
+}
+
+/// R1 and R2: revoke the attempt marker, then collect whatever staging set it left.
+fn revoke(store: &GitDocumentStore, observed: &WriteIntent) -> SpokeResult<Option<Release>> {
     let Some(attempt) = &observed.attempt else {
         return SpokeResult::Ok(None);
     };
     let credential = AttemptCredential(attempt.clone());
-    let marker = match store.attempt_state(attempt) {
-        Ok(marker) => marker,
-        Err(error) => {
-            return SpokeResult::Reject(internal(format!(
-                "the attempt of {} could not be read: {error}",
-                observed.request_id
-            )))
-        }
-    };
-    if marker == Some(AttemptState::Live) {
-        match store.discard_sync(&credential) {
+    match store.attempt_state(attempt) {
+        Ok(Some(AttemptState::Live)) => match store.discard_sync(&credential) {
             Ok(()) => {}
             Err(KnowledgeError::RefBusy) => return SpokeResult::Ok(Some(Release::Skipped)),
             Err(error) => {
@@ -737,6 +913,13 @@ pub(crate) fn release_git_direct(
                     observed.request_id
                 )))
             }
+        },
+        Ok(_) => {}
+        Err(error) => {
+            return SpokeResult::Reject(internal(format!(
+                "the attempt of {} could not be read: {error}",
+                observed.request_id
+            )))
         }
     }
     match store.discard_staging(&credential) {
@@ -747,123 +930,6 @@ pub(crate) fn release_git_direct(
             observed.request_id
         ))),
     }
-}
-
-/// The final SQL segment: the I3 boundary again, then the row release.
-pub(crate) async fn release_finish(
-    pool: &SqlitePool,
-    observed: &WriteIntent,
-) -> SpokeResult<Release> {
-    match intent::release(pool, observed).await {
-        SpokeResult::Ok(true) => SpokeResult::Ok(Release::Released),
-        SpokeResult::Ok(false) => SpokeResult::Ok(Release::NotReleased),
-        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-    }
-}
-
-/// The I3 boundary: the decider's proof first, then this request's own reservations.
-///
-/// `Some(release)` stops the release there; `None` clears the row for the next step of the order.
-/// The proof is the receipt decider's own, asked over the row the caller decided from, so a sweeper
-/// and a read cannot drift. A proven publication is never released — the decider's repair finishes
-/// the row itself, and `written == false` is a terminal row a concurrent read settled, which this
-/// pass must not count as its own work. A head this request reserves and no evidence explains is
-/// left exactly as it stands — the claim stays reserved, nothing Git-side moves — because the row
-/// needs a person rather than a retry. A head the request never reserved is somebody else's
-/// document (an update against a published target is exactly that), so it does not stop a release.
-async fn release_boundary(
-    pool: &SqlitePool,
-    store: &GitDocumentStore,
-    observed: &WriteIntent,
-) -> SpokeResult<Option<Release>> {
-    let proven = match proven(pool, store, observed).await {
-        SpokeResult::Ok(proven) => proven,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    };
-    if let Some(answer) = proven {
-        return SpokeResult::Ok(Some(answer));
-    }
-    let reserved = match reserved_head(pool, store, observed).await {
-        SpokeResult::Ok(reserved) => reserved,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    };
-    if reserved {
-        eprintln!(
-            "mindcore sweeper: {} needs a decision: a target's head names no live request",
-            observed.request_id
-        );
-        return SpokeResult::Ok(Some(Release::NeedsDecision));
-    }
-    SpokeResult::Ok(None)
-}
-
-/// The receipt decision that may finish the row through I2 instead of a release.
-///
-/// The settled record, then a recorded candidate the head equals or descends from, then the
-/// attribution walk bounded by the intent's creation time: supersession cannot erase that
-/// evidence — a v1 a later v2 replaced is still this request's publication. The evidence is
-/// complete at this point, so the decider's repair writes the terminal receipt and promotes the
-/// claims, and the row leaves the expiry queue instead of waiting for a read that may never come.
-async fn proven(
-    pool: &SqlitePool,
-    store: &GitDocumentStore,
-    observed: &WriteIntent,
-) -> SpokeResult<Option<Release>> {
-    match receipt_of(pool, store, observed).await {
-        SpokeResult::Ok((Receipt::Committed(_) | Receipt::Incomplete(_), true)) => {
-            SpokeResult::Ok(Some(Release::Settled))
-        }
-        SpokeResult::Ok((Receipt::Committed(_) | Receipt::Incomplete(_), false)) => {
-            SpokeResult::Ok(Some(Release::NotReleased))
-        }
-        SpokeResult::Ok((Receipt::InFlight | Receipt::Unknown, _)) => SpokeResult::Ok(None),
-        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-    }
-}
-
-/// Whether a target of this request still holds its reservation over a head.
-async fn reserved_head(
-    pool: &SqlitePool,
-    store: &GitDocumentStore,
-    observed: &WriteIntent,
-) -> SpokeResult<bool> {
-    for target in &observed.targets {
-        let document = DocumentRef {
-            collection: target.collection.clone(),
-            entry_id: target.entry_id.clone(),
-        };
-        let head = match super::git_job(store, {
-            let document = document.clone();
-            move |store| store.head_sync(&document)
-        })
-        .await
-        {
-            Ok(Ok(head)) => head,
-            Ok(Err(error)) => {
-                return SpokeResult::Reject(internal(format!(
-                    "the head of {}/{} could not be read: {error}",
-                    target.collection, target.entry_id
-                )))
-            }
-            Err(reject) => return SpokeResult::Reject(reject),
-        };
-        if head.is_none() {
-            continue;
-        }
-        let reserved = match read_claim(pool, &target.collection, &target.entry_id).await {
-            SpokeResult::Ok(Some(claim)) => {
-                claim.state == ClaimState::Reserved
-                    && claim.principal_id.as_deref() == Some(observed.principal_id.as_str())
-                    && claim.request_id.as_deref() == Some(observed.request_id.as_str())
-            }
-            SpokeResult::Ok(None) => false,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        if reserved {
-            return SpokeResult::Ok(true);
-        }
-    }
-    SpokeResult::Ok(false)
 }
 
 fn internal(message: impl Into<String>) -> SpokeReject {
@@ -2288,7 +2354,7 @@ mod tests {
     /// row with its own receipt: the claim is promoted, never deleted, and the by-id read keeps its
     /// route into the document store.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_publish_between_the_probe_and_the_revocation_settles_not_releases() {
+    async fn a_publish_between_the_proof_and_the_revocation_needs_a_decision() {
         let world = world(&["acme"]).await;
         let tenant = &world.tenants["acme"];
         admit(&tenant.db, PRINCIPAL, "req-window", &["alpha"], EXPIRED).await;
@@ -2302,10 +2368,9 @@ mod tests {
         )
         .await;
         let candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-window", "alpha").await;
-        let operation = operation(PRINCIPAL, "req-window");
 
-        // Park the release between its first boundary and the revocation, publish from here — the
-        // write wins the fence and the head while this pass holds nothing — then let it run.
+        // Park the release between its proof and R1, publish from here — the write wins the
+        // attempt fence and the head while this pass holds nothing — then let it run.
         let key = format!("release:{PRINCIPAL}:req-window");
         let root_gate = gate::RootGuard::new(tenant.store.repository_path());
         root_gate.arm(&key);
@@ -2324,20 +2389,20 @@ mod tests {
         root_gate.release(&key);
         published.expect("the publication that queued behind the pass");
 
+        // The frozen cleanup asks the receipt proof once, before R1. A publication that lands in
+        // that window is therefore not proved into a receipt; the authoritative post-revocation
+        // head read stops the release and leaves the row for a person instead.
         let report = running.await.expect("the sweep task");
-        assert_eq!(
-            report.settled,
-            vec![operation.key()],
-            "the publication is proved into its receipt, not released: {report:?}"
-        );
         assert!(
-            report.released.is_empty() && report.skipped.is_empty() && report.failures == 0,
-            "{report:?}"
+            report.settled.is_empty() && report.released.is_empty(),
+            "a publication the proof never saw is not settled by a second proof: {report:?}"
         );
+        assert_eq!(report.skipped, vec!["req-window".to_owned()], "{report:?}");
+        assert_eq!(report.failures, 0, "{report:?}");
         assert_eq!(
             tenant.store.attempt_state(&attempt.0).expect("marker"),
             Some(AttemptState::Revoked),
-            "R1 ran before the second boundary: the write can publish no further"
+            "R1 ran: the attempt can publish no further"
         );
         assert!(
             staging_refs(tenant).is_empty(),
@@ -2348,27 +2413,150 @@ mod tests {
             "the claim",
         )
         .expect("the claim");
-        assert_eq!(claim.state, ClaimState::Published, "the claim survives I3");
-        assert!(claim.principal_id.is_none() && claim.request_id.is_none());
-        let settled = read_row(&tenant.db, PRINCIPAL, "req-window").await;
-        assert_eq!(settled.state, IntentState::Settled);
-        assert_eq!(settled.receipt, Some(ReceiptState::Committed));
-        assert!(
-            matches!(
-                expect_ok(
-                    receipt(&tenant.db.pool, &tenant.store, COLLECTION, PRINCIPAL, "req-window").await,
-                    "the receipt"
-                ),
-                Receipt::Committed(ref outcomes)
-                    if outcomes.len() == 1 && outcomes[0].entry_id == "alpha"
-            ),
-            "the receipt names the publication the window held"
+        assert_eq!(
+            claim.state,
+            ClaimState::Reserved,
+            "the reservation over a head is never released"
+        );
+        let row = read_row(&tenant.db, PRINCIPAL, "req-window").await;
+        assert_eq!(row.state, IntentState::Staging);
+        assert_eq!(row.receipt, None);
+        assert_eq!(
+            tenant
+                .store
+                .head(&DocumentRef {
+                    collection: COLLECTION.to_string(),
+                    entry_id: "alpha".to_string(),
+                })
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1),
+            "the publication the window held stands"
+        );
+    }
+
+    /// Q01-AC40: preparation is SQL only and the release decision is Git, taken on the worker.
+    ///
+    /// The store the cleanup runs on records every `Blocking` submission: a preparation that read
+    /// Git, or a Git segment that submitted a job to the queue it occupies, would show up there —
+    /// and a saturated single-slot worker (which these services also are) would deadlock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn release_prepare_is_sql_only_and_git_owns_release_decision() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-prepare", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-prepare",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        let candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-prepare", "alpha").await;
+        let operation = operation(PRINCIPAL, "req-prepare");
+        tenant
+            .store
+            .publish_batch_typed(&operation, &attempt, &[candidate], None, false)
+            .await
+            .expect("the decision");
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-prepare").await;
+
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let store = (*tenant.store).clone().with_host_services(services);
+        let preparation = match ReleaseCleanup::prepare(&tenant.db.pool, &observed).await {
+            SpokeResult::Ok(preparation) => preparation,
+            SpokeResult::Reject(reject) => panic!("the preparation: {reject:?}"),
+        };
+        assert_eq!(
+            preparation.reserved_targets.len(),
+            1,
+            "the SQL claim names the target this request still reserves"
         );
         assert_eq!(
-            without_metadata(&sweep(&sweeper(&world, 64)).await),
-            SweepReport::default(),
-            "the settled row has left the expiry queue"
+            preparation.sql_facts.witness.len(),
+            1,
+            "the witness is SQL read"
         );
+
+        let settling = store.clone();
+        let pool = tenant.db.pool.clone();
+        let release =
+            tokio::task::spawn_blocking(move || ReleaseCleanup::git(&settling, &pool, preparation))
+                .await
+                .expect("the Git segment");
+        assert!(
+            matches!(release, SpokeResult::Ok(Some(Release::Settled))),
+            "the worker's own decision settles the proven publication: {release:?}"
+        );
+        assert!(
+            ran_on.lock().expect("worker record").is_empty(),
+            "neither segment submitted to the worker queue it was running on"
+        );
+        let row = read_row(&tenant.db, PRINCIPAL, "req-prepare").await;
+        assert_eq!(row.state, IntentState::Settled);
+        assert_eq!(row.receipt, Some(ReceiptState::Committed));
+    }
+
+    /// Q01-AC40: the final segment is transaction I3 and nothing else.
+    ///
+    /// A head that appears after the Git segment cannot be proved by `finish`: the row is released
+    /// with no receipt, exactly as the frozen order says, so no second boundary runs inside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn release_finish_does_not_rerun_boundary() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-finish", &["alpha"], EXPIRED).await;
+        begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-finish",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-finish").await;
+        let preparation = match ReleaseCleanup::prepare(&tenant.db.pool, &observed).await {
+            SpokeResult::Ok(preparation) => preparation,
+            SpokeResult::Reject(reject) => panic!("the preparation: {reject:?}"),
+        };
+        let proof = ReleaseCleanup::proof(&tenant.store, &preparation);
+        assert!(
+            matches!(proof, SpokeResult::Ok(Proof::Continue(None))),
+            "unpublished and unreserved: the release continues to I3"
+        );
+
+        // A head lands after the proof — here a second request publishes the same document —
+        // and I3 alone answers: a rerun boundary would stop at that head and keep the row.
+        let other = tenant
+            .store
+            .begin_attempt()
+            .await
+            .expect("the other attempt");
+        let other_candidate = stage(
+            &tenant.store,
+            &other,
+            PRINCIPAL,
+            "req-finish-other",
+            "alpha",
+        )
+        .await;
+        tenant
+            .store
+            .publish(&other, &other_candidate)
+            .await
+            .expect("the late publication");
+        let released = ReleaseCleanup::finish(&tenant.db.pool, &observed).await;
+        assert!(
+            matches!(released, SpokeResult::Ok(Release::Released)),
+            "the final segment releases without re-judging: {released:?}"
+        );
+        let row = read_row(&tenant.db, PRINCIPAL, "req-finish").await;
+        assert_eq!(row.state, IntentState::Released);
+        assert_eq!(row.receipt, None, "I3 writes no receipt");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
