@@ -1281,7 +1281,12 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 None => "BEGIN",
             },
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            internal(format!(
+                "recall release transaction could not begin: {error}"
+            ))
+        })?;
         let released = async {
             let records = self
                 .authorized_page(&mut transaction, principal, request)

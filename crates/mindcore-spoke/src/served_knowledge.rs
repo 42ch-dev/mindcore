@@ -4675,6 +4675,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the Mind: {reject:?}"),
         }
         tx.commit().await.expect("commit the Mind");
+        drop(lease);
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let store = match repos.for_tenant("acme").await {
             SpokeResult::Ok(store) => store,
@@ -4738,6 +4739,7 @@ mod tests {
                 SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
             }
             tx.commit().await.expect("commit the disclosure row");
+            drop(lease);
         }
         match crate::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
             .await
@@ -5468,6 +5470,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
         }
         tx.commit().await.expect("commit the disclosure row");
+        drop(lease);
         match crate::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
             .await
         {

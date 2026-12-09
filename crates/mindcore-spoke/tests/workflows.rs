@@ -1211,6 +1211,8 @@ async fn cognition_read_hides_an_owner_private_carrier_from_a_viewpoint_free_pee
     let visible = MemoryAdapter::read_cognition(&mut tx, &principal(), SPACE)
         .await
         .expect("the space-visible carrier read");
+    drop(tx);
+    drop(lease_of_tx);
     assert_eq!(visible.carrier_revision, 1);
     let records = &visible.records;
     assert_eq!(
@@ -2364,10 +2366,23 @@ async fn a_publisher_that_fails_after_staging_reports_an_uncertain_outcome() {
 #[tokio::test]
 async fn a_settlement_that_cannot_begin_after_staging_reports_an_uncertain_outcome() {
     let harness = granted_harness().await;
-    let connection = harness.connection.clone();
+    // The publisher phase runs after staging and before the settlement. Holding the tenant's one
+    // connection here is what makes the settlement unable to acquire it, so its `BEGIN` never
+    // opens — the unopened settlement this case is about. The acquisition bound is this case's own
+    // and is restored by dropping the fixture.
+    harness
+        .connection
+        .set_acquire_timeout(Duration::from_millis(50))
+        .expect("a bounded acquisition");
+    let held: Arc<std::sync::Mutex<Option<mindcore_sqlite::ConnectionLease>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let holding = Arc::clone(&held);
+    let settle_connection = harness.connection.clone();
     let workflows = SpiMindWorkflows::new(
-        MemoryWorkflowBinding::new(connection.clone(), true).with_publisher(move |_| {
-            let _closing = connection.close();
+        MemoryWorkflowBinding::new(harness.connection.clone(), true).with_publisher(move |_| {
+            let lease = mindcore_sqlite::LocalExecutor::run(settle_connection.acquire())
+                .expect("hold the tenant's connection past staging");
+            *holding.lock().expect("the held lease") = Some(lease);
             Ok(())
         }),
     );
@@ -2415,6 +2430,7 @@ async fn a_settlement_that_cannot_begin_after_staging_reports_an_uncertain_outco
         "{}",
         reject.message
     );
+    *held.lock().expect("the held lease") = None;
 }
 
 #[tokio::test]
@@ -2777,6 +2793,7 @@ async fn a_direct_capture_replay_projects_the_external_resolution() {
         .expect("candidate id")
         .to_string();
     transaction.commit().await.expect("capture commit");
+    drop(lease_of_transaction);
     resolve_externally(&harness, &candidate_id).await;
     assert_eq!(harness.candidate_status(&candidate_id).await, "consumed");
 
@@ -4654,6 +4671,7 @@ async fn a_retired_identity_never_serves_another_partition() {
                 panic!("the retired partition deletes: {}", reject.message)
             }
         };
+    drop(lease);
     assert_eq!(
         deleted, 3,
         "one delete clears exactly the retired partition"
@@ -4898,23 +4916,26 @@ async fn a_settle_refuses_at_its_deadline_while_the_only_connection_is_held() {
     );
 }
 
-/// An acquire that finds a free connection can complete with the deadline
-/// already past: the re-check before `BEGIN IMMEDIATE` refuses it.
+/// An acquire that waits on the tenant's own connection can complete with the deadline already
+/// past: the re-check before `BEGIN IMMEDIATE` refuses it.
 ///
-/// The connection pins `test_before_acquire(false)` so the acquire completes on its
-/// first poll instead of refusing at the ping, and `before_acquire` records
-/// that the hand-over happened. That record is the proof this test is about
-/// the re-check and not the acquire's own bound: the acquire ran far enough to
-/// give a connection out, so the elapsed deadline can only refuse it later.
+/// The proof is behavioural and deterministic: the case holds the tenant's connection, so the
+/// settle's acquire is served only after the holder releases it, which is scheduled after the
+/// deadline. The acquire therefore hands the connection out, and only the re-check can refuse it.
 #[tokio::test]
 async fn a_settle_with_a_passed_deadline_opens_no_transaction_on_a_free_connection() {
     let harness = deliberate_harness().await;
-    let connection = MindStore::open(&harness.root.join("workflows.db"))
+    let hold = harness
+        .connection
+        .acquire()
         .await
-        .expect("open the free-connection connection")
-        .connection();
-    let binding = settle_binding(&connection);
-    let deadline = std::time::Instant::now() - Duration::from_millis(1);
+        .expect("the tenant's connection");
+    let binding = settle_binding(&harness.connection);
+    let deadline = std::time::Instant::now() + Duration::from_millis(5);
+    let releasing = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(hold);
+    });
 
     let outcome = tokio::time::timeout(
         CANCELLATION_GUARD,
@@ -4931,6 +4952,7 @@ async fn a_settle_with_a_passed_deadline_opens_no_transaction_on_a_free_connecti
     )
     .await
     .expect("a free connection must not block the settle past its guard");
+    releasing.await.expect("the holder released the connection");
     let error = outcome.expect_err("a passed deadline refuses the settle");
     assert!(matches!(error, SpiError::DeadlineExceeded), "got {error:?}");
 
