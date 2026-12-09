@@ -19,9 +19,9 @@ use mindcore_sqlite::entry::{
     settle_intent, AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow,
     IntentState, NewIntent, ReceiptState, Settlement, StagedCommit, TargetOperation,
 };
+use mindcore_sqlite::ConnectionHandle;
 use mindcore_sqlite::{TenantAuthorities, TenantDb};
 use spoke_operations::SpokeResult;
-use sqlx::SqlitePool;
 use tempfile::TempDir;
 
 const PRINCIPAL: &str = "peer.acme";
@@ -120,9 +120,14 @@ fn targets<'a>(entry_ids: &[&'a str]) -> Vec<AdmittedTarget<'a>> {
 }
 
 /// Admit one request the way the gate's step 1b does.
-async fn admit(pool: &SqlitePool, principal_id: &str, request_id: &str, entry_ids: &[&str]) {
+async fn admit(
+    connection: &ConnectionHandle,
+    principal_id: &str,
+    request_id: &str,
+    entry_ids: &[&str],
+) {
     admit_as(
-        pool,
+        connection,
         principal_id,
         request_id,
         entry_ids,
@@ -133,7 +138,7 @@ async fn admit(pool: &SqlitePool, principal_id: &str, request_id: &str, entry_id
 
 /// Admit a request whose targets already exist, as an update of each.
 async fn admit_as(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
     entry_ids: &[&str],
@@ -161,14 +166,14 @@ async fn admit_as(
         lease_expires_at: LEASE,
     };
     assert_eq!(
-        expect_ok(intent::admit(pool, &intent).await, "the admission"),
+        expect_ok(intent::admit(connection, &intent).await, "the admission"),
         Admission::Fresh
     );
 }
 
 /// Admit a request that declares dependencies, the way the gate's step 1b does.
 async fn admit_declaring(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
     entry_ids: &[&str],
@@ -196,14 +201,14 @@ async fn admit_declaring(
         lease_expires_at: LEASE,
     };
     assert_eq!(
-        expect_ok(intent::admit(pool, &intent).await, "the admission"),
+        expect_ok(intent::admit(connection, &intent).await, "the admission"),
         Admission::Fresh
     );
 }
 
 /// Record step 4b's witness for one target, as the gate does before publishing.
 async fn witness(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
     attempt_seq: i64,
@@ -219,7 +224,8 @@ async fn witness(
     }];
     assert!(
         expect_ok(
-            record_staged_commits(pool, principal_id, request_id, attempt_seq, &commits).await,
+            record_staged_commits(connection, principal_id, request_id, attempt_seq, &commits)
+                .await,
             "the witness",
         ),
         "the intent still belongs to the attempt that staged it"
@@ -232,7 +238,7 @@ async fn witness(
 #[tokio::test]
 async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let first = tenant.store.begin_attempt().await.expect("attempt");
     let old = stage(
         &tenant.store,
@@ -245,7 +251,7 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
     .await;
     // Attempt A records its witness at sequence 0.
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         0,
@@ -257,7 +263,7 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
 
     // A is revoked and the row advances to attempt B (sequence 1), which records its own candidate.
     tenant.store.discard(&first).await.expect("revocation");
-    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let observed = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
     let second = tenant.store.begin_attempt().await.expect("attempt");
     let advertised = [AdmittedTarget {
         collection: COLLECTION,
@@ -265,7 +271,14 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
         operation: TargetOperation::Create,
     }];
     let advanced = expect_ok(
-        intent::retry(&tenant.db.pool, &observed, &second.0, LEASE, &advertised).await,
+        intent::retry(
+            &tenant.db.connection,
+            &observed,
+            &second.0,
+            LEASE,
+            &advertised,
+        )
+        .await,
         "the retry",
     );
     assert_eq!(advanced, Some(1));
@@ -279,7 +292,7 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         1,
@@ -298,7 +311,7 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
     }];
     assert!(
         !expect_ok(
-            record_staged_commits(&tenant.db.pool, PRINCIPAL, REQUEST, 0, &stale).await,
+            record_staged_commits(&tenant.db.connection, PRINCIPAL, REQUEST, 0, &stale).await,
             "the stale witness",
         ),
         "a stale attempt cannot overwrite a newer witness"
@@ -307,7 +320,7 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
     // and the stale write adds nothing. What a stale attempt cannot do is erase evidence.
     let stored = expect_ok(
         read_staged_commits(
-            &tenant.db.pool,
+            &tenant.db.connection,
             PRINCIPAL,
             REQUEST,
             COLLECTION,
@@ -344,14 +357,14 @@ async fn an_in_flight_update_runs_no_ancestry_query() {
         .expect("publish v1");
 
     admit_as(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         &["spec.policy"],
         TargetOperation::Update,
     )
     .await;
-    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let observed = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let advertised = [AdmittedTarget {
         collection: COLLECTION,
@@ -359,7 +372,14 @@ async fn an_in_flight_update_runs_no_ancestry_query() {
         operation: TargetOperation::Update,
     }];
     let advanced = expect_ok(
-        intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &advertised).await,
+        intent::retry(
+            &tenant.db.connection,
+            &observed,
+            &attempt.0,
+            LEASE,
+            &advertised,
+        )
+        .await,
         "the retry",
     );
     assert_eq!(advanced, Some(1));
@@ -373,7 +393,7 @@ async fn an_in_flight_update_runs_no_ancestry_query() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         1,
@@ -403,16 +423,23 @@ async fn an_in_flight_update_runs_no_ancestry_query() {
 #[tokio::test]
 async fn a_live_marker_does_not_hide_a_published_superseded_write() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
-    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let observed = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
     let advertised = [AdmittedTarget {
         collection: COLLECTION,
         entry_id: "spec.policy",
         operation: TargetOperation::Create,
     }];
     let advanced = expect_ok(
-        intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &advertised).await,
+        intent::retry(
+            &tenant.db.connection,
+            &observed,
+            &attempt.0,
+            LEASE,
+            &advertised,
+        )
+        .await,
         "the retry",
     );
     assert_eq!(advanced, Some(1));
@@ -426,7 +453,7 @@ async fn a_live_marker_does_not_hide_a_published_superseded_write() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         1,
@@ -472,7 +499,7 @@ async fn a_live_marker_does_not_hide_a_published_superseded_write() {
         "the published candidate outranks the live marker"
     );
     assert_eq!(
-        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        row(&tenant.db.connection, PRINCIPAL, REQUEST).await.receipt,
         Some(ReceiptState::Committed)
     );
 }
@@ -525,12 +552,12 @@ async fn stage(
 }
 
 async fn row(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
 ) -> mindcore_sqlite::entry::WriteIntent {
     expect_ok(
-        read_intent(pool, principal_id, request_id).await,
+        read_intent(connection, principal_id, request_id).await,
         "the write intent",
     )
     .expect("the write intent exists")
@@ -539,7 +566,7 @@ async fn row(
 async fn decide(tenant: &Tenant, principal_id: &str, request_id: &str) -> Receipt {
     expect_ok(
         receipt(
-            &tenant.db.pool,
+            &tenant.db.connection,
             &tenant.store,
             COLLECTION,
             principal_id,
@@ -565,7 +592,7 @@ fn published(entry_id: &str, version: u64, commit: String) -> Outcome {
 #[tokio::test]
 async fn a_dropped_single_answer_is_committed_and_repaired() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let candidate = stage(
         &tenant.store,
@@ -577,7 +604,7 @@ async fn a_dropped_single_answer_is_committed_and_repaired() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         0,
@@ -596,7 +623,7 @@ async fn a_dropped_single_answer_is_committed_and_repaired() {
     let committed = published("spec.policy", 1, candidate.commit.0.clone());
     assert_eq!(answer, Receipt::Committed(vec![committed.clone()]));
 
-    let stored = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let stored = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
     assert_eq!(stored.state, IntentState::Settled);
     assert_eq!(stored.receipt, Some(ReceiptState::Committed));
     assert_eq!(
@@ -606,7 +633,7 @@ async fn a_dropped_single_answer_is_committed_and_repaired() {
         "the repair stores the same outcomes it answers"
     );
     let claim = expect_ok(
-        read_claim(&tenant.db.pool, COLLECTION, "spec.policy").await,
+        read_claim(&tenant.db.connection, COLLECTION, "spec.policy").await,
         "the claim",
     )
     .expect("the claim exists");
@@ -619,7 +646,13 @@ async fn a_dropped_single_answer_is_committed_and_repaired() {
 #[tokio::test]
 async fn a_decided_batch_with_published_heads_answers_committed_at_once() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.a", "spec.b"]).await;
+    admit(
+        &tenant.db.connection,
+        PRINCIPAL,
+        REQUEST,
+        &["spec.a", "spec.b"],
+    )
+    .await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let a = stage(&tenant.store, &attempt, "spec.a", PRINCIPAL, REQUEST, None).await;
     let b = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
@@ -639,7 +672,7 @@ async fn a_decided_batch_with_published_heads_answers_committed_at_once() {
         },
     ];
     assert!(expect_ok(
-        record_staged_commits(&tenant.db.pool, PRINCIPAL, REQUEST, 0, &witnesses).await,
+        record_staged_commits(&tenant.db.connection, PRINCIPAL, REQUEST, 0, &witnesses).await,
         "the witness set",
     ));
     let decided = tenant
@@ -665,7 +698,7 @@ async fn a_decided_batch_with_published_heads_answers_committed_at_once() {
         "a published head outranks a decided-but-unsettled batch"
     );
     assert_eq!(
-        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        row(&tenant.db.connection, PRINCIPAL, REQUEST).await.receipt,
         Some(ReceiptState::Committed)
     );
     assert_eq!(
@@ -680,7 +713,7 @@ async fn a_decided_batch_with_published_heads_answers_committed_at_once() {
     );
     assert_eq!(decide(&tenant, PRINCIPAL, REQUEST).await, answer);
     assert_eq!(
-        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        row(&tenant.db.connection, PRINCIPAL, REQUEST).await.receipt,
         Some(ReceiptState::Committed)
     );
 }
@@ -691,7 +724,13 @@ async fn a_decided_batch_with_published_heads_answers_committed_at_once() {
 #[tokio::test]
 async fn a_re_staged_target_answers_committed_when_every_target_published() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.a", "spec.b"]).await;
+    admit(
+        &tenant.db.connection,
+        PRINCIPAL,
+        REQUEST,
+        &["spec.a", "spec.b"],
+    )
+    .await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let a = stage(&tenant.store, &attempt, "spec.a", PRINCIPAL, REQUEST, None).await;
     let b_first = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
@@ -724,7 +763,7 @@ async fn a_re_staged_target_answers_committed_when_every_target_published() {
             published("spec.b", 1, b_first.commit.0.clone()),
         ])
     );
-    let stored = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let stored = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
     assert_eq!(stored.receipt, Some(ReceiptState::Committed));
     assert_eq!(stored.state, IntentState::Settled);
 }
@@ -739,7 +778,7 @@ async fn a_request_id_too_long_to_escape_reads_its_own_settled_record() {
         ("a".repeat(128), "spec.long-ascii"),
         ("é".repeat(40), "spec.long-escaped"),
     ] {
-        admit(&tenant.db.pool, PRINCIPAL, &request, &[entry]).await;
+        admit(&tenant.db.connection, PRINCIPAL, &request, &[entry]).await;
         let attempt = tenant.store.begin_attempt().await.expect("attempt");
         let candidate = stage(&tenant.store, &attempt, entry, PRINCIPAL, &request, None).await;
         let op = operation(PRINCIPAL, &request);
@@ -762,7 +801,7 @@ async fn a_request_id_too_long_to_escape_reads_its_own_settled_record() {
 #[tokio::test]
 async fn a_superseded_publication_is_recovered_from_the_witness() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let first = tenant.store.begin_attempt().await.expect("attempt");
     let v1 = stage(
         &tenant.store,
@@ -774,7 +813,7 @@ async fn a_superseded_publication_is_recovered_from_the_witness() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         0,
@@ -802,13 +841,13 @@ async fn a_superseded_publication_is_recovered_from_the_witness() {
         Receipt::Committed(vec![published("spec.policy", 1, v1.commit.0.clone())])
     );
     assert_eq!(
-        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        row(&tenant.db.connection, PRINCIPAL, REQUEST).await.receipt,
         Some(ReceiptState::Committed)
     );
 
     // A request that never published against the same history stays unknown.
     admit_as(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         "req-never",
         &["spec.policy"],
@@ -828,7 +867,7 @@ async fn a_superseded_publication_is_recovered_from_the_witness() {
 #[tokio::test]
 async fn a_request_without_a_witness_is_proved_by_the_attribution_walk() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let first = tenant.store.begin_attempt().await.expect("attempt");
     let v1 = stage(
         &tenant.store,
@@ -873,16 +912,23 @@ async fn a_request_without_a_witness_is_proved_by_the_attribution_walk() {
 #[tokio::test]
 async fn a_newer_generation_answers_in_flight_until_its_candidate_is_visible() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let first = tenant.store.begin_attempt().await.expect("attempt");
-    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let observed = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
     let advertised = [AdmittedTarget {
         collection: COLLECTION,
         entry_id: "spec.policy",
         operation: TargetOperation::Create,
     }];
     let advanced = expect_ok(
-        intent::retry(&tenant.db.pool, &observed, &first.0, LEASE, &advertised).await,
+        intent::retry(
+            &tenant.db.connection,
+            &observed,
+            &first.0,
+            LEASE,
+            &advertised,
+        )
+        .await,
         "the retry",
     );
     assert_eq!(advanced, Some(1));
@@ -902,7 +948,7 @@ async fn a_newer_generation_answers_in_flight_until_its_candidate_is_visible() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         1,
@@ -929,16 +975,23 @@ async fn a_newer_generation_answers_in_flight_until_its_candidate_is_visible() {
 #[tokio::test]
 async fn a_retry_cannot_erase_the_candidate_the_earlier_attempt_published() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let first = tenant.store.begin_attempt().await.expect("attempt");
-    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let observed = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
     let advertised = [AdmittedTarget {
         collection: COLLECTION,
         entry_id: "spec.policy",
         operation: TargetOperation::Create,
     }];
     let advanced = expect_ok(
-        intent::retry(&tenant.db.pool, &observed, &first.0, LEASE, &advertised).await,
+        intent::retry(
+            &tenant.db.connection,
+            &observed,
+            &first.0,
+            LEASE,
+            &advertised,
+        )
+        .await,
         "the retry",
     );
     assert_eq!(advanced, Some(1));
@@ -952,7 +1005,7 @@ async fn a_retry_cannot_erase_the_candidate_the_earlier_attempt_published() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         1,
@@ -964,10 +1017,10 @@ async fn a_retry_cannot_erase_the_candidate_the_earlier_attempt_published() {
     tenant.store.publish(&first, &a).await.expect("publish a");
 
     // The same request retries again; I2 never ran, so its witness is the only evidence.
-    let again = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let again = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
     let second = tenant.store.begin_attempt().await.expect("attempt");
     let advanced = expect_ok(
-        intent::retry(&tenant.db.pool, &again, &second.0, LEASE, &advertised).await,
+        intent::retry(&tenant.db.connection, &again, &second.0, LEASE, &advertised).await,
         "the retry",
     );
     assert_eq!(advanced, Some(2));
@@ -981,7 +1034,7 @@ async fn a_retry_cannot_erase_the_candidate_the_earlier_attempt_published() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         2,
@@ -1003,7 +1056,13 @@ async fn a_retry_cannot_erase_the_candidate_the_earlier_attempt_published() {
 #[tokio::test]
 async fn two_principals_with_one_request_id_each_answer_from_their_own_records() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.a", "spec.b"]).await;
+    admit(
+        &tenant.db.connection,
+        PRINCIPAL,
+        REQUEST,
+        &["spec.a", "spec.b"],
+    )
+    .await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let a = stage(&tenant.store, &attempt, "spec.a", PRINCIPAL, REQUEST, None).await;
     let b = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
@@ -1029,7 +1088,7 @@ async fn two_principals_with_one_request_id_each_answer_from_their_own_records()
     ));
 
     // The other principal admitted the same request id for its own target and never published it.
-    admit(&tenant.db.pool, "peer.globex", REQUEST, &["spec.c"]).await;
+    admit(&tenant.db.connection, "peer.globex", REQUEST, &["spec.c"]).await;
     assert_eq!(
         decide(&tenant, "peer.globex", REQUEST).await,
         Receipt::Unknown,
@@ -1043,7 +1102,7 @@ async fn a_head_naming_another_request_or_principal_is_not_commit_proof() {
     let tenant = tenant().await;
 
     // Same principal, a head this request did not publish.
-    admit(&tenant.db.pool, PRINCIPAL, "req-other", &["spec.d"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, "req-other", &["spec.d"]).await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let d = stage(
         &tenant.store,
@@ -1061,7 +1120,13 @@ async fn a_head_naming_another_request_or_principal_is_not_commit_proof() {
     );
 
     // Same request id, a head another principal published.
-    admit(&tenant.db.pool, "peer.globex", "req-shared", &["spec.c"]).await;
+    admit(
+        &tenant.db.connection,
+        "peer.globex",
+        "req-shared",
+        &["spec.c"],
+    )
+    .await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let c = stage(
         &tenant.store,
@@ -1083,12 +1148,19 @@ async fn a_head_naming_another_request_or_principal_is_not_commit_proof() {
 #[tokio::test]
 async fn a_live_attempt_answers_in_flight_and_a_revoked_one_never_does() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, "req-live", &["spec.live"]).await;
-    let observed = row(&tenant.db.pool, PRINCIPAL, "req-live").await;
+    admit(&tenant.db.connection, PRINCIPAL, "req-live", &["spec.live"]).await;
+    let observed = row(&tenant.db.connection, PRINCIPAL, "req-live").await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let retried = targets(&["spec.live"]);
     let advanced = expect_ok(
-        intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &retried).await,
+        intent::retry(
+            &tenant.db.connection,
+            &observed,
+            &attempt.0,
+            LEASE,
+            &retried,
+        )
+        .await,
         "the retry",
     );
     assert_eq!(advanced, Some(1), "the observed sequence advanced once");
@@ -1114,7 +1186,7 @@ async fn a_live_attempt_answers_in_flight_and_a_revoked_one_never_does() {
 #[tokio::test]
 async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let candidate = stage(
         &tenant.store,
@@ -1126,7 +1198,7 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         0,
@@ -1159,7 +1231,14 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
     )
     .bind(PRINCIPAL)
     .bind(REQUEST)
-    .execute(&tenant.db.pool)
+    .execute(
+        &mut *tenant
+            .db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("clear the witness");
     assert_eq!(cleared.rows_affected(), 1);
@@ -1168,12 +1247,12 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
         .discard(&attempt)
         .await
         .expect("the revocation");
-    let repaired = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let repaired = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
 
     let reopened = open(&tenant.root).await;
     let restarted = expect_ok(
         receipt(
-            &reopened.db.pool,
+            &reopened.db.connection,
             &reopened.store,
             COLLECTION,
             PRINCIPAL,
@@ -1187,7 +1266,7 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
         "row 2 answers the persisted state with no Git evidence left"
     );
     assert_eq!(
-        row(&reopened.db.pool, PRINCIPAL, REQUEST).await,
+        row(&reopened.db.connection, PRINCIPAL, REQUEST).await,
         repaired,
         "a second read rewrites no column, `updated_at` included"
     );
@@ -1197,7 +1276,7 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
 #[tokio::test]
 async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, "req-once", &["spec.once"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, "req-once", &["spec.once"]).await;
     let claim = [ClaimTarget {
         collection: COLLECTION,
         entry_id: "spec.once",
@@ -1205,7 +1284,7 @@ async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
 
     let first = expect_ok(
         settle_intent(
-            &tenant.db.pool,
+            &tenant.db.connection,
             &Settlement {
                 collection: COLLECTION,
                 principal_id: PRINCIPAL,
@@ -1222,12 +1301,12 @@ async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
         "the first settle",
     );
     assert!(first, "the first repair writes the receipt");
-    let settled = row(&tenant.db.pool, PRINCIPAL, "req-once").await;
+    let settled = row(&tenant.db.connection, PRINCIPAL, "req-once").await;
     assert_eq!(settled.receipt, Some(ReceiptState::Committed));
 
     let second = expect_ok(
         settle_intent(
-            &tenant.db.pool,
+            &tenant.db.connection,
             &Settlement {
                 collection: COLLECTION,
                 principal_id: PRINCIPAL,
@@ -1245,7 +1324,7 @@ async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
     );
     assert!(!second, "a settled row matches nothing");
     assert_eq!(
-        row(&tenant.db.pool, PRINCIPAL, "req-once").await,
+        row(&tenant.db.connection, PRINCIPAL, "req-once").await,
         settled,
         "the second repair rewrites no column"
     );
@@ -1256,7 +1335,13 @@ async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
 #[tokio::test]
 async fn a_losing_repair_writes_no_finding() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, "req-loser", &["spec.loser"]).await;
+    admit(
+        &tenant.db.connection,
+        PRINCIPAL,
+        "req-loser",
+        &["spec.loser"],
+    )
+    .await;
     let claim = [ClaimTarget {
         collection: COLLECTION,
         entry_id: "spec.loser",
@@ -1279,7 +1364,7 @@ async fn a_losing_repair_writes_no_finding() {
     // The winner: no dependency move, so its terminal set carries no finding.
     let winner = expect_ok(
         settle_intent(
-            &tenant.db.pool,
+            &tenant.db.connection,
             &Settlement {
                 collection: COLLECTION,
                 principal_id: PRINCIPAL,
@@ -1301,7 +1386,7 @@ async fn a_losing_repair_writes_no_finding() {
     // matches nothing, so its finding must not land after the receipt became terminal.
     let loser = expect_ok(
         settle_intent(
-            &tenant.db.pool,
+            &tenant.db.connection,
             &Settlement {
                 collection: COLLECTION,
                 principal_id: PRINCIPAL,
@@ -1320,7 +1405,7 @@ async fn a_losing_repair_writes_no_finding() {
     assert!(!loser, "the settled row matches nothing");
     assert!(
         expect_ok(
-            read_findings(&tenant.db.pool, PRINCIPAL, "req-loser").await,
+            read_findings(&tenant.db.connection, PRINCIPAL, "req-loser").await,
             "the findings",
         )
         .is_empty(),
@@ -1333,7 +1418,7 @@ async fn a_losing_repair_writes_no_finding() {
 #[tokio::test]
 async fn an_incomplete_repair_releases_the_unpublished_targets_reservation() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, "req-half", &["spec.half"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, "req-half", &["spec.half"]).await;
     let claim = [ClaimTarget {
         collection: COLLECTION,
         entry_id: "spec.half",
@@ -1349,7 +1434,7 @@ async fn an_incomplete_repair_releases_the_unpublished_targets_reservation() {
 
     let written = expect_ok(
         settle_intent(
-            &tenant.db.pool,
+            &tenant.db.connection,
             &Settlement {
                 collection: COLLECTION,
                 principal_id: PRINCIPAL,
@@ -1368,7 +1453,7 @@ async fn an_incomplete_repair_releases_the_unpublished_targets_reservation() {
     assert!(written);
     assert_eq!(
         expect_ok(
-            read_claim(&tenant.db.pool, COLLECTION, "spec.half").await,
+            read_claim(&tenant.db.connection, COLLECTION, "spec.half").await,
             "spec.half's claim"
         ),
         None,
@@ -1390,7 +1475,7 @@ async fn an_incomplete_repair_releases_the_unpublished_targets_reservation() {
 #[tokio::test]
 async fn a_published_witness_survives_sixty_five_later_versions() {
     let tenant = tenant().await;
-    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    admit(&tenant.db.connection, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let candidate = stage(
         &tenant.store,
@@ -1402,7 +1487,7 @@ async fn a_published_witness_survives_sixty_five_later_versions() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         0,
@@ -1435,7 +1520,7 @@ async fn a_published_witness_survives_sixty_five_later_versions() {
         "the witness is proved by reachability, however deep the supersession"
     );
     assert_eq!(
-        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        row(&tenant.db.connection, PRINCIPAL, REQUEST).await.receipt,
         Some(ReceiptState::Committed)
     );
 }
@@ -1470,7 +1555,7 @@ async fn a_repair_records_the_dependency_finding_with_the_receipt() {
         version: 1,
     }];
     admit_declaring(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         &["spec.ours"],
@@ -1488,7 +1573,7 @@ async fn a_repair_records_the_dependency_finding_with_the_receipt() {
     )
     .await;
     witness(
-        &tenant.db.pool,
+        &tenant.db.connection,
         PRINCIPAL,
         REQUEST,
         0,
@@ -1497,7 +1582,7 @@ async fn a_repair_records_the_dependency_finding_with_the_receipt() {
         &candidate.commit.0,
     )
     .await;
-    let intent = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let intent = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
     expect_ok(
         mindcore_spoke::entry::deps::check_dependencies_sync(&tenant.store, &intent),
         "the passing check",
@@ -1531,7 +1616,7 @@ async fn a_repair_records_the_dependency_finding_with_the_receipt() {
         Receipt::Committed(vec![published("spec.ours", 1, candidate.commit.0.clone())])
     );
     let findings = expect_ok(
-        read_findings(&tenant.db.pool, PRINCIPAL, REQUEST).await,
+        read_findings(&tenant.db.connection, PRINCIPAL, REQUEST).await,
         "the findings",
     );
     assert_eq!(findings.len(), 1, "the repair records the finding once");
@@ -1551,7 +1636,7 @@ async fn a_repair_records_the_dependency_finding_with_the_receipt() {
     assert_eq!(decide(&tenant, PRINCIPAL, REQUEST).await, answer);
     assert_eq!(
         expect_ok(
-            read_findings(&tenant.db.pool, PRINCIPAL, REQUEST).await,
+            read_findings(&tenant.db.connection, PRINCIPAL, REQUEST).await,
             "the findings after a repeat",
         )
         .len(),

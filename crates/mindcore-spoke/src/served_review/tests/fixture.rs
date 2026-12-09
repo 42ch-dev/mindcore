@@ -12,7 +12,6 @@ pub(crate) use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 pub(crate) use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, TenantAuthorities};
 pub(crate) use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 pub(crate) use spoke_schemas::{KnowledgeEntry, Principal, Scope};
-pub(crate) use sqlx::SqlitePool;
 
 pub(crate) use crate::entry::gate::{GateRequest, Target};
 pub(crate) use crate::entry::receipt::Receipt;
@@ -57,7 +56,7 @@ pub(crate) struct Fixture {
     pub(crate) _dir: TempDir,
     pub(crate) authorities: Arc<TenantAuthorities>,
     pub(crate) repos: Arc<TenantRepos>,
-    pub(crate) pool: SqlitePool,
+    pub(crate) connection: mindcore_sqlite::ConnectionHandle,
     pub(crate) store: Arc<GitDocumentStore>,
     pub(crate) collection: String,
 }
@@ -67,7 +66,7 @@ impl Fixture {
     /// through the gate, and only then seat the disclosure record review admission reads.
     pub(crate) async fn open() -> Self {
         let fixture = Self::open_tenant().await;
-        match crate::entry::activation::activate(&fixture.pool).await {
+        match crate::entry::activation::activate(&fixture.connection).await {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the tenant's activation: {reject:?}"),
         }
@@ -115,7 +114,12 @@ impl Fixture {
         };
         let database = authority.directory.join("authority.sqlite3");
         let mind_store = MindStore::open(&database).await.expect("a migrated store");
-        let mut tx = mind_store.pool().begin().await.expect("begin");
+        let mut lease = mind_store
+            .connection()
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         match mindcore_sqlite::minds::create(
             &mut tx,
             &CreateMind {
@@ -134,7 +138,7 @@ impl Fixture {
             _dir: dir,
             authorities,
             repos,
-            pool: mind_store.pool(),
+            connection: mind_store.connection(),
             store,
             collection: knowledge_collection_of(&MindId::new(MIND)),
         }
@@ -169,14 +173,13 @@ impl Fixture {
         }
     }
 
-    /// The same row, through the production entry, answering its refusal instead of panicking.
+    /// The same row, through the owned metadata writer, answering its refusal instead of panicking.
     pub(crate) async fn try_seed_document(&self, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
-        crate::entry::review::write_document_metadata(
-            &self.pool,
+        crate::entry::host_fixture::write_document_metadata(
+            &self.connection,
             &self.collection,
             self.metadata_entry(entry_id, "spec"),
         )
-        .await
     }
 
     /// How many `knowledge_entries` rows one id owns.
@@ -186,7 +189,13 @@ impl Fixture {
         )
         .bind(&self.collection)
         .bind(entry_id)
-        .fetch_one(&self.pool)
+        .fetch_one(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the row count")
     }
@@ -254,7 +263,7 @@ impl Fixture {
             dependencies: None,
             lease_expires_at: LEASE,
         };
-        crate::entry::gate::write(&self.pool, &self.store, &request, bare_services()).await
+        crate::entry::gate::write(&self.connection, &self.store, &request, bare_services()).await
     }
 
     /// The tenant's root, the identity every park in this fixture is keyed by.
@@ -272,7 +281,13 @@ impl Fixture {
         )
         .bind(&self.collection)
         .bind(entry_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the claim row")
     }
@@ -340,7 +355,15 @@ impl Fixture {
             status: "confirmed".to_owned(),
             updated_at: None,
         };
-        let mut tx = self.pool.begin().await.expect("begin the owner row");
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the owner row");
         if let SpokeResult::Reject(reject) =
             mindcore_sqlite::write_entry(&mut tx, &self.collection, entry, None).await
         {
@@ -365,7 +388,13 @@ impl Fixture {
         .bind(principal)
         .bind(r#"["knowledge_write","knowledge_read"]"#)
         .bind("2026-12-04T09:00:00.000Z")
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed the grant");
     }
@@ -377,7 +406,13 @@ impl Fixture {
         )
         .bind(&self.collection)
         .bind(entry_id)
-        .fetch_one(&self.pool)
+        .fetch_one(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the owner row");
         (
@@ -396,7 +431,13 @@ impl Fixture {
             "SELECT state, revision FROM finding_reanchor_operations \
                  WHERE owner_entry_id = 'ke_fact'",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the operation row")
     }
@@ -414,7 +455,13 @@ impl Fixture {
         )
         .bind(payload.to_string())
         .bind(&self.collection)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the foreign anchor write");
     }
@@ -439,7 +486,13 @@ impl Fixture {
         .bind(&self.collection)
         .bind(host)
         .bind(carrier.to_string())
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the cognition carrier");
         let record = json!({
@@ -456,7 +509,13 @@ impl Fixture {
         .bind(host)
         .bind(record_id)
         .bind(record.to_string())
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the cognition record");
     }
@@ -466,7 +525,13 @@ impl Fixture {
         sqlx::query("DELETE FROM cognition_records WHERE collection = ? AND record_id = ?")
             .bind(&self.collection)
             .bind(record_id)
-            .execute(&self.pool)
+            .execute(
+                &mut *self
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the removed record");
     }
@@ -478,7 +543,13 @@ impl Fixture {
                  WHERE collection = ? AND entry_id = 'ke_fact'",
         )
         .bind(&self.collection)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the revoked owner");
     }
@@ -492,7 +563,13 @@ impl Fixture {
                          '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
         )
         .bind(&self.collection)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the successor row");
         sqlx::query(
@@ -500,7 +577,13 @@ impl Fixture {
                  WHERE collection = ? AND entry_id = 'ke_fact'",
         )
         .bind(&self.collection)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the superseded owner");
     }
@@ -512,7 +595,15 @@ impl Fixture {
         payload["source_anchor"]["extensions"]["mindcore"]["document_anchor"] = anchor;
         let mut entry: KnowledgeEntry = serde_json::from_value(payload).expect("the owner entry");
         entry.revision = None;
-        let mut tx = self.pool.begin().await.expect("begin the owner repair");
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the owner repair");
         if let SpokeResult::Reject(reject) =
             mindcore_sqlite::write_entry(&mut tx, &self.collection, entry, Some(revision as u64))
                 .await
@@ -526,7 +617,13 @@ impl Fixture {
     pub(crate) async fn remove_owner_row(&self) {
         sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = 'ke_fact'")
             .bind(&self.collection)
-            .execute(&self.pool)
+            .execute(
+                &mut *self
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the removed owner row");
         sqlx::query(
@@ -534,7 +631,13 @@ impl Fixture {
                  WHERE collection = ? AND entry_id = 'ke_fact'",
         )
         .bind(&self.collection)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the removed owner history");
     }
@@ -569,7 +672,13 @@ impl Fixture {
         .bind(target.stored_section())
         .bind(generation)
         .bind("2026-12-04T09:00:00.000000000Z")
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the migrated operation row");
     }
@@ -603,14 +712,20 @@ impl Fixture {
             .bind(target.stored_section())
             .bind("2026-12-04T09:00:00.000000000Z")
             .bind("2026-12-04T09:00:00.000000000Z")
-            .execute(&self.pool)
+            .execute(&mut *self.connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("the crashed operation row");
     }
 
     pub(crate) async fn count(&self, table: &str) -> i64 {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
-            .fetch_one(&self.pool)
+            .fetch_one(
+                &mut *self
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the row count")
     }

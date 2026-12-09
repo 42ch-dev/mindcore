@@ -21,10 +21,10 @@ use mindcore_sqlite::derived_views::{
     Evidence,
 };
 use mindcore_sqlite::projection::drop_derived;
+use mindcore_sqlite::ConnectionHandle;
 use mindcore_sqlite::TenantAuthorities;
 use serde_json::{json, Value};
 use spoke_operations::SpokeResult;
-use sqlx::SqlitePool;
 use tempfile::TempDir;
 
 const COLLECTION: &str = "mind_wren";
@@ -32,7 +32,7 @@ const DOC: &str = "spec.source";
 
 struct Fixture {
     _temp: TempDir,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     store: Arc<GitDocumentStore>,
 }
 
@@ -47,7 +47,7 @@ async fn fixture() -> Fixture {
     let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
     Fixture {
         _temp: temp,
-        pool: db.pool.clone(),
+        connection: db.connection.clone(),
         store,
     }
 }
@@ -65,7 +65,7 @@ fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
 /// happens not to decode — or that only re-stamps the timestamp of an untouched decision — must fail
 /// here, and a comparison of decoded values would not see it.
 async fn decision_rows(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
 ) -> Vec<(
     String,
     String,
@@ -87,7 +87,7 @@ async fn decision_rows(
          ORDER BY document_collection, document_entry_id, section_id, finding_kind, owner_kind, \
                   owner_identity, document_version",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the decision rows in their stored form")
 }
@@ -224,7 +224,7 @@ fn record_payload(record_id: &str, host: &str, anchor: &Value) -> String {
     .to_string()
 }
 
-async fn insert_entry(pool: &SqlitePool, entry_id: &str, payload: &str) {
+async fn insert_entry(connection: &ConnectionHandle, entry_id: &str, payload: &str) {
     sqlx::query(
         "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
          updated_at) VALUES (?, ?, 1, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
@@ -232,12 +232,12 @@ async fn insert_entry(pool: &SqlitePool, entry_id: &str, payload: &str) {
     .bind(COLLECTION)
     .bind(entry_id)
     .bind(payload)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the owner row");
 }
 
-async fn insert_record(pool: &SqlitePool, host: &str, record_id: &str, payload: &str) {
+async fn insert_record(connection: &ConnectionHandle, host: &str, record_id: &str, payload: &str) {
     sqlx::query(
         "INSERT INTO cognition_records (collection, entry_id, append_seq, record_id, payload) \
          VALUES (?, ?, 1, ?, ?)",
@@ -246,25 +246,25 @@ async fn insert_record(pool: &SqlitePool, host: &str, record_id: &str, payload: 
     .bind(host)
     .bind(record_id)
     .bind(payload)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the record row");
 }
 
 /// The whole payload is rewritten, so an anchor change is a change to the owner's own row.
-async fn write_anchor(pool: &SqlitePool, entry_id: &str, payload: &str) {
+async fn write_anchor(connection: &ConnectionHandle, entry_id: &str, payload: &str) {
     sqlx::query("UPDATE knowledge_entries SET payload = ? WHERE collection = ? AND entry_id = ?")
         .bind(payload)
         .bind(COLLECTION)
         .bind(entry_id)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the anchor rewrite");
 }
 
 async fn evidence(fixture: &Fixture) -> Vec<Evidence> {
     expect_ok(
-        evidence_for(&fixture.pool, &fixture.store, &document(), &[]).await,
+        evidence_for(&fixture.connection, &fixture.store, &document(), &[]).await,
         "the evidence computation",
     )
     .rows
@@ -322,7 +322,7 @@ async fn an_added_anchor_yields_one_new_row_and_leaves_the_other_keys_unchanged(
     let fixture = fixture().await;
     let version = drifted(&fixture).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_first",
         &entry_payload("ke_first", &anchor(1, Some("alpha")), false),
     )
@@ -346,7 +346,7 @@ async fn an_added_anchor_yields_one_new_row_and_leaves_the_other_keys_unchanged(
     assert_eq!(before[0].evidence["anchor_version"], json!(1));
 
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_second",
         &entry_payload("ke_second", &anchor(1, Some("alpha")), false),
     )
@@ -371,11 +371,11 @@ async fn an_added_anchor_yields_one_new_row_and_leaves_the_other_keys_unchanged(
     );
 
     expect_ok(
-        replace_evidence(&fixture.pool, COLLECTION, DOC, &after).await,
+        replace_evidence(&fixture.connection, COLLECTION, DOC, &after).await,
         "the rows are the shape the statement layer takes",
     );
     let items = expect_ok(
-        read_review_items(&fixture.pool, COLLECTION, DOC).await,
+        read_review_items(&fixture.connection, COLLECTION, DOC).await,
         "the stored items",
     );
     assert_eq!(items.len(), 2, "both rows round-trip through the table");
@@ -394,13 +394,13 @@ async fn removing_the_anchor_removes_exactly_that_row() {
     publish(&fixture, &bytes("alpha body", "beta body")).await;
     publish(&fixture, &bytes("alpha revised", "beta revised")).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_kept",
         &entry_payload("ke_kept", &anchor(1, Some("alpha")), false),
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_removed",
         &entry_payload("ke_removed", &anchor(1, Some("alpha")), false),
     )
@@ -408,7 +408,7 @@ async fn removing_the_anchor_removes_exactly_that_row() {
     assert_eq!(evidence(&fixture).await.len(), 2, "both owners drift");
 
     write_anchor(
-        &fixture.pool,
+        &fixture.connection,
         "ke_removed",
         &entry_payload("ke_removed", &anchor(1, Some("beta")), false),
     )
@@ -424,7 +424,7 @@ async fn removing_the_anchor_removes_exactly_that_row() {
 
     // The removal proper: no anchor at all on the second row.
     write_anchor(
-        &fixture.pool,
+        &fixture.connection,
         "ke_removed",
         &unanchored_payload("ke_removed"),
     )
@@ -452,7 +452,7 @@ async fn re_anchoring_names_the_new_target_and_never_the_old() {
     publish(&fixture, &bytes("alpha body", "beta body")).await;
     publish(&fixture, &bytes("alpha revised", "beta revised")).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_moving",
         &entry_payload("ke_moving", &anchor(1, Some("alpha")), false),
     )
@@ -468,7 +468,7 @@ async fn re_anchoring_names_the_new_target_and_never_the_old() {
     );
 
     write_anchor(
-        &fixture.pool,
+        &fixture.connection,
         "ke_moving",
         &entry_payload("ke_moving", &anchor(1, Some("beta")), false),
     )
@@ -501,19 +501,19 @@ async fn a_tombstoned_record_produces_no_evidence() {
     publish(&fixture, &bytes("alpha body", "beta body")).await;
     publish(&fixture, &bytes("alpha revised", "beta revised")).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_kept",
         &entry_payload("ke_kept", &anchor(1, Some("alpha")), false),
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_carrier",
         &unanchored_payload("ke_carrier"),
     )
     .await;
     insert_record(
-        &fixture.pool,
+        &fixture.connection,
         "ke_carrier",
         "rec_belief",
         &record_payload("rec_belief", "ke_carrier", &anchor(1, Some("alpha"))),
@@ -535,16 +535,16 @@ async fn a_tombstoned_record_produces_no_evidence() {
 
     // A retired fact: the same owner table, retired through its own marker.
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_retired_fact",
         &entry_payload("ke_retired_fact", &anchor(1, Some("beta")), false),
     )
     .await;
     assert_eq!(evidence(&fixture).await.len(), 3, "both sections drift");
 
-    // The successor the retirement marker must name: the tenant pool enforces its foreign key.
+    // The successor the retirement marker must name: the tenant connection enforces its foreign key.
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_successor",
         &unanchored_payload("ke_successor"),
     )
@@ -556,7 +556,13 @@ async fn a_tombstoned_record_produces_no_evidence() {
         )
         .bind(COLLECTION)
         .bind(retired)
-        .execute(&fixture.pool)
+        .execute(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the retirement marker");
     }
@@ -584,7 +590,7 @@ async fn mutating_the_anchor_row_changes_the_evidence_set_with_the_history_uncha
     let fixture = fixture().await;
     let version = drifted(&fixture).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_reader",
         &entry_payload("ke_reader", &anchor(1, Some("alpha")), false),
     )
@@ -605,7 +611,7 @@ async fn mutating_the_anchor_row_changes_the_evidence_set_with_the_history_uncha
     // The anchor alone moves to the head version. No commit, no publish, no recompile of a new
     // document: only this row's payload changes.
     write_anchor(
-        &fixture.pool,
+        &fixture.connection,
         "ke_reader",
         &entry_payload("ke_reader", &anchor(version, Some("alpha")), false),
     )
@@ -769,7 +775,7 @@ async fn rows_with(fixture: &Fixture, lineage: &[LineageRecord]) -> Vec<Evidence
 /// The same, with each record's ref name supplied — the shape a ref enumeration produces.
 async fn rows_with_retained(fixture: &Fixture, lineage: &[Retained]) -> Vec<Evidence> {
     expect_ok(
-        evidence_for(&fixture.pool, &fixture.store, &document(), lineage).await,
+        evidence_for(&fixture.connection, &fixture.store, &document(), lineage).await,
         "the evidence computation",
     )
     .rows
@@ -805,7 +811,7 @@ async fn a_rename_is_a_deletion_with_its_successor() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_renamed",
         &entry_payload("ke_renamed", &anchor(1, Some("alpha")), false),
     )
@@ -847,7 +853,7 @@ async fn a_rename_with_a_changed_body_is_not_auto_repairable() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_edited",
         &entry_payload("ke_edited", &anchor(1, Some("alpha")), false),
     )
@@ -892,7 +898,7 @@ async fn a_declared_delete_is_intentional_and_an_undeclared_removal_is_not() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_deleted",
         &entry_payload("ke_deleted", &anchor(1, Some("alpha")), false),
     )
@@ -948,7 +954,7 @@ async fn a_split_is_one_section_split_row_with_every_successor() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_split",
         &entry_payload("ke_split", &anchor(1, Some("alpha")), false),
     )
@@ -1005,7 +1011,7 @@ async fn a_move_resolves_against_its_target_document() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_moved",
         &entry_payload("ke_moved", &anchor(1, Some("alpha")), false),
     )
@@ -1099,7 +1105,7 @@ async fn two_unpublished_targets_are_one_row_and_replace_cleanly() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_split",
         &entry_payload("ke_split", &anchor(1, Some("alpha")), false),
     )
@@ -1139,11 +1145,11 @@ async fn two_unpublished_targets_are_one_row_and_replace_cleanly() {
     );
 
     expect_ok(
-        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        replace_evidence(&fixture.connection, COLLECTION, DOC, &rows).await,
         "one row per key, so the replace holds",
     );
     let items = expect_ok(
-        read_review_items(&fixture.pool, COLLECTION, DOC).await,
+        read_review_items(&fixture.connection, COLLECTION, DOC).await,
         "the stored items",
     );
     assert_eq!(items.len(), rows.len());
@@ -1160,7 +1166,7 @@ async fn a_duplicated_key_is_refused_by_the_replace() {
     publish(&fixture, &bytes("alpha body", "beta body")).await;
     publish(&fixture, &bytes("alpha body, revised", "beta body")).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_dupe",
         &entry_payload("ke_dupe", &anchor(1, Some("alpha")), false),
     )
@@ -1169,7 +1175,7 @@ async fn a_duplicated_key_is_refused_by_the_replace() {
     let rows = rows_with(&fixture, &[]).await;
     assert_eq!(rows.len(), 1, "the computation emits one row here");
     let duplicated = vec![rows[0].clone(), rows[0].clone()];
-    match replace_evidence(&fixture.pool, COLLECTION, DOC, &duplicated).await {
+    match replace_evidence(&fixture.connection, COLLECTION, DOC, &duplicated).await {
         SpokeResult::Reject(reject) => assert_eq!(
             reject.code,
             spoke_operations::SpokeRejectCode::InternalError,
@@ -1178,7 +1184,7 @@ async fn a_duplicated_key_is_refused_by_the_replace() {
         SpokeResult::Ok(()) => panic!("a duplicated key must not be written"),
     }
     let items = expect_ok(
-        read_review_items(&fixture.pool, COLLECTION, DOC).await,
+        read_review_items(&fixture.connection, COLLECTION, DOC).await,
         "the stored items",
     );
     assert!(
@@ -1203,7 +1209,7 @@ async fn a_binding_that_contradicts_its_kind_is_refused() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_owner",
         &entry_payload("ke_owner", &anchor(1, Some("alpha")), false),
     )
@@ -1234,7 +1240,7 @@ async fn a_binding_that_contradicts_its_kind_is_refused() {
         desync,
     )
     .expect("a bare record's ref");
-    match evidence_for(&fixture.pool, &fixture.store, &document(), &[desync]).await {
+    match evidence_for(&fixture.connection, &fixture.store, &document(), &[desync]).await {
         SpokeResult::Reject(reject) => assert_eq!(
             reject.code,
             spoke_operations::SpokeRejectCode::InternalError
@@ -1258,7 +1264,7 @@ async fn an_unsettled_records_declaration_counts_for_nothing() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_owner",
         &entry_payload("ke_owner", &anchor(1, Some("alpha")), false),
     )
@@ -1339,12 +1345,12 @@ async fn an_anchor_citing_a_missing_version_is_reported_not_produced() {
     let fixture = fixture().await;
     let version = drifted(&fixture).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_future",
         &entry_payload("ke_future", &anchor(version + 7, Some("alpha")), false),
     )
     .await;
-    match evidence_for(&fixture.pool, &fixture.store, &document(), &[]).await {
+    match evidence_for(&fixture.connection, &fixture.store, &document(), &[]).await {
         SpokeResult::Ok(computed) => {
             assert!(
                 computed.rows.is_empty(),
@@ -1378,13 +1384,13 @@ async fn an_adopted_copy_and_a_fact_are_distinct_owners_of_one_section() {
     let fixture = fixture().await;
     drifted(&fixture).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_fact",
         &entry_payload("ke_fact", &anchor(1, Some("alpha")), false),
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_copy",
         &entry_payload("ke_copy", &anchor(1, Some("alpha")), true),
     )
@@ -1403,7 +1409,7 @@ async fn an_adopted_copy_and_a_fact_are_distinct_owners_of_one_section() {
         ]
     );
     expect_ok(
-        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        replace_evidence(&fixture.connection, COLLECTION, DOC, &rows).await,
         "both owners are rows of their own",
     );
 }
@@ -1420,7 +1426,7 @@ async fn a_whole_document_anchor_carries_the_empty_section_id() {
     let fixture = fixture().await;
     let version = drifted(&fixture).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_whole",
         &entry_payload("ke_whole", &anchor(1, None), false),
     )
@@ -1462,7 +1468,7 @@ async fn a_qualified_operations_record_declares_only_after_it_settles() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_qualified",
         &entry_payload("ke_qualified", &anchor(1, Some("alpha")), false),
     )
@@ -1568,13 +1574,13 @@ async fn every_emitted_kind_is_accepted_by_a_consumer() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_whole",
         &entry_payload("ke_whole", &anchor(1, None), false),
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_gone",
         &entry_payload("ke_gone", &anchor(1, Some("alpha")), false),
     )
@@ -1597,11 +1603,11 @@ async fn every_emitted_kind_is_accepted_by_a_consumer() {
         assert!(!route(parsed).is_empty(), "{kind} is routed");
     }
     expect_ok(
-        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        replace_evidence(&fixture.connection, COLLECTION, DOC, &rows).await,
         "a document-level finding stores under the empty section id",
     );
     let stored = expect_ok(
-        read_review_items(&fixture.pool, COLLECTION, DOC).await,
+        read_review_items(&fixture.connection, COLLECTION, DOC).await,
         "the stored items",
     );
     assert!(
@@ -1637,8 +1643,8 @@ async fn an_anchor_written_through_the_port_round_trips_and_classifies() {
 
     let fixture = fixture().await;
     let version = drifted(&fixture).await;
-    let pool = fixture.pool.clone();
-    let port = ScopedKnowledgeStore::new(pool.clone(), KnowledgeScope::new(COLLECTION));
+    let connection = fixture.connection.clone();
+    let port = ScopedKnowledgeStore::new(connection.clone(), KnowledgeScope::new(COLLECTION));
 
     let anchor_extension = json!({
         "mindcore": {"document_anchor": anchor(1, Some("alpha"))},
@@ -1697,7 +1703,7 @@ async fn an_anchor_written_through_the_port_round_trips_and_classifies() {
     )
     .bind(COLLECTION)
     .bind("ke_wire")
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     {
         Ok(payload) => payload,
@@ -1732,7 +1738,7 @@ async fn a_rebuild_keeps_every_decision_joined_and_duplicates_nothing() {
     let version = drifted(&fixture).await;
     for owner in ["ke_dismissed", "ke_accepted"] {
         insert_entry(
-            &fixture.pool,
+            &fixture.connection,
             owner,
             &entry_payload(owner, &anchor(1, Some("alpha")), false),
         )
@@ -1742,7 +1748,7 @@ async fn a_rebuild_keeps_every_decision_joined_and_duplicates_nothing() {
     assert_eq!(rows.len(), 2, "both owners drift on the edited section");
 
     expect_ok(
-        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        replace_evidence(&fixture.connection, COLLECTION, DOC, &rows).await,
         "the evidence",
     );
     let mut rows = rows;
@@ -1753,7 +1759,7 @@ async fn a_rebuild_keeps_every_decision_joined_and_duplicates_nothing() {
     {
         expect_ok(
             write_decision(
-                &fixture.pool,
+                &fixture.connection,
                 &Decision {
                     key: row.key.clone(),
                     status,
@@ -1767,16 +1773,19 @@ async fn a_rebuild_keeps_every_decision_joined_and_duplicates_nothing() {
         );
     }
     let decided = expect_ok(
-        read_decisions(&fixture.pool, COLLECTION, DOC).await,
+        read_decisions(&fixture.connection, COLLECTION, DOC).await,
         "the decisions before the rebuild",
     );
     assert_eq!(decided.len(), 2);
-    let rows_before = decision_rows(&fixture.pool).await;
+    let rows_before = decision_rows(&fixture.connection).await;
     assert_eq!(rows_before.len(), 2);
 
-    expect_ok(drop_derived(&fixture.pool).await, "drop the derived set");
+    expect_ok(
+        drop_derived(&fixture.connection).await,
+        "drop the derived set",
+    );
     let rebuilt = expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &[]).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &[]).await,
         "the rebuild",
     );
 
@@ -1804,13 +1813,13 @@ async fn a_rebuild_keeps_every_decision_joined_and_duplicates_nothing() {
     }
     assert!(rebuilt.orphaned.is_empty(), "nothing was orphaned");
     assert_eq!(
-        decision_rows(&fixture.pool).await,
+        decision_rows(&fixture.connection).await,
         rows_before,
         "every decision row is byte-identical, timestamp included"
     );
     assert_eq!(
         expect_ok(
-            read_decisions(&fixture.pool, COLLECTION, DOC).await,
+            read_decisions(&fixture.connection, COLLECTION, DOC).await,
             "the decisions after the rebuild"
         ),
         decided,
@@ -1830,7 +1839,7 @@ async fn a_decision_without_evidence_is_retained_and_reported_orphaned() {
     publish(&fixture, &bytes("alpha body, revised", "beta body")).await;
     for owner in ["ke_version", "ke_owner"] {
         insert_entry(
-            &fixture.pool,
+            &fixture.connection,
             owner,
             &entry_payload(owner, &anchor(1, Some("alpha")), false),
         )
@@ -1838,13 +1847,13 @@ async fn a_decision_without_evidence_is_retained_and_reported_orphaned() {
     }
     let rows = evidence(&fixture).await;
     expect_ok(
-        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        replace_evidence(&fixture.connection, COLLECTION, DOC, &rows).await,
         "the evidence",
     );
     for row in &rows {
         expect_ok(
             write_decision(
-                &fixture.pool,
+                &fixture.connection,
                 &Decision {
                     key: row.key.clone(),
                     status: DecisionStatus::Dismissed,
@@ -1858,19 +1867,24 @@ async fn a_decision_without_evidence_is_retained_and_reported_orphaned() {
         );
     }
     let decided = expect_ok(
-        read_decisions(&fixture.pool, COLLECTION, DOC).await,
+        read_decisions(&fixture.connection, COLLECTION, DOC).await,
         "the decisions before the rebuild",
     );
     assert_eq!(decided.len(), 2);
-    let rows_before = decision_rows(&fixture.pool).await;
+    let rows_before = decision_rows(&fixture.connection).await;
 
     // One owner's anchor goes away, and the document moves to a new version: neither decision's key
     // is produced by any later recompute.
-    write_anchor(&fixture.pool, "ke_owner", &unanchored_payload("ke_owner")).await;
+    write_anchor(
+        &fixture.connection,
+        "ke_owner",
+        &unanchored_payload("ke_owner"),
+    )
+    .await;
     publish(&fixture, &bytes("alpha body, revised again", "beta body")).await;
 
     let rebuilt = expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &[]).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &[]).await,
         "the rebuild",
     );
     assert_eq!(
@@ -1900,14 +1914,14 @@ async fn a_decision_without_evidence_is_retained_and_reported_orphaned() {
     );
     assert_eq!(
         expect_ok(
-            read_decisions(&fixture.pool, COLLECTION, DOC).await,
+            read_decisions(&fixture.connection, COLLECTION, DOC).await,
             "the retained decisions"
         ),
         decided,
         "an orphan is retained, never deleted"
     );
     assert_eq!(
-        decision_rows(&fixture.pool).await,
+        decision_rows(&fixture.connection).await,
         rows_before,
         "the retained orphan is byte-identical, timestamp included"
     );
@@ -1923,19 +1937,19 @@ async fn a_second_rebuild_changes_no_decision_row() {
     let fixture = fixture().await;
     drifted(&fixture).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_stable",
         &entry_payload("ke_stable", &anchor(1, Some("alpha")), false),
     )
     .await;
     let rows = evidence(&fixture).await;
     expect_ok(
-        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        replace_evidence(&fixture.connection, COLLECTION, DOC, &rows).await,
         "the evidence",
     );
     expect_ok(
         write_decision(
-            &fixture.pool,
+            &fixture.connection,
             &Decision {
                 key: rows[0].key.clone(),
                 status: DecisionStatus::Acknowledged,
@@ -1948,9 +1962,9 @@ async fn a_second_rebuild_changes_no_decision_row() {
         "the decision",
     );
 
-    let before_first = decision_rows(&fixture.pool).await;
+    let before_first = decision_rows(&fixture.connection).await;
     let first = expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &[]).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &[]).await,
         "the first rebuild",
     );
     assert_eq!(first.items.len(), 1);
@@ -1961,20 +1975,20 @@ async fn a_second_rebuild_changes_no_decision_row() {
             .map(|decision| decision.status),
         Some(DecisionStatus::Acknowledged)
     );
-    let after_first = decision_rows(&fixture.pool).await;
+    let after_first = decision_rows(&fixture.connection).await;
     assert_eq!(
         after_first, before_first,
         "the first run wrote no decision row, timestamp included"
     );
 
     let second = expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &[]).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &[]).await,
         "the second rebuild",
     );
     assert_eq!(second.items.len(), first.items.len(), "no duplicate item");
     assert_eq!(second.orphaned, first.orphaned);
     assert_eq!(
-        decision_rows(&fixture.pool).await,
+        decision_rows(&fixture.connection).await,
         before_first,
         "the second run wrote nothing"
     );
@@ -2053,7 +2067,7 @@ fn shape_of(
 /// The whole document's own evidence rows in their stored key form.
 #[allow(clippy::type_complexity)]
 async fn key_rows(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     document: &DocumentRef,
 ) -> Vec<(String, String, String, String, String, String, String, i64)> {
     sqlx::query_as(
@@ -2064,16 +2078,16 @@ async fn key_rows(
     )
     .bind(&document.collection)
     .bind(&document.entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the stored keys")
 }
 
 /// One stored finding as `(kind, its whole detail object)`, so a case asserts the exact field set
 /// rather than searching for one member.
-async fn details(pool: &SqlitePool, document: &DocumentRef) -> Vec<(String, Value)> {
+async fn details(connection: &ConnectionHandle, document: &DocumentRef) -> Vec<(String, Value)> {
     let rows = expect_ok(
-        read_review_items(pool, &document.collection, &document.entry_id).await,
+        read_review_items(connection, &document.collection, &document.entry_id).await,
         "the stored items",
     );
     rows.into_iter()
@@ -2115,7 +2129,7 @@ async fn moved_out(fixture: &Fixture) -> DocumentRef {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_moved",
         &entry_payload("ke_moved", &anchor(1, Some("alpha")), false),
     )
@@ -2150,7 +2164,7 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
 
     expect_ok(
         rebuild(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             &expect_ok(retained(&fixture.store).await, "the retained records"),
@@ -2158,7 +2172,7 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
         .await,
         "the source's projection",
     );
-    let unpublished = details(&fixture.pool, &document()).await;
+    let unpublished = details(&fixture.connection, &document()).await;
     assert!(
         unpublished
             .iter()
@@ -2166,7 +2180,7 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
         "the target cannot show the successor yet: {unpublished:?}"
     );
 
-    let source_keys = key_rows(&fixture.pool, &document()).await;
+    let source_keys = key_rows(&fixture.connection, &document()).await;
     let source_bytes = version_blob(&fixture, &document(), 2).await;
     let source_head = head_commit(&fixture, &document());
 
@@ -2182,7 +2196,7 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
     fixture.store.reset_blob_reads();
     let refreshed = expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[(target.clone(), 1)],
             shape_of(&projection),
@@ -2195,7 +2209,7 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
 
     // The successor is published, and the row is a **recomputed** one: the whole field set of a
     // `section_deleted` finding, with no `targets` left over from its unpublished companion.
-    let published = details(&fixture.pool, &document()).await;
+    let published = details(&fixture.connection, &document()).await;
     assert_eq!(
         published.len(),
         1,
@@ -2224,7 +2238,7 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
         source_head,
         "no new source version was published"
     );
-    let after = key_rows(&fixture.pool, &document()).await;
+    let after = key_rows(&fixture.connection, &document()).await;
     let survivor = after
         .iter()
         .find(|row| row.6 == "section_deleted")
@@ -2273,7 +2287,7 @@ async fn a_split_with_a_same_document_target_compiles_no_source() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_split",
         &entry_payload("ke_split", &anchor(1, Some("alpha")), false),
     )
@@ -2292,7 +2306,7 @@ async fn a_split_with_a_same_document_target_compiles_no_source() {
     projection.record(&fixture, &document(), 2).await;
     expect_ok(
         rebuild(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             &expect_ok(retained(&fixture.store).await, "the retained records"),
@@ -2313,7 +2327,7 @@ async fn a_split_with_a_same_document_target_compiles_no_source() {
     fixture.store.reset_blob_reads();
     let refreshed = expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[(south.clone(), 1)],
             shape_of(&projection),
@@ -2332,7 +2346,7 @@ async fn a_split_with_a_same_document_target_compiles_no_source() {
     );
 
     // Both halves of the split are published now: one row, both successors, no companion.
-    let rows = details(&fixture.pool, &document()).await;
+    let rows = details(&fixture.connection, &document()).await;
     assert_eq!(rows.len(), 1, "one row: {rows:?}");
     assert_eq!(rows[0].0, FindingKind::SectionSplit.as_str());
     let mut entries: Vec<&str> = rows[0].1["successors"]
@@ -2366,7 +2380,7 @@ async fn a_split_keeps_every_successor_across_two_advances() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_split",
         &entry_payload("ke_split", &anchor(1, Some("alpha")), false),
     )
@@ -2386,7 +2400,7 @@ async fn a_split_keeps_every_successor_across_two_advances() {
     projection.record(&fixture, &document(), 2).await;
     expect_ok(
         rebuild(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             &expect_ok(retained(&fixture.store).await, "the retained records"),
@@ -2406,7 +2420,7 @@ async fn a_split_keeps_every_successor_across_two_advances() {
     projection.record(&fixture, &north, 1).await;
     expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[(north.clone(), 1)],
             shape_of(&projection),
@@ -2414,7 +2428,7 @@ async fn a_split_keeps_every_successor_across_two_advances() {
         .await,
         "the refresh after north published",
     );
-    let after_north = details(&fixture.pool, &document()).await;
+    let after_north = details(&fixture.connection, &document()).await;
     let split_row = &after_north
         .iter()
         .find(|(kind, _)| kind == FindingKind::SectionSplit.as_str())
@@ -2449,7 +2463,7 @@ async fn a_split_keeps_every_successor_across_two_advances() {
     projection.record(&fixture, &south, 1).await;
     expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[(south, 1)],
             shape_of(&projection),
@@ -2457,7 +2471,7 @@ async fn a_split_keeps_every_successor_across_two_advances() {
         .await,
         "the refresh after south published",
     );
-    let after_south = details(&fixture.pool, &document()).await;
+    let after_south = details(&fixture.connection, &document()).await;
     assert_eq!(
         after_south.len(),
         1,
@@ -2497,7 +2511,7 @@ async fn a_present_section_keeps_its_modified_finding_across_a_target_advance() 
     // `alpha` is back in the head with a different body: the owner that cited v1 sees drift.
     publish(&fixture, &bytes("shared body, revised", "beta body")).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_kept",
         &entry_payload("ke_kept", &anchor(1, Some("alpha")), false),
     )
@@ -2514,7 +2528,7 @@ async fn a_present_section_keeps_its_modified_finding_across_a_target_advance() 
     projection.record(&fixture, &document(), 2).await;
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     let first = expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
     assert_eq!(first.items.len(), 1);
@@ -2524,7 +2538,7 @@ async fn a_present_section_keeps_its_modified_finding_across_a_target_advance() 
     );
     expect_ok(
         write_decision(
-            &fixture.pool,
+            &fixture.connection,
             &Decision {
                 key: first.items[0].evidence.key.clone(),
                 status: DecisionStatus::Dismissed,
@@ -2547,7 +2561,7 @@ async fn a_present_section_keeps_its_modified_finding_across_a_target_advance() 
     projection.record(&fixture, &target, 1).await;
     let refreshed = expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[(target, 1)],
             shape_of(&projection),
@@ -2593,7 +2607,7 @@ async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
     projection.record(&fixture, &document(), 2).await;
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the source's first projection",
     );
     // The target has published nothing: a recompute before `ensure` would see no successor.
@@ -2612,7 +2626,7 @@ async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
     let ensured_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let read = expect_ok(
         read_findings(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             {
@@ -2679,14 +2693,14 @@ async fn an_ensure_refusal_still_recomputes_the_source_before_it_is_answered() {
     projection.record(&fixture, &document(), 2).await;
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the source's first projection",
     );
 
     let body: &[u8] = b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
                         # Target\n\n## Beta {#beta kind=note}\n\nshared body\n";
     let refused = read_findings(
-        &fixture.pool,
+        &fixture.connection,
         &fixture.store,
         &document(),
         {
@@ -2740,7 +2754,7 @@ async fn an_ensure_refusal_still_recomputes_the_source_before_it_is_answered() {
         Some(1),
         "the advance the refusal followed is committed"
     );
-    let stored = details(&fixture.pool, &document()).await;
+    let stored = details(&fixture.connection, &document()).await;
     assert!(
         stored
             .iter()
@@ -2776,13 +2790,13 @@ async fn a_compiler_only_rebuild_writes_no_index_row() {
     moved_out(&fixture).await;
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
     // One real advance derives the index, so a later pass has a row to clear.
     expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[(document(), 2)],
             shape_of(&Projection::default()),
@@ -2791,7 +2805,7 @@ async fn a_compiler_only_rebuild_writes_no_index_row() {
         "the first refresh derives the index",
     );
     let index_before = expect_ok(
-        read_inbound(&fixture.pool, COLLECTION, "spec.target").await,
+        read_inbound(&fixture.connection, COLLECTION, "spec.target").await,
         "the index before the rebuild",
     );
     assert_eq!(
@@ -2807,7 +2821,13 @@ async fn a_compiler_only_rebuild_writes_no_index_row() {
          BEGIN INSERT INTO index_writes (n) VALUES (1); END",
     ] {
         sqlx::query(statement)
-            .execute(&fixture.pool)
+            .execute(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the write observation");
     }
@@ -2815,7 +2835,7 @@ async fn a_compiler_only_rebuild_writes_no_index_row() {
 
     let empty = expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[],
             shape_of(&Projection::default()),
@@ -2825,13 +2845,19 @@ async fn a_compiler_only_rebuild_writes_no_index_row() {
     );
     assert!(empty.is_empty(), "a rebuild refreshes nothing");
     let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM index_writes")
-        .fetch_one(&fixture.pool)
+        .fetch_one(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the write counter");
     assert_eq!(writes, 0, "a compiler-only rebuild ran no index pass");
     assert_eq!(
         expect_ok(
-            read_inbound(&fixture.pool, COLLECTION, "spec.target").await,
+            read_inbound(&fixture.connection, COLLECTION, "spec.target").await,
             "the index after the rebuild"
         ),
         index_before,
@@ -2864,7 +2890,7 @@ async fn two_anchors_citing_one_old_version_both_classify() {
     .await;
     for (entry, section) in [("ke_alpha", "alpha"), ("ke_beta", "beta")] {
         insert_entry(
-            &fixture.pool,
+            &fixture.connection,
             entry,
             &entry_payload(entry, &anchor(1, Some(section)), false),
         )
@@ -2874,7 +2900,7 @@ async fn two_anchors_citing_one_old_version_both_classify() {
     projection.record(&fixture, &document(), 2).await;
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     let first = expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
     assert_eq!(
@@ -2886,7 +2912,7 @@ async fn two_anchors_citing_one_old_version_both_classify() {
     for item in &first.items {
         expect_ok(
             write_decision(
-                &fixture.pool,
+                &fixture.connection,
                 &Decision {
                     key: item.evidence.key.clone(),
                     status: DecisionStatus::Dismissed,
@@ -2904,7 +2930,13 @@ async fn two_anchors_citing_one_old_version_both_classify() {
         "SELECT section_id, cited_version, cited_fingerprint FROM finding_evidence \
          ORDER BY section_id",
     )
-    .fetch_all(&fixture.pool)
+    .fetch_all(
+        &mut *fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the cited columns");
     assert_eq!(stored.len(), 2, "both rows: {stored:?}");
@@ -2917,7 +2949,7 @@ async fn two_anchors_citing_one_old_version_both_classify() {
     fixture.store.reset_blob_reads();
     let read = expect_ok(
         read_findings(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             |_| async { SpokeResult::Ok(()) },
@@ -2961,14 +2993,20 @@ async fn an_anchor_with_no_recorded_cited_shape_is_reported_not_compiled() {
     projection.record(&fixture, &document(), 2).await;
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
     // The never-classified shape: no row for this document's anchors.
     sqlx::query("DELETE FROM anchor_cited_shapes WHERE collection = ? AND entry_id = ?")
         .bind(COLLECTION)
         .bind(DOC)
-        .execute(&fixture.pool)
+        .execute(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("an anchor without a recorded shape");
 
@@ -2983,7 +3021,7 @@ async fn an_anchor_with_no_recorded_cited_shape_is_reported_not_compiled() {
     fixture.store.reset_blob_reads();
     let refreshed = expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[(target, 1)],
             shape_of(&projection),
@@ -3125,7 +3163,7 @@ async fn the_successor_resolves_after_ref_removal_and_garbage_collection() {
     projection.record(&fixture, &document(), 2).await;
     expect_ok(
         rebuild(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             &expect_ok(retained(&fixture.store).await, "the retained records"),
@@ -3191,7 +3229,7 @@ async fn the_successor_resolves_after_ref_removal_and_garbage_collection() {
 
     let refreshed = expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[(target, 1)],
             shape_of(&projection),
@@ -3229,7 +3267,7 @@ async fn an_anchor_whose_section_the_version_lacks_is_reported() {
     .await;
     for (entry, section) in [("ke_alpha", "alpha"), ("ke_beta", "beta")] {
         insert_entry(
-            &fixture.pool,
+            &fixture.connection,
             entry,
             &entry_payload(entry, &anchor(1, Some(section)), false),
         )
@@ -3239,13 +3277,19 @@ async fn an_anchor_whose_section_the_version_lacks_is_reported() {
     projection.record(&fixture, &document(), 2).await;
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
     // The shape beta cites was never recorded: a missing finding row no longer takes a stored
     // shape with it, so the absence is staged on the shape table itself.
     sqlx::query("DELETE FROM anchor_cited_shapes WHERE section_id = 'beta'")
-        .execute(&fixture.pool)
+        .execute(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("drop the cited shape");
 
@@ -3253,7 +3297,7 @@ async fn an_anchor_whose_section_the_version_lacks_is_reported() {
     fixture.store.reset_blob_reads();
     let read = expect_ok(
         read_findings(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             |_| async { SpokeResult::Ok(()) },
@@ -3291,7 +3335,7 @@ async fn a_whole_document_anchor_without_a_cited_digest_is_reported() {
     publish(&fixture, &bytes("alpha body", "beta body")).await;
     publish(&fixture, &bytes("alpha body, revised", "beta body")).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_whole",
         &entry_payload("ke_whole", &anchor(1, None), false),
     )
@@ -3300,7 +3344,7 @@ async fn a_whole_document_anchor_without_a_cited_digest_is_reported() {
     projection.record(&fixture, &document(), 2).await;
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
     // The shape the whole-document anchor cites is a section-level one: its digest goes, its
@@ -3315,14 +3359,20 @@ async fn a_whole_document_anchor_without_a_cited_digest_is_reported() {
     .bind(COLLECTION)
     .bind(DOC)
     .bind("0".repeat(32))
-    .execute(&fixture.pool)
+    .execute(
+        &mut *fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("a section-level shape for a whole-document anchor");
 
     fixture.store.reset_blob_reads();
     let read = expect_ok(
         read_findings(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             |_| async { SpokeResult::Ok(()) },
@@ -3364,7 +3414,7 @@ async fn a_disappearing_target_restores_the_unpublished_field_set() {
     projection.record(&fixture, &target, 1).await;
     expect_ok(
         rebuild(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             &expect_ok(retained(&fixture.store).await, "the retained records"),
@@ -3373,7 +3423,7 @@ async fn a_disappearing_target_restores_the_unpublished_field_set() {
         "the source's projection",
     );
     assert_eq!(
-        details(&fixture.pool, &document()).await.len(),
+        details(&fixture.connection, &document()).await.len(),
         1,
         "the target is published, so one row"
     );
@@ -3389,7 +3439,7 @@ async fn a_disappearing_target_restores_the_unpublished_field_set() {
     projection.record(&fixture, &target, 2).await;
     expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[(target, 2)],
             shape_of(&projection),
@@ -3398,7 +3448,7 @@ async fn a_disappearing_target_restores_the_unpublished_field_set() {
         "the refresh after the target dropped the section",
     );
 
-    let rows = details(&fixture.pool, &document()).await;
+    let rows = details(&fixture.connection, &document()).await;
     assert_eq!(rows.len(), 2, "the deletion and its companion: {rows:?}");
     let deletion = rows
         .iter()
@@ -3447,7 +3497,7 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
     )
     .await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_moved",
         &entry_payload("ke_moved", &anchor(1, Some("alpha")), false),
     )
@@ -3483,7 +3533,7 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
             (1, "alpha")
         };
         insert_entry(
-            &fixture.pool,
+            &fixture.connection,
             &format!("ke_{entry_id}"),
             &entry_payload(
                 &format!("ke_{entry_id}"),
@@ -3512,7 +3562,7 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
     for entry_id in ["spec.source", "spec.aaa", "spec.zzz"] {
         let source = other(entry_id);
         expect_ok(
-            rebuild(&fixture.pool, &fixture.store, &source, &records).await,
+            rebuild(&fixture.connection, &fixture.store, &source, &records).await,
             &format!("project {entry_id}"),
         );
     }
@@ -3530,7 +3580,7 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
     // thing that can tell it what it owes.
     expect_ok(
         mindcore_spoke::entry::catchup::catch_up(
-            &fixture.pool,
+            &fixture.connection,
             fixture.store.as_ref(),
             fixture.store.services(),
             &target,
@@ -3540,7 +3590,13 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
     );
 
     let rebuilt = expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[], shape_of(&projection)).await,
+        refresh(
+            &fixture.connection,
+            &fixture.store,
+            &[],
+            shape_of(&projection),
+        )
+        .await,
         "the refresh whose first source cannot classify",
     );
     assert_eq!(rebuilt.len(), 3, "all three bound sources were refreshed");
@@ -3562,7 +3618,7 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
 
     // The sources after the refused one refreshed: their successors resolved.
     for entry_id in ["spec.source", "spec.zzz"] {
-        let stored = details(&fixture.pool, &other(entry_id)).await;
+        let stored = details(&fixture.connection, &other(entry_id)).await;
         assert!(
             stored.iter().any(|(kind, detail)| kind == "section_deleted"
                 && detail["successors"][0]["entry_id"] == json!("spec.target")),
@@ -3572,7 +3628,7 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
     // And the obligation is still owed: the gap leaves the target's row in place.
     assert_eq!(
         expect_ok(
-            mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+            mindcore_sqlite::projection::read_pending_refreshes(&fixture.connection).await,
             "the pending rows",
         ),
         vec![(COLLECTION.to_owned(), target.entry_id.clone(), 1)],
@@ -3583,12 +3639,18 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
     // invalid — so the row stays owed and the next refresh reports it again rather than quietly
     // discharging an obligation nobody can satisfy.
     expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[], shape_of(&projection)).await,
+        refresh(
+            &fixture.connection,
+            &fixture.store,
+            &[],
+            shape_of(&projection),
+        )
+        .await,
         "a second refresh over the same invalid reference",
     );
     assert_eq!(
         expect_ok(
-            mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+            mindcore_sqlite::projection::read_pending_refreshes(&fixture.connection).await,
             "the pending rows before the repair",
         ),
         vec![(COLLECTION.to_owned(), target.entry_id.clone(), 1)],
@@ -3602,16 +3664,28 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
          WHERE collection = ? AND entry_id = 'ke_spec.aaa'",
     )
     .bind(COLLECTION)
-    .execute(&fixture.pool)
+    .execute(
+        &mut *fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the re-anchored owner");
     expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[], shape_of(&projection)).await,
+        refresh(
+            &fixture.connection,
+            &fixture.store,
+            &[],
+            shape_of(&projection),
+        )
+        .await,
         "the refresh after the re-anchor",
     );
     assert!(
         expect_ok(
-            mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+            mindcore_sqlite::projection::read_pending_refreshes(&fixture.connection).await,
             "the pending rows after the repair",
         )
         .is_empty(),
@@ -3638,12 +3712,12 @@ async fn a_section_missing_from_a_partial_shape_is_recoverable_not_invalid() {
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     // `alpha` is anchored at v1 and classified, so only `alpha`'s fingerprint is stored for v1.
     expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
     // A second anchor cites v1's `beta`, which v1 does carry and no row has cited yet.
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_beta",
         &entry_payload("ke_beta", &anchor(1, Some("beta")), false),
     )
@@ -3659,7 +3733,7 @@ async fn a_section_missing_from_a_partial_shape_is_recoverable_not_invalid() {
     projection.record(&fixture, &target, 1).await;
     expect_ok(
         mindcore_spoke::entry::catchup::catch_up(
-            &fixture.pool,
+            &fixture.connection,
             fixture.store.as_ref(),
             fixture.store.services(),
             &target,
@@ -3670,7 +3744,13 @@ async fn a_section_missing_from_a_partial_shape_is_recoverable_not_invalid() {
 
     // The refresh's shape for v1 is the cited-shape rows: partial, with `alpha` and no `beta`.
     let rebuilt = expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[], shape_of(&projection)).await,
+        refresh(
+            &fixture.connection,
+            &fixture.store,
+            &[],
+            shape_of(&projection),
+        )
+        .await,
         "the refresh",
     );
     let reported: Vec<_> = rebuilt
@@ -3695,11 +3775,17 @@ async fn a_section_missing_from_a_partial_shape_is_recoverable_not_invalid() {
 
     // The repair the gap names: the source's own recompute compiles v1 and supplies the section.
     expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "recompute the source",
     );
     let after = expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[], shape_of(&projection)).await,
+        refresh(
+            &fixture.connection,
+            &fixture.store,
+            &[],
+            shape_of(&projection),
+        )
+        .await,
         "the refresh after the recompute",
     );
     assert!(
@@ -3728,7 +3814,7 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
     projection.record(&fixture, &document(), 2).await;
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
     publish_document(
@@ -3742,7 +3828,7 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
     // The target's walk to v1 records the obligation the pass below observes.
     expect_ok(
         mindcore_spoke::entry::catchup::catch_up(
-            &fixture.pool,
+            &fixture.connection,
             fixture.store.as_ref(),
             fixture.store.services(),
             &target,
@@ -3753,7 +3839,7 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
 
     // The pass observes `(target, v1)`.
     let observed = expect_ok(
-        mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+        mindcore_sqlite::projection::read_pending_refreshes(&fixture.connection).await,
         "the pending rows",
     );
     assert_eq!(
@@ -3767,7 +3853,7 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
     publish_document(&fixture, &target, second).await;
     expect_ok(
         mindcore_spoke::entry::catchup::catch_up(
-            &fixture.pool,
+            &fixture.connection,
             fixture.store.as_ref(),
             fixture.store.services(),
             &target,
@@ -3776,7 +3862,7 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
         "the newer advance",
     );
     let owed = expect_ok(
-        mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+        mindcore_sqlite::projection::read_pending_refreshes(&fixture.connection).await,
         "the pending rows after the newer advance",
     );
     assert_eq!(
@@ -3787,12 +3873,12 @@ async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
 
     // The earlier pass clears what it observed; the newer obligation is not what it observed.
     expect_ok(
-        mindcore_sqlite::projection::clear_refreshes(&fixture.pool, &observed).await,
+        mindcore_sqlite::projection::clear_refreshes(&fixture.connection, &observed).await,
         "the earlier pass's clear",
     );
     assert_eq!(
         expect_ok(
-            mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+            mindcore_sqlite::projection::read_pending_refreshes(&fixture.connection).await,
             "the pending rows after the clear",
         ),
         owed,
@@ -3813,7 +3899,7 @@ async fn a_target_advance_deletes_and_rewrites_the_sources_evidence() {
     projection.record(&fixture, &document(), 2).await;
     expect_ok(
         rebuild(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             &expect_ok(retained(&fixture.store).await, "the retained records"),
@@ -3828,7 +3914,13 @@ async fn a_target_advance_deletes_and_rewrites_the_sources_evidence() {
          BEGIN INSERT INTO evidence_writes (n) VALUES (1); END",
     ] {
         sqlx::query(statement)
-            .execute(&fixture.pool)
+            .execute(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the write observation");
     }
@@ -3845,7 +3937,7 @@ async fn a_target_advance_deletes_and_rewrites_the_sources_evidence() {
     fixture.store.reset_blob_reads();
     expect_ok(
         refresh(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &[(target, 1)],
             shape_of(&projection),
@@ -3855,7 +3947,13 @@ async fn a_target_advance_deletes_and_rewrites_the_sources_evidence() {
     );
 
     let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_writes")
-        .fetch_one(&fixture.pool)
+        .fetch_one(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the write counter");
     assert!(
@@ -3891,7 +3989,7 @@ async fn a_full_rebuild_reports_an_anchor_whose_version_lacks_its_section() {
     publish(&fixture, &bytes("alpha body", "beta body")).await;
     // The owner cites v1 and anchors to `beta`, which v1 never had.
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_beta",
         &entry_payload("ke_beta", &anchor(1, Some("beta")), false),
     )
@@ -3899,7 +3997,7 @@ async fn a_full_rebuild_reports_an_anchor_whose_version_lacks_its_section() {
 
     let rebuilt = expect_ok(
         rebuild(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             &expect_ok(retained(&fixture.store).await, "the retained records"),
@@ -3925,7 +4023,7 @@ async fn a_full_rebuild_reports_an_anchor_whose_version_lacks_its_section() {
         json!([COLLECTION, "ke_beta"])
     );
     let stored = expect_ok(
-        read_review_items(&fixture.pool, COLLECTION, DOC).await,
+        read_review_items(&fixture.connection, COLLECTION, DOC).await,
         "the stored rows",
     );
     assert!(
@@ -3951,7 +4049,7 @@ async fn a_restored_head_keeps_the_shape_classifiable_across_recomputes() {
     publish(&fixture, &bytes("shared body", "beta body")).await;
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_a",
         &entry_payload("ke_a", &anchor(1, Some("alpha")), false),
     )
@@ -3959,7 +4057,7 @@ async fn a_restored_head_keeps_the_shape_classifiable_across_recomputes() {
     // The first computation classifies the anchor at its v1 shape: no drift, no finding — and
     // the shape is stored anyway.
     let first = expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the first computation",
     );
     assert!(first.items.is_empty(), "no drift at the cited head yet");
@@ -3979,7 +4077,7 @@ async fn a_restored_head_keeps_the_shape_classifiable_across_recomputes() {
     projection.record(&fixture, &document(), 2).await;
     let drifted = expect_ok(
         read_findings(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             |_| async { SpokeResult::Ok(()) },
@@ -3998,7 +4096,7 @@ async fn a_restored_head_keeps_the_shape_classifiable_across_recomputes() {
     fixture.store.reset_blob_reads();
     let restored = expect_ok(
         read_findings(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             |_| async { SpokeResult::Ok(()) },
@@ -4015,7 +4113,7 @@ async fn a_restored_head_keeps_the_shape_classifiable_across_recomputes() {
     // The second recompute over the same head: the same answer, from the same stored shape.
     let again = expect_ok(
         read_findings(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             &document(),
             |_| async { SpokeResult::Ok(()) },
@@ -4048,14 +4146,14 @@ async fn a_cited_version_off_the_chain_is_reported_and_the_rebuild_goes_on() {
     publish(&fixture, &bytes("alpha body", "beta body")).await;
     publish(&fixture, &bytes("alpha body, revised", "beta body")).await;
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_ok",
         &entry_payload("ke_ok", &anchor(1, Some("alpha")), false),
     )
     .await;
     // Cites v9: no version 9 exists in the chain.
     insert_entry(
-        &fixture.pool,
+        &fixture.connection,
         "ke_lost",
         &entry_payload("ke_lost", &anchor(9, Some("alpha")), false),
     )
@@ -4063,7 +4161,7 @@ async fn a_cited_version_off_the_chain_is_reported_and_the_rebuild_goes_on() {
     let records = expect_ok(retained(&fixture.store).await, "the retained records");
 
     let computed = expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        rebuild(&fixture.connection, &fixture.store, &document(), &records).await,
         "the rebuild",
     );
 
@@ -4145,7 +4243,7 @@ async fn a_settled_same_document_supersede_reaches_the_source_first_index() {
 
     expect_ok(
         inbound_index(
-            &fixture.pool,
+            &fixture.connection,
             &fixture.store,
             std::slice::from_ref(&retained),
         )
@@ -4160,7 +4258,13 @@ async fn a_settled_same_document_supersede_reaches_the_source_first_index() {
     .bind(COLLECTION)
     .bind(DOC)
     .bind("alpha")
-    .fetch_one(&fixture.pool)
+    .fetch_one(
+        &mut *fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the source-keyed successor row");
     assert_eq!(

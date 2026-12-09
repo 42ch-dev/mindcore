@@ -1365,13 +1365,13 @@ mod tests {
         ));
         let db = expect_ok(authorities.for_tenant("acme").await, "acme");
         let store = Arc::new(GitDocumentStore::init(&db.repo_path).expect("store"));
-        let pool = db.pool.clone();
+        let connection = db.connection.clone();
         let (services, gate) = crate::entry::host_fixture::gated();
 
         let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
         let worker_gate = gate.clone();
         let worker_services = services.clone();
-        let worker_pool = pool.clone();
+        let worker_pool = connection.clone();
         let worker_store = Arc::clone(&store);
         let cancelling = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1411,7 +1411,7 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(100),
-                crate::entry::gate::publish_fence(&pool)
+                crate::entry::acquire(&connection)
             )
             .await
             .is_err(),
@@ -1425,7 +1425,7 @@ mod tests {
         );
         // With the worker done, the fence is free again.
         let fence = expect_ok(
-            crate::entry::gate::publish_fence(&pool).await,
+            crate::entry::acquire(&connection).await,
             "the fence after the job",
         );
         drop(fence);
@@ -1476,7 +1476,7 @@ mod tests {
         // The worker completed its fence through the host executor, so the tenant's one
         // connection is back before the pass returns.
         let fence = expect_ok(
-            crate::entry::gate::publish_fence(&world.tenants["acme"].db.pool).await,
+            crate::entry::acquire(&world.tenants["acme"].db.connection).await,
             "the fence after the settlement",
         );
         drop(fence);
@@ -1533,7 +1533,7 @@ mod tests {
 
         // The fence a served guarded write holds. The pass must skip it, not wait on it.
         let fence = expect_ok(
-            crate::entry::gate::publish_fence(&tenant.db.pool).await,
+            crate::entry::acquire(&tenant.db.connection).await,
             "the publication fence",
         );
         let report = tokio::time::timeout(
@@ -1597,12 +1597,12 @@ mod tests {
         assert_eq!(head.expect("the settled head").version, 1);
     }
 
-    /// A pool that cannot open a transaction is the fence being broken, not held: that is the one
+    /// A connection that cannot open a transaction is the fence being broken, not held: that is the one
     /// fence answer a pass counts as a tenant failure.
     #[tokio::test]
     async fn a_broken_fence_is_a_tenant_failure_not_a_skip() {
         let world = world(&["acme"]).await;
-        world.tenants["acme"].db.pool.close().await;
+        world.tenants["acme"].db.connection.close().await;
         let report = sweeper(&world, 64)
             .run_pass(&|| false)
             .await
@@ -1693,7 +1693,10 @@ mod tests {
             lease_expires_at,
         };
         assert_eq!(
-            expect_ok(intent::admit(&db.pool, &intent).await, "the admission"),
+            expect_ok(
+                intent::admit(&db.connection, &intent).await,
+                "the admission"
+            ),
             intent::Admission::Fresh
         );
     }
@@ -1718,7 +1721,14 @@ mod tests {
             })
             .collect();
         let advanced = expect_ok(
-            intent::retry(&db.pool, &observed, &attempt.0, lease_expires_at, &targets).await,
+            intent::retry(
+                &db.connection,
+                &observed,
+                &attempt.0,
+                lease_expires_at,
+                &targets,
+            )
+            .await,
             "the attempt is recorded",
         );
         assert!(advanced.is_some(), "a staging row advances under I1′");
@@ -1761,7 +1771,7 @@ mod tests {
 
     async fn read_row(db: &TenantDb, principal_id: &str, request_id: &str) -> WriteIntent {
         expect_ok(
-            read_intent_in(&db.pool, COLLECTION, principal_id, request_id).await,
+            read_intent_in(&db.connection, COLLECTION, principal_id, request_id).await,
             "the write intent",
         )
         .expect("the write intent exists")
@@ -1853,7 +1863,7 @@ mod tests {
         );
         assert!(
             expect_ok(
-                read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+                read_claim(&tenant.db.connection, COLLECTION, "alpha").await,
                 "the claim"
             )
             .is_none(),
@@ -1862,7 +1872,7 @@ mod tests {
         assert_eq!(
             expect_ok(
                 receipt(
-                    &tenant.db.pool,
+                    &tenant.db.connection,
                     &tenant.store,
                     COLLECTION,
                     PRINCIPAL,
@@ -1908,7 +1918,7 @@ mod tests {
         stage(&tenant.store, &attempt, PRINCIPAL, "req-inline", "alpha").await;
         let observed = read_row(&tenant.db, PRINCIPAL, "req-inline").await;
 
-        let released = release(&tenant.db.pool, &tenant.store, &observed).await;
+        let released = release(&tenant.db.connection, &tenant.store, &observed).await;
         assert!(
             matches!(released, SpokeResult::Ok(Release::Released)),
             "the release answered: {released:?}"
@@ -1976,7 +1986,7 @@ mod tests {
         stage(&tenant.store, &attempt, PRINCIPAL, "req-worker", "alpha").await;
         let observed = read_row(&tenant.db, PRINCIPAL, "req-worker").await;
 
-        let refused = release(&tenant.db.pool, &tenant.store, &observed).await;
+        let refused = release(&tenant.db.connection, &tenant.store, &observed).await;
         let reject = match refused {
             SpokeResult::Reject(reject) => reject,
             other => panic!("the host executor owned I3, so the release refuses: {other:?}"),
@@ -2127,7 +2137,7 @@ mod tests {
         );
         assert!(
             expect_ok(
-                read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+                read_claim(&tenant.db.connection, COLLECTION, "alpha").await,
                 "the busy row's claim"
             )
             .is_some(),
@@ -2317,7 +2327,7 @@ mod tests {
         assert!(matches!(
             expect_ok(
                 receipt(
-                    &tenant.db.pool,
+                    &tenant.db.connection,
                     &tenant.store,
                     COLLECTION,
                     PRINCIPAL,
@@ -2485,7 +2495,14 @@ mod tests {
         }];
         assert_eq!(
             expect_ok(
-                intent::retry(&tenant.db.pool, &observed, &second.0, FUTURE, &targets).await,
+                intent::retry(
+                    &tenant.db.connection,
+                    &observed,
+                    &second.0,
+                    FUTURE,
+                    &targets
+                )
+                .await,
                 "the retry"
             ),
             Some(2)
@@ -2493,7 +2510,7 @@ mod tests {
 
         assert_eq!(
             expect_ok(
-                release(&tenant.db.pool, &tenant.store, &observed).await,
+                release(&tenant.db.connection, &tenant.store, &observed).await,
                 "the stale release"
             ),
             Release::NotReleased,
@@ -2514,7 +2531,7 @@ mod tests {
         );
         assert!(
             expect_ok(
-                read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+                read_claim(&tenant.db.connection, COLLECTION, "alpha").await,
                 "the claim"
             )
             .is_some(),
@@ -2556,7 +2573,7 @@ mod tests {
         for entry_id in entries {
             assert_eq!(
                 expect_ok(
-                    read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
+                    read_claim(&tenant.db.connection, COLLECTION, entry_id).await,
                     "the claim"
                 )
                 .expect("the claim")
@@ -2581,7 +2598,7 @@ mod tests {
         );
         for entry_id in entries {
             let claim = expect_ok(
-                read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
+                read_claim(&tenant.db.connection, COLLECTION, entry_id).await,
                 "the claim survives the settlement",
             )
             .expect("the claim survives the settlement");
@@ -2603,7 +2620,7 @@ mod tests {
         assert!(matches!(
             expect_ok(
                 receipt(
-                    &tenant.db.pool,
+                    &tenant.db.connection,
                     &tenant.store,
                     COLLECTION,
                     PRINCIPAL,
@@ -2760,7 +2777,7 @@ mod tests {
         assert_eq!(settled_row.receipt, Some(ReceiptState::Committed));
         for entry_id in entries {
             let claim = expect_ok(
-                read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
+                read_claim(&tenant.db.connection, COLLECTION, entry_id).await,
                 "the claim",
             )
             .expect("the claim");
@@ -2770,7 +2787,7 @@ mod tests {
         assert!(
             matches!(
                 expect_ok(
-                    receipt(&tenant.db.pool, &tenant.store, COLLECTION, PRINCIPAL, "req-late").await,
+                    receipt(&tenant.db.connection, &tenant.store, COLLECTION, PRINCIPAL, "req-late").await,
                     "the receipt"
                 ),
                 Receipt::Committed(ref outcomes)
@@ -2850,7 +2867,7 @@ mod tests {
             "R2 collected the staging set"
         );
         let claim = expect_ok(
-            read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+            read_claim(&tenant.db.connection, COLLECTION, "alpha").await,
             "the claim",
         )
         .expect("the claim");
@@ -2861,7 +2878,7 @@ mod tests {
         assert_eq!(settled.receipt, Some(ReceiptState::Committed));
         let answer = expect_ok(
             receipt(
-                &tenant.db.pool,
+                &tenant.db.connection,
                 &tenant.store,
                 COLLECTION,
                 PRINCIPAL,
@@ -3022,7 +3039,7 @@ mod tests {
         // The tenant continues once the exclusion is free.
         drop(held);
         let released = release(
-            &tenant.db.pool,
+            &tenant.db.connection,
             &tenant.store,
             &read_row(&tenant.db, PRINCIPAL, "req-held-release").await,
         )
@@ -3044,8 +3061,14 @@ mod tests {
         let held = store.acquire_writer_exclusion().await;
 
         let began = std::time::Instant::now();
-        let settled =
-            settle_tenant(&tenant.db.pool, &store, FenceWait::Skip, &services, None).await;
+        let settled = settle_tenant(
+            &tenant.db.connection,
+            &store,
+            FenceWait::Skip,
+            &services,
+            None,
+        )
+        .await;
         let elapsed = began.elapsed();
         assert!(
             matches!(settled, Ok(Settlement::Busy)),
@@ -3061,7 +3084,7 @@ mod tests {
         );
         // The fence was never taken either: it is free while the exclusion is held.
         let fence = expect_ok(
-            crate::entry::gate::publish_fence(&tenant.db.pool).await,
+            crate::entry::acquire(&tenant.db.connection).await,
             "the fence after a busy pass",
         );
         drop(fence);
@@ -3096,8 +3119,8 @@ mod tests {
             .with_mutating_work_registry(Arc::new(DrainCounter {
                 live: Arc::clone(&live),
             }));
-        let pool = tenant.db.pool.clone();
-        let releasing = tokio::spawn(async move { release(&pool, &store, &observed).await });
+        let connection = tenant.db.connection.clone();
+        let releasing = tokio::spawn(async move { release(&connection, &store, &observed).await });
         assert!(
             gate.wait_started(std::time::Duration::from_secs(5)),
             "the release submitted its Git job"
@@ -3146,7 +3169,7 @@ mod tests {
         let world = world(&["acme"]).await;
         let tenant = &world.tenants["acme"];
         expect_ok(
-            crate::entry::activation::activate(&tenant.db.pool).await,
+            crate::entry::activation::activate(&tenant.db.connection).await,
             "activation",
         );
         admit(&tenant.db, PRINCIPAL, "req-shared", &["alpha"], EXPIRED).await;
@@ -3166,13 +3189,13 @@ mod tests {
         let store = (*tenant.store).clone().with_host_services(services.clone());
         let held = store.acquire_writer_exclusion().await;
 
-        let pool = tenant.db.pool.clone();
+        let connection = tenant.db.connection.clone();
         let release_store = store.clone();
         let releasing = tokio::spawn({
             let observed = observed.clone();
-            async move { release(&pool, &release_store, &observed).await }
+            async move { release(&connection, &release_store, &observed).await }
         });
-        let write_pool = tenant.db.pool.clone();
+        let write_pool = tenant.db.connection.clone();
         let write_store = store.clone();
         let write_services = services.clone();
         let mut writing = tokio::spawn(async move {
@@ -3260,7 +3283,13 @@ mod tests {
 
         let (services, ran_on) = crate::entry::host_fixture::threaded();
         let store = (*tenant.store).clone().with_host_services(services);
-        let preparation = match ReleaseCleanup::prepare(&tenant.db.pool, &observed).await {
+        let mut lease = tenant
+            .db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let preparation = match ReleaseCleanup::prepare(&mut lease, &observed).await {
             SpokeResult::Ok(preparation) => preparation,
             SpokeResult::Reject(reject) => panic!("the preparation: {reject:?}"),
         };
@@ -3276,11 +3305,11 @@ mod tests {
         );
 
         let settling = store.clone();
-        let pool = tenant.db.pool.clone();
-        let release =
-            tokio::task::spawn_blocking(move || ReleaseCleanup::git(&settling, &pool, preparation))
-                .await
-                .expect("the Git segment");
+        let release = tokio::task::spawn_blocking(move || {
+            ReleaseCleanup::git(&settling, &mut lease, preparation)
+        })
+        .await
+        .expect("the Git segment");
         assert!(
             matches!(release, SpokeResult::Ok(Some(Release::Settled))),
             "the worker's own decision settles the proven publication: {release:?}"
@@ -3313,7 +3342,13 @@ mod tests {
         )
         .await;
         let observed = read_row(&tenant.db, PRINCIPAL, "req-finish").await;
-        let preparation = match ReleaseCleanup::prepare(&tenant.db.pool, &observed).await {
+        let mut lease = tenant
+            .db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let preparation = match ReleaseCleanup::prepare(&mut lease, &observed).await {
             SpokeResult::Ok(preparation) => preparation,
             SpokeResult::Reject(reject) => panic!("the preparation: {reject:?}"),
         };
@@ -3343,11 +3378,12 @@ mod tests {
             .publish(&other, &other_candidate)
             .await
             .expect("the late publication");
-        let released = ReleaseCleanup::finish(&tenant.db.pool, &observed).await;
+        let released = ReleaseCleanup::finish(&mut lease, &observed).await;
         assert!(
             matches!(released, SpokeResult::Ok(Release::Released)),
             "the final segment releases without re-judging: {released:?}"
         );
+        drop(lease);
         let row = read_row(&tenant.db, PRINCIPAL, "req-finish").await;
         assert_eq!(row.state, IntentState::Released);
         assert_eq!(row.receipt, None, "I3 writes no receipt");
@@ -3369,7 +3405,7 @@ mod tests {
             .expect("publish");
         expect_ok(
             publish_claim(
-                &tenant.db.pool,
+                &tenant.db.connection,
                 PRINCIPAL,
                 "req-seed",
                 &ClaimTarget {
@@ -3394,7 +3430,7 @@ mod tests {
         assert_eq!(report.failures, 0, "a published target needs no proof here");
         assert_eq!(report.released, vec!["req-update".to_string()]);
         let claim = expect_ok(
-            read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+            read_claim(&tenant.db.connection, COLLECTION, "alpha").await,
             "the claim",
         )
         .expect("the claim");
@@ -3449,7 +3485,7 @@ mod tests {
             IntentState::Staging
         );
         let claim = expect_ok(
-            read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+            read_claim(&tenant.db.connection, COLLECTION, "alpha").await,
             "the claim",
         )
         .expect("the claim");
@@ -3519,7 +3555,7 @@ mod tests {
         assert_eq!(before.receipt, None, "no receipt was written");
         for entry_id in entries {
             let claim = expect_ok(
-                read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
+                read_claim(&tenant.db.connection, COLLECTION, entry_id).await,
                 "the claim",
             );
             assert_eq!(
@@ -3547,7 +3583,7 @@ mod tests {
         // The claim is repaired, the head stands, and the row is *not* `released`.
         for entry_id in entries {
             let claim = expect_ok(
-                read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
+                read_claim(&tenant.db.connection, COLLECTION, entry_id).await,
                 "the claim",
             );
             assert_eq!(
@@ -3586,7 +3622,7 @@ mod tests {
         // A read now answers from the receipt this pass wrote; nothing is left for a second pass.
         let answered = expect_ok(
             receipt(
-                &tenant.db.pool,
+                &tenant.db.connection,
                 &tenant.store,
                 COLLECTION,
                 PRINCIPAL,
@@ -3714,7 +3750,7 @@ mod tests {
         assert!(
             matches!(
                 expect_ok(
-                    receipt(&tenant.db.pool, &tenant.store, COLLECTION, PRINCIPAL, "req-v1").await,
+                    receipt(&tenant.db.connection, &tenant.store, COLLECTION, PRINCIPAL, "req-v1").await,
                     "the receipt"
                 ),
                 Receipt::Committed(ref outcomes)
@@ -3725,7 +3761,7 @@ mod tests {
             "the receipt names the version this request published, not the successor's"
         );
         let claim = expect_ok(
-            read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+            read_claim(&tenant.db.connection, COLLECTION, "alpha").await,
             "the claim",
         )
         .expect("the claim");
@@ -3814,7 +3850,7 @@ mod tests {
         assert!(
             matches!(
                 expect_ok(
-                    receipt(&tenant.db.pool, &tenant.store, COLLECTION, PRINCIPAL, "req-head").await,
+                    receipt(&tenant.db.connection, &tenant.store, COLLECTION, PRINCIPAL, "req-head").await,
                     "the receipt"
                 ),
                 Receipt::Committed(ref outcomes)
@@ -3825,7 +3861,7 @@ mod tests {
             "the receipt names the version at the head"
         );
         let claim = expect_ok(
-            read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+            read_claim(&tenant.db.connection, COLLECTION, "alpha").await,
             "the claim",
         )
         .expect("the claim");
@@ -4033,7 +4069,7 @@ mod tests {
         // Capture the read's result before releasing the pass: an assertion fired while the
         // blocked thread still waits would hang the suite instead of failing.
         let answered = receipt(
-            &tenant.db.pool,
+            &tenant.db.connection,
             &tenant.store,
             COLLECTION,
             PRINCIPAL,

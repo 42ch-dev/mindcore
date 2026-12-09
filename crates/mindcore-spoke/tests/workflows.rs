@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Number, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Connection, SqliteConnection, SqlitePool};
+use sqlx::{Connection, SqliteConnection};
 use tempfile::TempDir;
 
 use mindcore_base::ids::SpaceId;
@@ -24,7 +24,8 @@ use mindcore_spi::{
 };
 use mindcore_spoke::{MemoryAdapter, MemoryStage, MemoryWorkflowBinding};
 use mindcore_sqlite::{
-    MindStore, ScopedKnowledgeStore, SqliteMemoryRepository, SERVED_KNOWLEDGE_LIST_LIMIT,
+    ConnectionHandle, MindStore, ScopedKnowledgeStore, SqliteMemoryRepository,
+    SERVED_KNOWLEDGE_LIST_LIMIT,
 };
 use spoke_operations::{SpokeRejectCode, SpokeResult};
 use spoke_schemas::{MemoryCaptureRequest, MemoryRecallRequest, Principal};
@@ -68,17 +69,17 @@ enum SideEffect {
 }
 
 /// Revoke the fixture principal's recall grant.
-async fn revoke_recall_grant(pool: &SqlitePool) {
+async fn revoke_recall_grant(connection: &ConnectionHandle) {
     sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE principal_id = ?")
         .bind(NOW)
         .bind(PRINCIPAL)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("revoke the grant");
 }
 
 /// Withhold the subject's content: a pending journal intent on it.
-async fn withhold_subject(pool: &SqlitePool) {
+async fn withhold_subject(connection: &ConnectionHandle) {
     sqlx::query(
         "INSERT INTO memory_journal \
          (seq, receipt_id, space_id, subject_id, requester_principal_id, op, \
@@ -91,7 +92,7 @@ async fn withhold_subject(pool: &SqlitePool) {
     .bind(PRINCIPAL)
     .bind(NOW)
     .bind(NOW)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("stage a pending intent");
 }
@@ -99,7 +100,7 @@ async fn withhold_subject(pool: &SqlitePool) {
 struct BoundaryEmbedder {
     identity: EmbeddingIdentity,
     side_effect: SideEffect,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     /// Every text this embedder was asked for, in call order.
     embedded: Arc<Mutex<Vec<String>>>,
     /// How many provider calls ran, so a side effect can wait for the record
@@ -127,28 +128,46 @@ impl Embedder for BoundaryEmbedder {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         match self.side_effect {
             SideEffect::None => {}
-            SideEffect::RevokeGrant => revoke_recall_grant(&self.pool).await,
+            SideEffect::RevokeGrant => revoke_recall_grant(&self.connection).await,
             SideEffect::RevokeGrantOnRecordBatch if call == 1 => {
-                revoke_recall_grant(&self.pool).await
+                revoke_recall_grant(&self.connection).await
             }
             SideEffect::RevokeGrantOnRecordBatch => {}
             SideEffect::RevokeKnowledgeGrant => {
                 sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE grant_id = ?")
                     .bind(NOW)
                     .bind("grt_knowledge")
-                    .execute(&self.pool)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("revoke the knowledge grant");
             }
             SideEffect::BumpRevision => {
                 sqlx::query("UPDATE memory_records SET revision = revision + 1")
-                    .execute(&self.pool)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("bump the record revision");
             }
             SideEffect::MovePageAndPoisonVector => {
                 sqlx::query("UPDATE memory_records SET revision = revision + 1")
-                    .execute(&self.pool)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("bump the record revision");
                 sqlx::query(
@@ -156,11 +175,17 @@ impl Embedder for BoundaryEmbedder {
                      SET record_revision = record_revision + 1, vector = X'0000C07F00000000' \
                      WHERE record_id = 'rec_c'",
                 )
-                .execute(&self.pool)
+                .execute(
+                    &mut *self
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("poison the moved record's row");
             }
-            SideEffect::PendingIntent => withhold_subject(&self.pool).await,
+            SideEffect::PendingIntent => withhold_subject(&self.connection).await,
         }
         Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
     }
@@ -169,18 +194,18 @@ impl Embedder for BoundaryEmbedder {
 struct Harness {
     _dir: TempDir,
     root: PathBuf,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
 }
 
 impl Harness {
     async fn open() -> Self {
         let dir = TempDir::new().expect("temporary directory");
         let root = dir.path().to_path_buf();
-        let pool = MindStore::open(&dir.path().join("workflows.db"))
+        let connection = MindStore::open(&dir.path().join("workflows.db"))
             .await
             .expect("open store")
-            .pool();
-        let mut tx = pool.begin().await.expect("begin");
+            .connection();
+        let mut tx = connection.begin().await.expect("begin");
         let space = MemorySpaceRow {
             space_id: SpaceId::new(SPACE),
             display_name: Some("space".to_string()),
@@ -205,7 +230,7 @@ impl Harness {
         .bind(SPACE)
         .bind(SUBJECT)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("seed subject");
         sqlx::query(
@@ -228,7 +253,7 @@ impl Harness {
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("seed the carrier entry");
         sqlx::query(
@@ -237,13 +262,13 @@ impl Harness {
         .bind(SPACE)
         .bind("wren")
         .bind("ke_wren")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("seed the mind registry row");
         Self {
             _dir: dir,
             root,
-            pool,
+            connection,
         }
     }
 
@@ -258,7 +283,13 @@ impl Harness {
         .bind(PRINCIPAL)
         .bind(serde_json::to_string(capabilities).expect("capabilities"))
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed grant");
     }
@@ -274,7 +305,7 @@ impl Harness {
         .bind(SPACE)
         .bind(principal)
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(&mut *self.connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("seed knowledge grant");
     }
@@ -291,7 +322,7 @@ impl Harness {
         .bind(SPACE)
         .bind(principal)
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(&mut *self.connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("seed carrier grant");
     }
@@ -323,7 +354,7 @@ impl Harness {
         )
         .bind(created_at)
         .bind(created_at)
-        .execute(&self.pool)
+        .execute(&mut *self.connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("seed record");
     }
@@ -370,7 +401,13 @@ impl Harness {
         .bind(payload.to_string())
         .bind(NOW)
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed knowledge entry");
     }
@@ -383,7 +420,13 @@ impl Harness {
              WHERE collection = 'wren' AND entry_id = 'ke_wren'",
         )
         .bind(payload.to_string())
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("rewrite the carrier payload");
     }
@@ -431,7 +474,13 @@ impl Harness {
         )
         .bind(record_id)
         .bind(record.to_string())
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed the judgment record");
     }
@@ -445,14 +494,14 @@ impl Harness {
                 dim: 2,
             },
             side_effect,
-            pool: self.pool.clone(),
+            connection: self.connection.clone(),
             embedded: Arc::new(Mutex::new(Vec::new())),
             calls: AtomicUsize::new(0),
         }
     }
 
     fn binding(&self, side_effect: SideEffect) -> (SpiMindWorkflows, BoundaryEmbedder) {
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), true);
+        let binding = MemoryWorkflowBinding::new(self.connection.clone(), true);
         (SpiMindWorkflows::new(binding), self.embedder(side_effect))
     }
 
@@ -461,24 +510,32 @@ impl Harness {
     fn absorb_binding(&self) -> SpiMindWorkflows {
         let root = self.root.clone();
         SpiMindWorkflows::new(
-            MemoryWorkflowBinding::new(self.pool.clone(), true).with_publisher(move |targets| {
-                for target in targets {
-                    let path = root.join(target["path"].as_str().expect("target path"));
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent).map_err(publish_error)?;
+            MemoryWorkflowBinding::new(self.connection.clone(), true).with_publisher(
+                move |targets| {
+                    for target in targets {
+                        let path = root.join(target["path"].as_str().expect("target path"));
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent).map_err(publish_error)?;
+                        }
+                        std::fs::write(&path, target["content"].as_str().expect("content"))
+                            .map_err(publish_error)?;
                     }
-                    std::fs::write(&path, target["content"].as_str().expect("content"))
-                        .map_err(publish_error)?;
-                }
-                Ok(())
-            }),
+                    Ok(())
+                },
+            ),
         )
     }
 
     async fn count_from(&self, from: &str) -> i64 {
         let sql = format!("SELECT COUNT(*) FROM {from}");
         sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
-            .fetch_one(&self.pool)
+            .fetch_one(
+                &mut *self
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("count")
     }
@@ -486,7 +543,13 @@ impl Harness {
     async fn candidate_status(&self, candidate_id: &str) -> String {
         sqlx::query_scalar("SELECT status FROM memory_candidates WHERE candidate_id = ?")
             .bind(candidate_id)
-            .fetch_one(&self.pool)
+            .fetch_one(
+                &mut *self
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("candidate status")
     }
@@ -498,7 +561,13 @@ impl Harness {
             "SELECT result_json FROM memory_journal \
              WHERE op = 'mindcore.absorb.decision' AND state = 'applied'",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("absorb decision marker");
         raw.map(|raw| serde_json::from_str(&raw).expect("absorb decision result"))
@@ -508,7 +577,13 @@ impl Harness {
         let raw: Option<String> =
             sqlx::query_scalar("SELECT content_json FROM memory_candidates WHERE candidate_id = ?")
                 .bind(candidate_id)
-                .fetch_one(&self.pool)
+                .fetch_one(
+                    &mut *self
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("candidate content");
         raw.map(|raw| {
@@ -523,7 +598,13 @@ impl Harness {
         let row: Option<(i64, String)> =
             sqlx::query_as("SELECT revision, content_json FROM memory_records WHERE record_id = ?")
                 .bind(record_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(
+                    &mut *self
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("stored record");
         row.map(|(revision, content)| {
@@ -540,7 +621,13 @@ impl Harness {
             "SELECT record_id, identity_hash, record_revision, dim, vector \
              FROM memory_embedding_vectors ORDER BY record_id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("vector rows")
     }
@@ -563,7 +650,7 @@ fn retry_class(reject: &spoke_operations::SpokeReject) -> Option<&str> {
 async fn resolve_externally(harness: &Harness, candidate_id: &str) {
     let adapter = MemoryAdapter::new(true);
     let mut transaction = harness
-        .pool
+        .connection
         .begin()
         .await
         .expect("external settlement transaction");
@@ -600,7 +687,13 @@ async fn resolve_externally(harness: &Harness, candidate_id: &str) {
 async fn rewrite_decision(harness: &Harness, decision: Value) {
     sqlx::query("UPDATE memory_journal SET result_json = ? WHERE op = 'mindcore.absorb.decision'")
         .bind(decision.to_string())
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("rewrite the absorb decision");
 }
@@ -638,15 +731,15 @@ enum ReasonerEffect {
 struct FixedReasoner {
     verdict: Value,
     effect: ReasonerEffect,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
 }
 
 impl FixedReasoner {
-    fn new(verdict: Value, pool: &SqlitePool) -> Self {
+    fn new(verdict: Value, connection: &ConnectionHandle) -> Self {
         Self {
             verdict,
             effect: ReasonerEffect::None,
-            pool: pool.clone(),
+            connection: connection.clone(),
         }
     }
 
@@ -677,7 +770,13 @@ impl Reasoner for FixedReasoner {
             ReasonerEffect::None => {}
             ReasonerEffect::BumpRecordRevision(None) => {
                 sqlx::query("UPDATE memory_records SET revision = revision + 1")
-                    .execute(&self.pool)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("bump the record revision");
             }
@@ -686,7 +785,13 @@ impl Reasoner for FixedReasoner {
                     "UPDATE memory_records SET revision = revision + 1 WHERE record_id = ?",
                 )
                 .bind(record_id)
-                .execute(&self.pool)
+                .execute(
+                    &mut *self
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("bump the cited record revision");
             }
@@ -694,7 +799,13 @@ impl Reasoner for FixedReasoner {
                 sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE principal_id = ?")
                     .bind(NOW)
                     .bind(PRINCIPAL)
-                    .execute(&self.pool)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("revoke the grant");
             }
@@ -787,7 +898,8 @@ async fn one_recall_page_is_packed_whole_with_its_provenance() {
             "2026-11-20T09:00:01.000Z",
         )
         .await;
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
 
     let pack = workflows
         .recall_context(&principal(), &request(None, 2), budget(), &bare_caps())
@@ -978,7 +1090,7 @@ async fn knowledge_slot_omits_a_superseded_entry() {
     harness
         .private_entry("wren", "ke_mira_diary", "ke_mira", "mira's private notes")
         .await;
-    let wren = ScopedKnowledgeStore::new(harness.pool.clone(), KnowledgeScope::new("wren"));
+    let wren = ScopedKnowledgeStore::new(harness.connection.clone(), KnowledgeScope::new("wren"));
     match wren.supersede_entry("ke_market", 1, "ke_gate").await {
         SpokeResult::Ok(revision) => assert_eq!(revision, 2),
         SpokeResult::Reject(reject) => panic!("marking the slot entry failed: {reject:?}"),
@@ -1041,7 +1153,7 @@ async fn cognition_read_hides_an_owner_private_carrier_from_a_viewpoint_free_pee
     });
     harness.set_carrier_payload(private_payload).await;
     harness.judgment("rec_judgment").await;
-    let mut tx = harness.pool.begin().await.expect("begin hidden read");
+    let mut tx = harness.connection.begin().await.expect("begin hidden read");
     let hidden = MemoryAdapter::read_cognition(&mut tx, &principal(), SPACE)
         .await
         .expect("the hidden carrier read");
@@ -1070,7 +1182,11 @@ async fn cognition_read_hides_an_owner_private_carrier_from_a_viewpoint_free_pee
         "extensions": {},
     });
     harness.set_carrier_payload(visible_payload).await;
-    let mut tx = harness.pool.begin().await.expect("begin visible read");
+    let mut tx = harness
+        .connection
+        .begin()
+        .await
+        .expect("begin visible read");
     let visible = MemoryAdapter::read_cognition(&mut tx, &principal(), SPACE)
         .await
         .expect("the space-visible carrier read");
@@ -1128,7 +1244,7 @@ async fn tombstoning_a_record_prunes_its_vector_rows() {
     );
 
     let adapter = MemoryAdapter::new(false);
-    let mut tx = harness.pool.begin().await.expect("begin delete");
+    let mut tx = harness.connection.begin().await.expect("begin delete");
     let staged = adapter
         .delete_record(
             &mut tx,
@@ -1418,7 +1534,7 @@ async fn promote_settles_one_record_and_consumes_the_candidate() {
     let workflows = harness.absorb_binding();
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -1483,7 +1599,7 @@ async fn update_replaces_the_target_in_place_and_consumes_the_candidate() {
             "record_id": "rec_gate",
             "evidence_ids": ["rec_gate"]
         }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -1550,7 +1666,7 @@ async fn dismiss_drops_the_candidate_without_a_record() {
             "rationale": "the records already say this",
             "evidence_ids": ["rec_gate"]
         }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -1608,7 +1724,7 @@ async fn replay_returns_the_recorded_outcome_without_a_second_write() {
     let workflows = harness.absorb_binding();
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -1658,7 +1774,7 @@ async fn stale_target_revision_rejects_without_a_second_write() {
             "record_id": "rec_gate",
             "evidence_ids": ["rec_gate"]
         }),
-        &harness.pool,
+        &harness.connection,
     )
     .bumping();
     let policy = AutoPolicy;
@@ -1712,7 +1828,7 @@ async fn default_policy_leaves_the_candidate_pending() {
     let workflows = harness.absorb_binding();
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     );
     let caps = MindCapabilities {
         services: bare_services(),
@@ -1829,7 +1945,7 @@ async fn fabricated_evidence_leaves_the_captured_candidate_unchanged() {
     let workflows = harness.absorb_binding();
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_ghost"] }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -1861,7 +1977,13 @@ async fn fabricated_evidence_leaves_the_captured_candidate_unchanged() {
     );
     let candidate_id: String =
         sqlx::query_scalar("SELECT candidate_id FROM memory_candidates WHERE status = 'pending'")
-            .fetch_one(&harness.pool)
+            .fetch_one(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the captured candidate");
     assert_eq!(
@@ -1880,7 +2002,7 @@ async fn replay_of_an_update_reports_the_record_it_settled() {
             "record_id": "rec_gate",
             "evidence_ids": ["rec_gate"]
         }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -1927,7 +2049,7 @@ async fn no_reasoner_replay_reports_the_recorded_outcome() {
     let workflows = harness.absorb_binding();
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -2003,7 +2125,7 @@ async fn a_changed_non_target_citation_refuses_the_settlement() {
             "record_id": "rec_wall",
             "evidence_ids": ["rec_gate", "rec_wall"]
         }),
-        &harness.pool,
+        &harness.connection,
     )
     .bumping_only("rec_gate");
     let policy = AutoPolicy;
@@ -2051,7 +2173,7 @@ async fn a_citation_that_loses_its_admission_refuses_the_settlement() {
     let workflows = harness.absorb_binding();
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     )
     .revoking();
     let policy = AutoPolicy;
@@ -2091,7 +2213,8 @@ async fn a_citation_that_loses_its_admission_refuses_the_settlement() {
 #[tokio::test]
 async fn a_binding_without_a_publisher_refuses_before_staging_anything() {
     let harness = granted_harness().await;
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
     let policy = AutoPolicy;
 
     for (verdict, key, text) in [
@@ -2110,7 +2233,7 @@ async fn a_binding_without_a_publisher_refuses_before_staging_anything() {
             "the north gate shuts at dusk",
         ),
     ] {
-        let reasoner = FixedReasoner::new(verdict, &harness.pool);
+        let reasoner = FixedReasoner::new(verdict, &harness.connection);
         let caps = MindCapabilities {
             services: bare_services(),
             router: None,
@@ -2154,7 +2277,7 @@ async fn a_binding_without_a_publisher_refuses_before_staging_anything() {
 async fn a_publisher_that_fails_after_staging_reports_an_uncertain_outcome() {
     let harness = granted_harness().await;
     let workflows = SpiMindWorkflows::new(
-        MemoryWorkflowBinding::new(harness.pool.clone(), true).with_publisher(|_| {
+        MemoryWorkflowBinding::new(harness.connection.clone(), true).with_publisher(|_| {
             Err(SpiError::InvalidInput(
                 "the medium is read-only".to_string(),
             ))
@@ -2162,7 +2285,7 @@ async fn a_publisher_that_fails_after_staging_reports_an_uncertain_outcome() {
     );
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -2190,7 +2313,13 @@ async fn a_publisher_that_fails_after_staging_reports_an_uncertain_outcome() {
     assert_eq!(retry_class(&reject), Some("uncertain"));
     let receipt: String =
         sqlx::query_scalar("SELECT receipt_id FROM memory_journal WHERE state = 'pending'")
-            .fetch_one(&harness.pool)
+            .fetch_one(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the pending intent");
     assert!(reject.message.contains(&receipt), "{}", reject.message);
@@ -2205,16 +2334,16 @@ async fn a_publisher_that_fails_after_staging_reports_an_uncertain_outcome() {
 #[tokio::test]
 async fn a_settlement_that_cannot_begin_after_staging_reports_an_uncertain_outcome() {
     let harness = granted_harness().await;
-    let pool = harness.pool.clone();
+    let connection = harness.connection.clone();
     let workflows = SpiMindWorkflows::new(
-        MemoryWorkflowBinding::new(pool.clone(), true).with_publisher(move |_| {
-            let _closing = pool.close();
+        MemoryWorkflowBinding::new(connection.clone(), true).with_publisher(move |_| {
+            let _closing = connection.close();
             Ok(())
         }),
     );
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -2265,7 +2394,7 @@ async fn a_replay_never_settles_what_a_policy_left_pending() {
     let request = capture("cap_held", "the north gate is closed at dusk");
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     );
 
     let held = workflows
@@ -2285,7 +2414,7 @@ async fn a_replay_never_settles_what_a_policy_left_pending() {
 
     let bumping = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": [] }),
-        &harness.pool,
+        &harness.connection,
     )
     .bumping();
     let policy = AutoPolicy;
@@ -2333,7 +2462,7 @@ async fn a_held_then_externally_resolved_capture_replays_as_pending() {
     let request = capture("cap_held_resolved", "the north gate is closed at dusk");
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     );
 
     let held = workflows
@@ -2365,7 +2494,7 @@ async fn a_held_then_externally_resolved_capture_replays_as_pending() {
     let reopened = harness.absorb_binding();
     let bumping = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": [] }),
-        &harness.pool,
+        &harness.connection,
     )
     .bumping();
     let policy = AutoPolicy;
@@ -2445,7 +2574,13 @@ async fn a_marker_under_another_subject_fails_the_replay_closed() {
         "UPDATE memory_journal SET subject_id = 'subj_other' \
          WHERE op = 'mindcore.absorb.decision'",
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("rewrite the marker subject");
 
@@ -2533,7 +2668,13 @@ async fn a_marker_under_another_space_fails_the_replay_closed() {
         "UPDATE memory_journal SET space_id = 'spc_elsewhere' \
          WHERE op = 'mindcore.absorb.decision'",
     )
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("rewrite the marker space");
 
@@ -2581,7 +2722,11 @@ async fn a_direct_capture_replay_projects_the_external_resolution() {
     let harness = granted_harness().await;
     let request = capture("cap_external_only", "the north gate is closed at dusk");
     let adapter = MemoryAdapter::new(true);
-    let mut transaction = harness.pool.begin().await.expect("capture transaction");
+    let mut transaction = harness
+        .connection
+        .begin()
+        .await
+        .expect("capture transaction");
     let staged = adapter
         .capture(
             &mut transaction,
@@ -2604,7 +2749,7 @@ async fn a_direct_capture_replay_projects_the_external_resolution() {
     let workflows = harness.absorb_binding();
     let bumping = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": [] }),
-        &harness.pool,
+        &harness.connection,
     )
     .bumping();
     let policy = AutoPolicy;
@@ -2654,7 +2799,7 @@ async fn a_policy_rejection_revalidates_the_cited_evidence_it_consumes() {
             "action": "promote",
             "evidence_ids": ["rec_gate", "rec_wall"]
         }),
-        &harness.pool,
+        &harness.connection,
     )
     .bumping_only("rec_wall");
     let policy = RejectPolicy;
@@ -2717,16 +2862,16 @@ enum DeliberateEffect {
 struct DeliberateReasoner {
     verdict: Value,
     effect: DeliberateEffect,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     calls: Arc<AtomicUsize>,
 }
 
 impl DeliberateReasoner {
-    fn new(verdict: Value, effect: DeliberateEffect, pool: &SqlitePool) -> Self {
+    fn new(verdict: Value, effect: DeliberateEffect, connection: &ConnectionHandle) -> Self {
         Self {
             verdict,
             effect,
-            pool: pool.clone(),
+            connection: connection.clone(),
             calls: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -2748,14 +2893,26 @@ impl Reasoner for DeliberateReasoner {
             DeliberateEffect::None => {}
             DeliberateEffect::BumpCitedOnce if call == 0 => {
                 sqlx::query("UPDATE memory_records SET revision = revision + 1")
-                    .execute(&self.pool)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("bump the cited record");
             }
             DeliberateEffect::BumpCitedOnce => {}
             DeliberateEffect::BumpCitedAlways => {
                 sqlx::query("UPDATE memory_records SET revision = revision + 1")
-                    .execute(&self.pool)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("bump the cited record");
             }
@@ -2763,7 +2920,13 @@ impl Reasoner for DeliberateReasoner {
                 sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE grant_id = ?")
                     .bind(NOW)
                     .bind("grt_knowledge")
-                    .execute(&self.pool)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("revoke the knowledge grant");
             }
@@ -2771,7 +2934,13 @@ impl Reasoner for DeliberateReasoner {
                 sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE grant_id = ?")
                     .bind(NOW)
                     .bind("grt_carrier")
-                    .execute(&self.pool)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("revoke the carrier grant");
             }
@@ -2779,7 +2948,13 @@ impl Reasoner for DeliberateReasoner {
                 sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE grant_id = ?")
                     .bind(NOW)
                     .bind("grt_recall")
-                    .execute(&self.pool)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("revoke the recall grant");
             }
@@ -2796,7 +2971,13 @@ impl Reasoner for DeliberateReasoner {
                 .bind(PRINCIPAL)
                 .bind(NOW)
                 .bind(NOW)
-                .execute(&self.pool)
+                .execute(
+                    &mut *self
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("stage a pending intent");
             }
@@ -2850,7 +3031,8 @@ async fn deliberate_as(
     timeout: std::time::Duration,
     assessment_context_id: Option<&str>,
 ) -> Result<mindcore_spi::DeliberateOutcome, SpiError> {
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
     let holder_value = cognition_reference(CARRIER);
     let holder: spoke_schemas::data::cognition::CognitionReference =
         serde_json::from_value(holder_value).expect("holder");
@@ -2887,7 +3069,7 @@ async fn stored_carrier(harness: &Harness) -> (i64, Value) {
         "SELECT revision, payload FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
     )
     .bind(CARRIER)
-    .fetch_one(&harness.pool)
+    .fetch_one(&mut *harness.connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("stored carrier");
     (
@@ -2904,7 +3086,13 @@ async fn committed_records(harness: &Harness) -> Vec<Value> {
          WHERE collection = 'wren' AND entry_id = ? ORDER BY append_seq ASC",
     )
     .bind(CARRIER)
-    .fetch_all(&harness.pool)
+    .fetch_all(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("committed records");
     payloads
@@ -2939,8 +3127,11 @@ fn long_timeout() -> std::time::Duration {
 #[tokio::test]
 async fn a_principal_without_grants_cannot_write_the_carrier() {
     let harness = deliberate_harness().await;
-    let reasoner =
-        DeliberateReasoner::new(promote_verdict(), DeliberateEffect::None, &harness.pool);
+    let reasoner = DeliberateReasoner::new(
+        promote_verdict(),
+        DeliberateEffect::None,
+        &harness.connection,
+    );
     let calls = reasoner.calls();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -2971,8 +3162,11 @@ async fn a_principal_without_grants_cannot_write_the_carrier() {
 #[tokio::test]
 async fn deliberate_commits_a_cognition_record_onto_the_carrier() {
     let harness = deliberate_harness().await;
-    let reasoner =
-        DeliberateReasoner::new(promote_verdict(), DeliberateEffect::None, &harness.pool);
+    let reasoner = DeliberateReasoner::new(
+        promote_verdict(),
+        DeliberateEffect::None,
+        &harness.connection,
+    );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
         services: bare_services(),
@@ -3036,7 +3230,7 @@ async fn a_captured_record_carries_the_anchor_a_deliberation_reads() {
 
     let absorb_reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     );
     let absorb_caps = MindCapabilities {
         services: bare_services(),
@@ -3063,7 +3257,13 @@ async fn a_captured_record_carries_the_anchor_a_deliberation_reads() {
     let stored: String =
         sqlx::query_scalar("SELECT provenance_json FROM memory_records WHERE record_id = ?")
             .bind(&record_id)
-            .fetch_one(&harness.pool)
+            .fetch_one(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the promoted record");
     let provenance: Value = serde_json::from_str(&stored).expect("provenance json");
@@ -3078,7 +3278,7 @@ async fn a_captured_record_carries_the_anchor_a_deliberation_reads() {
     verdict["record_ids"] = json!([&record_id]);
     verdict["record"]["basis"]["evidence"] =
         json!([{ "kind": "memory_record", "namespace": "mindcore", "id": &record_id }]);
-    let reasoner = DeliberateReasoner::new(verdict, DeliberateEffect::None, &harness.pool);
+    let reasoner = DeliberateReasoner::new(verdict, DeliberateEffect::None, &harness.connection);
     let policy = AutoPolicy;
     let caps = MindCapabilities {
         services: bare_services(),
@@ -3101,8 +3301,11 @@ async fn a_captured_record_carries_the_anchor_a_deliberation_reads() {
 #[tokio::test]
 async fn an_explicit_assessment_context_id_reaches_the_stored_record() {
     let harness = deliberate_harness().await;
-    let reasoner =
-        DeliberateReasoner::new(promote_verdict(), DeliberateEffect::None, &harness.pool);
+    let reasoner = DeliberateReasoner::new(
+        promote_verdict(),
+        DeliberateEffect::None,
+        &harness.connection,
+    );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
         services: bare_services(),
@@ -3137,8 +3340,11 @@ async fn an_explicit_assessment_context_id_reaches_the_stored_record() {
 #[tokio::test]
 async fn default_policy_holds_the_verdict_without_writing() {
     let harness = deliberate_harness().await;
-    let reasoner =
-        DeliberateReasoner::new(promote_verdict(), DeliberateEffect::None, &harness.pool);
+    let reasoner = DeliberateReasoner::new(
+        promote_verdict(),
+        DeliberateEffect::None,
+        &harness.connection,
+    );
     let caps = MindCapabilities {
         services: bare_services(),
         router: None,
@@ -3168,7 +3374,7 @@ async fn a_cited_record_that_moved_during_reasoning_is_retried() {
     let reasoner = DeliberateReasoner::new(
         promote_verdict(),
         DeliberateEffect::BumpCitedOnce,
-        &harness.pool,
+        &harness.connection,
     );
     let calls = reasoner.calls();
     let policy = AutoPolicy;
@@ -3207,7 +3413,7 @@ async fn an_unsettled_citation_conflict_surfaces_without_writing() {
     let reasoner = DeliberateReasoner::new(
         promote_verdict(),
         DeliberateEffect::BumpCitedAlways,
-        &harness.pool,
+        &harness.connection,
     );
     let calls = reasoner.calls();
     let policy = AutoPolicy;
@@ -3243,7 +3449,7 @@ async fn a_revoked_knowledge_grant_refuses_the_carrier_write() {
     let reasoner = DeliberateReasoner::new(
         promote_verdict(),
         DeliberateEffect::RevokeKnowledgeGrant,
-        &harness.pool,
+        &harness.connection,
     );
     let calls = reasoner.calls();
     let policy = AutoPolicy;
@@ -3277,11 +3483,20 @@ async fn a_revoked_knowledge_grant_refuses_the_carrier_write() {
 async fn a_read_only_caller_refuses_the_carrier_write() {
     let harness = deliberate_harness().await;
     sqlx::query("DELETE FROM memory_grants WHERE grant_id = 'grt_carrier'")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("drop the carrier grant");
-    let reasoner =
-        DeliberateReasoner::new(promote_verdict(), DeliberateEffect::None, &harness.pool);
+    let reasoner = DeliberateReasoner::new(
+        promote_verdict(),
+        DeliberateEffect::None,
+        &harness.connection,
+    );
     let calls = reasoner.calls();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -3320,7 +3535,7 @@ async fn a_revoked_carrier_grant_refuses_the_carrier_write() {
     let reasoner = DeliberateReasoner::new(
         promote_verdict(),
         DeliberateEffect::RevokeCarrierGrant,
-        &harness.pool,
+        &harness.connection,
     );
     let calls = reasoner.calls();
     let policy = AutoPolicy;
@@ -3381,7 +3596,7 @@ async fn a_revoked_subject_grant_refuses_a_write_that_cites_nothing() {
     let reasoner = DeliberateReasoner::new(
         prior_verdict(),
         DeliberateEffect::RevokeRecallGrant,
-        &harness.pool,
+        &harness.connection,
     );
     let calls = reasoner.calls();
     let policy = AutoPolicy;
@@ -3421,7 +3636,7 @@ async fn a_subject_withheld_during_reasoning_refuses_the_carrier_write() {
     let reasoner = DeliberateReasoner::new(
         promote_verdict(),
         DeliberateEffect::StagePendingIntent,
-        &harness.pool,
+        &harness.connection,
     );
     let calls = reasoner.calls();
     let policy = AutoPolicy;
@@ -3466,7 +3681,7 @@ async fn promote_with(
     let workflows = harness.absorb_binding();
     let reasoner = FixedReasoner::new(
         json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
@@ -3574,7 +3789,7 @@ async fn an_updated_settlement_warms_the_new_revision() {
             "record_id": "rec_gate",
             "evidence_ids": ["rec_gate"]
         }),
-        &harness.pool,
+        &harness.connection,
     );
     let policy = AutoPolicy;
     let embedder = harness.embedder(SideEffect::None);
@@ -3843,7 +4058,8 @@ async fn vector_page() -> (Harness, SpiMindWorkflows) {
             "2026-11-20T09:00:01.000Z",
         )
         .await;
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
     (harness, workflows)
 }
 
@@ -3950,7 +4166,13 @@ async fn a_stale_revision_embeds_only_that_record() {
     )
     .bind(json!({ "text": "north gate guards wake" }).to_string())
     .bind("rec_c")
-    .execute(&harness.pool)
+    .execute(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("move rec_c");
 
@@ -3996,15 +4218,16 @@ async fn a_cold_unavailable_query_leaves_a_pre_populated_table_untouched() {
         .await
         .expect("lexical pack");
 
-    let lexical = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true))
-        .recall_context(
-            &principal(),
-            &request(Some("guards sleeping"), 10),
-            budget(),
-            &bare_caps(),
-        )
-        .await
-        .expect("lexical pack");
+    let lexical =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true))
+            .recall_context(
+                &principal(),
+                &request(Some("guards sleeping"), 10),
+                budget(),
+                &bare_caps(),
+            )
+            .await
+            .expect("lexical pack");
     assert_eq!(record_ids(&pack), record_ids(&lexical), "lexical order");
     assert_eq!(
         harness.vector_rows().await,
@@ -4017,10 +4240,17 @@ async fn a_cold_unavailable_query_leaves_a_pre_populated_table_untouched() {
 async fn an_embedder_free_recall_never_probes_the_vector_table() {
     let (harness, _workflows) = vector_page().await;
     sqlx::raw_sql("DROP TABLE memory_embedding_vectors")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("drop the vector table");
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
 
     let pack = workflows
         .recall_context(
@@ -4093,10 +4323,16 @@ async fn a_withheld_read_with_a_warm_page_probes_nothing() {
     let (harness, workflows) = vector_page().await;
     warm_page(&workflows, &AxisEmbedder::new("1")).await;
     sqlx::raw_sql("DROP TABLE memory_embedding_vectors")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("drop the vector table");
-    withhold_subject(&harness.pool).await;
+    withhold_subject(&harness.connection).await;
     let embedder = AxisEmbedder::new("1");
 
     let error = workflows
@@ -4132,7 +4368,13 @@ async fn a_withheld_read_with_a_warm_page_probes_nothing() {
 async fn a_subject_withheld_after_the_query_call_is_refused_before_any_probe() {
     let (harness, workflows) = vector_page().await;
     sqlx::raw_sql("DROP TABLE memory_embedding_vectors")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("drop the vector table");
     let embedder = harness.embedder(SideEffect::PendingIntent);
@@ -4198,7 +4440,13 @@ async fn a_refused_recall_keeps_no_query_vector() {
     );
 
     sqlx::query("UPDATE memory_grants SET revoked_at = NULL WHERE grant_id = 'grt_recall'")
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("restore the grant");
     workflows
@@ -4221,7 +4469,7 @@ async fn a_refused_recall_keeps_no_query_vector() {
 #[tokio::test]
 async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
     let (harness, _) = vector_page().await;
-    let pool = SqlitePoolOptions::new()
+    let connection = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
             SqliteConnectOptions::new()
@@ -4229,8 +4477,8 @@ async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
                 .busy_timeout(Duration::ZERO),
         )
         .await
-        .expect("open zero-wait pool");
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(pool, true));
+        .expect("open zero-wait connection");
+    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(connection, true));
 
     let holder = SqlitePoolOptions::new()
         .max_connections(1)
@@ -4334,7 +4582,7 @@ async fn a_retired_identity_never_serves_another_partition() {
     warm_page(&workflows, &retired_embedder).await;
 
     let other_engine =
-        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
     let other = AxisEmbedder::new("2");
     other_engine
         .recall_context(
@@ -4362,13 +4610,17 @@ async fn a_retired_identity_never_serves_another_partition() {
             panic!("the retired identity hashes: {}", reject.message)
         }
     };
-    let deleted =
-        match mindcore_sqlite::vectors::delete_identity_vectors(&harness.pool, &retired).await {
-            spoke_operations::SpokeResult::Ok(deleted) => deleted,
-            spoke_operations::SpokeResult::Reject(reject) => {
-                panic!("the retired partition deletes: {}", reject.message)
-            }
-        };
+    let deleted = match mindcore_sqlite::vectors::delete_identity_vectors(
+        &harness.connection,
+        &retired,
+    )
+    .await
+    {
+        spoke_operations::SpokeResult::Ok(deleted) => deleted,
+        spoke_operations::SpokeResult::Reject(reject) => {
+            panic!("the retired partition deletes: {}", reject.message)
+        }
+    };
     assert_eq!(
         deleted, 3,
         "one delete clears exactly the retired partition"
@@ -4439,7 +4691,8 @@ async fn a_reloaded_page_ranks_exactly_like_fresh_embeddings() {
             "2026-11-20T09:00:00.000Z",
         )
         .await;
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
     let embedder = AxisEmbedder::new("1");
 
     let fresh = workflows
@@ -4496,7 +4749,7 @@ async fn a_reloaded_page_ranks_exactly_like_fresh_embeddings() {
     }
 
     let reloaded_engine =
-        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
     let reloaded = reloaded_engine
         .recall_context(
             &principal(),
@@ -4524,9 +4777,9 @@ async fn a_reloaded_page_ranks_exactly_like_fresh_embeddings() {
 /// hanging it.
 const CANCELLATION_GUARD: Duration = Duration::from_secs(5);
 
-/// A binding over `pool` routed like `deliberate_as` routes it.
-fn settle_binding(pool: &SqlitePool) -> MemoryWorkflowBinding {
-    MemoryWorkflowBinding::new(pool.clone(), true)
+/// A binding over `connection` routed like `deliberate_as` routes it.
+fn settle_binding(connection: &ConnectionHandle) -> MemoryWorkflowBinding {
+    MemoryWorkflowBinding::new(connection.clone(), true)
 }
 
 fn settle_holder() -> spoke_schemas::data::cognition::CognitionReference {
@@ -4570,15 +4823,15 @@ fn settle_record(record_id: &str) -> Value {
     })
 }
 
-/// The production pool holds one connection, so a settle waiting behind any
+/// The production connection holds one connection, so a settle waiting behind any
 /// other statement waits forever: its deadline must end that wait without
 /// opening a transaction.
 #[tokio::test]
 async fn a_settle_refuses_at_its_deadline_while_the_only_connection_is_held() {
     let harness = deliberate_harness().await;
-    let binding = settle_binding(&harness.pool);
+    let binding = settle_binding(&harness.connection);
     let hold = harness
-        .pool
+        .connection
         .acquire()
         .await
         .expect("hold the only connection");
@@ -4615,7 +4868,7 @@ async fn a_settle_refuses_at_its_deadline_while_the_only_connection_is_held() {
 /// An acquire that finds a free connection can complete with the deadline
 /// already past: the re-check before `BEGIN IMMEDIATE` refuses it.
 ///
-/// The pool pins `test_before_acquire(false)` so the acquire completes on its
+/// The connection pins `test_before_acquire(false)` so the acquire completes on its
 /// first poll instead of refusing at the ping, and `before_acquire` records
 /// that the hand-over happened. That record is the proof this test is about
 /// the re-check and not the acquire's own bound: the acquire ran far enough to
@@ -4625,7 +4878,7 @@ async fn a_settle_with_a_passed_deadline_opens_no_transaction_on_a_free_connecti
     let harness = deliberate_harness().await;
     let handed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let acquired = handed_out.clone();
-    let pool = SqlitePoolOptions::new()
+    let connection = SqlitePoolOptions::new()
         .max_connections(1)
         .test_before_acquire(false)
         .before_acquire(move |_connection, _metadata| {
@@ -4638,8 +4891,8 @@ async fn a_settle_with_a_passed_deadline_opens_no_transaction_on_a_free_connecti
                 .foreign_keys(true),
         )
         .await
-        .expect("open the free-connection pool");
-    let binding = settle_binding(&pool);
+        .expect("open the free-connection connection");
+    let binding = settle_binding(&connection);
     let deadline = std::time::Instant::now() - Duration::from_millis(1);
 
     let outcome = tokio::time::timeout(
@@ -4678,7 +4931,7 @@ async fn a_settle_with_a_passed_deadline_opens_no_transaction_on_a_free_connecti
 #[tokio::test]
 async fn a_settle_commits_on_a_free_connection_within_its_deadline() {
     let harness = deliberate_harness().await;
-    let binding = settle_binding(&harness.pool);
+    let binding = settle_binding(&harness.connection);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
     let version = tokio::time::timeout(
@@ -4716,9 +4969,9 @@ async fn a_settle_waits_out_a_short_hold_until_its_deadline() {
     const HOLD: Duration = Duration::from_millis(150);
 
     let harness = deliberate_harness().await;
-    let binding = settle_binding(&harness.pool);
+    let binding = settle_binding(&harness.connection);
     let hold = harness
-        .pool
+        .connection
         .acquire()
         .await
         .expect("hold the only connection");
@@ -4763,7 +5016,8 @@ async fn a_settle_waits_out_a_short_hold_until_its_deadline() {
 #[tokio::test]
 async fn a_bound_carrier_refuses_a_holder_that_names_another_entry() {
     let harness = deliberate_harness().await;
-    let binding = settle_binding(&harness.pool).with_carrier_collection(SPACE, "wren", CARRIER);
+    let binding =
+        settle_binding(&harness.connection).with_carrier_collection(SPACE, "wren", CARRIER);
     let other: spoke_schemas::data::cognition::CognitionReference =
         serde_json::from_value(cognition_reference("ke_not_the_carrier")).expect("other holder");
 
@@ -4839,7 +5093,8 @@ async fn a_request_naming_neither_subject_nor_context_is_refused_before_the_verd
         reasoner: Some(&reasoner),
         ..bare_caps()
     };
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.pool.clone(), true));
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
     let holder: spoke_schemas::data::cognition::CognitionReference =
         serde_json::from_value(cognition_reference(CARRIER)).expect("holder");
     let target: spoke_schemas::data::cognition::CognitionTarget = serde_json::from_value(json!({
