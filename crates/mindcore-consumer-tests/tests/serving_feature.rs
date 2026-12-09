@@ -22,8 +22,9 @@ const TRANSPORT: [&str; 2] = ["spoke-connect", "libp2p"];
 fn tree(package: &str, edges: &str, features: &[&str]) -> String {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let mut command = Command::new(cargo);
+    // `--frozen` is `--locked --offline`: this assertion must never reach the network.
     command
-        .args(["tree", "--locked", "-p", package, "-e", edges])
+        .args(["tree", "--frozen", "-p", package, "-e", edges])
         .current_dir(env!("CARGO_MANIFEST_DIR"));
     if !features.is_empty() {
         command.arg("--features").args(features);
