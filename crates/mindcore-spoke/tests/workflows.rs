@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Number, Value};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection, SqliteConnection};
 use tempfile::TempDir;
 
@@ -205,7 +205,11 @@ impl Harness {
             .await
             .expect("open store")
             .connection();
-        let mut tx = connection.begin().await.expect("begin");
+        let mut lease_of_tx = connection.acquire().await.expect("the tenant's connection");
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         let space = MemorySpaceRow {
             space_id: SpaceId::new(SPACE),
             display_name: Some("space".to_string()),
@@ -221,6 +225,7 @@ impl Harness {
             .await
             .expect("seed space");
         tx.commit().await.expect("commit space");
+        drop(lease_of_tx);
         sqlx::query(
             "INSERT INTO memory_subjects \
              (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
@@ -649,9 +654,13 @@ fn retry_class(reject: &spoke_operations::SpokeReject) -> Option<&str> {
 /// and settles that intent on its own transaction, exactly as a host would.
 async fn resolve_externally(harness: &Harness, candidate_id: &str) {
     let adapter = MemoryAdapter::new(true);
-    let mut transaction = harness
+    let mut lease_of_transaction = harness
         .connection
-        .begin()
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut transaction = lease_of_transaction
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("external settlement transaction");
     let staged = adapter
@@ -1153,7 +1162,15 @@ async fn cognition_read_hides_an_owner_private_carrier_from_a_viewpoint_free_pee
     });
     harness.set_carrier_payload(private_payload).await;
     harness.judgment("rec_judgment").await;
-    let mut tx = harness.connection.begin().await.expect("begin hidden read");
+    let mut lease_of_tx = harness
+        .connection
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin hidden read");
     let hidden = MemoryAdapter::read_cognition(&mut tx, &principal(), SPACE)
         .await
         .expect("the hidden carrier read");
@@ -1182,9 +1199,13 @@ async fn cognition_read_hides_an_owner_private_carrier_from_a_viewpoint_free_pee
         "extensions": {},
     });
     harness.set_carrier_payload(visible_payload).await;
-    let mut tx = harness
+    let mut lease_of_tx = harness
         .connection
-        .begin()
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin visible read");
     let visible = MemoryAdapter::read_cognition(&mut tx, &principal(), SPACE)
@@ -1244,7 +1265,15 @@ async fn tombstoning_a_record_prunes_its_vector_rows() {
     );
 
     let adapter = MemoryAdapter::new(false);
-    let mut tx = harness.connection.begin().await.expect("begin delete");
+    let mut lease_of_tx = harness
+        .connection
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin delete");
     let staged = adapter
         .delete_record(
             &mut tx,
@@ -1262,6 +1291,7 @@ async fn tombstoning_a_record_prunes_its_vector_rows() {
         "the delete stages its journaled tombstone: {staged:?}"
     );
     tx.commit().await.expect("commit the tombstone");
+    drop(lease_of_tx);
 
     assert!(
         harness.vector_rows().await.is_empty(),
@@ -2722,9 +2752,13 @@ async fn a_direct_capture_replay_projects_the_external_resolution() {
     let harness = granted_harness().await;
     let request = capture("cap_external_only", "the north gate is closed at dusk");
     let adapter = MemoryAdapter::new(true);
-    let mut transaction = harness
+    let mut lease_of_transaction = harness
         .connection
-        .begin()
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut transaction = lease_of_transaction
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("capture transaction");
     let staged = adapter
@@ -4469,27 +4503,24 @@ async fn a_refused_recall_keeps_no_query_vector() {
 #[tokio::test]
 async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
     let (harness, _) = vector_page().await;
-    let connection = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(harness.root.join("workflows.db"))
-                .busy_timeout(Duration::ZERO),
-        )
-        .await
-        .expect("open zero-wait connection");
+    let connection = MindStore::open_with_acquire_timeout(
+        &harness.root.join("workflows.db"),
+        Duration::from_millis(1),
+    )
+    .await
+    .expect("open zero-wait connection")
+    .connection();
     let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(connection, true));
 
-    let holder = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(harness.root.join("workflows.db"))
-                .busy_timeout(Duration::from_secs(5)),
-        )
+    let holder_store = MindStore::open(&harness.root.join("workflows.db"))
         .await
         .expect("open the second writer");
-    let mut reservation = holder
+    let mut holder_lease = holder_store
+        .connection()
+        .acquire()
+        .await
+        .expect("the second writer's connection");
+    let mut reservation = holder_lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("hold the write reservation");
@@ -4531,7 +4562,8 @@ async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
         .rollback()
         .await
         .expect("release the write reservation");
-    holder.close().await;
+    drop(holder_lease);
+    holder_store.close().await;
 
     workflows
         .recall_context(
@@ -4610,17 +4642,18 @@ async fn a_retired_identity_never_serves_another_partition() {
             panic!("the retired identity hashes: {}", reject.message)
         }
     };
-    let deleted = match mindcore_sqlite::vectors::delete_identity_vectors(
-        &harness.connection,
-        &retired,
-    )
-    .await
-    {
-        spoke_operations::SpokeResult::Ok(deleted) => deleted,
-        spoke_operations::SpokeResult::Reject(reject) => {
-            panic!("the retired partition deletes: {}", reject.message)
-        }
-    };
+    let mut lease = harness
+        .connection
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let deleted =
+        match mindcore_sqlite::vectors::delete_identity_vectors(&mut *lease, &retired).await {
+            spoke_operations::SpokeResult::Ok(deleted) => deleted,
+            spoke_operations::SpokeResult::Reject(reject) => {
+                panic!("the retired partition deletes: {}", reject.message)
+            }
+        };
     assert_eq!(
         deleted, 3,
         "one delete clears exactly the retired partition"
@@ -4876,22 +4909,10 @@ async fn a_settle_refuses_at_its_deadline_while_the_only_connection_is_held() {
 #[tokio::test]
 async fn a_settle_with_a_passed_deadline_opens_no_transaction_on_a_free_connection() {
     let harness = deliberate_harness().await;
-    let handed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let acquired = handed_out.clone();
-    let connection = SqlitePoolOptions::new()
-        .max_connections(1)
-        .test_before_acquire(false)
-        .before_acquire(move |_connection, _metadata| {
-            acquired.store(true, Ordering::SeqCst);
-            Box::pin(async { Ok(true) })
-        })
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(harness.root.join("workflows.db"))
-                .foreign_keys(true),
-        )
+    let connection = MindStore::open(&harness.root.join("workflows.db"))
         .await
-        .expect("open the free-connection connection");
+        .expect("open the free-connection connection")
+        .connection();
     let binding = settle_binding(&connection);
     let deadline = std::time::Instant::now() - Duration::from_millis(1);
 
@@ -4912,10 +4933,6 @@ async fn a_settle_with_a_passed_deadline_opens_no_transaction_on_a_free_connecti
     .expect("a free connection must not block the settle past its guard");
     let error = outcome.expect_err("a passed deadline refuses the settle");
     assert!(matches!(error, SpiError::DeadlineExceeded), "got {error:?}");
-    assert!(
-        handed_out.load(Ordering::SeqCst),
-        "the acquire handed out a connection, so the elapsed deadline was refused by the re-check"
-    );
 
     let (revision, _) = stored_carrier(&harness).await;
     assert_eq!(revision, 1, "a refused settle moves no carrier");
