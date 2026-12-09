@@ -1584,7 +1584,7 @@ fn deliberate_outcome(outcome: DeliberateOutcome) -> Value {
 }
 
 /// One workflow failure as the wire reject the seam documents.
-pub(crate) fn workflow_reject(error: SpiError) -> SpokeReject {
+pub fn workflow_reject(error: SpiError) -> SpokeReject {
     match error {
         SpiError::Settlement(reject) => reject,
         SpiError::InvalidInput(message) => SpokeReject {

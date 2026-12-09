@@ -572,11 +572,13 @@ impl Mind {
     /// The workflow binding these facade calls compose: the handle's pool and carrier collection,
     /// plus the host's publisher when one was set. No workflow state is cached on the handle.
     fn workflow_binding(&self) -> MemoryWorkflowBinding {
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false).with_carrier_collection(
-            self.row.id.as_str(),
-            &self.row.knowledge.collection,
-            &self.row.carrier_entry_id,
-        );
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+            .with_carrier_collection(
+                self.row.id.as_str(),
+                &self.row.knowledge.collection,
+                &self.row.carrier_entry_id,
+            )
+            .with_host_services(self.services.clone());
         match &self.publisher {
             Some(publisher) => {
                 let publisher = Arc::clone(publisher);
@@ -1987,10 +1989,8 @@ impl Mind {
                 },
                 move |cancelled: mindcore_spi::Cancelled, transaction| {
                     let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
-                    // The accepted job owns the staging transaction and its panic path: it rolls
-                    // back here, on the worker, before the panic leaves, so `Fence::drop` stays the
-                    // rejected-submission path only. A retained receipt was already durable, so its
-                    // staging is released exactly as the old drop did.
+                    // The accepted job owns the panic path: it rolls back here, on the worker,
+                    // before the panic leaves, so `Fence::drop` is only the rejected path.
                     let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         publisher(&publish_targets)
                     }));
@@ -2001,6 +2001,10 @@ impl Mind {
                             std::panic::resume_unwind(payload);
                         }
                     };
+                    // The worker owns the staging transaction: it commits on a fresh publication
+                    // that stands and was not cancelled, and rolls back on every other path before
+                    // the connection is let go. A retained receipt was already durable, so its
+                    // staging is released exactly as the old drop did.
                     let completion =
                         fence.complete(fresh && result.is_ok() && !cancelled.is_cancelled());
                     (result, completion)
@@ -2010,9 +2014,7 @@ impl Mind {
         };
         let (published, completion) = match publish {
             Ok(pair) => pair,
-            // The host never answered the publication. A submission it refused before running the
-            // job left the fence to `Fence::drop`, which handed its rollback to the host's executor;
-            // an accepted job that panicked rolled the transaction back on the worker before the
+            // The job did not finish: it rolled the transaction back on its own thread before the
             // seam answered. A fresh stage has nothing durable to protect, so the host seam's own
             // refusal travels unchanged — code, fixed message and `blocking_join_failed`/retryable
             // details included. A retained receipt was durable before this call, so the caller
@@ -2340,7 +2342,8 @@ impl Mind {
                 "not_retryable",
             );
         }
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false);
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+            .with_host_services(self.services.clone());
         let mut workflows = SpiMindWorkflows::new(binding);
         let authenticated = if let Some(frame) = &self.frame {
             workflows = workflows.with_frame_session(frame.clone());
@@ -2378,11 +2381,13 @@ impl Mind {
                 ))
             }
         };
-        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false).with_carrier_collection(
-            self.row.id.as_str(),
-            &self.row.knowledge.collection,
-            &self.row.carrier_entry_id,
-        );
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false)
+            .with_carrier_collection(
+                self.row.id.as_str(),
+                &self.row.knowledge.collection,
+                &self.row.carrier_entry_id,
+            )
+            .with_host_services(self.services.clone());
         let workflows = SpiMindWorkflows::new(binding);
         let request = DeliberateRequest {
             space_id: self.row.id.as_str(),

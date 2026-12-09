@@ -125,12 +125,24 @@ pub trait Completion: Send + Sync {
         task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
     ) -> Result<(), BlockingJoin>;
 
+    /// Run `task` on the host's executor and answer the value it produced.
+    ///
+    /// This is the channel for work that must run where the runtime lives yet must hand a value
+    /// back to the worker that waits for it — an async SQL release whose outcome decides the
+    /// worker's next step. A task that panicked is a host contract failure and answers its join
+    /// payload.
+    fn complete_erased(
+        &self,
+        task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+    ) -> Result<Box<dyn Any + Send>, BlockingJoin>;
+
     /// Schedule `cleanup` on the host's executor and return without waiting.
     ///
     /// This is the path of a submission the host never accepted: the guard a job would have owned
     /// must still be released, but the thread that submitted it may be the executor's own runtime
     /// thread, so the cleanup is moved there instead of run here. A host that has no executor runs
-    /// it where it stands; that is the runtime-free composition, which never holds a pooled fence.
+    /// it where it stands, so a cleanup must never wait on the database: a fence's release only
+    /// hands its transaction over.
     fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>);
 }
 
@@ -155,6 +167,16 @@ impl Completion for InlineCompletion {
         .map_err(BlockingJoin::new)
     }
 
+    fn complete_erased(
+        &self,
+        task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+    ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_executor::block_on(task)
+        }))
+        .map_err(BlockingJoin::new)
+    }
+
     fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
         // The inline driver has no executor of its own: it runs the cleanup here, which is the
         // same thread the host already accepted for its blocking work.
@@ -171,7 +193,7 @@ pub struct HostServices {
     timer: Arc<dyn Timer>,
     blocking: Arc<dyn Blocking>,
     completion: Arc<dyn Completion>,
-    /// Whether `completion` is the inline driver below. Derived from how the value was composed,
+    /// Whether `completion` is the inline driver above. Derived from how the value was composed,
     /// never from the seam's behavior: only [`HostServices::with_completion`] installs an executor.
     inline_completion: bool,
 }
@@ -233,6 +255,17 @@ impl HostServices {
     /// The composed async executor.
     pub fn completion(&self) -> &dyn Completion {
         self.completion.as_ref()
+    }
+
+    /// Whether `other` names this same composition.
+    ///
+    /// Two clones of one value share every seam; two values built separately never do, even when
+    /// their implementations look alike. A host that must serve one execution ownership uses this
+    /// to refuse an assembly whose halves were composed twice.
+    pub fn same_composition(&self, other: &HostServices) -> bool {
+        Arc::ptr_eq(&self.timer, &other.timer)
+            && Arc::ptr_eq(&self.blocking, &other.blocking)
+            && Arc::ptr_eq(&self.completion, &other.completion)
     }
 }
 
@@ -300,12 +333,11 @@ pub async fn off_caller_owned<T: Send + 'static>(
 ///
 /// The job receives the cancellation mark and the guard; the guard travels into the job, which
 /// completes it before returning. A worker that refuses the job before its first statement — a
-/// host that drops the queued callback, or an answer that never ran it — leaves the guard in a
-/// shared owner whose `Drop` is the one ownership transfer: it moves the guard into
-/// [`Completion::abandon`] on the host's executor exactly once, whichever of the frame and the
-/// callback is destroyed last. The thread that made the submission never drives a pooled
-/// transaction, so the host must have installed its own executor: a composition whose completion
-/// is the inline driver must run the job on its caller instead.
+/// panic in `Blocking::call`, a host that drops the queued callback, or an answer that never ran
+/// it — leaves the guard in a shared owner whose `Drop` is the one ownership transfer: it moves the
+/// guard into [`Completion::abandon`] on the host's executor exactly once, whichever of the frame
+/// and the callback is destroyed last. The thread that made the submission never drives a pooled
+/// transaction.
 pub async fn off_caller_guarded<T, G>(
     services: &HostServices,
     guard: G,

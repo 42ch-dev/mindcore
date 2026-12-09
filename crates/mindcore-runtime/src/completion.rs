@@ -50,9 +50,29 @@ impl Completion for TokioCompletion {
         }
     }
 
+    fn complete_erased(
+        &self,
+        task: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Box<dyn std::any::Any + Send>> + Send + 'static>,
+        >,
+    ) -> Result<Box<dyn std::any::Any + Send>, BlockingJoin> {
+        let (send, recv) = std::sync::mpsc::channel();
+        self.handle.spawn(async move {
+            let joined = tokio::spawn(task);
+            let _ = send.send(joined.await);
+        });
+        match recv.recv() {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(_)) => Err(BlockingJoin::new(Box::new("the completion task panicked"))),
+            Err(_) => Err(BlockingJoin::new(Box::new(
+                "the completion executor vanished before the task finished",
+            ))),
+        }
+    }
+
     fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
-        // The host's blocking pool carries the runtime context the pooled connection return needs;
-        // this call never waits for the cleanup.
+        // Scheduled on the host's blocking pool: it carries the runtime context a pooled
+        // transaction's connection return needs, and this call never waits for it.
         self.handle.spawn_blocking(cleanup);
     }
 }

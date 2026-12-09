@@ -447,3 +447,74 @@ fn a_submitted_job_starts_inside_the_awaiting_future_s_first_poll() {
         "the seam submitted the job in its first poll, not in a later one"
     );
 }
+
+/// Q01-AC33: the erased completion channel returns the task's value to the waiting worker,
+/// answers a panic as a join payload, and leaves the unit channel unchanged.
+#[test]
+fn complete_erased_returns_the_task_value() {
+    let services = HostServices::single_threaded();
+    let value = match services
+        .completion()
+        .complete_erased(Box::pin(async { Box::new(7_u32) as Box<dyn Any + Send> }))
+    {
+        Ok(value) => value,
+        Err(_) => panic!("the driver runs the task"),
+    };
+    assert_eq!(
+        *value.downcast::<u32>().expect("the task's own value"),
+        7,
+        "the erased channel hands the value back unchanged"
+    );
+
+    let panicked = services
+        .completion()
+        .complete_erased(Box::pin(async { panic!("the completion task failed") }));
+    assert!(
+        panicked.is_err(),
+        "a panicking completion task is a join payload"
+    );
+
+    // The unit channel keeps its behavior.
+    assert!(
+        services
+            .completion()
+            .complete(Box::pin(std::future::ready(())))
+            .is_ok(),
+        "the unit completion path is unchanged"
+    );
+}
+/// Q01-AC33: the capability a release routes on — the inline driver has no executor of its own,
+/// and only an explicitly installed completion changes that.
+#[test]
+fn the_completion_capability_names_the_inline_driver() {
+    struct Unused;
+    impl mindcore_spi::Completion for Unused {
+        fn complete(
+            &self,
+            _task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            Err(BlockingJoin::new(Box::new("unused")))
+        }
+        fn complete_erased(
+            &self,
+            _task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            Err(BlockingJoin::new(Box::new("unused")))
+        }
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            cleanup();
+        }
+    }
+
+    assert!(HostServices::single_threaded().completion_is_inline());
+    let bare = HostServices::new(Arc::new(PendingTimer), Arc::new(ThreadWorker));
+    assert!(
+        bare.completion_is_inline(),
+        "composing a clock and a worker leaves the inline driver"
+    );
+    let composed = bare.with_completion(Arc::new(Unused));
+    assert!(
+        !composed.completion_is_inline(),
+        "an installed executor is not the inline driver"
+    );
+}

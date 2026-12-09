@@ -1,0 +1,302 @@
+//! A runtime-only host on a bare executor: no Tokio, no ambient runtime, no SPI import.
+//!
+//! The consumer implements the six public host types and a mock workflow binding using only
+//! `mindcore-runtime` re-exports, then drives a pending reasoner until the 25 ms deadline.
+
+use std::any::Any;
+use std::future::Future;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use mindcore_runtime::{
+    workflow_reject, AbsorbSnapshot, Blocking, BlockingJoin, BlockingOutcome, CaptureOutcome,
+    CitedRecord, DeadlineTimer, DeliberateRequest, DeliberateSnapshot, Evidence, HostServices,
+    MindCapabilities, PageFact, PageVectors, PolicyDecision, PolicyHook, Principal, Reasoner,
+    RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SettlementDraft, SpiError,
+    SpiMindWorkflows, SpokeRejectCode, StructuredReasonRequest, Timer, WorkflowBinding,
+};
+use serde_json::{json, Value};
+
+/// The caller drives the future itself; there is no executor or runtime.
+fn drive<F: Future>(future: F) -> F::Output {
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut future = Box::pin(future);
+    let started = Instant::now();
+    loop {
+        if let Poll::Ready(outcome) = future.as_mut().poll(&mut context) {
+            return outcome;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the bare poll loop must not wait forever"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A clock-only timer: it never wakes, so the caller's timed re-poll ends the deadline.
+struct BareTimer;
+
+impl Timer for BareTimer {
+    fn sleep(&self, duration: Duration) -> DeadlineTimer {
+        let deadline = Instant::now() + duration;
+        DeadlineTimer::new(Box::pin(std::future::poll_fn(move |_| {
+            if Instant::now() >= deadline {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })))
+    }
+}
+
+/// A finite inline worker: the erased contract, with a caught panic as a join payload.
+struct InlineWorker;
+
+impl Blocking for InlineWorker {
+    fn call(
+        &self,
+        job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+    ) -> BlockingOutcome<Box<dyn Any + Send>> {
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).map_err(BlockingJoin::new);
+        BlockingOutcome::new(Box::pin(std::future::ready(outcome)))
+    }
+}
+
+/// The provider never answers; only the deadline can end the call.
+struct HungReasoner;
+
+#[async_trait]
+impl Reasoner for HungReasoner {
+    async fn reason_structured(
+        &self,
+        _request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        std::future::pending().await
+    }
+}
+
+struct AutoPolicy;
+
+#[async_trait]
+impl PolicyHook for AutoPolicy {
+    async fn evaluate_settlement(
+        &self,
+        _draft: SettlementDraft<'_>,
+    ) -> Result<PolicyDecision, SpiError> {
+        Ok(PolicyDecision::AutoSettle)
+    }
+}
+
+/// The deliberate path reads one empty snapshot, then waits on the reasoner. Every other binding
+/// leg is outside this journey and refuses if it is ever reached.
+struct MockBinding;
+
+#[async_trait]
+impl WorkflowBinding for MockBinding {
+    async fn recall_snapshot(
+        &self,
+        _principal: &Principal,
+        _request: &mindcore_runtime::MemoryRecallRequest,
+    ) -> Result<RecallSnapshot, SpiError> {
+        unreachable!("the deadline journey does not recall")
+    }
+
+    async fn recall_vectors(
+        &self,
+        _principal: &Principal,
+        _request: &mindcore_runtime::MemoryRecallRequest,
+        _identity: &mindcore_runtime::EmbeddingIdentity,
+        _expected: &[PageFact],
+    ) -> Result<PageVectors, SpiError> {
+        unreachable!("the deadline journey does not recall")
+    }
+
+    async fn capture(
+        &self,
+        _principal: &Principal,
+        _request: &mindcore_runtime::MemoryCaptureRequest,
+        _body: &Value,
+    ) -> Result<CaptureOutcome, SpiError> {
+        unreachable!("the deadline journey does not capture")
+    }
+
+    async fn record_absorb_pending(
+        &self,
+        _principal: &Principal,
+        _request: &mindcore_runtime::MemoryCaptureRequest,
+        _body: &Value,
+        _pending_candidate_ids: &[&str],
+    ) -> Result<(), SpiError> {
+        unreachable!("the deadline journey does not absorb")
+    }
+
+    async fn absorb_snapshot(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _candidate_id: &str,
+        _max_items: u64,
+    ) -> Result<AbsorbSnapshot, SpiError> {
+        unreachable!("the deadline journey does not absorb")
+    }
+
+    async fn review_candidate(
+        &self,
+        _principal: &Principal,
+        _request: &mindcore_runtime::MemoryCandidatesReviewRequest,
+        _cited: &[CitedRecord],
+    ) -> Result<Vec<SettledRevision>, SpiError> {
+        unreachable!("the deadline journey does not review")
+    }
+
+    async fn update_candidate(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _update: &mindcore_runtime::MemoryRecordsUpdateRequest,
+        _dismiss: &mindcore_runtime::MemoryCandidatesDismissRequest,
+        _cited: &[CitedRecord],
+    ) -> Result<Vec<SettledRevision>, SpiError> {
+        unreachable!("the deadline journey does not update")
+    }
+
+    async fn settled_record(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _record_id: &str,
+    ) -> Result<Option<SettledRecord>, SpiError> {
+        unreachable!("the deadline journey does not settle")
+    }
+
+    async fn settle_recall(
+        &self,
+        _principal: &Principal,
+        _request: &mindcore_runtime::MemoryRecallRequest,
+        _identity: Option<&mindcore_runtime::EmbeddingIdentity>,
+        _expected: &mindcore_runtime::SnapshotFact,
+        _fills: &[RecordFill],
+    ) -> Result<(), SpiError> {
+        unreachable!("the deadline journey does not settle")
+    }
+
+    async fn fill_record_vectors(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _identity: &mindcore_runtime::EmbeddingIdentity,
+        _fills: &[RecordFill],
+    ) -> Result<(), SpiError> {
+        unreachable!("the deadline journey does not fill")
+    }
+
+    async fn recorded_update(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _idempotency_key: &str,
+    ) -> Result<Option<String>, SpiError> {
+        unreachable!("the deadline journey does not update")
+    }
+
+    async fn deliberate_snapshot(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: Option<&str>,
+        _holder: &mindcore_runtime::CognitionReference,
+        _max_items: u64,
+    ) -> Result<DeliberateSnapshot, SpiError> {
+        Ok(DeliberateSnapshot {
+            records: Vec::new(),
+            cognition: Vec::new(),
+            carrier_revision: 1,
+        })
+    }
+
+    async fn commit_cognition(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: Option<&str>,
+        _holder: &mindcore_runtime::CognitionReference,
+        _expected_carrier_revision: u64,
+        _record: Value,
+        _cited: &[CitedRecord],
+        _deadline: Instant,
+    ) -> Result<u64, SpiError> {
+        unreachable!("a timed-out provider never commits")
+    }
+}
+
+#[test]
+fn runtime_only_bare_deadline_refusal() {
+    let services = HostServices::new(Arc::new(BareTimer), Arc::new(InlineWorker));
+    let workflows = SpiMindWorkflows::new(MockBinding);
+    let reasoner = HungReasoner;
+    let policy = AutoPolicy;
+    let capabilities = MindCapabilities {
+        embedder: None,
+        reasoner: Some(&reasoner),
+        router: None,
+        policy_hook: Some(&policy),
+        services: &services,
+    };
+    let principal: Principal = serde_json::from_value(json!({
+        "principal_id": "peer.acme",
+        "extensions": {},
+    }))
+    .expect("a principal");
+    let holder: mindcore_runtime::CognitionReference = serde_json::from_value(json!({
+        "kind": "principal",
+        "namespace": "mindcore",
+        "id": "peer.acme",
+    }))
+    .expect("a holder");
+    let target: mindcore_runtime::CognitionTarget = serde_json::from_value(json!({
+        "carrier": { "kind": "knowledge_entry", "namespace": "mindcore", "id": "entry" },
+        "target_id": "prop_gate",
+        "kind": "proposition",
+    }))
+    .expect("a target");
+    let evidence = [Evidence {
+        id: "ev_gate",
+        text: "the north gate is closed at dusk",
+    }];
+    let request = DeliberateRequest {
+        space_id: "spc_1",
+        subject_id: Some("subj_1"),
+        assessment_context_id: None,
+        holder: &holder,
+        target: &target,
+        evidence: &evidence,
+        timeout: Duration::from_millis(25),
+    };
+
+    let started = Instant::now();
+    let error = drive(workflows.deliberate(&principal, request, None, &capabilities))
+        .expect_err("a pending provider must hit the deadline");
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(25), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(matches!(error, SpiError::DeadlineExceeded), "{error:?}");
+
+    let refusal = workflow_reject(error);
+    assert_eq!(refusal.code, SpokeRejectCode::InternalError);
+    assert_eq!(refusal.message, "the mind workflow could not complete");
+    let details = refusal.details.expect("the typed refusal details");
+    assert_eq!(
+        details.get("kind").and_then(|value| value.as_str()),
+        Some("deadline_exceeded")
+    );
+    assert_eq!(
+        details.get("retry_class").and_then(|value| value.as_str()),
+        Some("retryable")
+    );
+}

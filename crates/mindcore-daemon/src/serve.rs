@@ -290,6 +290,7 @@ pub async fn run(
 ) -> Result<(), DaemonError> {
     let database = host_database(&store_path);
     let services = host_services();
+    let drain = DrainRegistry::new();
     let store = MindStore::open(&database)
         .await
         .map_err(|error| {
@@ -312,8 +313,11 @@ pub async fn run(
     // before the socket is bound (`tenant-authority.md` §1.7, §6). After it, no labelled write
     // meets an unactivated tenant, and no first request pays for a tenant's first open; a broken
     // repository is a start failure rather than a fault discovered under a bound socket.
-    let repos =
-        Arc::new(TenantRepos::new(Arc::clone(&tenants)).with_host_services(services.clone()));
+    let repos = Arc::new(
+        TenantRepos::new(Arc::clone(&tenants))
+            .with_host_services(services.clone())
+            .with_mutating_work_registry(drain.clone()),
+    );
     if let Err(error) = activate_tenants(&tenants, &repos, &config, &store_path).await {
         pool.close().await;
         return Err(error);
@@ -322,7 +326,7 @@ pub async fn run(
         pool.close().await;
         return Err(error);
     }
-    let surface = match MindcoreServe::new(
+    let serve = match MindcoreServe::new(
         store,
         Arc::clone(&tenants),
         Arc::clone(&repos),
@@ -330,9 +334,17 @@ pub async fn run(
         journal_dir(config.journal.dir.clone()),
     )
     .with_host_services(services)
-    .surface(faces(&config))
-    .await
     {
+        Ok(serve) => serve,
+        Err(reject) => {
+            pool.close().await;
+            return Err(DaemonError::Surface(format!(
+                "one host composition could not be installed: {}: {}",
+                reject.code, reject.message
+            )));
+        }
+    };
+    let surface = match serve.surface(faces(&config)).await {
         SpokeResult::Ok(surface) => {
             #[cfg(test)]
             trace::record(&store_path, "surface");
@@ -407,6 +419,9 @@ pub async fn run(
     #[cfg(test)]
     trace::record(&store_path, "pool-close");
     pool.close().await;
+    drain.drain().await;
+    #[cfg(test)]
+    trace::record(&store_path, "drained");
     drop(lock);
     settle(serving, removed, &config.socket_path)
 }
@@ -611,6 +626,70 @@ async fn activate_tenants(
         }
     }
     Ok(seeded)
+}
+
+/// The host-owned drain registry: every detached mutating tenant worker registers before it is
+/// submitted and unregisters only after its fence, SQL unwind and claim/pool cleanup end.
+struct DrainRegistry {
+    state: Arc<DrainState>,
+}
+
+struct DrainState {
+    active: std::sync::Mutex<(std::collections::BTreeSet<u64>, u64)>,
+    changed: tokio::sync::Notify,
+}
+
+impl DrainRegistry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Arc::new(DrainState {
+                active: std::sync::Mutex::new((std::collections::BTreeSet::new(), 0)),
+                changed: tokio::sync::Notify::new(),
+            }),
+        })
+    }
+
+    /// Wait until every registered worker has finished its cleanup.
+    async fn drain(&self) {
+        loop {
+            let changed = self.state.changed.notified();
+            if self
+                .state
+                .active
+                .lock()
+                .expect("the drain registry")
+                .0
+                .is_empty()
+            {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+impl mindcore_runtime::MutatingWorkRegistry for DrainRegistry {
+    fn register(&self) -> mindcore_runtime::WorkerRegistration {
+        let id = {
+            let mut active = self.state.active.lock().expect("the drain registry");
+            let id = active.1;
+            active.1 += 1;
+            active.0.insert(id);
+            id
+        };
+        let weak = Arc::downgrade(&self.state);
+        mindcore_runtime::WorkerRegistration::new(Box::new(move || {
+            if let Some(state) = weak.upgrade() {
+                state
+                    .active
+                    .lock()
+                    .expect("the drain registry")
+                    .0
+                    .remove(&id);
+                state.changed.notify_one();
+            }
+        }))
+    }
 }
 
 /// The daemon's execution seams: the runtime's own timer driver ends provider deadlines, and its
@@ -1677,6 +1756,28 @@ static CWD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
+    /// Q01-AC29: a registered mutating worker keeps the drain pending until its last shared owner
+    /// releases it; the host pool has already closed when shutdown waits here.
+    #[tokio::test]
+    async fn shutdown_drains_mutating_workers_before_lock_release() {
+        use mindcore_runtime::MutatingWorkRegistry;
+
+        let registry = DrainRegistry::new();
+        let registration = registry.register();
+        let shared = registration.clone();
+        drop(registration);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), registry.drain())
+                .await
+                .is_err(),
+            "the drain emptied while a mutating worker was still registered"
+        );
+        drop(shared);
+        tokio::time::timeout(std::time::Duration::from_secs(1), registry.drain())
+            .await
+            .expect("the drain empties after the worker's cleanup");
+    }
+
     use mindcore_base::boundary::CallerId;
     use mindcore_runtime::minds::{self, CreateMind};
     use mindcore_runtime::{Mind, MindProviders};
@@ -3572,9 +3673,10 @@ mod tests {
                 "sweeper-exit",
                 "sweeper-joined",
                 "pool-close",
+                "drained",
             ],
             "activation precedes the real bind; the sweeper's task exits and is joined before the \
-             pools close"
+             pools close, and the mutating-worker drain finishes before the lock is released"
         );
         assert!(
             !config.socket_path.exists(),
