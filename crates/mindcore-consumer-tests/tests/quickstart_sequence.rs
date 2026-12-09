@@ -443,7 +443,7 @@ async fn the_documented_step_8_composition_runs_beside_step_1_and_2() {
     let tenant = ok(authorities.for_tenant("acme").await);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant("acme").await);
-    ok(activation::activate(&tenant.pool).await);
+    ok(activation::activate(&tenant.connection).await);
     let store = MindStore::open(&authority_database(&tenant))
         .await
         .expect("the tenant authority store");
@@ -471,7 +471,7 @@ async fn the_documented_step_8_composition_runs_beside_step_1_and_2() {
     let ingest_tenant = ok(ingest_authorities.for_tenant("acme").await);
     let ingest_repos = Arc::new(TenantRepos::new(Arc::clone(&ingest_authorities)));
     ok(ingest_repos.for_tenant("acme").await);
-    ok(activation::activate(&ingest_tenant.pool).await);
+    ok(activation::activate(&ingest_tenant.connection).await);
     let ingest_store = MindStore::open(&authority_database(&ingest_tenant))
         .await
         .expect("the tenant authority store");
@@ -612,7 +612,7 @@ async fn the_documented_step_10_sequence_runs_as_assembled() {
     let tenant = ok(authorities.for_tenant("acme").await);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant("acme").await);
-    ok(activation::activate(&tenant.pool).await);
+    ok(activation::activate(&tenant.connection).await);
     let store = MindStore::open(&authority_database(&tenant))
         .await
         .expect("the tenant authority store");
