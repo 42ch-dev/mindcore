@@ -36,6 +36,20 @@ fn forbidden(source: &str, banned: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// The owned connection's own transaction terminus names the rollback it observes before the lease
+/// is served again (the I-000387 terminal accounting). That one identifier in that one file is the
+/// whole exemption: the retired settlement vocabulary stays banned everywhere else.
+fn sanctioned_lease_term(path: &Path, name: &str) -> bool {
+    path.ends_with("mindcore-sqlite/src/connection.rs") && name.eq_ignore_ascii_case("rolled_back")
+}
+
+fn retired_settlement_terms(path: &Path, source: &str, banned: &[&str]) -> Vec<String> {
+    forbidden(source, banned)
+        .into_iter()
+        .filter(|name| !sanctioned_lease_term(path, name))
+        .collect()
+}
+
 fn unexpected_public_functions(source: &str, allowed: &[&str]) -> Vec<String> {
     let code = source
         .lines()
@@ -261,8 +275,7 @@ fn kernel_identifiers_and_phase_1a_exclusions() {
         "MERGED_ACCEPTED",
         "HUMAN_ACCEPTED",
         "ACCEPTANCE_REVOKED",
-        // `rolled_back` is the owned connection's own lease-term state (the I-000387 terminal
-        // accounting), not the retired settlement vocabulary this list forbids.
+        "ROLLED_BACK",
         "acceptance_settlement_id",
         "WAITING_HUMAN",
         "OUTCOME_UNKNOWN",
@@ -310,12 +323,29 @@ fn kernel_identifiers_and_phase_1a_exclusions() {
         "RouterModelSelection",
         "RouterBenchmark",
     ];
+    // Seeded: the retired term is still detected outside the one sanctioned accounting, and that
+    // accounting's own spelling is what the exemption covers.
+    assert_eq!(
+        retired_settlement_terms(
+            Path::new("mindcore-base/src/other.rs"),
+            "let rolled_back = catch_unwind(rollback);",
+            &banned
+        ),
+        ["rolled_back"],
+        "a retired settlement term outside the connection accounting is a violation"
+    );
+    assert!(retired_settlement_terms(
+        Path::new("mindcore-sqlite/src/connection.rs"),
+        "let rolled_back = catch_unwind(rollback);",
+        &banned
+    )
+    .is_empty());
     for name in CRATES {
         let mut files = Vec::new();
         rust_files(&root.join(name).join("src"), &mut files);
         for path in files {
             let source = fs::read_to_string(&path).unwrap();
-            let violations = forbidden(&source, &banned);
+            let violations = retired_settlement_terms(&path, &source, &banned);
             assert!(violations.is_empty(), "{}: {violations:?}", path.display());
             let code = source
                 .lines()

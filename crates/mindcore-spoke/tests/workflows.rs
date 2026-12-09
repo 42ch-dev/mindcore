@@ -4562,15 +4562,27 @@ async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
         panic!("expected a settlement refusal, got {error:?}");
     };
     assert_eq!(reject.code, SpokeRejectCode::InternalError);
+    let cause = reject
+        .message
+        .strip_prefix("recall release transaction could not begin: ")
+        .unwrap_or_else(|| {
+            panic!(
+                "the begin failure names the release leg exactly: {}",
+                reject.message
+            )
+        });
     assert!(
-        reject
-            .message
-            .contains("recall release transaction could not begin"),
-        "the reservation must be taken at begin, before the reauthorization read: {}",
+        !cause.contains("settlement rejected"),
+        "the SQLite cause is not wrapped in a second settlement: {}",
         reject.message
     );
     assert!(
-        reject.message.contains("locked"),
+        !cause.contains("a transaction could not begin"),
+        "the SQLite cause is not wrapped in the generic begin wording: {}",
+        reject.message
+    );
+    assert!(
+        cause.contains("locked"),
         "the begin failure must carry SQLite's lock condition: {}",
         reject.message
     );
@@ -4916,14 +4928,15 @@ async fn a_settle_refuses_at_its_deadline_while_the_only_connection_is_held() {
     );
 }
 
-/// An acquire that waits on the tenant's own connection can complete with the deadline already
-/// past: the re-check before `BEGIN IMMEDIATE` refuses it.
+/// A settle whose deadline passes while it waits for the tenant's connection writes nothing.
 ///
-/// The proof is behavioural and deterministic: the case holds the tenant's connection, so the
-/// settle's acquire is served only after the holder releases it, which is scheduled after the
-/// deadline. The acquire therefore hands the connection out, and only the re-check can refuse it.
+/// The holder releases after the deadline, so the acquire is an expired waiter and is never
+/// granted; the carrier and the record set stay as they were. A lease that arrives in time and
+/// meets the deadline only afterwards is what the re-check refuses, proven in
+/// `a_lease_in_hand_after_the_deadline_is_refused` (`src/workflows.rs`) by a seam that completes
+/// the handover before the deadline expires it.
 #[tokio::test]
-async fn a_settle_with_a_passed_deadline_opens_no_transaction_on_a_free_connection() {
+async fn a_settle_refused_at_its_deadline_writes_nothing() {
     let harness = deliberate_harness().await;
     let hold = harness
         .connection
