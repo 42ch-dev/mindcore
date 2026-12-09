@@ -9,7 +9,7 @@
 //! [`Timer`] and [`Blocking`].
 
 use std::any::Any;
-use std::future::{poll_fn, ready, Future};
+use std::future::{ready, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -501,20 +501,49 @@ fn join_failed() -> SpiError {
     })
 }
 
-/// A timer that only reads the host's clock, so a bare host re-polls on its own
-/// schedule instead of being woken.
+/// The default host's clock.
+///
+/// The first poll arms one sleeper thread that wakes the waiting task at the deadline, so a bare
+/// host needs neither an async runtime nor an executor that re-polls a waiting future on its own:
+/// a deadline the production path reads ends under any executor.
 struct BareTimer;
 
 impl Timer for BareTimer {
     fn sleep(&self, duration: Duration) -> DeadlineTimer {
-        let deadline = Instant::now() + duration;
-        DeadlineTimer::new(Box::pin(poll_fn(move |_| {
-            if Instant::now() >= deadline {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })))
+        DeadlineTimer::new(Box::pin(Sleeper {
+            deadline: Instant::now() + duration,
+            armed: false,
+        }))
+    }
+}
+
+/// One default-host deadline: the first poll arms its sleeper, later polls read the clock.
+struct Sleeper {
+    deadline: Instant,
+    armed: bool,
+}
+
+impl Future for Sleeper {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if Instant::now() >= this.deadline {
+            return Poll::Ready(());
+        }
+        if !this.armed {
+            this.armed = true;
+            let deadline = this.deadline;
+            let waker = cx.waker().clone();
+            std::thread::Builder::new()
+                .name("mindcore-deadline".to_owned())
+                .spawn(move || {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    waker.wake();
+                })
+                .expect("the default host's deadline sleeper");
+        }
+        Poll::Pending
     }
 }
 

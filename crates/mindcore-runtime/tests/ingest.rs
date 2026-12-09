@@ -688,6 +688,98 @@ async fn every_ingest_entry_point_refuses_an_invalid_run_id_before_any_work() {
     }
 }
 
+/// Q02: a panicking role call is caught at the call's own boundary and answered as the phase's
+/// join failure, never as an unwind through the import.
+#[tokio::test]
+async fn a_panicking_extractor_is_the_join_failure_refusal() {
+    let (extractor, _) =
+        scripted(|_| -> Result<Value, SpiError> { panic!("the extractor panicked") });
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let refused = rejected(
+        fixture
+            .handle
+            .start_ingest(&run_request("run-panic", imported, "Never."))
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InternalError);
+    assert_eq!(
+        refused.message,
+        "a role call failed to join: the role call panicked"
+    );
+}
+
+/// Q02: role calls run on their own threads, so a gated call does not stop the other provider from
+/// completing while the gated one is still in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gated_extractor_does_not_hold_back_the_other_provider() {
+    use std::sync::{Condvar, Mutex as StdMutex};
+
+    #[derive(Default)]
+    struct Gate {
+        started: usize,
+        completed: usize,
+        timed_out: bool,
+    }
+
+    let gate = Arc::new((StdMutex::new(Gate::default()), Condvar::new()));
+    let (extractor, calls) = scripted({
+        let gate = Arc::clone(&gate);
+        move |_: &StructuredReasonRequest<'_>| {
+            let (lock, wake) = &*gate;
+            let first = {
+                let mut state = lock.lock().expect("the provider gate");
+                state.started += 1;
+                state.started == 1
+            };
+            if first {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut state = lock.lock().expect("the provider gate");
+                while state.completed == 0 && !state.timed_out {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        state.timed_out = true;
+                        break;
+                    }
+                    let (next, timeout) =
+                        wake.wait_timeout(state, left).expect("the provider gate");
+                    state = next;
+                    if timeout.timed_out() && state.completed == 0 {
+                        state.timed_out = true;
+                    }
+                }
+            } else {
+                let mut state = lock.lock().expect("the provider gate");
+                state.completed += 1;
+                wake.notify_all();
+            }
+            Ok(json!({ "claims": [] }))
+        }
+    });
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let mut request = run_request("run-parallel", imported, "Never.");
+    request.concurrency = NonZeroUsize::new(2).expect("two workers");
+    let started = ok(fixture.handle.start_ingest(&request).await);
+    assert_eq!(started.state, "completed", "the run completed: {started:?}");
+    let state = gate.0.lock().expect("the provider gate");
+    assert!(
+        !state.timed_out,
+        "another provider never completed while the first was gated"
+    );
+    assert!(
+        state.completed >= 1,
+        "a second provider completed while the first was gated"
+    );
+    assert_eq!(
+        state.started,
+        calls.load(Ordering::SeqCst),
+        "every extractor call entered the provider gate"
+    );
+}
+
 #[tokio::test]
 async fn chunks_cover_the_exact_source_bytes_with_versioned_identity() {
     let fixture = fixture().await;

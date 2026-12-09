@@ -3121,6 +3121,33 @@ mod tests {
         drop(held);
     }
 
+    /// Q02: the default host clock ends the settlement patience under a normal wake-driven
+    /// executor: the waiting task is woken at the deadline instead of relying on the executor to
+    /// re-poll a future that never registers a wake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_default_host_clock_ends_the_settlement_patience_with_a_wake() {
+        let world = world_on(&["acme"], HostServices::single_threaded()).await;
+        let tenant = &world.tenants["acme"];
+        let held = tenant.store.acquire_writer_exclusion().await;
+        let settled = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            settle_tenant(
+                &tenant.db.connection,
+                &tenant.store,
+                FenceWait::Skip,
+                world.repos.services(),
+                None,
+            ),
+        )
+        .await
+        .expect("the default clock ends the patience without a re-poll");
+        assert!(
+            matches!(settled, Ok(Settlement::Busy)),
+            "a held exclusion bounds the background pass"
+        );
+        drop(held);
+    }
+
     /// Q01-AC42/AC50/AC52: a release's drain registration and exclusion live in the surviving
     /// cleanup job, and the SQL finish runs there too, so cancelling the waiting caller neither
     /// empties the registry while R1/R2 mutate Git nor skips I2/I3.
