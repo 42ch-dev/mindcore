@@ -36,8 +36,8 @@ use mindcore_knowledge::store::{
 };
 use mindcore_spi::knowledge::{DocumentRef, KnowledgeError};
 use mindcore_sqlite::entry::{
-    read_intent_in, read_staged_commits, settle_intent, ClaimTarget, FindingRow, ReceiptState,
-    Settlement, WriteIntent,
+    read_intent_in, read_staged_commits, settle_intent, ClaimTarget, DependencyMove, FindingRow,
+    IntentTarget, ReceiptState, Settlement, StagedCommit, WriteIntent,
 };
 use serde::{Deserialize, Serialize};
 
@@ -127,25 +127,85 @@ pub async fn receipt_with(
     receipt_of(pool, store, &intent).await
 }
 
-/// The decider over a row the caller already holds.
+/// Where one receipt decision's Git reads run.
 ///
-/// [`receipt_with`] reads the row itself, which is the right shape for a caller that answers from
-/// `(principal_id, request_id)` alone. A caller that read the row moments before it decided — the
-/// sweeper selects the expired rows and reads each before it may release it — hands that snapshot
-/// here instead, so the tenant's single connection answers the row once per pass instead of twice.
-/// D41's freshness is untouched: the closing row read still compares `attempt_seq`, so a row that
-/// moved after the caller's read answers `in_flight` exactly as it would behind a fresh read.
-pub(crate) async fn receipt_of(
-    pool: &SqlitePool,
-    store: &GitDocumentStore,
-    intent: &WriteIntent,
-) -> SpokeResult<(Receipt, bool)> {
-    // 2. The persisted receipt wins: a repaired row answers the same state after every restart.
-    //    No write happened in this call — the receipt was stored before it began.
-    if let Some(stored) = intent.receipt {
-        return SpokeResult::Ok((answer(stored, ok!(stored_outcomes(intent))), false));
-    }
+/// The decider's evidence is one sequence, wherever it executes: an ordinary read offloads it to
+/// the host's worker so the awaiting task never blocks, and the release cleanup runs it directly on
+/// the worker that already owns Git — never on a queue that worker is occupying.
+pub(crate) enum ProofReads<'a> {
+    /// Through the host's worker seam.
+    Offloaded(&'a GitDocumentStore),
+    /// Directly on the calling worker, which owns the Git cleanup around it.
+    Direct(&'a GitDocumentStore),
+}
 
+impl ProofReads<'_> {
+    async fn read<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&GitDocumentStore) -> Result<T, KnowledgeError> + Send + 'static,
+    ) -> SpokeResult<T> {
+        match self {
+            Self::Offloaded(store) => document_job(store, job).await,
+            Self::Direct(store) => document(job(store)),
+        }
+    }
+}
+
+/// Where a decision's staged witness rows come from.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum WitnessSource<'a> {
+    /// Read per target, as an ordinary receipt read always has.
+    Live(&'a SqlitePool),
+    /// Read by the caller's SQL-only preparation, in target order.
+    Prepared(&'a [Vec<StagedCommit>]),
+}
+
+impl WitnessSource<'_> {
+    async fn rows(
+        &self,
+        index: usize,
+        intent: &WriteIntent,
+        target: &IntentTarget,
+    ) -> SpokeResult<Vec<StagedCommit>> {
+        match self {
+            Self::Live(pool) => {
+                read_staged_commits(
+                    pool,
+                    &intent.principal_id,
+                    &intent.request_id,
+                    &target.collection,
+                    &target.entry_id,
+                )
+                .await
+            }
+            Self::Prepared(rows) => SpokeResult::Ok(rows.get(index).cloned().unwrap_or_default()),
+        }
+    }
+}
+
+/// What the decider's evidence proves, before the caller writes anything.
+pub(crate) enum Decision {
+    /// The row already carries its terminal receipt.
+    Stored(ReceiptState),
+    /// A settled batch record decides the row.
+    Record(SettledRecord),
+    /// The head evidence proves this request published these outcomes.
+    Proven(Vec<Outcome>),
+    /// A batch is decided or an attempt can still publish.
+    InFlight,
+    /// No record, no proof, no decision and no live attempt; the caller's closing row read decides.
+    Undecided,
+}
+
+/// The decider's evidence, over reads the caller places and witness rows it supplies.
+pub(crate) async fn decide(
+    reads: &ProofReads<'_>,
+    witness: &WitnessSource<'_>,
+    intent: &WriteIntent,
+) -> SpokeResult<Decision> {
+    if let Some(stored) = intent.receipt {
+        return SpokeResult::Ok(Decision::Stored(stored));
+    }
     let scoped = ok!(operation(
         &intent.principal_id,
         &intent.collection,
@@ -153,31 +213,27 @@ pub(crate) async fn receipt_of(
     ));
     let legacy = ok!(legacy_operation(&intent.principal_id, &intent.request_id));
 
-    // 3. The transient facts are read first, then the monotone ones, then the row again (§2.2,
-    //    "The monotone facts are read last, and after the marker"): a settlement that lands before
-    //    the final settled read is always visible, one that lands after it is answered by the next
-    //    call, and a retry that installed a newer attempt anywhere in this call is caught by the
-    //    closing `attempt_seq` comparison.
     #[cfg(test)]
     gate::park_armed(
-        store.repository_path(),
+        reads.repository_path(),
         &format!("receipt-batch:{}", scoped.key()),
     );
-    let operation = ok!(decided_operation(store, scoped, legacy, &intent.collection).await);
-    let decided = ok!(document_job(store, {
-        let operation = operation.clone();
-        move |store| store.has_batch(&operation)
-    })
-    .await);
-
+    let operation = ok!(decided_operation(reads, scoped, legacy, &intent.collection).await);
+    let decided = ok!(reads
+        .read({
+            let operation = operation.clone();
+            move |store| store.has_batch(&operation)
+        })
+        .await);
     let live = match intent.attempt.as_deref() {
         Some(attempt) => {
             matches!(
-                ok!(document_job(store, {
-                    let attempt = attempt.to_owned();
-                    move |store| store.attempt_state(&attempt)
-                })
-                .await),
+                ok!(reads
+                    .read({
+                        let attempt = attempt.to_owned();
+                        move |store| store.attempt_state(&attempt)
+                    })
+                    .await),
                 Some(AttemptState::Live)
             )
         }
@@ -185,65 +241,94 @@ pub(crate) async fn receipt_of(
     };
     #[cfg(test)]
     gate::park_armed(
-        store.repository_path(),
+        reads.repository_path(),
         &format!("receipt-marker:{}", operation.key()),
     );
 
-    // A recorded candidate proved by `(base, candidate)`: one ref read when the head is the base
-    // (not published, in-flight poll cheap), outright publication when it is the candidate, and one
-    // ancestry query for any other head. The repair persists its answer.
-    let witness = ok!(head_evidence(pool, store, intent).await);
+    let evidence = ok!(head_evidence(reads, witness, intent).await);
 
     #[cfg(test)]
     gate::park_armed(
-        store.repository_path(),
+        reads.repository_path(),
         &format!("receipt-settled:{}", operation.key()),
     );
-    let settled = ok!(document_job(store, {
-        let operation = operation.clone();
-        move |store| store.settled_outcome(&operation)
-    })
-    .await);
+    let settled = ok!(reads
+        .read({
+            let operation = operation.clone();
+            move |store| store.settled_outcome(&operation)
+        })
+        .await);
+
     #[cfg(test)]
     gate::park_armed(
-        store.repository_path(),
+        reads.repository_path(),
         &format!("receipt-closing:{}", operation.key()),
     );
 
-    // 4. The settled record is the decision: it wins over a witness that suggests `committed` when
-    //    any target it names is unpublished, and its outcomes are what I2 persists.
     if let Some(record) = settled {
-        return settle_from_record(pool, store, intent, &record).await;
+        return SpokeResult::Ok(Decision::Record(record));
     }
-    if let Some(outcomes) = witness {
-        let wrote = ok!(repair(pool, store, intent, ReceiptState::Committed, &outcomes).await);
-        return SpokeResult::Ok((Receipt::Committed(outcomes), wrote));
+    if let Some(outcomes) = evidence {
+        return SpokeResult::Ok(Decision::Proven(outcomes));
     }
     if decided || live {
-        return SpokeResult::Ok((Receipt::InFlight, false));
+        return SpokeResult::Ok(Decision::InFlight);
     }
+    SpokeResult::Ok(Decision::Undecided)
+}
 
-    // 5. A generation that moved under this call can still be about to publish: a retry installs its
-    //    attempt before step 4b, so a `staged_commits` read taken while the row still named the old
-    //    attempt can be empty for a request whose newest attempt is between the install and the
-    //    insert. The closing row read is the guard: the same `attempt_seq` proves that no newer
-    //    attempt existed at any read this call made, so no candidate could be inserted unseen.
-    let closing = ok!(read_intent_in(
-        pool,
-        &intent.collection,
-        &intent.principal_id,
-        &intent.request_id,
-    )
-    .await);
-    if closing.map(|row| row.attempt_seq) != Some(intent.attempt_seq) {
-        return SpokeResult::Ok((Receipt::InFlight, false));
+impl ProofReads<'_> {
+    #[cfg(test)]
+    fn repository_path(&self) -> &std::path::Path {
+        match self {
+            Self::Offloaded(store) | Self::Direct(store) => store.repository_path(),
+        }
     }
+}
 
-    // 6. No settled record, no reachable candidate, no decision ref, no live attempt, and no newer
-    //    attempt: nothing published through this gate and nothing can publish. The witness is read
-    //    *after* the marker, so the only interleaving that could add a candidate — a step 4b that
-    //    precedes a publish that precedes a revocation — is already visible here.
-    SpokeResult::Ok((Receipt::Unknown, false))
+/// The decider over a row the caller already holds.
+///
+/// [`receipt_with`] reads the row itself, which is the right shape for a caller that answers from
+/// `(principal_id, request_id)` alone. A caller that read the row moments before it decided — the
+/// sweeper selects the expired rows and reads each before it may release it — hands that snapshot
+/// here instead, so the tenant's single connection answers the row once per pass instead of twice.
+/// D41's freshness is untouched: the closing row read compares `attempt_seq`, so a row that moved
+/// after the caller's read answers `in_flight` exactly as it would behind a fresh read.
+pub(crate) async fn receipt_of(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    intent: &WriteIntent,
+) -> SpokeResult<(Receipt, bool)> {
+    let reads = ProofReads::Offloaded(store);
+    let witness = WitnessSource::Live(pool);
+    let decision = match decide(&reads, &witness, intent).await {
+        SpokeResult::Ok(decision) => decision,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match decision {
+        Decision::Stored(stored) => {
+            SpokeResult::Ok((answer(stored, ok!(stored_outcomes(intent))), false))
+        }
+        Decision::Record(record) => settle_from_record(pool, store, intent, &record).await,
+        Decision::Proven(outcomes) => {
+            let wrote = ok!(repair(pool, store, intent, ReceiptState::Committed, &outcomes).await);
+            SpokeResult::Ok((Receipt::Committed(outcomes), wrote))
+        }
+        Decision::InFlight => SpokeResult::Ok((Receipt::InFlight, false)),
+        Decision::Undecided => {
+            let closing = ok!(read_intent_in(
+                pool,
+                &intent.collection,
+                &intent.principal_id,
+                &intent.request_id,
+            )
+            .await);
+            if closing.map(|row| row.attempt_seq) != Some(intent.attempt_seq) {
+                return SpokeResult::Ok((Receipt::InFlight, false));
+            }
+            SpokeResult::Ok((Receipt::Unknown, false))
+        }
+    }
 }
 
 /// Answer from a settled batch record, repairing the row before returning.
@@ -277,7 +362,7 @@ fn answer(stored: ReceiptState, outcomes: Vec<Outcome>) -> Receipt {
 /// then reads `incomplete` although every target the request names is published. The state is
 /// therefore derived from the assembled outcomes, so the stored receipt and the outcomes it travels
 /// with always agree: `committed` exactly when no named target is unpublished.
-fn terminal_state(outcomes: &[Outcome]) -> ReceiptState {
+pub(crate) fn terminal_state(outcomes: &[Outcome]) -> ReceiptState {
     if outcomes.iter().all(|outcome| outcome.published) {
         ReceiptState::Committed
     } else {
@@ -305,7 +390,10 @@ fn stored_outcomes(intent: &WriteIntent) -> SpokeResult<Vec<Outcome>> {
 /// A record names candidates, an intent names targets: a target re-staged twice has two record
 /// outcomes, and its honest answer is the published one. A record naming a target the intent never
 /// declared is a contradiction rather than an answer.
-fn outcomes_from_record(intent: &WriteIntent, record: &SettledRecord) -> SpokeResult<Vec<Outcome>> {
+pub(crate) fn outcomes_from_record(
+    intent: &WriteIntent,
+    record: &SettledRecord,
+) -> SpokeResult<Vec<Outcome>> {
     let declared = |collection: &str, entry_id: &str| {
         intent
             .targets
@@ -387,12 +475,12 @@ fn outcomes_from_record(intent: &WriteIntent, record: &SettledRecord) -> SpokeRe
 /// recorded candidate of the target is considered, so a later attempt cannot hide an earlier
 /// one's publication.
 async fn head_evidence(
-    pool: &SqlitePool,
-    store: &GitDocumentStore,
+    reads: &ProofReads<'_>,
+    witness: &WitnessSource<'_>,
     intent: &WriteIntent,
 ) -> SpokeResult<Option<Vec<Outcome>>> {
     let mut outcomes = Vec::with_capacity(intent.targets.len());
-    for target in &intent.targets {
+    for (index, target) in intent.targets.iter().enumerate() {
         let document_ref = DocumentRef {
             collection: target.collection.clone(),
             entry_id: target.entry_id.clone(),
@@ -401,11 +489,13 @@ async fn head_evidence(
         // publication whether or not any witness row survives. Reading the witness first would let
         // a failed witness read refuse the whole call before a head that proves the target by
         // itself is ever examined.
-        let Some(head) = ok!(document_job(store, {
-            let document_ref = document_ref.clone();
-            move |store| store.head_attribution(&document_ref)
-        })
-        .await) else {
+        let Some(head) = ok!(reads
+            .read({
+                let document_ref = document_ref.clone();
+                move |store| store.head_attribution(&document_ref)
+            })
+            .await)
+        else {
             return SpokeResult::Ok(None);
         };
         let head_self = head.attribution.as_ref().is_some_and(|attribution| {
@@ -423,14 +513,7 @@ async fn head_evidence(
             });
             continue;
         }
-        let witness = ok!(read_staged_commits(
-            pool,
-            &intent.principal_id,
-            &intent.request_id,
-            &target.collection,
-            &target.entry_id,
-        )
-        .await);
+        let witness = ok!(witness.rows(index, intent, target).await);
         let mut publication = None;
         for row in &witness {
             if row.base.as_deref() == Some(head.commit.as_str()) {
@@ -442,19 +525,21 @@ async fn head_evidence(
                 publication = Some((head.head.version, row.commit.clone()));
                 break;
             }
-            if ok!(document_job(store, {
-                let candidate = row.commit.clone();
-                let head = head.commit.clone();
-                move |store| store.reaches(&candidate, &head)
-            })
-            .await)
+            if ok!(reads
+                .read({
+                    let candidate = row.commit.clone();
+                    let head = head.commit.clone();
+                    move |store| store.reaches(&candidate, &head)
+                })
+                .await)
             {
                 publication = Some((
-                    ok!(document_job(store, {
-                        let commit = row.commit.clone();
-                        move |store| store.witness_version(&commit)
-                    })
-                    .await),
+                    ok!(reads
+                        .read({
+                            let commit = row.commit.clone();
+                            move |store| store.witness_version(&commit)
+                        })
+                        .await),
                     row.commit.clone(),
                 ));
                 break;
@@ -472,21 +557,22 @@ async fn head_evidence(
             Some(found) => Some(found),
             None if witness.is_empty() => {
                 let since = ok!(created_at_seconds(intent));
-                ok!(document_job(store, {
-                    let document_ref = document_ref.clone();
-                    let request_id = intent.request_id.clone();
-                    let principal_id = intent.principal_id.clone();
-                    move |store| {
-                        store.attributed_ancestor(
-                            &document_ref,
-                            &request_id,
-                            &principal_id,
-                            since,
-                            HISTORY_DEPTH,
-                        )
-                    }
-                })
-                .await)
+                ok!(reads
+                    .read({
+                        let document_ref = document_ref.clone();
+                        let request_id = intent.request_id.clone();
+                        let principal_id = intent.principal_id.clone();
+                        move |store| {
+                            store.attributed_ancestor(
+                                &document_ref,
+                                &request_id,
+                                &principal_id,
+                                since,
+                                HISTORY_DEPTH,
+                            )
+                        }
+                    })
+                    .await)
             }
             None => None,
         };
@@ -523,27 +609,29 @@ fn created_at_seconds(intent: &WriteIntent) -> SpokeResult<i64> {
 /// upgrade, the legacy principal-wide id for one decided before it. Reads fall back to the legacy
 /// id, so an already-decided batch is still recognized (and never decided a second time).
 pub(crate) async fn decided_operation(
-    store: &GitDocumentStore,
+    reads: &ProofReads<'_>,
     scoped: OperationId,
     legacy: OperationId,
     collection: &str,
 ) -> SpokeResult<OperationId> {
-    match document_job(store, {
-        let scoped = scoped.clone();
-        move |store| store.has_batch(&scoped)
-    })
-    .await
+    match reads
+        .read({
+            let scoped = scoped.clone();
+            move |store| store.has_batch(&scoped)
+        })
+        .await
     {
         SpokeResult::Ok(true) => SpokeResult::Ok(scoped),
         SpokeResult::Ok(false) => {
             // The legacy id is principal-wide: another Mind may have decided a batch under the
             // same caller id before the key moved. Follow it only when its own record names this
             // Mind's collection.
-            match document_job(store, {
-                let legacy = legacy.clone();
-                move |store| store.batch_collections(&legacy)
-            })
-            .await
+            match reads
+                .read({
+                    let legacy = legacy.clone();
+                    move |store| store.batch_collections(&legacy)
+                })
+                .await
             {
                 SpokeResult::Ok(Some(collections)) if collections == [collection] => {
                     SpokeResult::Ok(legacy)
@@ -553,11 +641,12 @@ pub(crate) async fn decided_operation(
                     // Settlement moves the decision into its durable record and deletes the
                     // decision ref; the legacy record is still this operation's proof when it
                     // names this Mind.
-                    match document_job(store, {
-                        let legacy = legacy.clone();
-                        move |store| store.settled_outcome(&legacy)
-                    })
-                    .await
+                    match reads
+                        .read({
+                            let legacy = legacy.clone();
+                            move |store| store.settled_outcome(&legacy)
+                        })
+                        .await
                     {
                         SpokeResult::Ok(Some(record))
                             if record
@@ -622,6 +711,22 @@ async fn repair(
 ) -> SpokeResult<bool> {
     // Git first: the moved set is data by the time I2 opens.
     let moves = ok!(deps::observe_dependency_moves(store, intent).await);
+    settle_proven(pool, intent, state, outcomes, &moves).await
+}
+
+/// Transaction I2 over owned inputs: the terminal receipt, the claims it proves, and the prepared
+/// dependency findings.
+///
+/// The Git half is already observed, so this is SQL only and can travel to the host's executor on
+/// its own — the release cleanup submits exactly this after its direct Git segment. `true` means
+/// this call wrote the terminal row.
+pub(crate) async fn settle_proven(
+    pool: &SqlitePool,
+    intent: &WriteIntent,
+    state: ReceiptState,
+    outcomes: &[Outcome],
+    moves: &[DependencyMove],
+) -> SpokeResult<bool> {
     let published = claim_targets(outcomes, true);
     let unpublished = claim_targets(outcomes, false);
     let findings: Vec<FindingRow<'_>> = outcomes
@@ -657,7 +762,7 @@ async fn repair(
             published: &published,
             unpublished: &unpublished,
             findings: &findings,
-            moves: &moves,
+            moves,
         },
     )
     .await);
@@ -733,7 +838,8 @@ mod tests {
             .expect("the scoped operation id");
         let legacy = mindcore_knowledge::store::operation_id("peer.acme", "req-replay")
             .expect("the legacy operation id");
-        let reject = match decided_operation(&store, scoped, legacy, "mind").await {
+        let reads = ProofReads::Offloaded(&store);
+        let reject = match decided_operation(&reads, scoped, legacy, "mind").await {
             SpokeResult::Reject(reject) => reject,
             SpokeResult::Ok(operation) => panic!("a failed probe cannot decide: {operation:?}"),
         };
@@ -1058,7 +1164,13 @@ mod tests {
         .expect("the other scoped id");
         assert_eq!(
             expect_ok(
-                decided_operation(&fixture.store, scoped_own, legacy.clone(), COLLECTION).await,
+                decided_operation(
+                    &ProofReads::Offloaded(&fixture.store),
+                    scoped_own,
+                    legacy.clone(),
+                    COLLECTION,
+                )
+                .await,
                 "the owning Mind",
             ),
             legacy,
@@ -1066,7 +1178,13 @@ mod tests {
         );
         assert_eq!(
             expect_ok(
-                decided_operation(&fixture.store, scoped_other, legacy, "mind:other").await,
+                decided_operation(
+                    &ProofReads::Offloaded(&fixture.store),
+                    scoped_other,
+                    legacy,
+                    "mind:other",
+                )
+                .await,
                 "another Mind",
             ),
             operation_id(
