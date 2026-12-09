@@ -20,6 +20,7 @@ use mindcore_base::ids::MindId;
 use mindcore_spi::host::{
     Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
 };
+use mindcore_spoke::entry::gate::remaining_fence_window;
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindKnowledgePort;
@@ -242,13 +243,41 @@ async fn a_queued_job_does_not_spend_the_fences_window() {
 /// AC: the acquisition's own wait is deducted from the window the fence behind it gets, so the
 /// acquisition plus that fence stay inside the one window the handle handed out.
 ///
-/// One actor drives it: a lease is held by a task and released after `HOLD`, the acquisition behind
-/// it measures what it spent, and the fence runs under the remainder — the production rule both
-/// guarded sites apply, with the production fence primitive.
+/// The rule is asserted directly, then exercised end to end: a lease held by a task and released
+/// after `HOLD`, the acquisition behind it measuring what it spent, and the fence running under the
+/// remainder. One actor, no contention.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_acquisition_wait_is_deducted_from_the_fence_window() {
     const HOLD: Duration = Duration::from_millis(60);
     const BUDGET: Duration = Duration::from_millis(400);
+
+    // The rule: what the wait spent is gone, and only the remainder reaches the fence.
+    let rule_started = Instant::now();
+    tokio::time::sleep(HOLD).await;
+    let remaining = remaining_fence_window(BUDGET, rule_started);
+    assert!(
+        remaining > Duration::ZERO && remaining < BUDGET,
+        "the remainder is a smaller window, never a restarted one: {remaining:?}"
+    );
+    assert!(
+        remaining <= BUDGET - HOLD,
+        "the wait is deducted, not refunded: {remaining:?}"
+    );
+    // A zero window, and one whose wait already used it, leave nothing at all.
+    assert_eq!(
+        remaining_fence_window(Duration::ZERO, rule_started),
+        Duration::ZERO
+    );
+    let spent_long_ago = rule_started
+        .checked_sub(BUDGET)
+        .expect("an instant before the window");
+    assert_eq!(
+        remaining_fence_window(BUDGET, spent_long_ago),
+        Duration::ZERO,
+        "an expired window is spent, not restarted"
+    );
+
+    // The same rule over a real acquisition, and the fence primitive under what it hands over.
     let dir = TempDir::new().expect("temporary root");
     let store = mindcore_sqlite::MindStore::open_with_acquire_timeout(
         &dir.path().join("authority.sqlite3"),
@@ -273,9 +302,7 @@ async fn an_acquisition_wait_is_deducted_from_the_fence_window() {
         .await
         .expect("the acquisition inside its own deadline");
     let spent = started.elapsed();
-    // The production rule: the fence behind this acquisition gets what the wait did not spend.
-    let remaining = BUDGET.saturating_sub(spent);
-
+    let fence_window = remaining_fence_window(BUDGET, started);
     assert!(
         spent >= HOLD,
         "the acquisition waited behind the held lease: {spent:?}"
@@ -285,20 +312,18 @@ async fn an_acquisition_wait_is_deducted_from_the_fence_window() {
         "and stayed inside its own deadline: {spent:?}"
     );
     assert!(
-        remaining > Duration::ZERO && remaining < BUDGET,
-        "the remainder is a smaller window, never a restarted one: {remaining:?}"
+        fence_window > Duration::ZERO && fence_window < BUDGET,
+        "{fence_window:?}"
     );
-    // The fence's deadline is the remainder from now, so it lands on the original window plus the
+    // The fence's deadline is that remainder from now, so it lands on the original window plus the
     // one read of the clock the rule itself makes (`spent` is measured before `now`).
     let now = Instant::now();
-    let deadline = now + remaining;
+    let deadline = now + fence_window;
     assert!(
         deadline <= started + BUDGET + Duration::from_millis(1),
         "acquisition plus fence fit the one window: {deadline:?} against {:?}",
         started + BUDGET
     );
-    // The fence primitive completes under the remainder it was handed; a deadline taken before the
-    // wait would already be spent by it.
     let committed = lease
         .fenced_until(deadline, |_fence| true, |stands| *stands)
         .expect("the fence opened inside the remainder");

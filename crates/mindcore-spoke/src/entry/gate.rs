@@ -280,6 +280,22 @@ struct PublishedJob<T> {
 type PublishedAfterCommit<T> =
     Box<dyn FnOnce(&mut mindcore_sqlite::ConnectionLease, &T) -> SpokeResult<()> + Send>;
 
+/// What a fence may still use of the window its acquisition was handed.
+///
+/// The acquisition's own wait is spent, not refunded: the fence that follows gets the remainder,
+/// and acquisition plus fence therefore fit the one window the handle handed out. A wait that
+/// already used the whole window — or a zero window — leaves nothing, which the fence answers with
+/// its deadline rather than a restarted one.
+///
+/// `doc(hidden)` for the regressions that pin the rule; it is not consumer API.
+#[doc(hidden)]
+pub fn remaining_fence_window(
+    window: std::time::Duration,
+    acquire_started: std::time::Instant,
+) -> std::time::Duration {
+    window.saturating_sub(acquire_started.elapsed())
+}
+
 /// The state one publication's worker owns: the tenant's leased connection and its exclusion.
 ///
 /// Both travel into the job together, and the accepted job opens the fence on that lease. A
@@ -994,7 +1010,7 @@ async fn steps(
         let guard = PublicationGuard {
             lease,
             ownership,
-            fence_window: window.saturating_sub(started.elapsed()),
+            fence_window: remaining_fence_window(window, started),
         };
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
@@ -1259,7 +1275,7 @@ pub(crate) async fn reconcile_document_metadata(
     };
     // What the wait for this lease spent stays spent: its fence gets only the remainder, started
     // when the job runs, so the host's queue is free and acquisition plus fence fit one window.
-    let fence_window = window.saturating_sub(started.elapsed());
+    let fence_window = remaining_fence_window(window, started);
     let answer = super::git_job(store, move |store| {
         let deadline = std::time::Instant::now() + fence_window;
         // The fence holds the head read and the row write together: a stale reader cannot recreate
