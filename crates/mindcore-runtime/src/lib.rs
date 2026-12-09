@@ -255,12 +255,8 @@ impl MindcoreServe {
     fn workflows(&self) -> Arc<SpiMindWorkflows> {
         let publish = Arc::clone(&self.publish);
         let binding = MemoryWorkflowBinding::new(self.store.pool(), self.reflections)
-            .with_publisher(move |targets| publish(targets))
-            .with_host_services(self.store.services().clone());
-        Arc::new(SpiMindWorkflows::with_host_services(
-            binding,
-            self.store.services().clone(),
-        ))
+            .with_publisher(move |targets| publish(targets));
+        Arc::new(SpiMindWorkflows::new(binding))
     }
 
     /// Compose the host's one execution composition for this surface.
@@ -351,8 +347,6 @@ impl MindcoreServe {
         {
             return SpokeResult::Reject(reject);
         }
-        let mut faces = faces;
-        faces.providers.services = self.store.services().clone();
         if faces.history && !faces.knowledge {
             return SpokeResult::Reject(SpokeReject {
                 code: SpokeRejectCode::InvalidInput,
@@ -374,6 +368,7 @@ impl MindcoreServe {
             engine,
             Arc::clone(&principals),
             faces.providers,
+            self.store.services().clone(),
             self.store.pool(),
         )
         .registrations();
@@ -399,7 +394,6 @@ impl MindcoreServe {
                     Arc::clone(&principals),
                     Arc::clone(&faces.principal_tenants),
                     self.reflections,
-                    self.store.services().clone(),
                 )
                 .registrations(),
             );
