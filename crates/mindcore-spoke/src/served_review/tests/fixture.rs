@@ -1,3 +1,5 @@
+use sqlx::Connection as _;
+
 pub(crate) use std::num::NonZeroU64;
 pub(crate) use std::sync::Arc;
 

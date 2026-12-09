@@ -10,6 +10,7 @@ use async_trait::async_trait;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_sqlite::TenantAuthorities;
+use mindcore_sqlite::TransactionGuard;
 use spoke_operations::{
     HistoryPort, HistoryPruneResult, HistoryRevisionDiff, HistoryRevisionList, SpokeResult,
 };
@@ -17,7 +18,6 @@ use spoke_schemas::{Principal, RevisionSnapshot, Scope};
 
 use crate::served_knowledge::{authorize_knowledge, refuse, storage_unavailable};
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
-use sqlx::Connection as _;
 
 /// The served history face's port: the caller's own live grant, then the wrapped port.
 ///
@@ -62,7 +62,7 @@ impl MindHistoryPort {
             Ok(lease) => lease,
             Err(_) => return storage_unavailable(),
         };
-        let mut tx = match lease.begin().await {
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -78,7 +78,10 @@ impl MindHistoryPort {
                 Ok(()) => SpokeResult::Ok(()),
                 Err(_) => storage_unavailable(),
             },
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                SpokeResult::Reject(reject)
+            }
         }
     }
 }
