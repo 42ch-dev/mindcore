@@ -2627,6 +2627,7 @@ async fn expired_lease_retry_takes_over_and_settles() {
         .rollback()
         .await
         .expect("rollback expired-lease settle");
+    drop(lease_of_tx_a2);
     assert_eq!(harness.count_pool("memory_reflections").await, 0);
     let status: String = sqlx::query_scalar!(
         "SELECT status FROM memory_receipts WHERE receipt_id = ?",
@@ -2918,6 +2919,7 @@ async fn settle_journal_storage_failure_reports_uncertain() {
     tx2.rollback()
         .await
         .expect("rollback erases nothing further");
+    drop(lease_of_tx2);
 
     let state: String = sqlx::query_scalar!(
         "SELECT state FROM memory_journal WHERE receipt_id = ?",

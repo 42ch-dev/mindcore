@@ -542,6 +542,7 @@ mod facts {
             "the Mind",
         );
         transaction.commit().await.expect("commit");
+        drop(lease);
         seed_grant(&db.connection, &["knowledge_read", "knowledge_write"]).await;
         let legacy = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
@@ -1185,6 +1186,7 @@ mod documents {
             "the Mind",
         );
         transaction.commit().await.expect("commit");
+        drop(lease);
         seed_grant(&db.connection, &["knowledge_read", "knowledge_write"]).await;
         expect_ok(
             mindcore_sqlite::entry::activate(&db.connection).await,
@@ -2932,6 +2934,7 @@ mod memory {
             .await
             .expect("space");
         transaction.commit().await.expect("commit the space");
+        drop(lease);
         sqlx::query(
             "INSERT INTO memory_subjects \
              (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
@@ -3315,6 +3318,7 @@ mod memory {
             .await
             .expect("receipts");
         check.rollback().await.expect("the verification rollback");
+        drop(lease);
         assert_eq!(stored, 0, "no candidate was committed");
         assert_eq!(receipts, 0, "no receipt was committed");
     }
@@ -3742,6 +3746,7 @@ mod cognition {
             .await
             .expect("space");
         transaction.commit().await.expect("commit the space");
+        drop(lease);
         sqlx::query(
             "INSERT INTO memory_subjects \
              (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
