@@ -199,6 +199,7 @@ async fn a_published_documents_metadata_row_is_not_a_listed_row_and_a_delete_kee
         "the ordinary list",
     );
     transaction.commit().await.expect("end the list");
+    drop(lease);
     assert!(
         listed.iter().all(|entry| entry.entry_id != "spec.source"),
         "the metadata row is not a knowledge row"
@@ -236,6 +237,7 @@ async fn a_published_documents_metadata_row_is_not_a_listed_row_and_a_delete_kee
         "the admission read",
     );
     transaction.commit().await.expect("end the read");
+    drop(lease);
     assert!(!admitted, "a deleted document is not admitted");
 
     // An older non-delete replay cannot recreate it: step 8 reads the host's own head.
@@ -639,6 +641,7 @@ async fn a_replay_restores_a_metadata_row_the_publish_committed() {
         "the admission read",
     );
     transaction.rollback().await.expect("end the read");
+    drop(lease);
     assert!(admitted, "review admission sees the document again");
 }
 
@@ -671,6 +674,7 @@ async fn an_existing_published_row_does_not_let_another_type_through_the_shared_
     assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
     assert_eq!(reason_of(&refused), DOCUMENT_NAMESPACE_RESERVED);
     transaction.rollback().await.expect("roll the write back");
+    drop(lease);
     assert_eq!(
         fixture.rows_of("spec.source").await,
         1,
@@ -805,6 +809,7 @@ async fn a_published_claim_admits_the_documents_metadata_row_and_no_other_claim_
         "the reserved claim",
     );
     tx.commit().await.expect("commit the claim");
+    drop(lease);
     let refused = expect_refused(
         reserved.try_seed_document("spec.reserved").await,
         "a metadata row under a reserved claim",
