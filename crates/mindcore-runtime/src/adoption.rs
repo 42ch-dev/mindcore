@@ -603,6 +603,9 @@ mod tests {
 
     use super::*;
 
+    // The fixture BEGINs on a lease; `begin_with` is SQLx's own entry on the leased connection.
+    use sqlx::Connection as _;
+
     const SHARED_SCOPE: &str = "spc_shared";
     const SOURCE_COLLECTION: &str = "shared";
     const DESTINATION_MIND: &str = "spc_destination";

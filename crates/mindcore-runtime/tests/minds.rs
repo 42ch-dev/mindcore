@@ -3,6 +3,9 @@
 //! path: a creation the owner reads back, refusals for a caller without a grant and an id
 //! never created, and identity across a reopen.
 
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _};
+
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_runtime::minds::{self, CreateMind};
@@ -115,24 +118,25 @@ async fn a_newer_store_refuses_by_name_at_the_runtime_boundary() {
         .close()
         .await;
 
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true),
-        )
+    // A test-owned connection on the same file: the store is closed, so this one is the only
+    // writer while the version row is recorded.
+    let mut raw = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .connect()
         .await
-        .expect("open a raw pool on the store file");
+        .expect("open a raw connection on the store file");
     sqlx::query(
         "INSERT INTO _sqlx_migrations \
          (version, description, success, checksum, execution_time) \
          VALUES (9999, 'newer than this build', TRUE, x'00', -1)",
     )
-    .execute(&pool)
+    .execute(&mut raw)
     .await
     .expect("record a version this build does not embed");
-    pool.close().await;
+    raw.close()
+        .await
+        .expect("close the raw connection on the store file");
 
     match MindStore::open(&path).await {
         Err(StoreError::Schema(refusal)) => {

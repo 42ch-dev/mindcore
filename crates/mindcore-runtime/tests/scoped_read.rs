@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
@@ -31,7 +31,7 @@ use mindcore_spoke::{
 };
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind, CARRIER_ENTRY_ID};
 use mindcore_sqlite::{
-    bind_caller, write_entry, MindStore, RoutedKnowledgeStore, TenantAuthorities,
+    bind_caller, write_entry, ConnectionHandle, MindStore, RoutedKnowledgeStore, TenantAuthorities,
 };
 use spoke_operations::{
     hydrate_knowledge, orchestrate_assemble_with_view, AssembleCapabilities, FindingPort,
@@ -79,7 +79,7 @@ fn v1(scope: &str, local: &str) -> String {
 
 struct Harness {
     _dir: TempDir,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     mind_store: MindStore,
     store: Arc<GitDocumentStore>,
     port: Arc<MindKnowledgePort>,
@@ -120,7 +120,7 @@ impl Harness {
         ));
         let harness = Self {
             _dir: dir,
-            pool: mind_store.pool(),
+            connection: mind_store.connection(),
             mind_store,
             store,
             port,
@@ -132,7 +132,12 @@ impl Harness {
     }
 
     async fn create_mind(&self, mind: &str) {
-        let mut tx = self.pool.begin().await.expect("begin");
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .expect("the store's connection");
+        let mut tx = lease.transaction().await.expect("begin");
         expect_ok(
             mindcore_sqlite::minds::create(
                 &mut tx,
@@ -146,6 +151,7 @@ impl Harness {
             "the Mind registry row",
         );
         tx.commit().await.expect("commit the Mind");
+        drop(lease);
         sqlx::query(
             "INSERT INTO memory_grants \
              (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -157,7 +163,13 @@ impl Harness {
         .bind(OWNER)
         .bind(json!(["knowledge_read", "knowledge_write"]).to_string())
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the store's connection"),
+        )
         .await
         .expect("seed the grant");
     }
@@ -198,7 +210,12 @@ impl Harness {
     async fn publish_document(&self, mind: &str, entry_id: &str, body: &str) {
         let collection = knowledge_collection_of(&MindId::new(mind));
         self.publish_head_only(mind, entry_id, body).await;
-        let mut tx = self.pool.begin().await.expect("begin the row");
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .expect("the store's connection");
+        let mut tx = lease.transaction().await.expect("begin the row");
         expect_ok(
             write_entry(
                 &mut tx,
@@ -226,8 +243,9 @@ impl Harness {
             "the document's disclosure record",
         );
         tx.commit().await.expect("commit the row");
+        drop(lease);
         expect_ok(
-            catch_up_collection(&self.pool, self.store.as_ref(), &collection).await,
+            catch_up_collection(&self.connection, self.store.as_ref(), &collection).await,
             "the projection walk",
         );
     }
@@ -256,7 +274,7 @@ impl Harness {
             .await
             .expect("a published update");
         expect_ok(
-            catch_up_collection(&self.pool, self.store.as_ref(), &collection).await,
+            catch_up_collection(&self.connection, self.store.as_ref(), &collection).await,
             "the projection walk",
         );
     }
@@ -285,7 +303,13 @@ impl Harness {
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the store's connection"),
+        )
         .await
         .expect("seed the note");
     }
@@ -1742,7 +1766,7 @@ async fn the_mind_facade_serves_the_scoped_surface_from_its_own_scope() {
     );
 
     expect_ok(
-        mindcore_spoke::entry::activation::activate(&harness.pool).await,
+        mindcore_spoke::entry::activation::activate(&harness.connection).await,
         "the tenant's knowledge claims",
     );
     let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&harness.authorities)));
@@ -1878,7 +1902,13 @@ async fn an_opened_mind_keeps_live_admission_before_identity_checks() {
     sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE space_id = ?")
         .bind(NOW)
         .bind(MIND)
-        .execute(&harness.pool)
+        .execute(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("the store's connection"),
+        )
         .await
         .expect("revoke the grants");
 

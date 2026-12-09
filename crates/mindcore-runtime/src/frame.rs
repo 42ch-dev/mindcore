@@ -1556,7 +1556,8 @@ mod tests {
             mindcore_sqlite::MindStore::open(&authority.directory.join("authority.sqlite3"))
                 .await
                 .unwrap();
-        let mut tx = authority.pool.begin().await.unwrap();
+        let mut lease = authority.connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
         match mindcore_sqlite::minds::create(
             &mut tx,
             &mindcore_sqlite::minds::CreateMind {
@@ -1571,6 +1572,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("{reject:?}"),
         }
         tx.commit().await.unwrap();
+        drop(lease);
         let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new("mind"));
         // A document the collection's catch-up would project, if it were ever allowed to run.
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
@@ -1599,7 +1601,7 @@ mod tests {
             "UPDATE memory_grants SET capabilities_json = '[\"recall\"]' \
              WHERE space_id = 'mind' AND principal_id = 'test'",
         )
-        .execute(&authority.pool)
+        .execute(&mut *authority.connection.acquire().await.unwrap())
         .await
         .expect("the narrowed grant");
 
@@ -1618,7 +1620,7 @@ mod tests {
         let projected: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE collection = ?")
                 .bind(&collection)
-                .fetch_one(&authority.pool)
+                .fetch_one(&mut *authority.connection.acquire().await.unwrap())
                 .await
                 .expect("the projection count");
         assert_eq!(
@@ -1650,7 +1652,8 @@ mod tests {
             mindcore_sqlite::MindStore::open(&authority.directory.join("authority.sqlite3"))
                 .await
                 .unwrap();
-        let mut tx = authority.pool.begin().await.unwrap();
+        let mut lease = authority.connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
         match mindcore_sqlite::minds::create(
             &mut tx,
             &mindcore_sqlite::minds::CreateMind {
@@ -1665,6 +1668,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("{reject:?}"),
         }
         tx.commit().await.unwrap();
+        drop(lease);
         let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new("mind"));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let documents = match repos.for_tenant("acme").await {
@@ -1688,7 +1692,7 @@ mod tests {
             .unwrap();
         documents.publish(&attempt, &staged).await.unwrap();
         match mindcore_spoke::entry::catchup::catch_up_collection(
-            &authority.pool,
+            &authority.connection,
             documents.as_ref(),
             &collection,
         )
@@ -1697,7 +1701,8 @@ mod tests {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("{reject:?}"),
         }
-        let mut tx = authority.pool.begin().await.unwrap();
+        let mut lease = authority.connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
         match mindcore_sqlite::write_entry(
             &mut tx,
             &collection,
@@ -1730,6 +1735,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("{reject:?}"),
         }
         tx.commit().await.unwrap();
+        drop(lease);
 
         let composition =
             match FrameComposition::for_authenticated_principal(principal("acme"), &repos).await {
@@ -1748,7 +1754,7 @@ mod tests {
             )
             .bind(&collection)
             .bind("spec.doc")
-            .execute(&authority.pool)
+            .execute(&mut *authority.connection.acquire().await.unwrap())
             .await
             .unwrap();
             release.notify_one();
@@ -1867,7 +1873,7 @@ mod tests {
             vectors: vec![],
         };
         assert!(matches!(
-            replace_document(&db.pool, None, &rows).await,
+            replace_document(&db.connection, None, &rows).await,
             SpokeResult::Ok(true)
         ));
         let mut visible = VisibleSet::new();
@@ -1902,8 +1908,9 @@ mod tests {
                 SpokeResult::Ok(value) => value,
                 SpokeResult::Reject(error) => panic!("{error:?}"),
             };
-        let pool = &composition.authority.pool;
-        let mut tx = pool.begin().await.unwrap();
+        let connection = &composition.authority.connection;
+        let mut lease = connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
         let mind = match mindcore_sqlite::minds::create(
             &mut tx,
             &mindcore_sqlite::minds::CreateMind {
@@ -1918,6 +1925,7 @@ mod tests {
             SpokeResult::Reject(error) => panic!("{error:?}"),
         };
         tx.commit().await.unwrap();
+        drop(lease);
         let other_tenant =
             match FrameComposition::for_authenticated_principal(principal("other"), &repos).await {
                 SpokeResult::Ok(value) => value,
@@ -1953,7 +1961,7 @@ mod tests {
         )
         .bind(&collection)
         .bind(&mind.carrier_entry_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *connection.acquire().await.unwrap())
         .await
         .unwrap();
         let mut fact: serde_json::Value = serde_json::from_str(&template).unwrap();
@@ -1965,7 +1973,7 @@ mod tests {
         hidden["owner"] = serde_json::json!("other");
         for (id, payload) in [("spec.rules", fact), ("private", hidden)] {
             sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) VALUES (?, ?, 1, ?, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
-                .bind(&collection).bind(id).bind(payload.to_string()).execute(pool).await.unwrap();
+                .bind(&collection).bind(id).bind(payload.to_string()).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         }
         for (id, successor, revoked) in [
             ("old", Some("spec.rules"), None),
@@ -1974,16 +1982,16 @@ mod tests {
             ("cycle-b", None, None),
         ] {
             sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at, superseded_by, revoked_at) VALUES (?, ?, 1, json_set(?, '$.entry_id', ?, '$.entry_type', 'rule'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', ?, ?)")
-                .bind(&collection).bind(id).bind(&template).bind(id).bind(successor).bind(revoked).execute(pool).await.unwrap();
+                .bind(&collection).bind(id).bind(&template).bind(id).bind(successor).bind(revoked).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         }
         sqlx::query("UPDATE knowledge_entries SET superseded_by = CASE entry_id WHEN 'cycle-a' THEN 'cycle-b' ELSE 'cycle-a' END WHERE collection = ? AND entry_id IN ('cycle-a', 'cycle-b')")
-            .bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         sqlx::query("UPDATE knowledge_entries SET superseded_by = 'private' WHERE collection = ? AND entry_id = 'spec.rules'")
-            .bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         sqlx::query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 513) \
             INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
             SELECT ?, 'soft-' || i, 1, json_set(?, '$.entry_id', 'soft-' || i, '$.entry_type', 'note'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM n")
-            .bind(&collection).bind(&template).execute(pool).await.unwrap();
+            .bind(&collection).bind(&template).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2016,9 +2024,9 @@ mod tests {
             matches!(loaded, SpokeResult::Ok(rules) if rules.rules.iter().any(|rule| rule.section_id == "keep") && rules.facts.iter().any(|fact| fact.entry_id == "spec.rules"))
         );
         let original: String = sqlx::query_scalar("SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.rules'")
-            .bind(&collection).fetch_one(pool).await.unwrap();
+            .bind(&collection).fetch_one(&mut *connection.acquire().await.unwrap()).await.unwrap();
         sqlx::query("UPDATE knowledge_entries SET revision = revision + 1, payload = json_set(payload, '$.disclosure', 'owner-private', '$.owner', 'other') WHERE collection = ? AND entry_id = 'spec.rules'")
-            .bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         assert!(matches!(
             composition
                 .read_rules(
@@ -2031,9 +2039,9 @@ mod tests {
             SpokeResult::Reject(_)
         ));
         sqlx::query("UPDATE knowledge_entries SET revision = revision + 1, payload = ? WHERE collection = ? AND entry_id = 'spec.rules'")
-            .bind(original).bind(&collection).execute(pool).await.unwrap();
+            .bind(original).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'outside', 'other', 'hidden', 'section')")
-            .bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2043,7 +2051,7 @@ mod tests {
             Suppression::Applicable
         );
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'outside-same', ?, 'missing', 'section')")
-            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2053,15 +2061,15 @@ mod tests {
             Suppression::Applicable
         );
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'outside-same'")
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'outside'")
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'binding-a', ?, 'spec.rules', 'note')")
-            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2082,7 +2090,7 @@ mod tests {
             matches!(loaded, SpokeResult::Ok(rules) if rules.rules.is_empty() && rules.facts.len() == 1)
         );
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'binding-c', ?, 'spec.rules', 'keep')")
-            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2093,11 +2101,11 @@ mod tests {
         );
         assert!(!decision.visible.contains("spec.rules", "note"));
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'binding-c'")
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'note', 'binding-b', ?, 'spec.rules', 'keep')")
-            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2115,7 +2123,7 @@ mod tests {
         );
         sqlx::query("DELETE FROM supersedes_index WHERE source_collection = ?")
             .bind(&collection)
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         let mut decision = match composition.admit_frame_content(mind.id.as_str()).await {
@@ -2184,7 +2192,7 @@ mod tests {
             Suppression::Conflict
         );
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'same-key', ?, 'spec.other', 'keep')")
-            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let replacement = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2200,12 +2208,12 @@ mod tests {
             Suppression::Applicable
         );
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'same-key'")
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'cycle-a', ?, 'spec.rules', 'note'), (?, 'spec.rules', 'note', 'cycle-b', ?, 'spec.rules', 'keep')")
             .bind(&collection).bind(&collection).bind(&collection).bind(&collection)
-            .execute(pool).await.unwrap();
+            .execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2223,7 +2231,7 @@ mod tests {
             Suppression::Applicable
         );
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id IN ('cycle-a', 'cycle-b')")
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         let lineage_document = DocumentRef {
@@ -2273,7 +2281,7 @@ mod tests {
             "UPDATE memory_grants SET capabilities_json = '[\"recall\"]' WHERE space_id = ?",
         )
         .bind(mind.id.as_str())
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.unwrap())
         .await
         .unwrap();
         assert!(matches!(
@@ -2287,7 +2295,7 @@ mod tests {
             "UPDATE memory_grants SET revoked_at = '2020-01-01T00:00:00Z' WHERE space_id = ?",
         )
         .bind(mind.id.as_str())
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.unwrap())
         .await
         .unwrap();
         assert!(matches!(

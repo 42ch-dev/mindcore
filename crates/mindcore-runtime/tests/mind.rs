@@ -24,7 +24,7 @@ use mindcore_runtime::{
     MindProviders, Recall,
 };
 use mindcore_spi::SpiError;
-use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
+use mindcore_sqlite::{ConnectionHandle, MindStore, SqliteMemoryRepository};
 use serde_json::{json, Map, Number, Value};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
@@ -69,7 +69,8 @@ async fn fixture() -> (TempDir, MindStore) {
 
 async fn freeze_space(store: &MindStore, space_id: &str) {
     let repo = SqliteMemoryRepository;
-    let mut tx = store.pool().begin().await.expect("begin");
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin");
     let mut space = repo
         .space(&mut tx, &SpaceId::new(space_id))
         .await
@@ -85,6 +86,7 @@ async fn freeze_space(store: &MindStore, space_id: &str) {
         "the freeze applies"
     );
     tx.commit().await.expect("commit");
+    drop(lease);
 }
 
 #[tokio::test]
@@ -272,7 +274,8 @@ async fn ensure_subject(store: &MindStore, space_id: &str) {
         "extensions": {},
     }))
     .expect("principal");
-    let mut tx = store.pool().begin().await.expect("begin the subject write");
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the subject write");
     let stage = adapter
         .ensure_subject(
             &mut tx,
@@ -282,25 +285,26 @@ async fn ensure_subject(store: &MindStore, space_id: &str) {
         .await;
     assert!(stage.is_ok(), "the subject registers: {stage:?}");
     tx.commit().await.expect("commit the subject");
+    drop(lease);
 }
 
-async fn count_records(pool: &sqlx::SqlitePool) -> i64 {
+async fn count_records(connection: &ConnectionHandle) -> i64 {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_records")
-        .fetch_one(pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("count record rows")
 }
 
-async fn count_intents(pool: &sqlx::SqlitePool) -> i64 {
+async fn count_intents(connection: &ConnectionHandle) -> i64 {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_journal")
-        .fetch_one(pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("count intent rows")
 }
 
-async fn intent_states(pool: &sqlx::SqlitePool) -> Vec<String> {
+async fn intent_states(connection: &ConnectionHandle) -> Vec<String> {
     sqlx::query_scalar::<_, String>("SELECT state FROM memory_journal")
-        .fetch_all(pool)
+        .fetch_all(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("intent states")
 }
@@ -351,7 +355,7 @@ async fn capture_review_then_recall_returns_the_record_for_the_named_subject() {
     let subject: String =
         sqlx::query_scalar("SELECT subject_id FROM memory_records WHERE record_id = ?")
             .bind(&record_id)
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("the record's subject row");
     assert_eq!(subject, SUBJECT);
@@ -427,12 +431,12 @@ async fn a_refused_publication_leaves_nothing_staged_and_the_same_key_then_settl
         "the publisher's Settlement refusal travels unchanged"
     );
 
-    assert_eq!(count_records(&store.pool()).await, 0, "no record row");
-    assert_eq!(count_intents(&store.pool()).await, 0, "no intent");
+    assert_eq!(count_records(&store.connection()).await, 0, "no record row");
+    assert_eq!(count_intents(&store.connection()).await, 0, "no intent");
     let status: String =
         sqlx::query_scalar("SELECT status FROM memory_candidates WHERE candidate_id = ?")
             .bind(&candidate_id)
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("the candidate row");
     assert_eq!(status, "pending", "the candidate stays pending");
@@ -446,8 +450,16 @@ async fn a_refused_publication_leaves_nothing_staged_and_the_same_key_then_settl
     );
     assert_eq!(reject.code, SpokeRejectCode::InternalError);
     assert_eq!(retry_class(&reject), "retryable");
-    assert_eq!(count_records(&store.pool()).await, 0, "still no record row");
-    assert_eq!(count_intents(&store.pool()).await, 0, "still no intent");
+    assert_eq!(
+        count_records(&store.connection()).await,
+        0,
+        "still no record row"
+    );
+    assert_eq!(
+        count_intents(&store.connection()).await,
+        0,
+        "still no intent"
+    );
 
     let working = ok(Mind::open(&store, &owner, &created.id).await)
         .with_journal_publisher(journal_dir(dir.path()));
@@ -459,12 +471,16 @@ async fn a_refused_publication_leaves_nothing_staged_and_the_same_key_then_settl
         "committed",
         "the same key settles after the refused publication"
     );
-    assert_eq!(count_records(&store.pool()).await, 1, "one record row");
+    assert_eq!(
+        count_records(&store.connection()).await,
+        1,
+        "one record row"
+    );
 
     let candidate_revision: i64 =
         sqlx::query_scalar("SELECT revision FROM memory_candidates WHERE candidate_id = ?")
             .bind(&candidate_id)
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("the consumed candidate row");
     assert_eq!(
@@ -480,12 +496,12 @@ async fn a_refused_publication_leaves_nothing_staged_and_the_same_key_then_settl
         "an identical review replays the recorded receipt"
     );
     assert_eq!(
-        count_records(&store.pool()).await,
+        count_records(&store.connection()).await,
         1,
         "a replay writes no second record"
     );
     assert_eq!(
-        count_intents(&store.pool()).await,
+        count_intents(&store.connection()).await,
         1,
         "a replay stages no second intent"
     );
@@ -545,7 +561,7 @@ async fn a_failed_journal_worker_answers_the_frozen_refusal() {
         Some("retryable")
     );
     assert_eq!(
-        count_records(&store.pool()).await,
+        count_records(&store.connection()).await,
         0,
         "a failed publication commits nothing"
     );
@@ -559,7 +575,7 @@ async fn the_journal_publication_runs_on_the_host_worker() {
     let (dir, store) = fixture().await;
     let store = store.with_host_services(mindcore_spi::HostServices::new(
         Arc::new(TokioTimer),
-        Arc::new(PoolWorker),
+        Arc::new(BlockingWorker),
     ));
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
@@ -587,7 +603,11 @@ async fn the_journal_publication_runs_on_the_host_worker() {
         "committed",
         "the composed worker answers the same receipt an inline composition does"
     );
-    assert_eq!(count_records(&store.pool()).await, 1, "one record row");
+    assert_eq!(
+        count_records(&store.connection()).await,
+        1,
+        "one record row"
+    );
     let ran_on = published_on
         .lock()
         .expect("publication record")
@@ -620,8 +640,8 @@ async fn the_served_promote_publication_runs_on_the_host_worker() {
     let record = Arc::clone(&published_on);
     let awaiting = std::thread::current().id();
     let journal_root = dir.path().to_path_buf();
-    let services = mindcore_spi::HostServices::new(Arc::new(TokioTimer), Arc::new(PoolWorker));
-    let binding = MemoryWorkflowBinding::new(store.pool(), false)
+    let services = mindcore_spi::HostServices::new(Arc::new(TokioTimer), Arc::new(BlockingWorker));
+    let binding = MemoryWorkflowBinding::new(store.connection(), false)
         .with_publisher(move |targets| {
             *record.lock().expect("publication record") = Some(std::thread::current().id());
             journal_dir(&journal_root)(targets)
@@ -682,7 +702,7 @@ async fn a_served_promote_join_failure_is_uncertain_after_staging() {
         }),
     );
     let journal_root = dir.path().to_path_buf();
-    let binding = MemoryWorkflowBinding::new(store.pool(), false)
+    let binding = MemoryWorkflowBinding::new(store.connection(), false)
         .with_publisher(move |targets| journal_dir(&journal_root)(targets))
         .with_host_services(services);
     let principal: Principal =
@@ -724,7 +744,7 @@ async fn a_served_promote_join_failure_is_uncertain_after_staging() {
         Some("retryable")
     );
     assert!(
-        count_intents(&store.pool()).await > 0,
+        count_intents(&store.connection()).await > 0,
         "the promote's staging is durable despite the failed publication"
     );
 }
@@ -735,7 +755,7 @@ async fn a_refused_settle_answers_outcome_uncertain_and_leaves_the_intent_pendin
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
     ensure_subject(&store, created.id.as_str()).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let journal_root = dir.path().to_path_buf();
     let handle = ok(Mind::open(&store, &owner, &created.id).await)
         .with_journal_publisher(journal_dir(&journal_root));
@@ -746,14 +766,14 @@ async fn a_refused_settle_answers_outcome_uncertain_and_leaves_the_intent_pendin
     )
     .await;
 
-    let interference_pool = pool.clone();
+    let interference_connection = connection.clone();
     let handle =
         ok(Mind::open(&store, &owner, &created.id).await).with_journal_publisher(move |targets| {
             journal_dir(&journal_root)(targets)?;
-            let interference_pool = interference_pool.clone();
+            let interference_connection = interference_connection.clone();
             let (registered, is_registered) = mpsc::channel::<()>();
             tokio::spawn(async move {
-                let acquire = interference_pool.acquire();
+                let acquire = interference_connection.acquire();
                 tokio::pin!(acquire);
                 std::future::poll_fn(|cx| {
                     let polled = std::future::Future::poll(acquire.as_mut(), cx);
@@ -789,12 +809,12 @@ async fn a_refused_settle_answers_outcome_uncertain_and_leaves_the_intent_pendin
     );
     assert_eq!(retry_class(&reject), "uncertain");
     assert_eq!(
-        intent_states(&pool).await,
+        intent_states(&connection).await,
         vec!["deferred".to_string()],
         "the intent is left unsettled, never silently applied"
     );
     assert_eq!(
-        count_records(&pool).await,
+        count_records(&connection).await,
         1,
         "the staged record is durable"
     );
@@ -811,7 +831,7 @@ async fn a_repeat_after_outcome_uncertain_continues_the_fold_and_settles() {
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
     ensure_subject(&store, created.id.as_str()).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let journal_root = dir.path().to_path_buf();
     let handle = ok(Mind::open(&store, &owner, &created.id).await)
         .with_journal_publisher(journal_dir(&journal_root));
@@ -822,14 +842,14 @@ async fn a_repeat_after_outcome_uncertain_continues_the_fold_and_settles() {
     )
     .await;
 
-    let interference_pool = pool.clone();
+    let interference_connection = connection.clone();
     let blocking =
         ok(Mind::open(&store, &owner, &created.id).await).with_journal_publisher(move |targets| {
             journal_dir(&journal_root)(targets)?;
-            let interference_pool = interference_pool.clone();
+            let interference_connection = interference_connection.clone();
             let (registered, is_registered) = mpsc::channel::<()>();
             tokio::spawn(async move {
-                let acquire = interference_pool.acquire();
+                let acquire = interference_connection.acquire();
                 tokio::pin!(acquire);
                 std::future::poll_fn(|cx| {
                     let polled = std::future::Future::poll(acquire.as_mut(), cx);
@@ -865,7 +885,7 @@ async fn a_repeat_after_outcome_uncertain_continues_the_fold_and_settles() {
     );
 
     sqlx::query("UPDATE memory_journal SET state = 'pending'")
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("restore the intent to pending");
     let working = ok(Mind::open(&store, &owner, &created.id).await)
@@ -879,12 +899,12 @@ async fn a_repeat_after_outcome_uncertain_continues_the_fold_and_settles() {
         "the same-key repeat continues the fold and settles"
     );
     assert_eq!(
-        count_records(&pool).await,
+        count_records(&connection).await,
         1,
         "the record is exactly the one the first attempt staged"
     );
     assert_eq!(
-        intent_states(&pool).await,
+        intent_states(&connection).await,
         vec!["applied".to_string()],
         "the intent is settled, never re-staged"
     );
@@ -916,7 +936,7 @@ async fn a_pending_candidate_at_a_non_one_revision_reviews_and_replays() {
 
     sqlx::query("UPDATE memory_candidates SET revision = 5 WHERE candidate_id = ?")
         .bind(&candidate_id)
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("raise the pending candidate revision");
 
@@ -931,7 +951,7 @@ async fn a_pending_candidate_at_a_non_one_revision_reviews_and_replays() {
     let stored: i64 =
         sqlx::query_scalar("SELECT revision FROM memory_candidates WHERE candidate_id = ?")
             .bind(&candidate_id)
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("the consumed candidate row");
     assert_eq!(stored, 6, "consumption bumped the imported revision");
@@ -1180,12 +1200,14 @@ async fn grant(store: &MindStore, space_id: &str, principal: &str, capabilities:
         created_at: Utc::now().to_rfc3339(),
         extensions: Map::new(),
     };
-    let mut tx = store.pool().begin().await.expect("begin the grant write");
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the grant write");
     SqliteMemoryRepository
         .insert_grant(&mut tx, &row)
         .await
         .expect("insert the grant");
     tx.commit().await.expect("commit the grant");
+    drop(lease);
 }
 
 #[tokio::test]
@@ -1418,11 +1440,11 @@ impl mindcore_runtime::Timer for TokioTimer {
     }
 }
 
-/// The runtime's blocking pool as the worker seam: the job runs off the awaiting
+/// The runtime's blocking seam as the worker seam: the job runs off the awaiting
 /// worker, which is where a publication must land.
-struct PoolWorker;
+struct BlockingWorker;
 
-impl mindcore_runtime::Blocking for PoolWorker {
+impl mindcore_runtime::Blocking for BlockingWorker {
     fn call(
         &self,
         job: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
@@ -1564,12 +1586,14 @@ async fn settle_never(store: &MindStore, space_id: &str, subject_id: &str) {
         created_at: Utc::now().to_rfc3339(),
         updated_at: Utc::now().to_rfc3339(),
     };
-    let mut tx = store.pool().begin().await.expect("begin the intent write");
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the intent write");
     SqliteMemoryRepository
         .insert_journal_intent(&mut tx, &row)
         .await
         .expect("insert the unsettled intent");
     tx.commit().await.expect("commit the intent");
+    drop(lease);
 }
 
 #[tokio::test]
@@ -1955,7 +1979,7 @@ impl mindcore_spi::Reasoner for PriorBasisReasoner {
 /// another subject while the snapshot is already past, so the refusal must come
 /// from the commit's space-level withhold.
 struct RecordingIntentReasoner {
-    pool: sqlx::SqlitePool,
+    connection: ConnectionHandle,
     space_id: String,
 }
 
@@ -1979,7 +2003,8 @@ impl mindcore_spi::Reasoner for RecordingIntentReasoner {
             created_at: Utc::now().to_rfc3339(),
             updated_at: Utc::now().to_rfc3339(),
         };
-        let mut tx = self.pool.begin().await.expect("begin the late intent");
+        let mut lease = self.connection.acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the late intent");
         SqliteMemoryRepository
             .insert_journal_intent(&mut tx, &row)
             .await
@@ -1987,6 +2012,7 @@ impl mindcore_spi::Reasoner for RecordingIntentReasoner {
         tx.commit()
             .await
             .map_err(|error| SpiError::InvalidInput(format!("late intent commit: {error}")))?;
+        drop(lease);
         Ok(prior_basis_verdict())
     }
 }
@@ -2046,7 +2072,7 @@ async fn an_intent_that_arrives_after_the_snapshot_refuses_the_commit() {
     let target = cognition_target(&created.carrier_entry_id);
 
     let reasoner = Arc::new(RecordingIntentReasoner {
-        pool: store.pool().clone(),
+        connection: store.connection(),
         space_id: created.id.as_str().to_string(),
     });
     let refuse = reject_of(deliberate(&store, &owner, &created.id, &target, reasoner).await);
@@ -2107,12 +2133,12 @@ async fn a_settled_replay_survives_any_unsettled_intent_in_the_space() {
         "the settled key replays beside the same subject's unsettled intent"
     );
     assert_eq!(
-        count_records(&store.pool()).await,
+        count_records(&store.connection()).await,
         1,
         "no second record is staged"
     );
     assert_eq!(
-        count_intents(&store.pool()).await,
+        count_intents(&store.connection()).await,
         2,
         "no second replay intent"
     );
@@ -2127,7 +2153,7 @@ async fn a_settled_replay_survives_any_unsettled_intent_in_the_space() {
         "the settled key replays beside another subject's unsettled intent"
     );
     assert_eq!(
-        count_records(&store.pool()).await,
+        count_records(&store.connection()).await,
         1,
         "still no second record"
     );
@@ -2165,15 +2191,19 @@ async fn a_fresh_review_is_refused_while_the_subjects_intent_is_unsettled() {
         Some(&json!("UNRECONCILED")),
         "a fresh review is withheld while the subject's intent is unsettled: {reject:?}"
     );
-    assert_eq!(count_records(&store.pool()).await, 0, "nothing is staged");
     assert_eq!(
-        count_intents(&store.pool()).await,
+        count_records(&store.connection()).await,
+        0,
+        "nothing is staged"
+    );
+    assert_eq!(
+        count_intents(&store.connection()).await,
         1,
         "only the pre-existing intent stands"
     );
 
     sqlx::query("UPDATE memory_journal SET state = 'applied'")
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("settle the outstanding intent");
     let reviewed = ok(handle
@@ -2328,7 +2358,7 @@ async fn publication_blocks_no_executor_progress_and_commits_after_it_confirms()
     // case names.
     let store = store.with_host_services(mindcore_spi::HostServices::new(
         Arc::new(TokioTimer),
-        Arc::new(PoolWorker),
+        Arc::new(BlockingWorker),
     ));
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
@@ -2381,7 +2411,7 @@ async fn publication_blocks_no_executor_progress_and_commits_after_it_confirms()
     }
     probe.await.expect("the probe joins");
     assert_eq!(
-        count_records(&observer.pool()).await,
+        count_records(&observer.connection()).await,
         0,
         "nothing commits before the publication confirms"
     );
@@ -2397,7 +2427,7 @@ async fn publication_blocks_no_executor_progress_and_commits_after_it_confirms()
 }
 
 /// Cancellation keeps transaction ownership until the started publication ends. The invariant
-/// is tested directly, not through the retry: the pool has exactly one connection, so while
+/// is tested directly, not through the retry: the store has exactly one connection, so while
 /// the first publication is parked the connection is free only if the cancelled attempt
 /// released its transaction early — and a witness acquisition observes that directly. The
 /// witness is spawned with a sentinel behind it: the sentinel finishes only after the runtime
@@ -2429,7 +2459,7 @@ async fn a_cancelled_review_keeps_the_transaction_until_the_publication_ends() {
     // after the awaiting task is cancelled.
     let store = store.with_host_services(mindcore_spi::HostServices::new(
         Arc::new(TokioTimer),
-        Arc::new(PoolWorker),
+        Arc::new(BlockingWorker),
     ));
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
@@ -2471,9 +2501,9 @@ async fn a_cancelled_review_keeps_the_transaction_until_the_publication_ends() {
     entry.await.expect("the entry signal arrived");
     review.abort();
 
-    let witness_pool = store.pool();
+    let witness_connection = store.connection();
     let witness = tokio::spawn(async move {
-        let connection = witness_pool
+        let connection = witness_connection
             .acquire()
             .await
             .expect("the witness acquisition");
@@ -2515,12 +2545,12 @@ async fn a_cancelled_review_keeps_the_transaction_until_the_publication_ends() {
     );
 
     assert_eq!(
-        count_records(&store.pool()).await,
+        count_records(&store.connection()).await,
         0,
         "the cancelled attempt rolled everything back"
     );
     assert_eq!(
-        count_intents(&store.pool()).await,
+        count_intents(&store.connection()).await,
         0,
         "no intent survives the cancellation"
     );
@@ -2536,12 +2566,12 @@ async fn a_cancelled_review_keeps_the_transaction_until_the_publication_ends() {
         "the same key settles after the cancelled attempt rolled back"
     );
     assert_eq!(
-        count_records(&store.pool()).await,
+        count_records(&store.connection()).await,
         1,
         "exactly one record across both attempts"
     );
     assert_eq!(
-        count_intents(&store.pool()).await,
+        count_intents(&store.connection()).await,
         1,
         "exactly one intent across both attempts"
     );
@@ -2730,14 +2760,14 @@ async fn an_anchorless_capture_is_refused_through_the_public_facade() {
         Some(SOURCE_ANCHOR_REQUIRED),
         "the refusal names the missing source anchor"
     );
-    let pool = store.pool();
+    let connection = store.connection();
     let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
-        .fetch_one(&pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("count candidates");
     assert_eq!(candidates, 0, "a refused capture stores nothing");
     assert_eq!(
-        count_intents(&pool).await,
+        count_intents(&connection).await,
         0,
         "a refused capture writes no intent"
     );
@@ -3088,7 +3118,7 @@ mod frame_refusal {
 
     struct MovingSession {
         inner: Arc<dyn mindcore_spi::frame::FrameSession>,
-        pool: sqlx::SqlitePool,
+        connection: ConnectionHandle,
         sql: &'static str,
         admissions: std::sync::atomic::AtomicUsize,
     }
@@ -3110,7 +3140,7 @@ mod frame_refusal {
             {
                 sqlx::query(self.sql)
                     .bind(mind_id)
-                    .execute(&self.pool)
+                    .execute(&mut *self.connection.acquire().await.expect("conn"))
                     .await
                     .unwrap();
             }
@@ -3122,7 +3152,7 @@ mod frame_refusal {
     /// every earlier comparison has read its inputs: only the served read set can stop the frame.
     struct RevokingSession {
         inner: Arc<dyn mindcore_spi::frame::FrameSession>,
-        pool: sqlx::SqlitePool,
+        connection: ConnectionHandle,
         principal: String,
         admissions: std::sync::atomic::AtomicUsize,
     }
@@ -3145,7 +3175,7 @@ mod frame_refusal {
             {
                 return Ok(Box::new(RevokingSnapshot {
                     inner: snapshot,
-                    pool: &self.pool,
+                    connection: &self.connection,
                     mind: mind_id.to_owned(),
                     principal: &self.principal,
                 }));
@@ -3156,7 +3186,7 @@ mod frame_refusal {
 
     struct RevokingSnapshot<'a> {
         inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
-        pool: &'a sqlx::SqlitePool,
+        connection: &'a ConnectionHandle,
         mind: String,
         principal: &'a str,
     }
@@ -3181,7 +3211,7 @@ mod frame_refusal {
             )
             .bind(&self.mind)
             .bind(self.principal)
-            .execute(self.pool)
+            .execute(&mut *self.connection.acquire().await.expect("conn"))
             .await
             .unwrap();
             Ok(heads)
@@ -3211,7 +3241,7 @@ mod frame_refusal {
     /// admitted read set moves after every earlier comparison has run.
     struct RetiringSession {
         inner: Arc<dyn mindcore_spi::frame::FrameSession>,
-        pool: sqlx::SqlitePool,
+        connection: ConnectionHandle,
         collection: String,
         entry_id: String,
         admissions: std::sync::atomic::AtomicUsize,
@@ -3235,7 +3265,7 @@ mod frame_refusal {
             {
                 return Ok(Box::new(RetiringSnapshot {
                     inner: snapshot,
-                    pool: &self.pool,
+                    connection: &self.connection,
                     collection: &self.collection,
                     entry_id: &self.entry_id,
                 }));
@@ -3246,7 +3276,7 @@ mod frame_refusal {
 
     struct RetiringSnapshot<'a> {
         inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
-        pool: &'a sqlx::SqlitePool,
+        connection: &'a ConnectionHandle,
         collection: &'a str,
         entry_id: &'a str,
     }
@@ -3269,7 +3299,7 @@ mod frame_refusal {
             )
             .bind(self.collection)
             .bind(self.entry_id)
-            .execute(self.pool)
+            .execute(&mut *self.connection.acquire().await.expect("conn"))
             .await
             .unwrap();
             Ok(heads)
@@ -3297,7 +3327,7 @@ mod frame_refusal {
 
     struct FillingSession {
         inner: Arc<dyn mindcore_spi::frame::FrameSession>,
-        pool: sqlx::SqlitePool,
+        connection: ConnectionHandle,
         hash: String,
         record_id: String,
         revision: u64,
@@ -3319,7 +3349,7 @@ mod frame_refusal {
                 == 1
             {
                 ok(mindcore_sqlite::vectors::upsert_record_vector(
-                    &self.pool,
+                    &mut *self.connection.acquire().await.expect("conn"),
                     &self.record_id,
                     &self.hash,
                     self.revision,
@@ -3522,7 +3552,8 @@ mod frame_refusal {
             reject_code(handle.assemble_mind_frame(&request, &deps, now, None).await),
             SpokeRejectCode::CapabilityPortMissing
         );
-        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(store.pool(), false));
+        let workflows =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(store.connection(), false));
         let owner: Principal =
             serde_json::from_value(json!({"principal_id": OWNER, "extensions": {}})).unwrap();
         let outsider: Principal =
@@ -3611,7 +3642,8 @@ mod frame_refusal {
         documents.publish(&attempt, &staged).await.unwrap();
         // The document's own disclosure record: the frame's layered read set names it, so a
         // retirement between admission and release is observable at the release checkpoint.
-        let mut tx = authority.pool.begin().await.unwrap();
+        let mut lease = authority.connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
         match mindcore_sqlite::write_entry(
             &mut tx,
             &collection,
@@ -3732,7 +3764,7 @@ mod frame_refusal {
         let tool_frame = ok(mindcore_runtime::frame_tool::assemble(
             &owner,
             &repos,
-            &store.pool(),
+            &store.connection(),
             false,
             tool_arguments.clone(),
         )
@@ -3753,7 +3785,7 @@ mod frame_refusal {
         let with_ext = ok(mindcore_runtime::frame_tool::assemble(
             &owner,
             &repos,
-            &store.pool(),
+            &store.connection(),
             false,
             tool_arguments.clone(),
         )
@@ -3776,7 +3808,7 @@ mod frame_refusal {
         match mindcore_runtime::frame_tool::assemble(
             &owner,
             &repos,
-            &store.pool(),
+            &store.connection(),
             false,
             tool_arguments,
         )
@@ -3793,9 +3825,9 @@ mod frame_refusal {
             SpokeResult::Ok(_) => panic!("a decision-bearing host_ext key must refuse"),
         }
 
-        let binding = MemoryWorkflowBinding::new(store.pool(), false);
-        let absent_binding = MemoryWorkflowBinding::new(store.pool(), false);
-        let failing_binding = MemoryWorkflowBinding::new(store.pool(), false);
+        let binding = MemoryWorkflowBinding::new(store.connection(), false);
+        let absent_binding = MemoryWorkflowBinding::new(store.connection(), false);
+        let failing_binding = MemoryWorkflowBinding::new(store.connection(), false);
         let serve = ok(mindcore_runtime::MindcoreServe::new(
             store,
             authorities,
@@ -3832,7 +3864,7 @@ mod frame_refusal {
         sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE space_id = ?")
             .bind(expiry.to_rfc3339())
             .bind(created.id.as_str())
-            .execute(&authority.pool)
+            .execute(&mut *authority.connection.acquire().await.expect("conn"))
             .await
             .unwrap();
         frame_request.watermark = None;
@@ -3935,7 +3967,7 @@ mod frame_refusal {
         sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE space_id = ?")
             .bind(now.to_rfc3339())
             .bind(created.id.as_str())
-            .execute(&authority.pool)
+            .execute(&mut *authority.connection.acquire().await.expect("conn"))
             .await
             .unwrap();
         assert!(matches!(
@@ -3946,7 +3978,7 @@ mod frame_refusal {
             "UPDATE memory_grants SET expires_at = NULL, revoked_at = NULL WHERE space_id = ?",
         )
         .bind(created.id.as_str())
-        .execute(&authority.pool)
+        .execute(&mut *authority.connection.acquire().await.expect("conn"))
         .await
         .unwrap();
         frame_request.watermark = Some(frame.watermark.clone());
@@ -3983,33 +4015,37 @@ mod frame_refusal {
             ),
         ] {
             frame_request.budget = budget;
-            let moving =
-                SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
-                    .with_frame_session(Arc::new(MovingSession {
-                        inner: session.clone(),
-                        pool: authority.pool.clone(),
-                        sql,
-                        admissions: std::sync::atomic::AtomicUsize::new(0),
-                    }));
+            let moving = SpiMindWorkflows::new(MemoryWorkflowBinding::new(
+                authority.connection.clone(),
+                false,
+            ))
+            .with_frame_session(Arc::new(MovingSession {
+                inner: session.clone(),
+                connection: authority.connection.clone(),
+                sql,
+                admissions: std::sync::atomic::AtomicUsize::new(0),
+            }));
             assert!(moving
                 .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
                 .await
                 .is_err());
             sqlx::query("UPDATE memory_grants SET revoked_at = NULL WHERE space_id = ?")
                 .bind(created.id.as_str())
-                .execute(&authority.pool)
+                .execute(&mut *authority.connection.acquire().await.expect("conn"))
                 .await
                 .unwrap();
         }
         frame_request.budget = 1000;
-        let releasing =
-            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
-                .with_frame_session(Arc::new(RevokingSession {
-                    inner: session.clone(),
-                    pool: authority.pool.clone(),
-                    principal: owner.principal_id.as_str().to_owned(),
-                    admissions: std::sync::atomic::AtomicUsize::new(0),
-                }));
+        let releasing = SpiMindWorkflows::new(MemoryWorkflowBinding::new(
+            authority.connection.clone(),
+            false,
+        ))
+        .with_frame_session(Arc::new(RevokingSession {
+            inner: session.clone(),
+            connection: authority.connection.clone(),
+            principal: owner.principal_id.as_str().to_owned(),
+            admissions: std::sync::atomic::AtomicUsize::new(0),
+        }));
         assert!(matches!(
             releasing.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
@@ -4023,21 +4059,23 @@ mod frame_refusal {
         );
         sqlx::query("UPDATE memory_grants SET revoked_at = NULL WHERE space_id = ?")
             .bind(created.id.as_str())
-            .execute(&authority.pool)
+            .execute(&mut *authority.connection.acquire().await.expect("conn"))
             .await
             .unwrap();
 
         // A single document that loses its disclosure between admission and release moves the
         // frame's admitted read set, so the release refuses with no rule body.
-        let retiring =
-            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
-                .with_frame_session(Arc::new(RetiringSession {
-                    inner: session.clone(),
-                    pool: authority.pool.clone(),
-                    collection: collection.clone(),
-                    entry_id: "frame.doc".to_owned(),
-                    admissions: std::sync::atomic::AtomicUsize::new(0),
-                }));
+        let retiring = SpiMindWorkflows::new(MemoryWorkflowBinding::new(
+            authority.connection.clone(),
+            false,
+        ))
+        .with_frame_session(Arc::new(RetiringSession {
+            inner: session.clone(),
+            connection: authority.connection.clone(),
+            collection: collection.clone(),
+            entry_id: "frame.doc".to_owned(),
+            admissions: std::sync::atomic::AtomicUsize::new(0),
+        }));
         assert!(matches!(
             retiring.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
@@ -4054,7 +4092,7 @@ mod frame_refusal {
         )
         .bind(collection.as_str())
         .bind("frame.doc")
-        .execute(&authority.pool)
+        .execute(&mut *authority.connection.acquire().await.expect("conn"))
         .await
         .unwrap();
         let new_doc = DocumentRef {
@@ -4070,16 +4108,18 @@ mod frame_refusal {
             attempt: &attempt,
         }).await.unwrap();
         frame_request.budget = 1000;
-        let moving =
-            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
-                .with_frame_session(Arc::new(PublishingSession {
-                    inner: session.clone(),
-                    documents: documents.clone(),
-                    attempt,
-                    candidate,
-                    after_admission: true,
-                    admissions: std::sync::atomic::AtomicUsize::new(0),
-                }));
+        let moving = SpiMindWorkflows::new(MemoryWorkflowBinding::new(
+            authority.connection.clone(),
+            false,
+        ))
+        .with_frame_session(Arc::new(PublishingSession {
+            inner: session.clone(),
+            documents: documents.clone(),
+            attempt,
+            candidate,
+            after_admission: true,
+            admissions: std::sync::atomic::AtomicUsize::new(0),
+        }));
         assert!(matches!(
             moving.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
@@ -4094,16 +4134,18 @@ mod frame_refusal {
                 attempt: &attempt,
             }).await.unwrap();
             frame_request.budget = budget;
-            let moving =
-                SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
-                    .with_frame_session(Arc::new(PublishingSession {
-                        inner: session.clone(),
-                        documents: documents.clone(),
-                        attempt,
-                        candidate,
-                        after_admission: false,
-                        admissions: std::sync::atomic::AtomicUsize::new(0),
-                    }));
+            let moving = SpiMindWorkflows::new(MemoryWorkflowBinding::new(
+                authority.connection.clone(),
+                false,
+            ))
+            .with_frame_session(Arc::new(PublishingSession {
+                inner: session.clone(),
+                documents: documents.clone(),
+                attempt,
+                candidate,
+                after_admission: false,
+                admissions: std::sync::atomic::AtomicUsize::new(0),
+            }));
             assert!(moving
                 .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
                 .await
@@ -4170,7 +4212,7 @@ mod frame_refusal {
              WHERE collection = ? AND entry_id = 'frame.doc' AND section_id = 'procedure'",
         )
         .bind(&collection)
-        .fetch_one(&authority.pool)
+        .fetch_one(&mut *authority.connection.acquire().await.expect("conn"))
         .await
         .unwrap();
         sqlx::query(
@@ -4179,7 +4221,7 @@ mod frame_refusal {
         )
         .bind("0".repeat(32))
         .bind(&collection)
-        .execute(&authority.pool)
+        .execute(&mut *authority.connection.acquire().await.expect("conn"))
         .await
         .unwrap();
         let unanchored_procedure = workflows
@@ -4200,7 +4242,7 @@ mod frame_refusal {
         )
         .bind(&procedure_digest)
         .bind(&collection)
-        .execute(&authority.pool)
+        .execute(&mut *authority.connection.acquire().await.expect("conn"))
         .await
         .unwrap();
         sqlx::query(
@@ -4209,7 +4251,7 @@ mod frame_refusal {
         )
         .bind(&collection)
         .bind(&collection)
-        .execute(&authority.pool)
+        .execute(&mut *authority.connection.acquire().await.expect("conn"))
         .await
         .unwrap();
         let superseded_procedure = workflows
@@ -4230,7 +4272,7 @@ mod frame_refusal {
                AND source_section_id = 'procedure'",
         )
         .bind(&collection)
-        .execute(&authority.pool)
+        .execute(&mut *authority.connection.acquire().await.expect("conn"))
         .await
         .unwrap();
         let identity = mindcore_spi::EmbeddingIdentity {
@@ -4255,7 +4297,7 @@ mod frame_refusal {
         ));
         let (record_id, revision) = before_fill.watermark.memory_snapshot[0].clone();
         ok(mindcore_sqlite::vectors::upsert_record_vector(
-            &authority.pool,
+            &mut *authority.connection.acquire().await.expect("conn"),
             &record_id,
             &hash,
             revision,
@@ -4268,16 +4310,18 @@ mod frame_refusal {
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
         ));
         frame_request.watermark = None;
-        let moving_vectors =
-            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
-                .with_frame_session(Arc::new(FillingSession {
-                    inner: Arc::new(VerifiedSession(session.clone(), false)),
-                    pool: authority.pool.clone(),
-                    hash: hash.clone(),
-                    record_id,
-                    revision,
-                    admissions: std::sync::atomic::AtomicUsize::new(0),
-                }));
+        let moving_vectors = SpiMindWorkflows::new(MemoryWorkflowBinding::new(
+            authority.connection.clone(),
+            false,
+        ))
+        .with_frame_session(Arc::new(FillingSession {
+            inner: Arc::new(VerifiedSession(session.clone(), false)),
+            connection: authority.connection.clone(),
+            hash: hash.clone(),
+            record_id,
+            revision,
+            admissions: std::sync::atomic::AtomicUsize::new(0),
+        }));
         assert!(matches!(
             moving_vectors.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
@@ -4287,11 +4331,11 @@ mod frame_refusal {
         let original_provenance: String =
             sqlx::query_scalar("SELECT provenance_json FROM memory_records WHERE space_id = ?")
                 .bind(created.id.as_str())
-                .fetch_one(&authority.pool)
+                .fetch_one(&mut *authority.connection.acquire().await.expect("conn"))
                 .await
                 .unwrap();
         sqlx::query("UPDATE memory_records SET provenance_json = json_set(provenance_json, '$.anchors[0].source_id', 'missing-source') WHERE space_id = ?")
-            .bind(created.id.as_str()).execute(&authority.pool).await.unwrap();
+            .bind(created.id.as_str()).execute(&mut *authority.connection.acquire().await.expect("conn")).await.unwrap();
         let rejected = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
@@ -4307,7 +4351,7 @@ mod frame_refusal {
         sqlx::query("UPDATE memory_records SET provenance_json = ? WHERE space_id = ?")
             .bind(original_provenance)
             .bind(created.id.as_str())
-            .execute(&authority.pool)
+            .execute(&mut *authority.connection.acquire().await.expect("conn"))
             .await
             .unwrap();
         let template: String = sqlx::query_scalar(
@@ -4315,13 +4359,13 @@ mod frame_refusal {
         )
         .bind(&collection)
         .bind(&created.carrier_entry_id)
-        .fetch_one(&authority.pool)
+        .fetch_one(&mut *authority.connection.acquire().await.expect("conn"))
         .await
         .unwrap();
         sqlx::query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 513) \
             INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
             SELECT ?, 'frame-soft-' || i, 1, json_set(?, '$.entry_id', 'frame-soft-' || i, '$.entry_type', 'note'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM n")
-            .bind(&collection).bind(&template).execute(&authority.pool).await.unwrap();
+            .bind(&collection).bind(&template).execute(&mut *authority.connection.acquire().await.expect("conn")).await.unwrap();
         let large = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
@@ -4339,7 +4383,7 @@ mod frame_refusal {
             "DELETE FROM knowledge_entries WHERE collection = ? AND entry_id LIKE 'frame-soft-%'",
         )
         .bind(&collection)
-        .execute(&authority.pool)
+        .execute(&mut *authority.connection.acquire().await.expect("conn"))
         .await
         .unwrap();
         for (id, anchor) in [
@@ -4394,7 +4438,7 @@ mod frame_refusal {
             payload["entry_type"] = json!("rule");
             payload["source_anchor"] = anchor;
             sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) VALUES (?, ?, 1, ?, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
-                .bind(&collection).bind(id).bind(payload.to_string()).execute(&authority.pool).await.unwrap();
+                .bind(&collection).bind(id).bind(payload.to_string()).execute(&mut *authority.connection.acquire().await.expect("conn")).await.unwrap();
             if id == "valid-anchor" {
                 let verified = workflows
                     .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
@@ -4422,7 +4466,7 @@ mod frame_refusal {
             sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
                 .bind(&collection)
                 .bind(id)
-                .execute(&authority.pool)
+                .execute(&mut *authority.connection.acquire().await.expect("conn"))
                 .await
                 .unwrap();
         }
@@ -4457,11 +4501,11 @@ mod frame_refusal {
             "SELECT record_id, provenance_json FROM memory_records WHERE space_id = ?",
         )
         .bind(created.id.as_str())
-        .fetch_one(&authority.pool)
+        .fetch_one(&mut *authority.connection.acquire().await.expect("conn"))
         .await
         .unwrap();
         sqlx::query("UPDATE memory_records SET provenance_json = json_set(provenance_json, '$.anchors', json('[]')) WHERE record_id = ?")
-            .bind(&record_id).execute(&authority.pool).await.unwrap();
+            .bind(&record_id).execute(&mut *authority.connection.acquire().await.expect("conn")).await.unwrap();
         frame_request.budget = 1;
         let halted = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Inject))
@@ -4475,7 +4519,7 @@ mod frame_refusal {
         sqlx::query("UPDATE memory_records SET provenance_json = ? WHERE record_id = ?")
             .bind(provenance)
             .bind(&record_id)
-            .execute(&authority.pool)
+            .execute(&mut *authority.connection.acquire().await.expect("conn"))
             .await
             .unwrap();
         assert!(!halted.completeness_flags.overflowed_rule_ids.is_empty());
@@ -4528,7 +4572,7 @@ mod frame_refusal {
             .any(|marker| marker == "unavailable:revision-tail"));
         assert!(!frame.completeness_flags.conflict_pending);
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'frame.doc', 'rule', 'frame-conflict-a', ?, 'frame.doc', 'note')")
-            .bind(&collection).bind(&collection).execute(&authority.pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *authority.connection.acquire().await.expect("conn")).await.unwrap();
         let suppressed = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
@@ -4548,7 +4592,7 @@ mod frame_refusal {
         ));
         frame_request.budget = 1000;
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'frame.doc', 'rule', 'frame-conflict-b', ?, 'frame.doc', 'rule')")
-            .bind(&collection).bind(&collection).execute(&authority.pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *authority.connection.acquire().await.expect("conn")).await.unwrap();
         let conflict_frame = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
@@ -4941,7 +4985,7 @@ async fn dismiss_publishes_settles_and_replays_the_candidate_it_consumed() {
     assert_eq!(dismissed["result"]["candidate_id"], candidate.as_str());
     assert_eq!(dismissed["result"]["outcome"], "dismissed");
     assert_eq!(
-        intent_states(&store.pool()).await,
+        intent_states(&store.connection()).await,
         vec!["applied".to_string()]
     );
     assert!(
@@ -4969,7 +5013,7 @@ async fn dismiss_publishes_settles_and_replays_the_candidate_it_consumed() {
         "the dismissal bumped the revision once"
     );
     assert_eq!(
-        intent_states(&store.pool()).await,
+        intent_states(&store.connection()).await,
         vec!["applied".to_string()],
         "the replay staged nothing"
     );
@@ -5007,7 +5051,7 @@ async fn a_dismissal_without_a_publisher_rolls_back_and_leaves_the_candidate_pen
     );
     assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
     assert_eq!(
-        count_intents(&store.pool()).await,
+        count_intents(&store.connection()).await,
         0,
         "no staged intent survives the rollback"
     );
@@ -5030,14 +5074,14 @@ async fn retain_a_pending_dismissal(
 ) {
     let owner = CallerId::new(OWNER);
     let publish = journal_dir(journal_root);
-    let interference_pool = store.pool();
+    let interference_connection = store.connection();
     let handle = ok(Mind::open(store, &owner, &MindId::new(space)).await).with_journal_publisher(
         move |targets| {
             publish(targets)?;
             let (registered, is_registered) = mpsc::channel::<()>();
-            let pool = interference_pool.clone();
+            let connection = interference_connection.clone();
             tokio::spawn(async move {
-                let acquire = pool.acquire();
+                let acquire = connection.acquire();
                 tokio::pin!(acquire);
                 std::future::poll_fn(|cx| {
                     let polled = std::future::Future::poll(acquire.as_mut(), cx);
@@ -5072,7 +5116,7 @@ async fn retain_a_pending_dismissal(
         "the first attempt leaves a retained receipt: {rejected:?}"
     );
     assert_eq!(
-        intent_states(&store.pool()).await,
+        intent_states(&store.connection()).await,
         vec!["deferred".to_string()],
         "the staging is durable and unsettled"
     );
@@ -5112,14 +5156,14 @@ async fn a_retained_receipt_without_a_publisher_keeps_the_uncertain_outcome() {
     );
     assert_eq!(retry_class(&retained), "uncertain");
     assert_eq!(
-        intent_states(&store.pool()).await,
+        intent_states(&store.connection()).await,
         vec!["deferred".to_string()],
         "the durable staging is left for the next recovery"
     );
     let status: String =
         sqlx::query_scalar("SELECT status FROM memory_candidates WHERE candidate_id = ?")
             .bind(&candidate)
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("the candidate row");
     assert_eq!(
@@ -5192,7 +5236,7 @@ async fn a_retained_receipt_keeps_the_uncertain_outcome_when_publication_fails()
     );
     assert_eq!(retry_class(&retained), "uncertain");
     assert_eq!(
-        intent_states(&store.pool()).await,
+        intent_states(&store.connection()).await,
         vec!["deferred".to_string()],
         "no failed recovery settled the intent"
     );
@@ -5226,7 +5270,7 @@ async fn a_retained_receipt_join_failure_keeps_its_exact_details() {
         Arc::new(TokioTimer),
         Arc::new(FailingWorker),
     ));
-    let pool = failing.pool();
+    let connection = failing.connection();
     let handle = ok(Mind::open(&failing, &owner, &created.id).await)
         .with_journal_publisher(journal_dir(dir.path()));
     let retained = reject_of(
@@ -5261,7 +5305,7 @@ async fn a_retained_receipt_join_failure_keeps_its_exact_details() {
         Some("retryable")
     );
     assert_eq!(
-        intent_states(&pool).await,
+        intent_states(&connection).await,
         vec!["deferred".to_string()],
         "the durable staging is left for the next recovery"
     );
@@ -5298,7 +5342,7 @@ async fn a_retained_dismissal_settles_once_across_a_store_reopen() {
         .await
         .expect("reopen the authority store");
     sqlx::query("UPDATE memory_journal SET state = 'pending'")
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("the recovered intent is pending again after the reopen");
 
@@ -5315,14 +5359,14 @@ async fn a_retained_dismissal_settles_once_across_a_store_reopen() {
     assert_eq!(settled["status"], "committed");
     assert_eq!(settled["result"]["outcome"], "dismissed");
     assert_eq!(
-        intent_states(&store.pool()).await,
+        intent_states(&store.connection()).await,
         vec!["applied".to_string()],
         "the recovered dismissal settled exactly one intent"
     );
     let revision: i64 =
         sqlx::query_scalar("SELECT revision FROM memory_candidates WHERE candidate_id = ?")
             .bind(&candidate)
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("the consumed candidate revision");
     assert_eq!(revision, 2, "the dismissal bumped the revision once");
@@ -5340,7 +5384,7 @@ async fn a_retained_dismissal_settles_once_across_a_store_reopen() {
         "the same key replays the committed receipt"
     );
     assert_eq!(
-        intent_states(&store.pool()).await,
+        intent_states(&store.connection()).await,
         vec!["applied".to_string()],
         "the replay staged nothing"
     );
@@ -5360,14 +5404,14 @@ async fn a_retained_dismissal_settles_once_across_a_store_reopen() {
 /// `OUTCOME_UNCERTAIN`, exactly the interrupted-recovery state a crash leaves behind.
 fn interrupting_publisher(
     journal_root: std::path::PathBuf,
-    pool: sqlx::SqlitePool,
+    connection: ConnectionHandle,
 ) -> impl Fn(&[Value]) -> Result<(), SpiError> + Send + Sync + 'static {
     move |targets| {
         journal_dir(&journal_root)(targets)?;
-        let pool = pool.clone();
+        let connection = connection.clone();
         let (registered, is_registered) = mpsc::channel::<()>();
         tokio::spawn(async move {
-            let acquire = pool.acquire();
+            let acquire = connection.acquire();
             tokio::pin!(acquire);
             std::future::poll_fn(|cx| {
                 let polled = std::future::Future::poll(acquire.as_mut(), cx);
@@ -5420,8 +5464,9 @@ async fn a_tombstone_cannot_be_overwritten_by_an_unsettled_older_correction() {
     let target = journal_root.join("records").join(format!("{record_id}.md"));
 
     // The correction stages and publishes, and its settlement is interrupted.
-    let interrupted = ok(Mind::open(&store, &owner, &created.id).await)
-        .with_journal_publisher(interrupting_publisher(journal_root.clone(), store.pool()));
+    let interrupted = ok(Mind::open(&store, &owner, &created.id).await).with_journal_publisher(
+        interrupting_publisher(journal_root.clone(), store.connection()),
+    );
     let refused = reject_of(
         interrupted
             .update_record(&record_update(
@@ -5439,7 +5484,7 @@ async fn a_tombstone_cannot_be_overwritten_by_an_unsettled_older_correction() {
         "the interrupted settlement answers the uncertain outcome: {refused:?}"
     );
     assert_eq!(
-        intent_states(&store.pool()).await,
+        intent_states(&store.connection()).await,
         vec!["applied".to_string(), "deferred".to_string()],
         "the update intent is durable and unsettled"
     );
@@ -5477,7 +5522,7 @@ async fn a_tombstone_cannot_be_overwritten_by_an_unsettled_older_correction() {
     let still_live: String =
         sqlx::query_scalar("SELECT content_json FROM memory_records WHERE record_id = ?")
             .bind(&record_id)
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("the record row");
     assert!(
@@ -5487,14 +5532,14 @@ async fn a_tombstone_cannot_be_overwritten_by_an_unsettled_older_correction() {
     let revision: i64 =
         sqlx::query_scalar("SELECT revision FROM memory_records WHERE record_id = ?")
             .bind(&record_id)
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("the record revision");
     assert_eq!(revision, 2, "the withheld deletion bumped nothing");
 
     // Once the update recovers, the deletion commits.
     sqlx::query("UPDATE memory_journal SET state = 'pending' WHERE state = 'deferred'")
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("restore the intent to pending");
     let working = ok(Mind::open(&store, &owner, &created.id).await)
@@ -5844,7 +5889,7 @@ async fn the_record_lifecycle_creates_reads_updates_promotes_and_tombstones() {
         "admin tombstone inclusion keeps the record"
     );
 
-    let states = intent_states(&store.pool()).await;
+    let states = intent_states(&store.connection()).await;
     assert_eq!(states.len(), 4, "create, update, promote and delete staged");
     assert!(states.iter().all(|state| state == "applied"));
 }
@@ -6144,7 +6189,7 @@ async fn knowledge_fixture_activated(activated: bool) -> KnowledgeFixture {
     )));
     let authority = ok(authorities.for_tenant(TENANT).await);
     if activated {
-        ok(mindcore_spoke::entry::activation::activate(&authority.pool).await);
+        ok(mindcore_spoke::entry::activation::activate(&authority.connection).await);
     }
     ok(repos.for_tenant(TENANT).await);
     let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
@@ -6285,7 +6330,7 @@ async fn collection_rows(store: &MindStore, collection: &str) -> Vec<(String, i6
         "SELECT entry_id, revision FROM knowledge_entries WHERE collection = ? ORDER BY entry_id",
     )
     .bind(collection)
-    .fetch_all(&store.pool())
+    .fetch_all(&mut *store.connection().acquire().await.expect("conn"))
     .await
     .expect("read the collection")
 }
@@ -6499,7 +6544,8 @@ fn limit(value: u32) -> std::num::NonZeroU32 {
 async fn seed_mind_rows(fixture: &KnowledgeFixture, rows: u32) -> String {
     let collection =
         mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
-    let mut tx = fixture.store.pool().begin().await.expect("begin the seed");
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the seed");
     for index in 0..rows {
         let mut row = entry(&format!("ke_{index:04}"), "page row");
         // Every third row is owner-private, half of them owned by another caller: the facade
@@ -6517,6 +6563,7 @@ async fn seed_mind_rows(fixture: &KnowledgeFixture, rows: u32) -> String {
         ok(mindcore_sqlite::write_entry(&mut tx, &collection, row, None).await);
     }
     tx.commit().await.expect("commit the seed");
+    drop(lease);
     collection
 }
 
@@ -6650,12 +6697,8 @@ async fn knowledge_list_page_refuses_a_foreign_or_stale_cursor() {
     // One row arrives between the pages.
     let collection =
         mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
-    let mut tx = fixture
-        .store
-        .pool()
-        .begin()
-        .await
-        .expect("begin the insert");
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the insert");
     ok(mindcore_sqlite::write_entry(
         &mut tx,
         &collection,
@@ -6664,6 +6707,7 @@ async fn knowledge_list_page_refuses_a_foreign_or_stale_cursor() {
     )
     .await);
     tx.commit().await.expect("commit the insert");
+    drop(lease);
     assert_eq!(
         reject_code(handle.knowledge_list_page(limit(2), Some(&cursor)).await),
         SpokeRejectCode::CursorInvalid,
@@ -6727,7 +6771,7 @@ async fn search_ranks_the_document_the_facade_wrote_and_refuses_a_revoked_grant(
          WHERE collection = ? AND entry_id = 'spec.notes'",
     )
     .bind(&collection)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("withhold the document");
     assert!(
@@ -6920,7 +6964,7 @@ async fn knowledge_list_page_refuses_a_cursor_after_the_grant_revision_moved() {
     )
     .bind(&fixture.mind)
     .bind(OWNER)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("move the grant revision");
     assert_eq!(moved.rows_affected(), 1, "the owner's live grant moved");
@@ -6955,7 +6999,7 @@ async fn knowledge_list_page_refuses_a_cursor_after_a_covering_grant_expires() {
     .bind(json!(["knowledge_read"]).to_string())
     .bind("2100-01-01T00:00:00.000Z")
     .bind("2026-12-03T00:00:00.000Z")
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("the second covering grant");
 
@@ -6965,7 +7009,7 @@ async fn knowledge_list_page_refuses_a_cursor_after_a_covering_grant_expires() {
     // Expiry by passage of time: the row and its revision stay exactly as they were.
     sqlx::query("UPDATE memory_grants SET expires_at = '2020-01-01T00:00:00Z' WHERE grant_id = ?")
         .bind(second)
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("the second grant expires");
 
@@ -7025,13 +7069,15 @@ async fn a_version_one_envelope_still_reads_back() {
         .publish(&attempt, &staged)
         .await
         .expect("a published head");
-    let mut tx = fixture.store.pool().begin().await.expect("begin");
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin");
     let mut disclosure = entry("spec.old", "docs/spec.old.md");
     disclosure.entry_type = "spec".to_owned();
     disclosure.revision = None;
     disclosure.source_anchor = None;
     ok(mindcore_sqlite::write_entry(&mut tx, &collection, disclosure, None).await);
     tx.commit().await.expect("commit the disclosure row");
+    drop(lease);
 
     let read = ok(handle.read_document("spec.old", 1).await);
     assert_eq!(read.bytes, text, "an old envelope still restores its bytes");
@@ -7125,7 +7171,7 @@ impl Embedder for FixedEmbedder {
 /// Reranks the prompted page in the order it was served, optionally moving every record's
 /// revision first: the release must then refuse the snapshot the recall started from.
 struct RerankReasoner {
-    move_records: Option<sqlx::SqlitePool>,
+    move_records: Option<ConnectionHandle>,
     asked: Arc<AtomicUsize>,
 }
 
@@ -7144,9 +7190,9 @@ impl mindcore_spi::Reasoner for RerankReasoner {
             .iter()
             .map(|record| record["record_id"].clone())
             .collect();
-        if let Some(pool) = &self.move_records {
+        if let Some(connection) = &self.move_records {
             sqlx::query("UPDATE memory_records SET revision = revision + 1")
-                .execute(pool)
+                .execute(&mut *connection.acquire().await.expect("conn"))
                 .await
                 .expect("move the page during rerank");
         }
@@ -7156,7 +7202,7 @@ impl mindcore_spi::Reasoner for RerankReasoner {
 
 /// Promotes the candidate citing the first prompted record, optionally moving that page first.
 struct PromoteReasoner {
-    move_records: Option<sqlx::SqlitePool>,
+    move_records: Option<ConnectionHandle>,
 }
 
 #[async_trait::async_trait]
@@ -7171,9 +7217,9 @@ impl mindcore_spi::Reasoner for PromoteReasoner {
             .as_str()
             .expect("the absorb page carries the evidence record")
             .to_string();
-        if let Some(pool) = &self.move_records {
+        if let Some(connection) = &self.move_records {
             sqlx::query("UPDATE memory_records SET revision = revision + 1")
-                .execute(pool)
+                .execute(&mut *connection.acquire().await.expect("conn"))
                 .await
                 .expect("move the cited page during absorb");
         }
@@ -7330,7 +7376,7 @@ async fn workflow_recall_context_refuses_a_page_that_moved_during_rerank() {
     let providers = MindProviders {
         embedder: Some(Arc::new(FixedEmbedder::new())),
         reasoner: Some(Arc::new(RerankReasoner {
-            move_records: Some(store.pool()),
+            move_records: Some(store.connection()),
             asked: Arc::new(AtomicUsize::new(0)),
         })),
         ..MindProviders::default()
@@ -7381,7 +7427,7 @@ async fn workflow_absorb_keeps_pending_and_replays_the_recorded_decision_after_r
          WHERE op = 'mindcore.absorb.decision' AND idempotency_key = ?",
     )
     .bind(key)
-    .fetch_one(&store.pool())
+    .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
     .await
     .expect("count the absorb decision markers");
     assert_eq!(markers, 1, "the pending decision is durable");
@@ -7466,7 +7512,7 @@ async fn workflow_absorb_settles_and_replays_after_reopen() {
         "a replay reports the run that consumed the candidate"
     );
     assert_eq!(
-        count_records(&store.pool()).await,
+        count_records(&store.connection()).await,
         2,
         "the replay settles no second record"
     );
@@ -7515,7 +7561,7 @@ async fn workflow_absorb_replays_the_capture_receipt_of_the_identical_body() {
         "absorb replays the capture receipt of the identical body"
     );
     let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
-        .fetch_one(&store.pool())
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("count candidate rows");
     assert_eq!(candidates, 1, "the replay captured nothing new");
@@ -7570,7 +7616,7 @@ async fn workflow_absorb_refuses_a_cited_page_that_moved_during_reasoning() {
     ensure_subject(&store, created.id.as_str()).await;
     let providers = MindProviders {
         reasoner: Some(Arc::new(PromoteReasoner {
-            move_records: Some(store.pool()),
+            move_records: Some(store.connection()),
         })),
         policy_hook: Some(Arc::new(AutoPolicy)),
         ..MindProviders::default()
@@ -7598,7 +7644,7 @@ async fn workflow_absorb_refuses_a_cited_page_that_moved_during_reasoning() {
         "the review revalidates the cited page: {refusal:?}"
     );
     assert_eq!(
-        count_records(&store.pool()).await,
+        count_records(&store.connection()).await,
         1,
         "a refused absorb settles nothing"
     );

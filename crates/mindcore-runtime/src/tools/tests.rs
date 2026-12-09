@@ -13,8 +13,11 @@ use mindcore_spi::{
     AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, DomainLens,
     MindCapabilities, MindWorkflows, SpiError,
 };
+use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{spoke_reject, validate_tool_arguments};
 use spoke_schemas::{CognitionRecord, Judgment, KnowledgeEntry, RetainedRecord};
+// The registry seed opens its own `BEGIN` on the leased connection.
+use sqlx::Connection as _;
 
 use super::*;
 
