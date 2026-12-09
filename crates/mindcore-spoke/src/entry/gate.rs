@@ -7378,6 +7378,9 @@ mod tests {
         let writer = Independent::new(&fixture);
         let anchor = format!("gate-fence:{PRINCIPAL}/{request_id}");
         root_gate.arm(&anchor);
+        // The handle's begin gate pauses the publication fence's own `BEGIN` after its first poll,
+        // so the phase is proved by the statement, not by the cleanup park that follows it.
+        let hold = fixture.db.connection.hold_next_begin();
 
         let connection = fixture.db.connection.clone();
         let write_store = fixture.store.clone();
@@ -7405,8 +7408,13 @@ mod tests {
         wait_parked(root.clone(), anchor.clone()).await;
         writer.hold_fence();
         root_gate.release(&anchor);
-        // The fence's `BEGIN` failed on the writer's lock and the worker entered its ordered
-        // release; the park proves the cleanup started, and the writer stays held.
+        // The fence's real `BEGIN` was polled: its answer is withheld by the gate while the writer
+        // keeps SQLite's write lock, so the statement can only answer the fence deadline.
+        tokio::time::timeout(std::time::Duration::from_secs(10), hold.entered())
+            .await
+            .expect("the publication fence's BEGIN was never polled");
+        hold.release();
+        // The deadline answers, and the worker enters its ordered release; the writer stays held.
         wait_parked(root, park.clone()).await;
         root_gate.release(&park);
         let answer = tokio::time::timeout(std::time::Duration::from_secs(10), writing)
@@ -7414,22 +7422,17 @@ mod tests {
             .expect("the cleanup did not answer under the held writer")
             .expect("the write task");
         let reject = expect_reject(answer, "the held writer's publication");
-        // The cleanup's own refusal is the answer: observed under the held writer as
-        // "the release transaction: … database is locked", never the fence's message.
         assert_eq!(
             reject.code,
             SpokeRejectCode::InternalError,
             "the cleanup's refusal is typed: {reject:?}"
         );
-        assert!(
-            reject.message.starts_with("the release transaction: "),
-            "the cleanup's own refusal did not reach the caller: {reject:?}"
-        );
-        assert!(
-            !reject
-                .message
-                .contains("the publication fence could not be completed"),
-            "the fence's message masked the cleanup's refusal: {reject:?}"
+        // The cleanup's own refusal is the whole answer. The driver text is this workspace's SQLx
+        // version's: if a dependency bump rewords it, pin the new observed text here, never a prefix.
+        assert_eq!(
+            reject.message,
+            "the release transaction: error returned from database: (code: 5) database is locked",
+            "the cleanup's own refusal did not reach the caller verbatim: {reject:?}"
         );
         // And the row it could not touch: still the caller's pending attempt, nothing released.
         assert_eq!(
