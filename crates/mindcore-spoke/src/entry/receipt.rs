@@ -781,7 +781,6 @@ fn claim_targets(outcomes: &[Outcome], published: bool) -> Vec<ClaimTarget<'_>> 
         .collect()
 }
 
-/// A document-store refusal is an internal failure of the receipt read, not a caller refusal.
 /// One synchronous Git read for the receipt, run on the host's worker.
 async fn document_job<T: Send + 'static>(
     store: &GitDocumentStore,
@@ -794,6 +793,7 @@ async fn document_job<T: Send + 'static>(
     }
 }
 
+/// A document-store refusal is an internal failure of the receipt read, not a caller refusal.
 fn document<T>(result: Result<T, KnowledgeError>) -> SpokeResult<T> {
     match result {
         Ok(value) => SpokeResult::Ok(value),

@@ -1825,7 +1825,7 @@ mod tests {
     /// The daemon's composition installs its own runtime as the completion executor: a fence the
     /// composition abandons returns the tenant's one connection, and a rollback it completes
     /// reports its real result. Neither path is driven by the thread that awaits a served call.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn the_daemon_composition_releases_a_refused_fences_connection() {
         use std::time::Duration;
 
@@ -1868,7 +1868,12 @@ mod tests {
                 .expect("the publication fence"),
             services,
         );
-        assert!(refused.complete(false).is_ok(), "the rollback completed");
+        // Completion belongs to a worker thread, never to the runtime thread that awaits the
+        // served call: the blocking pool drives it, so one runtime worker is enough.
+        let completed = tokio::task::spawn_blocking(move || refused.complete(false))
+            .await
+            .expect("the completion worker");
+        assert!(completed.is_ok(), "the rollback completed");
         let answer = tokio::time::timeout(
             Duration::from_secs(5),
             sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&pool),
