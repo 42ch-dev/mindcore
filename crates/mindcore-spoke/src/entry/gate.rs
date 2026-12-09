@@ -7679,7 +7679,8 @@ mod tests {
     }
 
     /// Q02 `I-000373`: `close` cannot overtake a publication worker parked before its receipt. The
-    /// drain registration is live then, and the receipt is durable before `close` resolves.
+    /// drain registration is live then; the poll that completes `close` observes it at zero, and an
+    /// independent connection afterwards finds the receipt persisted.
     #[tokio::test(flavor = "current_thread")]
     async fn close_waits_for_a_publication_parked_before_its_receipt() {
         let (services, _ran_on) = crate::entry::host_fixture::threaded();
@@ -7808,8 +7809,8 @@ mod tests {
 
     /// Q02 `I-000373`: a second external handle on the same database, opened through the public store
     /// API rather than cloned from the fixture's own. It exists while `close` is pending and is
-    /// dropped before close completes, so its presence does not keep `close` pending; the fixture's
-    /// `TenantDb` is never dropped.
+    /// dropped before close completes; the fixture's `TenantDb` is never dropped. This does not show
+    /// that close completes while that handle is still alive.
     #[tokio::test(flavor = "current_thread")]
     async fn close_is_independent_of_an_external_handle_on_the_same_database() {
         let (services, _ran_on) = crate::entry::host_fixture::threaded();
@@ -7916,8 +7917,9 @@ mod tests {
     }
 
     /// Q02 `I-000373`: `close` cannot overtake the worker's ordered release either: the worker is
-    /// parked inside its cleanup with the lease and its registration held, and the released intent
-    /// is durable before `close` resolves.
+    /// parked inside its cleanup with the lease and its registration held; the poll that completes
+    /// `close` observes the registration at zero, and an independent connection afterwards finds the
+    /// released intent.
     #[tokio::test(flavor = "current_thread")]
     async fn close_waits_for_a_publication_parked_inside_its_release() {
         let (services, _ran_on) = crate::entry::host_fixture::threaded();
