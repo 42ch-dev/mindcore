@@ -663,11 +663,28 @@ pub async fn record_staged_commits(
 ) -> SpokeResult<bool> {
     // An empty staging set writes nothing: the no-op answers before the connection is asked for,
     // so a contended store cannot turn it into a storage failure.
+    if commits.is_empty() {
+        return SpokeResult::Ok(true);
+    }
+    let mut lease = ok!(acquire(connection).await);
+    record_staged_commits_on(&mut lease, principal_id, request_id, attempt_seq, commits).await
+}
+
+/// The same witness write on a lease the caller already holds.
+///
+/// The caller takes the lease before the job that stages the candidate, so a blocked acquisition
+/// never queues behind a job no executor can poll; the statement order is unchanged.
+pub async fn record_staged_commits_on(
+    lease: &mut ConnectionLease,
+    principal_id: &str,
+    request_id: &str,
+    attempt_seq: i64,
+    commits: &[StagedCommit],
+) -> SpokeResult<bool> {
     let Some(collection) = commits.first().map(|commit| commit.collection.as_str()) else {
         return SpokeResult::Ok(true);
     };
-    let mut lease = ok!(acquire(connection).await);
-    ok!(begin(&mut lease, "the witness transaction").await);
+    ok!(begin(lease, "the witness transaction").await);
     let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "SELECT attempt_seq FROM write_intents \
          WHERE collection = ? AND principal_id = ? AND request_id = ? AND state = 'staging'",
@@ -675,12 +692,12 @@ pub async fn record_staged_commits(
     .bind(collection)
     .bind(principal_id)
     .bind(request_id)
-    .fetch_optional(&mut *lease)
+    .fetch_optional(&mut **lease)
     .await;
     match current {
         Ok(Some(sequence)) if sequence == attempt_seq => {}
         Ok(_) => {
-            ok!(commit(&mut lease, "the witness transaction").await);
+            ok!(commit(lease, "the witness transaction").await);
             return SpokeResult::Ok(false);
         }
         Err(error) => return storage("the write intent could not be read", &error),
@@ -702,13 +719,13 @@ pub async fn record_staged_commits(
         .bind(&commit.base)
         .bind(&commit.commit)
         .bind(&now)
-        .execute(&mut *lease)
+        .execute(&mut **lease)
         .await;
         if let Err(error) = inserted {
             return storage("the staged commit could not be recorded", &error);
         }
     }
-    ok!(commit(&mut lease, "the witness transaction").await);
+    ok!(commit(lease, "the witness transaction").await);
     SpokeResult::Ok(true)
 }
 

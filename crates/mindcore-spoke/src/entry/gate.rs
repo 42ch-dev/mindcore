@@ -59,10 +59,10 @@ use mindcore_spi::knowledge::{
 };
 use mindcore_spi::HostServices;
 use mindcore_sqlite::entry::{
-    read_claim, read_intent_in, record_staged_commits, settle_intent, AdmittedTarget, ClaimState,
-    ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState, IntentTarget, NewIntent,
-    ReceiptState, Settlement, StagedCommit, TargetOperation, WriteIntent, CLAIM_RESERVED,
-    LEGACY_OCCUPIED, REQUEST_ID_REQUIRED,
+    read_claim, read_intent_in, record_staged_commits_on, settle_intent, AdmittedTarget,
+    ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState, IntentTarget,
+    NewIntent, ReceiptState, Settlement, StagedCommit, TargetOperation, WriteIntent,
+    CLAIM_RESERVED, LEGACY_OCCUPIED, REQUEST_ID_REQUIRED,
 };
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 
@@ -796,8 +796,19 @@ async fn steps(
         let ownership = held
             .take()
             .expect("an installed attempt holds the write's ownership");
-        let worker_connection = connection.clone();
-        let (staged, ownership) = match super::git_job(store, {
+        // The witness is SQL on the tenant's one connection, and the lease is taken here — in the
+        // frame, before the job — rather than inside it: a blocking take there queues behind every
+        // caller already waiting on the handle, and the caller this job blocks is the one that has
+        // to run them. It travels into the job with the ownership, so the staged ref and its row
+        // stay one surviving step, and it returns to be dropped before the next target.
+        let mut lease = match super::acquire(connection).await {
+            SpokeResult::Ok(lease) => lease,
+            SpokeResult::Reject(reject) => {
+                ok!(unwind(connection, store, &observed, Some(ownership)).await);
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let (staged, ownership, lease) = match super::git_job(store, {
             let attribution = attribution.clone();
             let attempt = attempt.clone();
             let principal = request.principal_id.to_owned();
@@ -815,7 +826,9 @@ async fn steps(
                     &attribution,
                 ) {
                     Ok(candidate) => candidate,
-                    Err(error) => return (SpokeResult::Reject(stage_refusal(error)), ownership),
+                    Err(error) => {
+                        return (SpokeResult::Reject(stage_refusal(error)), ownership, lease)
+                    }
                 };
                 #[cfg(test)]
                 super::receipt::gate::park_armed(
@@ -826,11 +839,12 @@ async fn steps(
                     commit: staged.commit.0.clone(),
                     ..witness.clone()
                 };
-                // The witness is SQL on the job's own connection: the worker drives the future on
-                // this thread while SQLx runs it on the connection's worker, so the candidate is
-                // answerable only once the row is durable and no host round trip is needed.
-                let written = mindcore_sqlite::LocalExecutor::run(record_staged_commits(
-                    &worker_connection,
+                // The witness is SQL on the lease this job was handed: the worker drives the
+                // future on this thread while SQLx runs it on the connection's worker, so the
+                // candidate is answerable only once the row is durable and no host round trip is
+                // needed.
+                let written = mindcore_sqlite::LocalExecutor::run(record_staged_commits_on(
+                    &mut lease,
                     &principal,
                     &request_id,
                     attempt_seq,
@@ -843,18 +857,19 @@ async fn steps(
                     )),
                     SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
                 };
-                (answer, ownership)
+                (answer, ownership, lease)
             }
         })
         .await
         {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(reject) => {
                 ok!(unwind(connection, store, &observed, held.take()).await);
                 return SpokeResult::Reject(reject);
             }
         };
         held = Some(ownership);
+        drop(lease);
         let candidate = match staged {
             SpokeResult::Ok(candidate) => candidate,
             SpokeResult::Reject(reject) => {
@@ -1213,8 +1228,7 @@ pub(crate) async fn reconcile_document_metadata(
     // A caller that owes an answer waits; the background pass waits the same patience its
     // settlement does and leaves this document to the next pass, so a held fence never stalls the
     // pass or the daemon's shutdown. The patience is the acquisition deadline: the whole head read
-    // and row write run inside one accepted job on this connection.
-    let owned_connection = connection.clone();
+    // and row write run inside one accepted job on one lease.
     let document = DocumentRef {
         collection: collection.to_string(),
         entry_id: entry_id.to_string(),
@@ -1227,18 +1241,19 @@ pub(crate) async fn reconcile_document_metadata(
         super::sweep::FenceWait::Wait => None,
         super::sweep::FenceWait::Skip => Some(super::sweep::SETTLEMENT_FENCE_WAIT),
     };
+    // One window covers the lease and the fence that opens on it, so a writer that holds SQLite's
+    // write lock past the caller's patience leaves this document to the next pass. The lease is
+    // taken here, in the frame, before the job: a blocking take inside it would queue behind every
+    // caller already waiting on the handle, and the caller this job blocks is the one that has to
+    // run them.
+    let window = patience.unwrap_or_else(|| connection.acquire_timeout());
+    let deadline = std::time::Instant::now() + window;
+    let mut lease = match connection.acquire_with_timeout(window).await {
+        Ok(lease) => lease,
+        Err(_) if patience.is_some() => return Reconciled::Skipped,
+        Err(_) => return Reconciled::Failed,
+    };
     let answer = super::git_job(store, move |store| {
-        // One window covers the lease and the fence that opens on it, so a writer that holds
-        // SQLite's write lock past the caller's patience leaves this document to the next pass.
-        let window = patience.unwrap_or_else(|| owned_connection.acquire_timeout());
-        let deadline = std::time::Instant::now() + window;
-        let lease =
-            mindcore_sqlite::LocalExecutor::run(owned_connection.acquire_with_timeout(window));
-        let mut lease = match lease {
-            Ok(lease) => lease,
-            Err(_) if patience.is_some() => return Reconciled::Skipped,
-            Err(_) => return Reconciled::Failed,
-        };
         // The fence holds the head read and the row write together: a stale reader cannot recreate
         // a deleted document's row, and a pass cannot remove the row a republish just earned.
         let fused = lease.fenced_until(
