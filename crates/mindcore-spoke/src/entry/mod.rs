@@ -49,16 +49,39 @@ pub(crate) async fn begin_attempt_owned(
     store.begin_attempt_owned().await.map_err(host_failure)
 }
 
+/// One settlement's guards: the pooled fence transaction and the tenant ownership together.
+///
+/// They travel as one value into the accepted worker or into the abandonment owner, so neither
+/// guard can be left captured only by a callback the host may drop before it starts. The bundle
+/// outlives the rollback and the SQL settlement; the exclusion is released last.
+pub(crate) struct SettlementGuard {
+    pub(crate) fence: sqlx::Transaction<'static, sqlx::Sqlite>,
+    pub(crate) ownership: mindcore_knowledge::store::StoreOwnership,
+}
+
+impl SettlementGuard {
+    /// Hand the whole bundle to the host's executor: roll the transaction back, then release the
+    /// ownership — never the other way round, and never on the submitting thread.
+    fn abandon(self, services: &mindcore_spi::HostServices) {
+        let SettlementGuard { fence, ownership } = self;
+        services.completion().abandon(Box::new(move || {
+            let _ = futures_executor::block_on(fence.rollback());
+            drop(ownership);
+        }));
+    }
+}
+
 /// Run `job` under the tenant's publication fence on the host's worker.
 ///
-/// The fence travels into the job, which commits it when the work stands and rolls it back
-/// otherwise — before the connection is let go — so cancelling the waiting call neither releases
-/// the fence nor leaves the connection stranded. The answer carries the work's own result and the
+/// The bundle — the fence, the tenant writer exclusion and the drain registration — travels into
+/// the job, which commits the fence when the work stands and rolls it back otherwise before letting
+/// the connection go. A submission the host never starts abandons the same bundle through
+/// `Completion::abandon`, so cancelling the waiting call cannot release the exclusion before the
+/// rollback or leave a mutating job unregistered. The answer carries the work's own result and the
 /// completion's, so the caller reports each in its own words.
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
-    fence: sqlx::Transaction<'static, sqlx::Sqlite>,
-    registration: Option<mindcore_spi::WorkerRegistration>,
+    guard: SettlementGuard,
     job: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<(Result<T, E>, Result<(), String>), spoke_operations::SpokeReject>
 where
@@ -67,18 +90,14 @@ where
 {
     let job_services = services.clone();
     let release_services = services.clone();
-    let job_registration = registration.clone();
     mindcore_spi::off_caller_guarded(
         services,
-        fence,
-        move |transaction| {
-            // The host refused the job: the pooled transaction is released on the host's executor,
-            // never on the thread that made the submission.
-            mindcore_sqlite::Fence::new(transaction, release_services).abandon_with(registration);
-        },
-        move |cancelled: mindcore_spi::Cancelled, transaction| {
-            let _job_registration = job_registration;
-            let mut fence = mindcore_sqlite::Fence::new(transaction, job_services);
+        guard,
+        move |guard| guard.abandon(&release_services),
+        move |cancelled: mindcore_spi::Cancelled, guard: SettlementGuard| {
+            let SettlementGuard { fence, ownership } = guard;
+            let _job_ownership = ownership;
+            let mut fence = mindcore_sqlite::Fence::new(fence, job_services);
             // The accepted job owns the panic path too: it rolls back before the panic leaves this
             // worker, so `Fence::drop` stays the rejected-submission path only.
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -178,6 +197,30 @@ pub(crate) mod compile_probe {
 
     pub(crate) fn take() -> Vec<std::thread::ThreadId> {
         std::mem::take(&mut *RAN_ON.lock().expect("the compile probe"))
+    }
+}
+
+/// The one refusal an assembly whose halves name different host compositions answers.
+///
+/// A surface, a port, a frame and a handle each carry one composition; two of them disagreeing is a
+/// construction defect the host must fix, never a request the caller can retry.
+pub(crate) fn composition_refusal() -> spoke_operations::SpokeReject {
+    spoke_operations::SpokeReject {
+        code: spoke_operations::SpokeRejectCode::InternalError,
+        message: "the assembly cannot serve two host compositions".to_owned(),
+        details: None,
+    }
+}
+
+/// Whether `left` and `right` are the same host composition, for an assembly entry to check.
+pub fn ensure_same_composition(
+    left: &mindcore_spi::HostServices,
+    right: &mindcore_spi::HostServices,
+) -> spoke_operations::SpokeResult<()> {
+    if left.same_composition(right) {
+        spoke_operations::SpokeResult::Ok(())
+    } else {
+        spoke_operations::SpokeResult::Reject(composition_refusal())
     }
 }
 

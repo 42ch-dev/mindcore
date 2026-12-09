@@ -278,6 +278,14 @@ impl Mind {
         repos: &Arc<mindcore_spoke::entry::TenantRepos>,
         clock: Arc<dyn mindcore_spi::frame::FrameClock>,
     ) -> SpokeResult<Self> {
+        // One authority for the whole handle: the store it opened and the cache it serves must
+        // name the same composition, or the frame and the port would run on another host than the
+        // provider calls. A mismatch never builds a handle.
+        if let SpokeResult::Reject(reject) =
+            mindcore_spoke::ensure_same_composition(store.services(), repos.services())
+        {
+            return SpokeResult::Reject(reject);
+        }
         let composition = match FrameComposition::for_authenticated_principal_with_clock(
             principal.clone(),
             repos,
@@ -364,9 +372,27 @@ impl Mind {
 
     /// Compose the host's timer and worker seams for this handle: the same value
     /// every workflow call, its nested provider calls and its tools run on.
-    pub fn with_host_services(mut self, services: mindcore_spi::HostServices) -> Self {
+    ///
+    /// A handle opened without an authenticated frame or knowledge port has no component that
+    /// outlives this value, so the override aligns it. An authenticated handle retains a frame and
+    /// a port over the cache it was opened from; realigning those from here is impossible, so the
+    /// override is refused rather than mixing two compositions inside one handle.
+    pub fn with_host_services(
+        mut self,
+        services: mindcore_spi::HostServices,
+    ) -> Result<Self, SpokeReject> {
+        if self.providers.services.same_composition(&services) {
+            return Ok(self);
+        }
+        if self.frame.is_some() || self.port.is_some() {
+            return Err(SpokeReject {
+                code: SpokeRejectCode::InternalError,
+                message: "this handle cannot realign an authenticated composition".into(),
+                details: None,
+            });
+        }
         self.providers.services = services;
-        self
+        Ok(self)
     }
 
     /// One production run's extractor, reviewer and settlement policy. A run whose work is

@@ -528,6 +528,9 @@ pub struct HeadAttribution {
 pub struct PendingAttempt {
     store: GitDocumentStore,
     credential: Option<AttemptCredential>,
+    /// The tenant exclusion and drain registration the mint job held; they travel with the attempt
+    /// until it is installed or revoked, so no window leaves a mutating job unregistered.
+    ownership: Option<StoreOwnership>,
 }
 
 impl PendingAttempt {
@@ -539,10 +542,19 @@ impl PendingAttempt {
     }
 
     /// Confirmed installation: ownership moves to the intent's recovery path.
-    pub fn install(mut self) -> AttemptCredential {
-        self.credential
+    ///
+    /// The guards come back with the credential so the caller can keep them through the publication
+    /// it is about to make; dropping them here would release the exclusion before the fence.
+    pub fn install(mut self) -> (AttemptCredential, StoreOwnership) {
+        let credential = self
+            .credential
             .take()
-            .expect("the attempt is installed exactly once")
+            .expect("the attempt is installed exactly once");
+        let ownership = self
+            .ownership
+            .take()
+            .expect("a live attempt holds its cleanup ownership");
+        (credential, ownership)
     }
 }
 
@@ -552,13 +564,28 @@ impl Drop for PendingAttempt {
             return;
         };
         let store = self.store.clone();
+        let ownership = self.ownership.take();
         self.store
             .services()
             .completion()
             .abandon(Box::new(move || {
+                // The guards outlive the revocation: a drain cannot empty, and a competing writer
+                // cannot enter, while this attempt's marker is still being revoked.
+                let _ownership = ownership;
                 let _ = store.discard_sync(&credential);
             }));
     }
+}
+
+/// The guards one mutating job holds from its first Git mutation to its last SQL statement.
+///
+/// The tenant's writer exclusion is the ordering primitive; the drain registration keeps the host
+/// from releasing its store lock while a mutating job is still running. Both travel into the
+/// surviving job, so a cancelled caller cannot drop them out from under it.
+#[allow(dead_code)] // a holder: its fields exist to stay alive, not to be read
+pub struct StoreOwnership {
+    pub registration: Option<mindcore_spi::WorkerRegistration>,
+    pub exclusion: WriterExclusion,
 }
 
 /// One attempt's typed state, without exposing the repository or its refs.
@@ -755,22 +782,36 @@ impl GitDocumentStore {
     pub async fn begin_attempt_owned(
         &self,
     ) -> Result<Result<PendingAttempt, KnowledgeError>, mindcore_spi::SpiError> {
+        // The mint is a mutating job: the tenant exclusion and the drain registration are taken
+        // first and travel into it, so a revocation this window needs is never unregistered and a
+        // competing writer cannot publish under an attempt that is still being minted or revoked.
+        let exclusion = self.acquire_writer_exclusion().await;
+        let registration = self
+            .mutating_work_registry()
+            .map(|registry| registry.register());
         let owned = self.clone();
         mindcore_spi::off_caller_owned(self.services(), move |cancelled| {
+            let ownership = StoreOwnership {
+                registration,
+                exclusion,
+            };
             match owned.begin_attempt_sync() {
                 Ok(credential) => {
                     if cancelled.is_cancelled() {
-                        // The caller is gone: revoke here and answer the worker's own handoff of
-                        // nothing, so no guard can fire a second revocation.
+                        // The caller is gone: revoke here, with the guards still held, and answer
+                        // the worker's own handoff of nothing so no guard fires a second revocation.
+                        let _ownership = ownership;
                         let _ = owned.discard_sync(&credential);
                         Ok(PendingAttempt {
                             store: owned,
                             credential: None,
+                            ownership: None,
                         })
                     } else {
                         Ok(PendingAttempt {
                             store: owned,
                             credential: Some(credential),
+                            ownership: Some(ownership),
                         })
                     }
                 }
@@ -833,7 +874,28 @@ impl GitDocumentStore {
         request: StageRequest<'_>,
         attribution: &Attribution,
     ) -> Result<StagedCandidate, KnowledgeError> {
-        self.stage_attributed_sync(request, attribution)
+        // The stage is finite Git work that owns every byte it writes, so it runs on the host's
+        // worker: an awaiting task never runs it inline. The `_sync` twin stays the body for gate
+        // and cleanup jobs that already own the worker, and never resubmits.
+        let document = request.document.clone();
+        let path = request.path.to_owned();
+        let bytes = request.bytes.to_vec();
+        let expected_base = request.expected_base;
+        let attempt = request.attempt.clone();
+        let attribution = attribution.clone();
+        self.offloaded(move |store| {
+            store.stage_attributed_sync(
+                StageRequest {
+                    document: &document,
+                    path: &path,
+                    bytes: &bytes,
+                    expected_base,
+                    attempt: &attempt,
+                },
+                &attribution,
+            )
+        })
+        .await
     }
 
     /// [`Self::stage_attributed`]'s synchronous body: a blocking job calls this directly.
@@ -859,7 +921,22 @@ impl GitDocumentStore {
         lineage: Option<&LineageRecord>,
         require_atomic: bool,
     ) -> Result<BatchOutcome, KnowledgeError> {
-        self.publish_batch_typed_sync(operation, attempt, candidates, lineage, require_atomic)
+        // One compare-and-swap per target, all owned by the job: the async adapter never moves a
+        // head on the caller's thread. The `_sync` twin is the body for jobs that already own it.
+        let operation = operation.clone();
+        let attempt = attempt.clone();
+        let candidates = candidates.to_vec();
+        let lineage = lineage.cloned();
+        self.offloaded(move |store| {
+            store.publish_batch_typed_sync(
+                &operation,
+                &attempt,
+                &candidates,
+                lineage.as_ref(),
+                require_atomic,
+            )
+        })
+        .await
     }
 
     /// [`Self::publish_batch_typed`]'s synchronous body: a blocking job calls this directly.
@@ -2759,5 +2836,157 @@ mod tests {
             collection: "mind:contract".to_owned(),
             entry_id: entry_id.to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod host_offload_tests {
+    use super::*;
+    use std::any::Any;
+    use std::sync::Mutex;
+
+    use mindcore_spi::{
+        Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+    };
+
+    struct Pending;
+    impl Timer for Pending {
+        fn sleep(&self, _duration: std::time::Duration) -> DeadlineTimer {
+            DeadlineTimer::new(Box::pin(std::future::pending()))
+        }
+    }
+
+    /// One thread per job, and the thread each job ran on.
+    struct Recorded {
+        ran_on: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+    }
+    impl Blocking for Recorded {
+        fn call(
+            &self,
+            job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            let ran_on = Arc::clone(&self.ran_on);
+            let (send, recv) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                ran_on
+                    .lock()
+                    .expect("worker record")
+                    .push(std::thread::current().id());
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .map_err(BlockingJoin::new);
+                let _ = send.send(outcome);
+            });
+            BlockingOutcome::new(Box::pin(async move {
+                match recv.recv() {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(BlockingJoin::new(Box::new(()))),
+                }
+            }))
+        }
+    }
+
+    fn attribution() -> Attribution {
+        Attribution {
+            principal: "peer.acme".to_owned(),
+            session: "session-7".to_owned(),
+            request_id: "req-async".to_owned(),
+            digest: "0".repeat(64),
+            tool: "knowledge-port".to_owned(),
+            compiler: "canonical-knowledge/2".to_owned(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    /// Q01-AC45: the public async write adapters own their work and run it on the host's worker;
+    /// the `_sync` twins are the same bodies for a job that already owns the worker, so they submit
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_async_wrappers_offload_and_the_sync_twins_do_not() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let ran_on = Arc::new(Mutex::new(Vec::new()));
+        let services = HostServices::new(
+            Arc::new(Pending),
+            Arc::new(Recorded {
+                ran_on: Arc::clone(&ran_on),
+            }),
+        );
+        let store = GitDocumentStore::init(temp.path().join("knowledge.git"))
+            .expect("a bare repository")
+            .with_host_services(services);
+        let document = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.a".to_owned(),
+        };
+        let awaiting = std::thread::current().id();
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let staged = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/spec.a",
+                    bytes: b"# spec.a\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &attribution(),
+            )
+            .await
+            .expect("a staged candidate");
+        let submitted = ran_on.lock().expect("worker record").len();
+        assert!(
+            submitted >= 2,
+            "the attempt and the stage are host jobs: {submitted}"
+        );
+        assert!(
+            ran_on
+                .lock()
+                .expect("worker record")
+                .iter()
+                .all(|id| *id != awaiting),
+            "the async stage ran off the awaiting task"
+        );
+
+        // The sync twins are the same bodies, not a second submission.
+        let other = DocumentRef {
+            collection: "c1".to_owned(),
+            entry_id: "spec.b".to_owned(),
+        };
+        let attempt = store.begin_attempt_sync().expect("a synchronous attempt");
+        let staged_other = store
+            .stage_attributed_sync(
+                StageRequest {
+                    document: &other,
+                    path: "docs/spec.b",
+                    bytes: b"# spec.b\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &attribution(),
+            )
+            .expect("a synchronous stage");
+        assert_eq!(
+            ran_on.lock().expect("worker record").len(),
+            submitted,
+            "the synchronous twins submit nothing"
+        );
+
+        let operation = operation_id("peer.acme", "req-async").expect("an operation id");
+        let published = store
+            .publish_batch_typed(&operation, &attempt, &[staged_other], None, false)
+            .await
+            .expect("the batch published");
+        assert!(
+            published.is_committed(),
+            "the async batch publish moved its head: {published:?}"
+        );
+        assert_eq!(
+            ran_on.lock().expect("worker record").len(),
+            submitted + 1,
+            "the async batch publish is one host job"
+        );
+        assert!(
+            !staged.commit.0.is_empty(),
+            "the async stage answered a commit"
+        );
     }
 }

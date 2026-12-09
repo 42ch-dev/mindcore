@@ -547,7 +547,10 @@ impl Fixture {
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         (
             dir,
-            MindcoreServe::new(store, tenants, repos, false, |_targets| Ok(())),
+            expect_ok(
+                MindcoreServe::new(store, tenants, repos, false, |_targets| Ok(())),
+                "the serve assembly",
+            ),
         )
     }
 
@@ -4586,7 +4589,10 @@ mod tenant_boundary {
         faces.principal_tenants = principal_tenants;
         with(&mut faces);
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-        let serve = MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()));
+        let serve = expect_ok(
+            MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(())),
+            "the serve assembly",
+        );
         let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
         let host = TempDir::new().expect("host database");
         (surface, host)
@@ -4820,7 +4826,10 @@ mod tenant_boundary {
         faces.knowledge = true;
         faces.principals = principals;
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-        let serve = MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()));
+        let serve = expect_ok(
+            MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(())),
+            "the serve assembly",
+        );
         let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
         let session = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
 
@@ -8103,7 +8112,10 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         "the append wrote checkpoint 3 above the first prune's floor"
     );
     let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-    let serve = MindcoreServe::new(reopened, tenants, repos, false, |_targets| Ok(()));
+    let serve = expect_ok(
+        MindcoreServe::new(reopened, tenants, repos, false, |_targets| Ok(())),
+        "the serve assembly",
+    );
     let surface = history_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &HISTORY_CAPABILITIES).await;
     let dialer = &*session.adapter;
