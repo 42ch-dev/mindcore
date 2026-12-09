@@ -5,7 +5,7 @@
 //! tables, and an authoritative row beneath a rebuild — instead of injecting a fault
 //! (`projection-engine.md` §6).
 
-use sqlx::{AssertSqlSafe, Row, SqlitePool};
+use sqlx::{AssertSqlSafe, Row};
 use tempfile::TempDir;
 
 use mindcore_sqlite::projection::{
@@ -13,7 +13,7 @@ use mindcore_sqlite::projection::{
     DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow, VectorRow,
     DERIVED_SET,
 };
-use mindcore_sqlite::MindStore;
+use mindcore_sqlite::{ConnectionHandle, ConnectionLease, MindStore};
 use spoke_operations::SpokeResult;
 
 const DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -21,16 +21,22 @@ const COMMIT_1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const COMMIT_2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const COMPILER: &str = "canonical-knowledge/2";
 
+/// Holds a handle's connection for one fixture statement.
+async fn hold(connection: &ConnectionHandle) -> ConnectionLease {
+    connection.acquire().await.expect("the store's connection")
+}
+
 async fn store(temp: &TempDir, name: &str) -> MindStore {
     MindStore::open(&temp.path().join(name))
         .await
         .expect("a migrated store")
 }
 
-async fn columns_of(pool: &SqlitePool, table: &str) -> Vec<String> {
+async fn columns_of(connection: &ConnectionHandle, table: &str) -> Vec<String> {
+    let mut lease = hold(connection).await;
     let rows = sqlx::query("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
         .bind(table)
-        .fetch_all(pool)
+        .fetch_all(&mut *lease)
         .await
         .expect("read the table's columns");
     rows.iter().map(|row| row.get::<String, _>(0)).collect()
@@ -95,7 +101,7 @@ fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
 #[tokio::test]
 async fn the_seven_derived_tables_carry_the_declared_columns() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "shape").await.pool();
+    let connection = store(&temp, "shape").await.connection();
 
     let expected = [
         (
@@ -171,7 +177,7 @@ async fn the_seven_derived_tables_carry_the_declared_columns() {
     ];
     for (table, columns) in expected {
         assert_eq!(
-            columns_of(&pool, table).await,
+            columns_of(&connection, table).await,
             columns,
             "{table} columns in declared order"
         );
@@ -182,7 +188,7 @@ async fn the_seven_derived_tables_carry_the_declared_columns() {
     let indexed: Vec<String> = sqlx::query(
         "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'projection_cursors'",
     )
-    .fetch_all(&pool)
+    .fetch_all(&mut *hold(&connection).await)
     .await
     .expect("read the cursor indexes")
     .iter()
@@ -197,7 +203,7 @@ async fn the_seven_derived_tables_carry_the_declared_columns() {
     let fence_columns: Vec<String> = sqlx::query(
         "SELECT name FROM pragma_index_info('idx_projection_cursors_fence') ORDER BY seqno",
     )
-    .fetch_all(&pool)
+    .fetch_all(&mut *hold(&connection).await)
     .await
     .expect("read the fence index's columns")
     .iter()
@@ -243,11 +249,14 @@ async fn the_derived_set_names_the_seven_core_tables_and_no_authority() {
 #[tokio::test]
 async fn the_fence_holds_once_and_the_second_call_writes_nothing() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "fence").await.pool();
+    let connection = store(&temp, "fence").await.connection();
 
     let first = projection(1, COMMIT_1);
     assert!(
-        expect_ok(replace_document(&pool, None, &first).await, "first apply"),
+        expect_ok(
+            replace_document(&connection, None, &first).await,
+            "first apply"
+        ),
         "the first projection of a document admits its cursor"
     );
 
@@ -259,7 +268,7 @@ async fn the_fence_holds_once_and_the_second_call_writes_nothing() {
     let second = projection(2, COMMIT_2);
     assert!(
         expect_ok(
-            replace_document(&pool, Some(&predecessor), &second).await,
+            replace_document(&connection, Some(&predecessor), &second).await,
             "second apply"
         ),
         "the fence holds against the exact predecessor triple"
@@ -269,13 +278,13 @@ async fn the_fence_holds_once_and_the_second_call_writes_nothing() {
     let third = projection(3, COMMIT_1);
     assert!(
         !expect_ok(
-            replace_document(&pool, Some(&predecessor), &third).await,
+            replace_document(&connection, Some(&predecessor), &third).await,
             "lost fence"
         ),
         "a second call against the same predecessor reports no change"
     );
 
-    let stored = expect_ok(read_document(&pool, "c1", "spec.a").await, "read")
+    let stored = expect_ok(read_document(&connection, "c1", "spec.a").await, "read")
         .expect("the document is projected");
     assert_eq!(stored.document.version, 2, "the lost fence wrote no row");
     assert_eq!(stored.document.commit, COMMIT_2);
@@ -315,12 +324,12 @@ async fn the_fence_holds_once_and_the_second_call_writes_nothing() {
         overwrite.sections[0].section_id = "overwrote".to_string();
         assert!(
             !expect_ok(
-                replace_document(&pool, Some(&stale), &overwrite).await,
+                replace_document(&connection, Some(&stale), &overwrite).await,
                 label
             ),
             "{label} must not hold the fence"
         );
-        let unchanged = expect_ok(read_document(&pool, "c1", "spec.a").await, "read")
+        let unchanged = expect_ok(read_document(&connection, "c1", "spec.a").await, "read")
             .expect("the document is still projected");
         assert_eq!(
             unchanged.document.version, 2,
@@ -349,11 +358,11 @@ async fn the_fence_holds_once_and_the_second_call_writes_nothing() {
 #[tokio::test]
 async fn a_rebuild_stamps_the_compiler_and_an_ordinary_step_leaves_it_alone() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "stamp").await.pool();
+    let connection = store(&temp, "stamp").await.connection();
 
-    async fn stamp(pool: &SqlitePool) -> Option<String> {
+    async fn stamp(connection: &ConnectionHandle) -> Option<String> {
         sqlx::query_scalar("SELECT value FROM projection_meta WHERE key = 'compiler'")
-            .fetch_optional(pool)
+            .fetch_optional(&mut *hold(connection).await)
             .await
             .expect("the stamp read")
     }
@@ -361,8 +370,12 @@ async fn a_rebuild_stamps_the_compiler_and_an_ordinary_step_leaves_it_alone() {
     // A cursor written by the previous compiler: the state §3.2 detects.
     let mut seeded = projection(1, COMMIT_1);
     seeded.document.compiler = "canonical-knowledge/1".to_string();
-    expect_ok(replace_document(&pool, None, &seeded).await, "seed");
-    assert_eq!(stamp(&pool).await, None, "an ordinary step stamps nothing");
+    expect_ok(replace_document(&connection, None, &seeded).await, "seed");
+    assert_eq!(
+        stamp(&connection).await,
+        None,
+        "an ordinary step stamps nothing"
+    );
 
     // v1 at the same commit, produced by another compiler: the rebuild case.
     let older = CursorFence {
@@ -374,17 +387,17 @@ async fn a_rebuild_stamps_the_compiler_and_an_ordinary_step_leaves_it_alone() {
     rebuilt.sections[0].title = "Rebuilt".to_string();
     assert!(
         expect_ok(
-            replace_document(&pool, Some(&older), &rebuilt).await,
+            replace_document(&connection, Some(&older), &rebuilt).await,
             "rebuild"
         ),
         "the rebuild's fence holds against the cursor it replaces"
     );
     assert_eq!(
-        stamp(&pool).await.as_deref(),
+        stamp(&connection).await.as_deref(),
         Some(COMPILER),
         "the rebuild committed the active compiler to `projection_meta`"
     );
-    let stored = expect_ok(read_document(&pool, "c1", "spec.a").await, "read")
+    let stored = expect_ok(read_document(&connection, "c1", "spec.a").await, "read")
         .expect("the document is projected");
     assert_eq!(stored.document.compiler, COMPILER, "the rows moved too");
 
@@ -396,11 +409,11 @@ async fn a_rebuild_stamps_the_compiler_and_an_ordinary_step_leaves_it_alone() {
         compiler: COMPILER.to_string(),
     };
     expect_ok(
-        replace_document(&pool, Some(&after_rebuild), &projection(2, COMMIT_2)).await,
+        replace_document(&connection, Some(&after_rebuild), &projection(2, COMMIT_2)).await,
         "step",
     );
     assert_eq!(
-        stamp(&pool).await.as_deref(),
+        stamp(&connection).await.as_deref(),
         Some(COMPILER),
         "an ordinary step does not move the stamp"
     );
@@ -411,13 +424,13 @@ async fn a_rebuild_stamps_the_compiler_and_an_ordinary_step_leaves_it_alone() {
 #[tokio::test]
 async fn a_rebuild_under_a_lost_fence_writes_no_stamp() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "stamp-lost").await.pool();
+    let connection = store(&temp, "stamp-lost").await.connection();
 
     expect_ok(
-        replace_document(&pool, None, &projection(1, COMMIT_1)).await,
+        replace_document(&connection, None, &projection(1, COMMIT_1)).await,
         "apply",
     );
-    let before = expect_ok(read_document(&pool, "c1", "spec.a").await, "before")
+    let before = expect_ok(read_document(&connection, "c1", "spec.a").await, "before")
         .expect("the document is projected");
 
     let stale = CursorFence {
@@ -427,14 +440,14 @@ async fn a_rebuild_under_a_lost_fence_writes_no_stamp() {
     };
     assert!(
         !expect_ok(
-            replace_document(&pool, Some(&stale), &projection(2, COMMIT_2)).await,
+            replace_document(&connection, Some(&stale), &projection(2, COMMIT_2)).await,
             "lost fence"
         ),
         "a predecessor that is not the cursor loses the fence"
     );
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT value FROM projection_meta WHERE key = 'compiler'")
-            .fetch_optional(&pool)
+            .fetch_optional(&mut *hold(&connection).await)
             .await
             .expect("the stamp read"),
         None,
@@ -442,7 +455,7 @@ async fn a_rebuild_under_a_lost_fence_writes_no_stamp() {
     );
     assert_eq!(
         Some(before),
-        expect_ok(read_document(&pool, "c1", "spec.a").await, "after"),
+        expect_ok(read_document(&connection, "c1", "spec.a").await, "after"),
         "a lost rebuild writes nothing"
     );
 }
@@ -450,9 +463,12 @@ async fn a_rebuild_under_a_lost_fence_writes_no_stamp() {
 #[tokio::test]
 async fn replace_document_replaces_rather_than_accumulates() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "replace").await.pool();
+    let connection = store(&temp, "replace").await.connection();
     let first = projection(1, COMMIT_1);
-    expect_ok(replace_document(&pool, None, &first).await, "first apply");
+    expect_ok(
+        replace_document(&connection, None, &first).await,
+        "first apply",
+    );
 
     let mut second = projection(2, COMMIT_2);
     second.document_index = None;
@@ -463,11 +479,11 @@ async fn replace_document_replaces_rather_than_accumulates() {
         compiler: COMPILER.to_string(),
     };
     expect_ok(
-        replace_document(&pool, Some(&predecessor), &second).await,
+        replace_document(&connection, Some(&predecessor), &second).await,
         "second apply",
     );
 
-    let stored = expect_ok(read_document(&pool, "c1", "spec.a").await, "read")
+    let stored = expect_ok(read_document(&connection, "c1", "spec.a").await, "read")
         .expect("the document is projected");
     assert_eq!(
         stored
@@ -501,7 +517,7 @@ async fn replace_document_replaces_rather_than_accumulates() {
 #[tokio::test]
 async fn dropping_the_derived_set_leaves_authoritative_rows_untouched() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "drop").await.pool();
+    let connection = store(&temp, "drop").await.connection();
 
     // An authoritative row of each shape a rebuild must never reach: a claim, a write intent and
     // an entry's own record.
@@ -512,7 +528,7 @@ async fn dropping_the_derived_set_leaves_authoritative_rows_untouched() {
          updated_at) VALUES ('c1', 'spec.a', 1, '{}', 'now', 'now')",
     ] {
         sqlx::query(statement)
-            .execute(&pool)
+            .execute(&mut *hold(&connection).await)
             .await
             .expect("seed an authoritative row");
     }
@@ -526,16 +542,16 @@ async fn dropping_the_derived_set_leaves_authoritative_rows_untouched() {
     .bind(DIGEST)
     .bind(COMPILER)
     .bind(r#"[{"collection":"c1","entry_id":"spec.a"}]"#)
-    .execute(&pool)
+    .execute(&mut *hold(&connection).await)
     .await
     .expect("seed a write intent");
 
     expect_ok(
-        replace_document(&pool, None, &projection(1, COMMIT_1)).await,
+        replace_document(&connection, None, &projection(1, COMMIT_1)).await,
         "project",
     );
 
-    let dropped = expect_ok(drop_derived(&pool).await, "drop");
+    let dropped = expect_ok(drop_derived(&connection).await, "drop");
     assert_eq!(
         dropped.len(),
         DERIVED_SET.len(),
@@ -547,19 +563,19 @@ async fn dropping_the_derived_set_leaves_authoritative_rows_untouched() {
                 (SELECT COUNT(*) FROM write_intents) + \
                 (SELECT COUNT(*) FROM knowledge_entries)",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *hold(&connection).await)
     .await
     .expect("count the authoritative rows");
     assert_eq!(survivors, 3, "the rebuild left every authoritative row");
 
     assert!(
-        expect_ok(read_document(&pool, "c1", "spec.a").await, "read").is_none(),
+        expect_ok(read_document(&connection, "c1", "spec.a").await, "read").is_none(),
         "the derived rows are gone"
     );
     for table in DERIVED_SET {
         let rows: i64 =
             sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM \"{table}\"")))
-                .fetch_one(&pool)
+                .fetch_one(&mut *hold(&connection).await)
                 .await
                 .expect("count a derived table");
         assert_eq!(rows, 0, "{table} still holds rows after the rebuild drop");
@@ -569,26 +585,44 @@ async fn dropping_the_derived_set_leaves_authoritative_rows_untouched() {
 #[tokio::test]
 async fn dropping_a_set_the_database_only_partly_holds_succeeds() {
     // A database holding two of the named tables and nothing else: the shape a tenant that has
-    // `0005` but not a later migration presents (compass D17).
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .expect("an in-memory database");
-    for statement in [
-        "CREATE TABLE documents (collection TEXT, entry_id TEXT)",
-        "CREATE TABLE sections (collection TEXT, entry_id TEXT)",
-        "CREATE TABLE authoritative (id INTEGER PRIMARY KEY)",
-        "INSERT INTO documents VALUES ('c1', 'spec.a')",
-        "INSERT INTO authoritative VALUES (1)",
-    ] {
-        sqlx::query(statement)
-            .execute(&pool)
+    // `0005` but not a later migration presents (compass D17). A handle can only be opened through
+    // `MindStore`, and that migrates every name, so the missing ones are removed from the migrated
+    // file — the same catalog state the older tenant presents.
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp, "partial").await;
+    let connection = store.connection();
+    {
+        let mut lease = hold(&connection).await;
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *lease)
             .await
-            .expect("build the partial database");
+            .expect("disable the foreign keys");
+        for table in DERIVED_SET
+            .iter()
+            .filter(|table| !matches!(**table, "documents" | "sections"))
+        {
+            sqlx::query(AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+                .execute(&mut *lease)
+                .await
+                .expect("thin the derived set");
+        }
+        for statement in [
+            "INSERT INTO documents \
+             (collection, entry_id, path, version, commit_sha, compiler, section_count, span_digest) \
+             VALUES ('c1', 'spec.a', 'spec/a.md', 1, \
+                     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'c', 0, \
+                     '22222222222222222222222222222222')",
+            "CREATE TABLE authoritative (id INTEGER PRIMARY KEY)",
+            "INSERT INTO authoritative VALUES (1)",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut *lease)
+                .await
+                .expect("build the partial database");
+        }
     }
 
-    let dropped = expect_ok(drop_derived(&pool).await, "drop a partial set");
+    let dropped = expect_ok(drop_derived(&connection).await, "drop a partial set");
     assert_eq!(
         dropped,
         vec!["documents".to_string(), "sections".to_string()],
@@ -596,13 +630,13 @@ async fn dropping_a_set_the_database_only_partly_holds_succeeds() {
     );
     for table in ["documents", "sections"] {
         let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
-            .fetch_one(&pool)
+            .fetch_one(&mut *hold(&connection).await)
             .await
             .expect("count a present table");
         assert_eq!(rows, 0, "{table} was named and held, so it must be empty");
     }
     let authoritative: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM authoritative")
-        .fetch_one(&pool)
+        .fetch_one(&mut *hold(&connection).await)
         .await
         .expect("count the authoritative rows");
     assert_eq!(authoritative, 1, "an unknown table is never touched");
@@ -611,7 +645,7 @@ async fn dropping_a_set_the_database_only_partly_holds_succeeds() {
 #[tokio::test]
 async fn a_cursor_without_document_rows_still_reads_back() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "cursor-only").await.pool();
+    let connection = store(&temp, "cursor-only").await.connection();
 
     // The state a rebuild starts from: the derived rows are gone, the cursor a later step will
     // fence against is not.
@@ -622,12 +656,15 @@ async fn a_cursor_without_document_rows_still_reads_back() {
     )
     .bind(COMMIT_1)
     .bind(COMPILER)
-    .execute(&pool)
+    .execute(&mut *hold(&connection).await)
     .await
     .expect("seed a cursor with no document row");
 
     assert_eq!(
-        expect_ok(read_cursor(&pool, "c1", "spec.a").await, "read the cursor"),
+        expect_ok(
+            read_cursor(&connection, "c1", "spec.a").await,
+            "read the cursor"
+        ),
         Some(Cursor {
             version: 4,
             commit: COMMIT_1.to_string(),
@@ -637,7 +674,10 @@ async fn a_cursor_without_document_rows_still_reads_back() {
         "a cursor is read by its own key, not through the document row"
     );
     assert_eq!(
-        expect_ok(read_cursor(&pool, "c1", "spec.absent").await, "absent"),
+        expect_ok(
+            read_cursor(&connection, "c1", "spec.absent").await,
+            "absent"
+        ),
         None,
         "a document with no cursor answers none"
     );
@@ -646,10 +686,10 @@ async fn a_cursor_without_document_rows_still_reads_back() {
 #[tokio::test]
 async fn an_interrupted_drop_leaves_every_derived_row() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "drop-fault").await.pool();
+    let connection = store(&temp, "drop-fault").await.connection();
 
     expect_ok(
-        replace_document(&pool, None, &projection(1, COMMIT_1)).await,
+        replace_document(&connection, None, &projection(1, COMMIT_1)).await,
         "project",
     );
     // A later table's delete refuses, the way an interruption after the first delete would stop the
@@ -658,11 +698,11 @@ async fn an_interrupted_drop_leaves_every_derived_row() {
         "CREATE TRIGGER refuse_sections_delete BEFORE DELETE ON sections \
          BEGIN SELECT RAISE(ABORT, 'injected drop failure'); END",
     )
-    .execute(&pool)
+    .execute(&mut *hold(&connection).await)
     .await
     .expect("install the refusing trigger");
 
-    match drop_derived(&pool).await {
+    match drop_derived(&connection).await {
         SpokeResult::Reject(reject) => {
             assert!(reject.message.contains("sections"), "{}", reject.message);
         }
@@ -671,7 +711,7 @@ async fn an_interrupted_drop_leaves_every_derived_row() {
 
     // `documents` was deleted before the refusal, yet the rollback restored it: a document never
     // outlives its sections.
-    let stored = expect_ok(read_document(&pool, "c1", "spec.a").await, "read")
+    let stored = expect_ok(read_document(&connection, "c1", "spec.a").await, "read")
         .expect("the derived rows survive the refused drop");
     assert_eq!(stored.document.version, 1);
     assert_eq!(
@@ -687,7 +727,7 @@ async fn an_interrupted_drop_leaves_every_derived_row() {
 #[tokio::test]
 async fn a_complete_set_reports_an_index_ready_cursor() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "ready").await.pool();
+    let connection = store(&temp, "ready").await.connection();
 
     let complete = projection(1, COMMIT_1);
     assert_eq!(
@@ -695,9 +735,12 @@ async fn a_complete_set_reports_an_index_ready_cursor() {
         complete.section_index.len(),
         "the fixture covers every section it writes"
     );
-    expect_ok(replace_document(&pool, None, &complete).await, "apply");
+    expect_ok(
+        replace_document(&connection, None, &complete).await,
+        "apply",
+    );
     assert!(
-        expect_ok(read_cursor(&pool, "c1", "spec.a").await, "cursor")
+        expect_ok(read_cursor(&connection, "c1", "spec.a").await, "cursor")
             .expect("a cursor")
             .index_ready,
         "a complete set is index-ready"
@@ -714,11 +757,11 @@ async fn a_complete_set_reports_an_index_ready_cursor() {
         compiler: COMPILER.to_string(),
     };
     expect_ok(
-        replace_document(&pool, Some(&predecessor), &empty).await,
+        replace_document(&connection, Some(&predecessor), &empty).await,
         "apply an empty document",
     );
     assert!(
-        expect_ok(read_cursor(&pool, "c1", "spec.a").await, "cursor")
+        expect_ok(read_cursor(&connection, "c1", "spec.a").await, "cursor")
             .expect("a cursor")
             .index_ready,
         "no sections and a document index is index-ready"

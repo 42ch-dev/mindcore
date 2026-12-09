@@ -16,8 +16,6 @@ use spoke_schemas::knowledge_entry::{
     KnowledgeEntryModulesValue,
 };
 use spoke_schemas::KnowledgeEntry;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{ConnectOptions, SqlitePool};
 use tempfile::TempDir;
 
 const COLLECTION: &str = "wren";
@@ -178,18 +176,7 @@ async fn the_knowledge_list_hydrates_a_page_in_one_statement() {
     let path = dir.path().join("mindcore.db");
 
     let store = MindStore::open(&path).await.expect("open store");
-    store.close().await;
-    let pool: SqlitePool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .foreign_keys(true)
-                .log_statements(log::LevelFilter::Debug),
-        )
-        .await
-        .expect("open logging pool");
-    let port = ScopedKnowledgeStore::new(pool.clone(), KnowledgeScope::new(COLLECTION));
+    let port = ScopedKnowledgeStore::new(store.connection(), KnowledgeScope::new(COLLECTION));
 
     put(&port, "ke_1").await;
     let (one, hydrated_one) = list_cost(&port).await;
@@ -209,5 +196,5 @@ async fn the_knowledge_list_hydrates_a_page_in_one_statement() {
         "the page hydrates in one records statement at any size: {one} at one entry, {four} at four"
     );
 
-    pool.close().await;
+    store.close().await;
 }

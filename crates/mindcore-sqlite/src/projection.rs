@@ -1152,11 +1152,21 @@ mod tests {
         }
     }
 
-    async fn pool_on(path: &Path) -> SqlitePool {
+    /// The store's owned connection on a migrated file, for the fixture statements.
+    async fn connection_on(path: &Path) -> ConnectionHandle {
         crate::store::MindStore::open(path)
             .await
             .expect("a migrated store")
-            .pool()
+            .connection()
+    }
+
+    /// Runs one fixture statement on the fixture's own connection.
+    async fn execute(connection: &ConnectionHandle, sql: &str) {
+        let mut lease = connection.acquire().await.expect("a lease");
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut *lease)
+            .await
+            .expect("the fixture statement");
     }
 
     /// Readiness is coverage: a set is ready only when the index rows name exactly the sections the
@@ -1209,13 +1219,13 @@ mod tests {
     #[tokio::test]
     async fn a_partially_covered_step_records_an_unready_cursor() {
         let temp = tempfile::TempDir::with_prefix("projection-ready").expect("a temporary root");
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
 
         let mut partial = rows(1, COMMIT_1);
         partial.section_index.pop();
-        expect_ok(replace_document(&pool, None, &partial).await, "apply");
+        expect_ok(replace_document(&connection, None, &partial).await, "apply");
         assert!(
-            !expect_ok(read_cursor(&pool, "c1", "spec.a").await, "cursor")
+            !expect_ok(read_cursor(&connection, "c1", "spec.a").await, "cursor")
                 .expect("a cursor")
                 .index_ready,
             "a partially covered step is not index-ready"
@@ -1227,12 +1237,12 @@ mod tests {
     #[tokio::test]
     async fn a_reindex_rewrites_the_index_rows_and_no_content_row() {
         let temp = tempfile::TempDir::with_prefix("projection-reindex").expect("a temporary root");
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
 
         let mut partial = rows(1, COMMIT_1);
         partial.document_index = None;
         partial.section_index.clear();
-        expect_ok(replace_document(&pool, None, &partial).await, "apply");
+        expect_ok(replace_document(&connection, None, &partial).await, "apply");
 
         // Every content table, every event: a same-value UPDATE is a write, and only a trigger
         // can see one.
@@ -1247,12 +1257,13 @@ mod tests {
             ("vectors_guard_insert", "BEFORE INSERT ON", "vectors"),
             ("vectors_guard_update", "BEFORE UPDATE ON", "vectors"),
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "CREATE TRIGGER {name} {event} {table} BEGIN SELECT RAISE(ABORT, 'a reindex wrote {table}'); END;"
-            )))
-            .execute(&pool)
-            .await
-            .expect("the content-row guard armed");
+            execute(
+                &connection,
+                &format!(
+                    "CREATE TRIGGER {name} {event} {table} BEGIN SELECT RAISE(ABORT, 'a reindex wrote {table}'); END;"
+                ),
+            )
+            .await;
         }
 
         // The reindex carries the stored content set through and repairs the index half only, so
@@ -1263,7 +1274,7 @@ mod tests {
         assert!(
             expect_ok(
                 replace_index(
-                    &pool,
+                    &connection,
                     Some(&CursorFence {
                         version: 1,
                         commit: COMMIT_1.to_string(),
@@ -1277,7 +1288,7 @@ mod tests {
             "the fence holds for the cursor's own triple"
         );
 
-        let after = expect_ok(read_document(&pool, "c1", "spec.a").await, "after")
+        let after = expect_ok(read_document(&connection, "c1", "spec.a").await, "after")
             .expect("the document is projected");
         assert_eq!(after.document, partial.document);
         assert_eq!(after.sections, partial.sections);
@@ -1292,13 +1303,13 @@ mod tests {
     async fn a_reindex_under_a_lost_fence_writes_nothing() {
         let temp =
             tempfile::TempDir::with_prefix("projection-reindex-lost").expect("a temporary root");
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
 
         let mut partial = rows(1, COMMIT_1);
         partial.document_index = None;
         partial.section_index.clear();
-        expect_ok(replace_document(&pool, None, &partial).await, "apply");
-        let before = expect_ok(read_document(&pool, "c1", "spec.a").await, "before")
+        expect_ok(replace_document(&connection, None, &partial).await, "apply");
+        let before = expect_ok(read_document(&connection, "c1", "spec.a").await, "before")
             .expect("the document is projected");
 
         let stale = CursorFence {
@@ -1308,14 +1319,14 @@ mod tests {
         };
         assert!(
             !expect_ok(
-                replace_index(&pool, Some(&stale), &rows(1, COMMIT_1)).await,
+                replace_index(&connection, Some(&stale), &rows(1, COMMIT_1)).await,
                 "lost fence"
             ),
             "the fence refuses a predecessor that is not the cursor"
         );
         assert_eq!(
             Some(before),
-            expect_ok(read_document(&pool, "c1", "spec.a").await, "after"),
+            expect_ok(read_document(&connection, "c1", "spec.a").await, "after"),
             "a lost fence writes nothing"
         );
     }
@@ -1327,14 +1338,14 @@ mod tests {
     /// removing the wrapper lets the second half of the read see the replacement and the answer
     /// becomes half-old, half-new.
     #[tokio::test]
-    async fn a_pool_read_answers_one_version_when_a_replacement_lands_between_its_statements() {
+    async fn a_connection_read_answers_one_version_when_a_replacement_lands_between_its_statements()
+    {
         let temp = tempfile::TempDir::with_prefix("projection-snapshot").expect("a temporary root");
         let path = temp.path().join("authority.sqlite3");
-        // Two stores on one file are two pools, hence two connections: the writer's commit is a
-        // second connection's commit, the shape the single-connection tenant pool admits only from
-        // a second process.
-        let reader = pool_on(&path).await;
-        let writer = pool_on(&path).await;
+        // Two stores on one file are two owned connections: the writer's commit is a second
+        // connection's commit, the shape a single tenant database admits only from a second process.
+        let reader = connection_on(&path).await;
+        let writer = connection_on(&path).await;
 
         expect_ok(
             replace_document(&writer, None, &rows(1, COMMIT_1)).await,

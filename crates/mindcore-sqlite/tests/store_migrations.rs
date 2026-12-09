@@ -4,27 +4,35 @@
 
 use std::path::Path;
 
-use mindcore_sqlite::{MindStore, SchemaRefusal, SchemaRefusalKind, StoreError};
-use sqlx::SqlitePool;
+use mindcore_sqlite::{ConnectionLease, MindStore, SchemaRefusal, SchemaRefusalKind, StoreError};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _, SqliteConnection};
 
-/// A pool on the same file without the migrator, so a test can inspect or doctor the applied rows.
-async fn raw_pool(path: &Path) -> SqlitePool {
-    sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true),
-        )
+/// A test-owned connection on the same file without the migrator, so a test can inspect or
+/// doctor the applied rows.
+async fn raw_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .connect()
         .await
-        .expect("open a raw pool on the store file")
+        .expect("open a raw connection on the store file")
+}
+
+/// Holds the store's one connection for one fixture statement.
+async fn hold(store: &MindStore) -> ConnectionLease {
+    store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection")
 }
 
 /// `open` refuses a schema it cannot serve with a named, typed refusal.
 fn refusal(error: StoreError) -> SchemaRefusal {
     match error {
         StoreError::Schema(refusal) => refusal,
-        StoreError::Sqlx(error) => panic!("expected a schema refusal, got {error:?}"),
+        other => panic!("expected a schema refusal, got {other:?}"),
     }
 }
 
@@ -158,14 +166,14 @@ const PRESERVED_TABLES: [(&str, &[&str], &str); 7] = [
 
 /// The rows above plus the prune-dedup history, as canonical JSON so one comparison covers every
 /// column without a per-table tuple that has to be edited when a migration appends one.
-async fn preserved_rows(pool: &SqlitePool) -> Vec<String> {
+async fn preserved_rows(connection: &mut SqliteConnection) -> Vec<String> {
     let mut snapshot = Vec::new();
     for (table, columns, order) in PRESERVED_TABLES {
-        snapshot.push(rows_json(pool, table, columns, order).await);
+        snapshot.push(rows_json(connection, table, columns, order).await);
     }
     snapshot.push(
         rows_json(
-            pool,
+            connection,
             "history_dedup",
             &[
                 "namespace",
@@ -181,13 +189,18 @@ async fn preserved_rows(pool: &SqlitePool) -> Vec<String> {
     snapshot
 }
 
-async fn rows_json(pool: &SqlitePool, table: &str, columns: &[&str], order: &str) -> String {
+async fn rows_json(
+    connection: &mut SqliteConnection,
+    table: &str,
+    columns: &[&str],
+    order: &str,
+) -> String {
     let columns = columns.join(", ");
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT json_group_array(json_array({columns})) \
          FROM (SELECT * FROM {table} ORDER BY {order})"
     )))
-    .fetch_one(pool)
+    .fetch_one(&mut *connection)
     .await
     .unwrap_or_else(|error| panic!("read {table}: {error}"))
 }
@@ -256,16 +269,16 @@ async fn applied_version_outside_the_embedded_set_is_refused() {
         .await;
 
     const ABSENT: i64 = 9999;
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
          VALUES (?1, 'absent from the embedded set', TRUE, X'00', -1)",
     )
     .bind(ABSENT)
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("record the foreign migration");
-    pool.close().await;
+    connection.close().await.expect("close the raw connection");
 
     let refused = refusal(
         MindStore::open(&path)
@@ -287,12 +300,12 @@ async fn applied_migration_with_a_changed_checksum_is_refused() {
         .close()
         .await;
 
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = 1")
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("diverge the recorded checksum");
-    pool.close().await;
+    connection.close().await.expect("close the raw connection");
 
     let refused = refusal(
         MindStore::open(&path)
@@ -314,12 +327,12 @@ async fn applied_set_missing_a_recorded_version_is_refused() {
         .close()
         .await;
 
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 1")
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("drop the applied record");
-    pool.close().await;
+    connection.close().await.expect("close the raw connection");
 
     let refused = refusal(
         MindStore::open(&path)
@@ -354,18 +367,21 @@ async fn a_database_written_by_the_published_set_reopens_through_the_appended_fi
         ),
         ..embedded
     };
-    let pool = raw_pool(&path).await;
-    published.run(&pool).await.expect("write a 0.1.0 database");
+    let mut connection = raw_connection(&path).await;
+    published
+        .run(&mut connection)
+        .await
+        .expect("write a 0.1.0 database");
     sqlx::query(
         "INSERT INTO memory_spaces \
          (space_id, display_name, authority_host_id, authority_generation, status, revision, \
           created_at) \
          VALUES ('spc_legacy', 'Legacy', 'host-1', 1, 'active', 1, '2026-11-20T09:20:01.123Z')",
     )
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("write the legacy space");
-    pool.close().await;
+    connection.close().await.expect("close the raw connection");
 
     let store = MindStore::open(&path)
         .await
@@ -374,7 +390,7 @@ async fn a_database_written_by_the_published_set_reopens_through_the_appended_fi
         "SELECT display_name, authority_host_id, authority_generation, status, revision, \
          created_at FROM memory_spaces WHERE space_id = 'spc_legacy'",
     )
-    .fetch_one(&store.pool())
+    .fetch_one(&mut *hold(&store).await)
     .await
     .expect("read the legacy space");
     assert_eq!(
@@ -390,7 +406,7 @@ async fn a_database_written_by_the_published_set_reopens_through_the_appended_fi
         "the legacy row is unchanged"
     );
     let registry = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM minds")
-        .fetch_one(&store.pool())
+        .fetch_one(&mut *hold(&store).await)
         .await
         .expect("count the registry");
     assert_eq!(registry, 0, "a pre-registry space is not registered");
@@ -538,22 +554,25 @@ async fn a_database_that_applied_0006_takes_0007_and_0008() {
         ignore_missing: true,
         ..embedded
     };
-    let pool = raw_pool(&path).await;
-    published.run(&pool).await.expect("write a 0006 database");
+    let mut connection = raw_connection(&path).await;
+    published
+        .run(&mut connection)
+        .await
+        .expect("write a 0006 database");
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&pool)
+            .fetch_all(&mut connection)
             .await
             .expect("read the applied versions");
     assert_eq!(applied, vec![1, 2, 3, 4, 5, 6], "0007 is not applied yet");
-    pool.close().await;
+    connection.close().await.expect("close the raw connection");
 
     let store = MindStore::open(&path)
         .await
         .expect("a 0006 database opens and takes 0007 and 0008");
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&store.pool())
+            .fetch_all(&mut *hold(&store).await)
             .await
             .expect("read the applied versions after the open");
     // The ingest journal appended migrations 22–24 after the 0006 base. A reopened store applies
@@ -565,7 +584,7 @@ async fn a_database_that_applied_0006_takes_0007_and_0008() {
     );
     // The table 0007 adds exists and starts empty.
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projection_refresh_pending")
-        .fetch_one(&store.pool())
+        .fetch_one(&mut *hold(&store).await)
         .await
         .expect("the pending table exists");
     assert_eq!(pending, 0, "a fresh obligation table is empty");
@@ -599,11 +618,14 @@ async fn a_database_that_applied_0007_takes_0008() {
         ignore_missing: true,
         ..embedded
     };
-    let pool = raw_pool(&path).await;
-    published.run(&pool).await.expect("write a 0007 database");
+    let mut connection = raw_connection(&path).await;
+    published
+        .run(&mut connection)
+        .await
+        .expect("write a 0007 database");
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&pool)
+            .fetch_all(&mut connection)
             .await
             .expect("read the applied versions");
     assert_eq!(
@@ -633,18 +655,18 @@ async fn a_database_that_applied_0007_takes_0008() {
             })
             .to_string(),
         )
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("seed a pre-0008 row");
     }
-    pool.close().await;
+    connection.close().await.expect("close the raw connection");
 
     let store = MindStore::open(&path)
         .await
         .expect("a 0007 database opens and takes 0008");
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&store.pool())
+            .fetch_all(&mut *hold(&store).await)
             .await
             .expect("read the applied versions after the open");
     // Same rule as the 0006 base: the 0007 store applies the whole embedded set, including the
@@ -657,7 +679,7 @@ async fn a_database_that_applied_0007_takes_0008() {
     let revoked: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('knowledge_entries') WHERE name = 'revoked_at'",
     )
-    .fetch_one(&store.pool())
+    .fetch_one(&mut *hold(&store).await)
     .await
     .expect("the entry table is readable");
     assert_eq!(revoked, 1, "0008 adds revoked_at");
@@ -665,7 +687,7 @@ async fn a_database_that_applied_0007_takes_0008() {
     let live_index: Option<String> = sqlx::query_scalar(
         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_knowledge_entries_live'",
     )
-    .fetch_optional(&store.pool())
+    .fetch_optional(&mut *hold(&store).await)
     .await
     .expect("the live index is readable");
     let live_index = live_index.expect("the live index exists");
@@ -677,7 +699,7 @@ async fn a_database_that_applied_0007_takes_0008() {
     let preserved: Vec<(String, i64)> = sqlx::query_as(
         "SELECT entry_id, revision FROM knowledge_entries WHERE collection = 'shared' ORDER BY entry_id",
     )
-    .fetch_all(&store.pool())
+    .fetch_all(&mut *hold(&store).await)
     .await
     .expect("the pre-0008 rows are readable");
     assert_eq!(
@@ -687,7 +709,7 @@ async fn a_database_that_applied_0007_takes_0008() {
     );
 
     let counter: i64 = sqlx::query_scalar("SELECT rev FROM knowledge_rev WHERE id = 1")
-        .fetch_one(&store.pool())
+        .fetch_one(&mut *hold(&store).await)
         .await
         .expect("the store-level counter exists");
     assert_eq!(
@@ -698,7 +720,7 @@ async fn a_database_that_applied_0007_takes_0008() {
     let supersedes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'supersedes_index'",
     )
-    .fetch_one(&store.pool())
+    .fetch_one(&mut *hold(&store).await)
     .await
     .expect("the source-first index exists");
     assert_eq!(supersedes, 1, "0008 adds the Supersedes index");
@@ -706,7 +728,7 @@ async fn a_database_that_applied_0007_takes_0008() {
     let carrier_index: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_minds_carrier'",
     )
-    .fetch_one(&store.pool())
+    .fetch_one(&mut *hold(&store).await)
     .await
     .expect("the carrier lookup index exists");
     assert_eq!(carrier_index, 1, "0008 indexes the carrier guard lookup");
@@ -734,8 +756,11 @@ async fn a_projection_current_before_0014_is_marked_for_reindex() {
         ignore_missing: true,
         ..embedded
     };
-    let pool = raw_pool(&path).await;
-    published.run(&pool).await.expect("write a 0013 database");
+    let mut connection = raw_connection(&path).await;
+    published
+        .run(&mut connection)
+        .await
+        .expect("write a 0013 database");
     let commit = "a".repeat(40);
     let digest = "b".repeat(32);
     sqlx::query(
@@ -746,14 +771,14 @@ async fn a_projection_current_before_0014_is_marked_for_reindex() {
     )
     .bind(&commit)
     .bind(&digest)
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("the document row");
     sqlx::query(
         "INSERT INTO document_index (collection, entry_id, title, summary, tokens) \
          VALUES ('mind:wren', 'spec.tagged', 'spec.tagged', 'the tagged revision', '{}')",
     )
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("the pre-0014 index row");
     sqlx::query(
@@ -763,10 +788,10 @@ async fn a_projection_current_before_0014_is_marked_for_reindex() {
          VALUES ('mind:wren', 'spec.tagged', 1, ?1, 'canonical-knowledge/2', 1, 1)",
     )
     .bind(&commit)
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("the ready cursor");
-    pool.close().await;
+    connection.close().await.expect("close the raw connection");
 
     let store = MindStore::open(&path)
         .await
@@ -775,7 +800,7 @@ async fn a_projection_current_before_0014_is_marked_for_reindex() {
         "SELECT index_ready FROM projection_cursors \
          WHERE collection = 'mind:wren' AND entry_id = 'spec.tagged'",
     )
-    .fetch_one(&store.pool())
+    .fetch_one(&mut *hold(&store).await)
     .await
     .expect("the cursor row");
     assert_eq!(
@@ -786,7 +811,7 @@ async fn a_projection_current_before_0014_is_marked_for_reindex() {
         "SELECT kind FROM document_index \
          WHERE collection = 'mind:wren' AND entry_id = 'spec.tagged'",
     )
-    .fetch_one(&store.pool())
+    .fetch_one(&mut *hold(&store).await)
     .await
     .expect("the index row");
     assert!(
@@ -821,28 +846,31 @@ async fn an_older_store_keeps_every_row_while_it_migrates_forward() {
         ignore_missing: true,
         ..embedded
     };
-    let pool = raw_pool(&path).await;
-    oldest.run(&pool).await.expect("write a 0.1.0 database");
+    let mut connection = raw_connection(&path).await;
+    oldest
+        .run(&mut connection)
+        .await
+        .expect("write a 0.1.0 database");
     for statement in SEED_ROWS {
         sqlx::query(statement)
-            .execute(&pool)
+            .execute(&mut connection)
             .await
             .expect("seed a row the migration must keep");
     }
-    let before = preserved_rows(&pool).await;
-    pool.close().await;
+    let before = preserved_rows(&mut connection).await;
+    connection.close().await.expect("close the raw connection");
 
     let store = MindStore::open(&path)
         .await
         .expect("a 0.1.0 database migrates forward");
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&store.pool())
+            .fetch_all(&mut *hold(&store).await)
             .await
             .expect("read the applied set");
     assert_eq!(applied, expected, "every appended file applied");
     assert_eq!(
-        preserved_rows(&store.pool()).await,
+        preserved_rows(&mut *hold(&store).await).await,
         before,
         "Memory, Knowledge, grants, receipts and history rows are unchanged"
     );
@@ -850,7 +878,7 @@ async fn an_older_store_keeps_every_row_while_it_migrates_forward() {
         "SELECT revoked_at FROM knowledge_entries \
          WHERE collection = 'mind:spc_wren' AND entry_id = 'entry_wren'",
     )
-    .fetch_one(&store.pool())
+    .fetch_one(&mut *hold(&store).await)
     .await
     .expect("read the appended column");
     assert_eq!(
@@ -886,26 +914,29 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
         ignore_missing: true,
         ..embedded
     };
-    let pool = raw_pool(&path).await;
-    older.run(&pool).await.expect("write a 0007 database");
+    let mut connection = raw_connection(&path).await;
+    older
+        .run(&mut connection)
+        .await
+        .expect("write a 0007 database");
     // The rows a failed upgrade must not lose: one in each Memory plane, the Knowledge entry and
     // its revision, and the prune-dedup history. The snapshot below compares them value by value.
     for statement in SEED_ROWS {
         sqlx::query(statement)
-            .execute(&pool)
+            .execute(&mut connection)
             .await
             .expect("seed user data the failing migration must keep");
     }
-    let before = preserved_rows(&pool).await;
+    let before = preserved_rows(&mut connection).await;
     sqlx::query("CREATE TABLE knowledge_rev (marker TEXT NOT NULL)")
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("pre-create the table 0008 creates last");
     sqlx::query("INSERT INTO knowledge_rev (marker) VALUES ('injected')")
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("mark the injected table");
-    pool.close().await;
+    connection.close().await.expect("close the raw connection");
 
     let error = MindStore::open(&path)
         .await
@@ -916,10 +947,10 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
         "a failed migration is a storage failure, not a schema refusal: {error:?}"
     );
 
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&pool)
+            .fetch_all(&mut connection)
             .await
             .expect("read the applied set after the failure");
     assert_eq!(
@@ -930,7 +961,7 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
     let revoked: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('knowledge_entries') WHERE name = 'revoked_at'",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut connection)
     .await
     .expect("read the preserved table's columns");
     assert_eq!(
@@ -940,7 +971,7 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
     let live_index: String = sqlx::query_scalar(
         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_knowledge_entries_live'",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut connection)
     .await
     .expect("read the live index");
     assert!(
@@ -948,11 +979,11 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
         "the index rebuild that ran before the failure rolled back: {live_index}"
     );
     let marker: String = sqlx::query_scalar("SELECT marker FROM knowledge_rev")
-        .fetch_one(&pool)
+        .fetch_one(&mut connection)
         .await
         .expect("the injected table is still the fixture's");
-    let after_failure = preserved_rows(&pool).await;
-    pool.close().await;
+    let after_failure = preserved_rows(&mut connection).await;
+    connection.close().await.expect("close the raw connection");
     assert_eq!(marker, "injected", "the failing migration wrote nothing");
     assert_eq!(
         after_failure, before,
@@ -966,18 +997,18 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
 
     // Removing the injection lets the same file take the rest: the failed attempt left no
     // partial state behind, only the records it did not touch.
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     sqlx::query("DROP TABLE knowledge_rev")
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("remove the injected table");
-    pool.close().await;
+    connection.close().await.expect("close the raw connection");
     let store = MindStore::open(&path)
         .await
         .expect("the rolled-back file takes the remaining migrations");
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&store.pool())
+            .fetch_all(&mut *hold(&store).await)
             .await
             .expect("read the applied set after the retry");
     assert_eq!(
@@ -985,7 +1016,7 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
         "the retry applies the whole embedded set"
     );
     assert_eq!(
-        preserved_rows(&store.pool()).await,
+        preserved_rows(&mut *hold(&store).await).await,
         before,
         "the retry keeps every seeded row value-for-value"
     );

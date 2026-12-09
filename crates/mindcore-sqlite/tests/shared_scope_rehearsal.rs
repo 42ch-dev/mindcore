@@ -16,8 +16,8 @@ use mindcore_base::knowledge::{adoption_anchor_parts, KnowledgeScope};
 use mindcore_spi::{adopt_knowledge_entry, AdoptionOutcome};
 use mindcore_sqlite::cognition::read_records;
 use mindcore_sqlite::{
-    bind_caller, read_carrier_header, read_entry, write_entry, MindStore, RoutedKnowledgeStore,
-    TenantAuthorities,
+    bind_caller, read_carrier_header, read_entry, write_entry, ConnectionHandle, ConnectionLease,
+    MindStore, RoutedKnowledgeStore, TenantAuthorities,
 };
 use serde_json::{json, Value};
 use spoke_operations::{KnowledgeEntryPort, ScopedKnowledgePort, SpokeRejectCode, SpokeResult};
@@ -26,7 +26,7 @@ use spoke_schemas::knowledge_entry::{
     KnowledgeEntryOwner,
 };
 use spoke_schemas::{KnowledgeEntry, Scope};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Connection as _, Sqlite, Transaction};
 
 #[allow(dead_code)]
 #[path = "support/embedded_story.rs"]
@@ -45,6 +45,11 @@ const FOREIGN_VIEWPOINT: &str = "holder_two";
 /// The tenant every served scope binds, and the session its binding carries.
 const TENANT: &str = "acme";
 const SESSION: &str = "1733020800000000000-1";
+
+/// Holds the store's one connection for a fixture transaction or statement.
+async fn hold(connection: &ConnectionHandle) -> ConnectionLease {
+    connection.acquire().await.expect("the store's connection")
+}
 
 const GATE_ONE: &str = "the north gate shuts after dusk";
 const GATE_TWO: &str = "the north gate shuts after dusk; a keeper walks it";
@@ -142,7 +147,13 @@ fn owner_private(entry_id: &str, summary: &str, owner: &str) -> KnowledgeEntry {
 
 /// The Mind registry row the served face resolves its route from: the space row names the shared
 /// collection and a live entry of it.
-async fn register_mind(pool: &SqlitePool, space_id: &str, collection: &str, carrier: &str) {
+async fn register_mind(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    collection: &str,
+    carrier: &str,
+) {
+    let mut lease = hold(connection).await;
     sqlx::query(
         "INSERT INTO memory_spaces \
          (space_id, display_name, authority_host_id, authority_generation, status, revision, \
@@ -150,7 +161,7 @@ async fn register_mind(pool: &SqlitePool, space_id: &str, collection: &str, carr
          VALUES (?, NULL, 'host_1', 1, 'active', 1, '2026-11-26T09:00:00.000Z')",
     )
     .bind(space_id)
-    .execute(pool)
+    .execute(&mut *lease)
     .await
     .expect("seed the mind's space row");
     sqlx::query(
@@ -159,7 +170,7 @@ async fn register_mind(pool: &SqlitePool, space_id: &str, collection: &str, carr
     .bind(space_id)
     .bind(collection)
     .bind(carrier)
-    .execute(pool)
+    .execute(&mut *lease)
     .await
     .expect("seed the mind registry row");
 }
@@ -193,21 +204,31 @@ async fn served_over(root: &std::path::Path) -> RoutedKnowledgeStore {
 
 /// The shared source row as stored: revision and payload bytes, read from the column because no
 /// product read hands out the bytes promotion must leave alone.
-async fn source_row(pool: &SqlitePool, collection: &str, entry_id: &str) -> (i64, String) {
+async fn source_row(
+    connection: &ConnectionHandle,
+    collection: &str,
+    entry_id: &str,
+) -> (i64, String) {
+    let mut lease = hold(connection).await;
     sqlx::query_as(
         "SELECT revision, payload FROM knowledge_entries \
          WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *lease)
     .await
     .expect("read the shared source row")
 }
 
-async fn carrier_header(pool: &SqlitePool, collection: &str, entry_id: &str) -> (u64, Option<i64>) {
+async fn carrier_header(
+    connection: &ConnectionHandle,
+    collection: &str,
+    entry_id: &str,
+) -> (u64, Option<i64>) {
+    let mut lease = hold(connection).await;
     let header = expect_ok(
-        read_carrier_header(pool, collection, entry_id).await,
+        read_carrier_header(&mut *lease, collection, entry_id).await,
         "read the carrier header",
     );
     (header.revision, header.head_seq)
@@ -215,14 +236,19 @@ async fn carrier_header(pool: &SqlitePool, collection: &str, entry_id: &str) -> 
 
 /// The checkpoint revisions stored for one entry, oldest first: the preimages its revision
 /// trigger captured. A rolled-back rewrite must leave none behind.
-async fn checkpoint_revisions(pool: &SqlitePool, collection: &str, entry_id: &str) -> Vec<i64> {
+async fn checkpoint_revisions(
+    connection: &ConnectionHandle,
+    collection: &str,
+    entry_id: &str,
+) -> Vec<i64> {
+    let mut lease = hold(connection).await;
     sqlx::query_scalar(
         "SELECT revision FROM knowledge_entry_revisions \
          WHERE collection = ? AND entry_id = ? ORDER BY revision ASC",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *lease)
     .await
     .expect("stored checkpoint revisions")
 }
@@ -327,7 +353,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
     let temp = TempDb::new("shared-scope-rehearsal");
     let path = tenant_database(temp.root());
     let store = MindStore::open(&path).await.expect("open store");
-    let pool = store.pool();
+    let connection = store.connection();
     let shared = store.knowledge(KnowledgeScope::new(SHARED));
     let personal = store.knowledge(KnowledgeScope::new(PERSONAL));
     let served = served_over(temp.root()).await;
@@ -397,7 +423,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
         );
     }
 
-    register_mind(&pool, ROUTE, SHARED, "ke_gate_tower").await;
+    register_mind(&connection, ROUTE, SHARED, "ke_gate_tower").await;
     assert_eq!(
         expect_ok(
             shared.supersede_entry("ke_gate", 2, "ke_gate_rail").await,
@@ -527,7 +553,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "I-000009 item 3 (holder disclosure): the explicit lifecycle read returns the retired row"
     );
 
-    let source_before = source_row(&pool, SHARED, "ke_gate").await;
+    let source_before = source_row(&connection, SHARED, "ke_gate").await;
     let mut promoted_copy = adopted.clone();
     promoted_copy.body.summary = Some(PERSONAL_NOTE.to_string());
     let promoted = expect_ok(
@@ -550,13 +576,14 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "item 4: the personal write keeps the copy's anchor"
     );
     assert_eq!(
-        source_row(&pool, SHARED, "ke_gate").await,
+        source_row(&connection, SHARED, "ke_gate").await,
         source_before,
         "I-000009 item 4 (promotion): the personal write must leave the shared row's revision and \
          payload bytes unchanged"
     );
 
-    let mut write = pool
+    let mut lease = hold(&connection).await;
+    let mut write = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("item 5: begin immediate");
@@ -571,8 +598,9 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "item 5: create the carrier inside the reservation",
     );
     write.commit().await.expect("item 5: commit");
+    drop(lease);
     assert_eq!(
-        carrier_header(&pool, SHARED, "ke_keeper_log").await,
+        carrier_header(&connection, SHARED, "ke_keeper_log").await,
         (1, Some(2)),
         "I-000009 item 5 (carrier transaction): the committed carrier holds revision 1 and head 2 \
          together"
@@ -588,7 +616,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
     );
     assert_eq!(
         expect_ok(
-            read_records(&pool, SHARED, "ke_keeper_log").await,
+            read_records(&mut *hold(&connection).await, SHARED, "ke_keeper_log").await,
             "item 5: read the committed records",
         )
         .len(),
@@ -596,7 +624,8 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "I-000009 item 5 (carrier transaction): the committed head names the two stored records"
     );
 
-    let mut rewrite = pool
+    let mut lease = hold(&connection).await;
+    let mut rewrite = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("item 5: begin immediate for the rolled-back write");
@@ -612,8 +641,9 @@ async fn shared_scope_holds_the_seven_named_facts() {
     );
     expect_rewrite_written(&mut rewrite, "ke_keeper_log").await;
     rewrite.rollback().await.expect("item 5: rollback");
+    drop(lease);
     assert_eq!(
-        carrier_header(&pool, SHARED, "ke_keeper_log").await,
+        carrier_header(&connection, SHARED, "ke_keeper_log").await,
         (1, Some(2)),
         "I-000009 item 5 (carrier transaction): a rollback leaves the revision and head unchanged"
     );
@@ -634,7 +664,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
     );
     assert_eq!(
         expect_ok(
-            read_records(&pool, SHARED, "ke_keeper_log").await,
+            read_records(&mut *hold(&connection).await, SHARED, "ke_keeper_log").await,
             "item 5: read the records after the rollback",
         )
         .len(),
@@ -642,7 +672,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "I-000009 item 5 (carrier transaction): the rolled-back record never became visible"
     );
     assert!(
-        checkpoint_revisions(&pool, SHARED, "ke_keeper_log")
+        checkpoint_revisions(&connection, SHARED, "ke_keeper_log")
             .await
             .is_empty(),
         "I-000009 item 5 (carrier transaction): the rolled-back rewrite left no checkpoint behind"
@@ -651,7 +681,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
     // The served port holds a connection of its own, so closing the writer no longer checkpoints
     // the log on its own: the copy below must name committed pages, not a log beside them.
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&pool)
+        .execute(&mut *hold(&connection).await)
         .await
         .expect("checkpoint the log before the copy");
     store.close().await;
@@ -664,7 +694,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
     let restored = MindStore::open(&restored_path)
         .await
         .expect("reopen the copied store");
-    let pool = restored.pool();
+    let connection = restored.connection();
     let shared = restored.knowledge(KnowledgeScope::new(SHARED));
     let personal = restored.knowledge(KnowledgeScope::new(PERSONAL));
     let served = served_over(&restored_root).await;
@@ -730,13 +760,13 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "I-000009 item 6 (backup/restore): the retired row keeps its marker on the copy"
     );
     assert_eq!(
-        source_row(&pool, SHARED, "ke_gate").await,
+        source_row(&connection, SHARED, "ke_gate").await,
         source_before,
         "I-000009 item 6 (backup/restore): the shared row's revision and payload bytes survive the \
          copy"
     );
     assert_eq!(
-        carrier_header(&pool, SHARED, "ke_keeper_log").await,
+        carrier_header(&connection, SHARED, "ke_keeper_log").await,
         (1, Some(2)),
         "I-000009 item 6 (backup/restore): the original carrier keeps its revision and head on the \
          copy"
@@ -755,7 +785,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
     );
     assert_eq!(
         expect_ok(
-            read_records(&pool, SHARED, "ke_keeper_log").await,
+            read_records(&mut *hold(&connection).await, SHARED, "ke_keeper_log").await,
             "item 6: read the original carrier's records on the copy",
         )
         .iter()
@@ -863,7 +893,8 @@ async fn shared_scope_holds_the_seven_named_facts() {
          a viewpoint on the copy"
     );
 
-    let mut write = pool
+    let mut lease = hold(&connection).await;
+    let mut write = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("item 6: begin immediate on the copy");
@@ -878,21 +909,23 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "item 6: create the carrier on the copy inside the reservation",
     );
     write.commit().await.expect("item 6: commit on the copy");
+    drop(lease);
     assert_eq!(
-        carrier_header(&pool, SHARED, "ke_keeper_log_copy").await,
+        carrier_header(&connection, SHARED, "ke_keeper_log_copy").await,
         (1, Some(2)),
         "I-000009 item 6 (backup/restore): the carrier head and entry commit together on the copy"
     );
     assert_eq!(
         expect_ok(
-            read_records(&pool, SHARED, "ke_keeper_log_copy").await,
+            read_records(&mut *hold(&connection).await, SHARED, "ke_keeper_log_copy").await,
             "item 6: read the committed records on the copy",
         )
         .len(),
         2,
         "I-000009 item 6 (backup/restore): the committed head names the two records on the copy"
     );
-    let mut rewrite = pool
+    let mut lease = hold(&connection).await;
+    let mut rewrite = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("item 6: begin immediate for the rolled-back write on the copy");
@@ -911,8 +944,9 @@ async fn shared_scope_holds_the_seven_named_facts() {
         .rollback()
         .await
         .expect("item 6: rollback on the copy");
+    drop(lease);
     assert_eq!(
-        carrier_header(&pool, SHARED, "ke_keeper_log_copy").await,
+        carrier_header(&connection, SHARED, "ke_keeper_log_copy").await,
         (1, Some(2)),
         "I-000009 item 6 (backup/restore): a rollback on the copy leaves revision and head unchanged"
     );
@@ -928,7 +962,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
     );
     assert_eq!(
         expect_ok(
-            read_records(&pool, SHARED, "ke_keeper_log_copy").await,
+            read_records(&mut *hold(&connection).await, SHARED, "ke_keeper_log_copy").await,
             "item 6: read the records after the rollback on the copy",
         )
         .len(),
@@ -936,7 +970,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "I-000009 item 6 (backup/restore): the rolled-back record never became visible on the copy"
     );
     assert!(
-        checkpoint_revisions(&pool, SHARED, "ke_keeper_log_copy")
+        checkpoint_revisions(&connection, SHARED, "ke_keeper_log_copy")
             .await
             .is_empty(),
         "I-000009 item 6 (backup/restore): the rolled-back rewrite left no checkpoint on the copy"
@@ -945,19 +979,20 @@ async fn shared_scope_holds_the_seven_named_facts() {
     let second = MindStore::open(&restored_path)
         .await
         .expect("open a second store on the restored file");
-    let mut connection = second
-        .pool()
+    let mut second_lease = second
+        .connection()
         .acquire()
         .await
         .expect("acquire the second store's single connection");
     sqlx::query("PRAGMA busy_timeout = 0")
-        .execute(&mut *connection)
+        .execute(&mut *second_lease)
         .await
         .expect("shorten the second store's busy timeout");
-    drop(connection);
+    drop(second_lease);
     let second_shared = second.knowledge(KnowledgeScope::new(SHARED));
 
-    let reservation = pool
+    let mut reservation_lease = hold(&connection).await;
+    let reservation = reservation_lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("item 7: hold the write reservation on the first store");
@@ -1002,6 +1037,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
         .rollback()
         .await
         .expect("item 7: release the write reservation");
+    drop(reservation_lease);
     restored.close().await;
     expect_ok(
         second_shared

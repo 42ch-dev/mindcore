@@ -29,8 +29,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _, SqliteConnection};
 use tempfile::TempDir;
 
 use mindcore_base::knowledge::{
@@ -133,7 +133,7 @@ impl Fixture {
 /// registry row naming a live entry of the collection. `ke_alpha` carries it, so the fixture adds
 /// no row to the served collection's listing.
 async fn register_mind(store: &MindStore, space_id: &str, collection: &str, carrier: &str) {
-    let pool = store.pool();
+    let connection = store.connection();
     sqlx::query(
         "INSERT INTO memory_spaces \
          (space_id, display_name, authority_host_id, authority_generation, status, revision, \
@@ -141,7 +141,7 @@ async fn register_mind(store: &MindStore, space_id: &str, collection: &str, carr
          VALUES (?, NULL, 'host_1', 1, 'active', 1, '2026-11-26T09:00:00.000Z')",
     )
     .bind(space_id)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
     .await
     .expect("seed the mind's space row");
     sqlx::query(
@@ -150,22 +150,19 @@ async fn register_mind(store: &MindStore, space_id: &str, collection: &str, carr
     .bind(space_id)
     .bind(collection)
     .bind(carrier)
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
     .await
     .expect("seed the mind registry row");
 }
 
-/// A second connection on the fixture's file, so a test can corrupt a stored payload directly or
-/// drop a table. Foreign keys are off here: the table a test drops is also a foreign target of the
-/// fixture's registry row.
-async fn raw_connection(path: &Path) -> SqlitePool {
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .foreign_keys(false),
-        )
+/// A test-owned second connection on the fixture's file, so a test can corrupt a stored payload
+/// directly or drop a table. Foreign keys are off here: the table a test drops is also a foreign
+/// target of the fixture's registry row.
+async fn raw_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .foreign_keys(false)
+        .connect()
         .await
         .expect("open raw connection")
 }
@@ -1018,13 +1015,13 @@ async fn a_marked_row_with_unreadable_payload_is_served_like_a_missing_one() {
         local.supersede_entry("ke_beta", 1, "ke_alpha").await,
         "mark the served entry superseded",
     );
-    let raw = raw_connection(&fixture.database).await;
+    let mut raw = raw_connection(&fixture.database).await;
     sqlx::query(
         "UPDATE knowledge_entries SET payload = '{\"broken\":' \
          WHERE collection = ? AND entry_id = 'ke_beta'",
     )
     .bind(COLLECTION)
-    .execute(&raw)
+    .execute(&mut raw)
     .await
     .expect("corrupt the marked payload");
 
@@ -1071,7 +1068,7 @@ async fn a_marked_row_with_unreadable_payload_is_served_like_a_missing_one() {
          WHERE collection = ? AND entry_id = 'ke_alpha'",
     )
     .bind(COLLECTION)
-    .execute(&raw)
+    .execute(&mut raw)
     .await
     .expect("corrupt the live payload");
     let live = expect_reject(
@@ -1080,7 +1077,7 @@ async fn a_marked_row_with_unreadable_payload_is_served_like_a_missing_one() {
     );
     assert_eq!(live.code, SpokeRejectCode::InternalError);
 
-    raw.close().await;
+    raw.close().await.expect("close the test connection");
 }
 
 /// A refused put names neither the served collection nor whether the id exists:
@@ -1223,9 +1220,9 @@ async fn a_storage_failure_names_no_table_to_the_peer() {
         None,
     )
     .await;
-    let raw = raw_connection(&fixture.database).await;
+    let mut raw = raw_connection(&fixture.database).await;
     sqlx::query("DROP TABLE knowledge_entries")
-        .execute(&raw)
+        .execute(&mut raw)
         .await
         .expect("drop the carrier table");
 
