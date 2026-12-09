@@ -47,6 +47,13 @@ const MOVED_DOCUMENT: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: R
 const NOTES_SOURCE: &str = "notes.only";
 const NOTES_DOCUMENT: &[u8] = b"---\ncanonical_path: docs/notes.only\nsummary: Notes\n---\n\n# Notes\n\n## Body {#body kind=note}\n\nMARKER-NOTES-BODY-DO-NOT-LEAK Remember this.\n";
 
+/// The explicit runtime-free services a fixture composes: inline work, no thread.
+fn bare_services() -> &'static mindcore_spi::HostServices {
+    static SERVICES: std::sync::LazyLock<mindcore_spi::HostServices> =
+        std::sync::LazyLock::new(mindcore_spi::HostServices::single_threaded);
+    &SERVICES
+}
+
 fn principal() -> Principal {
     serde_json::from_value(json!({
         "principal_id": OWNER,
@@ -363,8 +370,9 @@ impl Fixture {
             freshness: &Unreachable,
             documents: &documents,
         };
-        let workflows = mindcore_spi::SpiMindWorkflows::new(
+        let workflows = mindcore_spi::SpiMindWorkflows::with_host_services(
             mindcore_spoke::MemoryWorkflowBinding::new(self.pool.clone(), false),
+            bare_services().clone(),
         )
         .with_frame_session(session);
         match workflows
@@ -440,6 +448,7 @@ impl Fixture {
             &self.repos,
             &self.pool,
             false,
+            bare_services(),
             self.arguments(now),
         )
         .await

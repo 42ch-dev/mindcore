@@ -217,7 +217,7 @@ impl SplitKnowledgePort {
             dependencies,
             lease_expires_at: &lease,
         };
-        gate::write(&admitted.authority.pool, &store, &request).await
+        gate::write(&admitted.authority.pool, &store, &request, repos.services()).await
     }
 
     /// The digest `identity` is already bound to on this tenant, if any. It reads the same two
@@ -517,10 +517,11 @@ impl SplitKnowledgePort {
         };
         // §2.3 step 1b and §3.4: `unknown` is a receipt-lookup state, not a put result, and the gate
         // refuses it before answering — a put that published nothing never leaves here as `Ok`.
-        let receipt = match gate::write(&admitted.authority.pool, &store, &request).await {
-            SpokeResult::Ok(receipt) => receipt,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
+        let receipt =
+            match gate::write(&admitted.authority.pool, &store, &request, repos.services()).await {
+                SpokeResult::Ok(receipt) => receipt,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
         answer(entry, &request_id, &digest, receipt)
     }
 }

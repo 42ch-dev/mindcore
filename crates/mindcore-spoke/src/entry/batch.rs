@@ -2735,6 +2735,23 @@ async fn settle_no_write(
 mod tests {
     use super::*;
 
+    /// The explicit runtime-free services a fixture composes: inline work, no thread.
+    fn bare_services() -> &'static mindcore_spi::HostServices {
+        static SERVICES: std::sync::LazyLock<mindcore_spi::HostServices> =
+            std::sync::LazyLock::new(mindcore_spi::HostServices::single_threaded);
+        &SERVICES
+    }
+
+    fn bare_caps() -> MindCapabilities<'static> {
+        MindCapabilities {
+            embedder: None,
+            reasoner: None,
+            router: None,
+            policy_hook: None,
+            services: bare_services(),
+        }
+    }
+
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -3535,7 +3552,10 @@ mod tests {
             .await
             .expect("grant");
         }
-        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(pool.clone(), true));
+        let workflows = SpiMindWorkflows::with_host_services(
+            MemoryWorkflowBinding::new(pool.clone(), true),
+            bare_services().clone(),
+        );
         let authority = TenantDb {
             tenant: TENANT.to_owned(),
             pool: pool.clone(),
@@ -3603,10 +3623,11 @@ mod tests {
         let reasoner = FixedReasoner;
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            services: bare_services(),
             router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
-            ..Default::default()
+            ..bare_caps()
         };
         faults::fail_once("cog-pre:cog-pre");
         assert!(matches!(
@@ -3650,10 +3671,11 @@ mod tests {
         let reasoner = FixedReasoner;
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            services: bare_services(),
             router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
-            ..Default::default()
+            ..bare_caps()
         };
         faults::fail_once("cog-post:cog-post");
         let failed = cognition(
@@ -3709,10 +3731,11 @@ mod tests {
             let reasoner = FixedReasoner;
             let policy = AutoPolicy;
             let caps = MindCapabilities {
+                services: bare_services(),
                 router: None,
                 reasoner: Some(&reasoner),
                 policy_hook: Some(&policy),
-                ..Default::default()
+                ..bare_caps()
             };
             cognition(
                 &*task_workflows,
@@ -3744,10 +3767,11 @@ mod tests {
         let reasoner = FixedReasoner;
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            services: bare_services(),
             router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
-            ..Default::default()
+            ..bare_caps()
         };
         let second = cognition(
             &*workflows,

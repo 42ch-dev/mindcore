@@ -32,6 +32,7 @@ use mindcore_spi::knowledge::{
     DocumentVersion, Finding, HydratedSpan, KnowledgeError, MemoryReadBinding, ReadAdmission,
     ReadBinding, ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
 };
+use mindcore_spi::{off_caller, HostServices};
 use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VisibleSet};
 use mindcore_sqlite::entry::{read_claim, read_intent_in, Claim, ClaimTarget};
 use mindcore_sqlite::retrieval::SqliteRetrieval;
@@ -245,6 +246,10 @@ pub struct MindKnowledgePort {
     /// the pair is judged once, at construction, and a cache over another root leaves no store to
     /// project through rather than two roots to read across (`entry/split.rs`, QC1-R2-01).
     repos: Option<Arc<TenantRepos>>,
+    /// The execution seams this face's blocking reads run under: the document cache's value, kept
+    /// even when the cache itself was refused for a root mismatch, so a read that never touches the
+    /// cache still runs where the host said work runs.
+    services: HostServices,
     store: Arc<dyn ScopedKnowledgeBoundary>,
     /// The document write split this port's boundary is, when its composition retained it. The
     /// batch driver writes through it instead of constructing a second split over the same caches.
@@ -269,10 +274,12 @@ impl MindKnowledgePort {
         store: Arc<dyn ScopedKnowledgeBoundary>,
         revocation: Arc<dyn KnowledgeRevocation + Send + Sync>,
     ) -> Self {
+        let services = repos.services().clone();
         let repos = Arc::ptr_eq(&authorities, repos.authorities()).then_some(repos);
         Self {
             authorities,
             repos,
+            services,
             store,
             split: None,
             revocation,
@@ -569,7 +576,7 @@ impl MindKnowledgePort {
     /// writes nothing.
     ///
     /// The whole probe — the metadata and containment checks, the repository open and the one
-    /// commit read — runs on the blocking pool: it is synchronous filesystem and object work, and
+    /// commit read — runs on the host's worker: it is synchronous filesystem and object work, and
     /// the responder pays it on every claimed get and every put pre-read. Only the leaf and the
     /// tenant directory cross the boundary, and the leaf is re-validated there, so a leaf swapped
     /// while the read is in flight is still refused.
@@ -585,18 +592,14 @@ impl MindKnowledgePort {
         let directory = PathBuf::from(&admitted.authority.directory);
         let repository = directory.join(crate::entry::authority::REPOSITORY);
         let key = document(collection, entry_id);
-        let read = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle
-                    .spawn_blocking(move || read_head(&repository, &directory, &key))
-                    .await
-            }
-            // No runtime here means no async executor to protect, and the read is the same read:
-            // it is done inline rather than refusing a caller that has no pool to offload to.
-            Err(_) => return read_head(&repository, &directory, &key),
-        };
-        match read {
+        match off_caller(&self.services, move || {
+            read_head(&repository, &directory, &key)
+        })
+        .await
+        {
             Ok(answer) => answer,
+            // A worker that did not finish is a storage fault here, exactly as a failed blocking
+            // pool was before: the read this face owes answered nothing.
             Err(_) => storage_unavailable(),
         }
     }
@@ -2764,7 +2767,9 @@ impl MindKnowledgePort {
             dependencies: None,
             lease_expires_at: &lease,
         };
-        match crate::entry::gate::write(&admitted.authority.pool, &store, &request).await {
+        match crate::entry::gate::write(&admitted.authority.pool, &store, &request, &self.services)
+            .await
+        {
             SpokeResult::Ok(receipt) => deleted_from(&store, receipt, document).await,
             SpokeResult::Reject(reject) if delete_target_race(&reject) => {
                 // Another request may have deleted the target between the pre-read and the gate.
@@ -4047,14 +4052,15 @@ mod tests {
         assert_eq!(windows, 2, "forty children take two bounded windows");
     }
 
-    /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the blocking pool,    /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the blocking pool,
-    /// not on the responder's async worker.
+    /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the host's worker,
+    /// not on the async task that awaits it.
     ///
     /// The observation is the thread `read_head` actually ran on: the probe records it, and the
-    /// awaiting worker's own id is read in the test. A read that ran inline would record the
-    /// worker's id — the mutation this case catches is `served_head` calling `read_head` directly.
+    /// awaiting task's own id is read in the test. A read that ran inline would record the
+    /// awaiting thread's id — the mutation this case catches is `served_head` calling `read_head`
+    /// directly, or composing the bare inline worker.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_claimed_head_read_runs_on_the_blocking_pool() {
+    async fn the_claimed_head_read_runs_on_the_host_worker() {
         let dir = tempfile::TempDir::new().expect("temporary root");
         let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
             SpokeResult::Ok(authorities) => Arc::new(authorities),
@@ -4064,7 +4070,10 @@ mod tests {
             SpokeResult::Ok(authority) => authority,
             SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
         };
-        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities))
+                .with_host_services(crate::entry::host_fixture::threaded().0),
+        );
         let port = MindKnowledgePort::new(
             Arc::clone(&authorities),
             repos,

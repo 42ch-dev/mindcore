@@ -21,9 +21,9 @@
 //! revocation"). The intent snapshot the revocation ran against is the one handed to I3's guarded
 //! update, so a retry that advanced the row after the observation cannot be released by this pass.
 //!
-//! The pass is synchronous because the store's settlement path is blocking and §5.4 runs it on
-//! `spawn_blocking`; its SQLite reads are awaited through the caller's runtime handle, the same way
-//! the runtime facade drives its synchronous admission callbacks.
+//! The pass runs on the caller's async driver. Its blocking settlement is handed to the host's
+//! worker seam, and its SQLite reads are awaited like any other async call, so a pass never takes
+//! the executor's thread for filesystem work.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,13 +31,13 @@ use std::time::Duration;
 use chrono::{SecondsFormat, Utc};
 use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore, OperationId};
 use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, KnowledgeError};
+use mindcore_spi::{off_caller, HostServices, SpiError};
 use mindcore_sqlite::entry::{
     expired_intents_after, read_claim, read_intent_in, ClaimState, IntentState, WriteIntent,
 };
 use mindcore_sqlite::TenantAuthorities;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
-use tokio::runtime::Handle;
 
 use super::receipt::{receipt_of, Receipt};
 use super::{intent, TenantRepos};
@@ -107,6 +107,9 @@ pub struct Sweeper {
     repos: Arc<TenantRepos>,
     ttl: Duration,
     pass_budget: usize,
+    /// The execution seams the pass settles under: the document cache's own value, so a host that
+    /// composed a worker seam for its stores sweeps under the same one.
+    services: HostServices,
     /// Where the metadata scan resumes, per tenant: the last `(collection, entry_id)` a pass
     /// reconciled. A pass that reaches the end clears it, so the next one starts over.
     metadata_cursor:
@@ -121,6 +124,7 @@ impl Sweeper {
         pass_budget: usize,
     ) -> Self {
         Self {
+            services: repos.services().clone(),
             tenants,
             repos,
             ttl,
@@ -138,12 +142,11 @@ impl Sweeper {
 
     /// One sweep pass over every opened tenant (§5.2).
     ///
-    /// Run this on a blocking thread (`tokio::task::spawn_blocking`): the store's settlement is
-    /// blocking, and the pass therefore blocks the thread it runs on. An unreadable authority root
-    /// is the pass's only whole-pass refusal; one tenant's refusal is counted in `failures` and the
-    /// next tenant still runs.
-    pub fn run_once(&self) -> Result<SweepReport, SpokeReject> {
-        self.run_once_until(&|| false)
+    /// The pass is async: the store's settlement is blocking, so it runs on the host's worker
+    /// while this future awaits it. An unreadable authority root is the pass's only whole-pass
+    /// refusal; one tenant's refusal is counted in `failures` and the next tenant still runs.
+    pub async fn run_once(&self) -> Result<SweepReport, SpokeReject> {
+        self.run_once_until(&|| false).await
     }
 
     /// The same pass, stopping before the next unit of work once `stop` answers true.
@@ -153,22 +156,20 @@ impl Sweeper {
     /// report is the work actually done, and every unvisited row is selected again by the next
     /// pass — the cursor starts over and the budget bounds releases, not reads (§5.4). Without it,
     /// a backlog of unreleasable intents holds the daemon's shutdown join open for a full scan
-    /// (QC3-P2-3), because the blocking pass never looks at the stop watch between passes.
-    pub fn run_once_until(&self, stop: &dyn Fn() -> bool) -> Result<SweepReport, SpokeReject> {
-        match Handle::try_current() {
-            Ok(handle) => handle.block_on(self.run_pass(stop)),
-            Err(_) => Err(internal(
-                "the sweeper needs the daemon's runtime to read the tenant authorities",
-            )),
-        }
+    /// (QC3-P2-3).
+    pub async fn run_once_until(
+        &self,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<SweepReport, SpokeReject> {
+        self.run_pass(stop).await
     }
 
-    /// The async half of a pass: what [`Sweeper::run_once_until`] awaits and the daemon's blocking
+    /// The async half of a pass: what [`Sweeper::run_once_until`] awaits and the daemon's sweeper
     /// task drives. It is the entry a caller can poll itself — the settlement inside it awaits the
     /// tenant's publication fence, so a caller that holds that fence sees this future stay pending.
     pub(crate) async fn run_pass(
         &self,
-        stop: &dyn Fn() -> bool,
+        stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<SweepReport, SpokeReject> {
         // List without opening: one tenant that cannot open must not hide the rest (§5.4).
         let tenants = match self.tenants.tenant_names() {
@@ -192,7 +193,7 @@ impl Sweeper {
         &self,
         tenant: &str,
         report: &mut SweepReport,
-        stop: &dyn Fn() -> bool,
+        stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), SpokeReject> {
         let db = match self.tenants.for_tenant(tenant).await {
             SpokeResult::Ok(db) => db,
@@ -206,7 +207,7 @@ impl Sweeper {
         // the fence: a test can watch this point and know the next pending await is the fence.
         #[cfg(test)]
         gate::fence_attempted(&format!("sweep-settle:{}", db.repo_path.display()));
-        let settled = match settle_tenant(&db.pool, &store, FenceWait::Skip).await {
+        let settled = match settle_tenant(&db.pool, &store, FenceWait::Skip, &self.services).await {
             Ok(Settlement::Done(settled)) => settled,
             // A held fence is ordinary contention, and the release scan would need the same
             // connection: skip the whole pass and leave both halves for the next tick. It is not a
@@ -327,7 +328,8 @@ impl Sweeper {
                 gate::park(&format!(
                     "sweep:{}:{principal_id}:{request_id}",
                     db.repo_path.display()
-                ));
+                ))
+                .await;
                 match release(&db.pool, &store, &observed).await {
                     SpokeResult::Ok(Release::Released) => {
                         report.released.push(request_id);
@@ -510,6 +512,7 @@ pub(crate) async fn settle_tenant(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     wait: FenceWait,
+    services: &HostServices,
 ) -> Result<Settlement, SpokeReject> {
     let fence = match wait {
         FenceWait::Wait => match super::gate::publish_fence(pool).await {
@@ -526,13 +529,22 @@ pub(crate) async fn settle_tenant(
             }
         }
     };
-    let settled = store.settle_pending();
+    // The fence is held across the settlement on purpose: the heads move inside it. What moves is
+    // only where the blocking work runs — on the host's worker, not the task that awaits it.
+    let settling = store.clone();
+    let settled = off_caller(services, move || settling.settle_pending()).await;
     drop(fence);
-    settled.map(Settlement::Done).map_err(|error| {
-        internal(format!(
+    match settled {
+        Ok(Ok(settled)) => Ok(Settlement::Done(settled)),
+        Ok(Err(error)) => Err(internal(format!(
             "the document store could not settle its decided batches: {error}"
-        ))
-    })
+        ))),
+        // A worker that did not finish answers its own typed refusal, details intact.
+        Err(SpiError::Settlement(reject)) => Err(reject),
+        Err(error) => Err(internal(format!(
+            "the document store could not settle its decided batches: {error}"
+        ))),
+    }
 }
 
 /// Release one observed `staging` intent in the ADR's order (§5.3).
@@ -575,7 +587,8 @@ pub async fn release(
     gate::park(&format!(
         "release:{}:{}",
         observed.principal_id, observed.request_id
-    ));
+    ))
+    .await;
     if let Some(attempt) = &observed.attempt {
         let credential = AttemptCredential(attempt.clone());
         let marker = match store.attempt_state(attempt) {
@@ -754,6 +767,10 @@ pub(crate) mod gate {
     static STATE: LazyLock<(Mutex<State>, Condvar)> =
         LazyLock::new(|| (Mutex::new(State::default()), Condvar::new()));
 
+    /// Bumped on every release, so a parked pass re-checks its own key without a missed wake.
+    static RELEASES: LazyLock<tokio::sync::watch::Sender<u64>> =
+        LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
     fn state() -> &'static (Mutex<State>, Condvar) {
         &STATE
     }
@@ -767,18 +784,37 @@ pub(crate) mod gate {
             .insert(key.to_string());
     }
 
-    /// Park the calling thread at an armed key until it is released.
-    pub(crate) fn park(key: &str) {
-        let (lock, wake) = state();
-        let mut state = lock.lock().expect("sweep gate");
-        if !state.armed.contains(key) {
-            return;
+    /// Park the pass at an armed key until a test releases it.
+    ///
+    /// Async on purpose: the pass runs on the caller's driver, so a park that blocked a worker
+    /// would starve every other task — a pool connection's return task included — while it waited.
+    pub(crate) async fn park(key: &str) {
+        // Subscribe before the state check: a release that lands between the two bumps the
+        // generation, which `changed` observes, so the wake is never missed.
+        let mut wakes = RELEASES.subscribe();
+        {
+            let (lock, wake) = state();
+            let mut state = lock.lock().expect("sweep gate");
+            if !state.armed.contains(key) {
+                return;
+            }
+            state.parked.insert(key.to_string());
+            wake.notify_all();
         }
-        state.parked.insert(key.to_string());
-        wake.notify_all();
-        while !state.released.contains(key) {
-            state = wake.wait(state).expect("sweep gate");
+        loop {
+            if released(key) {
+                return;
+            }
+            if wakes.changed().await.is_err() {
+                return;
+            }
         }
+    }
+
+    /// Whether a parked pass at `key` was released.
+    fn released(key: &str) -> bool {
+        let (lock, _) = state();
+        lock.lock().expect("sweep gate").released.contains(key)
     }
 
     /// Record that one pass reached the settlement's fence attempt for `key`.
@@ -840,12 +876,15 @@ pub(crate) mod gate {
         Ok(())
     }
 
-    /// Let a parked thread continue.
+    /// Let a parked pass continue.
     pub(crate) fn release(key: &str) {
-        let (lock, wake) = state();
-        let mut state = lock.lock().expect("sweep gate");
-        state.released.insert(key.to_string());
-        wake.notify_all();
+        {
+            let (lock, wake) = state();
+            let mut state = lock.lock().expect("sweep gate");
+            state.released.insert(key.to_string());
+            wake.notify_all();
+        }
+        RELEASES.send_modify(|generation| *generation += 1);
     }
 
     /// Hold an armed gate across a fallible operation; dropping releases it, including on unwind.
@@ -924,6 +963,78 @@ mod tests {
             Duration::from_secs(600),
             pass_budget,
         ))
+    }
+
+    /// The same world, with the document cache composing a worker on its own thread: the threads
+    /// every blocking job ran on come back beside it.
+    async fn threaded_world(
+        names: &[&str],
+    ) -> (World, Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>) {
+        let temp = TempDir::new().expect("temporary root");
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open(temp.path().join("root")).await,
+            "the authority root",
+        ));
+        let (services, ran_on) = crate::entry::host_fixture::threaded();
+        let repos =
+            Arc::new(TenantRepos::new(Arc::clone(&authorities)).with_host_services(services));
+        let mut tenants = BTreeMap::new();
+        for name in names {
+            let db = expect_ok(authorities.for_tenant(name).await, name);
+            let store = expect_ok(repos.for_tenant(name).await, name);
+            tenants.insert(name.to_string(), Tenant { db, store });
+        }
+        (
+            World {
+                _temp: temp,
+                authorities,
+                repos,
+                tenants,
+            },
+            ran_on,
+        )
+    }
+
+    /// Q01-AC2: the settlement is a Git job, so the host's worker owns it and the pass that awaits
+    /// it keeps its own thread. The settlement answers the same list an inline pass answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_settlement_runs_on_the_host_worker() {
+        let (world, ran_on) = threaded_world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let entries = ["alpha", "beta"];
+        admit(&tenant.db, PRINCIPAL, "req-worker", &entries, FUTURE).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-worker",
+            &entries,
+            FUTURE,
+        )
+        .await;
+        let alpha = stage(&tenant.store, &attempt, PRINCIPAL, "req-worker", "alpha").await;
+        let beta = stage(&tenant.store, &attempt, PRINCIPAL, "req-worker", "beta").await;
+        let operation = operation(PRINCIPAL, "req-worker");
+        tenant
+            .store
+            .publish_batch_typed(&operation, &attempt, &[alpha, beta], None, false)
+            .await
+            .expect("the decision");
+
+        let awaiting = std::thread::current().id();
+        let report = sweeper(&world, 64).run_once().await.expect("the pass");
+        assert_eq!(
+            report.settled,
+            vec![operation.key()],
+            "the composed worker settles the decided batch: {report:?}"
+        );
+        assert_eq!(report.failures, 0, "{report:?}");
+        let ran = ran_on.lock().expect("worker record");
+        assert!(!ran.is_empty(), "the settlement ran on the host's worker");
+        assert!(
+            ran.iter().all(|id| *id != awaiting),
+            "every blocking job ran off the awaiting task: {ran:?}"
+        );
     }
 
     /// The park key one tenant pass uses for one row: the store's own root, so two fixtures in
@@ -1068,13 +1179,10 @@ mod tests {
     }
 
     async fn sweep(sweeper: &Arc<Sweeper>) -> SweepReport {
-        let sweeper = Arc::clone(sweeper);
-        tokio::task::spawn_blocking(move || match sweeper.run_once() {
+        match sweeper.run_once().await {
             Ok(report) => report,
             Err(reject) => panic!("the sweep: {reject:?}"),
-        })
-        .await
-        .expect("the sweep task")
+        }
     }
 
     fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
@@ -1737,8 +1845,9 @@ mod tests {
         gate::arm(&key);
         let passing = sweeper(&world, 64);
         let flagged = Arc::clone(&stop);
-        let running = tokio::task::spawn_blocking(move || {
-            passing.run_once_until(&|| flagged.load(Ordering::SeqCst))
+        let running = tokio::spawn(async move {
+            let stopping = || flagged.load(Ordering::SeqCst);
+            passing.run_once_until(&stopping).await
         });
         if let Err(error) = gate::wait_until_parked(&key, Duration::from_secs(10)) {
             gate::release(&key);
@@ -1771,12 +1880,8 @@ mod tests {
         // An already-signalled pass schedules nothing at all.
         let passing = sweeper(&world, 64);
         let flagged = Arc::clone(&stop);
-        let report = tokio::task::spawn_blocking(move || {
-            passing.run_once_until(&|| flagged.load(Ordering::SeqCst))
-        })
-        .await
-        .expect("the sweep task")
-        .expect("the pass");
+        let stopping = || flagged.load(Ordering::SeqCst);
+        let report = passing.run_once_until(&stopping).await.expect("the pass");
         assert_eq!(report, SweepReport::default(), "{report:?}");
 
         stop.store(false, Ordering::SeqCst);
@@ -2054,9 +2159,11 @@ mod tests {
         gate::arm(&key);
         let release = gate::ReleaseOnDrop(&key);
         let sweeper = sweeper(&world, 64);
-        let running = tokio::task::spawn_blocking(move || match sweeper.run_once() {
-            Ok(report) => report,
-            Err(reject) => panic!("the sweep: {reject:?}"),
+        let running = tokio::spawn(async move {
+            match sweeper.run_once().await {
+                Ok(report) => report,
+                Err(reject) => panic!("the sweep: {reject:?}"),
+            }
         });
         gate::wait_until_parked(&key, Duration::from_secs(10)).expect("the pass parked");
         // Release before asserting: a failed decision must not leave the parked pass running.
@@ -2131,9 +2238,11 @@ mod tests {
         let key = format!("release:{PRINCIPAL}:req-window");
         gate::arm(&key);
         let passing = sweeper(&world, 64);
-        let running = tokio::task::spawn_blocking(move || match passing.run_once() {
-            Ok(report) => report,
-            Err(reject) => panic!("the sweep: {reject:?}"),
+        let running = tokio::spawn(async move {
+            match passing.run_once().await {
+                Ok(report) => report,
+                Err(reject) => panic!("the sweep: {reject:?}"),
+            }
         });
         if let Err(error) = gate::wait_until_parked(&key, Duration::from_secs(10)) {
             gate::release(&key);
@@ -2707,9 +2816,11 @@ mod tests {
         gate::arm(&key);
         let release = gate::ReleaseOnDrop(&key);
         let pass = sweeper(&world, 64);
-        let running = tokio::task::spawn_blocking(move || match pass.run_once() {
-            Ok(report) => report,
-            Err(reject) => panic!("the sweep: {reject:?}"),
+        let running = tokio::spawn(async move {
+            match pass.run_once().await {
+                Ok(report) => report,
+                Err(reject) => panic!("the sweep: {reject:?}"),
+            }
         });
         gate::wait_until_parked(&key, Duration::from_secs(10)).expect("the pass parked");
         let decided = tenant
@@ -2853,9 +2964,11 @@ mod tests {
         let _released = gate::ReleaseOnDrop(&key);
         gate::arm(&key);
         let sweeper = sweeper(&world, 64);
-        let running = tokio::task::spawn_blocking(move || match sweeper.run_once() {
-            Ok(report) => report,
-            Err(reject) => panic!("the sweep: {reject:?}"),
+        let running = tokio::spawn(async move {
+            match sweeper.run_once().await {
+                Ok(report) => report,
+                Err(reject) => panic!("the sweep: {reject:?}"),
+            }
         });
         if let Err(error) = gate::wait_until_parked(&key, Duration::from_secs(10)) {
             gate::release(&key);

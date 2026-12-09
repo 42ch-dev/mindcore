@@ -18,9 +18,6 @@ chrono.workspace = true
 async-trait.workspace = true
 blake3 = "1"
 thiserror.workspace = true
-# Executor-independent timer: the deadline must bound provider futures without
-# this crate depending on a runtime.
-futures-timer = "3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
