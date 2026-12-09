@@ -936,17 +936,29 @@ async fn steps(
     // One window covers the lease and the fence that opens on it: a writer holding SQLite's write
     // lock past it answers the fence's own timeout instead of stalling this call. The moved set is
     // Git, so the single document's is read here, before the fence, and carried into the worker
-    // that writes it with that document's receipt on the lease it already holds.
-    let window = connection.acquire_timeout();
-    let deadline = std::time::Instant::now() + window;
+    // that writes it with that document's receipt on the lease it already holds — and before the
+    // window starts, so an observation that queues behind other Git work cannot spend it.
     let single = candidates.len() == 1;
     let moves = if single {
-        ok!(deps::observe_dependency_moves(store, &observed).await)
+        match deps::observe_dependency_moves(store, &observed).await {
+            SpokeResult::Ok(moves) => moves,
+            // A refused observation is a pre-publication refusal like the ones above: its ordered
+            // release runs while the attempt is still this frame's.
+            SpokeResult::Reject(reject) => {
+                ok!(unwind(connection, store, &observed, held.take()).await);
+                return SpokeResult::Reject(reject);
+            }
+        }
     } else {
         Vec::new()
     };
+    let window = connection.acquire_timeout();
+    let deadline = std::time::Instant::now() + window;
     let (published, release, i2) = {
-        let lease = match connection.acquire_with_timeout(window).await {
+        // Only what is left of the window is asked for: the deadline the fence runs under is this
+        // one, so acquisition cannot outlive it.
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let lease = match connection.acquire_with_timeout(remaining).await {
             Ok(lease) => lease,
             Err(_) => {
                 // Nothing was submitted: the ownership is still this frame's, and no lease was

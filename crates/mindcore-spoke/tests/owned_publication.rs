@@ -12,7 +12,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -158,6 +158,17 @@ enum Around {
         request_id: String,
         seen: Arc<Mutex<Option<(String, String)>>>,
     },
+    /// Refuse the second job the caller submits after its stage and before its fence: the gate
+    /// submits the dependency check first and the observation second, so this refuses the
+    /// observation and proves the release its refusal owes.
+    RefuseObservation {
+        request_id: String,
+        connection: Arc<Mutex<Option<SqliteConnection>>>,
+        seen: Arc<AtomicUsize>,
+    },
+    /// Hold every job the caller submits outside its fence for this long: Git work that queues
+    /// behind another writer, before any window the publication needs.
+    SlowBeforeFence(Duration),
 }
 
 /// A host worker that runs each job on a thread of its own and surrounds it as [`Around`] says.
@@ -201,7 +212,34 @@ impl Blocking for Surrounding {
         let hostile = publication
             && self.armed.load(Ordering::SeqCst)
             && matches!(around, Around::Contend { .. });
+        // The gate's post-staging, pre-fence Git work: its staging witness exists and the caller
+        // holds no lease. The gate submits the step-5 dependency check, the three step-6 decision
+        // reads and then the dependency observation, so the fifth such job is the observation.
+        let refusal = match &around {
+            Around::RefuseObservation {
+                request_id,
+                connection,
+                seen,
+            } => {
+                !publication
+                    && self.armed.load(Ordering::SeqCst)
+                    && staged(&path, connection, request_id)
+                    // Exactly once: the release the refusal owes submits more Git work, and it runs
+                    // for real.
+                    && seen.fetch_add(1, Ordering::SeqCst) == 4
+            }
+            _ => false,
+        };
         std::thread::spawn(move || {
+            if refusal {
+                writer.set(Err(BlockingJoin::new(Box::new(()))));
+                return;
+            }
+            if let Around::SlowBeforeFence(pause) = &around {
+                if !publication {
+                    std::thread::sleep(*pause);
+                }
+            }
             if hostile {
                 hold_write_fence(&around, &path);
             }
@@ -281,6 +319,26 @@ fn read_intent(
         )
         .expect("read the intent row")?;
         Some((row.get::<String, _>(0), row.get::<String, _>(1)))
+    })
+}
+
+/// Whether this request already recorded its staging witness: the marker for work the gate
+/// submits after its stage and before its fence.
+fn staged(
+    path: &Path,
+    connection: &Arc<Mutex<Option<SqliteConnection>>>,
+    request_id: &str,
+) -> bool {
+    with_connection(connection, path, |connection| {
+        LocalExecutor::run(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM knowledge_staged_commits WHERE request_id = ?",
+            )
+            .bind(request_id)
+            .fetch_one(&mut *connection),
+        )
+        .expect("count the staged witnesses")
+            > 0
     })
 }
 
@@ -527,5 +585,164 @@ async fn close_waits_for_the_held_lease() {
     assert!(
         matches!(answer, SpokeResult::Reject(_)),
         "a closed handle refuses new work: {answer:?}"
+    );
+}
+
+/// A dependency observation that refuses answers after the ordered release: the attempt is not left
+/// installed with its claims reserved until a recovery pass finds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_dependency_observation_releases_the_attempt() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicBool::new(false));
+    let fixture = fixture(Some((
+        Around::RefuseObservation {
+            request_id: "req-observed".to_owned(),
+            connection: Arc::new(Mutex::new(None)),
+            seen: Arc::clone(&seen),
+        },
+        Arc::clone(&armed),
+    )))
+    .await;
+
+    // The dependency is published first, by the same tenant, and then declared by version.
+    let dependency = request(
+        "req-dependency",
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "spec.dependency",
+    );
+    expect_ok(
+        gate::write(
+            &fixture.db.connection,
+            &fixture.store,
+            &dependency,
+            fixture.services(),
+        )
+        .await,
+        "the dependency",
+    );
+    let version = head(&fixture, "spec.dependency")
+        .expect("the dependency head")
+        .version;
+    let dependencies = serde_json::json!([{
+        "collection": "docs",
+        "entry_id": "spec.dependency",
+        "version": version,
+    }]);
+
+    armed.store(true, Ordering::SeqCst);
+    let document = GateRequest {
+        dependencies: Some(&dependencies),
+        ..request(
+            "req-observed",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "spec.observed",
+        )
+    };
+    let answer = gate::write(
+        &fixture.db.connection,
+        &fixture.store,
+        &document,
+        fixture.services(),
+    )
+    .await;
+    assert!(
+        matches!(answer, SpokeResult::Reject(_)),
+        "the refused observation is a refusal: {answer:?}"
+    );
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        5,
+        "the seam refused the observation, the fifth post-staging job, not one of the four before it"
+    );
+
+    // The ordered release ran with the ownership still held: the intent is released and nothing is
+    // left installed for a recovery pass to find.
+    let connection = Arc::new(Mutex::new(None));
+    let path = database(fixture._temp.path());
+    let (state, _) = read_intent(&connection, &path, "req-observed")
+        .expect("the refused request kept its intent row");
+    assert_eq!(
+        state, "released",
+        "a refused dependency observation releases the attempt it installed"
+    );
+    let claim = with_connection(&connection, &path, |connection| {
+        LocalExecutor::run(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM knowledge_claims WHERE entry_id = ?",
+            )
+            .bind("spec.observed")
+            .fetch_one(&mut *connection),
+        )
+        .expect("count the claims")
+    });
+    assert_eq!(claim, 0, "the reserved claim was released with the attempt");
+    assert!(
+        head(&fixture, "spec.observed").is_none(),
+        "a refused observation moved no head"
+    );
+}
+
+/// A dependency observation that takes longer than the acquisition window spends none of it: the
+/// window starts after the Git half, so the fence still opens and the publication stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_dependency_observation_leaves_the_fence_its_window() {
+    let armed = Arc::new(AtomicBool::new(true));
+    let fixture = fixture(Some((
+        Around::SlowBeforeFence(Duration::from_millis(300)),
+        Arc::clone(&armed),
+    )))
+    .await;
+    fixture
+        .db
+        .connection
+        .set_acquire_timeout(Duration::from_millis(200))
+        .expect("a window shorter than the observation");
+
+    let dependency = request(
+        "req-slow-dependency",
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "spec.slow.dependency",
+    );
+    expect_ok(
+        gate::write(
+            &fixture.db.connection,
+            &fixture.store,
+            &dependency,
+            fixture.services(),
+        )
+        .await,
+        "the dependency",
+    );
+    let version = head(&fixture, "spec.slow.dependency")
+        .expect("the dependency head")
+        .version;
+    let dependencies = serde_json::json!([{
+        "collection": "docs",
+        "entry_id": "spec.slow.dependency",
+        "version": version,
+    }]);
+
+    let document = GateRequest {
+        dependencies: Some(&dependencies),
+        ..request(
+            "req-slow",
+            "2222222222222222222222222222222222222222222222222222222222222222",
+            "spec.slow",
+        )
+    };
+    let answer = gate::write(
+        &fixture.db.connection,
+        &fixture.store,
+        &document,
+        fixture.services(),
+    )
+    .await;
+    assert!(
+        matches!(answer, SpokeResult::Ok(_)),
+        "a slow observation does not expire the fence that follows it: {answer:?}"
+    );
+    assert!(
+        head(&fixture, "spec.slow").is_some(),
+        "the publication stands after a slow observation"
     );
 }
