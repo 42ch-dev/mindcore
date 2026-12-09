@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
+use futures_util::lock::Mutex;
 use serde_json::json;
 use sqlx::{Sqlite, Transaction};
-use tokio::sync::Mutex;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_base::knowledge::{

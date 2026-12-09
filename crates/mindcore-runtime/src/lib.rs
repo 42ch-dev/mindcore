@@ -12,6 +12,7 @@
 //! `libp2p`.
 
 mod adoption;
+#[cfg(feature = "tokio-completion")]
 mod completion;
 mod frame;
 pub mod frame_tool;
@@ -40,6 +41,7 @@ use spoke_operations::CurrentViewPolicy;
 use spoke_schemas::Scope;
 
 pub use adoption::AdoptionRoute;
+#[cfg(feature = "tokio-completion")]
 pub use completion::TokioCompletion;
 // The scope type an `AdoptionRoute` names its source with: a host building the route does not
 // reach into the storage crate for it.

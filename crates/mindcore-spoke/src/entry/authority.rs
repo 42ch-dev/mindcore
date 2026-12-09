@@ -9,13 +9,14 @@
 //! bounded by the configured tenant set rather than by traffic.
 
 use std::collections::BTreeMap;
+use std::future::poll_fn;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Poll, Waker};
 
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::{HostServices, SpiError};
 use mindcore_sqlite::{directory_leaf, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use tokio::sync::{watch, Mutex};
 
 /// What an in-crate test may observe about the repository open ordering: whether the directory's
 /// identity was already claimed at the instant `init` ran, per leaf.
@@ -152,7 +153,7 @@ pub const REPOSITORY: &str = "knowledge.git";
 /// The document stores behind one tenant authority set, one per tenant.
 pub struct TenantRepos {
     authorities: Arc<TenantAuthorities>,
-    opened: Mutex<BTreeMap<String, Arc<GitDocumentStore>>>,
+    opened: StdMutex<BTreeMap<String, Arc<GitDocumentStore>>>,
     /// One open in flight per tenant, beside — not inside — the published cache.
     opening: Arc<StdMutex<BTreeMap<String, Arc<InFlight>>>>,
     /// The execution seams a tenant's open and recovery run under. The cache fills it from the
@@ -170,9 +171,53 @@ pub struct TenantRepos {
 /// and it may not return a store before this open's owner completes.
 struct InFlight {
     terminal: StdMutex<Option<Terminal>>,
-    finished: watch::Sender<bool>,
+    finished: Finished,
     openings: Arc<StdMutex<BTreeMap<String, Arc<InFlight>>>>,
     tenant: String,
+}
+
+/// The completion switch one open's waiters park on.
+///
+/// Sticky: the flag stays set once the owner ends, so a waiter that arrives after the
+/// completion observes it without waiting for a notification that already happened.
+#[derive(Default)]
+struct Finished {
+    state: StdMutex<(bool, Vec<Waker>)>,
+}
+
+impl Finished {
+    /// Record the completion and wake every waiter parked on it.
+    fn complete(&self) {
+        let wakers = {
+            let mut state = self.state.lock().expect("the in-flight completion");
+            state.0 = true;
+            std::mem::take(&mut state.1)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Whether the owner already finished.
+    #[cfg(test)]
+    fn completed(&self) -> bool {
+        self.state.lock().expect("the in-flight completion").0
+    }
+
+    /// Wait for the completion, including when it happened before this call.
+    async fn wait(&self) {
+        poll_fn(|cx| {
+            let mut state = self.state.lock().expect("the in-flight completion");
+            if state.0 {
+                return Poll::Ready(());
+            }
+            if !state.1.iter().any(|waker| waker.will_wake(cx.waker())) {
+                state.1.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
 }
 
 /// What one open answered: every waiter joined to it receives exactly this.
@@ -227,9 +272,7 @@ impl InFlight {
             }
         }
         drop(openings);
-        // Sticky: a waiter that subscribes after this point must still see the completion, so the
-        // value is replaced even when nobody is listening yet.
-        self.finished.send_replace(true);
+        self.finished.complete();
     }
 }
 
@@ -264,7 +307,7 @@ impl TenantRepos {
     pub fn new(authorities: Arc<TenantAuthorities>) -> Self {
         Self {
             authorities,
-            opened: Mutex::new(BTreeMap::new()),
+            opened: StdMutex::new(BTreeMap::new()),
             opening: Arc::default(),
             services: HostServices::single_threaded(),
             mutating_work: None,
@@ -339,20 +382,15 @@ impl TenantRepos {
     /// A cancelled owner is ended by its job, not by the caller's `Drop`.
     pub async fn for_tenant(&self, tenant: &str) -> SpokeResult<Arc<GitDocumentStore>> {
         loop {
-            if let Some(store) = self.opened.lock().await.get(tenant) {
+            if let Some(store) = self.opened.lock().expect("the document cache").get(tenant) {
                 return SpokeResult::Ok(Arc::clone(store));
             }
             let (in_flight, owner) = self.claim_open(tenant);
             let Some(owner) = owner else {
                 // Another caller owns this tenant's open: wait for it, with no cache lock held.
-                // The completion is sticky — check it before sleeping (the owner may have
-                // finished before this subscribe) and recheck after every wake.
-                let mut done = in_flight.finished.subscribe();
-                while !*done.borrow_and_update() {
-                    if done.changed().await.is_err() {
-                        break;
-                    }
-                }
+                // The completion is sticky, so an owner that finished before this wait is seen
+                // immediately rather than waited on.
+                in_flight.finished.wait().await;
                 match in_flight.answer() {
                     Some(Terminal::Success(store)) => return SpokeResult::Ok(store),
                     // A terminal refusal is the owner's answer: the waiter never repeats recovery
@@ -362,7 +400,7 @@ impl TenantRepos {
                 }
             };
             // The cache may have been filled between the check above and claiming the owner.
-            if let Some(store) = self.opened.lock().await.get(tenant) {
+            if let Some(store) = self.opened.lock().expect("the document cache").get(tenant) {
                 drop(owner);
                 return SpokeResult::Ok(Arc::clone(store));
             }
@@ -376,10 +414,9 @@ impl TenantRepos {
         if let Some(current) = openings.get(tenant) {
             return (Arc::clone(current), None);
         }
-        let (finished, _) = watch::channel(false);
         let in_flight = Arc::new(InFlight {
             terminal: StdMutex::new(None),
-            finished,
+            finished: Finished::default(),
             openings: Arc::clone(&self.opening),
             tenant: tenant.to_owned(),
         });
@@ -504,14 +541,13 @@ impl TenantRepos {
         };
         #[cfg(test)]
         probe::cache_publish(&seam_root).await;
-        // The cache insertion is the only await left, and it happens before the store is visible
-        // to waiters: a caller cancelled while waiting for the cache lock has published nothing,
-        // so no waiter can receive a handle the cache does not hold. Once the lock is taken,
-        // insertion, publish and completion are one synchronous section — no cancellation point
-        // sits between them.
+        // The cache insertion is the last step, and it happens before the store is visible to
+        // waiters: a caller cancelled before it has published nothing, so no waiter can receive a
+        // handle the cache does not hold. Insertion, publish and completion are one synchronous
+        // section — no cancellation point sits between them.
         self.opened
             .lock()
-            .await
+            .expect("the document cache")
             .insert(tenant.to_owned(), Arc::clone(&store));
         // The claim is provisional until this section: it commits only once the store is in the
         // cache, so a cancellation or failure before it leaves no permanent uncached registration.
@@ -785,7 +821,12 @@ mod tests {
         let mut entered = entered;
         let _ = entered.wait_for(|parked| *parked).await;
         assert!(
-            repos.opened.lock().await.get("acme").is_none(),
+            repos
+                .opened
+                .lock()
+                .expect("the document cache")
+                .get("acme")
+                .is_none(),
             "an uncached handle was published before the cache entry existed"
         );
         // At the seam the store must not be visible to waiters either: publication and cache
@@ -809,7 +850,12 @@ mod tests {
         drop(seam);
         release.send_replace(true);
         assert!(
-            repos.opened.lock().await.get("acme").is_none(),
+            repos
+                .opened
+                .lock()
+                .expect("the document cache")
+                .get("acme")
+                .is_none(),
             "a cancelled publication left a cache entry"
         );
         // The leaf claim was provisional: cancellation before the cache section left no permanent
@@ -825,7 +871,12 @@ mod tests {
         match repos.for_tenant("acme").await {
             SpokeResult::Ok(store) => {
                 assert!(
-                    repos.opened.lock().await.get("acme").is_some(),
+                    repos
+                        .opened
+                        .lock()
+                        .expect("the document cache")
+                        .get("acme")
+                        .is_some(),
                     "the published store is cached"
                 );
                 drop(store);
@@ -855,9 +906,8 @@ mod tests {
         // Failure: the owner finished without publishing a store.
         let (in_flight, owner) = repos.claim_open("acme");
         drop(owner.expect("the owner"));
-        let mut done = in_flight.finished.subscribe();
         assert!(
-            *done.borrow_and_update(),
+            in_flight.finished.completed(),
             "a late waiter must see the completed owner"
         );
         assert!(matches!(in_flight.answer(), Some(Terminal::Abandoned)));
@@ -868,9 +918,8 @@ mod tests {
         let (in_flight, owner) = repos.claim_open("beta");
         in_flight.settle(Terminal::Success(Arc::clone(&store)));
         drop(owner.expect("the owner"));
-        let mut done = in_flight.finished.subscribe();
         assert!(
-            *done.borrow_and_update(),
+            in_flight.finished.completed(),
             "a late waiter must see the completed owner"
         );
         assert!(matches!(in_flight.answer(), Some(Terminal::Success(_))));
@@ -1039,7 +1088,12 @@ mod tests {
             "a second open returned before the first open's job ended"
         );
         assert!(
-            repos.opened.lock().await.get("acme").is_none(),
+            repos
+                .opened
+                .lock()
+                .expect("the document cache")
+                .get("acme")
+                .is_none(),
             "the cancelled open published its store before its job ended"
         );
 
@@ -1054,7 +1108,12 @@ mod tests {
             "the second open ran its own recovery once the first owner ended"
         );
         assert!(
-            repos.opened.lock().await.get("acme").is_some(),
+            repos
+                .opened
+                .lock()
+                .expect("the document cache")
+                .get("acme")
+                .is_some(),
             "the second open published the store"
         );
         assert!(

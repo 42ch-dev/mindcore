@@ -308,12 +308,13 @@ pub(crate) mod host_fixture {
         Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices, Timer,
     };
 
-    /// A timer no deadline in these cases waits on.
-    struct NeverTimer;
+    /// The tests' clock: a real wait on the case's own runtime, so a deadline the production path
+    /// consults ends when it would in production.
+    struct TestTimer;
 
-    impl Timer for NeverTimer {
-        fn sleep(&self, _duration: Duration) -> DeadlineTimer {
-            DeadlineTimer::new(Box::pin(std::future::pending()))
+    impl Timer for TestTimer {
+        fn sleep(&self, duration: Duration) -> DeadlineTimer {
+            DeadlineTimer::new(Box::pin(tokio::time::sleep(duration)))
         }
     }
 
@@ -525,7 +526,7 @@ pub(crate) mod host_fixture {
         }
 
         HostServices::new(
-            Arc::new(NeverTimer),
+            Arc::new(TestTimer),
             Arc::new(FailsAfter {
                 pass,
                 seen: Arc::default(),
@@ -536,7 +537,7 @@ pub(crate) mod host_fixture {
 
     /// The composed value whose every job answers a join failure.
     pub(crate) fn failing() -> HostServices {
-        HostServices::new(Arc::new(NeverTimer), Arc::new(FailingWorker))
+        HostServices::new(Arc::new(TestTimer), Arc::new(FailingWorker))
             .with_completion(host_completion())
     }
 
@@ -551,7 +552,7 @@ pub(crate) mod host_fixture {
             starts: Arc::clone(&starts),
         };
         (
-            HostServices::new(Arc::new(NeverTimer), Arc::new(worker))
+            HostServices::new(Arc::new(TestTimer), Arc::new(worker))
                 .with_completion(host_completion()),
             Gate {
                 started: Arc::new(Mutex::new(receiver)),
@@ -607,7 +608,7 @@ pub(crate) mod host_fixture {
                 job();
             }
         });
-        HostServices::new(Arc::new(NeverTimer), Arc::new(OneSlot { jobs }))
+        HostServices::new(Arc::new(TestTimer), Arc::new(OneSlot { jobs }))
             .with_completion(completion)
     }
 
@@ -626,7 +627,7 @@ pub(crate) mod host_fixture {
             ran_on: Arc::clone(&ran_on),
         };
         (
-            HostServices::new(Arc::new(NeverTimer), Arc::new(worker)),
+            HostServices::new(Arc::new(TestTimer), Arc::new(worker)),
             ran_on,
         )
     }
@@ -638,7 +639,7 @@ pub(crate) mod host_fixture {
             ran_on: Arc::clone(&ran_on),
         };
         (
-            HostServices::new(Arc::new(NeverTimer), Arc::new(worker))
+            HostServices::new(Arc::new(TestTimer), Arc::new(worker))
                 .with_completion(host_completion()),
             ran_on,
         )
