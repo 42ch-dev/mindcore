@@ -289,9 +289,10 @@ struct PublicationGuard {
     lease: mindcore_sqlite::ConnectionLease,
     /// The tenant exclusion and drain registration this write already holds.
     ownership: mindcore_knowledge::store::StoreOwnership,
-    /// The one deadline the lease was taken under: it bounds the `BEGIN IMMEDIATE` that opens the
-    /// fence, so a writer holding SQLite's lock cannot outlast it.
-    deadline: std::time::Instant,
+    /// The window the fence opens under, not a deadline: the accepted job starts it when it runs,
+    /// so the time the lease waited for its turn — the host's queue, another caller's lease — is
+    /// never spent on the `BEGIN IMMEDIATE` it protects.
+    window: std::time::Duration,
 }
 
 /// Publish under the fence with worker-owned cleanup.
@@ -344,7 +345,7 @@ async fn publish_guarded<T: Send + 'static>(
             let PublicationGuard {
                 mut lease,
                 ownership,
-                deadline,
+                window,
             } = guard;
             #[cfg(test)]
             receipt::gate::park_armed(
@@ -359,6 +360,9 @@ async fn publish_guarded<T: Send + 'static>(
             // The accepted job owns the panic path: `fenced` rolls the transaction back and
             // observes that rollback before the unwind leaves this worker, so the release below
             // runs only on a connection the database proved.
+            // The window starts here: everything before this point is the queue, and a fence that
+            // inherited a frame's deadline would refuse a write on an idle database.
+            let deadline = std::time::Instant::now() + window;
             let mut answered: Option<Result<T, KnowledgeError>> = None;
             let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 lease.fenced_until(
@@ -948,11 +952,12 @@ async fn steps(
         store.repository_path(),
         &format!("gate-fence:{}/{}", request.principal_id, request.request_id),
     );
-    // One window covers the lease and the fence that opens on it: a writer holding SQLite's write
-    // lock past it answers the fence's own timeout instead of stalling this call. The moved set is
-    // Git, so the single document's is read here, before the fence, and carried into the worker
-    // that writes it with that document's receipt on the lease it already holds — and before the
-    // window starts, so an observation that queues behind other Git work cannot spend it.
+    // One window covers the fence that opens on the lease: a writer holding SQLite's write lock
+    // past it answers the fence's own timeout instead of stalling this call. The moved set is Git,
+    // so the single document's is read here, before the fence, and carried into the worker that
+    // writes it with that document's receipt on the lease it already holds. The window starts in
+    // that worker, when it runs, so an observation, a queued job or a wait for the lease cannot
+    // spend it.
     let single = candidates.len() == 1;
     let moves = if single {
         match deps::observe_dependency_moves(store, &observed).await {
@@ -968,12 +973,10 @@ async fn steps(
         Vec::new()
     };
     let window = connection.acquire_timeout();
-    let deadline = std::time::Instant::now() + window;
     let (published, release, i2) = {
-        // Only what is left of the window is asked for: the deadline the fence runs under is this
-        // one, so acquisition cannot outlive it.
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let lease = match connection.acquire_with_timeout(remaining).await {
+        // The lease is taken here, in the frame, under the handle's own acquisition deadline; the
+        // fence's window is the guard's and starts inside the job.
+        let lease = match connection.acquire_with_timeout(window).await {
             Ok(lease) => lease,
             Err(_) => {
                 // Nothing was submitted: the ownership is still this frame's, and no lease was
@@ -989,7 +992,7 @@ async fn steps(
         let guard = PublicationGuard {
             lease,
             ownership,
-            deadline,
+            window,
         };
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
@@ -1241,19 +1244,18 @@ pub(crate) async fn reconcile_document_metadata(
         super::sweep::FenceWait::Wait => None,
         super::sweep::FenceWait::Skip => Some(super::sweep::SETTLEMENT_FENCE_WAIT),
     };
-    // One window covers the lease and the fence that opens on it, so a writer that holds SQLite's
-    // write lock past the caller's patience leaves this document to the next pass. The lease is
-    // taken here, in the frame, before the job: a blocking take inside it would queue behind every
-    // caller already waiting on the handle, and the caller this job blocks is the one that has to
-    // run them.
+    // The lease is taken here, in the frame, before the job: a blocking take inside it would queue
+    // behind every caller already waiting on the handle, and the caller this job blocks is the one
+    // that has to run them. The window travels with it and starts in the job, so neither the wait
+    // for the lease nor the host's queue spends the fence a writer holding SQLite's lock answers.
     let window = patience.unwrap_or_else(|| connection.acquire_timeout());
-    let deadline = std::time::Instant::now() + window;
     let mut lease = match connection.acquire_with_timeout(window).await {
         Ok(lease) => lease,
         Err(_) if patience.is_some() => return Reconciled::Skipped,
         Err(_) => return Reconciled::Failed,
     };
     let answer = super::git_job(store, move |store| {
+        let deadline = std::time::Instant::now() + window;
         // The fence holds the head read and the row write together: a stale reader cannot recreate
         // a deleted document's row, and a pass cannot remove the row a republish just earned.
         let fused = lease.fenced_until(
