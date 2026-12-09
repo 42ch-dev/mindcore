@@ -14,6 +14,8 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::pin::Pin;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
@@ -59,6 +61,14 @@ pub struct ConnectionLease {
     /// Set when the database did not prove this connection's terminal state: its return closes
     /// the handle instead of parking the connection for another acquisition.
     retired: bool,
+    /// Counts terminal statements driven to their answer; test-only, so a regression can tell an
+    /// observed terminal from SQLx's destructor-queued rollback.
+    #[cfg(test)]
+    observed_terminals: AtomicUsize,
+    /// Test-only: panics right after a successful `BEGIN`, so the conservative begin-panic policy
+    /// is covered without an injectable SQLx fault.
+    #[cfg(test)]
+    panic_after_begin: bool,
 }
 
 impl ConnectionLease {
@@ -81,6 +91,23 @@ impl ConnectionLease {
         self.retired = true;
     }
 
+    /// Whether this lease is already quarantined, before it is dropped.
+    ///
+    /// Set as soon as a terminal statement fails or panics, or a panic interrupts `BEGIN`. A
+    /// caller that catches the panic can therefore tell that further statements are forbidden and
+    /// that cleanup runs on a connection the handle will close; a failed `BEGIN` alone answers
+    /// `false` and leaves the lease usable.
+    #[doc(hidden)]
+    pub fn is_retired(&self) -> bool {
+        self.retired
+    }
+
+    /// Test-only: makes the next [`Self::fenced`] panic right after a successful `BEGIN`.
+    #[cfg(test)]
+    fn inject_begin_panic(&mut self) {
+        self.panic_after_begin = true;
+    }
+
     /// Runs one `BEGIN IMMEDIATE` fence on this lease and observes its terminal statement.
     ///
     /// `work` runs on the calling thread with the whole lease held and the write fence open, so
@@ -91,8 +118,10 @@ impl ConnectionLease {
     /// which is not evidence that the connection is clean.
     ///
     /// A panic in `work` or `commit` rolls the transaction back and observes that rollback before
-    /// the panic is resumed. A failed or panicked commit or rollback retires this lease: SQLite did
-    /// not prove the terminal state, so the connection is closed rather than reused.
+    /// the panic is resumed. A panic while driving `BEGIN` leaves the transaction state unproven,
+    /// so it retires the lease and resumes the panic as well. A failed or panicked commit or
+    /// rollback retires this lease: SQLite did not prove the terminal state, so the connection is
+    /// closed rather than reused.
     ///
     /// A failed `BEGIN` leaves no open transaction and does not retire the lease. Must not run on a
     /// thread already inside [`LocalExecutor::run`].
@@ -104,7 +133,29 @@ impl ConnectionLease {
     ) -> Result<T, StoreError> {
         // `BEGIN IMMEDIATE` takes the writer lock before `work` reads anything it protects, so a
         // second connection or process cannot commit a conflicting write inside the fence.
-        let mut transaction = LocalExecutor::run(self.begin_with("BEGIN IMMEDIATE"))?;
+        #[cfg(test)]
+        let injected_begin_panic = self.panic_after_begin;
+        // If driving `BEGIN` unwinds, the probe retires the lease on the way out: the transaction
+        // state was never established, so closing is the only provable terminal state.
+        let mut begin_probe = BeginProbe {
+            retired: &mut self.retired,
+            proven: false,
+        };
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("a live lease holds its connection");
+        let begin = LocalExecutor::run(connection.begin_with("BEGIN IMMEDIATE"));
+        #[cfg(test)]
+        if injected_begin_panic {
+            panic!("the test injected a panic while driving BEGIN");
+        }
+        begin_probe.proven = true;
+        drop(begin_probe);
+        // A failed `BEGIN` leaves no open transaction and does not retire the lease.
+        let mut transaction = begin?;
+        #[cfg(test)]
+        let observed = &self.observed_terminals;
         let decision = catch_unwind(AssertUnwindSafe(|| {
             let value = work(&mut transaction);
             let commit = commit(&value);
@@ -115,8 +166,13 @@ impl ConnectionLease {
             Err(panic) => {
                 // SQLx's `Transaction::drop` would queue this rollback without answering here, so
                 // the unwind observes it first and retires the connection when it cannot.
+                // Test-only: the count rises only when the rollback future answers; a destructor
+                // queuing the rollback (the drop-only mutant) leaves it at zero.
                 let rolled_back = catch_unwind(AssertUnwindSafe(|| {
-                    LocalExecutor::run(transaction.rollback())
+                    let answer = LocalExecutor::run(transaction.rollback());
+                    #[cfg(test)]
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    answer
                 }));
                 if !matches!(rolled_back, Ok(Ok(()))) {
                     self.retire();
@@ -126,11 +182,17 @@ impl ConnectionLease {
         };
         let terminal = if commit {
             catch_unwind(AssertUnwindSafe(|| {
-                LocalExecutor::run(transaction.commit())
+                let answer = LocalExecutor::run(transaction.commit());
+                #[cfg(test)]
+                observed.fetch_add(1, Ordering::SeqCst);
+                answer
             }))
         } else {
             catch_unwind(AssertUnwindSafe(|| {
-                LocalExecutor::run(transaction.rollback())
+                let answer = LocalExecutor::run(transaction.rollback());
+                #[cfg(test)]
+                observed.fetch_add(1, Ordering::SeqCst);
+                answer
             }))
         };
         match terminal {
@@ -152,6 +214,21 @@ impl ConnectionLease {
         self.connection
             .as_mut()
             .expect("a live lease holds its connection")
+    }
+}
+
+/// Retires a lease when a panic interrupts `BEGIN`: the transaction state was never established,
+/// so the connection is closed instead of reused once the unwind returns the lease.
+struct BeginProbe<'a> {
+    retired: &'a mut bool,
+    proven: bool,
+}
+
+impl Drop for BeginProbe<'_> {
+    fn drop(&mut self) {
+        if !self.proven {
+            *self.retired = true;
+        }
     }
 }
 
@@ -537,6 +614,10 @@ impl Future for Acquire {
                         connection: Some(connection),
                         inner: Arc::clone(&this.inner),
                         retired: false,
+                        #[cfg(test)]
+                        observed_terminals: AtomicUsize::new(0),
+                        #[cfg(test)]
+                        panic_after_begin: false,
                     }));
                 }
                 None => None,
@@ -915,5 +996,110 @@ mod tests {
             assert_eq!(value, 7);
         });
         futures_executor::block_on(handle.close()).expect("close the handle");
+    }
+
+    /// The panic path answers its rollback before the unwind resumes. A destructor that only
+    /// queues the rollback leaves `observed_terminals` at zero, which this regression fails on.
+    #[test]
+    fn a_panicking_fenced_work_observes_its_rollback() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+        futures_executor::block_on(
+            sqlx::query("CREATE TABLE work_probe (v INTEGER NOT NULL)").execute(&mut *lease),
+        )
+        .expect("create the table");
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _ = lease.fenced(
+                |transaction| {
+                    futures_executor::block_on(
+                        sqlx::query("INSERT INTO work_probe (v) VALUES (7)")
+                            .execute(&mut **transaction),
+                    )
+                    .expect("stage the row");
+                    panic!("the work is refused");
+                },
+                |_| true,
+            );
+        }));
+        assert!(outcome.is_err(), "the work panic resumes to the caller");
+        assert_eq!(
+            lease.observed_terminals.load(Ordering::SeqCst),
+            1,
+            "the rollback future answered before the unwind resumed"
+        );
+        assert!(!lease.is_retired(), "an observed rollback does not retire");
+        let count: i64 = futures_executor::block_on(
+            sqlx::query_scalar("SELECT COUNT(*) FROM work_probe").fetch_one(&mut *lease),
+        )
+        .expect("the same lease still answers");
+        assert_eq!(count, 0, "the observed rollback discarded the staged row");
+        drop(lease);
+        assert!(
+            !handle.is_closed(),
+            "an observed rollback leaves the handle serving"
+        );
+    }
+
+    /// A panic in the decision closure takes the same observed rollback before the unwind resumes.
+    #[test]
+    fn a_panicking_fenced_decision_observes_its_rollback() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+        futures_executor::block_on(
+            sqlx::query("CREATE TABLE decision_probe (v INTEGER NOT NULL)").execute(&mut *lease),
+        )
+        .expect("create the table");
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _ = lease.fenced(
+                |transaction| {
+                    futures_executor::block_on(
+                        sqlx::query("INSERT INTO decision_probe (v) VALUES (7)")
+                            .execute(&mut **transaction),
+                    )
+                    .expect("stage the row");
+                },
+                |_| panic!("the decision is refused"),
+            );
+        }));
+        assert!(outcome.is_err(), "the decision panic resumes to the caller");
+        assert_eq!(
+            lease.observed_terminals.load(Ordering::SeqCst),
+            1,
+            "the rollback future answered before the unwind resumed"
+        );
+        assert!(!lease.is_retired(), "an observed rollback does not retire");
+        let count: i64 = futures_executor::block_on(
+            sqlx::query_scalar("SELECT COUNT(*) FROM decision_probe").fetch_one(&mut *lease),
+        )
+        .expect("the same lease still answers");
+        assert_eq!(count, 0, "the observed rollback discarded the staged row");
+        drop(lease);
+        assert!(
+            !handle.is_closed(),
+            "an observed rollback leaves the handle serving"
+        );
+    }
+
+    /// A panic while driving `BEGIN` leaves the transaction state unproven, so the lease is
+    /// retired before the panic resumes; the owner can see the quarantine while still holding it.
+    #[test]
+    fn a_panicking_begin_retires_the_lease_before_the_unwind() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+        lease.inject_begin_panic();
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _ = lease.fenced(|_| (), |_| true);
+        }));
+        assert!(outcome.is_err(), "the begin panic resumes to the caller");
+        assert!(
+            lease.is_retired(),
+            "an unproven BEGIN is quarantined before the unwind resumes"
+        );
+        drop(lease);
+        assert!(handle.is_closed(), "the retired lease closes the handle");
+        futures_executor::block_on(handle.close()).expect("close resolves after the retire");
     }
 }

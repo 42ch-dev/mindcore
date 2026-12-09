@@ -19,6 +19,8 @@ use mindcore_spi::{
     HostServices, Timer,
 };
 use mindcore_sqlite::{ConnectionHandle, LocalExecutor, MindStore, StoreError};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::Connection as _;
 
 /// Polls `ready` until it holds; a queue or close observation must never race the other thread.
 fn wait_until(mut ready: impl FnMut() -> bool) {
@@ -1006,11 +1008,19 @@ fn a_failed_commit_is_reported_and_retires_the_connection() {
         },
         |_| true,
     );
+    assert!(
+        lease.is_retired(),
+        "the deferred COMMIT failure is observable while the lease is still held"
+    );
     drop(lease);
 
     assert!(
-        matches!(outcome, Err(StoreError::Sqlx(_))),
-        "the failed commit is surfaced, not treated as a completion"
+        matches!(
+            &outcome,
+            Err(StoreError::Sqlx(sqlx::Error::Database(database)))
+                if database.code().as_deref() == Some("787")
+        ),
+        "the deferred foreign-key violation is surfaced at COMMIT, not treated as a completion: {outcome:?}"
     );
     assert!(
         handle.is_closed(),
@@ -1026,8 +1036,9 @@ fn a_failed_commit_is_reported_and_retires_the_connection() {
     futures_executor::block_on(handle.close()).expect("close resolves after the retire");
 }
 
-/// A panic between begin and completion rolls the transaction back before the panic resumes, so
-/// the next statement on the same lease sees a clean connection.
+/// A panic in the work leaves no staged row on the same lease. The end state alone cannot tell an
+/// observed rollback from SQLx's queued one, so the in-crate unit regression asserts the terminal
+/// future answered before the unwind; this case asserts the product-visible outcome.
 #[test]
 fn a_panicking_fenced_job_rolls_back_first() {
     let temp = tempfile::tempdir().expect("private temporary root");
@@ -1055,8 +1066,123 @@ fn a_panicking_fenced_job_rolls_back_first() {
         sqlx::query_scalar("SELECT COUNT(*) FROM panic_probe").fetch_one(&mut *lease),
     )
     .expect("the same lease still answers");
-    assert_eq!(count, 0, "the rollback was observed before the unwind");
+    assert_eq!(count, 0, "the staged row did not survive the panic");
     drop(lease);
     assert!(!handle.is_closed(), "an observed rollback does not retire");
+    LocalExecutor::run(store.close());
+}
+
+/// A panic in the decision closure discards the staged row and leaves the lease usable; the
+/// observation ordering is covered by the in-crate unit regression.
+#[test]
+fn a_panicking_fenced_decision_rolls_back_before_resuming() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let store = open(&temp.path().join("mindcore.db"));
+    let handle = store.connection();
+    execute(&handle, "CREATE TABLE decision_probe (v INTEGER NOT NULL)");
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let _ = lease.fenced(
+            |transaction| {
+                futures_executor::block_on(
+                    sqlx::query("INSERT INTO decision_probe (v) VALUES (7)")
+                        .execute(&mut **transaction),
+                )
+                .expect("stage the row");
+            },
+            |_| panic!("the decision is refused"),
+        );
+    }));
+    assert!(outcome.is_err(), "the decision panic resumes to the caller");
+    assert!(!lease.is_retired(), "an observed rollback does not retire");
+
+    let count: i64 = futures_executor::block_on(
+        sqlx::query_scalar("SELECT COUNT(*) FROM decision_probe").fetch_one(&mut *lease),
+    )
+    .expect("the same lease still answers");
+    assert_eq!(count, 0, "the decision panic discarded the staged row");
+    drop(lease);
+    assert!(
+        !handle.is_closed(),
+        "an observed rollback leaves the handle serving"
+    );
+    LocalExecutor::run(store.close());
+}
+
+/// A failed `BEGIN` is not a terminal failure: the lease stays unretired and usable once the
+/// external writer releases the fence.
+#[test]
+fn a_failed_begin_leaves_the_lease_unretired_and_usable() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open(&path);
+    let handle = store.connection();
+
+    // A second connection holds the write fence, so the handle's `BEGIN IMMEDIATE` meets a busy
+    // database instead of waiting.
+    let mut blocker = futures_executor::block_on(async {
+        let mut connection =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                .await
+                .expect("open the blocking connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut connection)
+            .await
+            .expect("the blocker takes the write fence");
+        connection
+    });
+
+    let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+    futures_executor::block_on(sqlx::query("PRAGMA busy_timeout = 0").execute(&mut *lease))
+        .expect("answer a busy BEGIN at once");
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_in_work = Arc::clone(&ran);
+    let outcome = lease.fenced(
+        move |_| {
+            ran_in_work.fetch_add(1, Ordering::SeqCst);
+        },
+        |_| true,
+    );
+    assert!(
+        matches!(outcome, Err(StoreError::Sqlx(_))),
+        "the busy BEGIN is reported"
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "a failed BEGIN never runs the work"
+    );
+    assert!(
+        !lease.is_retired(),
+        "a failed BEGIN leaves the connection provable and unretired"
+    );
+
+    // The blocker clears, and the same lease begins and commits a fence.
+    futures_executor::block_on(async {
+        sqlx::query("ROLLBACK")
+            .execute(&mut blocker)
+            .await
+            .expect("release the write fence");
+        blocker.close().await.expect("close the blocker");
+    });
+    lease
+        .fenced(
+            |transaction| {
+                futures_executor::block_on(
+                    sqlx::query("CREATE TABLE begin_probe (v INTEGER NOT NULL)")
+                        .execute(&mut **transaction),
+                )
+                .expect("stage the statement");
+            },
+            |_| true,
+        )
+        .expect("the lease still begins and commits");
+    drop(lease);
+    assert!(
+        !handle.is_closed(),
+        "a failed BEGIN does not retire the handle"
+    );
     LocalExecutor::run(store.close());
 }
