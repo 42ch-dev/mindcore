@@ -55,8 +55,8 @@ pub async fn rebuild(config_path: &Path, tenant: &str) -> Result<Report, DaemonE
         }
     });
     let repos = TenantRepos::new(Arc::clone(&authorities));
-    let pool = match authorities.for_tenant(tenant).await {
-        SpokeResult::Ok(db) => db.pool.clone(),
+    let connection = match authorities.for_tenant(tenant).await {
+        SpokeResult::Ok(db) => db.connection.clone(),
         SpokeResult::Reject(reject) => {
             return Err(DaemonError::Store(format!(
                 "tenant {tenant}: {}",
@@ -73,7 +73,7 @@ pub async fn rebuild(config_path: &Path, tenant: &str) -> Result<Report, DaemonE
             )))
         }
     };
-    let outcome = match rebuild::rebuild(&pool, store.as_ref()).await {
+    let outcome = match rebuild::rebuild(&connection, store.as_ref()).await {
         SpokeResult::Ok(outcome) => outcome,
         SpokeResult::Reject(reject) => {
             return Err(DaemonError::Store(format!(
