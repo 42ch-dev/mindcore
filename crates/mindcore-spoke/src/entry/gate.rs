@@ -680,10 +680,6 @@ async fn steps(
         installed
     };
     let Some(sequence) = installed else {
-        // The replay discard mutates Git before its settlement: register it too.
-        let _registration = store
-            .mutating_work_registry()
-            .map(|registry| registry.register());
         // The guard revokes the uninstalled attempt nonblockingly when this call returns.
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
         // so its receipt is the answer. `unknown` says no durable record proves this request
@@ -1518,6 +1514,11 @@ async fn settle_receipt(
         .first()
         .map(|target| target.collection.as_str())
         .unwrap_or("");
+    // Foreground replay mutates Git and SQL: register before the decision probes and hold the
+    // entry through the settlement's SQL cleanup.
+    let _registration = store
+        .mutating_work_registry()
+        .map(|registry| registry.register());
     if let SpokeResult::Ok(operation) = operation_id_of(request) {
         // A batch decided before the operation id moved keeps its decision under the legacy id;
         // this replay owns it only when its record names this Mind, and it must be the operation
@@ -1536,11 +1537,6 @@ async fn settle_receipt(
         };
         ok!(settle_own_batch(pool, store, &operation, services).await);
     }
-    // Foreground replay mutates Git and SQL: register before the decision probes and hold the
-    // entry through the settlement's SQL cleanup.
-    let _registration = store
-        .mutating_work_registry()
-        .map(|registry| registry.register());
     let answer = receipt::receipt(
         pool,
         store,

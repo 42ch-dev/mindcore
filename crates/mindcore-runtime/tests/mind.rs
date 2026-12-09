@@ -1445,7 +1445,6 @@ impl mindcore_runtime::Blocking for PoolWorker {
     }
 }
 
-/// A worker whose every job fails to finish: the seam's join failure.
 /// A worker that serves finite work until the test arms it, then answers a join failure: the
 /// deterministic way to fail exactly the job a path submits next.
 struct SwitchWorker {
@@ -1475,6 +1474,7 @@ impl mindcore_runtime::Blocking for SwitchWorker {
     }
 }
 
+/// A worker whose every job fails to finish: the seam's join failure.
 struct FailingWorker;
 
 impl mindcore_runtime::Blocking for FailingWorker {
