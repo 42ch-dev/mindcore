@@ -2923,6 +2923,18 @@ fn drive_role_call(
         .map_err(|_| ())
 }
 
+/// One admitted provider poll: leaving it (including by unwind) releases the cancellation wait.
+struct PollAdmission<'a> {
+    cancellation: &'a RoleCancellation,
+    call: &'a mut CallRegistration,
+}
+
+impl Drop for PollAdmission<'_> {
+    fn drop(&mut self) {
+        self.cancellation.end_poll(self.call);
+    }
+}
+
 /// Poll one role call under its phase's cancellation mark.
 ///
 /// The mark is checked before the provider is polled; when the provider is pending the wake
@@ -2940,8 +2952,15 @@ fn poll_cancellable<F: Future<Output = RoleReply>>(
         if cancellation.begin_poll(&mut call) {
             return Poll::Ready(None);
         }
-        let ready = work.as_mut().poll(cx);
-        cancellation.end_poll(&mut call);
+        // The admission exits on unwind too: a panicking provider must not leave the mark waiting
+        // for a poll that will never return.
+        let ready = {
+            let _admission = PollAdmission {
+                cancellation: &cancellation,
+                call: &mut call,
+            };
+            work.as_mut().poll(cx)
+        };
         match ready {
             Poll::Ready(reply) => {
                 cancellation.unpark(&call);
