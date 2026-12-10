@@ -157,13 +157,14 @@ let serve = match MindcoreServe::new(store, tenants, repos, false, |targets| {
 ```
 
 `tenants` is the host's authority cache, and `repos` the one document-store cache over that host's
-tenants, composed with the store's own `HostServices`: the constructor refuses an assembly whose
-store and cache were composed twice. `crates/mindcore-runtime/tests/loopback.rs` composes its
-surface from the same pair. `reflections` matches the memory adapter instance the host serves.
-`publish` is the host's journal publisher: a settlement leg without one is refused by the binding,
-and the runtime never supplies a no-op. The engine runs on the same connection the store serves, so
-a tool call and a registry read see one snapshot boundary; it never opens a transaction across
-provider work.
+tenants. The constructor refuses an assembly whose store and cache use different `HostServices`, so
+a host that composes non-default services must pass its store's to the cache too —
+`.with_host_services(store.host_services().clone())`, as above. `crates/mindcore-runtime/tests/loopback.rs`
+composes its surface from the same pair. `reflections` matches the memory adapter instance the host
+serves. `publish` is the host's journal publisher: a settlement leg without one is refused by the
+binding, and the runtime never supplies a no-op. The engine runs on the same connection the store
+serves, so a tool call and a registry read see one snapshot boundary; it never opens a transaction
+across provider work.
 
 ### Fill `ServeFaces`
 
