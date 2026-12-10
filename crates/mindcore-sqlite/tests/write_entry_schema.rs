@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use sqlx::{Connection, Row, SqlitePool};
+use sqlx::{Connection, Row};
 use tempfile::TempDir;
 
 use mindcore_sqlite::entry::{
@@ -19,7 +19,7 @@ use mindcore_sqlite::entry::{
     ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState, IntentTarget,
     NewIntent, ReceiptState, Settlement, TargetOperation, ACTIVATION_ACTIVE, ACTIVATION_KEY,
 };
-use mindcore_sqlite::{is_tenant_token, TenantAuthorities};
+use mindcore_sqlite::{is_tenant_token, ConnectionHandle, TenantAuthorities};
 use spoke_operations::{SpokeRejectCode, SpokeResult};
 
 const DIGEST: &str = "00000000000000000000000000000000000000000000000000000000000000ff";
@@ -95,7 +95,7 @@ type FindingCase = (
     &'static str,
 );
 
-async fn insert_row(pool: &SqlitePool, row: &IntentRow) -> Result<(), sqlx::Error> {
+async fn insert_row(connection: &ConnectionHandle, row: &IntentRow) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO write_intents (\
              collection, principal_id, request_id, session_id, request_digest, tool, compiler, \
@@ -118,7 +118,7 @@ async fn insert_row(pool: &SqlitePool, row: &IntentRow) -> Result<(), sqlx::Erro
     .bind(&row.lease_expires_at)
     .bind(&row.receipt)
     .bind(&row.outcomes)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .map(|_| ())
 }
@@ -136,12 +136,12 @@ async fn tenant(temp: &TempDir, name: &str) -> Arc<mindcore_sqlite::TenantDb> {
 
 /// One reservation as its own transaction, the way a rule composes [`reserve_claim_row`].
 async fn reserve(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
     target: &ClaimTarget<'_>,
 ) -> SpokeResult<()> {
-    let mut conn = match pool.acquire().await {
+    let mut conn = match connection.acquire().await {
         Ok(conn) => conn,
         Err(error) => panic!("a connection: {error}"),
     };
@@ -167,10 +167,10 @@ fn unique_violation(error: sqlx::Error, context: &str) {
 }
 
 /// One table's declared columns, in declared order, through its own `pragma_table_info` row set.
-async fn columns_of(pool: &SqlitePool, table: &str) -> Vec<String> {
+async fn columns_of(connection: &ConnectionHandle, table: &str) -> Vec<String> {
     let rows = sqlx::query("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
         .bind(table)
-        .fetch_all(pool)
+        .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("read the table's columns");
     rows.iter().map(|row| row.get::<String, _>(0)).collect()
@@ -243,14 +243,20 @@ async fn every_declared_table_carries_exactly_the_declared_columns() {
         ),
     ];
     for (table, columns) in expected {
-        let present = columns_of(&db.pool, table).await;
+        let present = columns_of(&db.connection, table).await;
         assert_eq!(
             present, columns,
             "{table} declares its columns in spec order"
         );
     }
     let alive: i64 = sqlx::query_scalar("SELECT 1")
-        .fetch_one(&db.pool)
+        .fetch_one(
+            &mut *db
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the tenant pool serves a statement");
     assert_eq!(
@@ -270,13 +276,19 @@ async fn a_repair_after_the_reservation_was_released_still_settles() {
         collection: "c1".to_string(),
         entry_id: "spec.a".to_string(),
     }];
-    insert(&db.pool, "p1", "r1", &targets)
+    insert(&db.connection, "p1", "r1", &targets)
         .await
         .expect_ok("the admission");
     sqlx::query("DELETE FROM knowledge_claims WHERE collection = ? AND entry_id = ?")
         .bind("c1")
         .bind("spec.a")
-        .execute(&db.pool)
+        .execute(
+            &mut *db
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("release the reservation");
 
@@ -285,7 +297,7 @@ async fn a_repair_after_the_reservation_was_released_still_settles() {
         entry_id: "spec.a",
     }];
     let settled = settle_intent(
-        &db.pool,
+        &db.connection,
         &Settlement {
             collection: "c1",
             principal_id: "p1",
@@ -301,7 +313,7 @@ async fn a_repair_after_the_reservation_was_released_still_settles() {
     .await
     .expect_ok("the repair");
     assert!(settled, "the receipt is written despite the vanished claim");
-    let intent = read_intent(&db.pool, "p1", "r1")
+    let intent = read_intent(&db.connection, "p1", "r1")
         .await
         .expect_ok("the intent")
         .expect("the intent exists");
@@ -323,7 +335,13 @@ async fn each_declared_index_exists_with_its_partial_predicate() {
         let sql: Option<String> =
             sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1")
                 .bind(name)
-                .fetch_optional(&db.pool)
+                .fetch_optional(
+                    &mut *db
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("read the index definition");
         let sql = sql.unwrap_or_else(|| panic!("{name} is declared"));
@@ -346,7 +364,7 @@ async fn every_write_intent_check_refuses_a_violating_row() {
         ..IntentRow::default()
     };
     assert!(
-        insert_row(&db.pool, &valid).await.is_ok(),
+        insert_row(&db.connection, &valid).await.is_ok(),
         "the base row inserts"
     );
 
@@ -471,7 +489,7 @@ async fn every_write_intent_check_refuses_a_violating_row() {
             ..IntentRow::default()
         };
         mutate(&mut row);
-        match insert_row(&db.pool, &row).await {
+        match insert_row(&db.connection, &row).await {
             Ok(()) => failures.push(format!("{context}: admitted")),
             Err(error)
                 if error
@@ -490,7 +508,7 @@ async fn every_write_intent_check_refuses_a_violating_row() {
         ..valid.clone()
     };
     unique_violation(
-        insert_row(&db.pool, &duplicate)
+        insert_row(&db.connection, &duplicate)
             .await
             .expect_err("one principal's request id is taken"),
         "the intent primary key",
@@ -500,7 +518,7 @@ async fn every_write_intent_check_refuses_a_violating_row() {
         ..valid
     };
     assert!(
-        insert_row(&db.pool, &other_principal).await.is_ok(),
+        insert_row(&db.connection, &other_principal).await.is_ok(),
         "two principals use one request id independently"
     );
 }
@@ -511,7 +529,7 @@ async fn every_claim_check_refuses_a_violating_row() {
     let db = tenant(&temp, "claim-checks").await;
 
     async fn insert_claim(
-        pool: &SqlitePool,
+        connection: &ConnectionHandle,
         collection: &str,
         entry_id: &str,
         state: &str,
@@ -528,15 +546,22 @@ async fn every_claim_check_refuses_a_violating_row() {
         .bind(state)
         .bind(principal)
         .bind(request)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .map(|_| ())
     }
 
     assert!(
-        insert_claim(&db.pool, "c1", "spec.a", "reserved", Some("p1"), Some("r1"))
-            .await
-            .is_ok(),
+        insert_claim(
+            &db.connection,
+            "c1",
+            "spec.a",
+            "reserved",
+            Some("p1"),
+            Some("r1")
+        )
+        .await
+        .is_ok(),
         "a reservation inserts"
     );
 
@@ -578,7 +603,16 @@ async fn every_claim_check_refuses_a_violating_row() {
     ];
     let mut failures = Vec::new();
     for (context, collection, entry_id, state, principal, request) in cases {
-        match insert_claim(&db.pool, collection, entry_id, state, principal, request).await {
+        match insert_claim(
+            &db.connection,
+            collection,
+            entry_id,
+            state,
+            principal,
+            request,
+        )
+        .await
+        {
             Ok(()) => failures.push(format!("{context}: admitted")),
             Err(error)
                 if error
@@ -593,15 +627,22 @@ async fn every_claim_check_refuses_a_violating_row() {
     );
 
     unique_violation(
-        insert_claim(&db.pool, "c1", "spec.a", "published", None, None)
+        insert_claim(&db.connection, "c1", "spec.a", "published", None, None)
             .await
             .expect_err("one document id holds one claim"),
         "the claim primary key",
     );
     assert!(
-        insert_claim(&db.pool, "c1", "spec.g", "legacy_occupied", None, None)
-            .await
-            .is_ok(),
+        insert_claim(
+            &db.connection,
+            "c1",
+            "spec.g",
+            "legacy_occupied",
+            None,
+            None
+        )
+        .await
+        .is_ok(),
         "an activation seed carries no owner"
     );
 }
@@ -615,7 +656,7 @@ async fn every_finding_check_refuses_a_violating_row() {
     // mutation is visible beside the column it violates.
     #[allow(clippy::too_many_arguments)]
     async fn insert_finding_row(
-        pool: &SqlitePool,
+        connection: &ConnectionHandle,
         principal: &str,
         request: &str,
         collection: &str,
@@ -637,7 +678,7 @@ async fn every_finding_check_refuses_a_violating_row() {
         .bind(version)
         .bind(commit)
         .bind(moves)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .map(|_| ())
     }
@@ -647,7 +688,7 @@ async fn every_finding_check_refuses_a_violating_row() {
 
     assert!(
         insert_finding_row(
-            &db.pool,
+            &db.connection,
             "peer.acme",
             "r1",
             "c1",
@@ -746,7 +787,14 @@ async fn every_finding_check_refuses_a_violating_row() {
     let mut failures = Vec::new();
     for (context, principal, request, collection, entry_id, version, commit, moves) in cases {
         match insert_finding_row(
-            &db.pool, principal, request, collection, entry_id, version, commit, moves,
+            &db.connection,
+            principal,
+            request,
+            collection,
+            entry_id,
+            version,
+            commit,
+            moves,
         )
         .await
         {
@@ -765,7 +813,7 @@ async fn every_finding_check_refuses_a_violating_row() {
 
     unique_violation(
         insert_finding_row(
-            &db.pool,
+            &db.connection,
             "peer.acme",
             "r1",
             "c1",
@@ -809,12 +857,12 @@ async fn two_tenants_hold_disjoint_intents_and_claims() {
         collection: "c1".to_string(),
         entry_id: "spec.a".to_string(),
     }];
-    insert(&acme.pool, "p1", "r1", &targets)
+    insert(&acme.connection, "p1", "r1", &targets)
         .await
         .expect_ok("the intent under acme");
 
     // I1 reserves the intent's own targets, so `globex` reading `spec.a` proves both halves.
-    match read_claim(&acme.pool, "c1", "spec.a").await {
+    match read_claim(&acme.connection, "c1", "spec.a").await {
         SpokeResult::Ok(claim) => assert_eq!(
             claim.expect("acme reserved its target").state,
             ClaimState::Reserved,
@@ -823,16 +871,22 @@ async fn two_tenants_hold_disjoint_intents_and_claims() {
         SpokeResult::Reject(reject) => panic!("{reject:?}"),
     }
 
-    match read_intent(&globex.pool, "p1", "r1").await {
+    match read_intent(&globex.connection, "p1", "r1").await {
         SpokeResult::Ok(intent) => assert!(intent.is_none(), "globex cannot see acme's intent"),
         SpokeResult::Reject(reject) => panic!("{reject:?}"),
     }
-    match read_claim(&globex.pool, "c1", "spec.a").await {
+    match read_claim(&globex.connection, "c1", "spec.a").await {
         SpokeResult::Ok(claim) => assert!(claim.is_none(), "globex cannot see acme's claim"),
         SpokeResult::Reject(reject) => panic!("{reject:?}"),
     }
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
-        .fetch_one(&globex.pool)
+        .fetch_one(
+            &mut *globex
+                .connection
+                .acquire()
+                .await
+                .expect("globex's connection"),
+        )
         .await
         .expect("count globex's intents");
     assert_eq!(rows, 0, "the file is the tenant boundary");
@@ -925,7 +979,7 @@ async fn a_refused_reservation_rolls_the_whole_intent_back() {
         collection: "c1",
         entry_id: "spec.b",
     };
-    reserve(&db.pool, "p9", "r9", &held)
+    reserve(&db.connection, "p9", "r9", &held)
         .await
         .expect_ok("another request holds one target");
 
@@ -939,27 +993,34 @@ async fn a_refused_reservation_rolls_the_whole_intent_back() {
             entry_id: "spec.b".to_string(),
         },
     ];
-    let inserted = insert_ops(&db.pool, "p1", "r1", &targets, TargetOperation::Create).await;
+    let inserted = insert_ops(
+        &db.connection,
+        "p1",
+        "r1",
+        &targets,
+        TargetOperation::Create,
+    )
+    .await;
     match inserted {
         SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::RevisionConflict),
         SpokeResult::Ok(()) => panic!("the second target is held"),
     }
     assert!(
-        read_intent(&db.pool, "p1", "r1")
+        read_intent(&db.connection, "p1", "r1")
             .await
             .expect_ok("read the refused intent")
             .is_none(),
         "the refused transaction leaves no intent behind"
     );
     assert!(
-        read_claim(&db.pool, "c1", "spec.a")
+        read_claim(&db.connection, "c1", "spec.a")
             .await
             .expect_ok("read the first target")
             .is_none(),
         "the reservation the same transaction wrote is rolled back"
     );
     assert_eq!(
-        read_claim(&db.pool, "c1", "spec.b")
+        read_claim(&db.connection, "c1", "spec.b")
             .await
             .expect_ok("read the held target")
             .expect("the holder's claim stands")
@@ -982,13 +1043,13 @@ async fn the_request_id_domain_is_counted_in_bytes() {
     // 64 two-byte characters: 64 characters, which the DDL's `CHECK` would admit, and 128 bytes.
     let boundary = "é".repeat(64);
     assert_eq!(boundary.len(), 128, "the boundary case is 128 bytes");
-    insert(&db.pool, "p1", &boundary, &targets)
+    insert(&db.connection, "p1", &boundary, &targets)
         .await
         .expect_ok("a 128-byte request id is inside the domain");
 
     let over = "é".repeat(65);
     assert_eq!(over.len(), 130, "the refused case is 130 bytes");
-    match insert(&db.pool, "p1", &over, &targets).await {
+    match insert(&db.connection, "p1", &over, &targets).await {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
             assert_eq!(
@@ -999,7 +1060,7 @@ async fn the_request_id_domain_is_counted_in_bytes() {
         SpokeResult::Ok(()) => panic!("a request id over 128 bytes must be refused"),
     }
     assert!(
-        read_intent(&db.pool, "p1", &over)
+        read_intent(&db.connection, "p1", &over)
             .await
             .expect_ok("read the refused intent")
             .is_none(),
@@ -1015,7 +1076,7 @@ async fn an_exhausted_attempt_sequence_refuses_and_leaves_the_row() {
         collection: "c1".to_string(),
         entry_id: "spec.a".to_string(),
     }];
-    insert(&db.pool, "p1", "r1", &targets)
+    insert(&db.connection, "p1", "r1", &targets)
         .await
         .expect_ok("the intent");
     sqlx::query(
@@ -1025,13 +1086,19 @@ async fn an_exhausted_attempt_sequence_refuses_and_leaves_the_row() {
     .bind(i64::MAX)
     .bind("p1")
     .bind("r1")
-    .execute(&db.pool)
+    .execute(
+        &mut *db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("stage the last attempt");
 
     let admitted = admitted(&targets, TargetOperation::Create);
     match advance_intent(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         i64::MAX,
@@ -1044,7 +1111,7 @@ async fn an_exhausted_attempt_sequence_refuses_and_leaves_the_row() {
         SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InternalError),
         SpokeResult::Ok(_) => panic!("the sequence cannot advance past i64::MAX"),
     }
-    let intent = read_intent(&db.pool, "p1", "r1")
+    let intent = read_intent(&db.connection, "p1", "r1")
         .await
         .expect_ok("re-read the intent")
         .expect("the intent exists");
@@ -1058,13 +1125,13 @@ async fn an_exhausted_attempt_sequence_refuses_and_leaves_the_row() {
 
 /// One intent as its own transaction, with one create target per named document.
 async fn insert(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
     targets: &[IntentTarget],
 ) -> SpokeResult<()> {
     insert_ops(
-        pool,
+        connection,
         principal_id,
         request_id,
         targets,
@@ -1090,7 +1157,7 @@ fn admitted<'a>(
 
 /// One intent whose every target carries `operation`, with no dependencies.
 async fn insert_ops(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     request_id: &str,
     targets: &[IntentTarget],
@@ -1098,7 +1165,7 @@ async fn insert_ops(
 ) -> SpokeResult<()> {
     let admitted = admitted(targets, operation);
     insert_intent(
-        pool,
+        connection,
         &NewIntent {
             collection: targets
                 .first()
@@ -1179,7 +1246,7 @@ async fn an_intent_round_trips_and_advances_once() {
     ];
     let admitted = admitted(&targets, TargetOperation::Create);
     insert_intent(
-        &db.pool,
+        &db.connection,
         &NewIntent {
             collection: "c1",
             principal_id: "p1",
@@ -1196,7 +1263,7 @@ async fn an_intent_round_trips_and_advances_once() {
     .await
     .expect_ok("record the intent");
 
-    let intent = read_intent(&db.pool, "p1", "r1")
+    let intent = read_intent(&db.connection, "p1", "r1")
         .await
         .expect_ok("read the intent")
         .expect("the intent exists");
@@ -1213,7 +1280,7 @@ async fn an_intent_round_trips_and_advances_once() {
     assert_eq!(intent.outcomes, None);
 
     let advanced = advance_intent(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         0,
@@ -1224,7 +1291,7 @@ async fn an_intent_round_trips_and_advances_once() {
     .await
     .expect_ok("advance the intent");
     assert_eq!(advanced, Some(1));
-    let advanced = read_intent(&db.pool, "p1", "r1")
+    let advanced = read_intent(&db.connection, "p1", "r1")
         .await
         .expect_ok("re-read the intent")
         .expect("the intent exists");
@@ -1233,7 +1300,7 @@ async fn an_intent_round_trips_and_advances_once() {
     assert_eq!(advanced.lease_expires_at, "2026-11-30T02:00:00Z");
 
     let stale = advance_intent(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         0,
@@ -1248,7 +1315,7 @@ async fn an_intent_round_trips_and_advances_once() {
         "the guard refuses a sequence the retry did not read"
     );
 
-    let duplicate = insert(&db.pool, "p1", "r1", &targets).await;
+    let duplicate = insert(&db.connection, "p1", "r1", &targets).await;
     match duplicate {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict);
@@ -1276,7 +1343,7 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
 
     // I1 admits the request and reserves its own target in one transaction; I2 then publishes it.
     insert(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         &[IntentTarget {
@@ -1286,10 +1353,10 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
     )
     .await
     .expect_ok("admit the request");
-    reserve(&db.pool, "p1", "r1", &other)
+    reserve(&db.connection, "p1", "r1", &other)
         .await
         .expect_ok("reserve the second id");
-    let claim = read_claim(&db.pool, "c1", "spec.a")
+    let claim = read_claim(&db.connection, "c1", "spec.a")
         .await
         .expect_ok("read")
         .expect("the claim exists");
@@ -1297,7 +1364,7 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
     assert_eq!(claim.principal_id.as_deref(), Some("p1"));
     assert_eq!(claim.request_id.as_deref(), Some("r1"));
 
-    let contention = reserve(&db.pool, "p2", "r2", &target).await;
+    let contention = reserve(&db.connection, "p2", "r2", &target).await;
     match contention {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
@@ -1310,7 +1377,7 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
         SpokeResult::Ok(()) => panic!("two requests cannot reserve one id"),
     }
     assert_eq!(
-        read_claim(&db.pool, "c1", "spec.a")
+        read_claim(&db.connection, "c1", "spec.a")
             .await
             .expect_ok("read the contended id")
             .expect("the reservation stands")
@@ -1321,14 +1388,14 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
     );
 
     // A replay of the same reservation by its own request is a no-op.
-    reserve(&db.pool, "p1", "r1", &target)
+    reserve(&db.connection, "p1", "r1", &target)
         .await
         .expect_ok("a replay of one's own reservation");
 
-    publish_claim(&db.pool, "p1", "r1", &target)
+    publish_claim(&db.connection, "p1", "r1", &target)
         .await
         .expect_ok("publish");
-    let published = read_claim(&db.pool, "c1", "spec.a")
+    let published = read_claim(&db.connection, "c1", "spec.a")
         .await
         .expect_ok("read")
         .expect("the claim exists");
@@ -1340,11 +1407,11 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
     assert_eq!(published.request_id, None);
 
     // A repair writes the same published row again and leaves its stamp alone.
-    publish_claim(&db.pool, "p1", "r1", &target)
+    publish_claim(&db.connection, "p1", "r1", &target)
         .await
         .expect_ok("a repair of an already-published claim");
     assert_eq!(
-        read_claim(&db.pool, "c1", "spec.a")
+        read_claim(&db.connection, "c1", "spec.a")
             .await
             .expect_ok("read the repaired id")
             .expect("the published claim stays")
@@ -1352,7 +1419,7 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
         published.updated_at,
         "a repair does not rewrite updated_at"
     );
-    match publish_claim(&db.pool, "p9", "r9", &target).await {
+    match publish_claim(&db.connection, "p9", "r9", &target).await {
         SpokeResult::Reject(reject) => assert_eq!(
             reject.code,
             SpokeRejectCode::InvalidInput,
@@ -1361,7 +1428,7 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
         SpokeResult::Ok(()) => panic!("only an admitted request may publish"),
     }
     match publish_claim(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         &ClaimTarget {
@@ -1389,11 +1456,17 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
                    NULL, 0, '2026-11-30T01:00:00Z', NULL, NULL, 'now', 'now')",
     )
     .bind(DIGEST)
-    .execute(&db.pool)
+    .execute(
+        &mut *db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("an intent whose reservation never landed");
     match publish_claim(
-        &db.pool,
+        &db.connection,
         "p2",
         "r2",
         &ClaimTarget {
@@ -1411,18 +1484,18 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
         SpokeResult::Ok(()) => panic!("a reservation that does not exist cannot be published"),
     }
 
-    release_claims(&db.pool, "p1", "r1", 0, &[target, other])
+    release_claims(&db.connection, "p1", "r1", 0, &[target, other])
         .await
         .expect_ok("release");
     assert!(
-        read_claim(&db.pool, "c1", "spec.b")
+        read_claim(&db.connection, "c1", "spec.b")
             .await
             .expect_ok("read the freed id")
             .is_none(),
         "a reservation this request owned is deleted"
     );
     assert_eq!(
-        read_claim(&db.pool, "c1", "spec.a")
+        read_claim(&db.connection, "c1", "spec.a")
             .await
             .expect_ok("read the published id")
             .expect("the published claim stays")
@@ -1445,20 +1518,20 @@ async fn a_repeated_finding_and_a_second_activation_write_nothing() {
     }];
     let commit = "5f1c2d9e07ab34c8d61e0b9a7f3c48e2d5107b6a";
     settle_finding(
-        &db.pool,
+        &db.connection,
         &finding("peer.acme", "r1", "spec.a", 1, commit),
         &moves,
     )
     .await
     .expect_ok("record the finding");
     settle_finding(
-        &db.pool,
+        &db.connection,
         &finding("peer.acme", "r1", "spec.a", 1, commit),
         &moves,
     )
     .await
     .expect_ok("a repeated post-check is harmless");
-    let findings = read_findings(&db.pool, "peer.acme", "r1")
+    let findings = read_findings(&db.connection, "peer.acme", "r1")
         .await
         .expect_ok("read the findings");
     assert_eq!(
@@ -1477,7 +1550,13 @@ async fn a_repeated_finding_and_a_second_activation_write_nothing() {
              collection, entry_id, revision, payload, created_at, updated_at\
          ) VALUES ('c1', 'spec.legacy', 1, '{}', 'now', 'now')",
     )
-    .execute(&db.pool)
+    .execute(
+        &mut *db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("an existing spec row");
     sqlx::query(
@@ -1485,28 +1564,44 @@ async fn a_repeated_finding_and_a_second_activation_write_nothing() {
              collection, entry_id, revision, payload, created_at, updated_at\
          ) VALUES ('c1', 'ke_dynamic', 1, '{}', 'now', 'now')",
     )
-    .execute(&db.pool)
+    .execute(
+        &mut *db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("an existing dynamic row");
 
     assert!(
-        !is_activated(&db.pool).await.expect_ok("read the marker"),
+        !is_activated(&db.connection)
+            .await
+            .expect_ok("read the marker"),
         "a fresh authority is not activated"
     );
     assert_eq!(
-        activate(&db.pool).await.expect_ok("activate"),
+        activate(&db.connection).await.expect_ok("activate"),
         1,
         "every existing spec. row is seeded"
     );
-    assert!(is_activated(&db.pool).await.expect_ok("read the marker"));
+    assert!(is_activated(&db.connection)
+        .await
+        .expect_ok("read the marker"));
     let marker: String = sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
         .bind(ACTIVATION_KEY)
-        .fetch_one(&db.pool)
+        .fetch_one(
+            &mut *db
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the marker row");
     assert_eq!(marker, ACTIVATION_ACTIVE);
     assert_eq!(
-        read_claim(&db.pool, "c1", "spec.legacy")
+        read_claim(&db.connection, "c1", "spec.legacy")
             .await
             .expect_ok("read the seeded claim")
             .expect("the seeded claim")
@@ -1514,7 +1609,7 @@ async fn a_repeated_finding_and_a_second_activation_write_nothing() {
         ClaimState::LegacyOccupied
     );
     assert!(
-        read_claim(&db.pool, "c1", "ke_dynamic")
+        read_claim(&db.connection, "c1", "ke_dynamic")
             .await
             .expect_ok("read the dynamic id")
             .is_none(),
@@ -1522,12 +1617,20 @@ async fn a_repeated_finding_and_a_second_activation_write_nothing() {
     );
 
     assert_eq!(
-        activate(&db.pool).await.expect_ok("a second activation"),
+        activate(&db.connection)
+            .await
+            .expect_ok("a second activation"),
         0,
         "a second run seeds nothing"
     );
     let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_claims")
-        .fetch_one(&db.pool)
+        .fetch_one(
+            &mut *db
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("count the claims");
     assert_eq!(claims, 1, "no second row is written");
@@ -1535,13 +1638,13 @@ async fn a_repeated_finding_and_a_second_activation_write_nothing() {
 
 /// The published claim a document owns, written the way I2 writes it: a reservation published by
 /// its own request. `publish` needs an admitted intent, so the intent is written first.
-async fn published_claim(pool: &SqlitePool, targets: &[IntentTarget]) -> String {
-    insert(pool, "p0", "r0", targets)
+async fn published_claim(connection: &ConnectionHandle, targets: &[IntentTarget]) -> String {
+    insert(connection, "p0", "r0", targets)
         .await
         .expect_ok("admit the request that publishes");
     for target in targets {
         publish_claim(
-            pool,
+            connection,
             "p0",
             "r0",
             &ClaimTarget {
@@ -1552,7 +1655,7 @@ async fn published_claim(pool: &SqlitePool, targets: &[IntentTarget]) -> String 
         .await
         .expect_ok("publish the document");
     }
-    read_claim(pool, &targets[0].collection, &targets[0].entry_id)
+    read_claim(connection, &targets[0].collection, &targets[0].entry_id)
         .await
         .expect_ok("read the published claim")
         .expect("the document's claim exists")
@@ -1567,12 +1670,18 @@ async fn an_update_of_a_published_target_is_admitted_without_touching_its_claim(
         collection: "c1".to_string(),
         entry_id: "spec.a".to_string(),
     }];
-    let stamp = published_claim(&db.pool, &targets).await;
+    let stamp = published_claim(&db.connection, &targets).await;
 
-    insert_ops(&db.pool, "p1", "r1", &targets, TargetOperation::Update)
-        .await
-        .expect_ok("an update of a published document is admitted");
-    let claim = read_claim(&db.pool, "c1", "spec.a")
+    insert_ops(
+        &db.connection,
+        "p1",
+        "r1",
+        &targets,
+        TargetOperation::Update,
+    )
+    .await
+    .expect_ok("an update of a published document is admitted");
+    let claim = read_claim(&db.connection, "c1", "spec.a")
         .await
         .expect_ok("read the claim")
         .expect("the claim stays");
@@ -1583,7 +1692,7 @@ async fn an_update_of_a_published_target_is_admitted_without_touching_its_claim(
     );
     assert_eq!(claim.updated_at, stamp, "the claim is not rewritten");
     assert!(
-        read_intent(&db.pool, "p1", "r1")
+        read_intent(&db.connection, "p1", "r1")
             .await
             .expect_ok("read the admitted intent")
             .is_some(),
@@ -1591,14 +1700,22 @@ async fn an_update_of_a_published_target_is_admitted_without_touching_its_claim(
     );
 
     // A create racing for the same id is refused, and its intent rolls back.
-    match insert_ops(&db.pool, "p2", "r2", &targets, TargetOperation::Create).await {
+    match insert_ops(
+        &db.connection,
+        "p2",
+        "r2",
+        &targets,
+        TargetOperation::Create,
+    )
+    .await
+    {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryAlreadyExists);
         }
         SpokeResult::Ok(()) => panic!("a create that lost the reservation race is refused"),
     }
     assert!(
-        read_intent(&db.pool, "p2", "r2")
+        read_intent(&db.connection, "p2", "r2")
             .await
             .expect_ok("read the refused intent")
             .is_none(),
@@ -1606,11 +1723,17 @@ async fn an_update_of_a_published_target_is_admitted_without_touching_its_claim(
     );
 
     // A delete is admitted the same way an update is: the document's claim stays for its life.
-    insert_ops(&db.pool, "p3", "r3", &targets, TargetOperation::Delete)
-        .await
-        .expect_ok("a delete of a published document is admitted");
+    insert_ops(
+        &db.connection,
+        "p3",
+        "r3",
+        &targets,
+        TargetOperation::Delete,
+    )
+    .await
+    .expect_ok("a delete of a published document is admitted");
     assert_eq!(
-        read_claim(&db.pool, "c1", "spec.a")
+        read_claim(&db.connection, "c1", "spec.a")
             .await
             .expect_ok("read the claim")
             .expect("the claim stays")
@@ -1627,13 +1750,13 @@ async fn a_stale_release_leaves_a_newer_attempts_claim_intact() {
         collection: "c1".to_string(),
         entry_id: "spec.a".to_string(),
     }];
-    insert(&db.pool, "p1", "r1", &targets)
+    insert(&db.connection, "p1", "r1", &targets)
         .await
         .expect_ok("the intent reserves its target");
 
     let admitted = admitted(&targets, TargetOperation::Create);
     let advanced = advance_intent(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         0,
@@ -1648,7 +1771,7 @@ async fn a_stale_release_leaves_a_newer_attempts_claim_intact() {
     // The release that read sequence zero is stale: it must not move the row and, above all,
     // must not delete the reservation the sequence-one attempt still holds.
     let released = release_claims(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         0,
@@ -1661,7 +1784,7 @@ async fn a_stale_release_leaves_a_newer_attempts_claim_intact() {
     .expect_ok("a stale release answers, and writes nothing");
     assert!(!released, "the guarded update matched no row");
     assert_eq!(
-        read_intent(&db.pool, "p1", "r1")
+        read_intent(&db.connection, "p1", "r1")
             .await
             .expect_ok("read the intent")
             .expect("the intent stands")
@@ -1670,7 +1793,7 @@ async fn a_stale_release_leaves_a_newer_attempts_claim_intact() {
         "the newer attempt still stages"
     );
     assert_eq!(
-        read_claim(&db.pool, "c1", "spec.a")
+        read_claim(&db.connection, "c1", "spec.a")
             .await
             .expect_ok("read the claim")
             .expect("the newer attempt's claim stands")
@@ -1689,11 +1812,11 @@ async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
         collection: "c1".to_string(),
         entry_id: "spec.a".to_string(),
     }];
-    insert(&db.pool, "p1", "r1", &targets)
+    insert(&db.connection, "p1", "r1", &targets)
         .await
         .expect_ok("the intent reserves its target");
     release_claims(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         0,
@@ -1705,7 +1828,7 @@ async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
     .await
     .expect_ok("release the claim");
     assert!(
-        read_claim(&db.pool, "c1", "spec.a")
+        read_claim(&db.connection, "c1", "spec.a")
             .await
             .expect_ok("read the released id")
             .is_none(),
@@ -1715,7 +1838,7 @@ async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
     // A restarted request re-reserves in the same transaction as its advance.
     let admitted = admitted(&targets, TargetOperation::Create);
     let advanced = advance_intent(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         0,
@@ -1727,7 +1850,7 @@ async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
     .expect_ok("restart the released request");
     assert_eq!(advanced, Some(1));
     assert_eq!(
-        read_claim(&db.pool, "c1", "spec.a")
+        read_claim(&db.connection, "c1", "spec.a")
             .await
             .expect_ok("read the restarted claim")
             .expect("the retry re-reserved its target")
@@ -1738,7 +1861,7 @@ async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
 
     // Another request now holds the id; the next restart must refuse and leave the row alone.
     release_claims(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         1,
@@ -1750,7 +1873,7 @@ async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
     .await
     .expect_ok("release again");
     reserve(
-        &db.pool,
+        &db.connection,
         "p9",
         "r9",
         &ClaimTarget {
@@ -1762,7 +1885,7 @@ async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
     .expect_ok("another request takes the freed id");
 
     match advance_intent(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         1,
@@ -1777,7 +1900,7 @@ async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
         }
         SpokeResult::Ok(_) => panic!("a restart that cannot re-reserve must not advance"),
     }
-    let intent = read_intent(&db.pool, "p1", "r1")
+    let intent = read_intent(&db.connection, "p1", "r1")
         .await
         .expect_ok("re-read the refused intent")
         .expect("the intent stands");
@@ -1788,7 +1911,7 @@ async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
     );
     assert_eq!(intent.attempt_seq, 1, "the sequence did not move");
     assert_eq!(
-        read_claim(&db.pool, "c1", "spec.a")
+        read_claim(&db.connection, "c1", "spec.a")
             .await
             .expect_ok("read the contended id")
             .expect("the holder's claim stands")
@@ -1824,7 +1947,7 @@ async fn the_version_orders_two_documents_in_one_collection_canonically() {
     ];
     let admitted = admitted(&targets, TargetOperation::Create);
     insert_intent(
-        &db.pool,
+        &db.connection,
         &NewIntent {
             collection: "c1",
             principal_id: "p1",
@@ -1840,7 +1963,7 @@ async fn the_version_orders_two_documents_in_one_collection_canonically() {
     )
     .await
     .expect_ok("one version per document is the admissible set");
-    let stored = read_intent(&db.pool, "p1", "r1")
+    let stored = read_intent(&db.connection, "p1", "r1")
         .await
         .expect_ok("read the intent")
         .expect("the intent exists");
@@ -1865,11 +1988,11 @@ async fn a_retry_must_name_exactly_the_persisted_targets() {
             entry_id: "spec.b".to_string(),
         },
     ];
-    insert(&db.pool, "p1", "r1", &targets)
+    insert(&db.connection, "p1", "r1", &targets)
         .await
         .expect_ok("the intent reserves both targets");
     release_claims(
-        &db.pool,
+        &db.connection,
         "p1",
         "r1",
         0,
@@ -1887,11 +2010,11 @@ async fn a_retry_must_name_exactly_the_persisted_targets() {
     .await
     .expect_ok("release both claims");
     assert!(
-        read_claim(&db.pool, "c1", "spec.a")
+        read_claim(&db.connection, "c1", "spec.a")
             .await
             .expect_ok("read a")
             .is_none()
-            && read_claim(&db.pool, "c1", "spec.b")
+            && read_claim(&db.connection, "c1", "spec.b")
                 .await
                 .expect_ok("read b")
                 .is_none(),
@@ -1901,18 +2024,18 @@ async fn a_retry_must_name_exactly_the_persisted_targets() {
     // A retry that names nothing would advance the row with no claim it declared.
     let empty: [AdmittedTarget<'_>; 0] = [];
     assert_refused(
-        advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &empty).await,
+        advance_intent(&db.connection, "p1", "r1", 0, "a1", LEASE, &empty).await,
         "an empty list",
     );
-    assert_released_and_unclaimed(&db.pool, "an empty list").await;
+    assert_released_and_unclaimed(&db.connection, "an empty list").await;
 
     // A retry that names one of the two would leave the other staging without its claim.
     let partial = admitted(&targets[..1], TargetOperation::Create);
     assert_refused(
-        advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &partial).await,
+        advance_intent(&db.connection, "p1", "r1", 0, "a1", LEASE, &partial).await,
         "a partial list",
     );
-    assert_released_and_unclaimed(&db.pool, "a partial list").await;
+    assert_released_and_unclaimed(&db.connection, "a partial list").await;
 
     // A substituted address would reserve a claim the intent never named.
     let substituted = [IntentTarget {
@@ -1921,17 +2044,17 @@ async fn a_retry_must_name_exactly_the_persisted_targets() {
     }];
     let substituted = admitted(&substituted, TargetOperation::Create);
     assert_refused(
-        advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &substituted).await,
+        advance_intent(&db.connection, "p1", "r1", 0, "a1", LEASE, &substituted).await,
         "a substituted address",
     );
     assert!(
-        read_claim(&db.pool, "c1", "spec.c")
+        read_claim(&db.connection, "c1", "spec.c")
             .await
             .expect_ok("read the substituted id")
             .is_none(),
         "the substituted address is never reserved"
     );
-    assert_released_and_unclaimed(&db.pool, "a substituted address").await;
+    assert_released_and_unclaimed(&db.connection, "a substituted address").await;
 
     // A superset: the declared pair plus one more.
     let mut extra = admitted(&targets, TargetOperation::Create);
@@ -1941,17 +2064,17 @@ async fn a_retry_must_name_exactly_the_persisted_targets() {
         operation: TargetOperation::Create,
     });
     assert_refused(
-        advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &extra).await,
+        advance_intent(&db.connection, "p1", "r1", 0, "a1", LEASE, &extra).await,
         "a superset",
     );
     assert!(
-        read_claim(&db.pool, "c1", "spec.c")
+        read_claim(&db.connection, "c1", "spec.c")
             .await
             .expect_ok("read the superset id")
             .is_none(),
         "the extra address is never reserved"
     );
-    assert_released_and_unclaimed(&db.pool, "a superset").await;
+    assert_released_and_unclaimed(&db.connection, "a superset").await;
 
     // Same length and same collections, one address swapped: only the entry-id comparison catches
     // it, since the length and collection checks both pass.
@@ -1967,27 +2090,27 @@ async fn a_retry_must_name_exactly_the_persisted_targets() {
     ];
     let renamed = admitted(&renamed, TargetOperation::Create);
     assert_refused(
-        advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &renamed).await,
+        advance_intent(&db.connection, "p1", "r1", 0, "a1", LEASE, &renamed).await,
         "a list of the right length whose second address differs",
     );
     assert!(
-        read_claim(&db.pool, "c1", "spec.c")
+        read_claim(&db.connection, "c1", "spec.c")
             .await
             .expect_ok("read the renamed id")
             .is_none(),
         "the renamed address is never reserved"
     );
-    assert_released_and_unclaimed(&db.pool, "a renamed address").await;
+    assert_released_and_unclaimed(&db.connection, "a renamed address").await;
 
     // The exact list advances and re-reserves both.
     let exact = admitted(&targets, TargetOperation::Create);
-    let advanced = advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &exact)
+    let advanced = advance_intent(&db.connection, "p1", "r1", 0, "a1", LEASE, &exact)
         .await
         .expect_ok("the exact list advances");
     assert_eq!(advanced, Some(1));
     for entry_id in ["spec.a", "spec.b"] {
         assert_eq!(
-            read_claim(&db.pool, "c1", entry_id)
+            read_claim(&db.connection, "c1", entry_id)
                 .await
                 .expect_ok("read the re-reserved claim")
                 .expect("the retry re-reserved every persisted target")
@@ -2022,8 +2145,8 @@ fn assert_refused(result: SpokeResult<Option<i64>>, context: &str) {
 }
 
 /// Assert the intent is still released at sequence zero with no reserved claim of its own.
-async fn assert_released_and_unclaimed(pool: &SqlitePool, context: &str) {
-    let intent = read_intent(pool, "p1", "r1")
+async fn assert_released_and_unclaimed(connection: &ConnectionHandle, context: &str) {
+    let intent = read_intent(connection, "p1", "r1")
         .await
         .expect_ok("re-read the refused intent")
         .expect("the intent stands");
@@ -2039,7 +2162,7 @@ async fn assert_released_and_unclaimed(pool: &SqlitePool, context: &str) {
     assert_eq!(intent.attempt, None, "{context}: no attempt was recorded");
     for entry_id in ["spec.a", "spec.b"] {
         assert!(
-            read_claim(pool, "c1", entry_id)
+            read_claim(connection, "c1", entry_id)
                 .await
                 .expect_ok("read a target")
                 .is_none(),
@@ -2089,7 +2212,7 @@ async fn a_hard_linked_authority_database_is_refused_by_its_storage_identity() {
         SpokeResult::Ok(_) => panic!("one authority database must not answer two tenants"),
     }
     assert!(
-        read_claim_via(&acme.pool).await == 0,
+        read_claim_via(&acme.connection).await == 0,
         "acme's own handle is untouched by the refused open"
     );
     assert!(
@@ -2208,9 +2331,9 @@ fn the_identity_registry_refuses_one_identity_under_two_tenants() {
 
 /// The claim count of one authority database, read through its pool.
 #[cfg(unix)]
-async fn read_claim_via(pool: &SqlitePool) -> i64 {
+async fn read_claim_via(connection: &ConnectionHandle) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_claims")
-        .fetch_one(pool)
+        .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("count the claims")
 }
@@ -2283,11 +2406,15 @@ trait ExpectOk<T> {
 /// Record one finding through the only writer: the guarded settlement transaction. The fixture
 /// supplies an already-terminal row so the transaction wins and writes the finding with it.
 async fn settle_finding(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     row: &FindingRow<'_>,
     moves: &[DependencyMove],
 ) -> SpokeResult<()> {
-    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(error) => panic!("the finding transaction: {error}"),
+    };
+    let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => tx,
         Err(error) => panic!("the finding transaction: {error}"),
     };
@@ -2382,24 +2509,24 @@ async fn two_principals_with_one_request_id_keep_their_own_finding() {
     let second_commit = "a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5";
 
     settle_finding(
-        &db.pool,
+        &db.connection,
         &finding("peer.acme", "r1", "spec.a", 3, first_commit),
         &moves,
     )
     .await
     .expect_ok("peer.acme's finding");
     settle_finding(
-        &db.pool,
+        &db.connection,
         &finding("peer.globex", "r1", "spec.a", 4, second_commit),
         &moves,
     )
     .await
     .expect_ok("peer.globex's finding under the same request id");
 
-    let acme = read_findings(&db.pool, "peer.acme", "r1")
+    let acme = read_findings(&db.connection, "peer.acme", "r1")
         .await
         .expect_ok("peer.acme's findings");
-    let globex = read_findings(&db.pool, "peer.globex", "r1")
+    let globex = read_findings(&db.connection, "peer.globex", "r1")
         .await
         .expect_ok("peer.globex's findings");
     assert_eq!(acme.len(), 1);

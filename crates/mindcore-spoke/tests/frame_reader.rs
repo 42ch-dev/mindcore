@@ -6,25 +6,32 @@
 //! and a real pinned-version read with no file system and no provider.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use sqlx::{Row, SqlitePool};
+use sqlx::Row;
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 use mindcore_knowledge::{CanonicalCompiler, VERSION};
 use mindcore_spi::frame::{FrameAdmission, RuleConflict, RuleFact, RuleSection, RuleSet};
 use mindcore_spi::knowledge::{
-    Compilation, Compiler, DocumentRef, DocumentStore, MemoryDocumentStore, StageRequest,
+    AttemptCredential, BatchOutcome, ChangeEntry, Compilation, Compiler, DocumentDiff,
+    DocumentHead, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError, LineageRecord,
+    MemoryDocumentStore, StageRequest, StagedCandidate, StoreCapabilities,
 };
 use mindcore_spi::retrieval::{
     RuleHead, RuleSuppression, RuleVersionFence, Suppression, HARD_RULE_ENTRY_TYPE,
 };
 use mindcore_spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
 use mindcore_sqlite::projection::{
-    replace_document, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow,
+    replace_document, CursorFence, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow,
+    SectionRow,
 };
-use mindcore_sqlite::MindStore;
+use mindcore_sqlite::{ConnectionHandle, MindStore};
 use spoke_operations::SpokeResult;
 
 const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -47,6 +54,11 @@ const PROCEDURE_ONLY_BYTES: &[u8] =
 # Procedures\n\n\
 ## First {#first kind=procedure}\n\nDo the first thing.\n\n\
 ## Second {#second kind=procedure}\n\nDo the second thing.\n";
+
+/// One hard rule and nothing else, so exactly one head read precedes its one blob read.
+const ONE_RULE_BYTES: &[u8] = b"---\ncanonical_path: docs/spec.one\nsummary: One rule\n---\n\n\
+# One\n\n\
+## Keep {#keep kind=rule}\n\nKeep thirty days.\n";
 
 /// The caller's section suppression decision, keyed by `(entry_id, section_id)`; anything absent
 /// is applicable. The real implementation is the T-W-backed index the frame assembly supplies.
@@ -166,11 +178,11 @@ async fn store_fence_tracks_the_published_commit_and_version() {
 async fn rule_reader_rejects_projection_from_another_commit_at_the_same_version() {
     let temp = TempDir::new().unwrap();
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compile()),
     )
     .await;
@@ -179,10 +191,10 @@ async fn rule_reader_rejects_projection_from_another_commit_at_the_same_version(
     };
     assert!(matches!(
         load_hard_rules(
-            &pool,
+            &connection,
             &documents,
             "mind_a",
-            &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+            &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
             &fence,
         )
         .await,
@@ -196,9 +208,9 @@ async fn store(temp: &TempDir) -> MindStore {
         .expect("a migrated store");
     // Migration `0008` owns `revoked_at`; assert the real migration applied instead of
     // repairing the schema in the test, so a broken `0008` cannot stay invisible.
-    let pool = store.pool();
+    let connection = store.connection();
     let columns = sqlx::query("SELECT name FROM pragma_table_info('knowledge_entries')")
-        .fetch_all(&pool)
+        .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the entry table's columns");
     assert!(
@@ -307,16 +319,25 @@ fn compile_of(bytes: &[u8]) -> Compilation {
     compiled
 }
 
-async fn seed(pool: &SqlitePool, rows: &ProjectionRows) {
-    match replace_document(pool, None, rows).await {
+async fn seed(connection: &ConnectionHandle, rows: &ProjectionRows) {
+    match replace_document(connection, None, rows).await {
         SpokeResult::Ok(true) => {}
         SpokeResult::Ok(false) => panic!("the fixture write was fenced"),
         SpokeResult::Reject(reject) => panic!("the fixture rows were refused: {reject:?}"),
     }
 }
 
+/// Recompile an already projected document at a later version, against the cursor it left.
+async fn reseed(connection: &ConnectionHandle, predecessor: &CursorFence, rows: &ProjectionRows) {
+    match replace_document(connection, Some(predecessor), rows).await {
+        SpokeResult::Ok(true) => {}
+        SpokeResult::Ok(false) => panic!("the fixture reseed was fenced"),
+        SpokeResult::Reject(reject) => panic!("the fixture rows were refused: {reject:?}"),
+    }
+}
+
 async fn entry(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
     payload: Value,
@@ -331,20 +352,20 @@ async fn entry(
     .bind(entry_id)
     .bind(payload.to_string())
     .bind(superseded_by)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the fixture entry");
 }
 
 async fn admission(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     suppression: &dyn RuleSuppression,
 ) -> FrameAdmission {
     let mut admission = FrameAdmission::default();
     let sections = sqlx::query("SELECT entry_id, section_id FROM sections WHERE collection = ?")
         .bind(collection)
-        .fetch_all(pool)
+        .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .unwrap();
     for row in sections {
@@ -363,7 +384,7 @@ async fn admission(
          AND superseded_by IS NULL AND revoked_at IS NULL AND json_extract(payload, '$.entry_type') = 'rule'",
     )
     .bind(collection)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .unwrap();
     for row in facts {
@@ -380,13 +401,21 @@ async fn admission(
 }
 
 async fn load(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &MemoryDocumentStore,
     collection: &str,
     suppression: &dyn RuleSuppression,
 ) -> RuleSet {
-    let admission = admission(pool, collection, suppression).await;
-    match load_hard_rules(pool, store, collection, &admission, &SyntheticFence::new()).await {
+    let admission = admission(connection, collection, suppression).await;
+    match load_hard_rules(
+        connection,
+        store,
+        collection,
+        &admission,
+        &SyntheticFence::new(),
+    )
+    .await
+    {
         SpokeResult::Ok(rules) => rules,
         SpokeResult::Reject(reject) => panic!("the rules were refused: {reject:?}"),
     }
@@ -414,17 +443,23 @@ fn expect_rule_fact<'a>(rules: &'a RuleSet, entry_id: &str) -> &'a RuleFact {
 async fn hard_rule_sections_are_loaded_whole_at_the_pinned_version() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert_eq!(rules.rules.len(), 2, "{:?}", rules.rules);
     assert!(rules.conflicts.is_empty());
     for section in &compiled.sections {
@@ -452,17 +487,23 @@ async fn hard_rule_sections_are_loaded_whole_at_the_pinned_version() {
 async fn procedures_are_loaded_whole_in_position_order_beside_the_rules() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish_bytes(&documents, "mind_a", "spec.proc", PROCEDURE_BYTES).await;
     let compiled = compile_of(PROCEDURE_BYTES);
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.proc", version, PROCEDURE_BYTES, &compiled),
     )
     .await;
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert_eq!(rules.rules.len(), 1, "{:?}", rules.rules);
     assert_eq!(
         rules
@@ -499,12 +540,12 @@ async fn procedures_are_loaded_whole_in_position_order_beside_the_rules() {
 async fn an_unprovable_procedure_is_named_and_skipped_not_refused() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish_bytes(&documents, "mind_a", "spec.proc", PROCEDURE_BYTES).await;
     let compiled = compile_of(PROCEDURE_BYTES);
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.proc", version, PROCEDURE_BYTES, &compiled),
     )
     .await;
@@ -515,11 +556,17 @@ async fn an_unprovable_procedure_is_named_and_skipped_not_refused() {
     .bind("0".repeat(32))
     .bind("mind_a")
     .bind("spec.proc")
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the tampered row");
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert_eq!(rules.rules.len(), 1);
     assert_eq!(
         rules
@@ -547,12 +594,12 @@ async fn an_unprovable_procedure_is_named_and_skipped_not_refused() {
 async fn a_procedure_without_an_obtainable_head_is_named_and_the_load_succeeds() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish_bytes(&documents, "mind_a", "spec.proc-only", PROCEDURE_ONLY_BYTES).await;
     let compiled = compile_of(PROCEDURE_ONLY_BYTES);
     seed(
-        &pool,
+        &connection,
         &rows(
             "mind_a",
             "spec.proc-only",
@@ -564,15 +611,22 @@ async fn a_procedure_without_an_obtainable_head_is_named_and_the_load_succeeds()
     .await;
 
     let suppression = SyntheticSuppression::new();
-    let procedure_admission = admission(&pool, "mind_a", &suppression).await;
+    let procedure_admission = admission(&connection, "mind_a", &suppression).await;
     let absent = SyntheticFence::new().without("mind_a", "spec.proc-only");
-    let rules =
-        match load_hard_rules(&pool, &documents, "mind_a", &procedure_admission, &absent).await {
-            SpokeResult::Ok(rules) => rules,
-            SpokeResult::Reject(reject) => {
-                panic!("a procedure without a published head refused the load: {reject:?}")
-            }
-        };
+    let rules = match load_hard_rules(
+        &connection,
+        &documents,
+        "mind_a",
+        &procedure_admission,
+        &absent,
+    )
+    .await
+    {
+        SpokeResult::Ok(rules) => rules,
+        SpokeResult::Reject(reject) => {
+            panic!("a procedure without a published head refused the load: {reject:?}")
+        }
+    };
     assert!(rules.rules.is_empty());
     assert!(rules.procedures.is_empty());
     assert_eq!(
@@ -587,13 +641,13 @@ async fn a_procedure_without_an_obtainable_head_is_named_and_the_load_succeeds()
     let version = publish_bytes(&documents, "mind_a", "spec.rules", BYTES).await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
-    let rules_admission = admission(&pool, "mind_a", &suppression).await;
+    let rules_admission = admission(&connection, "mind_a", &suppression).await;
     let absent = SyntheticFence::new().without("mind_a", "spec.rules");
-    match load_hard_rules(&pool, &documents, "mind_a", &rules_admission, &absent).await {
+    match load_hard_rules(&connection, &documents, "mind_a", &rules_admission, &absent).await {
         SpokeResult::Ok(rules) => panic!("a rule without a published head was served: {rules:?}"),
         SpokeResult::Reject(reject) => {
             assert!(
@@ -611,19 +665,19 @@ async fn a_procedure_without_an_obtainable_head_is_named_and_the_load_succeeds()
 async fn a_suppressed_procedure_is_not_loaded() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish_bytes(&documents, "mind_a", "spec.proc", PROCEDURE_BYTES).await;
     let compiled = compile_of(PROCEDURE_BYTES);
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.proc", version, PROCEDURE_BYTES, &compiled),
     )
     .await;
 
     let suppression =
         SyntheticSuppression::new().with("spec.proc", "first", Suppression::Suppressed);
-    let rules = load(&pool, &documents, "mind_a", &suppression).await;
+    let rules = load(&connection, &documents, "mind_a", &suppression).await;
     assert_eq!(
         rules
             .procedures
@@ -641,7 +695,7 @@ async fn a_suppressed_procedure_is_not_loaded() {
 async fn a_section_whose_bytes_do_not_hash_to_its_digest_is_refused() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
@@ -653,12 +707,12 @@ async fn a_section_whose_bytes_do_not_hash_to_its_digest_is_refused() {
         .expect("the rule section");
     rule.byte_end += 1;
 
-    seed(&pool, &rows).await;
+    seed(&connection, &rows).await;
     match load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
-        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+        &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
         &SyntheticFence::new(),
     )
     .await
@@ -679,12 +733,12 @@ async fn a_section_whose_bytes_do_not_hash_to_its_digest_is_refused() {
 async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
@@ -692,14 +746,14 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
     sqlx::query(
         "UPDATE projection_cursors SET projected_version = 2 WHERE entry_id = 'spec.rules'",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("move the cursor off its row");
     match load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
-        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+        &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
         &SyntheticFence::new(),
     )
     .await
@@ -714,14 +768,14 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
     }
 
     sqlx::query("DELETE FROM projection_cursors WHERE entry_id = 'spec.rules'")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("drop the cursor row");
     match load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
-        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+        &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
         &SyntheticFence::new(),
     )
     .await
@@ -744,12 +798,12 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
 async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
@@ -763,10 +817,10 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
         },
     );
     match load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
-        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+        &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
         &advanced,
     )
     .await
@@ -791,10 +845,10 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
         },
     );
     match load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
-        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+        &admission(&connection, "mind_a", &SyntheticSuppression::new()).await,
         &rewritten,
     )
     .await
@@ -811,7 +865,13 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
     }
 
     // The published head naming the projected version and commit keeps the pinned hydration.
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert_eq!(rules.rules.len(), 2, "{:?}", rules.rules);
     assert!(rules.rules.iter().all(|section| section.version == version));
 }
@@ -823,12 +883,16 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
 async fn a_hidden_rule_behind_the_head_neither_refuses_nor_leaks_into_the_load() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let compiled = compile();
     for entry_id in ["spec.a", "spec.hidden"] {
         let version = publish(&documents, "mind_a", entry_id).await;
-        seed(&pool, &rows("mind_a", entry_id, version, BYTES, &compiled)).await;
+        seed(
+            &connection,
+            &rows("mind_a", entry_id, version, BYTES, &compiled),
+        )
+        .await;
     }
 
     let fence = SyntheticFence::new().with(
@@ -842,8 +906,8 @@ async fn a_hidden_rule_behind_the_head_neither_refuses_nor_leaks_into_the_load()
     let suppression = SyntheticSuppression::new()
         .with("spec.hidden", "keep", Suppression::Suppressed)
         .with("spec.hidden", "optional", Suppression::Conflict);
-    let admission = admission(&pool, "mind_a", &suppression).await;
-    let rules = match load_hard_rules(&pool, &documents, "mind_a", &admission, &fence).await {
+    let admission = admission(&connection, "mind_a", &suppression).await;
+    let rules = match load_hard_rules(&connection, &documents, "mind_a", &admission, &fence).await {
         SpokeResult::Ok(rules) => rules,
         SpokeResult::Reject(reject) => panic!("a hidden stale head refused the load: {reject:?}"),
     };
@@ -873,19 +937,19 @@ async fn a_hidden_rule_behind_the_head_neither_refuses_nor_leaks_into_the_load()
 async fn a_valid_successor_suppresses_the_old_rule() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
 
     let suppression =
         SyntheticSuppression::new().with("spec.rules", "keep", Suppression::Suppressed);
-    let rules = load(&pool, &documents, "mind_a", &suppression).await;
+    let rules = load(&connection, &documents, "mind_a", &suppression).await;
     assert!(rules.conflicts.is_empty());
     assert!(
         rules
@@ -904,17 +968,21 @@ async fn a_valid_successor_suppresses_the_old_rule() {
 async fn an_unadmitted_stale_rule_neither_refuses_nor_leaks_into_the_load() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let compiled = compile();
     for (entry_id, stale) in [("spec.a", false), ("spec.hidden", true)] {
         let version = publish(&documents, "mind_a", entry_id).await;
-        seed(&pool, &rows("mind_a", entry_id, version, BYTES, &compiled)).await;
+        seed(
+            &connection,
+            &rows("mind_a", entry_id, version, BYTES, &compiled),
+        )
+        .await;
         if stale {
             sqlx::query(
                 "UPDATE projection_cursors SET projected_version = 2 WHERE entry_id = 'spec.hidden'",
             )
-            .execute(&pool)
+            .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("move the hidden rule's cursor off its row");
         }
@@ -925,7 +993,7 @@ async fn an_unadmitted_stale_rule_neither_refuses_nor_leaks_into_the_load() {
     let suppression = SyntheticSuppression::new()
         .with("spec.hidden", "keep", Suppression::Suppressed)
         .with("spec.hidden", "optional", Suppression::Suppressed);
-    let rules = load(&pool, &documents, "mind_a", &suppression).await;
+    let rules = load(&connection, &documents, "mind_a", &suppression).await;
     assert!(rules.conflicts.is_empty());
     assert_eq!(
         rules.rules.len(),
@@ -952,18 +1020,18 @@ async fn an_unadmitted_stale_rule_neither_refuses_nor_leaks_into_the_load() {
 async fn a_conflicting_suppression_is_reported_not_returned() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     let compiled = compile();
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compiled),
     )
     .await;
 
     let suppression = SyntheticSuppression::new().with("spec.rules", "keep", Suppression::Conflict);
-    let rules = load(&pool, &documents, "mind_a", &suppression).await;
+    let rules = load(&connection, &documents, "mind_a", &suppression).await;
     assert!(
         rules
             .rules
@@ -989,10 +1057,10 @@ async fn a_conflicting_suppression_is_reported_not_returned() {
 async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "rule.keep",
         json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "keep"}),
@@ -1000,7 +1068,7 @@ async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
     )
     .await;
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "rule.old",
         json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "old"}),
@@ -1008,7 +1076,7 @@ async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
     )
     .await;
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "note.soft",
         json!({"entry_type": "note", "canonical_name": "soft"}),
@@ -1016,7 +1084,7 @@ async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
     )
     .await;
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "rule.gone",
         json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "gone"}),
@@ -1027,11 +1095,17 @@ async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
         "UPDATE knowledge_entries SET revoked_at = '2026-12-02T00:00:00Z' \
          WHERE collection = 'mind_a' AND entry_id = 'rule.gone'",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("the revocation marker");
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert_eq!(rules.facts.len(), 1, "{:?}", rules.facts);
     assert_eq!(
         expect_rule_fact(&rules, "rule.keep").payload["entry_type"],
@@ -1048,7 +1122,7 @@ async fn only_live_facts_with_the_reserved_entry_type_are_loaded() {
 async fn a_fact_anchor_round_trips_unchanged() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let anchor = json!({
         "schema_version": 1,
@@ -1066,9 +1140,15 @@ async fn a_fact_anchor_round_trips_unchanged() {
         "canonical_name": "keep",
         "source_anchor": anchor.clone(),
     });
-    entry(&pool, "mind_a", "rule.keep", payload.clone(), None).await;
+    entry(&connection, "mind_a", "rule.keep", payload.clone(), None).await;
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     let fact = expect_rule_fact(&rules, "rule.keep");
     assert_eq!(fact.source_anchor, Some(anchor));
     assert_eq!(fact.payload, payload);
@@ -1078,16 +1158,16 @@ async fn a_fact_anchor_round_trips_unchanged() {
 async fn fact_admission_is_independent_of_section_suppression() {
     let temp = TempDir::new().unwrap();
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let version = publish(&documents, "mind_a", "spec.rules").await;
     seed(
-        &pool,
+        &connection,
         &rows("mind_a", "spec.rules", version, BYTES, &compile()),
     )
     .await;
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "spec.rules",
         json!({
@@ -1096,13 +1176,13 @@ async fn fact_admission_is_independent_of_section_suppression() {
         None,
     )
     .await;
-    let mut decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    let mut decision = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
     let admitted = decision
         .facts
         .remove(&("mind_a".into(), "spec.rules".into()))
         .unwrap();
     let result = load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
         &decision,
@@ -1120,7 +1200,7 @@ async fn fact_admission_is_independent_of_section_suppression() {
         .values_mut()
         .for_each(|value| *value = Suppression::Suppressed);
     let result = load_hard_rules(
-        &pool,
+        &connection,
         &documents,
         "mind_a",
         &decision,
@@ -1132,10 +1212,10 @@ async fn fact_admission_is_independent_of_section_suppression() {
     );
 
     sqlx::query("UPDATE knowledge_entries SET payload = json_set(payload, '$.disclosure', 'owner-private'), revision = revision + 1 WHERE collection = 'mind_a' AND entry_id = 'spec.rules'")
-        .execute(&pool).await.unwrap();
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection")).await.unwrap();
     assert!(matches!(
         load_hard_rules(
-            &pool,
+            &connection,
             &documents,
             "mind_a",
             &decision,
@@ -1150,26 +1230,26 @@ async fn fact_admission_is_independent_of_section_suppression() {
 async fn admitted_fact_changed_to_non_rule_or_deleted_refuses() {
     let temp = TempDir::new().unwrap();
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "rule.keep",
         json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "keep"}),
         None,
     )
     .await;
-    let decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    let decision = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
     assert!(matches!(
-        load_hard_rules(&pool, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
+        load_hard_rules(&connection, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
         SpokeResult::Ok(rules) if rules.facts.len() == 1 && rules.facts[0].entry_id == "rule.keep"
     ));
     sqlx::query("UPDATE knowledge_entries SET revoked_at = '2026-12-02T00:00:00Z' WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
-        .execute(&pool).await.unwrap();
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection")).await.unwrap();
     assert!(matches!(
         load_hard_rules(
-            &pool,
+            &connection,
             &documents,
             "mind_a",
             &decision,
@@ -1179,12 +1259,12 @@ async fn admitted_fact_changed_to_non_rule_or_deleted_refuses() {
         SpokeResult::Reject(_)
     ));
     sqlx::query("UPDATE knowledge_entries SET revoked_at = NULL WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
-        .execute(&pool).await.unwrap();
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection")).await.unwrap();
     sqlx::query("UPDATE knowledge_entries SET payload = json_set(payload, '$.entry_type', 'note'), revision = revision + 1 WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
-        .execute(&pool).await.unwrap();
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection")).await.unwrap();
     assert!(matches!(
         load_hard_rules(
-            &pool,
+            &connection,
             &documents,
             "mind_a",
             &decision,
@@ -1194,27 +1274,27 @@ async fn admitted_fact_changed_to_non_rule_or_deleted_refuses() {
         SpokeResult::Reject(_)
     ));
     entry(
-        &pool,
+        &connection,
         "mind_a",
         "rule.delete",
         json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "delete"}),
         None,
     )
     .await;
-    let decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    let decision = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
     assert!(matches!(
-        load_hard_rules(&pool, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
+        load_hard_rules(&connection, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
         SpokeResult::Ok(rules) if rules.facts.len() == 1 && rules.facts[0].entry_id == "rule.delete"
     ));
     sqlx::query(
         "DELETE FROM knowledge_entries WHERE collection = 'mind_a' AND entry_id = 'rule.delete'",
     )
-    .execute(&pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .unwrap();
     assert!(matches!(
         load_hard_rules(
-            &pool,
+            &connection,
             &documents,
             "mind_a",
             &decision,
@@ -1231,18 +1311,18 @@ async fn admitted_fact_changed_to_non_rule_or_deleted_refuses() {
 async fn the_reader_names_one_collection_and_reads_nothing_outside_it() {
     let temp = TempDir::new().expect("temporary root");
     let store = store(&temp).await;
-    let pool = store.pool();
+    let connection = store.connection();
     let documents = MemoryDocumentStore::new();
     let compiled = compile();
     for (collection, entry_id) in [("mind_a", "spec.a"), ("mind_b", "spec.b")] {
         let version = publish(&documents, collection, entry_id).await;
         seed(
-            &pool,
+            &connection,
             &rows(collection, entry_id, version, BYTES, &compiled),
         )
         .await;
         entry(
-            &pool,
+            &connection,
             collection,
             "rule.keep",
             json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "keep"}),
@@ -1251,11 +1331,520 @@ async fn the_reader_names_one_collection_and_reads_nothing_outside_it() {
         .await;
     }
 
-    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    let rules = load(
+        &connection,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+    )
+    .await;
     assert!(rules
         .rules
         .iter()
         .all(|section| section.collection == "mind_a" && section.entry_id == "spec.a"));
     assert!(rules.facts.iter().all(|fact| fact.collection == "mind_a"));
     assert!(!rules.rules.is_empty() && !rules.facts.is_empty());
+}
+
+/// A document store whose first blob read parks until the test releases it, so an acquisition made
+/// while the read is in flight measures whether the load still holds the tenant's one connection.
+/// Later reads pass through: the case is the wait, not the number of reads.
+struct ParkedBlob {
+    inner: MemoryDocumentStore,
+    entered: Notify,
+    release: Notify,
+    parked: AtomicBool,
+}
+
+impl ParkedBlob {
+    fn new() -> Self {
+        Self {
+            inner: MemoryDocumentStore::new(),
+            entered: Notify::new(),
+            release: Notify::new(),
+            parked: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait]
+impl DocumentStore for ParkedBlob {
+    fn capabilities(&self) -> StoreCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
+        self.inner.begin_attempt().await
+    }
+
+    async fn head(&self, document: &DocumentRef) -> Result<Option<DocumentHead>, KnowledgeError> {
+        self.inner.head(document).await
+    }
+
+    async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
+        if !self.parked.swap(true, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.blob(version).await
+    }
+
+    async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError> {
+        self.inner.stage(request).await
+    }
+
+    async fn publish(
+        &self,
+        attempt: &AttemptCredential,
+        candidate: &StagedCandidate,
+    ) -> Result<DocumentVersion, KnowledgeError> {
+        self.inner.publish(attempt, candidate).await
+    }
+
+    async fn publish_batch(
+        &self,
+        operation_id: &str,
+        attempt: &AttemptCredential,
+        candidates: &[StagedCandidate],
+        lineage: Option<&LineageRecord>,
+        require_atomic: bool,
+    ) -> Result<BatchOutcome, KnowledgeError> {
+        self.inner
+            .publish_batch(operation_id, attempt, candidates, lineage, require_atomic)
+            .await
+    }
+
+    async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+        self.inner.discard(attempt).await
+    }
+
+    async fn lineage(&self, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError> {
+        self.inner.lineage(operation_id).await
+    }
+
+    async fn write_lineage(&self, record: &LineageRecord) -> Result<(), KnowledgeError> {
+        self.inner.write_lineage(record).await
+    }
+
+    async fn changes(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+        self.inner.changes(document).await
+    }
+
+    async fn log(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+        self.inner.log(from, to).await
+    }
+
+    async fn diff(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<DocumentDiff, KnowledgeError> {
+        self.inner.diff(from, to).await
+    }
+}
+
+/// The tenant's one connection is free while a rule load waits on the document store: an
+/// independent operation acquires it and answers while the load's blob read is parked.
+#[tokio::test]
+async fn a_parked_blob_read_leaves_the_tenant_connection_free() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let connection = store.connection();
+    connection
+        .set_acquire_timeout(Duration::from_secs(2))
+        .expect("a nonzero acquisition deadline");
+    let documents = Arc::new(ParkedBlob::new());
+    let version = publish(&documents.inner, "mind_a", "spec.rules").await;
+    seed(
+        &connection,
+        &rows("mind_a", "spec.rules", version, BYTES, &compile()),
+    )
+    .await;
+    let admission = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
+
+    let loading = {
+        let documents = Arc::clone(&documents);
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            let fence = SyntheticFence::new();
+            load_hard_rules(
+                &connection,
+                documents.as_ref(),
+                "mind_a",
+                &admission,
+                &fence,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), documents.entered.notified())
+        .await
+        .expect("the load reaches the document store's blob read");
+
+    let mut lease = connection
+        .acquire()
+        .await
+        .expect("the connection is free while the blob read is parked");
+    let answer: i64 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *lease)
+        .await
+        .expect("an independent statement");
+    assert_eq!(answer, 1);
+    drop(lease);
+    documents.release.notify_one();
+
+    match loading.await.expect("the load task") {
+        SpokeResult::Ok(rules) => {
+            let section = expect_rule_section(&rules, "keep");
+            assert_eq!(section.version, version);
+        }
+        SpokeResult::Reject(reject) => panic!("the rules were refused: {reject:?}"),
+    }
+}
+
+/// A published-head source the case moves while the load is parked on the document store: the
+/// move touches no row, so only a second head read can see it.
+struct MovingFence(Mutex<Option<RuleHead>>);
+
+impl MovingFence {
+    fn new(head: RuleHead) -> Self {
+        Self(Mutex::new(Some(head)))
+    }
+
+    fn publish(&self, head: RuleHead) {
+        *self.0.lock().expect("the head lock") = Some(head);
+    }
+}
+
+#[async_trait]
+impl RuleVersionFence for MovingFence {
+    async fn head(&self, _collection: &str, _entry_id: &str) -> SpokeResult<Option<RuleHead>> {
+        SpokeResult::Ok(self.0.lock().expect("the head lock").clone())
+    }
+}
+
+/// A store-only publication that moves the published head while the load waits on the store is
+/// refused: a rule set is only as fresh as the head that named it.
+#[tokio::test]
+async fn a_head_that_moves_while_the_blob_is_parked_refuses_the_load() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let connection = store.connection();
+    let documents = Arc::new(ParkedBlob::new());
+    let version = publish_bytes(&documents.inner, "mind_a", "spec.one", ONE_RULE_BYTES).await;
+    seed(
+        &connection,
+        &rows(
+            "mind_a",
+            "spec.one",
+            version,
+            ONE_RULE_BYTES,
+            &compile_of(ONE_RULE_BYTES),
+        ),
+    )
+    .await;
+    let admission = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
+    let fence = Arc::new(MovingFence::new(RuleHead {
+        version,
+        commit: COMMIT.to_string(),
+    }));
+
+    let loading = {
+        let documents = Arc::clone(&documents);
+        let connection = connection.clone();
+        let fence = Arc::clone(&fence);
+        tokio::spawn(async move {
+            load_hard_rules(
+                &connection,
+                documents.as_ref(),
+                "mind_a",
+                &admission,
+                fence.as_ref(),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), documents.entered.notified())
+        .await
+        .expect("the load reaches the document store's blob read");
+    // The store publishes over the head the load already checked, touching no row.
+    fence.publish(RuleHead {
+        version: version + 1,
+        commit: "b".repeat(40),
+    });
+    documents.release.notify_one();
+
+    match loading.await.expect("the load task") {
+        SpokeResult::Reject(reject) => assert!(
+            reject.message.contains("would be stale"),
+            "the moved head refused with {}",
+            reject.message
+        ),
+        SpokeResult::Ok(rules) => {
+            panic!("a moved head answered {} rule sections", rules.rules.len())
+        }
+    }
+}
+
+/// A hidden document and a procedure-only document that move while the load waits do not refuse
+/// it: the answer is built from the applicable rules and the admitted Facts only.
+#[tokio::test]
+async fn a_hidden_or_procedure_only_change_while_the_blob_is_parked_keeps_the_load() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let connection = store.connection();
+    let documents = Arc::new(ParkedBlob::new());
+    let compiled = compile();
+    let hidden = publish(&documents.inner, "mind_a", "spec.hidden").await;
+    seed(
+        &connection,
+        &rows("mind_a", "spec.hidden", hidden, BYTES, &compiled),
+    )
+    .await;
+    let procedure = publish_bytes(
+        &documents.inner,
+        "mind_a",
+        "spec.proc",
+        PROCEDURE_ONLY_BYTES,
+    )
+    .await;
+    seed(
+        &connection,
+        &rows(
+            "mind_a",
+            "spec.proc",
+            procedure,
+            PROCEDURE_ONLY_BYTES,
+            &compile_of(PROCEDURE_ONLY_BYTES),
+        ),
+    )
+    .await;
+    let version = publish(&documents.inner, "mind_a", "spec.rules").await;
+    seed(
+        &connection,
+        &rows("mind_a", "spec.rules", version, BYTES, &compiled),
+    )
+    .await;
+    let suppression = SyntheticSuppression::new()
+        .with("spec.hidden", "keep", Suppression::Suppressed)
+        .with("spec.hidden", "optional", Suppression::Suppressed)
+        .with("spec.hidden", "note", Suppression::Suppressed);
+    let admission = admission(&connection, "mind_a", &suppression).await;
+
+    let loading = {
+        let documents = Arc::clone(&documents);
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            let fence = SyntheticFence::new();
+            load_hard_rules(
+                &connection,
+                documents.as_ref(),
+                "mind_a",
+                &admission,
+                &fence,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), documents.entered.notified())
+        .await
+        .expect("the load reaches the document store's blob read");
+    // Two documents the answer is not built from are recompiled while the load is parked.
+    reseed(
+        &connection,
+        &CursorFence {
+            version: hidden,
+            commit: COMMIT.to_string(),
+            compiler: VERSION.to_string(),
+        },
+        &rows("mind_a", "spec.hidden", hidden + 1, BYTES, &compiled),
+    )
+    .await;
+    reseed(
+        &connection,
+        &CursorFence {
+            version: procedure,
+            commit: COMMIT.to_string(),
+            compiler: VERSION.to_string(),
+        },
+        &rows(
+            "mind_a",
+            "spec.proc",
+            procedure + 1,
+            PROCEDURE_ONLY_BYTES,
+            &compile_of(PROCEDURE_ONLY_BYTES),
+        ),
+    )
+    .await;
+    documents.release.notify_one();
+
+    match loading.await.expect("the load task") {
+        SpokeResult::Ok(rules) => {
+            assert!(
+                rules
+                    .rules
+                    .iter()
+                    .all(|section| section.entry_id == "spec.rules"),
+                "only the applicable rule document is answered: {:?}",
+                rules.rules
+            );
+            assert!(!rules.procedures.is_empty());
+            assert!(rules.conflicts.is_empty());
+        }
+        SpokeResult::Reject(reject) => panic!(
+            "a hidden or procedure-only change refused the load: {}",
+            reject.message
+        ),
+    }
+}
+
+/// An applicable rule document that is recompiled while the load waits still refuses it: the
+/// rule set would mix the state it was decided from with a state it never checked.
+#[tokio::test]
+async fn an_applicable_rule_that_moves_while_the_blob_is_parked_refuses_the_load() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let connection = store.connection();
+    let documents = Arc::new(ParkedBlob::new());
+    let version = publish(&documents.inner, "mind_a", "spec.rules").await;
+    seed(
+        &connection,
+        &rows("mind_a", "spec.rules", version, BYTES, &compile()),
+    )
+    .await;
+    let admission = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
+
+    let loading = {
+        let documents = Arc::clone(&documents);
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            let fence = SyntheticFence::new();
+            load_hard_rules(
+                &connection,
+                documents.as_ref(),
+                "mind_a",
+                &admission,
+                &fence,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), documents.entered.notified())
+        .await
+        .expect("the load reaches the document store's blob read");
+    reseed(
+        &connection,
+        &CursorFence {
+            version,
+            commit: COMMIT.to_string(),
+            compiler: VERSION.to_string(),
+        },
+        &rows("mind_a", "spec.rules", version + 1, BYTES, &compile()),
+    )
+    .await;
+    documents.release.notify_one();
+
+    match loading.await.expect("the load task") {
+        SpokeResult::Reject(reject) => assert!(
+            reject.message.contains("changed while it was loaded"),
+            "the moved rule refused with {}",
+            reject.message
+        ),
+        SpokeResult::Ok(rules) => panic!(
+            "a moved rule document answered {} rule sections",
+            rules.rules.len()
+        ),
+    }
+}
+
+/// A document whose only section is soft, so the first snapshot carries no hard rule for it.
+const NOTE_ONLY_BYTES: &[u8] = b"---\ncanonical_path: docs/spec.note\nsummary: Notes\n---\n\n\
+# Notes\n\n\
+## Kept {#kept kind=note}\n\nsoft content\n";
+
+/// The same document recompiled so the section a frame saw as soft is now a hard rule.
+const NOTE_TO_RULE_BYTES: &[u8] = b"---\ncanonical_path: docs/spec.note\nsummary: Notes\n---\n\n\
+# Notes\n\n\
+## Kept {#kept kind=rule}\n\nBecomes a hard rule.\n";
+
+/// A soft section that becomes a hard rule while the load waits refuses it: the answer would omit
+/// a rule the store now carries, which no applicable-rule whitelist taken from the first snapshot
+/// could see.
+#[tokio::test]
+async fn a_section_that_becomes_a_hard_rule_while_the_blob_is_parked_refuses_the_load() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let connection = store.connection();
+    let documents = Arc::new(ParkedBlob::new());
+    let note = publish_bytes(&documents.inner, "mind_a", "spec.note", NOTE_ONLY_BYTES).await;
+    seed(
+        &connection,
+        &rows(
+            "mind_a",
+            "spec.note",
+            note,
+            NOTE_ONLY_BYTES,
+            &compile_of(NOTE_ONLY_BYTES),
+        ),
+    )
+    .await;
+    let version = publish(&documents.inner, "mind_a", "spec.rules").await;
+    seed(
+        &connection,
+        &rows("mind_a", "spec.rules", version, BYTES, &compile()),
+    )
+    .await;
+    let admission = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
+
+    let loading = {
+        let documents = Arc::clone(&documents);
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            let fence = SyntheticFence::new();
+            load_hard_rules(
+                &connection,
+                documents.as_ref(),
+                "mind_a",
+                &admission,
+                &fence,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), documents.entered.notified())
+        .await
+        .expect("the load reaches the document store's blob read");
+    reseed(
+        &connection,
+        &CursorFence {
+            version: note,
+            commit: COMMIT.to_string(),
+            compiler: VERSION.to_string(),
+        },
+        &rows(
+            "mind_a",
+            "spec.note",
+            note + 1,
+            NOTE_TO_RULE_BYTES,
+            &compile_of(NOTE_TO_RULE_BYTES),
+        ),
+    )
+    .await;
+    documents.release.notify_one();
+
+    match loading.await.expect("the load task") {
+        SpokeResult::Reject(reject) => assert!(
+            reject.message.contains("changed while it was loaded"),
+            "the new hard rule refused with {}",
+            reject.message
+        ),
+        SpokeResult::Ok(rules) => panic!(
+            "a section that became a hard rule answered {} rule sections",
+            rules.rules.len()
+        ),
+    }
 }

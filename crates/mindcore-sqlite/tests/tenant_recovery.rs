@@ -5,9 +5,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mindcore_sqlite::ConnectionHandle;
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_operations::{SpokeReject, SpokeResult};
-use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _, SqliteConnection};
 
 const TENANT: &str = "wren";
 /// A version this build does not embed, committed by a newer writer.
@@ -27,12 +29,12 @@ fn wal_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-async fn raw_pool(path: &Path) -> SqlitePool {
-    sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path))
+async fn raw_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .connect()
         .await
-        .expect("open a raw pool on the authority")
+        .expect("open a raw connection on the authority")
 }
 
 fn embedded_versions() -> Vec<i64> {
@@ -75,13 +77,13 @@ async fn a_newer_tenant_authority_keeps_a_pending_wal_byte_identical() {
         .await;
     // Commit a newer migration row into this authority's `-wal` only, then copy the hot authority
     // the way SQLite documents: the database and its `-wal` together, while the writer is open.
-    let pool = raw_pool(&source).await;
+    let mut connection = raw_connection(&source).await;
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
          VALUES (?1, 'written by a newer build', TRUE, X'00', -1)",
     )
     .bind(NEWER)
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("record the newer migration in the WAL");
     assert!(
@@ -96,7 +98,7 @@ async fn a_newer_tenant_authority_keeps_a_pending_wal_byte_identical() {
         .expect("the copy's tenant directory");
     std::fs::copy(&source, &copy).expect("copy the main database");
     std::fs::copy(wal_path(&source), wal_path(&copy)).expect("copy the pending -wal");
-    pool.close().await;
+    connection.close().await.expect("close the raw connection");
 
     let before_main = std::fs::read(&copy).expect("read the copied authority");
     let before_wal = std::fs::read(wal_path(&copy)).expect("read the copied -wal");
@@ -146,23 +148,31 @@ async fn concurrent_first_opens_of_one_tenant_serialize_on_the_root_lock() {
             };
             barrier.wait().await;
             match authorities.for_tenant(TENANT).await {
-                SpokeResult::Ok(db) => Ok(db.pool.clone()),
+                SpokeResult::Ok(db) => Ok(db.connection.clone()),
                 SpokeResult::Reject(reject) => Err(format!("{}: {}", reject.code, reject.message)),
             }
         }));
     }
     for task in tasks {
-        let pool = task
+        let connection = task
             .await
             .expect("the open task")
             .expect("a fresh tenant authority opens for every cooperating caller");
+        let mut lease = connection
+            .acquire()
+            .await
+            .expect("the authority's connection");
         let applied: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&pool)
+                .fetch_all(&mut *lease)
                 .await
                 .expect("read the applied set");
         assert_eq!(applied, embedded_versions(), "one complete migration set");
-        pool.close().await;
+        drop(lease);
+        connection
+            .close()
+            .await
+            .expect("close the authority's connection");
     }
     assert!(
         root.join("tenants")
@@ -177,14 +187,14 @@ async fn concurrent_first_opens_of_one_tenant_serialize_on_the_root_lock() {
 async fn first_open(
     root: PathBuf,
     barrier: Arc<tokio::sync::Barrier>,
-) -> Result<SqlitePool, String> {
+) -> Result<ConnectionHandle, String> {
     let authorities = match TenantAuthorities::open(root).await {
         SpokeResult::Ok(authorities) => authorities,
         SpokeResult::Reject(reject) => return Err(format!("{}: {}", reject.code, reject.message)),
     };
     barrier.wait().await;
     match authorities.for_tenant(TENANT).await {
-        SpokeResult::Ok(db) => Ok(db.pool.clone()),
+        SpokeResult::Ok(db) => Ok(db.connection.clone()),
         SpokeResult::Reject(reject) => Err(format!("{}: {}", reject.code, reject.message)),
     }
 }
@@ -205,26 +215,31 @@ async fn concurrent_first_opens_of_one_tenant_complete_on_a_single_executor_thre
     })
     .await
     .expect("both first opens finish on one executor thread");
-    for pool in [
+    for connection in [
         first.expect("the first caller is served"),
         second.expect("the second caller is served"),
     ] {
+        let mut lease = connection
+            .acquire()
+            .await
+            .expect("the authority's connection");
         let applied: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&pool)
+                .fetch_all(&mut *lease)
                 .await
                 .expect("read the applied set");
         assert_eq!(applied, embedded_versions(), "one complete migration set");
-        pool.close().await;
+        drop(lease);
+        connection
+            .close()
+            .await
+            .expect("close the authority's connection");
     }
 }
 
-/// A probe pool on the authority that never creates it: an absent file is an error, not a new file.
-async fn probe_pool(path: &Path) -> Result<SqlitePool, sqlx::Error> {
-    sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path))
-        .await
+/// A probe connection on the authority that never creates it: an absent file is an error, not a new file.
+async fn probe_connection(path: &Path) -> Result<SqliteConnection, sqlx::Error> {
+    SqliteConnectOptions::new().filename(path).connect().await
 }
 
 /// The applied set the authority records, or `None` while its worker has not created or finished it.
@@ -237,17 +252,20 @@ async fn applied_at(path: &Path) -> Option<Vec<i64>> {
     if !path.is_file() {
         return None;
     }
-    let pool = match probe_pool(path).await {
-        Ok(pool) => pool,
+    let mut connection = match probe_connection(path).await {
+        Ok(connection) => connection,
         Err(sqlx::Error::Database(database)) if database.code().as_deref() == Some("14") => {
             return None
         }
         Err(error) => panic!("open the authority for polling: {error}"),
     };
     let applied = sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-        .fetch_all(&pool)
+        .fetch_all(&mut connection)
         .await;
-    pool.close().await;
+    connection
+        .close()
+        .await
+        .expect("close the polled authority");
     match applied {
         Ok(applied) => Some(applied),
         Err(sqlx::Error::Database(database)) if database.code().as_deref() == Some("1") => None,
@@ -341,11 +359,21 @@ async fn a_dropped_tenant_open_still_finishes_and_releases_the_lock() {
             )
         }
     };
+    let mut lease = later
+        .connection
+        .acquire()
+        .await
+        .expect("the later authority's connection");
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&later.pool)
+            .fetch_all(&mut *lease)
             .await
             .expect("read the applied set");
     assert_eq!(applied, embedded_versions(), "the later open is served");
-    later.pool.close().await;
+    drop(lease);
+    later
+        .connection
+        .close()
+        .await
+        .expect("close the later authority's connection");
 }

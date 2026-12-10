@@ -67,15 +67,6 @@ impl SchemaRefusal {
     }
 }
 
-/// Everything opening a store can fail with.
-#[derive(Debug, thiserror::Error)]
-pub enum StoreError {
-    #[error(transparent)]
-    Sqlx(#[from] sqlx::Error),
-    #[error(transparent)]
-    Schema(#[from] SchemaRefusal),
-}
-
 /// Classifies an applied migration set against the embedded set.
 ///
 /// Precedence: an unknown or too-new version, then a changed historical checksum, then a gap. The

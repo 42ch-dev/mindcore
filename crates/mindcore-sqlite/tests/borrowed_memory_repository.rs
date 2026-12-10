@@ -3,8 +3,8 @@
 //! `MindStore::open` database on a temporary path.
 
 use serde_json::{json, Map, Number};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _, SqliteConnection};
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
@@ -20,23 +20,22 @@ const TIME: &str = "2026-11-20T09:20:01.123Z";
 const LATER: &str = "2026-11-20T09:24:00.456Z";
 const DIGEST: &str = "034a5c6d74a6c8fa3fa25d0e41dd2b10d1a110464c5e9e3f56e7c1a22cf48696";
 
-async fn open(path: &std::path::Path) -> SqlitePool {
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true)
-                .foreign_keys(false),
-        )
+async fn open(path: &std::path::Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(false)
+        .connect()
         .await
-        .expect("open pool")
+        .expect("open the test's connection")
 }
 
-async fn prepared(path: &std::path::Path) -> SqlitePool {
-    let pool = MindStore::open(path).await.expect("open store").pool();
+async fn prepared(path: &std::path::Path) -> SqliteConnection {
+    let store = MindStore::open(path).await.expect("open store");
+    store.close().await;
+    let mut connection = open(path).await;
     let repo = SqliteMemoryRepository;
-    let mut tx = pool.begin().await.expect("begin space transaction");
+    let mut tx = connection.begin().await.expect("begin space transaction");
     repo.insert_space(
         &mut tx,
         &MemorySpaceRow {
@@ -59,10 +58,10 @@ async fn prepared(path: &std::path::Path) -> SqlitePool {
          VALUES ('spc_workshop', 'sub_mira', 'active', 1, ?)",
         TIME,
     )
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("seed subject");
-    pool
+    connection
 }
 
 fn pending_candidate() -> MemoryCandidateIr {
@@ -162,8 +161,8 @@ async fn caller_commit_persists_effect_and_receipt() {
     let repo = SqliteMemoryRepository;
 
     {
-        let pool = prepared(&path).await;
-        let mut tx = pool.begin().await.unwrap();
+        let mut connection = prepared(&path).await;
+        let mut tx = connection.begin().await.unwrap();
         let subject = repo
             .subject(&mut tx, &SpaceId::new("spc_workshop"), "sub_mira")
             .await
@@ -182,11 +181,11 @@ async fn caller_commit_persists_effect_and_receipt() {
         let key = receipt_key();
         assert!(repo.review_receipt(&mut tx, &key).await.unwrap().is_some());
         tx.commit().await.unwrap();
-        pool.close().await;
+        connection.close().await.unwrap();
     }
 
-    let pool = open(&path).await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut connection = open(&path).await;
+    let mut tx = connection.begin().await.unwrap();
     let record = repo
         .record(&mut tx, &SpaceId::new("spc_workshop"), "rec_1")
         .await
@@ -207,7 +206,7 @@ async fn caller_commit_persists_effect_and_receipt() {
         ReceiptRead::Evicted { .. } => panic!("receipt body must be retained"),
     }
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// Forced caller rollback removes everything the repository staged on that transaction.
@@ -218,17 +217,17 @@ async fn caller_rollback_drops_effect_and_receipt() {
     let repo = SqliteMemoryRepository;
 
     {
-        let pool = prepared(&path).await;
-        let mut tx = pool.begin().await.unwrap();
+        let mut connection = prepared(&path).await;
+        let mut tx = connection.begin().await.unwrap();
         repo.insert_review(&mut tx, &live_record(), &committed_receipt())
             .await
             .unwrap();
         tx.rollback().await.unwrap();
-        pool.close().await;
+        connection.close().await.unwrap();
     }
 
-    let pool = open(&path).await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut connection = open(&path).await;
+    let mut tx = connection.begin().await.unwrap();
     assert!(repo
         .record(&mut tx, &SpaceId::new("spc_workshop"), "rec_1")
         .await
@@ -237,7 +236,7 @@ async fn caller_rollback_drops_effect_and_receipt() {
     let key = receipt_key();
     assert!(repo.review_receipt(&mut tx, &key).await.unwrap().is_none());
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// Candidate insert + CAS consume on the borrowed transaction.
@@ -246,9 +245,9 @@ async fn candidate_insert_and_guarded_consume() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_candidate(&mut tx, &pending_candidate())
         .await
         .unwrap();
@@ -290,7 +289,7 @@ async fn candidate_insert_and_guarded_consume() {
         CandidateState::Consumed { ref consumed_by, .. } if consumed_by.receipt_id == "rcp_1"
     ));
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// Leased pending receipt staged, then settled by the same owner; a different owner is
@@ -300,7 +299,7 @@ async fn leased_receipt_settle_guarded_by_owner() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
     let pending = ReviewReceiptIr {
         receipt_id: "rcp_gen".into(),
@@ -318,7 +317,7 @@ async fn leased_receipt_settle_guarded_by_owner() {
         expires_at: "9999-01-01T00:00:00.000Z".into(),
     };
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_receipt(&mut tx, &pending, Some(&lease))
         .await
         .unwrap();
@@ -350,7 +349,7 @@ async fn leased_receipt_settle_guarded_by_owner() {
         ReceiptRead::Evicted { .. } => panic!("receipt body must be retained"),
     }
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// §7.0.3 liveness: a crashed generation leaves a pending receipt under its lease; past the
@@ -360,7 +359,7 @@ async fn expired_lease_pending_receipt_taken_over() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
     let pending = ReviewReceiptIr {
         receipt_id: "rcp_gen_crash".into(),
@@ -378,7 +377,7 @@ async fn expired_lease_pending_receipt_taken_over() {
         expires_at: "2020-01-01T00:00:00.000Z".into(),
     };
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_receipt(&mut tx, &pending, Some(&lease))
         .await
         .unwrap();
@@ -448,7 +447,7 @@ async fn expired_lease_pending_receipt_taken_over() {
         ReceiptRead::Evicted { .. } => panic!("receipt body must be retained"),
     }
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// A settled row is never taken over: even past lease expiry the recorded outcome stands.
@@ -457,7 +456,7 @@ async fn settled_receipt_not_taken_over_past_expiry() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
     let pending = ReviewReceiptIr {
         receipt_id: "rcp_gen_done".into(),
@@ -475,7 +474,7 @@ async fn settled_receipt_not_taken_over_past_expiry() {
         expires_at: "2020-01-01T00:00:00.000Z".into(),
     };
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_receipt(&mut tx, &pending, Some(&lease))
         .await
         .unwrap();
@@ -517,7 +516,7 @@ async fn settled_receipt_not_taken_over_past_expiry() {
         ReceiptRead::Evicted { .. } => panic!("receipt body must be retained"),
     }
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// Insert collision returns `Conflict` without overwriting.
@@ -526,9 +525,9 @@ async fn insert_conflict_reports_without_overwrite() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_record(&mut tx, &live_record()).await.unwrap();
     let mut different = live_record();
     different.kind = "other_kind".into();
@@ -544,7 +543,7 @@ async fn insert_conflict_reports_without_overwrite() {
         .unwrap();
     assert_eq!(kept.kind, "local_note");
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// Journal intent staging plus provider-meta markers round-trip on the borrowed path.
@@ -553,9 +552,9 @@ async fn journal_and_provider_meta_roundtrip() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     let intent = mindcore_base::ir::MemoryJournalRow {
         seq: 0,
         receipt_id: "rcp_1".into(),
@@ -609,7 +608,7 @@ async fn journal_and_provider_meta_roundtrip() {
         .await
         .unwrap());
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// `recall` returns live rows scoped to space/subject; a context query admits the
@@ -619,9 +618,9 @@ async fn recall_scopes_live_records() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     let mut shared = live_record();
     shared.record_id = "rec_shared".into();
     shared.scope = Placement::Shared;
@@ -665,7 +664,7 @@ async fn recall_scopes_live_records() {
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].record_id, "rec_1");
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// F1: `list_candidates` applies the adapter-resolved placement scope in SQL before
@@ -677,9 +676,9 @@ async fn candidate_list_filters_by_admitted_placement() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     let mut ctx_b = pending_candidate();
     ctx_b.candidate_id = "cand_b".into();
     ctx_b.capture_scope = Placement::Context("ctx_b".into());
@@ -749,7 +748,7 @@ async fn candidate_list_filters_by_admitted_placement() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].candidate_id, "cand_shared");
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// Upgrade regression: a candidate row written before the strict RFC 3339
@@ -762,9 +761,9 @@ async fn candidate_list_reads_a_timestamp_written_before_the_strict_gate() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     let mut legacy = pending_candidate();
     legacy.created_at = "2026-11-20 09:20:01.123Z".into();
     legacy.occurred_at = Some("2026-11-20 09:24:00Z".into());
@@ -789,7 +788,7 @@ async fn candidate_list_reads_a_timestamp_written_before_the_strict_gate() {
     assert_eq!(rows[0].created_at, "2026-11-20 09:20:01.123Z");
     assert_eq!(rows[0].occurred_at.as_deref(), Some("2026-11-20 09:24:00Z"));
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// F2: a guarded update whose replacement row carries a different space misses — no
@@ -799,9 +798,9 @@ async fn guarded_updates_do_not_cross_spaces() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_space(
         &mut tx,
         &MemorySpaceRow {
@@ -880,7 +879,7 @@ async fn guarded_updates_do_not_cross_spaces() {
         ReceiptRead::Evicted { .. } => panic!("receipt body must be retained"),
     }
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// F4: malformed persisted reflection selections fail `InvalidRow`, never silently
@@ -897,9 +896,9 @@ async fn malformed_reflection_selections_fail_invalid_row() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("settlement.db");
         let repo = SqliteMemoryRepository;
-        let pool = prepared(&path).await;
+        let mut connection = prepared(&path).await;
 
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = connection.begin().await.unwrap();
         sqlx::query!(
             "INSERT INTO memory_reflections \
              (seq, reflection_id, space_id, subject_id, requester_principal_id, \
@@ -931,7 +930,7 @@ async fn malformed_reflection_selections_fail_invalid_row() {
             "selection {selection} must fail InvalidRow, got {outcome:?}"
         );
         tx.commit().await.unwrap();
-        pool.close().await;
+        connection.close().await.unwrap();
     }
 }
 
@@ -942,9 +941,9 @@ async fn update_persists_supplied_revision() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_record(&mut tx, &live_record()).await.unwrap();
 
     let mut bumped = live_record();
@@ -978,7 +977,7 @@ async fn update_persists_supplied_revision() {
     assert_eq!(kept.kind, "renamed_kind");
     assert_eq!(kept.revision, Number::from(7));
     tx.commit().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// C-1: a settled receipt whose payload body retention evicted reads as
@@ -989,9 +988,9 @@ async fn evicted_receipt_distinguishes_expiry_from_conflict() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_receipt(&mut tx, &committed_receipt(), None)
         .await
         .unwrap();
@@ -1034,7 +1033,7 @@ async fn evicted_receipt_distinguishes_expiry_from_conflict() {
         other => panic!("expected evicted receipt row, got {other:?}"),
     }
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// C-2: a consume without `proposed_kind` preserves the stored kind, and a fresh
@@ -1044,9 +1043,9 @@ async fn consumed_candidate_without_kind_preserves_stored_kind() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_candidate(&mut tx, &pending_candidate())
         .await
         .unwrap();
@@ -1093,7 +1092,7 @@ async fn consumed_candidate_without_kind_preserves_stored_kind() {
         .unwrap()
         .is_none());
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// C-3: the native writer's tombstone — explicit JSON `null` reason and a
@@ -1103,9 +1102,9 @@ async fn tombstoned_record_with_null_reason_and_import_ref_reads() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     let mut record = live_record();
     record.state = RecordState::Live {
         content: MemoryContent {
@@ -1159,7 +1158,7 @@ async fn tombstoned_record_with_null_reason_and_import_ref_reads() {
         .unwrap();
     assert_eq!(listed.len(), 1);
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// C-4: a persisted column that cannot decode (non-UTF-8 bytes in a TEXT column)
@@ -1169,9 +1168,9 @@ async fn malformed_persisted_column_returns_invalid_row() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_record(&mut tx, &live_record()).await.unwrap();
     sqlx::query!("UPDATE memory_records SET content_json = X'80' WHERE record_id = 'rec_1'")
         .execute(&mut *tx)
@@ -1204,7 +1203,7 @@ async fn malformed_persisted_column_returns_invalid_row() {
         "undecodable column must fail InvalidRow on the list read too, got {list:?}"
     );
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// C-5: `list_reflections(..., selection: None)` validates the pinned selection
@@ -1214,9 +1213,9 @@ async fn malformed_selection_with_none_filter_fails_invalid_row() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     sqlx::query!(
         "INSERT INTO memory_reflections \
          (seq, reflection_id, space_id, subject_id, requester_principal_id, \
@@ -1243,7 +1242,7 @@ async fn malformed_selection_with_none_filter_fails_invalid_row() {
         "malformed selection with None filter must fail InvalidRow, got {outcome:?}"
     );
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 /// QC1-01: the fixture is non-STRICT, so a persisted BLOB of valid UTF-8 JSON
 /// must decode identically on the point read and the list read — both compile-
@@ -1254,9 +1253,9 @@ async fn utf8_blob_column_decodes_identically_on_point_and_list_reads() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     repo.insert_record(&mut tx, &live_record()).await.unwrap();
     sqlx::query!(
         "UPDATE memory_records SET content_json = CAST(? AS BLOB) WHERE record_id = 'rec_1'",
@@ -1284,7 +1283,7 @@ async fn utf8_blob_column_decodes_identically_on_point_and_list_reads() {
     );
     assert_eq!(list.unwrap().len(), 1);
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// S-1: D-1 — non-empty `extensions` on candidates, records and receipts are
@@ -1295,9 +1294,9 @@ async fn nonempty_extensions_dropped_on_write() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     let mut candidate = pending_candidate();
     candidate
         .extensions
@@ -1363,7 +1362,7 @@ async fn nonempty_extensions_dropped_on_write() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].extensions.len(), 1);
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// BUG-01 row path: opaque extension values (number, array, string) inside persisted
@@ -1374,8 +1373,8 @@ async fn persisted_candidate_extension_values_are_opaque() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut connection = prepared(&path).await;
+    let mut tx = connection.begin().await.unwrap();
 
     let mut candidate = pending_candidate();
     candidate.provenance.anchors = [json!(5), json!([1, "two", null]), json!("text")]
@@ -1403,7 +1402,7 @@ async fn persisted_candidate_extension_values_are_opaque() {
         Err(mindcore_sqlite::SqliteRepositoryError::InvalidRow(_))
     ));
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// I-000053/I-000054: a persisted `selected_contexts` row that omits
@@ -1417,8 +1416,8 @@ async fn absent_include_shared_and_null_filter_decode() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut connection = prepared(&path).await;
+    let mut tx = connection.begin().await.unwrap();
 
     sqlx::query(
         "INSERT INTO memory_reflections \
@@ -1486,7 +1485,7 @@ async fn absent_include_shared_and_null_filter_decode() {
         Err(mindcore_sqlite::SqliteRepositoryError::InvalidRow(_))
     ));
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }
 
 /// `has_unsettled_intent` probes exactly the non-`applied` intents of the subject in
@@ -1497,7 +1496,7 @@ async fn has_unsettled_intent_covers_non_applied_states() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
-    let pool = prepared(&path).await;
+    let mut connection = prepared(&path).await;
 
     let intent = |receipt_id: &str, space: &str, subject: &str, state: &str, created: &str| {
         MemoryJournalRow {
@@ -1518,7 +1517,7 @@ async fn has_unsettled_intent_covers_non_applied_states() {
         }
     };
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = connection.begin().await.unwrap();
     let rows = [
         intent(
             "rcp_pending",
@@ -1609,5 +1608,5 @@ async fn has_unsettled_intent_covers_non_applied_states() {
         .await
         .unwrap());
     tx.rollback().await.unwrap();
-    pool.close().await;
+    connection.close().await.unwrap();
 }

@@ -11,8 +11,10 @@
 //! provider internals never reach the wire message.
 
 use std::collections::BTreeMap;
+use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -27,13 +29,12 @@ use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MindKnowledgePort};
-use mindcore_sqlite::bind_caller;
+use mindcore_sqlite::{bind_caller, ConnectionHandle, LocalExecutor, TransactionGuard};
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::host_capability_manifest::ToolDescriptor;
 use spoke_schemas::{KnowledgeEntry, MemoryCaptureRequest, MemoryRecallRequest, Principal};
-use sqlx::SqlitePool;
 
 use crate::providers::{workflow_reject, workflow_retryable, MindProviders};
 use crate::scoped_read::{
@@ -77,26 +78,26 @@ pub(crate) struct WorkflowTools {
     providers: MindProviders,
     /// The surface's execution seams, from the store it serves.
     services: HostServices,
-    pool: SqlitePool,
+    /// `connection` serves the Mind registry reads a carrier resolution needs.
+    connection: ConnectionHandle,
 }
 
 impl WorkflowTools {
     /// Bind the tools to one workflow engine, the host's peer-to-principal admission, its
-    /// providers and the execution seams the surface composed. `pool` serves the Mind registry
-    /// reads a carrier resolution needs.
+    /// providers, the execution seams the surface composed and the connection it serves.
     pub fn new(
         workflows: Arc<dyn MindWorkflows>,
         principals: MemoryAdmission,
         providers: MindProviders,
         services: HostServices,
-        pool: SqlitePool,
+        connection: ConnectionHandle,
     ) -> Self {
         Self {
             workflows,
             principals,
             providers,
             services,
-            pool,
+            connection,
         }
     }
 
@@ -107,7 +108,7 @@ impl WorkflowTools {
             .map(|(capability_id, description, input, output)| {
                 self.install(
                     capability_id,
-                    descriptor(capability_id, description, input(), output()),
+                    descriptor(capability_id, &description, input(), output()),
                 )
             })
             .collect()
@@ -120,7 +121,7 @@ impl WorkflowTools {
         Self::advertised()
             .into_iter()
             .map(|(capability_id, description, input, output)| {
-                descriptor(capability_id, description, input(), output())
+                descriptor(capability_id, &description, input(), output())
             })
             .collect()
     }
@@ -136,29 +137,33 @@ impl WorkflowTools {
 
     /// The one list both advertisement and installation read.
     #[allow(clippy::type_complexity)]
-    fn advertised() -> [(&'static str, &'static str, fn() -> Value, fn() -> Value); 4] {
+    fn advertised() -> [(&'static str, String, fn() -> Value, fn() -> Value); 4] {
         [
             (
                 RECALL_CONTEXT,
-                "Recall a context pack under a token budget.",
+                "Recall a context pack under a token budget.".to_string(),
                 recall_input,
                 recall_output,
             ),
             (
                 ABSORB,
-                "Capture candidates and settle what each one becomes.",
+                "Capture candidates and settle what each one becomes.".to_string(),
                 absorb_input,
                 absorb_output,
             ),
             (
                 DELIBERATE,
-                "Derive a validated verdict over supplied evidence.",
+                format!(
+                    "Derive a validated verdict over supplied evidence. `timeout_ms` is the \
+                     budget the admitted pre-check and the workflow share, clamped to \
+                     {MAX_DELIBERATE_BUDGET_MS} ms."
+                ),
                 deliberate_input,
                 deliberate_output,
             ),
             (
                 READ_COGNITION,
-                "Read a Mind's current judgment and its derived mind state.",
+                "Read a Mind's current judgment and its derived mind state.".to_string(),
                 read_cognition_input,
                 read_cognition_output,
             ),
@@ -182,7 +187,7 @@ impl WorkflowTools {
             Arc::clone(&self.principals),
             self.providers.clone(),
             self.services.clone(),
-            self.pool.clone(),
+            self.connection.clone(),
             capability_id,
             peer_id,
             arguments,
@@ -195,21 +200,21 @@ impl WorkflowTools {
         let principals = Arc::clone(&self.principals);
         let providers = self.providers.clone();
         let services = self.services.clone();
-        let pool = self.pool.clone();
+        let connection = self.connection.clone();
         ToolRegistration::new(descriptor, move |responder| {
             let session: Weak<ConnectResponder> = Arc::downgrade(responder);
             let workflows = Arc::clone(&workflows);
             let principals = Arc::clone(&principals);
             let providers = providers.clone();
             let services = services.clone();
-            let pool = pool.clone();
+            let connection = connection.clone();
             let handler: ToolHandler = Arc::new(move |arguments: Value| {
                 let session = session.clone();
                 let workflows = Arc::clone(&workflows);
                 let principals = Arc::clone(&principals);
                 let providers = providers.clone();
                 let services = services.clone();
-                let pool = pool.clone();
+                let connection = connection.clone();
                 Box::pin(async move {
                     let peer_id = match authenticated_peer(&session) {
                         Ok(peer_id) => peer_id,
@@ -220,7 +225,7 @@ impl WorkflowTools {
                         principals,
                         providers,
                         services,
-                        pool,
+                        connection,
                         capability_id,
                         &peer_id,
                         arguments,
@@ -463,7 +468,7 @@ pub(crate) struct ExtensionTools {
     split: Arc<SplitKnowledgePort>,
     scoped: Arc<ScopedKnowledge>,
     repos: Arc<TenantRepos>,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     principals: MemoryAdmission,
     principal_tenants: Arc<BTreeMap<String, String>>,
     reflections: bool,
@@ -475,7 +480,7 @@ impl ExtensionTools {
         port: Arc<MindKnowledgePort>,
         split: Arc<SplitKnowledgePort>,
         repos: Arc<TenantRepos>,
-        pool: SqlitePool,
+        connection: ConnectionHandle,
         principals: MemoryAdmission,
         principal_tenants: Arc<BTreeMap<String, String>>,
         reflections: bool,
@@ -490,7 +495,7 @@ impl ExtensionTools {
             port,
             split,
             repos,
-            pool,
+            connection,
             principals,
             principal_tenants,
             reflections,
@@ -554,7 +559,7 @@ impl ExtensionTools {
         let split = Arc::clone(&self.split);
         let scoped = Arc::clone(&self.scoped);
         let repos = Arc::clone(&self.repos);
-        let pool = self.pool.clone();
+        let connection = self.connection.clone();
         let principals = Arc::clone(&self.principals);
         let principal_tenants = Arc::clone(&self.principal_tenants);
         let reflections = self.reflections;
@@ -564,7 +569,7 @@ impl ExtensionTools {
             let split = Arc::clone(&split);
             let scoped = Arc::clone(&scoped);
             let repos = Arc::clone(&repos);
-            let pool = pool.clone();
+            let connection = connection.clone();
             let principals = Arc::clone(&principals);
             let principal_tenants = Arc::clone(&principal_tenants);
             let handler: ToolHandler = Arc::new(move |arguments: Value| {
@@ -573,7 +578,7 @@ impl ExtensionTools {
                 let split = Arc::clone(&split);
                 let scoped = Arc::clone(&scoped);
                 let repos = Arc::clone(&repos);
-                let pool = pool.clone();
+                let connection = connection.clone();
                 let principals = Arc::clone(&principals);
                 let principal_tenants = Arc::clone(&principal_tenants);
                 Box::pin(async move {
@@ -589,7 +594,7 @@ impl ExtensionTools {
                         return crate::frame_tool::assemble(
                             &principal,
                             &repos,
-                            &pool,
+                            &connection,
                             reflections,
                             arguments,
                         )
@@ -1289,7 +1294,7 @@ async fn serve(
     principals: MemoryAdmission,
     providers: MindProviders,
     services: HostServices,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     capability_id: &str,
     peer_id: &str,
     arguments: Value,
@@ -1310,11 +1315,11 @@ async fn serve(
                 arguments,
                 &providers,
                 &services,
-                &pool,
+                &connection,
             )
             .await
         }
-        READ_COGNITION => read_cognition(&principal, arguments, &pool).await,
+        READ_COGNITION => read_cognition(&principal, arguments, &connection).await,
         other => SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
             message: format!("unknown mindcore tool {other}"),
@@ -1380,10 +1385,163 @@ async fn absorb(
     }
 }
 
+/// The longest budget a client may hold this tool for. `deliberate` answers at this ceiling, so no
+/// client can keep an admission worker (and the responder session behind it) busy past it, and the
+/// advertised `timeout_ms` maximum is this same number.
+const MAX_DELIBERATE_BUDGET_MS: u64 = 60_000;
+
 /// The budget the workflow still has after `spent`: a pre-check that consumed the request's
 /// deadline leaves `None`, and a zero remainder is spent rather than an empty allowance.
 fn remaining_budget(budget: Duration, spent: Duration) -> Option<Duration> {
     budget.checked_sub(spent).filter(|left| !left.is_zero())
+}
+
+/// Wait `left` on the host's own clock for `work`, dropping it at the deadline: the runtime-free
+/// replacement for a timed await. `None` is the deadline, never the work's own answer.
+async fn within<T>(
+    timer: &dyn mindcore_spi::Timer,
+    left: Duration,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let mut work = Box::pin(work);
+    let mut delay = timer.sleep(left);
+    poll_fn(move |cx| {
+        if let Poll::Ready(output) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        if delay.poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Test-only: the one space whose admission panics on the worker, so the failure channel is
+/// exercised without a store fault.
+#[cfg(test)]
+const PANICKING_SPACE: &str = "spc_panic";
+
+/// The admitted carrier a deliberate write binds to, read on the host's worker rather than on the
+/// awaiting caller.
+///
+/// Submitting the whole admission — its lease and its transaction — to the host's blocking seam
+/// keeps it outliving a caller timeout: the timeout stops only this wait, while the guard is
+/// completed on the worker. A guard dropped mid-transaction would quarantine the host's shared
+/// store and every later workflow tool on the same route would refuse.
+///
+/// A worker that never answered would read as that deadline, so its answer is unconditional: an
+/// unwind — which is how the lease and guard code signal state it cannot prove — and a thread the
+/// host refused both answer this invocation with their own typed refusal.
+async fn admitted_carrier_on_host(
+    connection: &ConnectionHandle,
+    principal_id: &str,
+    space_id: &str,
+) -> Result<String, SpokeReject> {
+    let connection = connection.clone();
+    let principal_id = principal_id.to_owned();
+    let space_id = space_id.to_owned();
+    // A deadline-bound serving admission is a short SQL read and rollback, never provider work
+    // that needs the host's ambient runtime. One plain thread owns it for every composition — a
+    // bare host, an inline worker with a host executor, or a mixed one — so a held store can never
+    // hold the caller past its deadline: a timeout drops that wait, never the transaction the
+    // worker is completing itself.
+    let answer = Arc::new(AdmissionAnswer::default());
+    let worker = Arc::clone(&answer);
+    let started = std::thread::Builder::new()
+        .name("mindcore-admit".into())
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                if space_id == PANICKING_SPACE {
+                    panic!("the admission worker panics on the test's own space");
+                }
+                LocalExecutor::run(mindcore_spoke::admitted_carrier_entry(
+                    &connection,
+                    &principal_id,
+                    &space_id,
+                ))
+            }))
+            .unwrap_or_else(|_| Err(admission_panicked()));
+            worker.send(outcome);
+        });
+    if let Err(error) = started {
+        return Err(admission_worker_refused(&error));
+    }
+    answer.recv().await
+}
+
+/// The worker unwound before it answered. The lease code signals its state by unwinding, so the
+/// admission's own outcome is unknown — answered as uncertain, never as the retryable deadline a
+/// caller would read as "the store is merely slow" and repeat against a quarantined connection.
+fn admission_panicked() -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::OutcomeUncertain,
+        message: "the admission worker did not answer; the store's state is unknown".into(),
+        details: Some(Map::from_iter([
+            ("kind".to_string(), json!("admission_worker_panicked")),
+            ("retry_class".to_string(), json!("uncertain")),
+        ])),
+    }
+}
+
+/// The host refused the worker a thread before the admission started: nothing was read and nothing
+/// is pending, so this is the terminal internal refusal and the handler itself never panics.
+fn admission_worker_refused(error: &std::io::Error) -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: format!("the admission worker could not start: {error}"),
+        details: Some(Map::from_iter([(
+            "kind".to_string(),
+            json!("admission_worker_unavailable"),
+        )])),
+    }
+}
+
+/// One admission worker's answer, woken into the caller's task.
+struct AdmissionAnswer<T> {
+    state: Mutex<AdmissionAnswerState<T>>,
+}
+
+struct AdmissionAnswerState<T> {
+    value: Option<T>,
+    waiter: Option<std::task::Waker>,
+}
+
+impl<T> Default for AdmissionAnswer<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(AdmissionAnswerState {
+                value: None,
+                waiter: None,
+            }),
+        }
+    }
+}
+
+impl<T> AdmissionAnswer<T> {
+    fn send(&self, value: T) {
+        let waiter = {
+            let mut state = self.state.lock().expect("the admission answer");
+            state.value = Some(value);
+            state.waiter.take()
+        };
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+    }
+
+    async fn recv(&self) -> T {
+        poll_fn(|cx| {
+            let mut state = self.state.lock().expect("the admission answer");
+            if let Some(value) = state.value.take() {
+                return Poll::Ready(value);
+            }
+            state.waiter = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
 }
 
 async fn deliberate(
@@ -1392,23 +1550,31 @@ async fn deliberate(
     arguments: Value,
     providers: &MindProviders,
     services: &HostServices,
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
 ) -> SpokeResult<Value> {
     let arguments: DeliberateArguments = match decode(arguments) {
         Ok(arguments) => arguments,
         Err(reject) => return SpokeResult::Reject(reject),
     };
-    let budget = Duration::from_millis(arguments.timeout_ms.get() as u64);
+    // The caller's value is a request, not the wait: a budget above the ceiling is clamped to it,
+    // so no client can pin this invocation's worker for longer than the advertised maximum.
+    let budget = Duration::from_millis(
+        arguments
+            .timeout_ms
+            .get()
+            .min(MAX_DELIBERATE_BUDGET_MS as usize) as u64,
+    );
     let started = Instant::now();
-    let carrier_entry_id = match tokio::time::timeout(
+    let carrier_entry_id = match within(
+        services.timer(),
         budget,
-        mindcore_spoke::admitted_carrier_entry(pool, &principal.principal_id, &arguments.space_id),
+        admitted_carrier_on_host(connection, &principal.principal_id, &arguments.space_id),
     )
     .await
     {
-        Ok(Ok(carrier_entry_id)) => carrier_entry_id,
-        Ok(Err(reject)) => return SpokeResult::Reject(reject),
-        Err(_elapsed) => return SpokeResult::Reject(workflow_retryable("deadline_exceeded")),
+        Some(Ok(carrier_entry_id)) => carrier_entry_id,
+        Some(Err(reject)) => return SpokeResult::Reject(reject),
+        None => return SpokeResult::Reject(workflow_retryable("deadline_exceeded")),
     };
     let Some(timeout) = remaining_budget(budget, started.elapsed()) else {
         return SpokeResult::Reject(workflow_retryable("deadline_exceeded"));
@@ -1463,25 +1629,32 @@ async fn deliberate(
 async fn read_cognition(
     principal: &Principal,
     arguments: Value,
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
 ) -> SpokeResult<Value> {
     let arguments: ReadCognitionArguments = match decode(arguments) {
         Ok(arguments) => arguments,
         Err(reject) => return SpokeResult::Reject(reject),
     };
-    let mut transaction = match pool.begin().await {
+    let begin = |error: &dyn std::fmt::Display| {
+        SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message: format!("the cognition read could not begin: {error}"),
+            details: None,
+        })
+    };
+    // The shared guard owns the read's terminal: it rolls back on the way out, and a rollback the
+    // database did not answer quarantines the lease instead of serving it again.
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(error) => return begin(&error),
+    };
+    let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
         Ok(transaction) => transaction,
-        Err(error) => {
-            return SpokeResult::Reject(SpokeReject {
-                code: SpokeRejectCode::InternalError,
-                message: format!("the cognition read could not begin: {error}"),
-                details: None,
-            })
-        }
+        Err(error) => return begin(&error),
     };
     let cognition =
         MemoryAdapter::read_cognition(&mut transaction, principal, &arguments.space_id).await;
-    drop(transaction);
+    let _ = transaction.rollback().await;
     match cognition {
         Ok(cognition) => SpokeResult::Ok(json!({
             "carrier_revision": cognition.carrier_revision,
@@ -2039,7 +2212,11 @@ fn deliberate_input() -> Value {
                     },
                 },
             },
-            "timeout_ms": { "type": "integer", "minimum": 1 },
+            "timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_DELIBERATE_BUDGET_MS,
+            },
         },
     });
     schema["definitions"] = Value::Object(cognition_definitions(&["CognitionTarget"]));

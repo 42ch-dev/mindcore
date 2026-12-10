@@ -4,7 +4,6 @@
 //! Every case seeds the projection rows directly — the projection's own statements are tested
 //! beside this file — so the assertions are about ranking, never about projection.
 
-use sqlx::SqlitePool;
 use tempfile::TempDir;
 
 use mindcore_spi::retrieval::{
@@ -17,7 +16,7 @@ use mindcore_sqlite::projection::{
 };
 use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::vectors::encode_vector;
-use mindcore_sqlite::MindStore;
+use mindcore_sqlite::{ConnectionHandle, MindStore};
 use spoke_operations::{SpokeRejectCode, SpokeResult};
 
 const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -188,8 +187,8 @@ async fn store(temp: &TempDir, name: &str) -> MindStore {
         .expect("a migrated store")
 }
 
-async fn seed(pool: &SqlitePool, rows: &ProjectionRows) {
-    match replace_document(pool, None, rows).await {
+async fn seed(connection: &ConnectionHandle, rows: &ProjectionRows) {
+    match replace_document(connection, None, rows).await {
         SpokeResult::Ok(true) => {}
         SpokeResult::Ok(false) => panic!("the fixture write was fenced"),
         SpokeResult::Reject(reject) => panic!("the fixture rows were refused: {reject:?}"),
@@ -253,10 +252,10 @@ fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
 #[tokio::test]
 async fn the_lexical_channel_returns_k_rows_inside_the_requested_collection() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "in_collection").await.pool();
+    let connection = store(&temp, "in_collection").await.connection();
     for entry in ["spec.a", "spec.b"] {
         seed(
-            &pool,
+            &connection,
             &projection(
                 "mind_a",
                 entry,
@@ -270,7 +269,7 @@ async fn the_lexical_channel_returns_k_rows_inside_the_requested_collection() {
     }
     for entry in ["spec.c", "spec.d", "spec.e"] {
         seed(
-            &pool,
+            &connection,
             &projection(
                 "mind_b",
                 entry,
@@ -283,7 +282,7 @@ async fn the_lexical_channel_returns_k_rows_inside_the_requested_collection() {
         .await;
     }
 
-    let channel = SqliteRetrieval::new(pool.clone());
+    let channel = SqliteRetrieval::new(connection.clone());
     let in_a = visible(&[("spec.a", PROBE_SECTIONS), ("spec.b", PROBE_SECTIONS)]);
     let response = search(&channel, "mind_a", &input(PROBE_QUERY, 3, 8, in_a)).await;
     assert_eq!(response.candidates.len(), 3);
@@ -314,8 +313,8 @@ async fn the_lexical_channel_returns_k_rows_inside_the_requested_collection() {
 #[tokio::test]
 async fn only_admitted_sections_rank_and_a_hidden_one_moves_no_score_or_cap_slot() {
     let temp = TempDir::new().expect("temporary root");
-    let partial = store(&temp, "partial").await.pool();
-    let admitted_only = store(&temp, "admitted_only").await.pool();
+    let partial = store(&temp, "partial").await.connection();
+    let admitted_only = store(&temp, "admitted_only").await.connection();
     // `s1` and `s3` are hidden and strongly matching; only `s2` and `s4` are admitted.
     seed(
         &partial,
@@ -371,8 +370,8 @@ async fn only_admitted_sections_rank_and_a_hidden_one_moves_no_score_or_cap_slot
 #[tokio::test]
 async fn a_reserved_rule_section_never_enters_the_ranked_set_or_its_statistics() {
     let temp = TempDir::new().expect("temporary root");
-    let without = store(&temp, "without_rule").await.pool();
-    let with = store(&temp, "with_rule").await.pool();
+    let without = store(&temp, "without_rule").await.connection();
+    let with = store(&temp, "with_rule").await.connection();
     let corpus = [
         note("s1", r#"{"alpha":[0]}"#),
         note("s2", r#"{"alpha":[1,2]}"#),
@@ -420,8 +419,8 @@ async fn a_reserved_rule_section_never_enters_the_ranked_set_or_its_statistics()
 #[tokio::test]
 async fn a_document_the_read_path_would_reindex_is_never_ranked() {
     let temp = TempDir::new().expect("temporary root");
-    let plain = store(&temp, "plain").await.pool();
-    let stale = store(&temp, "stale").await.pool();
+    let plain = store(&temp, "plain").await.connection();
+    let stale = store(&temp, "stale").await.connection();
     for entry in ["spec.a", "spec.b"] {
         let rows = projection(
             "mind_a",
@@ -444,7 +443,7 @@ async fn a_document_the_read_path_would_reindex_is_never_ranked() {
     sqlx::query(
         "UPDATE projection_cursors SET projected_version = 2 WHERE entry_id = 'spec.hidden'",
     )
-    .execute(&stale)
+    .execute(&mut *stale.acquire().await.expect("the store's connection"))
     .await
     .expect("move the hidden document's cursor off its row");
 
@@ -487,8 +486,8 @@ async fn a_document_the_read_path_would_reindex_is_never_ranked() {
 #[tokio::test]
 async fn the_per_document_cap_truncates_before_scoring_and_reports_the_count() {
     let temp = TempDir::new().expect("temporary root");
-    let capped = store(&temp, "capped").await.pool();
-    let kept = store(&temp, "kept").await.pool();
+    let capped = store(&temp, "capped").await.connection();
+    let kept = store(&temp, "kept").await.connection();
     let sections: Vec<Seed<'_>> = vec![
         note("s1", r#"{"alpha":[0]}"#),
         note("s2", r#"{"alpha":[0,1]}"#),
@@ -524,16 +523,16 @@ async fn the_per_document_cap_truncates_before_scoring_and_reports_the_count() {
 #[tokio::test]
 async fn without_a_query_vector_the_vector_channel_is_unavailable() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "lexical").await.pool();
+    let connection = store(&temp, "lexical").await.connection();
     seed(
-        &pool,
+        &connection,
         &projection("mind_a", "spec.a", &[note("s1", r#"{"alpha":[0]}"#)]),
     )
     .await;
     let admitted = visible(&[("spec.a", &["s1"])]);
 
     let response = search(
-        &SqliteRetrieval::new(pool.clone()),
+        &SqliteRetrieval::new(connection.clone()),
         "mind_a",
         &input(PROBE_QUERY, 5, 8, admitted.clone()),
     )
@@ -545,7 +544,7 @@ async fn without_a_query_vector_the_vector_channel_is_unavailable() {
     // The same holds when the caller supplies a vector but the projection stores none: the
     // production projection writes an empty vector set, and the query must still be served.
     let response = search(
-        &SqliteRetrieval::new(pool),
+        &SqliteRetrieval::new(connection),
         "mind_a",
         &vector_input(PROBE_QUERY, 5, 8, admitted, vec![1.0, 0.0], "m"),
     )
@@ -559,9 +558,9 @@ async fn without_a_query_vector_the_vector_channel_is_unavailable() {
 #[tokio::test]
 async fn the_two_channels_fuse_by_reciprocal_rank_with_a_stable_tie_break() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "fused").await.pool();
+    let connection = store(&temp, "fused").await.connection();
     seed(
-        &pool,
+        &connection,
         &projection(
             "mind_a",
             "spec.a",
@@ -575,7 +574,7 @@ async fn the_two_channels_fuse_by_reciprocal_rank_with_a_stable_tie_break() {
     )
     .await;
     seed(
-        &pool,
+        &connection,
         &projection(
             "mind_a",
             "spec.b",
@@ -584,7 +583,7 @@ async fn the_two_channels_fuse_by_reciprocal_rank_with_a_stable_tie_break() {
     )
     .await;
     seed(
-        &pool,
+        &connection,
         &projection(
             "mind_a",
             "spec.c",
@@ -599,7 +598,7 @@ async fn the_two_channels_fuse_by_reciprocal_rank_with_a_stable_tie_break() {
         ("spec.c", &["s1"]),
     ]);
     let response = search(
-        &SqliteRetrieval::new(pool),
+        &SqliteRetrieval::new(connection),
         "mind_a",
         &vector_input(PROBE_QUERY, 10, 8, admitted, vec![1.0, 0.0], "m"),
     )
@@ -628,9 +627,9 @@ async fn the_two_channels_fuse_by_reciprocal_rank_with_a_stable_tie_break() {
 #[tokio::test]
 async fn a_vector_under_another_identity_is_never_compared_or_fused() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "identity").await.pool();
+    let connection = store(&temp, "identity").await.connection();
     seed(
-        &pool,
+        &connection,
         &projection(
             "mind_a",
             "spec.a",
@@ -639,7 +638,7 @@ async fn a_vector_under_another_identity_is_never_compared_or_fused() {
     )
     .await;
     seed(
-        &pool,
+        &connection,
         &projection(
             "mind_a",
             "spec.b",
@@ -650,7 +649,7 @@ async fn a_vector_under_another_identity_is_never_compared_or_fused() {
 
     let admitted = visible(&[("spec.a", &["s1"]), ("spec.b", &["s1"])]);
     let response = search(
-        &SqliteRetrieval::new(pool),
+        &SqliteRetrieval::new(connection),
         "mind_a",
         &vector_input(PROBE_QUERY, 10, 8, admitted, vec![1.0, 0.0], "m1"),
     )
@@ -668,9 +667,9 @@ async fn a_vector_under_another_identity_is_never_compared_or_fused() {
 #[tokio::test]
 async fn a_vector_under_another_dimension_is_not_compared() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "dimension").await.pool();
+    let connection = store(&temp, "dimension").await.connection();
     seed(
-        &pool,
+        &connection,
         &projection(
             "mind_a",
             "spec.a",
@@ -686,7 +685,7 @@ async fn a_vector_under_another_dimension_is_not_compared() {
     let admitted = visible(&[("spec.a", &["s1"])]);
 
     let response = search(
-        &SqliteRetrieval::new(pool),
+        &SqliteRetrieval::new(connection),
         "mind_a",
         &vector_input(PROBE_QUERY, 5, 8, admitted, vec![1.0, 0.0], "m"),
     )
@@ -706,11 +705,11 @@ async fn a_vector_under_another_dimension_is_not_compared() {
 #[tokio::test]
 async fn a_hidden_section_cannot_enter_the_lexical_statistics() {
     let temp = TempDir::new().expect("temporary root");
-    let plain = store(&temp, "statistics_plain").await.pool();
-    let hidden = store(&temp, "statistics_hidden").await.pool();
-    for pool in [&plain, &hidden] {
+    let plain = store(&temp, "statistics_plain").await.connection();
+    let hidden = store(&temp, "statistics_hidden").await.connection();
+    for connection in [&plain, &hidden] {
         seed(
-            pool,
+            connection,
             &projection(
                 "mind_a",
                 "spec.a",
@@ -719,7 +718,7 @@ async fn a_hidden_section_cannot_enter_the_lexical_statistics() {
         )
         .await;
         seed(
-            pool,
+            connection,
             &projection(
                 "mind_a",
                 "spec.b",
@@ -765,9 +764,9 @@ async fn a_hidden_section_cannot_enter_the_lexical_statistics() {
 #[tokio::test]
 async fn a_meaningless_query_vector_is_refused_while_an_unmatched_one_is_unavailable() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "query_vector").await.pool();
+    let connection = store(&temp, "query_vector").await.connection();
     seed(
-        &pool,
+        &connection,
         &projection(
             "mind_a",
             "spec.a",
@@ -776,7 +775,7 @@ async fn a_meaningless_query_vector_is_refused_while_an_unmatched_one_is_unavail
     )
     .await;
     let admitted = visible(&[("spec.a", &["s1"])]);
-    let channel = SqliteRetrieval::new(pool);
+    let channel = SqliteRetrieval::new(connection);
 
     for (vector, description) in [
         (vec![f32::NAN, 0.0], "a NaN"),
@@ -811,16 +810,16 @@ async fn a_meaningless_query_vector_is_refused_while_an_unmatched_one_is_unavail
 #[tokio::test]
 async fn equal_fused_scores_break_on_document_identity() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "ties").await.pool();
+    let connection = store(&temp, "ties").await.connection();
     // `spec.z` ranks first lexically and carries no vector; `spec.a` carries the query's exact
     // vector and matches no term. Both fuse one rank-1 contribution.
     seed(
-        &pool,
+        &connection,
         &projection("mind_a", "spec.z", &[note("s1", r#"{"alpha":[0]}"#)]),
     )
     .await;
     seed(
-        &pool,
+        &connection,
         &projection(
             "mind_a",
             "spec.a",
@@ -831,7 +830,7 @@ async fn equal_fused_scores_break_on_document_identity() {
 
     let admitted = visible(&[("spec.a", &["s1"]), ("spec.z", &["s1"])]);
     let response = search(
-        &SqliteRetrieval::new(pool),
+        &SqliteRetrieval::new(connection),
         "mind_a",
         &vector_input(PROBE_QUERY, 10, 8, admitted, vec![1.0, 0.0], "m"),
     )
@@ -851,10 +850,10 @@ async fn the_same_query_returns_the_same_order_in_two_processes() {
     let temp = TempDir::new().expect("temporary root");
     let path = temp.path().join("probe.db");
     let store = MindStore::open(&path).await.expect("a migrated store");
-    let pool = store.pool();
+    let connection = store.connection();
     for entry in PROBE_DOCUMENTS {
         seed(
-            &pool,
+            &connection,
             &projection(
                 "mind_a",
                 entry,
@@ -868,7 +867,7 @@ async fn the_same_query_returns_the_same_order_in_two_processes() {
     }
     let here = order(
         &search(
-            &SqliteRetrieval::new(pool),
+            &SqliteRetrieval::new(connection),
             "mind_a",
             &input(PROBE_QUERY, PROBE_K, 8, probe_visible()),
         )
@@ -908,14 +907,12 @@ async fn retrieval_child_probe() {
     let Ok(path) = std::env::var(PROBE_ENV) else {
         return;
     };
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true);
-    let pool = SqlitePool::connect_with(options)
+    // A second process over the same file: the store opens it and the channel ranks its rows.
+    let store = MindStore::open(std::path::Path::new(&path))
         .await
         .expect("the seeded tenant database");
     let response = search(
-        &SqliteRetrieval::new(pool),
+        &SqliteRetrieval::new(store.connection()),
         "mind_a",
         &input(PROBE_QUERY, PROBE_K, 8, probe_visible()),
     )
@@ -929,10 +926,10 @@ async fn retrieval_child_probe() {
 #[tokio::test]
 async fn the_candidate_statement_is_bounded_by_the_admitted_pins() {
     let temp = TempDir::new().expect("temporary root");
-    let pool = store(&temp, "pinned").await.pool();
-    let channel = SqliteRetrieval::new(pool.clone());
+    let connection = store(&temp, "pinned").await.connection();
+    let channel = SqliteRetrieval::new(connection.clone());
     seed(
-        &pool,
+        &connection,
         &projection("mind_a", "spec.a", &[note("s1", r#"{"alpha":[0]}"#)]),
     )
     .await;
@@ -949,7 +946,7 @@ async fn the_candidate_statement_is_bounded_by_the_admitted_pins() {
     // A document the caller is not admitted to, matching the term more often and carrying a
     // vector row: with the statement bound to the pins it must be invisible to the ranking.
     seed(
-        &pool,
+        &connection,
         &projection(
             "mind_a",
             "spec.b",

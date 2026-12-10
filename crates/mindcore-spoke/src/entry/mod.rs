@@ -22,6 +22,20 @@ mod test_gate;
 
 pub use authority::TenantRepos;
 
+/// Takes the tenant's one connection, or answers the shared refusal for a contended store.
+pub(crate) async fn acquire(
+    connection: &mindcore_sqlite::ConnectionHandle,
+) -> spoke_operations::SpokeResult<mindcore_sqlite::ConnectionLease> {
+    match connection.acquire().await {
+        Ok(lease) => spoke_operations::SpokeResult::Ok(lease),
+        Err(error) => spoke_operations::spoke_reject(
+            spoke_operations::SpokeRejectCode::InternalError,
+            format!("the store connection could not be acquired: {error}"),
+            None,
+        ),
+    }
+}
+
 /// Run one synchronous Git job for `store` on the host's worker.
 ///
 /// The job owns the ids it reads — a caller clones them into the closure — and it owns the store
@@ -49,25 +63,28 @@ pub(crate) async fn begin_attempt_owned(
     store.begin_attempt_owned().await.map_err(host_failure)
 }
 
-/// One settlement's guards: the pooled fence transaction and the tenant ownership together.
+/// The post-commit step a settlement worker runs before it releases its guards.
+pub(crate) type AfterCommit = Box<dyn FnOnce(&mut mindcore_sqlite::ConnectionLease) + Send>;
+
+/// One settlement's guards: the tenant's leased connection and its ownership together.
 ///
 /// They travel as one value into the accepted worker or into the abandonment owner, so neither
-/// guard can be left captured only by a callback the host may drop before it starts. The bundle
-/// outlives the rollback and the SQL settlement; the exclusion is released last.
+/// guard can be left captured only by a callback the host may drop before it starts. The accepted
+/// worker opens the fence on that lease, ends it before cleanup and keeps the lease through the
+/// settlement's last statement; the exclusion is released last.
 pub(crate) struct SettlementGuard {
-    pub(crate) fence: sqlx::Transaction<'static, sqlx::Sqlite>,
+    pub(crate) lease: mindcore_sqlite::ConnectionLease,
     pub(crate) ownership: mindcore_knowledge::store::StoreOwnership,
 }
 
 impl SettlementGuard {
-    /// Hand the whole bundle to the host's executor: roll the transaction back, then release the
-    /// ownership — never the other way round, and never on the submitting thread.
+    /// Hand the whole bundle to the host's executor: return the unopened connection, then release
+    /// the ownership — never the other way round, and never on the submitting thread.
     fn abandon(self, services: &mindcore_spi::HostServices) {
-        let SettlementGuard { fence, ownership } = self;
+        let SettlementGuard { lease, ownership } = self;
         services.completion().abandon(Box::new(move || {
-            // An unowned fence queues its rollback on the connection's own runtime; the abandon
-            // worker never blocks on the database.
-            drop(fence);
+            // No transaction was opened here, so returning the lease is the whole abandonment.
+            drop(lease);
             drop(ownership);
         }));
     }
@@ -75,66 +92,85 @@ impl SettlementGuard {
 
 /// Run `job` under the tenant's publication fence on the host's worker.
 ///
-/// The settlement bundle — the fence and the tenant's ownership — travels into the job that uses
-/// it. The accepted worker commits the fence when the work stands and rolls it back otherwise
-/// before letting the connection go, and it owns the panic path too: cancelling the waiting call
-/// cannot release the fence or the exclusion under a running job. A submission the host never
-/// starts abandons the same bundle through `Completion::abandon`, so the rollback is handed to the
-/// host's executor instead of being driven by the submitting thread.
+/// The settlement bundle — the lease and the tenant's ownership — travels into the job that uses
+/// it. The accepted worker opens `BEGIN IMMEDIATE` on the lease before the heads it protects,
+/// commits when the work stands and rolls it back otherwise, and it owns the panic path too:
+/// cancelling the waiting call cannot release the fence or the exclusion under a running job. The
+/// same lease then runs the post-commit step and the settlement's SQL, so nothing reacquires the
+/// handle this job is holding. A submission the host never starts abandons the same bundle through
+/// `Completion::abandon`: the unopened connection returns and the ownership follows.
 ///
-/// The job is always submitted to the host's worker seam, never run inside the awaiting task: an
-/// awaiting caller's runtime must stay free to drive the connection return its rollback queues.
-/// The answer carries the work's own result and the completion's, so the caller reports each in
-/// its own words.
+/// The job is submitted to the host's worker seam, which is what keeps an awaiting caller's
+/// runtime free while the worker drives the connection's own SQL worker. A host whose seam runs
+/// the job on the calling thread is that host's composition, not a second path here.
+/// The answer carries the work's own result and the fence's, so the caller reports each in its own
+/// words. `deadline` bounds the fence itself: a `BEGIN` SQLite cannot open before it answers
+/// [`mindcore_sqlite::StoreError::FenceTimeout`], and the job is not run.
 pub(crate) async fn fenced_job<T, E>(
     services: &mindcore_spi::HostServices,
     guard: SettlementGuard,
     job: impl FnOnce() -> Result<T, E> + Send + 'static,
-    after_commit: Option<Box<dyn FnOnce() + Send>>,
-) -> Result<(Result<T, E>, Result<(), String>), spoke_operations::SpokeReject>
+    after_commit: Option<AfterCommit>,
+    deadline: std::time::Instant,
+) -> Result<
+    (
+        Option<Result<T, E>>,
+        Result<(), mindcore_sqlite::StoreError>,
+    ),
+    spoke_operations::SpokeReject,
+>
 where
     T: Send + 'static,
     E: Send + 'static,
 {
-    let job_services = services.clone();
     let release_services = services.clone();
     mindcore_spi::off_caller_guarded(
         services,
         guard,
         move |guard| guard.abandon(&release_services),
         move |cancelled: mindcore_spi::Cancelled, guard: SettlementGuard| {
-            let SettlementGuard { fence, ownership } = guard;
+            let SettlementGuard {
+                mut lease,
+                ownership,
+            } = guard;
             let _job_ownership = ownership;
-            let mut fence = mindcore_sqlite::Fence::new(fence, job_services);
-            // The accepted job owns the panic path too: it rolls back before the panic leaves this
-            // worker, so `Fence::drop` stays the rejected-submission path only.
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-            match answer {
-                Ok(answer) => {
-                    // The fence commits only for a standing answer from a live caller. A rollback
-                    // also "completes", so the post-commit step is gated on the commit itself —
-                    // never on the completion alone.
-                    let committed = answer.is_ok() && !cancelled.is_cancelled();
-                    let completion = fence.complete(committed).map_err(|error| error.to_string());
-                    // A post-commit step runs in this same worker, after the fence committed and
+            // The accepted job owns the panic path: `fenced` rolls back and observes that rollback
+            // before the unwind leaves this worker.
+            let mut answered: Option<Result<T, E>> = None;
+            let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                lease.fenced_until_observed(
+                    deadline,
+                    |_fence| {
+                        let answer = job();
+                        let stands = answer.is_ok();
+                        answered = Some(answer);
+                        stands
+                    },
+                    |stands| *stands && !cancelled.is_cancelled(),
+                )
+            }));
+            match fenced {
+                Ok(Ok((_, terminal))) => {
+                    // A post-commit step runs in this same worker, after the fence *committed* and
                     // before the ownership is released: a decided batch's I2 is submitted here, so
-                    // a caller that disappears cannot leave the settlement without its receipt.
-                    if committed && completion.is_ok() {
+                    // a caller that disappears cannot leave the settlement without its receipt. A
+                    // rollback — decided, or forced by a cancelled caller — runs none of it.
+                    let stands = terminal == mindcore_sqlite::FenceTerminal::Committed
+                        && !cancelled.is_cancelled();
+                    if stands {
                         if let Some(after_commit) = after_commit {
-                            after_commit();
+                            after_commit(&mut lease);
                         }
                     }
-                    (answer, completion)
+                    Ok((answered, Ok(())))
                 }
-                Err(payload) => {
-                    let _ = fence.complete(false);
-                    std::panic::resume_unwind(payload);
-                }
+                Ok(Err(error)) => Ok((answered, Err(error))),
+                Err(payload) => std::panic::resume_unwind(payload),
             }
         },
     )
     .await
-    .map_err(host_failure)
+    .map_err(host_failure)?
 }
 
 /// Run one SQL-only task on the host's executor and hand its typed answer back.
@@ -275,12 +311,13 @@ pub(crate) mod host_fixture {
         Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices, Timer,
     };
 
-    /// A timer no deadline in these cases waits on.
-    struct NeverTimer;
+    /// The tests' clock: a real wait on the case's own runtime, so a deadline the production path
+    /// consults ends when it would in production.
+    struct TestTimer;
 
-    impl Timer for NeverTimer {
-        fn sleep(&self, _duration: Duration) -> DeadlineTimer {
-            DeadlineTimer::new(Box::pin(std::future::pending()))
+    impl Timer for TestTimer {
+        fn sleep(&self, duration: Duration) -> DeadlineTimer {
+            DeadlineTimer::new(Box::pin(tokio::time::sleep(duration)))
         }
     }
 
@@ -492,7 +529,7 @@ pub(crate) mod host_fixture {
         }
 
         HostServices::new(
-            Arc::new(NeverTimer),
+            Arc::new(TestTimer),
             Arc::new(FailsAfter {
                 pass,
                 seen: Arc::default(),
@@ -503,7 +540,7 @@ pub(crate) mod host_fixture {
 
     /// The composed value whose every job answers a join failure.
     pub(crate) fn failing() -> HostServices {
-        HostServices::new(Arc::new(NeverTimer), Arc::new(FailingWorker))
+        HostServices::new(Arc::new(TestTimer), Arc::new(FailingWorker))
             .with_completion(host_completion())
     }
 
@@ -518,7 +555,7 @@ pub(crate) mod host_fixture {
             starts: Arc::clone(&starts),
         };
         (
-            HostServices::new(Arc::new(NeverTimer), Arc::new(worker))
+            HostServices::new(Arc::new(TestTimer), Arc::new(worker))
                 .with_completion(host_completion()),
             Gate {
                 started: Arc::new(Mutex::new(receiver)),
@@ -574,7 +611,7 @@ pub(crate) mod host_fixture {
                 job();
             }
         });
-        HostServices::new(Arc::new(NeverTimer), Arc::new(OneSlot { jobs }))
+        HostServices::new(Arc::new(TestTimer), Arc::new(OneSlot { jobs }))
             .with_completion(completion)
     }
 
@@ -593,7 +630,7 @@ pub(crate) mod host_fixture {
             ran_on: Arc::clone(&ran_on),
         };
         (
-            HostServices::new(Arc::new(NeverTimer), Arc::new(worker)),
+            HostServices::new(Arc::new(TestTimer), Arc::new(worker)),
             ran_on,
         )
     }
@@ -605,9 +642,47 @@ pub(crate) mod host_fixture {
             ran_on: Arc::clone(&ran_on),
         };
         (
-            HostServices::new(Arc::new(NeverTimer), Arc::new(worker))
+            HostServices::new(Arc::new(TestTimer), Arc::new(worker))
                 .with_completion(host_completion()),
             ran_on,
         )
+    }
+
+    /// Writes one document metadata row on the tenant's own fence.
+    ///
+    /// `entry::review::write_document_metadata` still speaks the removed pool and has no production
+    /// caller; its owned form is the same transaction a test opens here on the tenant's lease.
+    pub(crate) fn write_document_metadata(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        collection: &str,
+        entry: spoke_schemas::KnowledgeEntry,
+    ) -> spoke_operations::SpokeResult<spoke_schemas::KnowledgeEntry> {
+        let mut lease = match mindcore_sqlite::LocalExecutor::run(connection.acquire()) {
+            Ok(lease) => lease,
+            Err(error) => {
+                return spoke_operations::spoke_reject(
+                    spoke_operations::SpokeRejectCode::InternalError,
+                    format!("the metadata row's lease could not be taken: {error}"),
+                    None,
+                )
+            }
+        };
+        let written = lease.fenced_until(
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            |fence| {
+                mindcore_sqlite::LocalExecutor::run(
+                    crate::entry::review::write_document_metadata_in(fence, collection, entry),
+                )
+            },
+            |answer| matches!(answer, spoke_operations::SpokeResult::Ok(_)),
+        );
+        match written {
+            Ok(answer) => answer,
+            Err(error) => spoke_operations::spoke_reject(
+                spoke_operations::SpokeRejectCode::InternalError,
+                format!("the metadata row's fence could not be completed: {error}"),
+                None,
+            ),
+        }
     }
 }

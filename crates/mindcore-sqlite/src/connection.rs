@@ -1,0 +1,2004 @@
+//! One owned SQLite connection per store handle.
+//!
+//! The connection rests in the handle's shared state while idle. A statement or transaction runs
+//! on a [`ConnectionLease`]: the connection moves out of the state into the lease and returns when
+//! the lease drops. Acquisition is FIFO and deadline-bound through a standard-library mutex and
+//! registered wakers, so a contended acquisition returns `Pending` rather than parking the polling
+//! thread: the same thread stays free to poll the lease holder, and the acquisition future stays
+//! cancellable. No caller needs a Tokio context or timer. A worker thread owns the close — it takes
+//! the connection out of the state, closes it, and only then marks the handle exited — and wakes
+//! waiters whose deadline elapsed, so a caller parked without a wake still observes its timeout.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::ops::{Deref, DerefMut};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use mindcore_spi::Cancelled;
+use sqlx::sqlite::SqliteConnection;
+use sqlx::{Connection as _, Sqlite, Transaction};
+
+use crate::executor::LocalExecutor;
+use crate::schema::SchemaRefusal;
+
+/// Everything opening a store can fail with.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+    #[error(transparent)]
+    Schema(#[from] SchemaRefusal),
+    #[error("the store connection acquisition deadline elapsed")]
+    AcquireTimeout,
+    /// The write fence itself never opened before the caller's deadline: SQLite answered the
+    /// contention its busy handler gave up on. Ordinary writer contention, not a storage failure.
+    #[error("the store connection fence deadline elapsed before the transaction opened")]
+    FenceTimeout,
+    #[error("the store connection is closed")]
+    ConnectionClosed,
+    #[error("the store connection acquisition timeout must be nonzero")]
+    InvalidAcquireTimeout,
+}
+
+/// A cloneable handle to one SQLite connection owned by this store.
+///
+/// Every clone names the same connection and the same worker: closing one closes all of them.
+#[derive(Clone)]
+pub struct ConnectionHandle {
+    inner: Arc<ConnectionInner>,
+}
+
+/// Which terminal statement a fence actually observed, as opposed to the decision it was handed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceTerminal {
+    /// `COMMIT` answered successfully.
+    Committed,
+    /// `ROLLBACK` answered successfully: the work did not stand.
+    RolledBack,
+}
+
+/// The sole way to reach the handle's connection.
+///
+/// While the lease lives, the connection is its own: no other acquisition can be served. Dropping
+/// the connection back to the worker happens in [`Drop`], including while unwinding.
+pub struct ConnectionLease {
+    connection: Option<SqliteConnection>,
+    inner: Arc<ConnectionInner>,
+    /// The transaction state the lease's return decides, borrowed apart from the connection so a
+    /// [`TransactionGuard`] can own the transaction and this record at the same time.
+    terminal: LeaseTerminalState,
+    /// The connection's own busy policy while a deadline displaces it. A fence puts it back before
+    /// its work runs; a fence the deadline stopped leaves it here, and the lease's return restores
+    /// it before the connection can be served again.
+    bounded_busy: Option<i64>,
+    /// Counts terminal statements driven to their answer; test-only, so a regression can tell an
+    /// observed terminal from SQLx's destructor-queued rollback.
+    #[cfg(test)]
+    observed_terminals: AtomicUsize,
+    /// Test-only: panics right after a successful `BEGIN`, so the conservative begin-panic policy
+    /// is covered without an injectable SQLx fault.
+    #[cfg(test)]
+    panic_after_begin: bool,
+    /// Set by [`Self::refuse_next_policy_restore`], so a regression can prove a restore the
+    /// database did not answer closes the handle instead of serving an unproven policy.
+    restore_failure: bool,
+}
+
+/// The terminal state a lease's return decides, split out so a [`TransactionGuard`] can own the
+/// transaction that borrows the connection and this record at the same time.
+struct LeaseTerminalState {
+    /// Set when the database did not prove this connection's terminal state: its return closes
+    /// the handle instead of parking the connection for another acquisition.
+    retired: bool,
+    /// Set while a transaction [`ConnectionLease::begin_transaction`] opened is still owed its
+    /// terminal. The lease's return is the last place that can be decided, so it drives the
+    /// rollback itself.
+    transaction_owed: bool,
+    /// Set from the moment a `BEGIN` is issued until its answer arrives. An unobserved answer may
+    /// still open a transaction on the worker, so the lease's return closes the handle instead of
+    /// serving the connection or driving a statement that would wait on that worker; a later
+    /// `begin_transaction` on that same lease quarantines it instead of issuing a statement.
+    begin_unproven: bool,
+}
+
+impl LeaseTerminalState {
+    /// Gives the connection back to nothing instead of driving the transaction it owes.
+    ///
+    /// Closing rolls back whatever the transaction left open, so deciding this needs no statement:
+    /// nothing runs on the dropping thread and no later acquisition can start inside a transaction
+    /// nobody ended. The owed flag is cleared with the retirement so the lease's own return does
+    /// not drive a rollback the close already makes pointless.
+    fn quarantine_owed_transaction(&mut self) {
+        self.retired = true;
+        self.transaction_owed = false;
+    }
+}
+
+impl ConnectionLease {
+    /// Starts a transaction borrowing this lease.
+    ///
+    /// The transaction's lifetime is the lease's, so callers that took
+    /// `&mut Transaction<'_, Sqlite>` keep their signatures unchanged. This is the raw path: SQLx
+    /// builds the transaction itself, so this lease's unproven record does not cover its `BEGIN`
+    /// and its terminal is never observed here. It refuses to start at all on a lease that cannot
+    /// prove its transaction state, exactly like the other begin entries.
+    pub async fn transaction(&mut self) -> Result<sqlx::Transaction<'_, Sqlite>, sqlx::Error> {
+        self.refuse_unprovable_begin()?;
+        self.drain_command_channel().await?;
+        self.as_connection().begin().await
+    }
+
+    /// Drives one cheap statement to its answer, so the worker has consumed every command queued
+    /// before it.
+    ///
+    /// SQLx queues commands on a bounded channel and parks the sending thread while it is full.
+    /// With the lease exclusive, an observed statement leaves that channel empty, so the single
+    /// command SQLx itself sends while building a transaction cannot block; a cancellation here
+    /// owns no transaction, so its drop queues nothing either.
+    async fn drain_command_channel(&mut self) -> Result<(), sqlx::Error> {
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("a live lease holds its connection");
+        sqlx::query("SELECT 1")
+            .execute(connection)
+            .await
+            .map(|_| ())
+    }
+
+    /// Refuses to issue a `BEGIN` from a lease whose transaction state it cannot prove.
+    ///
+    /// A retired lease is already quarantined; an earlier `BEGIN` whose answer was cancelled may
+    /// still open a transaction on the worker; and a transaction this lease opened and never ended
+    /// still owes its terminal. In the last two cases a new `BEGIN` would be answered inside that
+    /// state and its own answer would erase the only record of it, so this quarantines the lease
+    /// instead. Nothing is issued and no state is cleared on the refusal path; the caller has to
+    /// acquire the handle again, which the closed handle refuses.
+    fn refuse_unprovable_begin(&mut self) -> Result<(), sqlx::Error> {
+        if self.terminal.retired {
+            return Err(sqlx::Error::Protocol(
+                "the lease is quarantined, so no transaction can be opened on it".into(),
+            ));
+        }
+        if self.terminal.begin_unproven {
+            self.terminal.retired = true;
+            return Err(sqlx::Error::Protocol(
+                "the lease's earlier BEGIN was cancelled before its answer, so its transaction \
+                 state is unknown; the lease is quarantined"
+                    .into(),
+            ));
+        }
+        if self.terminal.transaction_owed {
+            self.terminal.retired = true;
+            return Err(sqlx::Error::Protocol(
+                "the lease's earlier transaction still owes its terminal, so a new BEGIN would \
+                 run inside it; the lease is quarantined"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Quarantines this connection: returning the lease closes the handle instead of parking the
+    /// connection, so no later acquisition runs on a state the database did not prove.
+    ///
+    /// This is the failure boundary of [`Self::fenced_until`] and of any caller that could not
+    /// observe a terminal statement. It never undoes work that already stands; it only prevents
+    /// reuse. The caller must not run further statements on a retired lease.
+    #[doc(hidden)]
+    pub fn retire(&mut self) {
+        self.terminal.retired = true;
+    }
+
+    /// Whether this lease is already quarantined, before it is dropped.
+    ///
+    /// Set as soon as a terminal statement fails or panics, or a panic interrupts `BEGIN`. A
+    /// caller that catches the panic can therefore tell that further statements are forbidden and
+    /// that cleanup runs on a connection the handle will close; a failed `BEGIN` alone answers
+    /// `false` and leaves the lease usable.
+    #[doc(hidden)]
+    pub fn is_retired(&self) -> bool {
+        self.terminal.retired
+    }
+
+    /// Test-only: makes the next [`Self::fenced_until`] panic right after a successful `BEGIN`.
+    #[cfg(test)]
+    fn inject_begin_panic(&mut self) {
+        self.panic_after_begin = true;
+    }
+
+    /// Test seam: makes the next drop-time busy-policy restore answer a failure.
+    ///
+    /// Putting the configured policy back is a statement like any other, and no ordinary state
+    /// makes it fail, so a regression can only cover that path by refusing it.
+    #[doc(hidden)]
+    pub fn refuse_next_policy_restore(&mut self) {
+        self.restore_failure = true;
+    }
+
+    /// Runs one `BEGIN IMMEDIATE` fence on this lease, bounded by `deadline`, and observes its
+    /// terminal statement.
+    ///
+    /// `work` runs on the calling thread with the whole lease held and the write fence open, so
+    /// another lease of this handle cannot interleave with the work. `commit` decides the terminal
+    /// statement from the value `work` returned. The terminal statement is driven to completion by
+    /// [`LocalExecutor::run`] on this thread while SQLx executes it on the connection's own worker,
+    /// and its answer is observed: a `Transaction` that is merely dropped only queues a rollback,
+    /// which is not evidence that the connection is clean.
+    ///
+    /// Waiting for the write lock is SQLite's own busy policy, so the deadline is handed to it:
+    /// `busy_timeout` becomes what is left of the deadline for the `BEGIN` and is restored to its
+    /// configured value before `work` runs. A fence that cannot open in time answers
+    /// [`StoreError::FenceTimeout`]; a fence that opens only after the deadline is rolled back,
+    /// observed, and answered the same way, so late work never runs on it.
+    ///
+    /// A panic in `work` or `commit` rolls the transaction back and observes that rollback before
+    /// the panic is resumed. A panic while driving `BEGIN` leaves the transaction state unproven,
+    /// so it retires the lease and resumes the panic as well. A failed or panicked commit or
+    /// rollback retires this lease: SQLite did not prove the terminal state, so the connection is
+    /// closed rather than reused.
+    ///
+    /// A failed `BEGIN` leaves no open transaction and does not retire the lease. Must not run on a
+    /// thread already inside [`LocalExecutor::run`].
+    ///
+    /// Refuses before any statement, with [`StoreError::Sqlx`] carrying
+    /// [`sqlx::Error::Protocol`], when the lease cannot prove its transaction state; see
+    /// [`Self::refuse_unprovable_begin`].
+    #[doc(hidden)]
+    pub fn fenced_until<T>(
+        &mut self,
+        deadline: Instant,
+        work: impl FnOnce(&mut Transaction<'_, Sqlite>) -> T,
+        commit: impl FnOnce(&T) -> bool,
+    ) -> Result<T, StoreError> {
+        self.fenced_until_observed(deadline, work, commit)
+            .map(|(value, _terminal)| value)
+    }
+
+    /// [`Self::fenced_until`] with the terminal statement it actually observed.
+    ///
+    /// The `commit` closure only decides; the answer a worker acts on is which statement the
+    /// database proved. A worker that owns post-commit work must key it on [`FenceTerminal::Committed`],
+    /// so a rollback it decided — or a rollback the deadline forced — is never read as a commit.
+    #[doc(hidden)]
+    pub fn fenced_until_observed<T>(
+        &mut self,
+        deadline: Instant,
+        work: impl FnOnce(&mut Transaction<'_, Sqlite>) -> T,
+        commit: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, FenceTerminal), StoreError> {
+        self.refuse_unprovable_begin()?;
+        // SQLx sends one command to build the transaction below, and its destructor sends another on
+        // a failure; an observed statement leaves the exclusive lease's command channel empty, so
+        // neither send can park this thread behind a full queue.
+        LocalExecutor::run(self.drain_command_channel())?;
+        // `BEGIN IMMEDIATE` takes the writer lock before `work` reads anything it protects, so a
+        // second connection or process cannot commit a conflicting write inside the fence.
+        #[cfg(test)]
+        let injected_begin_panic = self.panic_after_begin;
+        // If driving `BEGIN` unwinds, the probe retires the lease on the way out: the transaction
+        // state was never established, so closing is the only provable terminal state.
+        let mut begin_probe = BeginProbe {
+            retired: &mut self.terminal.retired,
+            proven: false,
+        };
+        // A previous fence that could not open left the deadline's policy installed and recorded
+        // the connection's own one here: that is the value to restore, never the temporary one the
+        // PRAGMA now answers.
+        let recorded = self.bounded_busy;
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("a live lease holds its connection");
+        let configured = match recorded {
+            Some(configured) => configured,
+            None => LocalExecutor::run(
+                sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout").fetch_one(&mut *connection),
+            )?,
+        };
+        let bounded = i64::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(i64::MAX)
+        .max(1);
+        // The only dynamic value is an integer this call derived from its own deadline, never a
+        // caller's text: a pragma value cannot be bound, so the statement is asserted safe.
+        LocalExecutor::run(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA busy_timeout = {bounded}"
+            )))
+            .execute(&mut *connection),
+        )?;
+        // From here the connection is on the deadline's policy: the lease's return is the last
+        // place it can be put back, so it is recorded before the fence opens.
+        self.bounded_busy = Some(configured);
+        // Test seam: the fence's `BEGIN` is the publication's own begin, so the handle's gate
+        // reaches it exactly as it reaches `TransactionGuard::begin`. The hold is read before the
+        // lease's connection is borrowed for the statement.
+        #[cfg(any(test, feature = "test-begin-gate"))]
+        let gate = BeginGate {
+            hold: self.inner.armed_begin_hold(),
+            inner: Arc::clone(&self.inner),
+        };
+        #[cfg(any(test, feature = "test-begin-gate"))]
+        let begin = {
+            let mut begin = std::pin::pin!(connection.begin_with("BEGIN IMMEDIATE"));
+            let first = LocalExecutor::run(first_begin_poll(
+                begin.as_mut(),
+                &gate.inner.begin_suspensions,
+            ));
+            if let Some(hold) = gate.hold {
+                hold.reach();
+                LocalExecutor::run(hold.held());
+            }
+            match first {
+                Some(answer) => answer,
+                None => LocalExecutor::run(begin),
+            }
+        };
+        #[cfg(not(any(test, feature = "test-begin-gate")))]
+        let begin = LocalExecutor::run(connection.begin_with("BEGIN IMMEDIATE"));
+        #[cfg(test)]
+        if injected_begin_panic {
+            panic!("the test injected a panic while driving BEGIN");
+        }
+        begin_probe.proven = true;
+        // A failed `BEGIN` leaves no open transaction and does not retire the lease. The connection
+        // it owns keeps the deadline's policy until the lease returns, so that fence's own cleanup
+        // fails fast too; `bounded_busy` is what puts the configured policy back before reuse.
+        let mut transaction = match begin {
+            Ok(transaction) => transaction,
+            Err(error) => return Err(fence_refusal(error)),
+        };
+        // The configured policy goes back before any work runs: only the `BEGIN` above was bounded
+        // by the deadline, and the connection's own policy governs everything after it.
+        let restored = LocalExecutor::run(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA busy_timeout = {configured}"
+            )))
+            .execute(&mut *transaction),
+        );
+        if let Err(error) = restored {
+            // The connection's own policy is no longer provable: close it rather than reuse it,
+            // with the transaction rolled back first so its state is decided here.
+            let _ = LocalExecutor::run(transaction.rollback());
+            begin_probe.quarantine();
+            return Err(StoreError::Sqlx(error));
+        }
+        self.bounded_busy = None;
+        if Instant::now() >= deadline {
+            // The busy handler answered at the edge of the deadline and the fence opened anyway.
+            // Nothing protected runs on a fence that arrived late; the rollback is observed first.
+            return match LocalExecutor::run(transaction.rollback()) {
+                Ok(()) => Err(StoreError::FenceTimeout),
+                Err(error) => {
+                    begin_probe.quarantine();
+                    Err(StoreError::Sqlx(error))
+                }
+            };
+        }
+        #[cfg(test)]
+        let observed = &self.observed_terminals;
+        let decision = catch_unwind(AssertUnwindSafe(|| {
+            let value = work(&mut transaction);
+            let commit = commit(&value);
+            (value, commit)
+        }));
+        let (value, commit) = match decision {
+            Ok(decision) => decision,
+            Err(panic) => {
+                // SQLx's `Transaction::drop` would queue this rollback without answering here, so
+                // the unwind observes it first and retires the connection when it cannot.
+                // Test-only: the count rises only when the rollback future answers; a destructor
+                // queuing the rollback (the drop-only mutant) leaves it at zero.
+                let rolled_back = catch_unwind(AssertUnwindSafe(|| {
+                    let answer = LocalExecutor::run(transaction.rollback());
+                    #[cfg(test)]
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    answer
+                }));
+                if !matches!(rolled_back, Ok(Ok(()))) {
+                    begin_probe.quarantine();
+                }
+                resume_unwind(panic);
+            }
+        };
+        let (terminal, observed_terminal) = if commit {
+            (
+                catch_unwind(AssertUnwindSafe(|| {
+                    let answer = LocalExecutor::run(transaction.commit());
+                    #[cfg(test)]
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    answer
+                })),
+                FenceTerminal::Committed,
+            )
+        } else {
+            (
+                catch_unwind(AssertUnwindSafe(|| {
+                    let answer = LocalExecutor::run(transaction.rollback());
+                    #[cfg(test)]
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    answer
+                })),
+                FenceTerminal::RolledBack,
+            )
+        };
+        match terminal {
+            Ok(Ok(())) => Ok((value, observed_terminal)),
+            Ok(Err(error)) => {
+                // A failed commit or rollback can leave an open transaction, and closing is the
+                // only terminal state that is provable without another statement on this handle.
+                begin_probe.quarantine();
+                Err(StoreError::Sqlx(error))
+            }
+            Err(panic) => {
+                begin_probe.quarantine();
+                resume_unwind(panic);
+            }
+        }
+    }
+
+    /// Opens one transaction on this lease and records that its terminal is still owed.
+    ///
+    /// The transaction is the lease's own: the caller runs its statements on the connection the
+    /// lease already derefs to, ends it with [`Self::commit_transaction`] or
+    /// [`Self::rollback_transaction`], and never hands the connection back from inside it. An exit
+    /// that ends neither — an early refusal, a failed statement, a cancelled or panicking future —
+    /// leaves the rollback to the lease's own return, which drives it before the connection can be
+    /// served again.
+    ///
+    /// Only the statement's answer proves whether it opened a transaction. Until that answer
+    /// arrives the lease records the begin as unproven: a caller cancelled or panicking in that
+    /// interval returns a connection the worker may still open a transaction on, so [`Drop`]
+    /// closes the handle instead of serving or waiting on it.
+    ///
+    /// An unproven begin outlives its cancelled caller: a later call on the same lease cannot know
+    /// what the first statement left behind, so it quarantines the lease and answers
+    /// [`sqlx::Error::Protocol`] without touching the connection. Only the connection closing ends
+    /// that state. A transaction this lease opened and never ended refuses the same way: a new
+    /// `BEGIN` would be answered inside it.
+    ///
+    /// A `BEGIN` the database answered with a refusal left no transaction open, so the lease stays
+    /// unretired and usable, exactly as [`Self::fenced_until`]'s failed begin does.
+    #[doc(hidden)]
+    pub async fn begin_transaction(&mut self, mode: &'static str) -> Result<(), sqlx::Error> {
+        self.refuse_unprovable_begin()?;
+        self.terminal.begin_unproven = true;
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("a live lease holds its connection");
+        let suspensions = &self.inner.begin_suspensions;
+        let begun = observe_first_suspension(
+            sqlx::query(sqlx::AssertSqlSafe(mode)).execute(connection),
+            suspensions,
+        )
+        .await;
+        // The answer is in hand, so the state is proven from here on: either the transaction is
+        // owed or the database refused it and nothing is open.
+        self.terminal.begin_unproven = false;
+        match begun {
+            Ok(_) => {
+                self.terminal.transaction_owed = true;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Commits the transaction [`Self::begin_transaction`] opened, observing the answer.
+    ///
+    /// A commit the database did not answer can leave the transaction open, so the lease retires
+    /// and the handle closes instead of serving a state nothing proved.
+    #[doc(hidden)]
+    pub async fn commit_transaction(&mut self) -> Result<(), sqlx::Error> {
+        self.terminal_transaction("COMMIT").await
+    }
+
+    /// Rolls [`Self::begin_transaction`]'s transaction back, observing the answer.
+    #[doc(hidden)]
+    pub async fn rollback_transaction(&mut self) -> Result<(), sqlx::Error> {
+        self.terminal_transaction("ROLLBACK").await
+    }
+
+    /// Drives the transaction's terminal statement to its answer.
+    async fn terminal_transaction(&mut self, statement: &'static str) -> Result<(), sqlx::Error> {
+        let answer = sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(self.as_connection())
+            .await
+            .map(|_| ());
+        match answer {
+            Ok(()) => {
+                self.terminal.transaction_owed = false;
+                Ok(())
+            }
+            Err(error) => {
+                // The transaction may still be open and this handle has no way to prove otherwise:
+                // closing is the only terminal state left to it.
+                self.terminal.retired = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn as_connection(&mut self) -> &mut SqliteConnection {
+        self.connection
+            .as_mut()
+            .expect("a live lease holds its connection")
+    }
+}
+
+/// One transaction on a lease, ended by an explicit observed terminal.
+///
+/// [`Self::begin`] drives the lease's cancellable `BEGIN` protocol: a refused begin leaves the
+/// lease usable, and a cancelled or panicking one is quarantined by the lease's own return.
+/// Statements run on the transaction the guard owns ([`Deref`]): a helper that takes
+/// `&mut Transaction<'_, Sqlite>` receives the guard by deref coercion (`&mut guard`), and a
+/// statement runs as `&mut **guard`.
+///
+/// Only [`Self::commit`] and [`Self::rollback`] observe the terminal: SQLx's
+/// `Transaction::commit`/`rollback` take the transaction by value, and a value cannot be moved out
+/// of the mutable borrow this guard exposes. That prevents consuming *this* transaction elsewhere;
+/// it does not make the underlying connection statement-only. Textual `COMMIT`/`ROLLBACK`, or a
+/// second [`sqlx::Connection::begin`] through the deref chain, stay reachable and are unsupported
+/// caller uses no guard can see; ending the transaction textually and then committing fails the
+/// terminal, which quarantines this connection conservatively.
+///
+/// A guard dropped without an observed terminal closes the connection through the lease instead of
+/// parking it, and the lease then runs no statement at all: neither the transaction nor a deferred
+/// busy policy is worth SQL on a connection that is closing. A terminal that was already dispatched
+/// may still run on the worker before the close, so quarantine guarantees that no later acquisition
+/// is served, never that the statement's outcome is undone.
+///
+/// The guard drives SQLx's own terminal after emptying the connection's command channel, so the
+/// terminal and any rollback SQLx queues when it fails cannot meet a full queue. Only a guard that
+/// ends without a terminal suppresses SQLx's destructor, and it does so on a connection that is
+/// closing.
+#[doc(hidden)]
+pub struct TransactionGuard<'a> {
+    transaction: Option<Transaction<'a, Sqlite>>,
+    /// The lease's transaction record, borrowed apart from the connection the transaction owns.
+    terminal: &'a mut LeaseTerminalState,
+    /// The handle's counters, so the terminal's suspension is observable to the regressions.
+    inner: &'a Arc<ConnectionInner>,
+    /// True once a terminal statement answered success; only then does the guard owe nothing.
+    ended: bool,
+}
+
+impl<'a> TransactionGuard<'a> {
+    /// Opens one transaction on `lease` and waits for the database's answer.
+    pub async fn begin(
+        lease: &'a mut ConnectionLease,
+        mode: &'static str,
+    ) -> Result<Self, sqlx::Error> {
+        // Every begin entry refuses the same unprovable states before issuing anything, so a
+        // cancelled `BEGIN` or an owed transaction from another entry cannot be erased here.
+        lease.refuse_unprovable_begin()?;
+        // An observed statement leaves the exclusive lease's command channel empty, so the one
+        // command SQLx sends to build the transaction below cannot park this thread behind a full
+        // queue; a cancellation here owns no transaction, so its drop queues nothing either.
+        lease.drain_command_channel().await?;
+        let ConnectionLease {
+            connection,
+            terminal,
+            inner,
+            ..
+        } = lease;
+        let connection = connection
+            .as_mut()
+            .expect("a live lease holds its connection");
+        // Recorded before the statement is polled, so a cancellation or panic before its answer
+        // closes the connection instead of guessing whether a transaction opened.
+        terminal.begin_unproven = true;
+        #[cfg(any(test, feature = "test-begin-gate"))]
+        let begun = {
+            let hold = inner.armed_begin_hold();
+            let mut begin = std::pin::pin!(connection.begin_with(sqlx::AssertSqlSafe(mode)));
+            let first = first_begin_poll(begin.as_mut(), &inner.begin_suspensions).await;
+            if let Some(hold) = hold {
+                hold.reach();
+                hold.held().await;
+            }
+            match first {
+                Some(answer) => answer,
+                None => begin.await,
+            }
+        };
+        #[cfg(not(any(test, feature = "test-begin-gate")))]
+        let begun = observe_first_suspension(
+            connection.begin_with(sqlx::AssertSqlSafe(mode)),
+            &inner.begin_suspensions,
+        )
+        .await;
+        terminal.begin_unproven = false;
+        let transaction = begun?;
+        terminal.transaction_owed = true;
+        Ok(Self {
+            transaction: Some(transaction),
+            terminal,
+            inner,
+            ended: false,
+        })
+    }
+
+    /// Commits and consumes the guard, observing SQLx's terminal answer.
+    ///
+    /// A refusal or a cancellation quarantines the lease: the connection closes instead of serving
+    /// a transaction nobody ended.
+    pub async fn commit(self) -> Result<(), sqlx::Error> {
+        self.finish(true).await
+    }
+
+    /// Rolls the transaction back and consumes the guard, observing the answer.
+    pub async fn rollback(self) -> Result<(), sqlx::Error> {
+        self.finish(false).await
+    }
+
+    /// Drives SQLx's own terminal and ends the guard.
+    ///
+    /// One cheap statement runs first: the worker answers it only after consuming every command
+    /// queued before it, and this lease is exclusive, so SQLx's bounded command channel is empty
+    /// when the terminal sends. Neither the terminal's own command nor the rollback SQLx queues
+    /// when the terminal fails can therefore park this thread behind a full queue. The quarantine
+    /// is marked before the terminal, so no exit from it can leave the connection looking reusable;
+    /// an observed success clears it again, and SQLx clears its own transaction depth on the way.
+    async fn finish(mut self, commit: bool) -> Result<(), sqlx::Error> {
+        let transaction = self
+            .transaction
+            .as_mut()
+            .expect("a live guard holds its transaction");
+        if let Err(error) = sqlx::query("SELECT 1").execute(&mut **transaction).await {
+            // Nothing could be proven about the terminal, so the connection closes instead.
+            self.terminal.quarantine_owed_transaction();
+            self.ended = true;
+            self.forget_transaction();
+            return Err(error);
+        }
+        // Marked before the terminal, so an error or a cancellation inside SQLx cannot leave this
+        // connection looking reusable.
+        self.terminal.quarantine_owed_transaction();
+        let transaction = self
+            .transaction
+            .take()
+            .expect("a live guard holds its transaction");
+        // The wrapper only records the statement's first suspension, so a regression can cancel it
+        // while it is in flight instead of racing a fast worker.
+        let answer = if commit {
+            observe_first_suspension(transaction.commit(), &self.inner.terminal_suspensions).await
+        } else {
+            observe_first_suspension(transaction.rollback(), &self.inner.terminal_suspensions).await
+        };
+        if answer.is_ok() {
+            // The observed terminal ended the transaction and cleared SQLx's depth, so the lease is
+            // serving again.
+            self.terminal.retired = false;
+            self.ended = true;
+        }
+        answer
+    }
+
+    /// Takes the transaction out of the guard and suppresses SQLx's destructor.
+    ///
+    /// This runs only where the lease is closing: an unended guard, a cancelled begin, or a drain
+    /// that could not be answered. The forgotten value owns a borrow and one flag, no allocation;
+    /// the worker holds no reference to it, and the rollback SQLx would queue from its destructor is
+    /// redundant because closing rolls the native transaction back and the worker's depth record
+    /// dies with the connection.
+    fn forget_transaction(&mut self) {
+        if let Some(transaction) = self.transaction.take() {
+            std::mem::forget(transaction);
+        }
+    }
+}
+
+impl<'a> Deref for TransactionGuard<'a> {
+    type Target = Transaction<'a, Sqlite>;
+
+    fn deref(&self) -> &Self::Target {
+        self.transaction
+            .as_ref()
+            .expect("a live guard holds its transaction")
+    }
+}
+
+impl<'a> DerefMut for TransactionGuard<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.transaction
+            .as_mut()
+            .expect("a live guard holds its transaction")
+    }
+}
+
+impl Drop for TransactionGuard<'_> {
+    fn drop(&mut self) {
+        // The quarantine is decided before anything else, so no later step can contradict it, and
+        // no statement or SQLx send runs from a thread that only returns the lease.
+        if !self.ended {
+            self.terminal.quarantine_owed_transaction();
+        }
+        self.forget_transaction();
+    }
+}
+
+/// Drives one `BEGIN` future, recording its first suspension on the handle's counter.
+///
+/// The send may itself be pending on SQLx's bounded command channel, so this marks the stage the
+/// statement reached, not a delivered command: a cancellation before the answer therefore leaves
+/// the lease's begin unproven instead of guessing.
+async fn observe_first_suspension<F: Future>(future: F, suspensions: &AtomicUsize) -> F::Output {
+    let mut recorded = false;
+    let mut statement = std::pin::pin!(future);
+    std::future::poll_fn(move |context: &mut Context<'_>| {
+        let poll = statement.as_mut().poll(context);
+        if !recorded && poll.is_pending() {
+            recorded = true;
+            suspensions.fetch_add(1, Ordering::SeqCst);
+        }
+        poll
+    })
+    .await
+}
+
+/// Polls one `BEGIN` future once, counting a first suspension exactly as
+/// [`observe_first_suspension`] does, and reports an answer the first poll already had.
+#[cfg(any(test, feature = "test-begin-gate"))]
+async fn first_begin_poll<F: Future>(
+    mut begin: Pin<&mut F>,
+    suspensions: &AtomicUsize,
+) -> Option<F::Output> {
+    std::future::poll_fn(move |context: &mut Context<'_>| {
+        Poll::Ready(match begin.as_mut().poll(context) {
+            Poll::Pending => {
+                suspensions.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+            Poll::Ready(answer) => Some(answer),
+        })
+    })
+    .await
+}
+
+/// The armed hold and the handle it belongs to, read before a statement borrows the connection.
+#[cfg(any(test, feature = "test-begin-gate"))]
+struct BeginGate {
+    hold: Option<BeginHold>,
+    inner: Arc<ConnectionInner>,
+}
+
+/// One held `BEGIN`, armed by [`ConnectionHandle::hold_next_begin`] and read under the state lock.
+#[cfg(any(test, feature = "test-begin-gate"))]
+#[derive(Debug, Default)]
+struct HeldBegin {
+    /// The begin future was polled; its answer is now withheld.
+    reached: bool,
+    /// The test released the hold.
+    released: bool,
+}
+
+/// Test seam: the handle's next `BEGIN`, paused after its first poll until released.
+///
+/// A regression that proves cancelling a caller mid-`BEGIN` quarantines the connection needs a
+/// pause it controls, not a timer it races; only a test build can arm this. The gate lives past the
+/// statement's first poll and before its answer, so a cancelled caller leaves the lease's begin
+/// unproven exactly as a real deadline would.
+#[cfg(any(test, feature = "test-begin-gate"))]
+#[doc(hidden)]
+pub struct BeginHold {
+    inner: Arc<ConnectionInner>,
+}
+
+#[cfg(any(test, feature = "test-begin-gate"))]
+impl BeginHold {
+    /// Waits until the held `BEGIN` was polled; its answer is withheld until [`Self::release`].
+    #[doc(hidden)]
+    pub async fn entered(&self) {
+        let mut registration = Registration {
+            inner: Arc::clone(&self.inner),
+            id: None,
+        };
+        std::future::poll_fn(|context: &mut Context<'_>| {
+            let mut state = registration.inner.lock();
+            let waiting = state.begin_hold.as_ref().is_some_and(|hold| !hold.reached);
+            if !waiting {
+                return Poll::Ready(());
+            }
+            ConnectionInner::register(&mut state, &mut registration.id, context.waker());
+            Poll::Pending
+        })
+        .await;
+    }
+
+    /// Releases the held `BEGIN`, so it can answer, and clears the arm so no later begin is held.
+    #[doc(hidden)]
+    pub fn release(&self) {
+        let wakers = {
+            let mut state = self.inner.lock();
+            state.begin_hold = None;
+            state.take_wakers()
+        };
+        wake(wakers);
+    }
+
+    /// Records the begin's first poll and wakes [`Self::entered`].
+    fn reach(&self) {
+        let wakers = {
+            let mut state = self.inner.lock();
+            if let Some(hold) = state.begin_hold.as_mut() {
+                hold.reached = true;
+            }
+            state.take_wakers()
+        };
+        wake(wakers);
+    }
+
+    /// Waits for [`Self::release`], then clears the arm so no later begin is held.
+    async fn held(&self) {
+        let mut registration = Registration {
+            inner: Arc::clone(&self.inner),
+            id: None,
+        };
+        std::future::poll_fn(|context: &mut Context<'_>| {
+            let mut state = registration.inner.lock();
+            let released = state.begin_hold.as_ref().is_none_or(|hold| hold.released);
+            if !released {
+                ConnectionInner::register(&mut state, &mut registration.id, context.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+        .await;
+    }
+}
+
+/// The typed answer for a `BEGIN` the database never opened.
+///
+/// SQLite reports the writer contention its busy handler gave up on as `SQLITE_BUSY` (5) or
+/// `SQLITE_LOCKED` (6). That is the fence's deadline talking, so the caller can answer contention
+/// instead of a storage failure.
+fn fence_refusal(error: sqlx::Error) -> StoreError {
+    match &error {
+        sqlx::Error::Database(database)
+            if matches!(database.code().as_deref(), Some("5" | "6")) =>
+        {
+            StoreError::FenceTimeout
+        }
+        _ => StoreError::Sqlx(error),
+    }
+}
+
+/// Holds the lease's retirement flag for the whole fence: it retires the lease when a panic
+/// interrupts `BEGIN` (the transaction state was never established), and it is the only handle on
+/// the flag while the transaction borrows the connection.
+struct BeginProbe<'a> {
+    retired: &'a mut bool,
+    proven: bool,
+}
+
+impl BeginProbe<'_> {
+    /// Closes the connection instead of reusing a state the database did not prove.
+    fn quarantine(&mut self) {
+        *self.retired = true;
+    }
+}
+
+impl Drop for BeginProbe<'_> {
+    fn drop(&mut self) {
+        if !self.proven {
+            *self.retired = true;
+        }
+    }
+}
+
+impl Deref for ConnectionLease {
+    type Target = SqliteConnection;
+
+    fn deref(&self) -> &Self::Target {
+        self.connection
+            .as_ref()
+            .expect("a live lease holds its connection")
+    }
+}
+
+impl DerefMut for ConnectionLease {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.connection
+            .as_mut()
+            .expect("a live lease holds its connection")
+    }
+}
+
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        let Some(mut connection) = self.connection.take() else {
+            return;
+        };
+        // A retired or unproven connection is closed, never served again: nothing it could still
+        // owe is worth a statement on this thread, because closing decides both the transaction and
+        // the policy. A worker still running a late `BEGIN` needs no answer from here either — it
+        // rolls that transaction back as it closes.
+        if self.terminal.retired || std::mem::take(&mut self.terminal.begin_unproven) {
+            self.terminal.quarantine_owed_transaction();
+        } else {
+            // A transaction its caller opened and never ended is this function's: an early refusal,
+            // a failed statement or a cancelled future leaves it owed, and only a driven rollback
+            // makes the connection provable again. When even that does not answer, the handle
+            // closes. The transaction holds the write lock, so this rollback waits for no writer.
+            if self.terminal.transaction_owed {
+                self.terminal.transaction_owed = false;
+                if LocalExecutor::run(sqlx::query("ROLLBACK").execute(&mut connection)).is_err() {
+                    self.terminal.retired = true;
+                }
+            }
+            // A fence the deadline stopped leaves the connection on the deadline's own policy: the
+            // configured one goes back before it can be served again.
+            if let Some(configured) = self.bounded_busy.take() {
+                let refused = std::mem::take(&mut self.restore_failure);
+                let restored: Result<(), ()> = if refused {
+                    Err(())
+                } else {
+                    self.inner.policy_restores.fetch_add(1, Ordering::SeqCst);
+                    LocalExecutor::run(
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "PRAGMA busy_timeout = {configured}"
+                        )))
+                        .execute(&mut connection),
+                    )
+                    .map(|_| ())
+                    .map_err(|_| ())
+                };
+                if restored.is_err() {
+                    // The connection's own policy is not provable either: it must not be served
+                    // again.
+                    self.terminal.retired = true;
+                }
+            }
+        }
+        let wakers = {
+            let mut state = self.inner.lock();
+            // A retired connection is never served again: the handle closes instead of parking a
+            // connection whose transaction state the database did not prove.
+            if self.terminal.retired {
+                state.closed = true;
+            }
+            state.parked = Some(connection);
+            // A close whose future was cancelled still ends the worker once this lease returns.
+            ConnectionInner::request_close(&mut state);
+            state.take_wakers()
+        };
+        wake(wakers);
+    }
+}
+
+impl ConnectionHandle {
+    /// Five-second handle-acquisition deadline, matching SQLite's busy timeout.
+    pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Takes the connection under the handle's current deadline.
+    pub async fn acquire(&self) -> Result<ConnectionLease, StoreError> {
+        self.acquire_with_timeout(self.acquire_timeout()).await
+    }
+
+    /// Takes the connection under `timeout` for this call only.
+    ///
+    /// The returned future never parks the polling thread: while another lease holds the
+    /// connection it stays `Pending` and is woken when that lease returns, so a single-threaded
+    /// executor keeps the holder progressing. A zero deadline is invalid; the handle's own
+    /// deadline is not changed.
+    pub async fn acquire_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<ConnectionLease, StoreError> {
+        if timeout.is_zero() {
+            return Err(StoreError::InvalidAcquireTimeout);
+        }
+        Acquire {
+            inner: Arc::clone(&self.inner),
+            deadline: Instant::now() + timeout,
+            ticket: None,
+            registration: None,
+        }
+        .await
+    }
+
+    /// Changes the deadline later acquisitions start with; waiters keep the one they began with.
+    pub fn set_acquire_timeout(&self, timeout: Duration) -> Result<(), StoreError> {
+        let mut state = self.inner.lock();
+        if state.closed {
+            return Err(StoreError::ConnectionClosed);
+        }
+        if timeout.is_zero() {
+            return Err(StoreError::InvalidAcquireTimeout);
+        }
+        state.acquire_timeout = timeout;
+        Ok(())
+    }
+
+    /// The deadline new acquisitions start with.
+    pub fn acquire_timeout(&self) -> Duration {
+        self.inner.lock().acquire_timeout
+    }
+
+    /// Whether close was requested on this handle or any of its clones.
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().closed
+    }
+
+    /// Closes the connection and resolves after the worker acknowledged the exit.
+    ///
+    /// Idempotent and clone-safe: the first caller marks the handle closed, waits for every
+    /// outstanding lease to return and has the worker close the connection; later callers wait for
+    /// that same acknowledgement. A waiter woken by the close answers
+    /// [`StoreError::ConnectionClosed`].
+    pub async fn close(&self) -> Result<(), StoreError> {
+        self.inner.close().await
+    }
+
+    /// Runs one synchronous job on this handle's only connection.
+    ///
+    /// The deadline-bound lease is taken inside the job, so a job that was never accepted owns no
+    /// connection, and a failed acquisition is reported instead of the job running on a second
+    /// connection. The job runs on this thread; the lease returns only after it returns or
+    /// unwinds, so `close` waits for the whole job and a caller drop can only raise the mark.
+    ///
+    /// `cancelled` is the enclosing submission's mark: this seam is synchronous, so nothing here
+    /// raises it. Must not run on a thread already inside [`LocalExecutor::run`], nor from a job
+    /// that already holds this handle's lease.
+    #[doc(hidden)]
+    pub fn run_blocking<R: Send + 'static>(
+        &self,
+        cancelled: Cancelled,
+        job: impl FnOnce(Cancelled) -> R + Send + 'static,
+    ) -> Result<R, StoreError> {
+        let lease = LocalExecutor::run(self.acquire())?;
+        let value = job(cancelled);
+        drop(lease);
+        Ok(value)
+    }
+
+    /// Adopts an already initialized connection onto a worker of its own.
+    pub(crate) fn adopt(
+        connection: SqliteConnection,
+        acquire_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        if acquire_timeout.is_zero() {
+            return Err(StoreError::InvalidAcquireTimeout);
+        }
+        let (commands, receiver) = mpsc::channel();
+        let inner = Arc::new(ConnectionInner {
+            begin_suspensions: AtomicUsize::new(0),
+            policy_restores: AtomicUsize::new(0),
+            terminal_suspensions: AtomicUsize::new(0),
+            state: Mutex::new(State {
+                commands,
+                acquire_timeout,
+                next_ticket: 0,
+                queue: VecDeque::new(),
+                parked: Some(connection),
+                registrations: HashMap::new(),
+                next_registration: 0,
+                #[cfg(any(test, feature = "test-begin-gate"))]
+                begin_hold: None,
+                closed: false,
+                close_sent: false,
+                exited: false,
+            }),
+        });
+        let weak = Arc::downgrade(&inner);
+        std::thread::Builder::new()
+            .name("mindcore-sqlite-connection".to_string())
+            .spawn(move || run_worker(receiver, weak))
+            .map_err(|error| {
+                // The connection was never served; it closes on this thread with its own worker.
+                StoreError::Sqlx(sqlx::Error::Configuration(
+                    format!("the store connection worker could not be started: {error}").into(),
+                ))
+            })?;
+        Ok(Self { inner })
+    }
+
+    /// The number of waiters queued for the connection, for the deterministic in-crate tests.
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.inner.lock().queue.len()
+    }
+
+    /// How many `BEGIN` statement futures on this handle reached their first suspension.
+    ///
+    /// Test seam. It counts a suspension, not a delivery: SQLx's bounded command channel can make
+    /// the send itself pending, so the worker may not hold the statement yet. A regression whose
+    /// earlier statements drained that channel sees its first suspension as the handoff.
+    #[doc(hidden)]
+    pub fn begin_suspensions(&self) -> usize {
+        self.inner.begin_suspensions.load(Ordering::SeqCst)
+    }
+
+    /// Test seam: pauses this handle's next `BEGIN` after its first poll until the returned hold
+    /// is released. Only [`TransactionGuard::begin`] reads it; every other begin entry is untouched.
+    #[cfg(any(test, feature = "test-begin-gate"))]
+    #[doc(hidden)]
+    pub fn hold_next_begin(&self) -> BeginHold {
+        self.inner.lock().begin_hold = Some(HeldBegin::default());
+        BeginHold {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// How many drop-time busy-policy restores this handle's leases drove.
+    ///
+    /// Test seam. A lease that returns retired, or with an unproven `BEGIN`, closes without running
+    /// any statement, so this stays at zero for that path.
+    #[doc(hidden)]
+    pub fn policy_restores(&self) -> usize {
+        self.inner.policy_restores.load(Ordering::SeqCst)
+    }
+
+    /// How many terminal statement futures on this handle reached their first suspension.
+    ///
+    /// Test seam. A terminal that has suspended is in flight: its command was sent and its answer
+    /// is still owed, which is the cancellation window the regressions drive.
+    #[doc(hidden)]
+    pub fn terminal_suspensions(&self) -> usize {
+        self.inner.terminal_suspensions.load(Ordering::SeqCst)
+    }
+}
+
+/// The shared control block: one connection, one queue, one worker.
+struct ConnectionInner {
+    state: Mutex<State>,
+    /// How many `BEGIN` statement futures on this handle reached their first suspension. A
+    /// suspension is not by itself a handoff: a send on SQLx's bounded command channel can be
+    /// pending too, so this counts the stage the lease reached, never a delivery the worker
+    /// acknowledged. Read by the regressions through [`ConnectionHandle::begin_suspensions`].
+    begin_suspensions: AtomicUsize,
+    /// How many drop-time busy-policy restores were driven. Test seam: a lease that returns retired
+    /// runs no statement before closing, so such a restore would show up here.
+    policy_restores: AtomicUsize,
+    /// How many terminal statement futures reached their first suspension. Test seam, so a
+    /// cancellation case can prove it cancelled the terminal while it was in flight.
+    terminal_suspensions: AtomicUsize,
+}
+
+/// What one worker command asks for.
+enum Command {
+    /// Wake the queued waiters so an elapsed deadline is observed without a lease return.
+    Wake,
+    /// Close the connection and end the worker.
+    Close,
+}
+
+/// One queued acquisition, in arrival order.
+struct Queued {
+    ticket: u64,
+    deadline: Instant,
+}
+
+struct State {
+    commands: mpsc::Sender<Command>,
+    acquire_timeout: Duration,
+    next_ticket: u64,
+    /// Waiters in arrival order; only the front one may take the connection.
+    queue: VecDeque<Queued>,
+    /// The connection is free and parked here; taken while a lease holds it or the close ends.
+    parked: Option<SqliteConnection>,
+    /// Wakers of the futures pending on this state, one per future, drained when it changes.
+    registrations: HashMap<u64, Waker>,
+    /// The next key handed to a pending future, so its re-polls replace one registration.
+    next_registration: u64,
+    /// Test seam: the next `BEGIN` this handle was asked to hold after its first poll.
+    #[cfg(any(test, feature = "test-begin-gate"))]
+    begin_hold: Option<HeldBegin>,
+    closed: bool,
+    close_sent: bool,
+    exited: bool,
+}
+
+impl State {
+    /// Takes the pending futures' wakers, so they are woken outside the lock.
+    fn take_wakers(&mut self) -> impl Iterator<Item = Waker> {
+        std::mem::take(&mut self.registrations).into_values()
+    }
+}
+
+impl ConnectionInner {
+    /// Test seam: the hold armed for this handle's next `BEGIN`, if any.
+    #[cfg(any(test, feature = "test-begin-gate"))]
+    fn armed_begin_hold(self: &Arc<Self>) -> Option<BeginHold> {
+        self.lock().begin_hold.as_ref()?;
+        Some(BeginHold {
+            inner: Arc::clone(self),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // The mutex protects queue state only, never SQLite data: a panic elsewhere must not
+        // strand the connection, so a poisoned lock is recovered instead of propagated.
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Marks the handle closed and waits, without parking the polling thread, for the worker's
+    /// exit acknowledgement.
+    ///
+    /// The request is recorded in the state before the first `Pending`, so it outlives this
+    /// future: the lease return or the first poll sends the one close command, and cancelling the
+    /// waiter strands neither the worker nor the connection. Any close caller may send it, and
+    /// later callers wait for that same acknowledgement.
+    async fn close(self: &Arc<Self>) -> Result<(), StoreError> {
+        {
+            let mut state = self.lock();
+            state.closed = true;
+            Self::request_close(&mut state);
+        }
+        self.wake_all();
+        let mut registration = Registration {
+            inner: Arc::clone(self),
+            id: None,
+        };
+        std::future::poll_fn(move |context: &mut Context<'_>| {
+            let mut state = registration.inner.lock();
+            if state.exited {
+                return Poll::Ready(Ok(()));
+            }
+            Self::request_close(&mut state);
+            if state.exited {
+                // The worker is gone, so there is nothing left to acknowledge.
+                let wakers = state.take_wakers();
+                drop(state);
+                wake(wakers);
+                return Poll::Ready(Ok(()));
+            }
+            Self::register(&mut state, &mut registration.id, context.waker());
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Sends the one close command once the connection is parked and close was requested, so the
+    /// request survives the future that made it: a later lease return still ends the worker.
+    fn request_close(state: &mut State) {
+        if !state.closed || state.close_sent || state.parked.is_none() {
+            return;
+        }
+        state.close_sent = true;
+        if state.commands.send(Command::Close).is_err() {
+            // The worker is gone, so there is nothing left to acknowledge.
+            state.exited = true;
+        }
+    }
+
+    /// Keeps at most one waker per pending future: a re-poll replaces the one that future
+    /// registered before, so an executor that re-polls an idle future never grows this list.
+    fn register(state: &mut State, registration: &mut Option<u64>, waker: &Waker) {
+        let id = match *registration {
+            Some(id) => id,
+            None => {
+                let id = state.next_registration;
+                state.next_registration += 1;
+                *registration = Some(id);
+                id
+            }
+        };
+        state.registrations.insert(id, waker.clone());
+    }
+
+    /// Removes the future's registration, so a completed or cancelled waiter is never woken.
+    fn deregister(state: &mut State, registration: &mut Option<u64>) {
+        if let Some(id) = registration.take() {
+            state.registrations.remove(&id);
+        }
+    }
+
+    fn wake_all(&self) {
+        let wakers = {
+            let mut state = self.lock();
+            state.take_wakers()
+        };
+        wake(wakers);
+    }
+
+    fn mark_exited(&self) {
+        let wakers = {
+            let mut state = self.lock();
+            state.exited = true;
+            state.take_wakers()
+        };
+        wake(wakers);
+    }
+
+    /// Drops the waiters whose deadline elapsed and wakes the rest, so an acquisition parked on
+    /// an executor that only re-polls on a wake still answers `AcquireTimeout`.
+    fn expire_waiters(&self) {
+        let now = Instant::now();
+        let wakers = {
+            let mut state = self.lock();
+            state.queue.retain(|queued| queued.deadline > now);
+            state.take_wakers()
+        };
+        wake(wakers);
+    }
+
+    /// Removes one waiter that gave up, so the queue never stalls behind it.
+    fn leave(state: &mut State, ticket: u64) {
+        if let Some(position) = state
+            .queue
+            .iter()
+            .position(|queued| queued.ticket == ticket)
+        {
+            state.queue.remove(position);
+        }
+    }
+}
+
+/// One queued acquisition: it enqueues on the first poll and re-checks the state on every wake.
+struct Acquire {
+    inner: Arc<ConnectionInner>,
+    deadline: Instant,
+    ticket: Option<u64>,
+    registration: Option<u64>,
+}
+
+impl Future for Acquire {
+    type Output = Result<ConnectionLease, StoreError>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut state = this.inner.lock();
+        if this.ticket.is_none() {
+            if state.closed {
+                return Poll::Ready(Err(StoreError::ConnectionClosed));
+            }
+            let ticket = state.next_ticket;
+            state.next_ticket += 1;
+            state.queue.push_back(Queued {
+                ticket,
+                deadline: this.deadline,
+            });
+            this.ticket = Some(ticket);
+            // The worker sleeps until the earliest queued deadline; tell it the queue moved.
+            let _ = state.commands.send(Command::Wake);
+        }
+        let ticket = this.ticket.expect("a queued acquisition holds a ticket");
+        let refusal = if state.closed {
+            Some(StoreError::ConnectionClosed)
+        } else if Instant::now() >= this.deadline {
+            // The deadline is checked before granting: a lease checked in after the deadline
+            // must not be handed to a waiter that had already given up.
+            Some(StoreError::AcquireTimeout)
+        } else if state
+            .queue
+            .front()
+            .is_some_and(|queued| queued.ticket == ticket)
+        {
+            match state.parked.take() {
+                Some(connection) => {
+                    state.queue.pop_front();
+                    this.ticket = None;
+                    ConnectionInner::deregister(&mut state, &mut this.registration);
+                    return Poll::Ready(Ok(ConnectionLease {
+                        connection: Some(connection),
+                        inner: Arc::clone(&this.inner),
+                        terminal: LeaseTerminalState {
+                            retired: false,
+                            transaction_owed: false,
+                            begin_unproven: false,
+                        },
+                        bounded_busy: None,
+                        #[cfg(test)]
+                        observed_terminals: AtomicUsize::new(0),
+                        #[cfg(test)]
+                        panic_after_begin: false,
+                        restore_failure: false,
+                    }));
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            ConnectionInner::leave(&mut state, ticket);
+            this.ticket = None;
+            ConnectionInner::deregister(&mut state, &mut this.registration);
+            let wakers = state.take_wakers();
+            drop(state);
+            wake(wakers);
+            return Poll::Ready(Err(refusal));
+        }
+        ConnectionInner::register(&mut state, &mut this.registration, context.waker());
+        Poll::Pending
+    }
+}
+
+impl Drop for Acquire {
+    /// A dropped acquisition leaves the queue and its registration, so a cancelled caller neither
+    /// stalls the next waiter nor leaves a waker behind.
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let wakers = {
+            let mut state = self.inner.lock();
+            ConnectionInner::leave(&mut state, ticket);
+            ConnectionInner::deregister(&mut state, &mut self.registration);
+            state.take_wakers()
+        };
+        wake(wakers);
+    }
+}
+
+/// One pending future's registration, removed when the future is dropped, so a cancelled waiter
+/// leaves neither a stale waker nor an entry behind.
+struct Registration {
+    inner: Arc<ConnectionInner>,
+    id: Option<u64>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if self.id.is_none() {
+            return;
+        }
+        let mut state = self.inner.lock();
+        ConnectionInner::deregister(&mut state, &mut self.id);
+    }
+}
+
+/// Wakes each future outside the state lock: a waker may run executor or harness code.
+fn wake(wakers: impl IntoIterator<Item = Waker>) {
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
+/// Runs the handle's worker: closes the connection on request and wakes deadline waiters.
+///
+/// The worker sleeps no longer than the earliest queued deadline, so a caller parked on an
+/// executor that only re-polls on a wake still observes its timeout when the lease never returns.
+/// It exits when the last handle — a lease keeps one alive — is dropped, so a handle dropped
+/// without close still releases its connection on this thread.
+fn run_worker(commands: mpsc::Receiver<Command>, inner: std::sync::Weak<ConnectionInner>) {
+    let _exit = ExitGuard(inner.clone());
+    loop {
+        let limit = match inner.upgrade() {
+            Some(inner) => {
+                let state = inner.lock();
+                state
+                    .queue
+                    .iter()
+                    .map(|queued| queued.deadline)
+                    .min()
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            }
+            // Every handle and lease is gone; the connection went with the state.
+            None => break,
+        };
+        let command = match limit {
+            Some(limit) => match commands.recv_timeout(limit) {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(inner) = inner.upgrade() {
+                        inner.expire_waiters();
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match commands.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            },
+        };
+        match command {
+            Command::Wake => {}
+            Command::Close => {
+                let parked = inner.upgrade().and_then(|inner| inner.lock().parked.take());
+                if let Some(connection) = parked {
+                    let _ = futures_executor::block_on(connection.close());
+                }
+                if let Some(inner) = inner.upgrade() {
+                    inner.mark_exited();
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Marks the handle exited even when the worker unwinds, so close never waits forever.
+struct ExitGuard(std::sync::Weak<ConnectionInner>);
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.mark_exited();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mindcore_spi::{off_caller_owned, HostServices};
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::future::Future;
+    use std::sync::mpsc::channel;
+
+    /// A handle over a private in-memory database, with no store around it.
+    fn bare_handle(acquire_timeout: Duration) -> ConnectionHandle {
+        let options = SqliteConnectOptions::new().in_memory(true);
+        let connection = futures_executor::block_on(SqliteConnection::connect_with(&options))
+            .expect("open an in-memory connection");
+        ConnectionHandle::adopt(connection, acquire_timeout).expect("adopt the connection")
+    }
+
+    /// Polls `ready` until it holds, so a queue observation never races the thread that fills it.
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready() {
+            assert!(
+                Instant::now() < deadline,
+                "the expected state never arrived"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn acquisitions_are_served_in_arrival_order() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let held = futures_executor::block_on(handle.acquire()).expect("the first lease");
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        let mut go = Vec::new();
+        for index in 0..3 {
+            let (go_tx, go_rx) = channel::<()>();
+            let handle = handle.clone();
+            let order = Arc::clone(&order);
+            threads.push(std::thread::spawn(move || {
+                go_rx.recv().expect("the start token");
+                let lease = futures_executor::block_on(handle.acquire()).expect("a queued lease");
+                order.lock().expect("order lock").push(index);
+                drop(lease);
+            }));
+            go.push(go_tx);
+        }
+
+        // Each waiter reaches the queue before the next one starts, so arrival order is fixed.
+        for (index, go_tx) in go.iter().enumerate() {
+            wait_until(|| handle.waiting() == index);
+            go_tx.send(()).expect("wake the next waiter");
+        }
+        wait_until(|| handle.waiting() == 3);
+        drop(held);
+
+        for thread in threads {
+            thread.join().expect("the waiter");
+        }
+        assert_eq!(
+            *order.lock().expect("order lock"),
+            vec![0, 1, 2],
+            "waiters are served in arrival order"
+        );
+    }
+
+    #[test]
+    fn a_waiter_that_times_out_is_skipped_by_the_next_one() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let held = futures_executor::block_on(handle.acquire()).expect("the first lease");
+
+        let short = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                futures_executor::block_on(handle.acquire_with_timeout(Duration::from_millis(25)))
+                    .map(|_| ())
+            })
+        };
+        wait_until(|| handle.waiting() == 1);
+
+        let (go_tx, go_rx) = channel();
+        let long = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                go_rx.recv().expect("the start token");
+                futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(2)))
+                    .map(|_| ())
+            })
+        };
+        go_tx.send(()).expect("start the second waiter");
+        wait_until(|| handle.waiting() == 2);
+
+        let expired = short.join().expect("the short waiter");
+        assert!(
+            matches!(expired, Err(StoreError::AcquireTimeout)),
+            "the short deadline reports an acquisition timeout"
+        );
+        wait_until(|| handle.waiting() == 1);
+        drop(held);
+        assert!(
+            long.join().expect("the long waiter").is_ok(),
+            "the waiter behind the expired one is served"
+        );
+    }
+
+    #[test]
+    fn a_close_wakes_waiters_with_the_closed_error() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let held = futures_executor::block_on(handle.acquire()).expect("the first lease");
+        let (go_tx, go_rx) = channel();
+        let waiter = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                go_rx.recv().expect("the start token");
+                futures_executor::block_on(handle.acquire_with_timeout(Duration::from_secs(2)))
+                    .map(|_| ())
+            })
+        };
+        go_tx.send(()).expect("start the waiter");
+        wait_until(|| handle.waiting() == 1);
+
+        let closer = {
+            let handle = handle.clone();
+            std::thread::spawn(move || futures_executor::block_on(handle.close()))
+        };
+        wait_until(|| handle.is_closed());
+        assert!(
+            matches!(
+                waiter.join().expect("the waiter"),
+                Err(StoreError::ConnectionClosed)
+            ),
+            "a waiter woken by close answers the closed error"
+        );
+        drop(held);
+        closer.join().expect("the closer").expect("close succeeds");
+        assert!(handle.is_closed());
+        assert!(
+            matches!(
+                futures_executor::block_on(handle.acquire()),
+                Err(StoreError::ConnectionClosed)
+            ),
+            "a closed handle refuses new acquisitions"
+        );
+    }
+
+    /// Cancelling the only pending close must not strand the worker or the connection: the lease
+    /// return alone sends the close command, and the worker releases the connection.
+    #[test]
+    fn a_cancelled_close_ends_the_worker_when_the_lease_returns() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let held = futures_executor::block_on(handle.acquire()).expect("the outstanding lease");
+
+        let mut close = Box::pin(handle.close());
+        assert!(
+            close
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "close waits for the lease"
+        );
+        // Cancelled like an outer deadline would: no future is left to poll it again.
+        drop(close);
+        assert!(
+            !handle.inner.lock().exited,
+            "the worker is still waiting for the lease"
+        );
+
+        drop(held);
+        wait_until(|| {
+            let state = handle.inner.lock();
+            state.exited && state.parked.is_none()
+        });
+    }
+
+    #[test]
+    fn a_lease_is_send_and_carries_a_send_transaction() {
+        fn assert_send<T: Send>(_: &T) {}
+        fn assert_send_future<F: Future + Send>(future: F) -> F {
+            future
+        }
+
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+        assert_send(&lease);
+        drop(lease);
+
+        // The borrowed transaction future must stay `Send`, which is what the existing
+        // `&mut Transaction<'_, Sqlite>` signatures depend on.
+        let handle = handle.clone();
+        let future = assert_send_future(async move {
+            let mut lease = handle.acquire().await.expect("a lease");
+            let transaction = lease.transaction().await.expect("a transaction");
+            transaction.rollback().await
+        });
+        futures_executor::block_on(future).expect("the transaction rolls back");
+    }
+
+    #[test]
+    fn a_zero_deadline_is_refused_without_closing_the_handle() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        assert!(matches!(
+            futures_executor::block_on(handle.acquire_with_timeout(Duration::ZERO)),
+            Err(StoreError::InvalidAcquireTimeout)
+        ));
+        assert!(matches!(
+            handle.set_acquire_timeout(Duration::ZERO),
+            Err(StoreError::InvalidAcquireTimeout)
+        ));
+
+        // A refused deadline leaves the handle open and serving.
+        drop(
+            futures_executor::block_on(handle.acquire()).expect("the handle still serves a lease"),
+        );
+
+        // The deadline the handle carries is the one a plain acquisition waits with.
+        handle
+            .set_acquire_timeout(Duration::from_millis(25))
+            .expect("a nonzero deadline");
+        let held = futures_executor::block_on(handle.acquire()).expect("the held lease");
+        let started = Instant::now();
+        assert!(matches!(
+            futures_executor::block_on(handle.acquire()),
+            Err(StoreError::AcquireTimeout)
+        ));
+        assert!(
+            started.elapsed() >= Duration::from_millis(25),
+            "the handle's own deadline bounds the wait"
+        );
+        drop(held);
+        futures_executor::block_on(handle.close()).expect("close the handle");
+    }
+
+    #[test]
+    fn a_lease_reads_and_writes_through_deref() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        futures_executor::block_on(async {
+            let mut lease = handle.acquire().await.expect("the lease");
+            sqlx::query("CREATE TABLE t (v INTEGER NOT NULL)")
+                .execute(&mut *lease)
+                .await
+                .expect("create the table");
+            sqlx::query("INSERT INTO t (v) VALUES (7)")
+                .execute(&mut *lease)
+                .await
+                .expect("write a row");
+            let value: i64 = sqlx::query_scalar("SELECT v FROM t")
+                .fetch_one(&mut *lease)
+                .await
+                .expect("read the row");
+            assert_eq!(value, 7);
+        });
+        futures_executor::block_on(handle.close()).expect("close the handle");
+    }
+
+    /// The panic path answers its rollback before the unwind resumes. A destructor that only
+    /// queues the rollback leaves `observed_terminals` at zero, which this regression fails on.
+    #[test]
+    fn a_panicking_fenced_work_observes_its_rollback() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+        futures_executor::block_on(
+            sqlx::query("CREATE TABLE work_probe (v INTEGER NOT NULL)").execute(&mut *lease),
+        )
+        .expect("create the table");
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _ = lease.fenced_until(
+                Instant::now() + Duration::from_secs(5),
+                |transaction| {
+                    futures_executor::block_on(
+                        sqlx::query("INSERT INTO work_probe (v) VALUES (7)")
+                            .execute(&mut **transaction),
+                    )
+                    .expect("stage the row");
+                    panic!("the work is refused");
+                },
+                |_| true,
+            );
+        }));
+        assert!(outcome.is_err(), "the work panic resumes to the caller");
+        assert_eq!(
+            lease.observed_terminals.load(Ordering::SeqCst),
+            1,
+            "the rollback future answered before the unwind resumed"
+        );
+        assert!(!lease.is_retired(), "an observed rollback does not retire");
+        let count: i64 = futures_executor::block_on(
+            sqlx::query_scalar("SELECT COUNT(*) FROM work_probe").fetch_one(&mut *lease),
+        )
+        .expect("the same lease still answers");
+        assert_eq!(count, 0, "the observed rollback discarded the staged row");
+        drop(lease);
+        assert!(
+            !handle.is_closed(),
+            "an observed rollback leaves the handle serving"
+        );
+    }
+
+    /// A panic in the decision closure takes the same observed rollback before the unwind resumes.
+    #[test]
+    fn a_panicking_fenced_decision_observes_its_rollback() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+        futures_executor::block_on(
+            sqlx::query("CREATE TABLE decision_probe (v INTEGER NOT NULL)").execute(&mut *lease),
+        )
+        .expect("create the table");
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _ = lease.fenced_until(
+                Instant::now() + Duration::from_secs(5),
+                |transaction| {
+                    futures_executor::block_on(
+                        sqlx::query("INSERT INTO decision_probe (v) VALUES (7)")
+                            .execute(&mut **transaction),
+                    )
+                    .expect("stage the row");
+                },
+                |_| panic!("the decision is refused"),
+            );
+        }));
+        assert!(outcome.is_err(), "the decision panic resumes to the caller");
+        assert_eq!(
+            lease.observed_terminals.load(Ordering::SeqCst),
+            1,
+            "the rollback future answered before the unwind resumed"
+        );
+        assert!(!lease.is_retired(), "an observed rollback does not retire");
+        let count: i64 = futures_executor::block_on(
+            sqlx::query_scalar("SELECT COUNT(*) FROM decision_probe").fetch_one(&mut *lease),
+        )
+        .expect("the same lease still answers");
+        assert_eq!(count, 0, "the observed rollback discarded the staged row");
+        drop(lease);
+        assert!(
+            !handle.is_closed(),
+            "an observed rollback leaves the handle serving"
+        );
+    }
+
+    /// A panic while driving `BEGIN` leaves the transaction state unproven, so the lease is
+    /// retired before the panic resumes; the owner can see the quarantine while still holding it.
+    #[test]
+    fn a_panicking_begin_retires_the_lease_before_the_unwind() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+        lease.inject_begin_panic();
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _ = lease.fenced_until(Instant::now() + Duration::from_secs(5), |_| (), |_| true);
+        }));
+        assert!(outcome.is_err(), "the begin panic resumes to the caller");
+        assert!(
+            lease.is_retired(),
+            "an unproven BEGIN is quarantined before the unwind resumes"
+        );
+        drop(lease);
+        assert!(handle.is_closed(), "the retired lease closes the handle");
+        futures_executor::block_on(handle.close()).expect("close resolves after the retire");
+    }
+
+    /// An inline composition — a synchronous fence called from a future the driver is already
+    /// polling — drives its own work itself instead of starting a second driver, and the fence
+    /// still opens, works and commits.
+    #[test]
+    fn a_fenced_work_inside_the_driver_does_not_nest_the_driver() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        LocalExecutor::run(async {
+            let mut lease = handle.acquire().await.expect("the lease");
+            futures_executor::block_on(
+                sqlx::query("CREATE TABLE nested_probe (v INTEGER NOT NULL)").execute(&mut *lease),
+            )
+            .expect("create the table");
+            let outcome = lease.fenced_until(
+                Instant::now() + Duration::from_secs(5),
+                |transaction| {
+                    futures_executor::block_on(
+                        sqlx::query("INSERT INTO nested_probe (v) VALUES (7)")
+                            .execute(&mut **transaction),
+                    )
+                    .expect("stage the row");
+                },
+                |_| true,
+            );
+            assert!(
+                outcome.is_ok(),
+                "the inline fence opens, works and commits: {outcome:?}"
+            );
+        });
+
+        assert_eq!(
+            crate::executor::max_driver_depth(),
+            1,
+            "the fence drove its own work under the one driver, never a second"
+        );
+        assert!(
+            !handle.is_closed(),
+            "the composed fence leaves the handle serving"
+        );
+        let count: i64 = futures_executor::block_on(async {
+            let mut lease = handle.acquire().await.expect("the lease");
+            sqlx::query_scalar("SELECT COUNT(*) FROM nested_probe")
+                .fetch_one(&mut *lease)
+                .await
+                .expect("count the committed row")
+        });
+        assert_eq!(count, 1, "the inline fence committed its work");
+        futures_executor::block_on(handle.close()).expect("close the handle");
+    }
+
+    /// The Q01 inline single-threaded host runs an accepted job on the calling thread inside the
+    /// submission future; a synchronous fence in that job drives itself instead of a second driver,
+    /// and its terminal still commits.
+    #[test]
+    fn an_inline_host_job_composes_a_fence_without_nesting_the_driver() {
+        let handle = bare_handle(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT);
+        {
+            let mut lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+            futures_executor::block_on(
+                sqlx::query("CREATE TABLE inline_probe (v INTEGER NOT NULL)").execute(&mut *lease),
+            )
+            .expect("create the table");
+        }
+
+        let probe = handle.clone();
+        futures_executor::block_on(off_caller_owned(
+            &HostServices::single_threaded(),
+            move |cancelled| {
+                assert!(
+                    !cancelled.is_cancelled(),
+                    "an accepted job starts uncancelled"
+                );
+                LocalExecutor::run(async {
+                    let mut lease = probe.acquire().await.expect("the lease");
+                    let outcome = lease.fenced_until(
+                        Instant::now() + Duration::from_secs(5),
+                        |transaction| {
+                            // The inline host drives the job inside its own block_on, so the work
+                            // uses this crate's driver (which nests in place) rather than a second
+                            // futures executor entry, which refuses to nest.
+                            LocalExecutor::run(
+                                sqlx::query("INSERT INTO inline_probe (v) VALUES (7)")
+                                    .execute(&mut **transaction),
+                            )
+                            .expect("stage the row");
+                        },
+                        |_| true,
+                    );
+                    assert!(
+                        outcome.is_ok(),
+                        "the inline fence opens, works and commits: {outcome:?}"
+                    );
+                });
+            },
+        ))
+        .expect("the inline host finishes the job");
+
+        assert_eq!(
+            crate::executor::max_driver_depth(),
+            1,
+            "the inline composition drove its work under the one driver, never a second"
+        );
+        assert!(
+            !handle.is_closed(),
+            "the composed fence leaves the handle serving"
+        );
+        let count: i64 = futures_executor::block_on(async {
+            let mut lease = handle.acquire().await.expect("the lease");
+            sqlx::query_scalar("SELECT COUNT(*) FROM inline_probe")
+                .fetch_one(&mut *lease)
+                .await
+                .expect("count the committed row")
+        });
+        assert_eq!(count, 1, "the inline job's fence committed its work");
+        futures_executor::block_on(handle.close()).expect("close the handle");
+    }
+}

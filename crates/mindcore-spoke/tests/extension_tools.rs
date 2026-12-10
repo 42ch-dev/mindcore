@@ -6,6 +6,7 @@
 //! and a real bare document repository: documents are written through the split's gate, so the
 //! receipt and the tombstone are the ones a served put produces, not a test-only copy.
 
+use sqlx::Connection as _;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -102,7 +103,7 @@ fn collection_of(mind: &str) -> String {
 struct Harness {
     _dir: TempDir,
     repo_path: std::path::PathBuf,
-    pool: sqlx::SqlitePool,
+    connection: mindcore_sqlite::ConnectionHandle,
     store: Arc<GitDocumentStore>,
     port: MindKnowledgePort,
     history: MindHistoryReads,
@@ -120,8 +121,10 @@ impl Harness {
         let mind_store = MindStore::open(&authority.directory.join("authority.sqlite3"))
             .await
             .expect("a migrated store");
+        let connection = mind_store.connection();
         for mind in [MIND, SECOND_MIND] {
-            let mut tx = mind_store.pool().begin().await.expect("begin");
+            let mut lease = connection.acquire().await.expect("the tenant's connection");
+            let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
             ok(
                 mindcore_sqlite::minds::create(
                     &mut tx,
@@ -136,9 +139,8 @@ impl Harness {
             );
             tx.commit().await.expect("commit the Mind");
         }
-        let pool = mind_store.pool();
         ok(
-            mindcore_spoke::entry::activation::activate(&pool).await,
+            mindcore_spoke::entry::activation::activate(&connection).await,
             "activation",
         );
         for mind in [MIND, SECOND_MIND] {
@@ -157,7 +159,7 @@ impl Harness {
                 .bind(principal)
                 .bind(serde_json::to_string(&capabilities).expect("capabilities"))
                 .bind("2026-12-03T00:00:00.000Z")
-                .execute(&pool)
+                .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
                 .await
                 .expect("seed the grant");
             }
@@ -176,7 +178,7 @@ impl Harness {
         Self {
             _dir: dir,
             repo_path,
-            pool,
+            connection,
             store,
             port,
             history,
@@ -778,7 +780,13 @@ async fn a_released_delete_resends_the_same_id_and_leaves_one_tombstone() {
     .bind(&collection)
     .bind(OWNER)
     .bind("hold-delete")
-    .fetch_one(&harness.pool)
+    .fetch_one(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the released intent");
     assert_eq!(state, "released", "the refused publish released its intent");
@@ -949,7 +957,7 @@ async fn the_old_client_bytes_and_the_batch_carrier_stay_stable() {
         .await;
     ok(
         mindcore_spoke::entry::catchup::catch_up_collection(
-            &harness.pool,
+            &harness.connection,
             &harness.store,
             &collection,
         )

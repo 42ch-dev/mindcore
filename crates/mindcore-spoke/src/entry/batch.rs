@@ -28,7 +28,7 @@ use spoke_operations::{
 use spoke_schemas::{KnowledgeEntry, Scope};
 
 use mindcore_sqlite::batch::{ItemKey, ItemState, JournalFamily};
-use mindcore_sqlite::TenantDb;
+use mindcore_sqlite::{ConnectionHandle, TenantDb, TransactionGuard};
 
 use crate::MindKnowledgePort;
 
@@ -535,15 +535,18 @@ pub async fn facts(
         return not_authorized();
     }
     let authority = authority.as_ref();
-    let collection = match mindcore_sqlite::minds::registered_collection(
-        &authority.pool,
-        scope.scope_id.as_str(),
-    )
-    .await
-    {
-        SpokeResult::Ok(Some(collection)) => collection,
-        SpokeResult::Ok(None) => return not_authorized(),
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    let collection = {
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return internal("mind storage is unavailable"),
+        };
+        match mindcore_sqlite::minds::registered_collection(&mut *lease, scope.scope_id.as_str())
+            .await
+        {
+            SpokeResult::Ok(Some(collection)) => collection,
+            SpokeResult::Ok(None) => return not_authorized(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
     };
     let mut prepared = Vec::with_capacity(items.len());
     let mut declared = Vec::with_capacity(items.len());
@@ -595,7 +598,7 @@ pub async fn facts(
         &declared,
         &prepared,
         &list_digest,
-        &authority.pool,
+        &authority.connection,
     )
     .await
     {
@@ -603,7 +606,7 @@ pub async fn facts(
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
     let rows = match mindcore_sqlite::batch::read_batch(
-        &authority.pool,
+        &authority.connection,
         &principal_id,
         scope.scope_id.as_str(),
         JournalFamily::Facts,
@@ -664,7 +667,7 @@ pub async fn facts(
         }
         if row.state == ItemState::Refused {
             match mindcore_sqlite::batch::settle_item(
-                &authority.pool,
+                &authority.connection,
                 &key,
                 ItemState::Prepared,
                 &prepared[position],
@@ -683,7 +686,7 @@ pub async fn facts(
             .unwrap_or_default()
             .to_owned();
         match classify_fact(
-            &authority.pool,
+            &authority.connection,
             &collection,
             &entry_id,
             item.base,
@@ -695,7 +698,7 @@ pub async fn facts(
             SpokeResult::Ok(FactClassification::Settled(revision)) => {
                 let mut evidence = prepared[position].clone();
                 evidence.insert("revision".to_owned(), json!(revision));
-                match settle(&authority.pool, &key, ItemState::Settled, &evidence).await {
+                match settle(&authority.connection, &key, ItemState::Settled, &evidence).await {
                     SpokeResult::Ok(()) => {}
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 }
@@ -712,7 +715,7 @@ pub async fn facts(
             SpokeResult::Ok(FactClassification::Conflict(observed)) => {
                 let mut evidence = prepared[position].clone();
                 evidence.insert("observed_revision".to_owned(), json!(observed));
-                match settle(&authority.pool, &key, ItemState::Conflict, &evidence).await {
+                match settle(&authority.connection, &key, ItemState::Conflict, &evidence).await {
                     SpokeResult::Ok(()) => {}
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 }
@@ -730,7 +733,14 @@ pub async fn facts(
                     "observed_revision".to_owned(),
                     observed.map_or(Value::Null, |revision| json!(revision)),
                 );
-                match settle(&authority.pool, &key, ItemState::Unconfirmed, &evidence).await {
+                match settle(
+                    &authority.connection,
+                    &key,
+                    ItemState::Unconfirmed,
+                    &evidence,
+                )
+                .await
+                {
                     SpokeResult::Ok(()) => {}
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 }
@@ -755,7 +765,9 @@ pub async fn facts(
                         let revision = stored.revision.unwrap_or(expected_version);
                         let mut evidence = prepared[position].clone();
                         evidence.insert("revision".to_owned(), json!(revision));
-                        match settle(&authority.pool, &key, ItemState::Settled, &evidence).await {
+                        match settle(&authority.connection, &key, ItemState::Settled, &evidence)
+                            .await
+                        {
                             SpokeResult::Ok(()) => {}
                             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                         }
@@ -776,7 +788,9 @@ pub async fn facts(
                             Value::String(reject.code.as_str().to_owned()),
                         );
                         evidence.insert("reason".to_owned(), Value::String(reject.message.clone()));
-                        match settle(&authority.pool, &key, ItemState::Refused, &evidence).await {
+                        match settle(&authority.connection, &key, ItemState::Refused, &evidence)
+                            .await
+                        {
                             SpokeResult::Ok(()) => {}
                             SpokeResult::Reject(error) => return SpokeResult::Reject(error),
                         }
@@ -924,7 +938,7 @@ async fn admit(
     declared: &[DeclaredItem],
     prepared: &[Map<String, Value>],
     list_digest: &str,
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
 ) -> SpokeResult<()> {
     let mut rows = Vec::with_capacity(declared.len());
     for item in declared {
@@ -951,7 +965,7 @@ async fn admit(
     if rows.is_empty() {
         return SpokeResult::Ok(());
     }
-    match mindcore_sqlite::batch::admit_batch(pool, &rows).await {
+    match mindcore_sqlite::batch::admit_batch(connection, &rows).await {
         SpokeResult::Ok(mindcore_sqlite::batch::Admit::Fresh) => SpokeResult::Ok(()),
         SpokeResult::Ok(mindcore_sqlite::batch::Admit::Existing(row)) => {
             if row.list_digest == list_digest && row.family == family {
@@ -988,12 +1002,12 @@ fn evidence_revision(evidence: &Map<String, Value>) -> Option<u64> {
 }
 
 async fn settle(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     key: &mindcore_sqlite::batch::ItemKey<'_>,
     state: ItemState,
     evidence: &Map<String, Value>,
 ) -> SpokeResult<()> {
-    match mindcore_sqlite::batch::settle_item(pool, key, state, evidence).await {
+    match mindcore_sqlite::batch::settle_item(connection, key, state, evidence).await {
         SpokeResult::Ok(true) => SpokeResult::Ok(()),
         SpokeResult::Ok(false) => internal("the journal row moved under this call"),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -1009,37 +1023,52 @@ enum FactClassification {
 }
 
 async fn classify_fact(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
     base: Option<u64>,
     expected_version: u64,
     payload_digest: &str,
 ) -> SpokeResult<FactClassification> {
-    let mut transaction = match pool.begin().await {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return internal("mind storage is unavailable"),
+    };
+    let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
         Ok(transaction) => transaction,
         Err(_) => return internal("mind storage is unavailable"),
     };
-    let stored =
-        match mindcore_sqlite::batch::read_fact(&mut transaction, collection, entry_id).await {
-            SpokeResult::Ok(stored) => stored,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-    let ancestor = match &stored {
-        Some((revision, _)) if *revision != expected_version => {
-            match mindcore_sqlite::batch::read_fact_ancestor(
-                &mut transaction,
-                collection,
-                entry_id,
-                expected_version,
-            )
-            .await
-            {
-                SpokeResult::Ok(ancestor) => ancestor,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    let read = async {
+        let stored =
+            match mindcore_sqlite::batch::read_fact(&mut transaction, collection, entry_id).await {
+                SpokeResult::Ok(stored) => stored,
+                SpokeResult::Reject(reject) => return Err(reject),
+            };
+        let ancestor = match &stored {
+            Some((revision, _)) if *revision != expected_version => {
+                match mindcore_sqlite::batch::read_fact_ancestor(
+                    &mut transaction,
+                    collection,
+                    entry_id,
+                    expected_version,
+                )
+                .await
+                {
+                    SpokeResult::Ok(ancestor) => ancestor,
+                    SpokeResult::Reject(reject) => return Err(reject),
+                }
             }
+            _ => None,
+        };
+        Ok((stored, ancestor))
+    }
+    .await;
+    let (stored, ancestor) = match read {
+        Ok(read) => read,
+        Err(reject) => {
+            let _ = transaction.rollback().await;
+            return SpokeResult::Reject(reject);
         }
-        _ => None,
     };
     if let Err(error) = transaction.commit().await {
         return internal(format!("the Fact read could not commit: {error}"));
@@ -2382,13 +2411,18 @@ pub async fn cognition(
     };
     #[cfg(test)]
     faults::park_if_armed(&format!("cog-park:{}", identity.batch_id));
-    let collection =
-        match mindcore_sqlite::minds::registered_collection(&authority.pool, &space_id).await {
+    let collection = {
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return internal("mind storage is unavailable"),
+        };
+        match mindcore_sqlite::minds::registered_collection(&mut *lease, &space_id).await {
             SpokeResult::Ok(Some(collection)) => collection,
             SpokeResult::Ok(None) => return not_authorized(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-    let head_before = match carrier_head(&authority.pool, &collection, &holder_id).await {
+        }
+    };
+    let head_before = match carrier_head(&authority.connection, &collection, &holder_id).await {
         SpokeResult::Ok(head) => head,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -2429,7 +2463,7 @@ pub async fn cognition(
         &declared,
         &prepared,
         &list_digest,
-        &authority.pool,
+        &authority.connection,
     )
     .await
     {
@@ -2437,7 +2471,7 @@ pub async fn cognition(
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
     let rows = match mindcore_sqlite::batch::read_batch(
-        &authority.pool,
+        &authority.connection,
         principal.principal_id.as_str(),
         &space_id,
         JournalFamily::Cognition,
@@ -2534,7 +2568,7 @@ pub async fn cognition(
         }
         if row.state == ItemState::Refused {
             match mindcore_sqlite::batch::settle_item(
-                &authority.pool,
+                &authority.connection,
                 &key,
                 ItemState::Prepared,
                 &prepared[position],
@@ -2546,14 +2580,21 @@ pub async fn cognition(
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
         }
-        let now_head = match carrier_head(&authority.pool, &collection, &holder_id).await {
+        let now_head = match carrier_head(&authority.connection, &collection, &holder_id).await {
             SpokeResult::Ok(head) => head,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if now_head != expected {
             let mut evidence = prepared[position].clone();
             evidence.insert("observed_head".to_owned(), json!(now_head));
-            match settle(&authority.pool, &key, ItemState::Unconfirmed, &evidence).await {
+            match settle(
+                &authority.connection,
+                &key,
+                ItemState::Unconfirmed,
+                &evidence,
+            )
+            .await
+            {
                 SpokeResult::Ok(()) => {}
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
@@ -2589,13 +2630,14 @@ pub async fn cognition(
                     return internal("the settled record names no id");
                 };
                 let append_seq =
-                    match append_seq_of(&authority.pool, &collection, &holder_id, &record_id).await
+                    match append_seq_of(&authority.connection, &collection, &holder_id, &record_id)
+                        .await
                     {
                         SpokeResult::Ok(seq) => seq,
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
                 let carrier_revision =
-                    match carrier_revision(&authority.pool, &collection, &holder_id).await {
+                    match carrier_revision(&authority.connection, &collection, &holder_id).await {
                         SpokeResult::Ok(revision) => revision,
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
@@ -2604,7 +2646,7 @@ pub async fn cognition(
                 evidence.insert("record_id".to_owned(), json!(record_id));
                 evidence.insert("append_seq".to_owned(), json!(append_seq));
                 evidence.insert("carrier_revision".to_owned(), json!(carrier_revision));
-                match settle(&authority.pool, &key, ItemState::Settled, &evidence).await {
+                match settle(&authority.connection, &key, ItemState::Settled, &evidence).await {
                     SpokeResult::Ok(()) => {}
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 }
@@ -2620,7 +2662,13 @@ pub async fn cognition(
                 });
             }
             Ok(mindcore_spi::DeliberateOutcome::NoChange { .. }) => {
-                match settle_no_write(&authority.pool, &key, &prepared[position], "no_change").await
+                match settle_no_write(
+                    &authority.connection,
+                    &key,
+                    &prepared[position],
+                    "no_change",
+                )
+                .await
                 {
                     SpokeResult::Ok(()) => {}
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -2632,8 +2680,13 @@ pub async fn cognition(
                 });
             }
             Ok(mindcore_spi::DeliberateOutcome::NeedsReview { .. }) => {
-                match settle_no_write(&authority.pool, &key, &prepared[position], "needs_review")
-                    .await
+                match settle_no_write(
+                    &authority.connection,
+                    &key,
+                    &prepared[position],
+                    "needs_review",
+                )
+                .await
                 {
                     SpokeResult::Ok(()) => {}
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -2647,7 +2700,7 @@ pub async fn cognition(
             Err(error) => {
                 let mut evidence = prepared[position].clone();
                 evidence.insert("reason".to_owned(), json!(error.to_string()));
-                match settle(&authority.pool, &key, ItemState::Refused, &evidence).await {
+                match settle(&authority.connection, &key, ItemState::Refused, &evidence).await {
                     SpokeResult::Ok(()) => {}
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 }
@@ -2700,11 +2753,16 @@ fn cognition_digest(item: &CognitionItem<'_>) -> SpokeResult<String> {
 }
 
 async fn carrier_head(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<u64> {
-    let header = match mindcore_sqlite::read_carrier_header(pool, collection, entry_id).await {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return internal("mind storage is unavailable"),
+    };
+    let header = match mindcore_sqlite::read_carrier_header(&mut *lease, collection, entry_id).await
+    {
         SpokeResult::Ok(header) => header,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -2712,22 +2770,30 @@ async fn carrier_head(
 }
 
 async fn carrier_revision(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<u64> {
-    match mindcore_sqlite::read_carrier_header(pool, collection, entry_id).await {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return internal("mind storage is unavailable"),
+    };
+    match mindcore_sqlite::read_carrier_header(&mut *lease, collection, entry_id).await {
         SpokeResult::Ok(header) => SpokeResult::Ok(header.revision),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }
 
 async fn append_seq_of(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
     record_id: &str,
 ) -> SpokeResult<u64> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return internal("mind storage is unavailable"),
+    };
     let seq: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "SELECT append_seq FROM cognition_records \
          WHERE collection = ? AND entry_id = ? AND record_id = ?",
@@ -2735,7 +2801,7 @@ async fn append_seq_of(
     .bind(collection)
     .bind(entry_id)
     .bind(record_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     match seq {
         Ok(Some(seq)) => match u64::try_from(seq) {
@@ -2748,7 +2814,7 @@ async fn append_seq_of(
 }
 
 async fn settle_no_write(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     key: &ItemKey<'_>,
     prepared: &Map<String, Value>,
     verdict: &str,
@@ -2756,12 +2822,14 @@ async fn settle_no_write(
     let mut evidence = prepared.clone();
     evidence.insert("written".to_owned(), json!(false));
     evidence.insert("verdict".to_owned(), json!(verdict));
-    settle(pool, key, ItemState::Settled, &evidence).await
+    settle(connection, key, ItemState::Settled, &evidence).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use sqlx::Connection as _;
 
     /// The explicit runtime-free services a fixture composes: inline work, no thread.
     fn bare_services() -> &'static mindcore_spi::HostServices {
@@ -2785,7 +2853,6 @@ mod tests {
 
     use async_trait::async_trait;
     use serde_json::json;
-    use sqlx::SqlitePool;
 
     use mindcore_base::boundary::CallerId;
     use mindcore_base::ids::MindId;
@@ -2848,7 +2915,7 @@ mod tests {
 
     struct FactsFixture {
         _dir: TempDir,
-        pool: SqlitePool,
+        connection: mindcore_sqlite::ConnectionHandle,
         port: MindKnowledgePort,
     }
 
@@ -2858,7 +2925,12 @@ mod tests {
             TenantAuthorities::open(dir.path().join("authority")).await
         ));
         let db = ok(authorities.for_tenant(TENANT).await);
-        let mut transaction = db.pool.begin().await.expect("begin");
+        let mut lease = db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut transaction = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         ok(mindcore_sqlite::minds::create(
             &mut transaction,
             &CreateMind {
@@ -2869,6 +2941,7 @@ mod tests {
         )
         .await);
         transaction.commit().await.expect("commit");
+        drop(lease);
         sqlx::query(
             "INSERT INTO memory_grants \
              (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -2877,7 +2950,7 @@ mod tests {
                      '[]', 0, NULL, NULL, 1, '2026-12-03T00:00:00.000Z')",
         )
         .bind(PRINCIPAL)
-        .execute(&db.pool)
+        .execute(&mut *db.connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("grant");
         let legacy = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
@@ -2891,7 +2964,7 @@ mod tests {
         let port = MindKnowledgePort::new(Arc::clone(&authorities), repos, store, legacy);
         FactsFixture {
             _dir: dir,
-            pool: db.pool.clone(),
+            connection: db.connection.clone(),
             port,
         }
     }
@@ -2903,13 +2976,16 @@ mod tests {
         scope
     }
 
-    async fn fact_rows(pool: &SqlitePool, entry_id: &str) -> Option<i64> {
+    async fn fact_rows(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        entry_id: &str,
+    ) -> Option<i64> {
         sqlx::query_scalar(
             "SELECT revision FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
         )
         .bind(knowledge_collection_of(&MindId::new("spc_unit_facts")))
         .bind(entry_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the stored row")
     }
@@ -2918,7 +2994,7 @@ mod tests {
 
     struct DocumentsFixture {
         _dir: TempDir,
-        pool: SqlitePool,
+        connection: mindcore_sqlite::ConnectionHandle,
         split: Arc<SplitKnowledgePort>,
     }
 
@@ -2931,7 +3007,12 @@ mod tests {
             TenantAuthorities::open(dir.path().join("authority")).await
         ));
         let db = ok(authorities.for_tenant(TENANT).await);
-        let mut transaction = db.pool.begin().await.expect("begin");
+        let mut lease = db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut transaction = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         ok(mindcore_sqlite::minds::create(
             &mut transaction,
             &CreateMind {
@@ -2942,6 +3023,7 @@ mod tests {
         )
         .await);
         transaction.commit().await.expect("commit");
+        drop(lease);
         sqlx::query(
             "INSERT INTO memory_grants \
              (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -2951,10 +3033,16 @@ mod tests {
                      '2026-12-03T00:00:00.000Z')",
         )
         .bind(PRINCIPAL)
-        .execute(&db.pool)
+        .execute(
+            &mut *db
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("grant");
-        ok(mindcore_sqlite::entry::activate(&db.pool).await);
+        ok(mindcore_sqlite::entry::activate(&db.connection).await);
         let legacy = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let split = Arc::new(SplitKnowledgePort::new(
@@ -2964,7 +3052,7 @@ mod tests {
         ));
         DocumentsFixture {
             _dir: dir,
-            pool: db.pool.clone(),
+            connection: db.connection.clone(),
             split,
         }
     }
@@ -3095,7 +3183,13 @@ mod tests {
         )
         .bind(knowledge_collection_of(&MindId::new(DOCS_MIND)))
         .bind(entry_id)
-        .fetch_optional(&fixture.pool)
+        .fetch_optional(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the stored row")
     }
@@ -3111,7 +3205,7 @@ mod tests {
         let batch = docs_identity("across-authorities");
         let items = vec![docs_item("spec.alpha", "one")];
         // Hold authority A's write lock so the sequence parks after it takes the guard.
-        let mut conn = tokio::time::timeout(Duration::from_secs(10), a.pool.acquire())
+        let mut conn = tokio::time::timeout(Duration::from_secs(10), a.connection.acquire())
             .await
             .expect("the connection acquisition finished")
             .expect("a connection");
@@ -3198,7 +3292,7 @@ mod tests {
         // the sequence is spawned, so the sequence acquires the execution guard and then parks
         // at its first blocking authority write — its declaration insert — holding the guard for
         // as long as the lock is held.
-        let mut conn = tokio::time::timeout(Duration::from_secs(10), fixture.pool.acquire())
+        let mut conn = tokio::time::timeout(Duration::from_secs(10), fixture.connection.acquire())
             .await
             .expect("the connection acquisition finished")
             .expect("a connection");
@@ -3318,10 +3412,12 @@ mod tests {
             facts(&fixture.port, &facts_scope(), &identity, &items).await,
             SpokeResult::Reject(_)
         ));
-        assert!(fact_rows(&fixture.pool, "spec.fact_a").await.is_none());
+        assert!(fact_rows(&fixture.connection, "spec.fact_a")
+            .await
+            .is_none());
         let receipt = ok(facts(&fixture.port, &facts_scope(), &identity, &items).await);
         assert_eq!(receipt.committed.len(), 2);
-        assert_eq!(fact_rows(&fixture.pool, "spec.fact_a").await, Some(1));
+        assert_eq!(fact_rows(&fixture.connection, "spec.fact_a").await, Some(1));
     }
 
     #[tokio::test]
@@ -3341,11 +3437,11 @@ mod tests {
             facts(&fixture.port, &facts_scope(), &update, &update_items,).await,
             SpokeResult::Reject(_)
         ));
-        assert_eq!(fact_rows(&fixture.pool, "spec.fact_a").await, Some(1));
+        assert_eq!(fact_rows(&fixture.connection, "spec.fact_a").await, Some(1));
         let receipt = ok(facts(&fixture.port, &facts_scope(), &update, &update_items).await);
         assert_eq!(receipt.state, BatchState::Committed, "{receipt:?}");
         assert_eq!(
-            fact_rows(&fixture.pool, "spec.fact_a").await,
+            fact_rows(&fixture.connection, "spec.fact_a").await,
             Some(2),
             "the unchanged base proves the update had not been applied"
         );
@@ -3361,11 +3457,11 @@ mod tests {
             facts(&fixture.port, &facts_scope(), &identity, &items).await,
             SpokeResult::Reject(_)
         ));
-        assert_eq!(fact_rows(&fixture.pool, "spec.fact_a").await, Some(1));
+        assert_eq!(fact_rows(&fixture.connection, "spec.fact_a").await, Some(1));
         let receipt = ok(facts(&fixture.port, &facts_scope(), &identity, &items).await);
         assert_eq!(receipt.committed.len(), 1);
         assert_eq!(
-            fact_rows(&fixture.pool, "spec.fact_a").await,
+            fact_rows(&fixture.connection, "spec.fact_a").await,
             Some(1),
             "the resume settled from the read-back and wrote nothing"
         );
@@ -3469,18 +3565,19 @@ mod tests {
 
     struct CognitionFixture {
         _dir: TempDir,
-        pool: SqlitePool,
+        connection: mindcore_sqlite::ConnectionHandle,
         authority: TenantDb,
         workflows: SpiMindWorkflows,
     }
 
     async fn cognition_fixture() -> CognitionFixture {
         let dir = TempDir::new().expect("dir");
-        let pool = mindcore_sqlite::MindStore::open(&dir.path().join("cognition.db"))
+        let connection = mindcore_sqlite::MindStore::open(&dir.path().join("cognition.db"))
             .await
             .expect("store")
-            .pool();
-        let mut transaction = pool.begin().await.expect("begin");
+            .connection();
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut transaction = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         mindcore_sqlite::SqliteMemoryRepository
             .insert_space(
                 &mut transaction,
@@ -3498,13 +3595,14 @@ mod tests {
             .await
             .expect("space");
         transaction.commit().await.expect("commit");
+        drop(lease);
         sqlx::query(
             "INSERT INTO memory_subjects \
              (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
               created_at) VALUES ('spc_unit_cog', 'subj', NULL, NULL, 'active', '[]', 1, \
               '2026-12-03T00:00:00.000Z')",
         )
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("subject");
         sqlx::query(
@@ -3526,14 +3624,14 @@ mod tests {
             })
             .to_string(),
         )
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("carrier");
         sqlx::query(
             "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) \
              VALUES ('spc_unit_cog', 'wren', 'ke_wren')",
         )
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("mind");
         sqlx::query(
@@ -3558,7 +3656,7 @@ mod tests {
             })
             .to_string(),
         )
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("record");
         for (id, capability) in [
@@ -3576,20 +3674,20 @@ mod tests {
             .bind(id)
             .bind(PRINCIPAL)
             .bind(json!([capability]).to_string())
-            .execute(&pool)
+            .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("grant");
         }
-        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(pool.clone(), true));
+        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(connection.clone(), true));
         let authority = TenantDb {
             tenant: TENANT.to_owned(),
-            pool: pool.clone(),
+            connection: connection.clone(),
             directory: dir.path().to_path_buf(),
             repo_path: dir.path().join("repo"),
         };
         CognitionFixture {
             _dir: dir,
-            pool,
+            connection,
             authority,
             workflows,
         }
@@ -3628,9 +3726,9 @@ mod tests {
         .expect("target")
     }
 
-    async fn cognition_records(pool: &SqlitePool) -> i64 {
+    async fn cognition_records(connection: &mindcore_sqlite::ConnectionHandle) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM cognition_records WHERE entry_id = 'ke_wren'")
-            .fetch_one(pool)
+            .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("records")
     }
@@ -3668,7 +3766,7 @@ mod tests {
             .await,
             SpokeResult::Reject(_)
         ));
-        assert_eq!(cognition_records(&fixture.pool).await, 0);
+        assert_eq!(cognition_records(&fixture.connection).await, 0);
         let receipt = ok(cognition(
             &fixture.workflows,
             &fixture.authority,
@@ -3680,7 +3778,7 @@ mod tests {
         )
         .await);
         assert_eq!(receipt.committed.len(), 1);
-        assert_eq!(cognition_records(&fixture.pool).await, 1);
+        assert_eq!(cognition_records(&fixture.connection).await, 1);
     }
 
     #[tokio::test]
@@ -3715,7 +3813,7 @@ mod tests {
         .await;
         assert!(matches!(failed, SpokeResult::Reject(_)), "{failed:?}");
         assert!(matches!(failed, SpokeResult::Reject(_)), "{failed:?}");
-        assert_eq!(cognition_records(&fixture.pool).await, 1);
+        assert_eq!(cognition_records(&fixture.connection).await, 1);
         let receipt = ok(cognition(
             &fixture.workflows,
             &fixture.authority,
@@ -3730,7 +3828,7 @@ mod tests {
         assert_eq!(receipt.incomplete[0].reason, "unconfirmed");
         assert_eq!(receipt.incomplete[0].retry, Retry::Never);
         assert_eq!(
-            cognition_records(&fixture.pool).await,
+            cognition_records(&fixture.connection).await,
             1,
             "no second append"
         );

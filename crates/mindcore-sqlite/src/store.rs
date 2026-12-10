@@ -1,16 +1,20 @@
-//! One local database file, one pool, one embedded migrator.
+//! One local database file, one owned connection, one embedded migrator.
 
+use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use mindcore_spi::HostServices;
 use sqlx::migrate::{Migrate, MigrateError, Migrator};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Connection, SqliteConnection, SqlitePool};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{Connection, SqliteConnection};
 
+use crate::connection::{ConnectionHandle, StoreError};
 use crate::open_lock::OpenLock;
-use crate::schema::{classify, SchemaRefusal, SchemaRefusalKind, StoreError};
+use crate::schema::{classify, SchemaRefusal, SchemaRefusalKind};
 
 pub(crate) static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -31,11 +35,12 @@ pub(crate) fn base_options(path: &Path) -> SqliteConnectOptions {
 }
 
 pub struct MindStore {
-    pub(crate) pool: SqlitePool,
-    /// The read-projection seam every port of this store shares.
-    pub(crate) seam: Arc<SnapshotSeam>,
+    /// The one connection this store owns, handed to one lease at a time.
+    connection: ConnectionHandle,
     /// The host's execution seams, inherited by every handle opened here.
     services: HostServices,
+    /// The read-projection seam every port of this store shares.
+    pub(crate) seam: Arc<SnapshotSeam>,
 }
 
 /// The seam a unit test uses to hold one snapshot read between its two statements and commit a
@@ -247,70 +252,106 @@ pub(crate) fn worker_failure() -> StoreError {
     StoreError::Sqlx(sqlx::Error::Configuration(WORKER_FAILURE.into()))
 }
 
-/// The worker's side of the caller's answer: a queued value plus the ownership ack it waits for.
+/// The worker's side of the caller's answer: one published value and the ownership ack it waits for.
 ///
-/// A successful `oneshot::send` only queues the value; the caller may be dropped before it ever
-/// takes it. Ownership therefore stays with the worker until the caller confirms it owns what it
-/// received — after the cache publication (tenant) or the handle's construction (direct). Until
-/// then the worker keeps its pool handle, the uncommitted claim and the store root's lock, and a
-/// caller that goes away without acknowledging is answered by closing the pool and waiting for its
-/// connections before the claim drops and the lock is released.
+/// Publication alone does not transfer ownership: the caller may be dropped before it ever takes
+/// the value. Ownership therefore stays with the worker until the caller acknowledges it — after
+/// the cache publication (tenant) or the handle's construction (direct). Until then the worker
+/// keeps its connection handle and the store root's lock, and a caller that goes away without
+/// acknowledging is answered by closing the connection before the claim drops and the lock is
+/// released.
 pub(crate) struct Answer<T, E> {
-    ready: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<T, E>>>>,
-    ack: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    ready: Arc<Ready<T, E>>,
+}
+
+/// The published slot, shared by the worker and the caller's future.
+struct Ready<T, E> {
+    slot: Mutex<ReadySlot<T, E>>,
+    ack: Arc<AckShared>,
+}
+
+enum ReadySlot<T, E> {
+    /// The caller is waiting for its worker; its waker lives here.
+    Waiting(Option<Waker>),
+    /// The served value, published with the acknowledgement it is delivered under.
+    Served(T, Arc<AckShared>),
+    /// The worker failed; the error is the answer.
+    Failed(E),
+    /// The caller went away before the worker answered.
+    Gone,
+}
+
+impl<T, E> Ready<T, E> {
+    fn lock(&self) -> MutexGuard<'_, ReadySlot<T, E>> {
+        // The slot protects publication state, not SQLite data: a panic elsewhere must not strand
+        // the worker, so a poisoned lock is recovered instead of propagated.
+        self.slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// One queued delivery whose ownership ack is still outstanding.
 pub(crate) struct Handover {
-    ack: Option<tokio::sync::oneshot::Receiver<()>>,
+    ack: Arc<AckShared>,
     queued: bool,
 }
 
 impl Handover {
-    /// Whether the caller's answer channel accepted the value.
+    /// Whether the caller's answer slot accepted the value.
     pub(crate) fn queued(&self) -> bool {
         self.queued
     }
 
     /// Waits for the caller to confirm it owns the value; `false` when it went away first.
     pub(crate) fn wait(self) -> bool {
-        match self.ack {
-            Some(ack) => futures_executor::block_on(ack).is_ok(),
-            None => false,
-        }
+        self.ack.wait()
     }
 }
 
 impl<T, E> Answer<T, E> {
-    /// Queues the served value; ownership stays with the worker until [`Handover::wait`] answers.
+    /// Publishes the served value; ownership stays with the worker until [`Handover::wait`] answers.
     pub(crate) fn handover(&self, value: T) -> Handover {
-        let ack = self.ack.lock().expect("ack lock").take();
-        let sender = self.ready.lock().expect("answer lock").take();
-        let queued = match sender {
-            Some(sender) => matches!(sender.send(Ok(value)), Ok(())),
-            None => false,
+        let ack = Arc::clone(&self.ready.ack);
+        let mut slot = self.ready.lock();
+        let waker = match &mut *slot {
+            ReadySlot::Waiting(waker) => waker.take(),
+            _ => {
+                return Handover { ack, queued: false };
+            }
         };
-        Handover { ack, queued }
+        *slot = ReadySlot::Served(value, Arc::clone(&ack));
+        drop(slot);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Handover { ack, queued: true }
     }
 
     /// Answers a failure; a caller that already took a value, or is gone, needs nothing.
     fn fail(&self, error: E) {
-        let sender = self.ready.lock().expect("answer lock").take();
-        if let Some(sender) = sender {
-            let _ = sender.send(Err(error));
+        let mut slot = self.ready.lock();
+        let waker = match &mut *slot {
+            ReadySlot::Waiting(waker) => waker.take(),
+            _ => return,
+        };
+        *slot = ReadySlot::Failed(error);
+        drop(slot);
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 
     /// An answer whose caller is already gone, for the cancellation tests.
     #[cfg(test)]
     pub(crate) fn unclaimed() -> Self {
-        let (ready, ready_rx) = tokio::sync::oneshot::channel();
-        drop(ready_rx);
-        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        drop(ack_tx);
+        let ack = AckShared::new();
+        ack.abandon();
         Self {
-            ready: std::sync::Mutex::new(Some(ready)),
-            ack: std::sync::Mutex::new(Some(ack_rx)),
+            ready: Arc::new(Ready {
+                slot: Mutex::new(ReadySlot::Gone),
+                ack,
+            }),
         }
     }
 }
@@ -328,28 +369,94 @@ impl<T> Served<T> {
     }
 }
 
-/// The worker is waiting on this: sending it transfers ownership, dropping it says nobody came.
-pub(crate) struct Ack(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+/// Whether the worker still owns the value or the caller has taken it.
+enum AckState {
+    Waiting,
+    Acknowledged,
+    Abandoned,
+}
+
+/// The worker is waiting on this: acknowledging transfers ownership, dropping it says nobody came.
+struct AckShared {
+    state: Mutex<AckState>,
+    done: Condvar,
+}
+
+impl AckShared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(AckState::Waiting),
+            done: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AckState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn acknowledge(&self) {
+        let mut state = self.lock();
+        if matches!(*state, AckState::Waiting) {
+            *state = AckState::Acknowledged;
+        }
+        drop(state);
+        self.done.notify_all();
+    }
+
+    fn abandon(&self) {
+        let mut state = self.lock();
+        if matches!(*state, AckState::Waiting) {
+            *state = AckState::Abandoned;
+        }
+        drop(state);
+        self.done.notify_all();
+    }
+
+    fn wait(&self) -> bool {
+        let mut state = self.lock();
+        loop {
+            match *state {
+                AckState::Waiting => {
+                    state = self
+                        .done
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                AckState::Acknowledged => return true,
+                AckState::Abandoned => return false,
+            }
+        }
+    }
+}
+
+/// The caller owns the served value; the worker may release the store root.
+pub(crate) struct Ack(Arc<AckShared>);
 
 impl Ack {
-    /// The caller owns the served value; the worker may release the store root.
     pub(crate) fn acknowledge(self) {
-        if let Some(sender) = self.0.lock().expect("ack lock").take() {
-            let _ = sender.send(());
-        }
+        self.0.acknowledge();
+    }
+}
+
+impl Drop for Ack {
+    fn drop(&mut self) {
+        // A caller that never acknowledged owns nothing: the worker settles the delivery itself.
+        self.0.abandon();
     }
 }
 
 /// Runs one open to completion on a startup worker of its own and answers its result here.
 ///
 /// The worker owns the whole window — the store root's lock, a tenant's leaf and claim,
-/// classification, WAL, the migrator and the served pool — so no async entry ever blocks on any of
-/// them. That is what keeps a single-threaded executor alive: a second open waiting for the same
-/// lock off the executor cannot stop the lock holder from being polled to release it. Dropping the
-/// caller's future does not cancel the worker: `work` hands the value over through [`Answer`] and
-/// waits for the caller's [`Ack`], so the value is not dropped implicitly when the caller is gone.
-/// A handover the caller never takes is settled by the worker before it releases the lock. A panic
-/// is answered as `failed()`, never as its payload.
+/// classification, WAL, the migrator and the served connection — so no async entry ever blocks on
+/// any of them. That is what keeps a single-threaded executor alive: a second open waiting for the
+/// same lock off the executor cannot stop the lock holder from being polled to release it. Dropping
+/// the caller's future does not cancel the worker: `work` hands the value over through [`Answer`]
+/// and waits for the caller's [`Ack`], so the value is not dropped implicitly when the caller is
+/// gone. A handover the caller never takes is settled by the worker before it releases the lock. A
+/// panic is answered as `failed()`, never as its payload.
 pub(crate) async fn startup_worker<T, E>(
     work: impl FnOnce(&Answer<T, E>) -> Result<(), E> + Send + 'static,
     failed: fn() -> E,
@@ -358,19 +465,16 @@ where
     T: Send + 'static,
     E: Send + 'static,
 {
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    let ready = Arc::new(Ready {
+        slot: Mutex::new(ReadySlot::Waiting(None)),
+        ack: AckShared::new(),
+    });
     let answer = Answer {
-        ready: std::sync::Mutex::new(Some(ready_tx)),
-        ack: std::sync::Mutex::new(Some(ack_rx)),
+        ready: Arc::clone(&ready),
     };
-    // The served pool spawns a maintenance task while it is created, and the worker is a plain
-    // thread: enter the caller's runtime context when it has one.
-    let context = tokio::runtime::Handle::try_current().ok();
     let started = std::thread::Builder::new()
         .name("mindcore-open".to_string())
         .spawn(move || {
-            let _context = context.as_ref().map(|handle| handle.enter());
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&answer)));
             match outcome {
                 // The worker answered through `answer` itself.
@@ -383,25 +487,63 @@ where
         // The worker never ran, so nothing was opened, claimed or locked.
         return Err(failed());
     }
-    let value = ready_rx.await.unwrap_or_else(|_| Err(failed()))?;
-    Ok(Served {
-        value,
-        ack: Ack(std::sync::Mutex::new(Some(ack_tx))),
-    })
+    StartupWorker { ready }.await
+}
+
+/// The caller's await point for one startup worker's answer.
+struct StartupWorker<T, E> {
+    ready: Arc<Ready<T, E>>,
+}
+
+impl<T, E> Future for StartupWorker<T, E> {
+    type Output = Result<Served<T>, E>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut slot = self.ready.lock();
+        if let ReadySlot::Waiting(waker) = &mut *slot {
+            *waker = Some(context.waker().clone());
+            return Poll::Pending;
+        }
+        match std::mem::replace(&mut *slot, ReadySlot::Gone) {
+            ReadySlot::Served(value, ack) => Poll::Ready(Ok(Served {
+                value,
+                ack: Ack(ack),
+            })),
+            ReadySlot::Failed(error) => Poll::Ready(Err(error)),
+            _ => unreachable!("the open future was polled after it completed"),
+        }
+    }
+}
+
+impl<T, E> Drop for StartupWorker<T, E> {
+    fn drop(&mut self) {
+        let mut slot = self.ready.lock();
+        match &*slot {
+            // The caller went away before the answer; or the worker published a value the caller
+            // never took. Both are cancellations, so the worker must settle the delivery itself.
+            ReadySlot::Waiting(_) | ReadySlot::Served(..) => {}
+            // Taken by this future, or the worker failed: nothing is left to settle.
+            ReadySlot::Failed(_) | ReadySlot::Gone => return,
+        }
+        let unpicked = std::mem::replace(&mut *slot, ReadySlot::Gone);
+        drop(slot);
+        drop(unpicked);
+        self.ready.ack.abandon();
+    }
 }
 
 /// Opens the database at `path` for serving, serialized with every other cooperating opener.
 ///
-/// The store root's open lock is taken before a connection exists and held until the returned pool
-/// is delivered or closed. One read-write connection runs the whole window — classification, WAL
-/// when the file is accepted, and the migrator — so the migrator runs on the connection that
-/// classified the file. A refusal closes that connection with no-checkpoint-on-close still enabled
-/// and releases the lock only afterwards: committed frames pending in a `-wal` stay there, and the
-/// main database is not rewritten.
+/// The store root's open lock is taken before a connection exists and held until the returned
+/// connection is delivered or closed. One read-write connection runs the whole window —
+/// classification, WAL when the file is accepted, and the migrator — so the migrator runs on the
+/// connection that classified the file. A refusal closes that connection with no-checkpoint-on-close
+/// still enabled and releases the lock only afterwards: committed frames pending in a `-wal` stay
+/// there, and the main database is not rewritten.
 ///
-/// The answer carries the still-held lock, so the caller's worker releases it only after the pool it
-/// established is delivered or closed and torn down.
-pub(crate) async fn initialize(path: &Path) -> Result<(SqlitePool, OpenLock), StoreError> {
+/// The answer carries the still-held lock, so the caller's worker releases it only after the
+/// connection it established is delivered or closed and torn down.
+pub(crate) async fn initialize(path: &Path) -> Result<(SqliteConnection, OpenLock), StoreError> {
     let lock = OpenLock::acquire(path).map_err(|error| StoreError::Sqlx(sqlx::Error::Io(error)))?;
     initialize_locked(path, lock).await
 }
@@ -409,24 +551,19 @@ pub(crate) async fn initialize(path: &Path) -> Result<(SqlitePool, OpenLock), St
 /// [`initialize`] for a caller that already holds the root's lock, so it can serialize the steps
 /// that precede the connection — for a tenant, creating and claiming the authority leaf.
 ///
-/// The lock comes back with the pool: the caller releases it only after the pool is delivered or
-/// closed and torn down.
+/// The initialized connection comes back with the lock, and it is the one that serves the store: no
+/// second connection is opened for the accepted file.
 pub(crate) async fn initialize_locked(
     path: &Path,
     lock: OpenLock,
-) -> Result<(SqlitePool, OpenLock), StoreError> {
+) -> Result<(SqliteConnection, OpenLock), StoreError> {
     let mut connection = initialization_connection(path).await?;
     if let Err(error) = run_initialization(&mut connection).await {
         // The refusal is the answer; teardown of an unusable connection must not replace it.
         let _ = connection.close().await;
         return Err(error);
     }
-    connection.close().await?;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(base_options(path))
-        .await?;
-    Ok((pool, lock))
+    Ok((connection, lock))
 }
 
 /// The one connection the initialization window uses: the authority options plus no checkpointing
@@ -442,8 +579,8 @@ async fn initialization_connection(path: &Path) -> Result<SqliteConnection, Stor
 /// A store refused while committed frames are pending in its `-wal` must keep those bytes. The last
 /// read-write connection's close is otherwise allowed to fold the frames into the main database and
 /// remove the sidecars, rewriting the very file the refusal promised not to touch, even though no
-/// WAL pragma ran. The setting is per connection, so the pool that serves an accepted store is
-/// established on a fresh connection afterwards and keeps SQLite's normal close.
+/// WAL pragma ran. The setting is per connection and the accepted store keeps serving on this same
+/// connection, so it stays in force for the store's life.
 async fn configure_no_checkpoint_on_close(
     connection: &mut SqliteConnection,
 ) -> Result<(), StoreError> {
@@ -551,33 +688,65 @@ impl MindStore {
     /// as one this build serves, and the refusal connection closes with checkpoint-on-close turned
     /// off. There is no upgrade, downgrade, recreate or data-movement path.
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_services(path, HostServices::single_threaded()).await
+    }
+
+    /// [`Self::open`] with an explicit acquisition deadline for the handle.
+    pub async fn open_with_acquire_timeout(
+        path: &Path,
+        acquire_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_options(path, HostServices::single_threaded(), acquire_timeout).await
+    }
+
+    /// [`Self::open`] with the host's timer and blocking services.
+    pub async fn open_with_services(
+        path: &Path,
+        services: HostServices,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_options(path, services, ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT).await
+    }
+
+    /// [`Self::open`] with explicit services and acquisition deadline.
+    ///
+    /// A zero deadline is refused before the file is created or modified.
+    pub async fn open_with_options(
+        path: &Path,
+        services: HostServices,
+        acquire_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        if acquire_timeout.is_zero() {
+            return Err(StoreError::InvalidAcquireTimeout);
+        }
         // The window runs on its own startup worker and this future only awaits the answer: no
         // `&mut SqliteConnection`, no lock wait and no SQLite work is part of it, so it stays `Send`
         // and an open that must wait for the store root's lock never blocks the executor.
         let owned = path.to_path_buf();
         let served = startup_worker(
             move |answer| {
-                let (pool, lock) = futures_executor::block_on(initialize(&owned))?;
-                let handover = answer.handover(pool.clone());
+                let (connection, lock) = futures_executor::block_on(initialize(&owned))?;
+                // The same initialized connection serves the store; there is no second one.
+                let handle = ConnectionHandle::adopt(connection, acquire_timeout)?;
+                let handover = answer.handover(handle.clone());
                 if !(handover.queued() && handover.wait()) {
-                    // The caller took nothing: close the pool it will never own, wait for its
-                    // connections, and only then release the store root's lock.
-                    futures_executor::block_on(pool.close());
+                    // The caller took nothing: close the connection it will never own and only
+                    // then release the store root's lock.
+                    futures_executor::block_on(handle.close())?;
                 }
-                drop(pool);
+                drop(handle);
                 drop(lock);
                 Ok(())
             },
             worker_failure,
         )
         .await?;
-        let (pool, ack) = served.into_parts();
+        let (connection, ack) = served.into_parts();
         let store = Self {
-            pool,
+            connection,
+            services,
             seam: Arc::new(SnapshotSeam::default()),
-            services: HostServices::single_threaded(),
         };
-        // The store exists: its owner now holds the pool, so the worker may release the root.
+        // The store exists: its owner now holds the connection, so the worker may release the root.
         ack.acknowledge();
         Ok(store)
     }
@@ -592,17 +761,18 @@ impl MindStore {
     }
 
     /// The execution seams a handle opened on this store inherits.
-    pub fn services(&self) -> &HostServices {
+    pub fn host_services(&self) -> &HostServices {
         &self.services
     }
 
+    /// Closes the store's connection and resolves after its worker acknowledged the exit.
     pub async fn close(self) {
-        self.pool.close().await;
+        let _ = self.connection.close().await;
     }
 
-    /// A handle to this store's pool, for adapters that bind over the same connection.
-    pub fn pool(&self) -> SqlitePool {
-        self.pool.clone()
+    /// A clone of this store's connection handle, for adapters that bind over the same connection.
+    pub fn connection(&self) -> ConnectionHandle {
+        self.connection.clone()
     }
 }
 

@@ -18,7 +18,8 @@ use mindcore_base::knowledge::{
 use mindcore_spi::{adopt_knowledge_entry, AdoptionOutcome};
 use mindcore_sqlite::{
     append_cognition, load_retirement_entry, read_entry, retirement_successors_of, write_entry,
-    MindStore, ScopedKnowledgeStore, SERVED_KNOWLEDGE_LIST_LIMIT,
+    ConnectionHandle, ConnectionLease, MindStore, ScopedKnowledgeStore,
+    SERVED_KNOWLEDGE_LIST_LIMIT,
 };
 use serde_json::{json, Map, Value};
 use spoke_operations::{
@@ -30,8 +31,8 @@ use spoke_schemas::knowledge_entry::{
     KnowledgeEntryModulesKey, KnowledgeEntryModulesValue, KnowledgeEntryOwner, Shared3,
 };
 use spoke_schemas::KnowledgeEntry;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _, Sqlite, SqliteConnection};
 use tokio::sync::Barrier;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -60,29 +61,33 @@ fn remove_database(path: &Path) {
     }
 }
 
-async fn second_connection(path: &Path) -> SqlitePool {
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .busy_timeout(Duration::from_secs(5)),
-        )
+/// A test-owned connection on the same file: an independent reader or writer.
+async fn second_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .busy_timeout(Duration::from_secs(5))
+        .connect()
         .await
         .expect("open second connection")
 }
 
-async fn foreign_keys_connection(path: &Path) -> SqlitePool {
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .busy_timeout(Duration::from_secs(5))
-                .foreign_keys(true),
-        )
+async fn foreign_keys_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .busy_timeout(Duration::from_secs(5))
+        .foreign_keys(true)
+        .connect()
         .await
         .expect("open foreign-key connection")
+}
+
+/// Holds the store's one connection for one fixture statement.
+async fn hold(store: &MindStore) -> ConnectionLease {
+    store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection")
 }
 
 fn entry_with(entry_id: &str, summary: &str) -> KnowledgeEntry {
@@ -244,60 +249,74 @@ fn record_ids(entry: &KnowledgeEntry) -> Vec<String> {
 }
 
 /// The preimage rows of one entry, in revision order.
-async fn revision_rows(
-    connection: &SqlitePool,
+async fn revision_rows<'e, E>(
+    executor: E,
     entry_id: &str,
-) -> Vec<(i64, String, Option<i64>, String)> {
+) -> Vec<(i64, String, Option<i64>, String)>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     sqlx::query_as(
         "SELECT revision, payload, cognition_head_seq, recorded_at \
          FROM knowledge_entry_revisions \
          WHERE collection = 'wren' AND entry_id = ? ORDER BY revision ASC",
     )
     .bind(entry_id)
-    .fetch_all(connection)
+    .fetch_all(executor)
     .await
     .expect("preimage rows")
 }
 
 /// Every cognition record row of one entry, in storage order.
-async fn record_rows(
-    connection: &SqlitePool,
-    entry_id: &str,
-) -> Vec<(i64, String, String, Option<i64>)> {
+async fn record_rows<'e, E>(executor: E, entry_id: &str) -> Vec<(i64, String, String, Option<i64>)>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     sqlx::query_as(
         "SELECT append_seq, record_id, payload, append_prior_shape FROM cognition_records \
          WHERE collection = 'wren' AND entry_id = ? ORDER BY append_seq ASC",
     )
     .bind(entry_id)
-    .fetch_all(connection)
+    .fetch_all(executor)
     .await
     .expect("record rows")
 }
 
-async fn stored_updated_at(connection: &SqlitePool, entry_id: &str) -> String {
+async fn stored_updated_at<'e, E>(executor: E, entry_id: &str) -> String
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     sqlx::query_scalar(
         "SELECT updated_at FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
     )
     .bind(entry_id)
-    .fetch_one(connection)
+    .fetch_one(executor)
     .await
     .expect("stored updated_at")
 }
 
-async fn stored_shape(connection: &SqlitePool, entry_id: &str, append_seq: i64) -> Option<i64> {
+async fn stored_shape<'e, E>(executor: E, entry_id: &str, append_seq: i64) -> Option<i64>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     sqlx::query_scalar(
         "SELECT append_prior_shape FROM cognition_records \
          WHERE collection = 'wren' AND entry_id = ? AND append_seq = ?",
     )
     .bind(entry_id)
     .bind(append_seq)
-    .fetch_one(connection)
+    .fetch_one(executor)
     .await
     .expect("stored append shape")
 }
 
 /// One dedicated append through its own write transaction, as the workflow's commit does.
-async fn append(connection: &SqlitePool, entry_id: &str, expected: u64, record_id: &str) -> u64 {
+async fn append(
+    connection: &mut SqliteConnection,
+    entry_id: &str,
+    expected: u64,
+    record_id: &str,
+) -> u64 {
     let mut tx = connection
         .begin_with("BEGIN IMMEDIATE")
         .await
@@ -362,7 +381,13 @@ fn adoption_destination<'a>(store: &'a MindStore, collection: &'a str) -> Adopti
 #[async_trait]
 impl KnowledgeEntryPort for AdoptionDestination<'_> {
     async fn get_knowledge_entry(&self, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
-        let mut tx = match self.store.pool().begin().await {
+        let mut lease = match self.store.connection().acquire().await {
+            Ok(lease) => lease,
+            Err(_) => {
+                return spoke_reject(SpokeRejectCode::InternalError, "begin failed", None);
+            }
+        };
+        let mut tx = match lease.begin().await {
             Ok(tx) => tx,
             Err(_) => {
                 return spoke_reject(SpokeRejectCode::InternalError, "begin failed", None);
@@ -376,7 +401,13 @@ impl KnowledgeEntryPort for AdoptionDestination<'_> {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        let mut tx = match self.store.pool().begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.store.connection().acquire().await {
+            Ok(lease) => lease,
+            Err(_) => {
+                return spoke_reject(SpokeRejectCode::InternalError, "begin failed", None);
+            }
+        };
+        let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(tx) => tx,
             Err(_) => {
                 return spoke_reject(SpokeRejectCode::InternalError, "begin failed", None);
@@ -403,32 +434,41 @@ impl AdoptionWritePort for AdoptionDestination<'_> {
     }
 }
 
-async fn stored_payload(connection: &SqlitePool, entry_id: &str) -> String {
+async fn stored_payload<'e, E>(executor: E, entry_id: &str) -> String
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     sqlx::query_scalar(
         "SELECT payload FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
     )
     .bind(entry_id)
-    .fetch_one(connection)
+    .fetch_one(executor)
     .await
     .expect("stored payload")
 }
 
-async fn stored_marker(connection: &SqlitePool, entry_id: &str) -> Option<String> {
+async fn stored_marker<'e, E>(executor: E, entry_id: &str) -> Option<String>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     sqlx::query_scalar(
         "SELECT superseded_by FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
     )
     .bind(entry_id)
-    .fetch_one(connection)
+    .fetch_one(executor)
     .await
     .expect("stored marker")
 }
 
-async fn stored_revision(connection: &SqlitePool, entry_id: &str) -> i64 {
+async fn stored_revision<'e, E>(executor: E, entry_id: &str) -> i64
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     sqlx::query_scalar(
         "SELECT revision FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
     )
     .bind(entry_id)
-    .fetch_one(connection)
+    .fetch_one(executor)
     .await
     .expect("stored revision")
 }
@@ -436,7 +476,7 @@ async fn stored_revision(connection: &SqlitePool, entry_id: &str) -> i64 {
 /// Everything a refused write must leave untouched: the payload, the marker, the revision, the
 /// preimages and the record rows.
 async fn stored_state(
-    connection: &SqlitePool,
+    connection: &mut SqliteConnection,
     entry_id: &str,
 ) -> (
     String,
@@ -446,18 +486,21 @@ async fn stored_state(
     Vec<(i64, String, String, Option<i64>)>,
 ) {
     (
-        stored_payload(connection, entry_id).await,
-        stored_marker(connection, entry_id).await,
-        stored_revision(connection, entry_id).await,
-        revision_rows(connection, entry_id).await,
-        record_rows(connection, entry_id).await,
+        stored_payload(&mut *connection, entry_id).await,
+        stored_marker(&mut *connection, entry_id).await,
+        stored_revision(&mut *connection, entry_id).await,
+        revision_rows(&mut *connection, entry_id).await,
+        record_rows(&mut *connection, entry_id).await,
     )
 }
 
-async fn stored_revoked_at(connection: &SqlitePool, entry_id: &str) -> Option<String> {
+async fn stored_revoked_at<'e, E>(executor: E, entry_id: &str) -> Option<String>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     sqlx::query_scalar("SELECT revoked_at FROM knowledge_entries WHERE entry_id = ?1")
         .bind(entry_id)
-        .fetch_one(connection)
+        .fetch_one(executor)
         .await
         .expect("the revoked_at marker")
 }
@@ -490,7 +533,8 @@ fn adopted_elsewhere(entry_id: &str, shared_id: &str, revision: u64) -> Knowledg
 /// Resolve `requested`'s retirement chain over real rows in one read transaction, the way the
 /// adoption port's two closures share theirs.
 async fn resolve_chain(store: &MindStore, requested: &str) -> SpokeResult<RetirementTerminal> {
-    let mut tx = store.pool().begin().await.expect("begin chain read");
+    let mut lease = hold(store).await;
+    let mut tx = lease.begin().await.expect("begin chain read");
     let cell = tokio::sync::Mutex::new(&mut tx);
     let requested = {
         let mut guard = cell.lock().await;
@@ -649,8 +693,8 @@ async fn a_retirement_chain_resolves_to_its_live_terminal() {
             "create a cycle member",
         );
     }
-    let mut seed = store
-        .pool()
+    let mut lease = hold(&store).await;
+    let mut seed = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin cycle seed");
@@ -666,6 +710,7 @@ async fn a_retirement_chain_resolves_to_its_live_terminal() {
         .expect("seed the cycle marker");
     }
     seed.commit().await.expect("commit the cycle seed");
+    drop(lease);
     assert_eq!(
         expect_source_retired(resolve_chain(&store, "ke_a").await),
         vec!["ke_a".to_string(), "ke_b".to_string(), "ke_a".to_string()],
@@ -683,18 +728,19 @@ async fn a_retirement_chain_resolves_to_its_live_terminal() {
 async fn a_retirement_payload_fault_is_not_absence() {
     let path = database_path("retirement-payload-fault");
     let store = MindStore::open(&path).await.expect("open store");
-    let seed = second_connection(&path).await;
+    let mut seed = second_connection(&path).await;
     sqlx::query(
         "INSERT INTO knowledge_entries \
          (collection, entry_id, revision, payload, created_at, updated_at) \
          VALUES ('wren', 'ke_broken', 1, '{ not an entry', \
                  '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
     )
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("seed an undecodable stored payload");
 
-    let mut tx = store.pool().begin().await.expect("begin a fault read");
+    let mut seed_lease = hold(&store).await;
+    let mut tx = seed_lease.begin().await.expect("begin a fault read");
     let broken = load_retirement_entry(&mut tx, "wren", "wren", "ke_broken").await;
     assert_eq!(
         expect_reject(broken, "an undecodable payload"),
@@ -707,8 +753,9 @@ async fn a_retirement_payload_fault_is_not_absence() {
     );
     assert!(missing.is_none(), "an absent row stays absence");
     drop(tx);
+    drop(seed_lease);
 
-    seed.close().await;
+    seed.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -717,13 +764,11 @@ async fn a_retirement_payload_fault_is_not_absence() {
 /// return for a missing row.
 #[tokio::test]
 async fn a_retirement_read_fault_is_not_absence() {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
+    let mut connection = SqliteConnection::connect("sqlite::memory:")
         .await
         .expect("open an empty database");
 
-    let mut tx = pool.begin().await.expect("begin a fault read");
+    let mut tx = connection.begin().await.expect("begin a fault read");
     let entry = load_retirement_entry(&mut tx, "wren", "wren", "ke_live").await;
     assert_eq!(
         expect_reject(entry, "a read of a missing table"),
@@ -735,7 +780,7 @@ async fn a_retirement_read_fault_is_not_absence() {
         SpokeRejectCode::InternalError
     );
     drop(tx);
-    pool.close().await;
+    connection.close().await.expect("close the empty database");
 }
 
 #[tokio::test]
@@ -766,7 +811,7 @@ async fn create_assigns_revision_one() {
 async fn a_fractional_revision_is_refused_by_the_schema() {
     let path = database_path("fractional-revision");
     let store = MindStore::open(&path).await.expect("open store");
-    let seed = second_connection(&path).await;
+    let mut seed = second_connection(&path).await;
     let mut live = entry_with("ke_gate", "closed after dusk");
     live.revision = Some(1);
     let payload = serde_json::to_string(&live).expect("entry serializes");
@@ -777,7 +822,7 @@ async fn a_fractional_revision_is_refused_by_the_schema() {
          VALUES ('wren', 'ke_gate', 1.5, ?, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
     )
     .bind(&payload)
-    .execute(&seed)
+    .execute(&mut seed)
     .await;
     assert!(refused.is_err(), "a fractional revision is refused");
 
@@ -787,7 +832,7 @@ async fn a_fractional_revision_is_refused_by_the_schema() {
          VALUES ('wren', 'ke_gate', 1, ?, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
     )
     .bind(&payload)
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("seed the integral row");
 
@@ -797,7 +842,7 @@ async fn a_fractional_revision_is_refused_by_the_schema() {
          VALUES ('wren', 'ke_gate', 1.5, ?, NULL, '2026-11-21T00:00:00Z')",
     )
     .bind(&payload)
-    .execute(&seed)
+    .execute(&mut seed)
     .await;
     assert!(
         refused.is_err(),
@@ -808,11 +853,11 @@ async fn a_fractional_revision_is_refused_by_the_schema() {
         "UPDATE knowledge_entries SET history_floor_revision = 1.5 \
          WHERE collection = 'wren' AND entry_id = 'ke_gate'",
     )
-    .execute(&seed)
+    .execute(&mut seed)
     .await;
     assert!(refused.is_err(), "a fractional history floor is refused");
 
-    seed.close().await;
+    seed.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -887,12 +932,12 @@ async fn update_keeps_the_stored_creation_instant_in_the_payload() {
     update.created_at = Some("2026-03-04T05:06:07Z".parse().expect("valid RFC 3339"));
     let updated = expect_ok(port.put_knowledge_entry(update, Some(1)).await, "update");
 
-    let connection = second_connection(&path).await;
+    let mut connection = second_connection(&path).await;
     let stored: String = sqlx::query_scalar(
         "SELECT created_at FROM knowledge_entries \
          WHERE collection = 'wren' AND entry_id = 'ke_gate'",
     )
-    .fetch_one(&connection)
+    .fetch_one(&mut connection)
     .await
     .expect("stored creation instant");
     assert_eq!(
@@ -1061,20 +1106,16 @@ async fn cross_handle_cas_lets_exactly_one_writer_win() {
 async fn put_takes_the_write_reservation_before_the_claim_read() {
     let path = database_path("reservation");
     let store = MindStore::open(&path).await.expect("open store");
-    let port = ScopedKnowledgeStore::new(
-        SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&path)
-                    .busy_timeout(Duration::ZERO),
-            )
+    {
+        let mut lease = hold(&store).await;
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(&mut *lease)
             .await
-            .expect("open zero-timeout port pool"),
-        KnowledgeScope::new("wren"),
-    );
+            .expect("zero the port's busy timeout");
+    }
+    let port = ScopedKnowledgeStore::new(store.connection(), KnowledgeScope::new("wren"));
 
-    let holder = second_connection(&path).await;
+    let mut holder = second_connection(&path).await;
     let reservation = holder
         .begin_with("BEGIN IMMEDIATE")
         .await
@@ -1107,7 +1148,7 @@ async fn put_takes_the_write_reservation_before_the_claim_read() {
         .rollback()
         .await
         .expect("release the write reservation");
-    holder.close().await;
+    holder.close().await.expect("close the test connection");
 
     let created = expect_ok(
         port.put_knowledge_entry(entry_with("ke_gate", "closed after dusk"), None)
@@ -1251,7 +1292,7 @@ async fn a_create_saves_no_preimage() {
     let path = database_path("revision-create");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(entry_with("ke_gate", "closed after dusk"), None)
@@ -1271,10 +1312,10 @@ async fn a_create_saves_no_preimage() {
         "create an entry with a record",
     );
 
-    assert!(revision_rows(&reader, "ke_gate").await.is_empty());
-    assert!(revision_rows(&reader, "ke_signal").await.is_empty());
+    assert!(revision_rows(&mut reader, "ke_gate").await.is_empty());
+    assert!(revision_rows(&mut reader, "ke_signal").await.is_empty());
 
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1284,7 +1325,7 @@ async fn every_update_saves_the_replaced_revision_in_order() {
     let path = database_path("revision-order");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     let created = expect_ok(
         port.put_knowledge_entry(
@@ -1295,7 +1336,7 @@ async fn every_update_saves_the_replaced_revision_in_order() {
         "create",
     );
     let mut observed = vec![as_json(&created)];
-    let mut written_at = vec![stored_updated_at(&reader, "ke_gate").await];
+    let mut written_at = vec![stored_updated_at(&mut reader, "ke_gate").await];
     for (base, summary) in [
         (1u64, "closed from dusk to dawn"),
         (2, "closed until the bell"),
@@ -1307,10 +1348,10 @@ async fn every_update_saves_the_replaced_revision_in_order() {
             "update",
         );
         observed.push(as_json(&updated));
-        written_at.push(stored_updated_at(&reader, "ke_gate").await);
+        written_at.push(stored_updated_at(&mut reader, "ke_gate").await);
     }
 
-    let rows = revision_rows(&reader, "ke_gate").await;
+    let rows = revision_rows(&mut reader, "ke_gate").await;
     assert_eq!(
         rows.len(),
         3,
@@ -1335,7 +1376,7 @@ async fn every_update_saves_the_replaced_revision_in_order() {
         );
     }
 
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1345,7 +1386,7 @@ async fn a_full_put_with_a_record_suffix_saves_its_preimage() {
     let path = database_path("revision-full-put");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     let created = expect_ok(
         port.put_knowledge_entry(
@@ -1370,7 +1411,7 @@ async fn a_full_put_with_a_record_suffix_saves_its_preimage() {
     assert_eq!(updated.revision, Some(2));
     assert_eq!(record_ids(&updated), ["cog_first"]);
 
-    let rows = revision_rows(&reader, "ke_gate").await;
+    let rows = revision_rows(&mut reader, "ke_gate").await;
     assert_eq!(
         rows.len(),
         1,
@@ -1383,12 +1424,12 @@ async fn a_full_put_with_a_record_suffix_saves_its_preimage() {
     );
     assert_eq!(rows[0].2, None);
     assert_eq!(
-        stored_shape(&reader, "ke_gate", 1).await,
+        stored_shape(&mut reader, "ke_gate", 1).await,
         None,
         "a record a full put committed carries no append classification"
     );
 
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1398,7 +1439,7 @@ async fn a_dedicated_append_saves_no_preimage_and_is_classified() {
     let path = database_path("revision-append");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let writer = second_connection(&path).await;
+    let mut writer = second_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(
@@ -1408,14 +1449,14 @@ async fn a_dedicated_append_saves_no_preimage_and_is_classified() {
         .await,
         "create",
     );
-    assert_eq!(append(&writer, "ke_gate", 1, "cog_first").await, 2);
+    assert_eq!(append(&mut writer, "ke_gate", 1, "cog_first").await, 2);
 
     assert!(
-        revision_rows(&writer, "ke_gate").await.is_empty(),
+        revision_rows(&mut writer, "ke_gate").await.is_empty(),
         "a dedicated append displaces no revision"
     );
     assert_eq!(
-        stored_shape(&writer, "ke_gate", 1).await,
+        stored_shape(&mut writer, "ke_gate", 1).await,
         Some(0),
         "the module kept its records member"
     );
@@ -1423,7 +1464,7 @@ async fn a_dedicated_append_saves_no_preimage_and_is_classified() {
     assert_eq!(live.revision, Some(2));
     assert_eq!(record_ids(&live), ["cog_first"]);
 
-    writer.close().await;
+    writer.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1433,7 +1474,7 @@ async fn a_refused_or_rolled_back_write_leaves_no_preimage() {
     let path = database_path("revision-refused");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let writer = second_connection(&path).await;
+    let mut writer = second_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(
@@ -1500,11 +1541,11 @@ async fn a_refused_or_rolled_back_write_leaves_no_preimage() {
         .expect("roll back the caller transaction");
 
     assert!(
-        revision_rows(&writer, "ke_gate").await.is_empty(),
+        revision_rows(&mut writer, "ke_gate").await.is_empty(),
         "no refused or rolled-back write leaves a preimage"
     );
     assert!(
-        record_rows(&writer, "ke_gate")
+        record_rows(&mut writer, "ke_gate")
             .await
             .iter()
             .all(|(_, record_id, _, _)| record_id != "cog_second"),
@@ -1514,7 +1555,7 @@ async fn a_refused_or_rolled_back_write_leaves_no_preimage() {
     assert_eq!(live.revision, Some(1));
     assert_eq!(record_ids(&live), ["cog_first"]);
 
-    writer.close().await;
+    writer.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1524,7 +1565,7 @@ async fn every_assigned_revision_replays_the_dto_it_observed() {
     let path = database_path("replay");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let writer = second_connection(&path).await;
+    let mut writer = second_connection(&path).await;
 
     let created = expect_ok(
         port.put_knowledge_entry(cognition_entry("ke_gate", "first", Vec::new()), None)
@@ -1536,12 +1577,12 @@ async fn every_assigned_revision_replays_the_dto_it_observed() {
             .await,
         "second revision",
     );
-    assert_eq!(append(&writer, "ke_gate", 2, "cog_first").await, 3);
+    assert_eq!(append(&mut writer, "ke_gate", 2, "cog_first").await, 3);
     let third = expect_ok(
         port.get_knowledge_entry("ke_gate").await,
         "read after the first append",
     );
-    assert_eq!(append(&writer, "ke_gate", 3, "cog_second").await, 4);
+    assert_eq!(append(&mut writer, "ke_gate", 3, "cog_second").await, 4);
     let fourth = expect_ok(
         port.get_knowledge_entry("ke_gate").await,
         "read after the second append",
@@ -1599,8 +1640,8 @@ async fn every_assigned_revision_replays_the_dto_it_observed() {
     );
     assert_eq!(as_json(&replayed_current), as_json(&current));
 
-    let saved_revisions = revision_rows(&writer, "ke_gate").await;
-    let saved_records = record_rows(&writer, "ke_gate").await;
+    let saved_revisions = revision_rows(&mut writer, "ke_gate").await;
+    let saved_records = record_rows(&mut writer, "ke_gate").await;
     for revision in 1..=5 {
         expect_ok(
             port.get_entry_at_revision("ke_gate", revision).await,
@@ -1608,17 +1649,17 @@ async fn every_assigned_revision_replays_the_dto_it_observed() {
         );
     }
     assert_eq!(
-        revision_rows(&writer, "ke_gate").await,
+        revision_rows(&mut writer, "ke_gate").await,
         saved_revisions,
         "replays never rewrite saved preimages"
     );
     assert_eq!(
-        record_rows(&writer, "ke_gate").await,
+        record_rows(&mut writer, "ke_gate").await,
         saved_records,
         "replays never rewrite committed records"
     );
 
-    writer.close().await;
+    writer.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1659,7 +1700,7 @@ async fn replay_reverses_the_first_append_on_a_module_less_entry() {
     let path = database_path("replay-shape-one");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let writer = second_connection(&path).await;
+    let mut writer = second_connection(&path).await;
 
     let created = expect_ok(
         port.put_knowledge_entry(entry_with("ke_gate", "closed after dusk"), None)
@@ -1667,7 +1708,7 @@ async fn replay_reverses_the_first_append_on_a_module_less_entry() {
         "create a module-less entry",
     );
     assert!(module_of(&created).is_none());
-    assert_eq!(append(&writer, "ke_gate", 1, "cog_first").await, 2);
+    assert_eq!(append(&mut writer, "ke_gate", 1, "cog_first").await, 2);
 
     let replayed = expect_ok(
         port.get_entry_at_revision("ke_gate", 1).await,
@@ -1685,7 +1726,7 @@ async fn replay_reverses_the_first_append_on_a_module_less_entry() {
     );
     assert_eq!(record_ids(&current), ["cog_first"]);
 
-    writer.close().await;
+    writer.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1695,7 +1736,7 @@ async fn replay_keeps_the_other_members_when_the_first_append_added_records() {
     let path = database_path("replay-shape-two");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let writer = second_connection(&path).await;
+    let mut writer = second_connection(&path).await;
 
     let world_facts = json!([{"kind": "world_fact", "world_fact_id": "wf_gate"}]);
     let extensions = json!({"mindcore_test": {"viewpoint": "studio"}});
@@ -1714,13 +1755,13 @@ async fn replay_keeps_the_other_members_when_the_first_append_added_records() {
          VALUES ('wren', 'ke_gate', 1, ?, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
     )
     .bind(serde_json::to_string(&live).expect("entry serializes"))
-    .execute(&writer)
+    .execute(&mut writer)
     .await
     .expect("seed the pre-append entry");
 
-    assert_eq!(append(&writer, "ke_gate", 1, "cog_first").await, 2);
+    assert_eq!(append(&mut writer, "ke_gate", 1, "cog_first").await, 2);
     assert_eq!(
-        stored_shape(&writer, "ke_gate", 1).await,
+        stored_shape(&mut writer, "ke_gate", 1).await,
         Some(2),
         "the append classifies the module it found without records"
     );
@@ -1752,7 +1793,7 @@ async fn replay_keeps_the_other_members_when_the_first_append_added_records() {
     );
     assert_eq!(record_ids(&current), ["cog_first"]);
 
-    writer.close().await;
+    writer.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1762,7 +1803,7 @@ async fn replay_refuses_a_gap_its_append_metadata_contradicts() {
     let path = database_path("replay-contradicted-gap");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let seed = second_connection(&path).await;
+    let mut seed = second_connection(&path).await;
 
     let mut live = cognition_entry("ke_gate", "current", Vec::new());
     live.revision = Some(3);
@@ -1772,7 +1813,7 @@ async fn replay_refuses_a_gap_its_append_metadata_contradicts() {
          VALUES ('wren', 'ke_gate', 3, ?, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
     )
     .bind(serde_json::to_string(&live).expect("entry serializes"))
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("seed the live entry");
     for (append_seq, record_id, shape) in [(1, "cog_first", Some(0)), (2, "cog_second", None)] {
@@ -1785,7 +1826,7 @@ async fn replay_refuses_a_gap_its_append_metadata_contradicts() {
         .bind(record_id)
         .bind(serde_json::to_string(&belief("ke_gate", record_id)).expect("record serializes"))
         .bind(shape)
-        .execute(&seed)
+        .execute(&mut seed)
         .await
         .expect("seed the record row");
     }
@@ -1793,7 +1834,7 @@ async fn replay_refuses_a_gap_its_append_metadata_contradicts() {
         "UPDATE knowledge_entries SET cognition_head_seq = 2 \
          WHERE collection = 'wren' AND entry_id = 'ke_gate'",
     )
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("point the head at the records");
 
@@ -1805,7 +1846,7 @@ async fn replay_refuses_a_gap_its_append_metadata_contradicts() {
         SpokeRejectCode::InternalError
     );
 
-    seed.close().await;
+    seed.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1815,7 +1856,7 @@ async fn replay_refuses_a_fractional_position_masking_a_missing_one() {
     let path = database_path("replay-fractional-gap");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let seed = second_connection(&path).await;
+    let mut seed = second_connection(&path).await;
 
     let mut live = cognition_entry("ke_gate", "current", Vec::new());
     live.revision = Some(4);
@@ -1825,7 +1866,7 @@ async fn replay_refuses_a_fractional_position_masking_a_missing_one() {
          VALUES ('wren', 'ke_gate', 4, ?, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
     )
     .bind(serde_json::to_string(&live).expect("entry serializes"))
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("seed the live entry");
     sqlx::query(
@@ -1836,7 +1877,7 @@ async fn replay_refuses_a_fractional_position_masking_a_missing_one() {
     .bind(1.5f64)
     .bind("cog_fractional")
     .bind(serde_json::to_string(&belief("ke_gate", "cog_fractional")).expect("record serializes"))
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("seed the fractional record row");
     sqlx::query(
@@ -1847,14 +1888,14 @@ async fn replay_refuses_a_fractional_position_masking_a_missing_one() {
     .bind(3i64)
     .bind("cog_integral")
     .bind(serde_json::to_string(&belief("ke_gate", "cog_integral")).expect("record serializes"))
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("seed the record row the head points at");
     sqlx::query(
         "UPDATE knowledge_entries SET cognition_head_seq = 3 \
          WHERE collection = 'wren' AND entry_id = 'ke_gate'",
     )
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("point the head at the integral position");
 
@@ -1866,7 +1907,7 @@ async fn replay_refuses_a_fractional_position_masking_a_missing_one() {
         SpokeRejectCode::InternalError
     );
 
-    seed.close().await;
+    seed.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1876,7 +1917,7 @@ async fn replay_refuses_a_fractional_position_beside_every_expected_one() {
     let path = database_path("replay-fractional-extra");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let seed = second_connection(&path).await;
+    let mut seed = second_connection(&path).await;
 
     let mut live = cognition_entry("ke_gate", "current", Vec::new());
     live.revision = Some(3);
@@ -1886,7 +1927,7 @@ async fn replay_refuses_a_fractional_position_beside_every_expected_one() {
          VALUES ('wren', 'ke_gate', 3, ?, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
     )
     .bind(serde_json::to_string(&live).expect("entry serializes"))
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("seed the live entry");
     for (append_seq, record_id) in [(1i64, "cog_first"), (2i64, "cog_second")] {
@@ -1898,7 +1939,7 @@ async fn replay_refuses_a_fractional_position_beside_every_expected_one() {
         .bind(append_seq)
         .bind(record_id)
         .bind(serde_json::to_string(&belief("ke_gate", record_id)).expect("record serializes"))
-        .execute(&seed)
+        .execute(&mut seed)
         .await
         .expect("seed the record row");
     }
@@ -1910,14 +1951,14 @@ async fn replay_refuses_a_fractional_position_beside_every_expected_one() {
     .bind(1.5f64)
     .bind("cog_fractional")
     .bind(serde_json::to_string(&belief("ke_gate", "cog_fractional")).expect("record serializes"))
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("seed the fractional record row");
     sqlx::query(
         "UPDATE knowledge_entries SET cognition_head_seq = 2 \
          WHERE collection = 'wren' AND entry_id = 'ke_gate'",
     )
-    .execute(&seed)
+    .execute(&mut seed)
     .await
     .expect("point the head at the crossed positions");
 
@@ -1929,7 +1970,7 @@ async fn replay_refuses_a_fractional_position_beside_every_expected_one() {
         SpokeRejectCode::InternalError
     );
 
-    seed.close().await;
+    seed.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -1939,7 +1980,7 @@ async fn an_exhausted_revision_space_is_refused_before_any_write() {
     let path = database_path("revision-exhausted");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let writer = second_connection(&path).await;
+    let mut writer = second_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(cognition_entry("ke_gate", "first", Vec::new()), None)
@@ -1951,11 +1992,11 @@ async fn an_exhausted_revision_space_is_refused_before_any_write() {
          WHERE collection = 'wren' AND entry_id = 'ke_gate'",
     )
     .bind(i64::MAX)
-    .execute(&writer)
+    .execute(&mut writer)
     .await
     .expect("seed the last storable revision");
-    let preimages = revision_rows(&writer, "ke_gate").await;
-    let records = record_rows(&writer, "ke_gate").await;
+    let preimages = revision_rows(&mut writer, "ke_gate").await;
+    let records = record_rows(&mut writer, "ke_gate").await;
 
     let full_put = port
         .put_knowledge_entry(
@@ -1993,22 +2034,22 @@ async fn an_exhausted_revision_space_is_refused_before_any_write() {
     let stored: i64 = sqlx::query_scalar(
         "SELECT revision FROM knowledge_entries WHERE collection = 'wren' AND entry_id = 'ke_gate'",
     )
-    .fetch_one(&writer)
+    .fetch_one(&mut writer)
     .await
     .expect("stored revision");
     assert_eq!(stored, i64::MAX, "a refused write leaves the revision");
     assert_eq!(
-        revision_rows(&writer, "ke_gate").await,
+        revision_rows(&mut writer, "ke_gate").await,
         preimages,
         "a refused write saves no preimage"
     );
     assert_eq!(
-        record_rows(&writer, "ke_gate").await,
+        record_rows(&mut writer, "ke_gate").await,
         records,
         "a refused write inserts no record row"
     );
 
-    writer.close().await;
+    writer.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -2018,7 +2059,7 @@ async fn deleting_a_headless_parent_with_history_is_refused() {
     let path = database_path("revision-parent-delete");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let enforcing = foreign_keys_connection(&path).await;
+    let mut enforcing = foreign_keys_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(entry_with("ke_gate", "first"), None)
@@ -2030,25 +2071,25 @@ async fn deleting_a_headless_parent_with_history_is_refused() {
             .await,
         "second revision",
     );
-    let saved = revision_rows(&enforcing, "ke_gate").await;
+    let saved = revision_rows(&mut enforcing, "ke_gate").await;
     assert_eq!(saved.len(), 1, "the update saved one preimage");
 
     let deleted = sqlx::query(
         "DELETE FROM knowledge_entries WHERE collection = 'wren' AND entry_id = 'ke_gate'",
     )
-    .execute(&enforcing)
+    .execute(&mut enforcing)
     .await;
     assert!(
         deleted.is_err(),
         "the non-cascading parent key refuses the delete"
     );
     assert_eq!(
-        revision_rows(&enforcing, "ke_gate").await,
+        revision_rows(&mut enforcing, "ke_gate").await,
         saved,
         "the preimage survives the refused delete"
     );
 
-    enforcing.close().await;
+    enforcing.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -2058,7 +2099,7 @@ async fn supersede_marks_only_the_source_and_saves_its_preimage() {
     let path = database_path("supersede-mark");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(
@@ -2077,10 +2118,10 @@ async fn supersede_marks_only_the_source_and_saves_its_preimage() {
             .await,
         "create the target",
     );
-    let source_payload = stored_payload(&reader, "ke_old_gate").await;
-    let source_written_at = stored_updated_at(&reader, "ke_old_gate").await;
-    let target_payload = stored_payload(&reader, "ke_new_gate").await;
-    let records = record_rows(&reader, "ke_old_gate").await;
+    let source_payload = stored_payload(&mut reader, "ke_old_gate").await;
+    let source_written_at = stored_updated_at(&mut reader, "ke_old_gate").await;
+    let target_payload = stored_payload(&mut reader, "ke_new_gate").await;
+    let records = record_rows(&mut reader, "ke_old_gate").await;
 
     let assigned = expect_ok(
         supersede(&port, "ke_old_gate", 1, "ke_new_gate").await,
@@ -2088,13 +2129,13 @@ async fn supersede_marks_only_the_source_and_saves_its_preimage() {
     );
     assert_eq!(assigned, 2, "marking advances the source revision");
     assert_eq!(
-        stored_marker(&reader, "ke_old_gate").await.as_deref(),
+        stored_marker(&mut reader, "ke_old_gate").await.as_deref(),
         Some("ke_new_gate")
     );
-    assert_eq!(stored_revision(&reader, "ke_old_gate").await, 2);
+    assert_eq!(stored_revision(&mut reader, "ke_old_gate").await, 2);
 
     let marked: KnowledgeEntry =
-        serde_json::from_str(&stored_payload(&reader, "ke_old_gate").await)
+        serde_json::from_str(&stored_payload(&mut reader, "ke_old_gate").await)
             .expect("the marked payload is an entry");
     assert_eq!(marked.revision, Some(2));
     assert_eq!(summary_of(&marked), Some("the gate was closed"));
@@ -2102,10 +2143,10 @@ async fn supersede_marks_only_the_source_and_saves_its_preimage() {
         record_ids(&marked).is_empty(),
         "the payload keeps the envelope only"
     );
-    assert_eq!(record_rows(&reader, "ke_old_gate").await, records);
-    assert!(stored_updated_at(&reader, "ke_old_gate").await > source_written_at);
+    assert_eq!(record_rows(&mut reader, "ke_old_gate").await, records);
+    assert!(stored_updated_at(&mut reader, "ke_old_gate").await > source_written_at);
 
-    let saved = revision_rows(&reader, "ke_old_gate").await;
+    let saved = revision_rows(&mut reader, "ke_old_gate").await;
     assert_eq!(saved.len(), 1, "marking saves one preimage");
     assert_eq!(saved[0].0, 1);
     assert_eq!(
@@ -2118,13 +2159,16 @@ async fn supersede_marks_only_the_source_and_saves_its_preimage() {
         "the preimage carries the instant the replaced state was written"
     );
 
-    assert_eq!(stored_marker(&reader, "ke_new_gate").await, None);
-    assert_eq!(stored_revision(&reader, "ke_new_gate").await, 1);
-    assert_eq!(stored_payload(&reader, "ke_new_gate").await, target_payload);
-    assert!(revision_rows(&reader, "ke_new_gate").await.is_empty());
+    assert_eq!(stored_marker(&mut reader, "ke_new_gate").await, None);
+    assert_eq!(stored_revision(&mut reader, "ke_new_gate").await, 1);
+    assert_eq!(
+        stored_payload(&mut reader, "ke_new_gate").await,
+        target_payload
+    );
+    assert!(revision_rows(&mut reader, "ke_new_gate").await.is_empty());
 
     store.close().await;
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     remove_database(&path);
 }
 
@@ -2134,7 +2178,7 @@ async fn supersede_refusals_change_neither_row() {
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
     let studio = store.knowledge(KnowledgeScope::new("studio"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     for entry_id in ["ke_source", "ke_target", "ke_retired"] {
         expect_ok(
@@ -2154,9 +2198,9 @@ async fn supersede_refusals_change_neither_row() {
         "mark the retired entry",
     );
 
-    let source = stored_state(&reader, "ke_source").await;
-    let target = stored_state(&reader, "ke_target").await;
-    let retired = stored_state(&reader, "ke_retired").await;
+    let source = stored_state(&mut reader, "ke_source").await;
+    let target = stored_state(&mut reader, "ke_target").await;
+    let retired = stored_state(&mut reader, "ke_retired").await;
 
     let stale = supersede(&port, "ke_source", 2, "ke_target").await;
     assert_eq!(
@@ -2189,9 +2233,9 @@ async fn supersede_refusals_change_neither_row() {
         SpokeRejectCode::InvalidInput
     );
 
-    assert_eq!(stored_state(&reader, "ke_source").await, source);
-    assert_eq!(stored_state(&reader, "ke_target").await, target);
-    assert_eq!(stored_state(&reader, "ke_retired").await, retired);
+    assert_eq!(stored_state(&mut reader, "ke_source").await, source);
+    assert_eq!(stored_state(&mut reader, "ke_target").await, target);
+    assert_eq!(stored_state(&mut reader, "ke_retired").await, retired);
 
     expect_ok(
         supersede(&port, "ke_source", 1, "ke_target").await,
@@ -2202,11 +2246,11 @@ async fn supersede_refusals_change_neither_row() {
         expect_reject(cycle, "cycle-closing successor"),
         SpokeRejectCode::InvalidInput
     );
-    assert_eq!(stored_marker(&reader, "ke_target").await, None);
-    assert_eq!(stored_revision(&reader, "ke_target").await, 1);
+    assert_eq!(stored_marker(&mut reader, "ke_target").await, None);
+    assert_eq!(stored_revision(&mut reader, "ke_target").await, 1);
 
     store.close().await;
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     remove_database(&path);
 }
 
@@ -2215,7 +2259,7 @@ async fn a_superseded_entry_refuses_puts_and_appends() {
     let path = database_path("supersede-writes");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(
@@ -2238,7 +2282,7 @@ async fn a_superseded_entry_refuses_puts_and_appends() {
         supersede(&port, "ke_source", 1, "ke_target").await,
         "mark the source",
     );
-    let marked = stored_state(&reader, "ke_source").await;
+    let marked = stored_state(&mut reader, "ke_source").await;
 
     let conditional = port
         .put_knowledge_entry(
@@ -2284,13 +2328,13 @@ async fn a_superseded_entry_refuses_puts_and_appends() {
     tx.rollback().await.expect("roll back the refused append");
 
     assert_eq!(
-        stored_state(&reader, "ke_source").await,
+        stored_state(&mut reader, "ke_source").await,
         marked,
         "a refused write changes no row, record or preimage"
     );
 
     store.close().await;
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     remove_database(&path);
 }
 
@@ -2302,7 +2346,7 @@ async fn a_retired_row_refuses_the_put_before_the_anchor_gates() {
     let path = database_path("retired-put-order");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(entry_with("ke_revoked_fact", "withdraw me"), None)
@@ -2329,8 +2373,8 @@ async fn a_retired_row_refuses_the_put_before_the_anchor_gates() {
     );
 
     for entry_id in ["ke_revoked_fact", "ke_superseded_fact"] {
-        let before = stored_state(&reader, entry_id).await;
-        let revoked_before = stored_revoked_at(&reader, entry_id).await;
+        let before = stored_state(&mut reader, entry_id).await;
+        let revoked_before = stored_revoked_at(&mut reader, entry_id).await;
         let mut entry = entry_with(entry_id, "anchor-less overwrite");
         entry.source_anchor = None;
         let reject = match port.put_knowledge_entry(entry, Some(2)).await {
@@ -2347,19 +2391,19 @@ async fn a_retired_row_refuses_the_put_before_the_anchor_gates() {
             "{entry_id}: the retired refusal leaks no marker detail"
         );
         assert_eq!(
-            stored_state(&reader, entry_id).await,
+            stored_state(&mut reader, entry_id).await,
             before,
             "{entry_id}: the refused put changes no row"
         );
         assert_eq!(
-            stored_revoked_at(&reader, entry_id).await,
+            stored_revoked_at(&mut reader, entry_id).await,
             revoked_before,
             "{entry_id}: the refused put changes no revocation marker"
         );
     }
 
     store.close().await;
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     remove_database(&path);
 }
 
@@ -2368,7 +2412,7 @@ async fn a_failed_supersede_leaves_no_marker() {
     let path = database_path("supersede-rollback");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(entry_with("ke_source", "the gate was closed"), None)
@@ -2385,25 +2429,25 @@ async fn a_failed_supersede_leaves_no_marker() {
          (collection, entry_id, revision, payload, cognition_head_seq, recorded_at) \
          VALUES ('wren', 'ke_source', 1, '{}', NULL, '2026-11-20T09:00:00.000000000Z')",
     )
-    .execute(&reader)
+    .execute(&mut reader)
     .await
     .expect("seed a contradictory preimage");
 
-    let before = stored_state(&reader, "ke_source").await;
+    let before = stored_state(&mut reader, "ke_source").await;
     let failed = supersede(&port, "ke_source", 1, "ke_target").await;
     assert_eq!(
         expect_reject(failed, "marking against a contradictory history"),
         SpokeRejectCode::InternalError
     );
     assert_eq!(
-        stored_state(&reader, "ke_source").await,
+        stored_state(&mut reader, "ke_source").await,
         before,
         "the failed marking rolls back"
     );
-    assert_eq!(stored_marker(&reader, "ke_source").await, None);
+    assert_eq!(stored_marker(&mut reader, "ke_source").await, None);
 
     store.close().await;
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     remove_database(&path);
 }
 
@@ -2414,7 +2458,7 @@ async fn the_supersede_cas_reads_the_stored_revision_column() {
     let path = database_path("supersede-drift");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(entry_with("ke_target", "the gate is open"), None)
@@ -2431,34 +2475,34 @@ async fn the_supersede_cas_reads_the_stored_revision_column() {
                  '2026-11-20T09:00:00.000000000Z', '2026-11-20T09:00:00.000000000Z')",
     )
     .bind(&payload)
-    .execute(&reader)
+    .execute(&mut reader)
     .await
     .expect("seed a drifted row");
 
-    let before = stored_state(&reader, "ke_drift").await;
+    let before = stored_state(&mut reader, "ke_drift").await;
     let refused = supersede(&port, "ke_drift", 1, "ke_target").await;
     assert_eq!(
         expect_reject(refused, "stored revision column and payload disagree"),
         SpokeRejectCode::InternalError
     );
     assert_eq!(
-        stored_state(&reader, "ke_drift").await,
+        stored_state(&mut reader, "ke_drift").await,
         before,
         "a refused marking changes nothing"
     );
-    assert_eq!(stored_marker(&reader, "ke_drift").await, None);
+    assert_eq!(stored_marker(&mut reader, "ke_drift").await, None);
     assert_eq!(
-        stored_revision(&reader, "ke_drift").await,
+        stored_revision(&mut reader, "ke_drift").await,
         2,
         "the column stays as stored"
     );
     assert!(
-        revision_rows(&reader, "ke_drift").await.is_empty(),
+        revision_rows(&mut reader, "ke_drift").await.is_empty(),
         "the refused marking saves no preimage"
     );
 
     store.close().await;
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     remove_database(&path);
 }
 
@@ -2467,7 +2511,7 @@ async fn default_reads_and_the_list_hide_a_superseded_entry() {
     let path = database_path("supersede-visibility");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     expect_ok(
         port.put_knowledge_entry(entry_with("ke_alpha", "north gate"), None)
@@ -2543,13 +2587,13 @@ async fn default_reads_and_the_list_hide_a_superseded_entry() {
             .collect::<Vec<_>>(),
         vec!["ke_alpha", "ke_zulu"]
     );
-    let header = mindcore_sqlite::read_carrier_header(&reader, "wren", "ke_mid").await;
+    let header = mindcore_sqlite::read_carrier_header(&mut reader, "wren", "ke_mid").await;
     assert_eq!(
         expect_reject(header, "carrier header of a superseded entry"),
         SpokeRejectCode::KnowledgeEntryNotFound
     );
     let live = expect_ok(
-        mindcore_sqlite::read_carrier_header(&reader, "wren", "ke_alpha").await,
+        mindcore_sqlite::read_carrier_header(&mut reader, "wren", "ke_alpha").await,
         "carrier header of a live entry",
     );
     assert_eq!(live.revision, 1);
@@ -2562,7 +2606,7 @@ async fn default_reads_and_the_list_hide_a_superseded_entry() {
     assert_eq!(record_ids(&replayed), vec!["cog_mid"]);
 
     store.close().await;
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     remove_database(&path);
 }
 
@@ -2753,7 +2797,7 @@ async fn a_local_put_preserves_a_stored_adoption_anchor_or_refuses() {
     let path = database_path("put-anchor-gate");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     let created = adopted_entry("ke_mine", "ke_shared_north_gate", 1);
     // The copy is created on the adoption path; a public create of the same payload is refused
@@ -2763,7 +2807,7 @@ async fn a_local_put_preserves_a_stored_adoption_anchor_or_refuses() {
         "create the adopted copy on the internal seam",
     );
     assert_eq!(stored.revision, Some(1));
-    let before = stored_state(&reader, "ke_mine").await;
+    let before = stored_state(&mut reader, "ke_mine").await;
 
     for (submitted, context) in [
         (
@@ -2801,7 +2845,7 @@ async fn a_local_put_preserves_a_stored_adoption_anchor_or_refuses() {
             }
         }
         assert_eq!(
-            stored_state(&reader, "ke_mine").await,
+            stored_state(&mut reader, "ke_mine").await,
             before,
             "{context}: a refused put leaves the row byte-identical"
         );
@@ -2840,7 +2884,7 @@ async fn a_local_put_preserves_a_stored_adoption_anchor_or_refuses() {
     assert!(rewritten.adoption_anchor.is_none());
 
     store.close().await;
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     remove_database(&path);
 }
 
@@ -2849,7 +2893,7 @@ async fn a_cycle_in_stored_markers_is_a_storage_failure() {
     let path = database_path("supersede-cycle");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     for entry_id in ["ke_cycle_a", "ke_cycle_b"] {
         expect_ok(
@@ -2865,7 +2909,7 @@ async fn a_cycle_in_stored_markers_is_a_storage_failure() {
         )
         .bind(successor)
         .bind(entry_id)
-        .execute(&reader)
+        .execute(&mut reader)
         .await
         .expect("seed the cyclic marker");
     }
@@ -2883,7 +2927,7 @@ async fn a_cycle_in_stored_markers_is_a_storage_failure() {
     }
 
     store.close().await;
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     remove_database(&path);
 }
 
@@ -2892,7 +2936,7 @@ async fn the_list_bound_counts_live_rows() {
     let path = database_path("supersede-bound");
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     let mut tx = reader
         .begin_with("BEGIN IMMEDIATE")
@@ -2996,7 +3040,7 @@ async fn the_list_bound_counts_live_rows() {
     );
 
     store.close().await;
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     remove_database(&path);
 }
 
@@ -3008,7 +3052,7 @@ async fn the_marker_foreign_key_binds_successors_to_the_same_collection() {
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
     let studio = store.knowledge(KnowledgeScope::new("studio"));
-    let enforcing = foreign_keys_connection(&path).await;
+    let mut enforcing = foreign_keys_connection(&path).await;
 
     for entry_id in ["ke_source", "ke_target"] {
         expect_ok(
@@ -3028,7 +3072,7 @@ async fn the_marker_foreign_key_binds_successors_to_the_same_collection() {
         "UPDATE knowledge_entries SET superseded_by = 'ke_studio' \
          WHERE collection = 'wren' AND entry_id = 'ke_source'",
     )
-    .execute(&enforcing)
+    .execute(&mut enforcing)
     .await
     .expect_err("a cross-collection successor violates the foreign key");
     assert!(
@@ -3037,7 +3081,7 @@ async fn the_marker_foreign_key_binds_successors_to_the_same_collection() {
             .is_some_and(|error| error.is_foreign_key_violation()),
         "{foreign}"
     );
-    assert_eq!(stored_marker(&enforcing, "ke_source").await, None);
+    assert_eq!(stored_marker(&mut enforcing, "ke_source").await, None);
 
     expect_ok(
         supersede(&port, "ke_source", 1, "ke_target").await,
@@ -3046,7 +3090,7 @@ async fn the_marker_foreign_key_binds_successors_to_the_same_collection() {
     let deleted = sqlx::query(
         "DELETE FROM knowledge_entries WHERE collection = 'wren' AND entry_id = 'ke_target'",
     )
-    .execute(&enforcing)
+    .execute(&mut enforcing)
     .await
     .expect_err("deleting a referenced successor violates the foreign key");
     assert!(
@@ -3056,31 +3100,34 @@ async fn the_marker_foreign_key_binds_successors_to_the_same_collection() {
         "{deleted}"
     );
     assert_eq!(
-        stored_marker(&enforcing, "ke_source").await.as_deref(),
+        stored_marker(&mut enforcing, "ke_source").await.as_deref(),
         Some("ke_target")
     );
     let rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM knowledge_entries \
          WHERE collection = 'wren' AND entry_id IN ('ke_source', 'ke_target')",
     )
-    .fetch_one(&enforcing)
+    .fetch_one(&mut enforcing)
     .await
     .expect("both rows survive");
     assert_eq!(rows, 2);
 
-    enforcing.close().await;
+    enforcing.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
 
-async fn stored_row(connection: &SqlitePool, collection: &str, entry_id: &str) -> (i64, String) {
+async fn stored_row<'e, E>(executor: E, collection: &str, entry_id: &str) -> (i64, String)
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     sqlx::query_as(
         "SELECT revision, payload FROM knowledge_entries \
          WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_one(connection)
+    .fetch_one(executor)
     .await
     .expect("stored row")
 }
@@ -3128,7 +3175,7 @@ async fn adoption_writes_one_anchored_copy_and_returns_it_on_repeat() {
     let path = database_path("adopt-repeat");
     let store = MindStore::open(&path).await.expect("open store");
     let src = store.knowledge(KnowledgeScope::new("shared"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     let shared_id = "ke_shared_north_gate";
     let mut shared = cognition_entry(
@@ -3159,7 +3206,7 @@ async fn adoption_writes_one_anchored_copy_and_returns_it_on_repeat() {
         seeded.source_anchor.is_some(),
         "the source carries an ordinary provenance anchor, so the copy's cleared one means something"
     );
-    let source_before = stored_row(&reader, "shared", shared_id).await;
+    let source_before = stored_row(&mut reader, "shared", shared_id).await;
 
     let destination_id = "ke_wren_north_gate";
     let created = match expect_ok(
@@ -3197,7 +3244,7 @@ async fn adoption_writes_one_anchored_copy_and_returns_it_on_repeat() {
     );
 
     assert_eq!(
-        stored_row(&reader, "shared", shared_id).await,
+        stored_row(&mut reader, "shared", shared_id).await,
         source_before
     );
 
@@ -3271,17 +3318,17 @@ async fn adoption_writes_one_anchored_copy_and_returns_it_on_repeat() {
         SpokeRejectCode::RevisionConflict
     );
 
-    assert_eq!(stored_row(&reader, "wren", destination_id).await.0, 1);
+    assert_eq!(stored_row(&mut reader, "wren", destination_id).await.0, 1);
     let rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
     )
     .bind(destination_id)
-    .fetch_one(&reader)
+    .fetch_one(&mut reader)
     .await
     .expect("destination row count");
     assert_eq!(rows, 1);
 
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -3292,7 +3339,7 @@ async fn adoption_answers_generic_absence_when_the_adopted_source_is_superseded(
     let store = MindStore::open(&path).await.expect("open store");
     let src = store.knowledge(KnowledgeScope::new("shared"));
     let dst = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     let shared_id = "ke_shared_gate";
     expect_ok(
@@ -3325,7 +3372,7 @@ async fn adoption_answers_generic_absence_when_the_adopted_source_is_superseded(
         supersede(&src, shared_id, 1, "ke_shared_successor").await,
         "mark the source superseded",
     );
-    let copy_before = stored_row(&reader, "wren", shared_id).await;
+    let copy_before = stored_row(&mut reader, "wren", shared_id).await;
 
     expect_source_absent(
         adopt_knowledge_entry(
@@ -3340,7 +3387,7 @@ async fn adoption_answers_generic_absence_when_the_adopted_source_is_superseded(
         "a repeat whose source turned superseded",
     );
     assert_eq!(
-        stored_row(&reader, "wren", shared_id).await,
+        stored_row(&mut reader, "wren", shared_id).await,
         copy_before,
         "the refused repeat leaves the adopted copy untouched"
     );
@@ -3352,7 +3399,7 @@ async fn adoption_answers_generic_absence_when_the_adopted_source_is_superseded(
         as_json(&adopted)
     );
 
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -3363,7 +3410,7 @@ async fn adoption_answers_one_generic_absence_for_missing_private_and_superseded
     let store = MindStore::open(&path).await.expect("open store");
     let src = store.knowledge(KnowledgeScope::new("shared"));
     let dst = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     expect_source_absent(
         adopt_knowledge_entry(
@@ -3407,7 +3454,7 @@ async fn adoption_answers_one_generic_absence_for_missing_private_and_superseded
         supersede(&src, "ke_stage_one", 1, "ke_stage_two").await,
         "mark the source superseded",
     );
-    let superseded_before = stored_row(&reader, "shared", "ke_stage_one").await;
+    let superseded_before = stored_row(&mut reader, "shared", "ke_stage_one").await;
     expect_source_absent(
         adopt_knowledge_entry(
             &src,
@@ -3421,7 +3468,7 @@ async fn adoption_answers_one_generic_absence_for_missing_private_and_superseded
         "a superseded source",
     );
     assert_eq!(
-        stored_row(&reader, "shared", "ke_stage_one").await,
+        stored_row(&mut reader, "shared", "ke_stage_one").await,
         superseded_before,
         "a refused adoption writes nothing"
     );
@@ -3431,7 +3478,7 @@ async fn adoption_answers_one_generic_absence_for_missing_private_and_superseded
         "no refusal claims the destination slot"
     );
 
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -3552,7 +3599,7 @@ async fn adoption_never_overwrites_a_destination_occupant_or_adopts_a_stale_revi
         SpokeRejectCode::KnowledgeEntryNotFound
     );
 
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -3563,7 +3610,7 @@ async fn adoption_answers_occupancy_for_a_superseded_destination_occupant() {
     let store = MindStore::open(&path).await.expect("open store");
     let src = store.knowledge(KnowledgeScope::new("shared"));
     let dst = store.knowledge(KnowledgeScope::new("wren"));
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     expect_ok(
         src.put_knowledge_entry(entry_with("ke_shared_gate", "shared fact"), None)
@@ -3581,7 +3628,7 @@ async fn adoption_answers_occupancy_for_a_superseded_destination_occupant() {
         supersede(&dst, "ke_shared_gate", 1, "ke_wren_successor").await,
         "mark the wren occupant superseded",
     );
-    let occupant_before = stored_state(&reader, "ke_shared_gate").await;
+    let occupant_before = stored_state(&mut reader, "ke_shared_gate").await;
 
     match adopt_knowledge_entry(
         &src,
@@ -3604,12 +3651,12 @@ async fn adoption_answers_occupancy_for_a_superseded_destination_occupant() {
         other => panic!("a superseded occupant must refuse the adoption, got {other:?}"),
     }
     assert_eq!(
-        stored_state(&reader, "ke_shared_gate").await,
+        stored_state(&mut reader, "ke_shared_gate").await,
         occupant_before,
         "the superseded occupant keeps its marker, payload, revision, preimages and records"
     );
 
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     store.close().await;
     remove_database(&path);
 }
@@ -3764,7 +3811,7 @@ impl KnowledgeEntryPort for FixedSource {
 struct GatedDestination {
     inner: ScopedKnowledgeStore,
     /// The adoption path writes through `write_entry`, not the Fact put seam.
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     collection: String,
     first_absent: Arc<Barrier>,
     saw_empty: AtomicBool,
@@ -3773,13 +3820,13 @@ struct GatedDestination {
 impl GatedDestination {
     fn new(
         inner: ScopedKnowledgeStore,
-        pool: SqlitePool,
+        connection: ConnectionHandle,
         collection: &str,
         first_absent: Arc<Barrier>,
     ) -> Self {
         Self {
             inner,
-            pool,
+            connection,
             collection: collection.to_string(),
             first_absent,
             saw_empty: AtomicBool::new(false),
@@ -3812,7 +3859,13 @@ impl KnowledgeEntryPort for GatedDestination {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => {
+                return spoke_reject(SpokeRejectCode::InternalError, "begin failed", None);
+            }
+        };
+        let mut tx = match lease.begin_with("BEGIN IMMEDIATE").await {
             Ok(tx) => tx,
             Err(_) => {
                 return spoke_reject(SpokeRejectCode::InternalError, "begin failed", None);
@@ -3851,17 +3904,17 @@ async fn two_handles_adopt_one_copy_and_agree_on_it() {
     let first_absent = Arc::new(Barrier::new(2));
     let left_gated = GatedDestination::new(
         left_store.knowledge(KnowledgeScope::new("wren")),
-        left_store.pool(),
+        left_store.connection(),
         "wren",
         Arc::clone(&first_absent),
     );
     let right_gated = GatedDestination::new(
         right_store.knowledge(KnowledgeScope::new("wren")),
-        right_store.pool(),
+        right_store.connection(),
         "wren",
         first_absent,
     );
-    let reader = second_connection(&path).await;
+    let mut reader = second_connection(&path).await;
 
     let shared_id = "ke_shared_gate";
     expect_ok(
@@ -3914,12 +3967,12 @@ async fn two_handles_adopt_one_copy_and_agree_on_it() {
         "SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
     )
     .bind(shared_id)
-    .fetch_one(&reader)
+    .fetch_one(&mut reader)
     .await
     .expect("destination row count");
     assert_eq!(rows, 1);
 
-    reader.close().await;
+    reader.close().await.expect("close the test connection");
     left_store.close().await;
     right_store.close().await;
     remove_database(&path);
@@ -3949,7 +4002,7 @@ async fn a_revocation_advances_knowledge_rev_and_hides_the_entry() {
     );
 
     let watermark: i64 = sqlx::query_scalar("SELECT rev FROM knowledge_rev WHERE id = 1")
-        .fetch_one(&store.pool())
+        .fetch_one(&mut *hold(&store).await)
         .await
         .expect("read the store-level watermark");
     assert_eq!(watermark, 2, "two inserts advanced the counter");
@@ -3958,7 +4011,7 @@ async fn a_revocation_advances_knowledge_rev_and_hides_the_entry() {
     assert_eq!(revision, 2, "the revocation advances the entry revision");
 
     let advanced: i64 = sqlx::query_scalar("SELECT rev FROM knowledge_rev WHERE id = 1")
-        .fetch_one(&store.pool())
+        .fetch_one(&mut *hold(&store).await)
         .await
         .expect("read the store-level watermark after revocation");
     assert_eq!(
@@ -4116,7 +4169,7 @@ async fn an_anchorless_fact_put_is_refused_and_stores_nothing() {
             "SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
         )
         .bind(entry_id)
-        .fetch_one(&store.pool())
+        .fetch_one(&mut *hold(&store).await)
         .await
         .expect("count the entry");
         assert_eq!(stored, 0, "a refused put stored nothing for {entry_id}");
@@ -4184,7 +4237,7 @@ async fn a_public_create_cannot_introduce_the_adoption_anchor() {
 
     let stored: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren'")
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *hold(&store).await)
             .await
             .expect("count the collection rows");
     assert_eq!(stored, 0, "no public write stored the forged copy");
@@ -4254,7 +4307,7 @@ async fn an_anchorless_source_adopts_and_a_public_put_of_the_copy_is_still_refus
     );
     let stored: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren'")
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *hold(&store).await)
             .await
             .expect("count the destination rows");
     assert_eq!(stored, 1, "the refused put stored nothing");
@@ -4296,7 +4349,7 @@ async fn a_public_carrier_write_cannot_mint_the_adoption_anchor() {
         "SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
     )
     .bind("ke_carrier_forged")
-    .fetch_one(&store.pool())
+    .fetch_one(&mut *hold(&store).await)
     .await
     .expect("count the entry");
     assert_eq!(stored, 0, "the refused carrier write stored nothing");

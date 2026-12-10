@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use spoke_connect::remote::{MemoryAdmission, RemoteMemoryService};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::SqlitePool;
+
+use mindcore_sqlite::{ConnectionHandle, TransactionGuard};
 
 use crate::reject::Reject;
 use crate::transfer;
@@ -40,12 +41,12 @@ pub trait ServedMemory: RemoteMemoryService {
 /// The five §7.29–§7.33 operations and §7.28 receipt polling over the host's store.
 ///
 /// `RemoteMemoryService::invoke` hands the service no transaction, so the service is the caller:
-/// each op runs in one transaction on the host's pool — `BEGIN IMMEDIATE` for the four mutations,
-/// a read for `exports.get` and `receipts.get` — and commits only after the adapter answers
-/// `Ready`. Any other `memory.*` op is refused as `CapabilityPortMissing`; a host that needs the
-/// rest of the family binds it separately.
+/// each op runs in one transaction on a lease of the host's connection — `BEGIN IMMEDIATE` for the
+/// four mutations, a read for `exports.get` and `receipts.get` — and commits only after the adapter
+/// answers `Ready`. Any other `memory.*` op is refused as `CapabilityPortMissing`; a host that needs
+/// the rest of the family binds it separately.
 pub struct TransferService {
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     admission: MemoryAdmission,
     adapter: MemoryAdapter,
 }
@@ -54,9 +55,9 @@ impl TransferService {
     /// `admission` maps the authenticated peer to its principal, exactly as the host's other
     /// memory face does; the principal never comes from the payload.
     #[must_use]
-    pub fn new(pool: SqlitePool, admission: MemoryAdmission) -> Self {
+    pub fn new(connection: ConnectionHandle, admission: MemoryAdmission) -> Self {
         Self {
-            pool,
+            connection,
             admission,
             adapter: MemoryAdapter::new(false),
         }
@@ -77,11 +78,14 @@ impl RemoteMemoryService for TransferService {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let read = op == transfer::GET || op == RECEIPT_GET;
-        let begun = match read {
-            true => self.pool.begin().await,
-            false => self.pool.begin_with("BEGIN IMMEDIATE").await,
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return reject(Reject::internal(format!("{op} could not begin"))),
         };
-        let mut tx = match begun {
+        let mut tx = match match read {
+            true => TransactionGuard::begin(&mut lease, "BEGIN").await,
+            false => TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await,
+        } {
             Ok(tx) => tx,
             Err(_) => return reject(Reject::internal(format!("{op} could not begin"))),
         };
@@ -109,26 +113,37 @@ impl RemoteMemoryService for TransferService {
             }
             RECEIPT_GET => self.adapter.get_receipt(&mut tx, &principal, payload).await,
             _ => {
+                let _ = tx.rollback().await;
                 return spoke_reject(
                     SpokeRejectCode::CapabilityPortMissing,
                     format!("the mindcore transfer service does not serve {op}"),
                     None,
-                )
+                );
             }
         };
         let body = match staged {
             SpokeResult::Ok(MemoryStage::Ready(body)) => body,
             SpokeResult::Ok(MemoryStage::JournalPending { .. })
             | SpokeResult::Ok(MemoryStage::ReflectionPending(_)) => {
+                let _ = tx.rollback().await;
                 return reject(Reject::internal(format!(
                     "{op} staged an outcome the serving seam cannot finish"
-                )))
+                )));
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
-        match tx.commit().await {
+        let committed = tx.commit().await;
+        match committed {
             Ok(()) => SpokeResult::Ok(body),
-            Err(_) => reject(commit_uncertain(op, &body)),
+            Err(_) => {
+                // The transaction's terminal was not answered: the guard quarantines the
+                // connection, so it closes instead of being served to the next face with a state
+                // nothing proved.
+                reject(commit_uncertain(op, &body))
+            }
         }
     }
 }

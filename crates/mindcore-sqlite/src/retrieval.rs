@@ -28,7 +28,9 @@ use mindcore_spi::retrieval::{
     RetrievalReadiness, RetrievalResponse, VectorQuery,
 };
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::{Row, SqlitePool};
+use sqlx::Row;
+
+use crate::connection::{ConnectionHandle, ConnectionLease};
 
 use crate::vectors::{checked_components, decode_vector};
 
@@ -77,14 +79,26 @@ WHERE s.collection = ?1 \
 ORDER BY s.entry_id, s.byte_start, s.section_id";
 
 /// The retrieval channel over one tenant's projection.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SqliteRetrieval {
-    pool: SqlitePool,
+    connection: ConnectionHandle,
 }
 
 impl SqliteRetrieval {
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(connection: ConnectionHandle) -> Self {
+        Self { connection }
+    }
+}
+
+/// Takes the store's one connection, or answers the shared refusal for a contended store.
+async fn acquire(connection: &ConnectionHandle) -> SpokeResult<ConnectionLease> {
+    match connection.acquire().await {
+        Ok(lease) => SpokeResult::Ok(lease),
+        Err(error) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the store connection could not be acquired: {error}"),
+            None,
+        ),
     }
 }
 
@@ -95,7 +109,7 @@ impl RetrievalChannel for SqliteRetrieval {
         collection: &str,
         input: &RetrievalInput,
     ) -> SpokeResult<RetrievalResponse> {
-        search(&self.pool, collection, input, None).await
+        search(&self.connection, collection, input, None).await
     }
 
     /// The candidate statement is bound to the admitted pairs: a row outside the set is not read,
@@ -116,7 +130,7 @@ impl RetrievalChannel for SqliteRetrieval {
                 )
             }
         };
-        search(&self.pool, collection, input, Some(&pinned)).await
+        search(&self.connection, collection, input, Some(&pinned)).await
     }
 }
 
@@ -135,11 +149,13 @@ struct Candidate {
 }
 
 async fn search(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     input: &RetrievalInput,
     pinned: Option<&str>,
 ) -> SpokeResult<RetrievalResponse> {
+    // The query's own validity is the caller's answer, not the store's: it resolves before the
+    // connection is asked for, so a contended store cannot turn it into a storage failure.
     if let Some(query) = &input.query {
         // The pair is the identity: a vector length that disagrees with its declared dimension
         // could never be compared to a stored row under that identity.
@@ -161,12 +177,16 @@ async fn search(
             return SpokeResult::Reject(reject);
         }
     }
+    let mut lease = match acquire(connection).await {
+        SpokeResult::Ok(lease) => lease,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
 
     let rows = match sqlx::query(CANDIDATES)
         .bind(collection)
         .bind(input.query.is_some())
         .bind(pinned)
-        .fetch_all(pool)
+        .fetch_all(&mut *lease)
         .await
     {
         Ok(rows) => rows,

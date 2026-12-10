@@ -8,7 +8,8 @@
 use std::path::Path;
 
 use serde_json::json;
-use sqlx::{AssertSqlSafe, SqlitePool};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, SqliteConnection};
 use tempfile::TempDir;
 
 use mindcore_sqlite::derived_views::{
@@ -19,30 +20,33 @@ use mindcore_sqlite::derived_views::{
     ReanchorOperation, ReanchorState, Supersedes,
 };
 use mindcore_sqlite::projection::{drop_derived, record_refresh, DERIVED_SET};
-use mindcore_sqlite::MindStore;
+use mindcore_sqlite::{ConnectionHandle, ConnectionLease, MindStore};
 use spoke_operations::SpokeResult;
 
 const COMPILER: &str = "canonical-knowledge/2";
 
 /// One authority database with the embedded set applied, and its directory kept alive.
-async fn store() -> (TempDir, SqlitePool) {
+async fn store() -> (TempDir, ConnectionHandle) {
     let temp = tempfile::TempDir::new().expect("a private temporary root");
     let path = temp.path().join("authority.sqlite3");
     let store = MindStore::open(&path).await.expect("open the authority");
-    (temp, store.pool())
+    (temp, store.connection())
 }
 
-/// A pool on the same file without the migrator, so a test can apply the files it names.
-async fn raw_pool(path: &Path) -> SqlitePool {
-    sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true),
-        )
+/// Holds the store's one connection for one fixture statement.
+async fn hold(store: &ConnectionHandle) -> ConnectionLease {
+    store.acquire().await.expect("the store's connection")
+}
+
+/// A test-owned connection on the same file without the migrator, so a test can apply the
+/// files it names.
+async fn raw_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .connect()
         .await
-        .expect("open a raw pool on the authority file")
+        .expect("open a raw connection on the authority file")
 }
 
 /// The embedded migrator restricted to the versions `keep` accepts, so a test applies a subset the
@@ -134,7 +138,7 @@ async fn a_null_section_id_is_refused_by_the_schema() {
          ) VALUES ('c1', 'document', '[\"c1\",\"spec.source\"]', 'c1', 'spec.source', NULL, \
                    'section_deleted', 3, '{}', 'canonical-knowledge/2')",
     )
-    .execute(&pool)
+    .execute(&mut *hold(&pool).await)
     .await;
     let error = written.expect_err("a NULL section id is refused");
     assert!(
@@ -392,7 +396,7 @@ async fn both_key_tables_refuse_a_mismatched_owner_shape_and_a_document_section(
                 .bind(kind)
                 .bind(identity)
                 .bind(section)
-                .execute(&pool)
+                .execute(&mut *hold(&pool).await)
                 .await
             } else {
                 sqlx::query(
@@ -406,7 +410,7 @@ async fn both_key_tables_refuse_a_mismatched_owner_shape_and_a_document_section(
                 .bind(kind)
                 .bind(identity)
                 .bind(section)
-                .execute(&pool)
+                .execute(&mut *hold(&pool).await)
                 .await
             };
             let error = written
@@ -475,11 +479,14 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
     let temp = tempfile::TempDir::new().expect("a private temporary root");
     let path = temp.path().join("authority.sqlite3");
     let up_to_four = subset_migrator(&|version| version <= 4, false);
-    let pool = raw_pool(&path).await;
-    up_to_four.run(&pool).await.expect("apply 0001–0004");
+    let mut connection = raw_connection(&path).await;
+    up_to_four
+        .run(&mut connection)
+        .await
+        .expect("apply 0001–0004");
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&pool)
+            .fetch_all(&mut connection)
             .await
             .expect("read the applied versions");
     assert_eq!(applied, vec![1, 2, 3, 4], "only 0001–0004 are applied");
@@ -488,7 +495,7 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
     // alone is exactly what an older database does when only the appended file is new.
     let only_six = subset_migrator(&|version| version == 6, true);
     only_six
-        .run(&pool)
+        .run(&mut connection)
         .await
         .expect("0006 applies on a 0001–0004 authority");
 
@@ -498,7 +505,7 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
           'lineage_inbound', 'container_cache_keys') \
          ORDER BY name",
     )
-    .fetch_all(&pool)
+    .fetch_all(&mut connection)
     .await
     .expect("read the applied tables");
     assert_eq!(
@@ -519,7 +526,7 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
         let references: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT \"table\" FROM pragma_foreign_key_list('{table}')"
         )))
-        .fetch_all(&pool)
+        .fetch_all(&mut connection)
         .await
         .expect("read the table's foreign keys");
         assert!(
@@ -527,7 +534,7 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
             "{table} names a foreign key: {references:?}"
         );
     }
-    pool.close().await;
+    connection.close().await.expect("close the test connection");
 }
 
 /// The stored form of one decision row this upgrade test compares across the migration.
@@ -540,9 +547,9 @@ type DecisionRow = (String, String, String, i64, String, String, String, String)
 async fn migration_0015_carries_decisions_forward_and_admits_the_reanchor_status() {
     let temp = tempfile::TempDir::new().expect("a private temporary root");
     let path = temp.path().join("authority.sqlite3");
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     subset_migrator(&|version| version <= 14, false)
-        .run(&pool)
+        .run(&mut connection)
         .await
         .expect("apply 0001–0014");
     let insert = |section: &'static str, status: &'static str| {
@@ -558,7 +565,7 @@ async fn migration_0015_carries_decisions_forward_and_admits_the_reanchor_status
         .bind(status)
     };
     insert("alpha", "dismissed")
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("a decision before the upgrade");
     let before: Vec<DecisionRow> = sqlx::query_as(
@@ -566,12 +573,12 @@ async fn migration_0015_carries_decisions_forward_and_admits_the_reanchor_status
                 reviewer, decided_at \
          FROM finding_review_decisions",
     )
-    .fetch_all(&pool)
+    .fetch_all(&mut connection)
     .await
     .expect("the decision before the upgrade");
 
     subset_migrator(&|version| version == 15, true)
-        .run(&pool)
+        .run(&mut connection)
         .await
         .expect("0015 applies on a database at 0014");
 
@@ -580,21 +587,21 @@ async fn migration_0015_carries_decisions_forward_and_admits_the_reanchor_status
                 reviewer, decided_at \
          FROM finding_review_decisions",
     )
-    .fetch_all(&pool)
+    .fetch_all(&mut connection)
     .await
     .expect("the decision after the upgrade");
     assert_eq!(after, before, "the upgrade moves every decision verbatim");
 
     insert("beta", "reanchored")
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("the widened status set admits a re-anchor");
-    let refused = insert("gamma", "reopened").execute(&pool).await;
+    let refused = insert("gamma", "reopened").execute(&mut connection).await;
     assert!(
         refused.is_err(),
         "a status the review path never writes is still refused by the schema"
     );
-    pool.close().await;
+    connection.close().await.expect("close the test connection");
 }
 
 /// `0016` adds the re-anchor's own write record without disturbing the decisions already there, and
@@ -603,25 +610,25 @@ async fn migration_0015_carries_decisions_forward_and_admits_the_reanchor_status
 async fn migration_0016_adds_the_operation_record_beside_the_decisions() {
     let temp = tempfile::TempDir::new().expect("a private temporary root");
     let path = temp.path().join("authority.sqlite3");
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     subset_migrator(&|version| version <= 15, false)
-        .run(&pool)
+        .run(&mut connection)
         .await
         .expect("apply 0001–0015");
     sqlx::query(
         "INSERT INTO finding_review_decisions (             collection, owner_kind, owner_identity, document_collection, document_entry_id,              section_id, finding_kind, document_version, status, reviewer, decided_at, note         ) VALUES ('mind_wren', 'fact', '[\"mind_wren\",\"ke_one\"]', 'mind_wren', 'spec.source',                    'alpha', 'section_modified', 2, 'dismissed', 'p_reviewer',                    '2026-12-04T09:00:00Z', NULL)",
     )
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("a decision before the upgrade");
 
     subset_migrator(&|version| version == 16, true)
-        .run(&pool)
+        .run(&mut connection)
         .await
         .expect("0016 applies on a database at 0015");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM finding_review_decisions")
-            .fetch_one(&pool)
+            .fetch_one(&mut connection)
             .await
             .expect("the decisions"),
         1,
@@ -630,20 +637,20 @@ async fn migration_0016_adds_the_operation_record_beside_the_decisions() {
     sqlx::query(
         "INSERT INTO finding_reanchor_operations (             collection, owner_kind, owner_identity, document_collection, document_entry_id,              section_id, finding_kind, document_version, reviewer, owner_collection,              owner_entry_id, target_version, target_section, generation, state, revision,              started_at, finished_at         ) VALUES ('mind_wren', 'fact', '[\"mind_wren\",\"ke_one\"]', 'mind_wren',                    'spec.source', 'alpha', 'section_modified', 2, 'p_reviewer', 'mind_wren',                    'ke_one', 2, 'alpha', 'rgn_one', 'pending', NULL,                    '2026-12-04T09:00:00Z', NULL)",
     )
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("a pending operation is storable");
     let written = sqlx::query(
         "UPDATE finding_reanchor_operations SET state = 'written', revision = 2,                 finished_at = '2026-12-04T09:00:01Z' WHERE owner_entry_id = 'ke_one'",
     )
-    .execute(&pool)
+    .execute(&mut connection)
     .await;
     assert!(written.is_ok(), "a written operation names its revision");
     assert!(
         !DERIVED_SET.contains(&"finding_reanchor_operations"),
         "an authoritative operation record is not dropped by a rebuild"
     );
-    pool.close().await;
+    connection.close().await.expect("close the test connection");
 }
 
 /// An operation is opened once inside the caller's transaction and finished with its decision: a
@@ -678,7 +685,8 @@ async fn a_reanchor_operation_is_opened_once_and_finished_with_its_decision() {
     };
 
     {
-        let mut tx = pool.begin().await.expect("begin");
+        let mut lease = hold(&pool).await;
+        let mut tx = lease.begin().await.expect("begin");
         assert!(
             begin_reanchor(&mut tx, &operation)
                 .await
@@ -742,7 +750,7 @@ async fn a_reanchor_operation_is_opened_once_and_finished_with_its_decision() {
         1,
         "the finish recorded one decision"
     );
-    pool.close().await;
+    pool.close().await.expect("close the store connection");
 }
 
 /// The rebuild's one drop list is `projection::DERIVED_SET`, and its contents are the contract:
@@ -823,7 +831,7 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
          '0000000000000000000000000000000000000000', 'canonical-knowledge/2', 1, ?)",
     )
     .bind("0".repeat(32))
-    .execute(&pool)
+    .execute(&mut *hold(&pool).await)
     .await
     .expect("the projected document row");
 
@@ -831,7 +839,7 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
         "SELECT collection, owner_kind, owner_identity, document_version, status, reviewer, \
                 decided_at, note FROM finding_review_decisions",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *hold(&pool).await)
     .await
     .expect("read the decision before the rebuild");
 
@@ -857,7 +865,7 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     // removal would leave the authority without its derived set for good.
     for name in DERIVED_SET {
         let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {name}")))
-            .fetch_one(&pool)
+            .fetch_one(&mut *hold(&pool).await)
             .await
             .expect("a table named by the drop list is still there");
         assert_eq!(rows, 0, "{name} was named, so it must be empty");
@@ -867,7 +875,7 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
         "SELECT collection, owner_kind, owner_identity, document_version, status, reviewer, \
                 decided_at, note FROM finding_review_decisions",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *hold(&pool).await)
     .await
     .expect("the decision survived the drop");
     assert_eq!(before, after, "the decision is byte-identical");
@@ -897,24 +905,38 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
 /// derived views' names are skipped rather than refused.
 #[tokio::test]
 async fn the_drop_without_0006_names_only_the_core_seven() {
+    // The catalog a store at 0005 presents. A handle can only be opened through `MindStore`,
+    // and that applies every file, so the names added after 0005 are removed from the migrated
+    // file — the same catalog state the older authority presents.
     let temp = tempfile::TempDir::new().expect("a private temporary root");
-    let path = temp.path().join("authority.sqlite3");
-    let pool = raw_pool(&path).await;
-    subset_migrator(&|version| version <= 5, false)
-        .run(&pool)
+    let store = MindStore::open(&temp.path().join("authority.sqlite3"))
         .await
-        .expect("apply 0001–0005");
-    sqlx::query(
-        "INSERT INTO documents (collection, entry_id, path, version, commit_sha, compiler, \
-         section_count, span_digest) VALUES ('c1', 'spec.source', 'docs/spec.source', 1, \
-         '0000000000000000000000000000000000000000', 'canonical-knowledge/2', 1, ?)",
-    )
-    .bind("0".repeat(32))
-    .execute(&pool)
-    .await
-    .expect("the projected document row");
+        .expect("open the authority");
+    let connection = store.connection();
+    {
+        let mut lease = hold(&connection).await;
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *lease)
+            .await
+            .expect("disable the foreign keys");
+        for table in DERIVED_SET.iter().skip(7) {
+            sqlx::query(AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+                .execute(&mut *lease)
+                .await
+                .expect("thin the derived set to the core seven");
+        }
+        sqlx::query(
+            "INSERT INTO documents (collection, entry_id, path, version, commit_sha, compiler, \
+             section_count, span_digest) VALUES ('c1', 'spec.source', 'docs/spec.source', 1, \
+             '0000000000000000000000000000000000000000', 'canonical-knowledge/2', 1, ?)",
+        )
+        .bind("0".repeat(32))
+        .execute(&mut *lease)
+        .await
+        .expect("the projected document row");
+    }
 
-    let dropped = drop_derived(&pool)
+    let dropped = drop_derived(&connection)
         .await
         .expect_result("drop the core derived set");
     assert_eq!(
@@ -927,11 +949,11 @@ async fn the_drop_without_0006_names_only_the_core_seven() {
         "only the core names, because only they exist here"
     );
     let documents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM documents")
-        .fetch_one(&pool)
+        .fetch_one(&mut *hold(&connection).await)
         .await
         .expect("read the documents count");
     assert_eq!(documents, 0, "the core set was emptied by the same drop");
-    pool.close().await;
+    store.close().await;
 }
 
 /// The cache identity is read back whole, and a different identity is a different row: a caller
@@ -1005,7 +1027,7 @@ async fn the_inbound_index_replaces_it_and_reads_both_ways() {
         .await
         .expect_result("an empty index is a legal answer");
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lineage_inbound")
-        .fetch_one(&pool)
+        .fetch_one(&mut *hold(&pool).await)
         .await
         .expect("count the bindings");
     assert_eq!(rows, 0, "the replace clears the earlier index");
@@ -1022,7 +1044,7 @@ async fn an_inbound_row_names_no_finding_key() {
     let (_temp, pool) = store().await;
     let columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('lineage_inbound')")
-            .fetch_all(&pool)
+            .fetch_all(&mut *hold(&pool).await)
             .await
             .expect("the inbound columns");
     assert_eq!(
@@ -1078,7 +1100,7 @@ async fn the_supersedes_index_keys_the_source_section_and_replaces_stale_rows() 
     .bind("c1")
     .bind("spec.source")
     .bind("alpha")
-    .fetch_all(&pool)
+    .fetch_all(&mut *hold(&pool).await)
     .await
     .expect("read the source-first index");
     assert_eq!(
@@ -1105,7 +1127,7 @@ async fn the_supersedes_index_keys_the_source_section_and_replaces_stale_rows() 
         .expect_result("the replacement");
     let target: Vec<(String, String)> =
         sqlx::query_as("SELECT target_entry_id, target_section_id FROM supersedes_index")
-            .fetch_all(&pool)
+            .fetch_all(&mut *hold(&pool).await)
             .await
             .expect("read the replaced index");
     assert_eq!(
@@ -1113,5 +1135,5 @@ async fn the_supersedes_index_keys_the_source_section_and_replaces_stale_rows() 
         vec![("spec.next".to_string(), "gamma".to_string())],
         "the replace clears the earlier binding instead of leaving a stale successor"
     );
-    pool.close().await;
+    pool.close().await.expect("close the store connection");
 }

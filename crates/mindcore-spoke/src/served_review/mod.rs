@@ -47,7 +47,7 @@ use mindcore_sqlite::derived_views::{
 };
 use mindcore_sqlite::{
     admitted_collections_in, bound_caller, bound_tenant, history_document_admitted_in,
-    principal_tenant, read_entry, TenantAuthorities, TenantDb,
+    principal_tenant, read_entry, TenantAuthorities, TenantDb, TransactionGuard,
 };
 use serde_json::{json, Map, Value};
 use spoke_operations::{
@@ -62,6 +62,7 @@ use crate::served_knowledge::{
     authorize_knowledge, refuse, storage_unavailable, MindKnowledgePort, ScopedKnowledgeTx,
 };
 use crate::ScopedPutGuard;
+
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
 pub mod admission;
@@ -219,7 +220,7 @@ impl MindReviewDecisions {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let rebuilt = match rebuild(
-            &admitted.db.pool,
+            &admitted.db.connection,
             admitted.store.as_ref(),
             document,
             &records,
@@ -232,66 +233,80 @@ impl MindReviewDecisions {
         // The listing is filtered by both halves of the read scope: the owner's collection must be in
         // the Mind's read set, and the owner row must be disclosed to this caller — the same predicate
         // the re-anchor applies before it writes. A hidden owner is not listed and cannot be decided.
-        let mut transaction = match admitted.db.pool.begin().await {
+        let mut lease = match admitted.db.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
-        let mut items = Vec::new();
-        for item in rebuilt.items {
-            let key = &item.evidence.key;
-            if !admitted.collections.contains(&key.collection) {
-                continue;
+        let listed = async {
+            let mut items = Vec::new();
+            for item in rebuilt.items {
+                let key = &item.evidence.key;
+                if !admitted.collections.contains(&key.collection) {
+                    continue;
+                }
+                match owner_visible(&mut transaction, scope, key).await {
+                    SpokeResult::Ok(true) => items.push(item),
+                    SpokeResult::Ok(false) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
             }
-            match owner_visible(&mut transaction, scope, key).await {
-                SpokeResult::Ok(true) => items.push(item),
-                SpokeResult::Ok(false) => {}
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            let mut orphaned = Vec::new();
+            for decision in rebuilt.orphaned {
+                let key = &decision.key;
+                if !admitted.collections.contains(&key.collection) {
+                    continue;
+                }
+                match orphan_visible(&mut transaction, scope, key).await {
+                    SpokeResult::Ok(true) => orphaned.push(decision),
+                    SpokeResult::Ok(false) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
+            let mut unclassifiable = Vec::new();
+            for anchor in rebuilt.unclassifiable {
+                let collection = anchor
+                    .owner_identity
+                    .get(0)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !admitted.collections.iter().any(|c| c == collection) {
+                    continue;
+                }
+                match owner_visible_in(
+                    &mut transaction,
+                    scope,
+                    collection,
+                    &anchor.owner_kind,
+                    &anchor.owner_identity,
+                )
+                .await
+                {
+                    SpokeResult::Ok(true) => unclassifiable.push(anchor),
+                    SpokeResult::Ok(false) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
+            SpokeResult::Ok(Findings {
+                items,
+                orphaned,
+                unclassifiable,
+            })
+        }
+        .await;
+        match listed {
+            SpokeResult::Ok(findings) => match transaction.commit().await {
+                Ok(()) => SpokeResult::Ok(findings),
+                Err(_) => storage_unavailable(),
+            },
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                SpokeResult::Reject(reject)
             }
         }
-        let mut orphaned = Vec::new();
-        for decision in rebuilt.orphaned {
-            let key = &decision.key;
-            if !admitted.collections.contains(&key.collection) {
-                continue;
-            }
-            match orphan_visible(&mut transaction, scope, key).await {
-                SpokeResult::Ok(true) => orphaned.push(decision),
-                SpokeResult::Ok(false) => {}
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            }
-        }
-        let mut unclassifiable = Vec::new();
-        for anchor in rebuilt.unclassifiable {
-            let collection = anchor
-                .owner_identity
-                .get(0)
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !admitted.collections.iter().any(|c| c == collection) {
-                continue;
-            }
-            match owner_visible_in(
-                &mut transaction,
-                scope,
-                collection,
-                &anchor.owner_kind,
-                &anchor.owner_identity,
-            )
-            .await
-            {
-                SpokeResult::Ok(true) => unclassifiable.push(anchor),
-                SpokeResult::Ok(false) => {}
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            }
-        }
-        if transaction.commit().await.is_err() {
-            return storage_unavailable();
-        }
-        SpokeResult::Ok(Findings {
-            items,
-            orphaned,
-            unclassifiable,
-        })
     }
 }
 

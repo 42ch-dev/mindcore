@@ -34,7 +34,9 @@ use mindcore_spoke::entry::batch::{self, BatchIdentity, BatchState, DocumentItem
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindHistoryReads;
-use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities};
+use mindcore_sqlite::{
+    bind_caller, ConnectionHandle, MindStore, RoutedKnowledgeStore, TenantAuthorities,
+};
 use serde_json::{json, Value};
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{Principal, Scope};
@@ -97,7 +99,7 @@ async fn fixture_with(providers: IngestProviders) -> Fixture {
     let authority = ok(authorities.for_tenant(TENANT).await);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant(TENANT).await);
-    ok(mindcore_spoke::entry::activation::activate(&authority.pool).await);
+    ok(mindcore_spoke::entry::activation::activate(&authority.connection).await);
     let store_path = authority.directory.join("authority.sqlite3");
     let store = MindStore::open(&store_path)
         .await
@@ -411,7 +413,7 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
         "UPDATE memory_grants SET revoked_at = '2026-12-08T00:00:00Z' WHERE space_id = ?",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("revoke the owner grant");
     assert!(revoked.rows_affected() > 0, "a grant row was revoked");
@@ -665,7 +667,7 @@ async fn every_ingest_entry_point_refuses_an_invalid_run_id_before_any_work() {
         );
     }
     let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
-        .fetch_one(&fixture.store.pool())
+        .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("the journal row count");
     assert_eq!(runs, 0, "an invalid id writes no run row");
@@ -684,6 +686,98 @@ async fn every_ingest_entry_point_refuses_an_invalid_run_id_before_any_work() {
         assert_eq!(ok(fixture.handle.ingest_status(run_id).await), started);
         assert_eq!(ok(fixture.handle.resume_ingest(run_id).await), started);
     }
+}
+
+/// Q02: a panicking role call is caught at the call's own boundary and answered as the phase's
+/// join failure, never as an unwind through the import.
+#[tokio::test]
+async fn a_panicking_extractor_is_the_join_failure_refusal() {
+    let (extractor, _) =
+        scripted(|_| -> Result<Value, SpiError> { panic!("the extractor panicked") });
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let refused = rejected(
+        fixture
+            .handle
+            .start_ingest(&run_request("run-panic", imported, "Never."))
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InternalError);
+    assert_eq!(
+        refused.message,
+        "a role call failed to join: the role call panicked"
+    );
+}
+
+/// Q02: role calls run on their own threads, so a gated call does not stop the other provider from
+/// completing while the gated one is still in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gated_extractor_does_not_hold_back_the_other_provider() {
+    use std::sync::{Condvar, Mutex as StdMutex};
+
+    #[derive(Default)]
+    struct Gate {
+        started: usize,
+        completed: usize,
+        timed_out: bool,
+    }
+
+    let gate = Arc::new((StdMutex::new(Gate::default()), Condvar::new()));
+    let (extractor, calls) = scripted({
+        let gate = Arc::clone(&gate);
+        move |_: &StructuredReasonRequest<'_>| {
+            let (lock, wake) = &*gate;
+            let first = {
+                let mut state = lock.lock().expect("the provider gate");
+                state.started += 1;
+                state.started == 1
+            };
+            if first {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut state = lock.lock().expect("the provider gate");
+                while state.completed == 0 && !state.timed_out {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        state.timed_out = true;
+                        break;
+                    }
+                    let (next, timeout) =
+                        wake.wait_timeout(state, left).expect("the provider gate");
+                    state = next;
+                    if timeout.timed_out() && state.completed == 0 {
+                        state.timed_out = true;
+                    }
+                }
+            } else {
+                let mut state = lock.lock().expect("the provider gate");
+                state.completed += 1;
+                wake.notify_all();
+            }
+            Ok(json!({ "claims": [] }))
+        }
+    });
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let fixture = fixture_with(bindings(extractor, reviewer, Arc::new(AutoPolicy))).await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let mut request = run_request("run-parallel", imported, "Never.");
+    request.concurrency = NonZeroUsize::new(2).expect("two workers");
+    let started = ok(fixture.handle.start_ingest(&request).await);
+    assert_eq!(started.state, "completed", "the run completed: {started:?}");
+    let state = gate.0.lock().expect("the provider gate");
+    assert!(
+        !state.timed_out,
+        "another provider never completed while the first was gated"
+    );
+    assert!(
+        state.completed >= 1,
+        "a second provider completed while the first was gated"
+    );
+    assert_eq!(
+        state.started,
+        calls.load(Ordering::SeqCst),
+        "every extractor call entered the provider gate"
+    );
 }
 
 #[tokio::test]
@@ -929,7 +1023,7 @@ async fn the_report_states_the_journaled_methodology_not_the_current_build() {
         "SELECT manifest_json FROM ingest_runs WHERE space_id = ? AND run_id = 'run-provenance'",
     )
     .bind(&fixture.mind)
-    .fetch_one(&fixture.store.pool())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .map(|json: String| serde_json::from_str(&json).expect("the manifest"))
     .expect("the journaled manifest");
@@ -943,7 +1037,7 @@ async fn the_report_states_the_journaled_methodology_not_the_current_build() {
     .bind(manifest.to_string())
     .bind(&digest)
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("rewrite the manifest");
 
@@ -980,7 +1074,7 @@ async fn a_manifest_without_prompt_version_keeps_its_bytes_and_reads_as_generati
         "SELECT manifest_json FROM ingest_runs WHERE space_id = ? AND run_id = 'run-v1-manifest'",
     )
     .bind(&fixture.mind)
-    .fetch_one(&fixture.store.pool())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .map(|json: String| serde_json::from_str(&json).expect("the manifest"))
     .expect("the journaled manifest");
@@ -1016,7 +1110,7 @@ async fn status_and_resume_survive_reopen_without_duplicate_documents() {
 
     // The whole composition is dropped and rebuilt from the same root: the tenant authorities,
     // the repository cache, the store and the handle. Otherwise the assertions below would read
-    // through the same cached tenant pool the journal was written on, which proves nothing.
+    // through the same cached tenant connection the journal was written on, which proves nothing.
     drop(fixture.handle);
     drop(fixture.repos);
     fixture.store.close().await;
@@ -1219,7 +1313,7 @@ async fn a_duplicate_pinned_source_refuses_before_the_run_is_journaled() {
         SpokeRejectCode::NotFound
     );
     let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
-        .fetch_one(&fixture.store.pool())
+        .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("the journal row count");
     assert_eq!(
@@ -1251,7 +1345,7 @@ async fn a_document_pinned_at_two_versions_refuses_before_the_run_is_journaled()
         SpokeRejectCode::NotFound
     );
     let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
-        .fetch_one(&fixture.store.pool())
+        .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("the journal row count");
     assert_eq!(
@@ -1360,7 +1454,7 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     .bind(&outcomes)
     .bind(now)
     .bind(now)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("a stored incomplete receipt");
 
@@ -1393,7 +1487,7 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     .bind(now)
     .bind(now)
     .bind(now)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("a staging intent over a live attempt");
 
@@ -1408,7 +1502,7 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     );
 
     let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
-        .fetch_one(&fixture.store.pool())
+        .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("the journal row count");
     assert_eq!(
@@ -1430,7 +1524,7 @@ async fn resume_reads_the_receipt_instead_of_the_journal_state() {
     // success from the row.
     sqlx::query("DELETE FROM write_intents WHERE request_id = ?")
         .bind(&imported.request_id)
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("drop the gate receipt");
     assert_eq!(
@@ -1457,7 +1551,7 @@ async fn another_requesters_run_is_not_found() {
     .bind("a".repeat(64))
     .bind("2026-12-08T00:00:00Z")
     .bind("2026-12-08T00:00:00Z")
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("journal another requester's run");
     assert_eq!(
@@ -1489,7 +1583,7 @@ async fn a_committed_but_unreadable_import_is_repaired_by_replaying_the_same_ide
             sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
                 .bind(&collection)
                 .bind(&document.entry_id)
-                .execute(&fixture.store.pool())
+                .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
                 .await
                 .expect("drop the disclosure row");
         assert_eq!(
@@ -1599,9 +1693,9 @@ fn run_request_at(
     request
 }
 
-async fn settled_texts(pool: &sqlx::SqlitePool) -> BTreeSet<String> {
+async fn settled_texts(connection: &ConnectionHandle) -> BTreeSet<String> {
     let rows: Vec<String> = sqlx::query_scalar("SELECT content_json FROM memory_records")
-        .fetch_all(pool)
+        .fetch_all(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("the settled records");
     rows.into_iter()
@@ -1733,7 +1827,7 @@ async fn promote_reject_and_revise_settle_through_review_and_are_reported() {
     assert!(!revised.record_ids.is_empty());
 
     // The produced Memory is consumable through the existing read surface after the run.
-    let persisted = settled_texts(&fixture.store.pool()).await;
+    let persisted = settled_texts(&fixture.store.connection()).await;
     assert!(persisted.contains("alpha note"), "{persisted:?}");
     assert!(persisted.contains("gamma restated"), "{persisted:?}");
     assert!(
@@ -1815,7 +1909,7 @@ async fn invalid_role_replies_never_become_records() {
         "{:?}",
         report.chunks[0]
     );
-    assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+    assert!(settled_texts(&fixture.store.connection()).await.is_empty());
 
     // The refusal is deterministic, so no resume re-prompts the extractor: a handle that binds no
     // collaborator still answers the ended run unchanged.
@@ -1902,7 +1996,7 @@ async fn invalid_role_replies_never_become_records() {
         "{:?}",
         report.chunks[0]
     );
-    assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+    assert!(settled_texts(&fixture.store.connection()).await.is_empty());
     // A deterministic reviewer refusal is not re-prompted either.
     assert_eq!(
         ok(bare.resume_ingest("run-schema").await),
@@ -1957,7 +2051,7 @@ async fn a_held_settlement_stays_pending_and_is_not_retried_on_resume() {
             .contains("reviews production by hand"),
         "{proposal:?}"
     );
-    assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+    assert!(settled_texts(&fixture.store.connection()).await.is_empty());
 
     // A resume binds no collaborator at all: the hold is a human decision, not unfinished work.
     let bare = ok(Mind::open_authenticated(
@@ -2087,7 +2181,7 @@ async fn in_flight_role_calls_never_exceed_the_bound_and_zero_is_refused() {
     .bind(manifest.to_string())
     .bind(&digest)
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("journal a non-positive bound");
     sqlx::query(
@@ -2096,7 +2190,7 @@ async fn in_flight_role_calls_never_exceed_the_bound_and_zero_is_refused() {
          reason = NULL WHERE space_id = ? AND run_id = 'run-five'",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("reset the chunk checkpoints");
     let refusal = rejected(fixture.handle.resume_ingest("run-five").await);
@@ -2174,7 +2268,7 @@ async fn a_resume_revalidates_completed_checkpoints_and_duplicates_no_record() {
     );
     assert_eq!(extractor_calls.load(Ordering::SeqCst), 2);
     assert_eq!(reviewer_calls.load(Ordering::SeqCst), 2);
-    let settled = settled_texts(&fixture.store.pool()).await;
+    let settled = settled_texts(&fixture.store.connection()).await;
     assert_eq!(settled.len(), 1, "{settled:?}");
 
     // A reopened handle with a working reviewer finishes the failed chunk alone.
@@ -2238,7 +2332,7 @@ async fn a_resume_revalidates_completed_checkpoints_and_duplicates_no_record() {
         .flat_map(|proposal| proposal.record_ids.iter().map(String::as_str))
         .collect();
     assert_eq!(record_ids.len(), 2, "each proposal settled its own record");
-    let settled = settled_texts(&fixture.store.pool()).await;
+    let settled = settled_texts(&fixture.store.connection()).await;
     assert_eq!(settled.len(), 2, "no record was duplicated: {settled:?}");
     assert_eq!(
         ok(second.resume_ingest("run-partial").await),
@@ -2298,7 +2392,7 @@ async fn a_resume_after_a_reviewer_checkpoint_reuses_the_stored_output() {
     // Stop after the reviewer checkpoint, before the chunk settles.
     sqlx::query("DELETE FROM ingest_proposals WHERE space_id = ? AND run_id = 'run-reviewed'")
         .bind(&fixture.mind)
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("drop the proposal journal");
     sqlx::query(
@@ -2306,7 +2400,7 @@ async fn a_resume_after_a_reviewer_checkpoint_reuses_the_stored_output() {
          WHERE space_id = ? AND run_id = 'run-reviewed'",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("rewind the chunk");
 
@@ -2364,7 +2458,7 @@ async fn a_resume_after_a_reviewer_checkpoint_reuses_the_stored_output() {
         recovered_report.proposals[0].record_ids, record_ids,
         "the stored decision's records are reused"
     );
-    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 1);
+    assert_eq!(settled_texts(&fixture.store.connection()).await.len(), 1);
 }
 
 #[tokio::test]
@@ -2427,7 +2521,7 @@ async fn retryable_pending_is_retried_while_a_policy_hold_is_not() {
     assert_eq!(settled.state, "completed", "{settled:?}");
     let settled_report = settled.report.as_ref().expect("the report");
     let proposal_id = settled_report.proposals[0].proposal_id.clone();
-    let records = settled_texts(&fixture.store.pool()).await;
+    let records = settled_texts(&fixture.store.connection()).await;
     assert_eq!(records.len(), 1, "{records:?}");
     sqlx::query(
         "UPDATE ingest_proposals SET outcome = 'pending', retryable = 1, \
@@ -2435,14 +2529,14 @@ async fn retryable_pending_is_retried_while_a_policy_hold_is_not() {
          WHERE space_id = ? AND run_id = 'run-retry'",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("journal an uncertain settlement");
     sqlx::query(
         "UPDATE ingest_chunks SET state = 'pending' WHERE space_id = ? AND run_id = 'run-retry'",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("hold the retryable chunk");
 
@@ -2483,7 +2577,7 @@ async fn retryable_pending_is_retried_while_a_policy_hold_is_not() {
         "no policy decision was re-evaluated"
     );
     assert_eq!(
-        settled_texts(&fixture.store.pool()).await,
+        settled_texts(&fixture.store.connection()).await,
         records,
         "the existing record is reused, not duplicated"
     );
@@ -2496,7 +2590,7 @@ async fn review_receipt(fixture: &Fixture) -> (String, String) {
          WHERE space_id = ? AND op = 'memory.candidates.review'",
     )
     .bind(&fixture.mind)
-    .fetch_one(&fixture.store.pool())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("the run staged one review receipt")
 }
@@ -2543,7 +2637,7 @@ async fn an_interrupted_review_settlement_resumes_the_staged_receipt() {
          WHEN OLD.op = 'memory.candidates.review' \
          BEGIN SELECT RAISE(ABORT, 'interrupted review settlement'); END",
     )
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("install the settlement fault");
 
@@ -2566,12 +2660,12 @@ async fn an_interrupted_review_settlement_resumes_the_staged_receipt() {
         "the staged review receipt is durable but unsettled"
     );
     assert_eq!(
-        settled_texts(&fixture.store.pool()).await.len(),
+        settled_texts(&fixture.store.connection()).await.len(),
         1,
         "the staged publication is already out"
     );
     sqlx::query("DROP TRIGGER interrupt_review_settlement")
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("remove the settlement fault");
 
@@ -2612,7 +2706,7 @@ async fn an_interrupted_review_settlement_resumes_the_staged_receipt() {
     );
     assert_eq!(status, "committed");
     assert_eq!(
-        settled_texts(&fixture.store.pool()).await.len(),
+        settled_texts(&fixture.store.connection()).await.len(),
         1,
         "no record was duplicated"
     );
@@ -2653,7 +2747,7 @@ async fn a_replayed_settlement_with_a_missing_candidate_reports_a_failed_proposa
          WHEN OLD.op = 'memory.candidates.review' \
          BEGIN SELECT RAISE(ABORT, 'interrupted review settlement'); END",
     )
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("install the settlement fault");
 
@@ -2672,13 +2766,13 @@ async fn a_replayed_settlement_with_a_missing_candidate_reports_a_failed_proposa
         .clone()
         .expect("the capture staged a candidate");
     sqlx::query("DROP TRIGGER interrupt_review_settlement")
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("remove the settlement fault");
     // The candidate is drained before the resume replays the staged settlement.
     sqlx::query("DELETE FROM memory_candidates WHERE candidate_id = ?")
         .bind(&candidate_id)
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("evict the candidate");
 
@@ -2767,7 +2861,7 @@ async fn an_interrupted_duplicate_claim_resumes_as_a_duplicate() {
         "{:?}",
         report.proposals[1]
     );
-    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 1);
+    assert_eq!(settled_texts(&fixture.store.connection()).await.len(), 1);
 
     // Stop after the first claim was recorded, before the duplicate was.
     sqlx::query(
@@ -2775,7 +2869,7 @@ async fn an_interrupted_duplicate_claim_resumes_as_a_duplicate() {
          WHERE space_id = ? AND run_id = 'run-duplicate' AND claim_index = 1",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("drop the duplicate row");
     sqlx::query(
@@ -2783,7 +2877,7 @@ async fn an_interrupted_duplicate_claim_resumes_as_a_duplicate() {
          WHERE space_id = ? AND run_id = 'run-duplicate'",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("rewind the chunk");
 
@@ -2806,7 +2900,7 @@ async fn an_interrupted_duplicate_claim_resumes_as_a_duplicate() {
         "{duplicate:?}"
     );
     assert_eq!(
-        settled_texts(&fixture.store.pool()).await.len(),
+        settled_texts(&fixture.store.connection()).await.len(),
         1,
         "the identical claim never becomes a second record"
     );
@@ -2828,7 +2922,7 @@ async fn a_denied_start_refuses_before_the_methodology_is_interpreted() {
     // The Mind's owner grant is the only live grant; revoking it is the host's revocation.
     sqlx::query("UPDATE memory_grants SET revoked_at = '2026-12-08T00:00:00Z' WHERE space_id = ?")
         .bind(&fixture.mind)
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("revoke the owner grant");
 
@@ -2847,7 +2941,7 @@ async fn a_denied_start_refuses_before_the_methodology_is_interpreted() {
         "SELECT count(*) FROM ingest_runs WHERE space_id = ? AND run_id LIKE 'run-denied%'",
     )
     .bind(&fixture.mind)
-    .fetch_one(&fixture.store.pool())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("the journal count");
     assert_eq!(journaled, 0, "a denied start journals no run");
@@ -2871,7 +2965,7 @@ async fn a_persisted_unsupported_methodology_is_refused_before_any_role_call() {
         "SELECT manifest_json FROM ingest_runs WHERE space_id = ? AND run_id = 'run-legacy'",
     )
     .bind(&fixture.mind)
-    .fetch_one(&fixture.store.pool())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .map(|json: String| serde_json::from_str(&json).expect("the manifest"))
     .expect("the journaled manifest");
@@ -2884,7 +2978,7 @@ async fn a_persisted_unsupported_methodology_is_refused_before_any_role_call() {
     .bind(manifest.to_string())
     .bind(&digest)
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("rewrite the manifest");
     sqlx::query(
@@ -2893,7 +2987,7 @@ async fn a_persisted_unsupported_methodology_is_refused_before_any_role_call() {
          reason = NULL WHERE space_id = ? AND run_id = 'run-legacy'",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("rewind the chunks");
     let declared = ok(fixture.handle.ingest_status("run-legacy").await);
@@ -2990,7 +3084,7 @@ async fn a_retried_revision_reports_the_reviewed_claim() {
         "the revision's text is reported"
     );
     assert_eq!(
-        settled_texts(&fixture.store.pool()).await,
+        settled_texts(&fixture.store.connection()).await,
         BTreeSet::from(["alpha restated".to_owned()]),
         "the report and the settled record describe the same claim"
     );
@@ -3042,7 +3136,7 @@ async fn a_recovered_policy_drop_keeps_its_reason() {
          WHEN OLD.op = 'memory.candidates.review' \
          BEGIN SELECT RAISE(ABORT, 'interrupted review settlement'); END",
     )
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("install the settlement fault");
     let imported = ok(fixture
@@ -3086,7 +3180,7 @@ async fn a_recovered_policy_drop_keeps_its_reason() {
         "an uncertain resume does not decide again"
     );
     sqlx::query("DROP TRIGGER interrupt_review_settlement")
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("remove the settlement fault");
 
@@ -3107,7 +3201,7 @@ async fn a_recovered_policy_drop_keeps_its_reason() {
         "the recorded decision is not taken again"
     );
     assert_eq!(policy_calls.load(Ordering::SeqCst), 1);
-    assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+    assert!(settled_texts(&fixture.store.connection()).await.is_empty());
 
     // Fault window B: the drop's receipt commits before its proposal row is written.
     sqlx::query(
@@ -3115,7 +3209,7 @@ async fn a_recovered_policy_drop_keeps_its_reason() {
          WHEN NEW.outcome IN ('committed', 'rejected', 'failed') \
          BEGIN SELECT RAISE(ABORT, 'interrupted proposal write'); END",
     )
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("install the proposal fault");
     let committed_calls = Arc::new(AtomicUsize::new(0));
@@ -3141,7 +3235,7 @@ async fn a_recovered_policy_drop_keeps_its_reason() {
     assert_eq!(committed_calls.load(Ordering::SeqCst), 1);
     assert_eq!(review_receipt(&fixture).await.1, "committed");
     sqlx::query("DROP TRIGGER interrupt_drop_proposal")
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("remove the proposal fault");
 
@@ -3172,7 +3266,7 @@ async fn a_recovered_policy_drop_keeps_its_reason() {
         0,
         "the committed decision is not taken again"
     );
-    assert!(settled_texts(&fixture.store.pool()).await.is_empty());
+    assert!(settled_texts(&fixture.store.connection()).await.is_empty());
 }
 
 #[tokio::test]
@@ -3208,7 +3302,7 @@ async fn a_staged_review_rechecks_the_live_review_grant() {
          WHEN OLD.op = 'memory.candidates.review' \
          BEGIN SELECT RAISE(ABORT, 'interrupted review settlement'); END",
     )
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("install the settlement fault");
     let imported = ok(fixture
@@ -3220,10 +3314,10 @@ async fn a_staged_review_rechecks_the_live_review_grant() {
         .await);
     assert_eq!(interrupted.state, "partial", "{interrupted:?}");
     sqlx::query("DROP TRIGGER interrupt_review_settlement")
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("remove the settlement fault");
-    let published = settled_texts(&fixture.store.pool()).await;
+    let published = settled_texts(&fixture.store.connection()).await;
     assert_eq!(published.len(), 1, "the staged publication is already out");
 
     // Capture and Knowledge stay granted; the candidate review and record write do not. `admin`
@@ -3234,7 +3328,7 @@ async fn a_staged_review_rechecks_the_live_review_grant() {
          WHERE space_id = ? AND subject_id IS NULL",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("revoke review and records_write");
     let refusal = rejected(handle.resume_ingest("run-revoked").await);
@@ -3245,7 +3339,7 @@ async fn a_staged_review_rechecks_the_live_review_grant() {
     );
     assert_eq!(review_receipt(&fixture).await.1, "pending");
     assert_eq!(
-        settled_texts(&fixture.store.pool()).await,
+        settled_texts(&fixture.store.connection()).await,
         published,
         "nothing settled behind the revoked grant"
     );
@@ -3263,17 +3357,106 @@ async fn a_staged_review_rechecks_the_live_review_grant() {
          WHERE space_id = ? AND subject_id IS NULL",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("restore the review grant");
     let completed = ok(handle.resume_ingest("run-revoked").await);
     assert_eq!(completed.state, "completed", "{completed:?}");
     assert_eq!(review_receipt(&fixture).await.1, "committed");
     assert_eq!(
-        settled_texts(&fixture.store.pool()).await.len(),
+        settled_texts(&fixture.store.connection()).await.len(),
         1,
         "the restored grant settles the staged receipt once"
     );
+}
+
+/// A capture refusal inside `settle_proposal` ends its own transaction before anything else uses
+/// the handle: the run still persists its report, and a later capture commits on the same lease.
+#[tokio::test]
+async fn a_refused_capture_ends_its_transaction_before_the_handle_serves_again() {
+    let fixture = fixture().await;
+    let (extractor, _) = scripted(|request| Ok(json!({ "claims": [whole_chunk_claim(request)] })));
+    let (reviewer, _) = scripted(|request| {
+        let payload = payload(request);
+        let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+        let decisions: Vec<Value> = claims
+            .iter()
+            .map(|claim| {
+                json!({
+                    "index": claim["index"],
+                    "action": "accept",
+                    "reason": "supported",
+                })
+            })
+            .collect();
+        Ok(json!({ "decisions": decisions }))
+    });
+    let handle = reopen_with(
+        &fixture,
+        bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+    // The first run creates the run's subject and captures under it.
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.settled", "settled line\n"))
+        .await);
+    let completed = ok(handle
+        .start_ingest(&run_request("run-settled", imported, "Record it."))
+        .await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
+
+    // A fenced subject still passes the run's own subject step; the capture, which gates its write
+    // on the subject, refuses inside its transaction.
+    sqlx::query(
+        "UPDATE memory_subjects SET status = 'fenced' \
+         WHERE space_id = ? AND subject_id = 'subject_wren'",
+    )
+    .bind(&fixture.mind)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("fence the run's subject");
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.fenced", "fenced line\n"))
+        .await);
+    let refused = ok(handle
+        .start_ingest(&run_request("run-fenced", imported, "Record it."))
+        .await);
+    let report = refused.report.as_ref().expect("the refused run's report");
+    assert_eq!(report.proposals.len(), 1, "{report:?}");
+    assert_eq!(
+        report.proposals[0].outcome,
+        ProposalOutcome::Failed,
+        "{report:?}"
+    );
+    assert!(
+        report.proposals[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("the capture refused"),
+        "the refusal is the capture's own: {:?}",
+        report.proposals[0]
+    );
+
+    // The refused capture left no transaction open on the handle: a restored subject commits.
+    sqlx::query(
+        "UPDATE memory_subjects SET status = 'active' \
+         WHERE space_id = ? AND subject_id = 'subject_wren'",
+    )
+    .bind(&fixture.mind)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("restore the run's subject");
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.restored", "restored line\n"))
+        .await);
+    let completed = ok(handle
+        .start_ingest(&run_request("run-restored", imported, "Record it."))
+        .await);
+    assert_eq!(completed.state, "completed", "{completed:?}");
 }
 
 #[tokio::test]
@@ -3335,7 +3518,7 @@ async fn a_stale_terminal_report_is_rebuilt_without_replaying_roles() {
          WHEN NEW.state IN ('completed', 'failed', 'partial') \
          BEGIN SELECT RAISE(ABORT, 'interrupted terminal report'); END",
     )
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("install the terminal fault");
     let retried = reopen_with(
@@ -3350,7 +3533,7 @@ async fn a_stale_terminal_report_is_rebuilt_without_replaying_roles() {
     let refused = rejected(retried.resume_ingest("run-stale").await);
     assert_eq!(refused.code, SpokeRejectCode::InternalError, "{refused:?}");
     sqlx::query("DROP TRIGGER interrupt_terminal_report")
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("remove the terminal fault");
     let stale = ok(fixture.handle.ingest_status("run-stale").await);
@@ -3395,7 +3578,7 @@ async fn a_stale_terminal_report_is_rebuilt_without_replaying_roles() {
         "no role is replayed to rebuild the report"
     );
     assert_eq!(reviewer_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 2);
+    assert_eq!(settled_texts(&fixture.store.connection()).await.len(), 2);
 }
 
 #[tokio::test]
@@ -3429,7 +3612,7 @@ async fn a_terminal_run_without_a_report_finalizes_without_a_provider() {
          WHEN NEW.state IN ('completed', 'failed', 'partial') \
          BEGIN SELECT RAISE(ABORT, 'interrupted terminal report'); END",
     )
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("install the terminal fault");
     let refused = rejected(
@@ -3440,7 +3623,7 @@ async fn a_terminal_run_without_a_report_finalizes_without_a_provider() {
     );
     assert_eq!(refused.code, SpokeRejectCode::InternalError, "{refused:?}");
     sqlx::query("DROP TRIGGER interrupt_terminal_report")
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("remove the terminal fault");
     let ended = ok(fixture.handle.ingest_status("run-terminal").await);
@@ -3473,7 +3656,7 @@ async fn a_terminal_run_without_a_report_finalizes_without_a_provider() {
     );
     assert_eq!(extractor_calls.load(Ordering::SeqCst), 1);
     assert_eq!(reviewer_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 1);
+    assert_eq!(settled_texts(&fixture.store.connection()).await.len(), 1);
 }
 
 #[tokio::test]
@@ -3523,7 +3706,7 @@ async fn a_bound_above_the_supported_maximum_is_refused_without_journaling() {
     .bind(manifest.to_string())
     .bind(&digest)
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("journal an out-of-range bound");
     sqlx::query(
@@ -3532,7 +3715,7 @@ async fn a_bound_above_the_supported_maximum_is_refused_without_journaling() {
          reason = NULL WHERE space_id = ? AND run_id = 'run-bound'",
     )
     .bind(&fixture.mind)
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("rewind the chunk checkpoints");
     let (extractor, extractor_calls) =
@@ -3637,7 +3820,7 @@ async fn a_blocked_second_call_does_not_withhold_the_first_checkpoint() {
     let task = tokio::spawn(async move { running.start_ingest(&request).await });
 
     // The first reply becomes durable while the second call is still in flight.
-    let pool = fixture.store.pool();
+    let connection = fixture.store.connection();
     let mut checkpointed = 0_i64;
     for _ in 0..500 {
         checkpointed = sqlx::query_scalar(
@@ -3645,7 +3828,7 @@ async fn a_blocked_second_call_does_not_withhold_the_first_checkpoint() {
              WHERE space_id = ? AND run_id = 'run-slow' AND extractor_output_json IS NOT NULL",
         )
         .bind(&fixture.mind)
-        .fetch_one(&pool)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
         .expect("the checkpoint count");
         if checkpointed > 0 {
@@ -3699,7 +3882,7 @@ async fn a_blocked_second_call_does_not_withhold_the_first_checkpoint() {
         2,
         "both chunks are reviewed once"
     );
-    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 2);
+    assert_eq!(settled_texts(&fixture.store.connection()).await.len(), 2);
 }
 
 /// A candidate read that never answered is not a settlement failure: the proposal stays pending
@@ -3731,7 +3914,7 @@ async fn a_transient_candidate_read_stays_retryable_and_settles_on_resume() {
          BEGIN UPDATE memory_candidates SET content_json = '{' \
          WHERE candidate_id = NEW.candidate_id; END",
     )
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("install the candidate fault");
     let imported = ok(fixture
@@ -3763,24 +3946,24 @@ async fn a_transient_candidate_read_stays_retryable_and_settles_on_resume() {
         "SELECT retryable FROM ingest_proposals WHERE space_id = ? AND run_id = 'run-unread'",
     )
     .bind(&fixture.mind)
-    .fetch_one(&fixture.store.pool())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("the journaled proposal");
     assert_eq!(retryable, 1, "the journal keeps the proposal retryable");
     assert!(
-        settled_texts(&fixture.store.pool()).await.is_empty(),
+        settled_texts(&fixture.store.connection()).await.is_empty(),
         "nothing settled behind the unread candidate"
     );
 
     // Repair what the read could not decode and resume: the same proposal identity settles once.
     sqlx::query("DROP TRIGGER unreadable_candidate")
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("remove the candidate fault");
     sqlx::query("UPDATE memory_candidates SET content_json = ? WHERE space_id = ?")
         .bind(r#"{"text":"unreadable line"}"#)
         .bind(&fixture.mind)
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("repair the candidate body");
     let completed = ok(fixture.handle.resume_ingest("run-unread").await);
@@ -3789,7 +3972,7 @@ async fn a_transient_candidate_read_stays_retryable_and_settles_on_resume() {
     assert_eq!(report.proposals.len(), 1);
     assert_eq!(report.proposals[0].outcome, ProposalOutcome::Committed);
     assert_eq!(
-        settled_texts(&fixture.store.pool()).await.len(),
+        settled_texts(&fixture.store.connection()).await.len(),
         1,
         "the retried read settles the claim once"
     );
@@ -3824,7 +4007,7 @@ async fn the_live_admission_refusal_of_a_fresh_candidate_read_refuses_the_run() 
          BEGIN UPDATE memory_grants SET revoked_at = datetime('now') \
          WHERE space_id = NEW.space_id; END",
     )
-    .execute(&fixture.store.pool())
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("install the revocation");
     let imported = ok(fixture
@@ -3848,12 +4031,12 @@ async fn the_live_admission_refusal_of_a_fresh_candidate_read_refuses_the_run() 
     );
 
     sqlx::query("DROP TRIGGER revoke_admission")
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("remove the revocation");
     sqlx::query("UPDATE memory_grants SET revoked_at = NULL WHERE space_id = ?")
         .bind(&fixture.mind)
-        .execute(&fixture.store.pool())
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
         .await
         .expect("restore the grant");
     let declared = ok(fixture.handle.ingest_status("run-revoked-read").await);
@@ -3870,7 +4053,7 @@ async fn the_live_admission_refusal_of_a_fresh_candidate_read_refuses_the_run() 
         "SELECT count(*) FROM ingest_proposals WHERE space_id = ? AND run_id = 'run-revoked-read'",
     )
     .bind(&fixture.mind)
-    .fetch_one(&fixture.store.pool())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("the journaled proposals");
     assert_eq!(proposals, 0, "the refused run reported no failed proposal");
@@ -3881,5 +4064,5 @@ async fn the_live_admission_refusal_of_a_fresh_candidate_read_refuses_the_run() 
         completed.report.as_ref().expect("the report").proposals[0].outcome,
         ProposalOutcome::Committed
     );
-    assert_eq!(settled_texts(&fixture.store.pool()).await.len(), 1);
+    assert_eq!(settled_texts(&fixture.store.connection()).await.len(), 1);
 }

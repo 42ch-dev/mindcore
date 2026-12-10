@@ -23,8 +23,8 @@
 //! closes it is named.
 
 use mindcore_sqlite::entry;
+use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::SqlitePool;
 
 /// `details.reason` of a document write refused because its tenant has not activated.
 pub const ACTIVATION_REQUIRED: &str = "ACTIVATION_REQUIRED";
@@ -33,8 +33,8 @@ pub const ACTIVATION_REQUIRED: &str = "ACTIVATION_REQUIRED";
 ///
 /// Zero answers either an already-active tenant or one with no `spec.` row to seed; both leave the
 /// marker in place, so a caller that needs to know which case it was reads the marker first.
-pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
-    entry::activate(pool).await
+pub async fn activate(connection: &ConnectionHandle) -> SpokeResult<u64> {
+    entry::activate(connection).await
 }
 
 /// Refuse a document write unless this tenant's activation marker holds the active value
@@ -43,8 +43,8 @@ pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
 /// The gate and the activation transaction agree on the same rule: only [`entry::ACTIVATION_ACTIVE`]
 /// is activation, and a row carrying anything else is one the seed never wrote — so `activate`
 /// repairs it by seeding and overwriting rather than treating it as done.
-pub async fn require_activated(pool: &SqlitePool) -> SpokeResult<()> {
-    match entry::is_activated(pool).await {
+pub async fn require_activated(connection: &ConnectionHandle) -> SpokeResult<()> {
+    match entry::is_activated(connection).await {
         SpokeResult::Ok(true) => SpokeResult::Ok(()),
         SpokeResult::Ok(false) => {
             let mut details = serde_json::Map::new();
@@ -114,7 +114,7 @@ mod tests {
     }
 
     /// An existing SQLite row, written the way the dynamic path writes one.
-    async fn insert_entry(pool: &SqlitePool, entry_id: &str) {
+    async fn insert_entry(connection: &mindcore_sqlite::ConnectionHandle, entry_id: &str) {
         sqlx::query(
             "INSERT INTO knowledge_entries (\
                  collection, entry_id, revision, payload, created_at, updated_at\
@@ -122,29 +122,32 @@ mod tests {
         )
         .bind(COLLECTION)
         .bind(entry_id)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("an existing row");
     }
 
-    async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
-        sqlx::query_scalar(sql).fetch_one(pool).await.expect(sql)
+    async fn count(connection: &mindcore_sqlite::ConnectionHandle, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql)
+            .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
+            .await
+            .expect(sql)
     }
 
     #[tokio::test]
     async fn activation_seeds_every_existing_spec_row_and_a_second_run_writes_nothing() {
         let fixture = fixture().await;
-        let pool = &fixture.db.pool;
-        insert_entry(pool, "spec.a").await;
-        insert_entry(pool, "persona.1").await;
+        let connection = &fixture.db.connection;
+        insert_entry(connection, "spec.a").await;
+        insert_entry(connection, "persona.1").await;
 
         assert_eq!(
-            expect_ok(activate(pool).await, "activate"),
+            expect_ok(activate(connection).await, "activate"),
             1,
             "every existing spec. row is seeded"
         );
         let claim = expect_ok(
-            read_claim(pool, COLLECTION, "spec.a").await,
+            read_claim(connection, COLLECTION, "spec.a").await,
             "read the seeded claim",
         )
         .expect("the seeded claim");
@@ -156,7 +159,7 @@ mod tests {
         );
         assert!(
             expect_ok(
-                read_claim(pool, COLLECTION, "persona.1").await,
+                read_claim(connection, COLLECTION, "persona.1").await,
                 "read the dynamic id"
             )
             .is_none(),
@@ -164,19 +167,19 @@ mod tests {
         );
 
         assert_eq!(
-            expect_ok(activate(pool).await, "a second activation"),
+            expect_ok(activate(connection).await, "a second activation"),
             0,
             "a second run seeds nothing"
         );
         assert_eq!(
-            count(pool, "SELECT COUNT(*) FROM knowledge_claims").await,
+            count(connection, "SELECT COUNT(*) FROM knowledge_claims").await,
             1,
             "the second run writes no claim"
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_provider_meta WHERE key = ?")
                 .bind(ACTIVATION_KEY)
-                .fetch_one(pool)
+                .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
                 .await
                 .expect("count the marker"),
             1,
@@ -187,22 +190,22 @@ mod tests {
     #[tokio::test]
     async fn a_spec_row_created_before_activation_is_seeded_after_one_refused_write() {
         let fixture = fixture().await;
-        let pool = &fixture.db.pool;
-        insert_entry(pool, "spec.a").await;
+        let connection = &fixture.db.connection;
+        insert_entry(connection, "spec.a").await;
         expect_reject(
-            require_activated(pool).await,
+            require_activated(connection).await,
             "a document write before activation",
         );
-        insert_entry(pool, "spec.b").await;
+        insert_entry(connection, "spec.b").await;
 
         assert_eq!(
-            expect_ok(activate(pool).await, "activate"),
+            expect_ok(activate(connection).await, "activate"),
             2,
             "the row written between the refusal and the activation is seeded too"
         );
         for entry_id in ["spec.a", "spec.b"] {
             let claim = expect_ok(
-                read_claim(pool, COLLECTION, entry_id).await,
+                read_claim(connection, COLLECTION, entry_id).await,
                 "read the seeded claim",
             )
             .expect("the seeded claim");
@@ -213,18 +216,18 @@ mod tests {
     #[tokio::test]
     async fn the_marker_gates_a_document_write() {
         let fixture = fixture().await;
-        let pool = &fixture.db.pool;
+        let connection = &fixture.db.connection;
 
         let refusal = expect_reject(
-            require_activated(pool).await,
+            require_activated(connection).await,
             "a document write before activation",
         );
         assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
         assert_eq!(reason(&refusal), Some(ACTIVATION_REQUIRED));
 
-        expect_ok(activate(pool).await, "activate");
+        expect_ok(activate(connection).await, "activate");
         expect_ok(
-            require_activated(pool).await,
+            require_activated(connection).await,
             "a document write after activation",
         );
     }
@@ -232,19 +235,19 @@ mod tests {
     #[tokio::test]
     async fn a_marker_row_with_another_value_does_not_activate() {
         let fixture = fixture().await;
-        let pool = &fixture.db.pool;
-        insert_entry(pool, "spec.a").await;
+        let connection = &fixture.db.connection;
+        insert_entry(connection, "spec.a").await;
         sqlx::query(
             "INSERT INTO memory_provider_meta (key, value, updated_at) VALUES (?, 'manual', 'now')",
         )
         .bind(ACTIVATION_KEY)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("a hand-written marker row");
 
         // Presence is not activation: a row carrying another value must not admit document writes
         // while the `legacy_occupied` rows its seed would have produced are missing.
-        let reject = expect_reject(require_activated(pool).await, "the gate");
+        let reject = expect_reject(require_activated(connection).await, "the gate");
         assert_eq!(
             reason(&reject),
             Some(ACTIVATION_REQUIRED),
@@ -253,13 +256,13 @@ mod tests {
         // Activation repairs exactly that state: it seeds and overwrites the foreign value, so the
         // gate and the transaction end up agreeing instead of locking the tenant out.
         assert_eq!(
-            expect_ok(activate(pool).await, "activate"),
+            expect_ok(activate(connection).await, "activate"),
             1,
             "a foreign marker is replaced, not treated as done"
         );
         assert_eq!(
             expect_ok(
-                read_claim(pool, COLLECTION, "spec.a").await,
+                read_claim(connection, COLLECTION, "spec.a").await,
                 "read the seeded claim"
             )
             .map(|claim| claim.state),
@@ -267,7 +270,7 @@ mod tests {
             "the seed ran"
         );
         expect_ok(
-            require_activated(pool).await,
+            require_activated(connection).await,
             "the repaired tenant now admits writes",
         );
     }

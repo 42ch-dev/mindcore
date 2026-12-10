@@ -13,8 +13,11 @@ use mindcore_spi::{
     AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, DomainLens,
     MindCapabilities, MindWorkflows, SpiError,
 };
+use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{spoke_reject, validate_tool_arguments};
 use spoke_schemas::{CognitionRecord, Judgment, KnowledgeEntry, RetainedRecord};
+// The registry seed opens its own `BEGIN` on the leased connection.
+use sqlx::Connection as _;
 
 use super::*;
 
@@ -155,55 +158,43 @@ fn admission() -> MemoryAdmission {
     })
 }
 
-/// A store pool with the `minds` table the carrier resolution reads: the handler looks the
-/// carrier entry id up in the registry row of the request's space, so the probe seeds the one
-/// row the tests name.
-async fn registry_pool() -> SqlitePool {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
+/// A store connection seeded with the registry rows the carrier resolution reads: the handler
+/// looks the carrier entry id up in the registry row of the request's space, so the probe seeds
+/// the one row the tests name.
+async fn registry_connection() -> ConnectionHandle {
+    let dir = tempfile::TempDir::new().expect("a scratch directory");
+    let store = mindcore_sqlite::MindStore::open(&dir.path().join("registry.db"))
         .await
-        .expect("in-memory sqlite");
-    sqlx::query(
-        "CREATE TABLE minds (space_id TEXT PRIMARY KEY, knowledge_collection TEXT NOT NULL, carrier_entry_id TEXT NOT NULL)",
-    )
-    .execute(&pool)
-    .await
-    .expect("create minds");
+        .expect("a migrated store");
+    let connection = store.connection();
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    // The seed is an independent writer: it opens SQLx's own begin on the lease and commits it
+    // before the handler runs.
+    let mut transaction = lease
+        .begin_with("BEGIN")
+        .await
+        .expect("the seed transaction");
+    // The registry rows, the entries they name and the grants are seeded in one order that the
+    // deferred keys settle at commit, so no statement depends on the order of the seed.
+    sqlx::query("PRAGMA defer_foreign_keys = ON")
+        .execute(&mut *transaction)
+        .await
+        .expect("defer the seed's foreign keys");
     sqlx::query(
         "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) VALUES ('spc_1', 'wren', 'ke_wren')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed mind row");
-    sqlx::query(
-        "CREATE TABLE memory_grants (\
-            grant_id TEXT PRIMARY KEY, space_id TEXT NOT NULL, subject_id TEXT, \
-            principal_id TEXT NOT NULL, capabilities_json TEXT NOT NULL, \
-            context_ids_json TEXT NOT NULL, shared_access INTEGER NOT NULL, \
-            expires_at TEXT, revoked_at TEXT, revision INTEGER NOT NULL, created_at TEXT NOT NULL)",
-    )
-    .execute(&pool)
-    .await
-    .expect("create memory_grants");
     sqlx::query(
         "INSERT INTO memory_grants \
          (grant_id, space_id, subject_id, principal_id, capabilities_json, \
           context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
          VALUES ('grt_probe', 'spc_1', NULL, 'prn_driver', '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, '2026-11-21T00:00:00Z')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed probe grant");
-    sqlx::query(
-        "CREATE TABLE knowledge_entries (collection TEXT NOT NULL, entry_id TEXT NOT NULL, \
-         revision INTEGER NOT NULL, payload TEXT NOT NULL, superseded_by TEXT, \
-         revoked_at TEXT, \
-         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (collection, entry_id))",
-    )
-    .execute(&pool)
-    .await
-    .expect("create knowledge_entries");
     sqlx::query(
         "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
          VALUES ('wren', 'ke_wren', 1, ?, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
@@ -222,17 +213,9 @@ async fn registry_pool() -> SqlitePool {
         })
         .to_string(),
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the carrier entry");
-    sqlx::query(
-        "CREATE TABLE cognition_records (collection TEXT NOT NULL, entry_id TEXT NOT NULL, \
-         append_seq INTEGER NOT NULL, record_id TEXT NOT NULL, payload TEXT NOT NULL, \
-         append_prior_shape INTEGER, PRIMARY KEY (collection, entry_id, append_seq))",
-    )
-    .execute(&pool)
-    .await
-    .expect("create cognition_records");
     sqlx::query(
         "INSERT INTO cognition_records (collection, entry_id, append_seq, record_id, payload, \
          append_prior_shape) VALUES ('wren', 'ke_wren', 1, 'cog_1', ?, NULL)",
@@ -242,14 +225,14 @@ async fn registry_pool() -> SqlitePool {
             .expect("the cognition fixture serializes")
             .to_string(),
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the committed judgment");
     sqlx::query(
         "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) \
          VALUES ('spc_2', 'mora', 'ke_mora')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the fresh mind row");
     sqlx::query(
@@ -258,7 +241,7 @@ async fn registry_pool() -> SqlitePool {
           context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
          VALUES ('grt_fresh', 'spc_2', NULL, 'prn_driver', '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, '2026-11-21T00:00:00Z')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the fresh grant");
     sqlx::query(
@@ -280,14 +263,14 @@ async fn registry_pool() -> SqlitePool {
         })
         .to_string(),
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the fresh carrier entry");
     sqlx::query(
         "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) \
          VALUES ('spc_3', 'ghost', 'ke_ghost')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the ghost mind row");
     sqlx::query(
@@ -296,14 +279,36 @@ async fn registry_pool() -> SqlitePool {
           context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
          VALUES ('grt_ghost', 'spc_3', NULL, 'prn_other', '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, '2026-11-21T00:00:00Z')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the ghost grant");
+    sqlx::query(
+        "INSERT INTO knowledge_entries \
+         (collection, entry_id, revision, payload, superseded_by, created_at, updated_at) \
+         VALUES ('ghost', 'ke_ghost', 1, ?, NULL, '2026-11-21T00:00:00Z', '2026-11-21T00:00:00Z')",
+    )
+    .bind(
+        serde_json::json!({
+            "schema_version": 1,
+            "entry_id": "ke_ghost",
+            "entry_type": "note",
+            "canonical_name": "ghost's carrier",
+            "status": "confirmed",
+            "revision": 1,
+            "body": { "summary": "a holder only another principal is admitted to" },
+            "modules": { "cognition": { "records": [], "world_facts": [], "extensions": {} } },
+            "extensions": {},
+        })
+        .to_string(),
+    )
+    .execute(&mut *transaction)
+    .await
+    .expect("seed the ghost carrier entry");
     sqlx::query(
         "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) \
          VALUES ('spc_4', 'ash', 'ke_ash')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the underprivileged mind row");
     sqlx::query(
@@ -312,7 +317,7 @@ async fn registry_pool() -> SqlitePool {
           context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
          VALUES ('grt_recall_only', 'spc_4', NULL, 'prn_driver', '[\"recall\"]', '[]', 0, NULL, NULL, 1, '2026-11-21T00:00:00Z')",
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the underprivileged grant");
     sqlx::query(
@@ -334,24 +339,9 @@ async fn registry_pool() -> SqlitePool {
         })
         .to_string(),
     )
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .expect("seed the underprivileged carrier entry");
-    sqlx::query(
-        "CREATE TABLE memory_spaces (space_id TEXT PRIMARY KEY, display_name TEXT, \
-         authority_host_id TEXT NOT NULL, authority_generation INTEGER NOT NULL, \
-         status TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL)",
-    )
-    .execute(&pool)
-    .await
-    .expect("create memory_spaces");
-    sqlx::query(
-        "CREATE TABLE memory_receipts (receipt_id TEXT PRIMARY KEY, space_id TEXT NOT NULL, \
-         status TEXT NOT NULL)",
-    )
-    .execute(&pool)
-    .await
-    .expect("create memory_receipts");
     for space in ["spc_1", "spc_2", "spc_3", "spc_4"] {
         sqlx::query(
             "INSERT INTO memory_spaces \
@@ -360,24 +350,38 @@ async fn registry_pool() -> SqlitePool {
              VALUES (?, NULL, 'host_1', 1, 'active', 1, '2026-11-21T00:00:00Z')",
         )
         .bind(space)
-        .execute(&pool)
+        .execute(&mut *transaction)
         .await
         .expect("seed the space row");
     }
-    pool
+    transaction.commit().await.expect("the seed commits");
+    connection
 }
 
 async fn tools(fake: Arc<Fake>) -> WorkflowTools {
-    tools_over(fake, registry_pool().await).await
+    tools_over(fake, registry_connection().await).await
 }
 
-async fn tools_over(fake: Arc<Fake>, pool: SqlitePool) -> WorkflowTools {
+async fn tools_over(fake: Arc<Fake>, connection: ConnectionHandle) -> WorkflowTools {
+    tools_over_services(
+        fake,
+        connection,
+        mindcore_spi::HostServices::single_threaded(),
+    )
+    .await
+}
+
+async fn tools_over_services(
+    fake: Arc<Fake>,
+    connection: ConnectionHandle,
+    services: HostServices,
+) -> WorkflowTools {
     WorkflowTools::new(
         fake,
         admission(),
         MindProviders::default(),
-        mindcore_spi::HostServices::single_threaded(),
-        pool,
+        services,
+        connection,
     )
 }
 
@@ -1010,6 +1014,346 @@ async fn deliberate_admits_before_the_workflow_and_its_coverage() {
         fake.seen().len(),
         1,
         "neither refusal above reaches the workflow"
+    );
+}
+
+/// The inline host runs the admission on its own thread, so a held store cannot hold the caller
+/// past its deadline: the first call answers `deadline_exceeded` in time and the same route serves
+/// once the lease is released.
+#[tokio::test]
+async fn an_inline_host_answers_a_held_admission_with_its_deadline() {
+    let fake = Arc::new(Fake::default());
+    fake.reply_deliberate(Ok(DeliberateOutcome::NoChange {
+        verdict: json!({}),
+        judgment: judgment(),
+    }));
+    let connection = registry_connection().await;
+    let held = connection.acquire().await.expect("the held lease");
+    let tool = tools_over(Arc::clone(&fake), connection.clone()).await;
+
+    let mut arguments = deliberate_arguments();
+    arguments["timeout_ms"] = json!(50);
+    let began = std::time::Instant::now();
+    let refused = expect_reject(
+        tool.call(DELIBERATE, "peer-driver", arguments).await,
+        "a held admission ends at the request deadline",
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "the deadline ended the wait: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("kind"))
+            .and_then(Value::as_str),
+        Some("deadline_exceeded"),
+    );
+    assert!(
+        fake.seen().is_empty(),
+        "a timed-out admission never reaches the workflow"
+    );
+
+    drop(held);
+    let served = expect_ok(
+        tool.call(DELIBERATE, "peer-driver", deliberate_arguments())
+            .await,
+        "the same route serves once the lease is free",
+    );
+    assert_eq!(served["status"], "no_change");
+    assert_eq!(fake.seen().len(), 1, "the second call reached the workflow");
+}
+
+/// A mixed host — inline worker with an installed executor — still runs the admission off the
+/// caller's thread: a held store cannot hold the deadline, and the route serves once it is free.
+#[tokio::test]
+async fn a_mixed_host_answers_a_held_admission_with_its_deadline() {
+    use std::any::Any;
+    use std::pin::Pin;
+
+    use mindcore_spi::{BlockingJoin, Completion};
+
+    struct ImmediateCompletion;
+
+    impl Completion for ImmediateCompletion {
+        fn complete(
+            &self,
+            task: Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            futures_executor::block_on(task);
+            Ok(())
+        }
+
+        fn complete_erased(
+            &self,
+            task: Pin<Box<dyn std::future::Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            Ok(futures_executor::block_on(task))
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            cleanup();
+        }
+    }
+
+    let fake = Arc::new(Fake::default());
+    fake.reply_deliberate(Ok(DeliberateOutcome::NoChange {
+        verdict: json!({}),
+        judgment: judgment(),
+    }));
+    let services = HostServices::single_threaded().with_completion(Arc::new(ImmediateCompletion));
+    assert!(
+        !services.completion_is_inline(),
+        "the mixed host installed its own executor"
+    );
+    let connection = registry_connection().await;
+    let held = connection.acquire().await.expect("the held lease");
+    let tool = tools_over_services(Arc::clone(&fake), connection, services).await;
+
+    let mut arguments = deliberate_arguments();
+    arguments["timeout_ms"] = json!(50);
+    let began = std::time::Instant::now();
+    let refused = expect_reject(
+        tool.call(DELIBERATE, "peer-driver", arguments).await,
+        "a held admission ends at the request deadline",
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "the deadline ended the wait: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("kind"))
+            .and_then(Value::as_str),
+        Some("deadline_exceeded"),
+    );
+    assert!(
+        fake.seen().is_empty(),
+        "a timed-out admission never reaches the workflow"
+    );
+
+    drop(held);
+    let served = expect_ok(
+        tool.call(DELIBERATE, "peer-driver", deliberate_arguments())
+            .await,
+        "the same route serves once the lease is free",
+    );
+    assert_eq!(served["status"], "no_change");
+    assert_eq!(fake.seen().len(), 1, "the second call reached the workflow");
+}
+
+/// A caller timeout on the admission stops only the wait: the admission's transaction finishes on
+/// the host worker, so the same route still serves the next deliberate instead of refusing it with
+/// the quarantined connection.
+#[tokio::test]
+async fn an_admission_timeout_leaves_the_route_serving() {
+    use std::any::Any;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, Timer};
+
+    /// The timer whose first deadline is already spent, so the first admission wait ends at once.
+    #[derive(Default)]
+    struct FirstDeadlineExpired {
+        slept: AtomicBool,
+    }
+
+    impl Timer for FirstDeadlineExpired {
+        fn sleep(&self, _duration: Duration) -> DeadlineTimer {
+            if self.slept.swap(true, Ordering::SeqCst) {
+                DeadlineTimer::new(Box::pin(std::future::pending()))
+            } else {
+                DeadlineTimer::new(Box::pin(std::future::ready(())))
+            }
+        }
+    }
+
+    /// One plain thread per job: the admission really is in flight when the caller times out.
+    struct ThreadWorker;
+
+    impl Blocking for ThreadWorker {
+        fn call(
+            &self,
+            job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            let (send, recv) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .map_err(BlockingJoin::new);
+                let _ = send.send(outcome);
+            });
+            BlockingOutcome::new(Box::pin(async move {
+                match recv.await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(BlockingJoin::new(Box::new(()))),
+                }
+            }))
+        }
+    }
+
+    let fake = Arc::new(Fake::default());
+    fake.reply_deliberate(Ok(DeliberateOutcome::NoChange {
+        verdict: json!({}),
+        judgment: judgment(),
+    }));
+    let services = HostServices::new(
+        Arc::new(FirstDeadlineExpired::default()),
+        Arc::new(ThreadWorker),
+    );
+    let tool = tools_over_services(Arc::clone(&fake), registry_connection().await, services).await;
+
+    let refused = expect_reject(
+        tool.call(DELIBERATE, "peer-driver", deliberate_arguments())
+            .await,
+        "the admission times out",
+    );
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("kind"))
+            .and_then(Value::as_str),
+        Some("deadline_exceeded"),
+    );
+    assert!(
+        fake.seen().is_empty(),
+        "a timed-out admission never reaches the workflow"
+    );
+
+    let served = expect_ok(
+        tool.call(DELIBERATE, "peer-driver", deliberate_arguments())
+            .await,
+        "the same route still serves after the admission timeout",
+    );
+    assert_eq!(served["status"], "no_change");
+    assert_eq!(fake.seen().len(), 1, "the second call reached the workflow");
+}
+
+/// A worker that unwinds answers its own invocation: without the failure channel the wait stays
+/// pending for the whole budget and the caller reads the retryable deadline while the store's
+/// connection is in fact quarantined.
+#[tokio::test]
+async fn a_panicked_admission_worker_answers_uncertain_instead_of_the_deadline() {
+    let fake = Arc::new(Fake::default());
+    let tool = tools(Arc::clone(&fake)).await;
+
+    let mut arguments = deliberate_arguments();
+    arguments["space_id"] = json!(PANICKING_SPACE);
+    arguments["timeout_ms"] = json!(MAX_DELIBERATE_BUDGET_MS);
+    let began = Instant::now();
+    let refused = expect_reject(
+        tool.call(DELIBERATE, "peer-driver", arguments).await,
+        "a panicked admission answers its own failure",
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "the failure answers at once, never at the budget's end: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(refused.code, SpokeRejectCode::OutcomeUncertain);
+    let details = refused.details.expect("the refusal carries typed details");
+    assert_eq!(
+        details.get("kind"),
+        Some(&json!("admission_worker_panicked"))
+    );
+    assert_eq!(details.get("retry_class"), Some(&json!("uncertain")));
+    assert!(
+        fake.seen().is_empty(),
+        "a panicked admission never reaches the workflow"
+    );
+}
+
+/// A worker the host refused a thread for is the terminal internal refusal, mapped through the
+/// branch itself: simulating an OS thread refusal would be flaky, so the mapping is asserted here.
+#[test]
+fn a_worker_the_host_cannot_start_answers_the_internal_refusal() {
+    let reject = admission_worker_refused(&std::io::Error::from(std::io::ErrorKind::WouldBlock));
+    assert_eq!(reject.code, SpokeRejectCode::InternalError);
+    let details = reject.details.expect("the refusal carries typed details");
+    assert_eq!(
+        details.get("kind"),
+        Some(&json!("admission_worker_unavailable"))
+    );
+    assert_eq!(
+        details.get("retry_class"),
+        None,
+        "a worker the host could not start is not handed back as retryable"
+    );
+}
+
+/// The handler waits one declared ceiling, not the caller's budget: the deadline it arms is
+/// [`MAX_DELIBERATE_BUDGET_MS`] for a value far above it, and that same number is the advertised
+/// `timeout_ms` maximum, so the wire contract and the handler agree.
+#[tokio::test]
+async fn the_deliberation_budget_is_clamped_at_the_advertised_ceiling() {
+    use std::any::Any;
+
+    use mindcore_spi::{Blocking, BlockingOutcome, DeadlineTimer, Timer};
+
+    /// Records the deadline the handler arms; it never fires, so the successful admission alone
+    /// ends the wait and the recording is the whole budget the handler asked for.
+    #[derive(Default)]
+    struct RecordingTimer {
+        asked: Mutex<Vec<Duration>>,
+    }
+
+    impl Timer for RecordingTimer {
+        fn sleep(&self, duration: Duration) -> DeadlineTimer {
+            self.asked.lock().expect("the recorded asks").push(duration);
+            DeadlineTimer::new(Box::pin(std::future::pending()))
+        }
+    }
+
+    /// The deliberate path submits nothing to the host's worker, so reaching it is a composition
+    /// this test does not mean to exercise.
+    struct UnusedWorker;
+
+    impl Blocking for UnusedWorker {
+        fn call(
+            &self,
+            _job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            panic!("the deliberate path submits no host job");
+        }
+    }
+
+    let fake = Arc::new(Fake::default());
+    fake.reply_deliberate(Ok(DeliberateOutcome::NoChange {
+        verdict: json!({}),
+        judgment: judgment(),
+    }));
+    let timer = Arc::new(RecordingTimer::default());
+    let host_timer: Arc<dyn Timer> = timer.clone();
+    let services = HostServices::new(host_timer, Arc::new(UnusedWorker));
+    let tool = tools_over_services(Arc::clone(&fake), registry_connection().await, services).await;
+
+    let mut arguments = deliberate_arguments();
+    arguments["timeout_ms"] = json!(MAX_DELIBERATE_BUDGET_MS * 60);
+    expect_ok(
+        tool.call(DELIBERATE, "peer-driver", arguments).await,
+        "the clamped budget still serves the call",
+    );
+    assert_eq!(
+        timer.asked.lock().expect("the recorded asks").as_slice(),
+        [Duration::from_millis(MAX_DELIBERATE_BUDGET_MS)],
+        "the handler waits one declared ceiling"
+    );
+
+    let advertised = tool
+        .descriptors()
+        .into_iter()
+        .find(|descriptor| descriptor.capability_id.as_str() == DELIBERATE)
+        .expect("deliberate is advertised");
+    let schema = Value::Object(advertised.input);
+    assert_eq!(
+        schema["properties"]["timeout_ms"]["maximum"],
+        json!(MAX_DELIBERATE_BUDGET_MS),
+        "the advertised maximum is the handler's ceiling"
     );
 }
 

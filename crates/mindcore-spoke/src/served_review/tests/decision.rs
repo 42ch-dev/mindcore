@@ -75,7 +75,7 @@ async fn a_decision_on_a_recitation_that_matches_the_head_refuses_without_mutati
     let _guard = fault_guard().await;
     let fixture = Fixture::open_tenant().await;
     expect_ok(
-        crate::entry::activation::activate(&fixture.pool).await,
+        crate::entry::activation::activate(&fixture.connection).await,
         "the empty tenant's activation",
     );
     expect_ok(
@@ -283,7 +283,13 @@ async fn a_decision_whose_owner_is_gone_is_still_reported_and_a_hidden_one_is_no
     )
     .bind(payload.to_string())
     .bind(&hidden.collection)
-    .execute(&hidden.pool)
+    .execute(
+        &mut *hidden
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the owner made hidden");
     let findings = expect_ok(
@@ -364,7 +370,13 @@ async fn a_replay_never_rewrites_an_existing_decision() {
     );
     // A later manual decision on the same key (an operator's override) must survive a replay.
     sqlx::query("UPDATE finding_review_decisions SET status = 'dismissed', reviewer = 'p_manual'")
-        .execute(&fixture.pool)
+        .execute(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the manual decision");
     let replay = expect_ok(
@@ -377,7 +389,13 @@ async fn a_replay_never_rewrites_an_existing_decision() {
     assert_eq!(replay.decision.status, DecisionStatus::Reanchored);
     let (status, reviewer): (String, String) =
         sqlx::query_as("SELECT status, reviewer FROM finding_review_decisions")
-            .fetch_one(&fixture.pool)
+            .fetch_one(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the decision row");
     assert_eq!(

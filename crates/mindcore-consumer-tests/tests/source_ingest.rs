@@ -68,7 +68,7 @@ async fn host() -> Host {
     let tenant = ok(authorities.for_tenant(TENANT).await);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant(TENANT).await);
-    ok(activation::activate(&tenant.pool).await);
+    ok(activation::activate(&tenant.connection).await);
     let store_path = authority_database(&tenant);
     let store = MindStore::open(&store_path)
         .await
@@ -227,7 +227,7 @@ async fn the_public_journey_survives_a_store_reopen() {
 
     // The whole host composition is dropped and rebuilt from the same root — the tenant
     // authorities, the repository cache, the store and the handle — so the reads below cannot be
-    // answered from the cached tenant pool the run was written through.
+    // answered from the cached tenant connection the run was written through.
     drop(handle);
     drop(repos);
     store.close().await;

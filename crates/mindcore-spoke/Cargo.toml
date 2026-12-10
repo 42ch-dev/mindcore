@@ -40,11 +40,12 @@ chrono.workspace = true
 # runtime, so the receipt decision it runs there is polled by a standard-library executor.
 futures-executor.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+# The cancelled-begin regression arms the seam's test-only begin hold.
+mindcore-sqlite = { path = "../mindcore-sqlite", features = ["test-begin-gate"] }
 
 # The served history suite is `#![cfg(feature = "serving")]`, so a feature-off invocation would
 # compile it to zero tests and pass: the declared requirement makes the invocation refuse.

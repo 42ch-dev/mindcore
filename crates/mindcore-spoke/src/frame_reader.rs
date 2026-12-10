@@ -52,7 +52,9 @@ use mindcore_spi::retrieval::{
 };
 use serde_json::Value;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::{Row, SqlitePool};
+use sqlx::Row;
+
+use mindcore_sqlite::{ConnectionHandle, TransactionGuard};
 
 /// Reads the published version and commit from one document history snapshot.
 pub struct StoreRuleVersionFence<'a> {
@@ -129,36 +131,266 @@ LEFT JOIN projection_cursors c ON c.collection = d.collection AND c.entry_id = d
 WHERE s.collection = ?1 AND s.kind = 'procedure' \
 ORDER BY s.entry_id, s.byte_start, s.section_id";
 
+/// Every non-procedure section of one collection, with the document row and the cursor.
+///
+/// The rule loop reads only reserved kinds, but the answer is compared on the whole admitted group:
+/// a section that becomes a hard rule beside the load must not be answered unseen. A procedure's
+/// movement is soft and excluded here.
+const COLLECTION_SECTIONS: &str = "\
+SELECT s.collection, s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, \
+       d.version, d.commit_sha, d.compiler, \
+       c.projected_version, c.projected_commit, c.compiler_version \
+FROM sections s \
+JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
+LEFT JOIN projection_cursors c ON c.collection = d.collection AND c.entry_id = d.entry_id \
+WHERE s.collection = ?1 AND s.kind <> 'procedure' \
+ORDER BY s.entry_id, s.byte_start, s.section_id";
+
+/// The rule state one load is decided from, read on one lease so the statements name one commit.
+#[derive(Debug, PartialEq, Eq)]
+struct RuleSnapshot {
+    rules: Vec<SectionRow>,
+    facts: Vec<FactRow>,
+    procedures: Vec<SectionRow>,
+    /// Every non-procedure section row, whatever its kind: the group the answer is compared on.
+    sections: Vec<SectionRow>,
+}
+
+impl RuleSnapshot {
+    /// The section and Fact state the caller admitted, as the answer is compared on it.
+    ///
+    /// Every admission-applicable section row is kept, whatever its kind, so a section that becomes
+    /// a hard rule beside the load is never answered unseen. A suppressed or conflicting section
+    /// and every procedure are soft or hidden, so their movement is not a reason to refuse.
+    async fn answered(&self, collection: &str, admission: &FrameAdmission) -> RuleSnapshot {
+        let mut sections = Vec::new();
+        for row in &self.sections {
+            if let SpokeResult::Ok(Suppression::Applicable) = admission
+                .decide(collection, &row.entry_id, &row.section_id)
+                .await
+            {
+                sections.push(row.clone());
+            }
+        }
+        RuleSnapshot {
+            rules: Vec::new(),
+            facts: self
+                .facts
+                .iter()
+                .filter(|row| admission.fact_admitted(collection, &row.entry_id))
+                .cloned()
+                .collect(),
+            procedures: Vec::new(),
+            sections,
+        }
+    }
+}
+
+/// One rule or procedure section row with every column the load decides from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SectionRow {
+    collection: String,
+    entry_id: String,
+    section_id: String,
+    kind: String,
+    byte_start: i64,
+    byte_end: i64,
+    span_digest: String,
+    version: i64,
+    commit_sha: String,
+    compiler: String,
+    projected_version: Option<i64>,
+    projected_commit: Option<String>,
+    compiler_version: Option<String>,
+}
+
+impl SectionRow {
+    /// Whether the rule document's cursor names the document row beside it.
+    ///
+    /// `Ok` when the triple agrees; `Err` carries what the cursor says instead, for the refusal
+    /// text. A partial cursor row is corruption this layer never writes.
+    fn cursor_agrees(&self) -> Result<(), String> {
+        let (Some(projected_version), Some(projected_commit), Some(projected_compiler)) = (
+            self.projected_version,
+            self.projected_commit.as_deref(),
+            self.compiler_version.as_deref(),
+        ) else {
+            if self.projected_version.is_none()
+                && self.projected_commit.is_none()
+                && self.compiler_version.is_none()
+            {
+                return Err(format!(
+                    "has no cursor for the row's version {}, commit {}, compiler {}",
+                    self.version, self.commit_sha, self.compiler
+                ));
+            }
+            return Err("carries no readable cursor for the document row".to_string());
+        };
+        if projected_version == self.version
+            && projected_commit == self.commit_sha
+            && projected_compiler == self.compiler
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "names version {projected_version}, commit {projected_commit}, compiler \
+             {projected_compiler} instead of the row's version {}, commit {}, compiler {}",
+            self.version, self.commit_sha, self.compiler
+        ))
+    }
+}
+
+/// One candidate hard-rule Fact row, owned so the snapshot comparison covers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FactRow {
+    collection: String,
+    entry_id: String,
+    revision: i64,
+    payload: String,
+}
+
+/// Read one consistent snapshot of `collection`'s rule state.
+///
+/// The three statements run in one explicit transaction, so they name one commit even if another
+/// connection ever serves the same database. The lease is released before this returns, so every
+/// admission, published-head and blob read the load makes afterwards runs with the tenant's one
+/// connection free. `load_hard_rules` reads the snapshot again after those reads to prove the
+/// state it answers with is still the store's.
+async fn read_snapshot(
+    connection: &ConnectionHandle,
+    collection: &str,
+) -> SpokeResult<RuleSnapshot> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(error) => {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the rule sections could not be read: {error}"),
+                None,
+            )
+        }
+    };
+    let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
+        Ok(transaction) => transaction,
+        Err(error) => return storage("the rule sections could not be read", &error),
+    };
+    let rules: Vec<SectionRow> = match sqlx::query(RULE_SECTIONS)
+        .bind(collection)
+        .fetch_all(&mut **transaction)
+        .await
+    {
+        Ok(rows) => rows.iter().map(section_row).collect(),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            return storage("the rule sections could not be read", &error);
+        }
+    };
+    let facts: Vec<FactRow> = match sqlx::query(RULE_FACTS)
+        .bind(collection)
+        .bind(HARD_RULE_ENTRY_TYPE)
+        .fetch_all(&mut **transaction)
+        .await
+    {
+        Ok(rows) => rows.iter().map(fact_row).collect(),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            return storage("the rule facts could not be read", &error);
+        }
+    };
+    let procedures: Vec<SectionRow> = match sqlx::query(PROCEDURE_SECTIONS)
+        .bind(collection)
+        .fetch_all(&mut **transaction)
+        .await
+    {
+        Ok(rows) => rows.iter().map(section_row).collect(),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            return storage("the procedure sections could not be read", &error);
+        }
+    };
+    let sections: Vec<SectionRow> = match sqlx::query(COLLECTION_SECTIONS)
+        .bind(collection)
+        .fetch_all(&mut **transaction)
+        .await
+    {
+        Ok(rows) => rows.iter().map(section_row).collect(),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            return storage("the rule sections could not be read", &error);
+        }
+    };
+    if let Err(error) = transaction.commit().await {
+        return storage("the rule sections could not be read", &error);
+    }
+    SpokeResult::Ok(RuleSnapshot {
+        rules,
+        facts,
+        procedures,
+        sections,
+    })
+}
+
+/// One section statement row, read whole.
+fn section_row(row: &sqlx::sqlite::SqliteRow) -> SectionRow {
+    SectionRow {
+        collection: row.get("collection"),
+        entry_id: row.get("entry_id"),
+        section_id: row.get("section_id"),
+        kind: row.get("kind"),
+        byte_start: row.get("byte_start"),
+        byte_end: row.get("byte_end"),
+        span_digest: row.get("span_digest"),
+        version: row.get("version"),
+        commit_sha: row.get("commit_sha"),
+        compiler: row.get("compiler"),
+        projected_version: row.try_get("projected_version").ok().flatten(),
+        projected_commit: row.try_get("projected_commit").ok().flatten(),
+        compiler_version: row.try_get("compiler_version").ok().flatten(),
+    }
+}
+
+/// One fact statement row, read whole.
+fn fact_row(row: &sqlx::sqlite::SqliteRow) -> FactRow {
+    FactRow {
+        collection: row.get("collection"),
+        entry_id: row.get("entry_id"),
+        revision: row.get("revision"),
+        payload: row.get("payload"),
+    }
+}
+
 /// Load `collection`'s hard rules whole.
 ///
 /// The store is read outside any transaction and once per `(entry_id, version)`, so a document
-/// with several rule sections costs one blob read. Nothing here ranks, tokenises or scores.
+/// with several rule sections costs one blob read. The row state is read on one short lease and
+/// that lease returns before this load's external reads: the tenant owns one connection, so
+/// holding it across the admission, head and blob waits would starve every operation served
+/// beside this load. Nothing here ranks, tokenises or scores.
 pub async fn load_hard_rules(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &dyn DocumentStore,
     collection: &str,
     admission: &FrameAdmission,
     fence: &dyn RuleVersionFence,
 ) -> SpokeResult<RuleSet> {
-    let rows = match sqlx::query(RULE_SECTIONS)
-        .bind(collection)
-        .fetch_all(pool)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(error) => return storage("the rule sections could not be read", &error),
+    let snapshot = match read_snapshot(connection, collection).await {
+        SpokeResult::Ok(snapshot) => snapshot,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     let mut blobs: BTreeMap<(String, u64), Vec<u8>> = BTreeMap::new();
     let mut sections = Vec::new();
     let mut conflicts = Vec::new();
-    for row in &rows {
-        let kind: String = row.get("kind");
+    // The head each applicable rule document was checked against: the state the answer is
+    // revalidated on once the external reads are done.
+    let mut heads: BTreeMap<String, mindcore_spi::RuleHead> = BTreeMap::new();
+    for row in &snapshot.rules {
+        let kind = row.kind.clone();
         debug_assert!(
             HARD_RULE_KINDS.contains(&kind.as_str()),
             "the statement selects only reserved kinds"
         );
-        let entry_id: String = row.get("entry_id");
-        let section_id: String = row.get("section_id");
+        let entry_id = row.entry_id.clone();
+        let section_id = row.section_id.clone();
         // The caller's admission and suppression decision is asked first and by section identity
         // only. A suppressed or unadmitted section is skipped before its version, cursor or bytes
         // are read, so a hidden document's projection state is neither exposed nor allowed to
@@ -176,10 +408,9 @@ pub async fn load_hard_rules(
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
-
         // An applicable rule is only loadable from a projection that still names the document row
         // it was compiled from; anything else is a refusal, never a silently incomplete rule set.
-        if let Err(detail) = cursor_agrees(row) {
+        if let Err(detail) = row.cursor_agrees() {
             return spoke_reject(
                 SpokeRejectCode::InternalError,
                 format!(
@@ -189,7 +420,7 @@ pub async fn load_hard_rules(
                 None,
             );
         }
-        let version = match u64::try_from(row.get::<i64, _>("version")) {
+        let version = match u64::try_from(row.version) {
             Ok(version) => version,
             Err(_) => return corrupt("version", "it is not a positive version number"),
         };
@@ -212,7 +443,7 @@ pub async fn load_hard_rules(
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let commit: String = row.get("commit_sha");
+        let commit = row.commit_sha.clone();
         if version != head.version || commit != head.commit {
             return spoke_reject(
                 SpokeRejectCode::InternalError,
@@ -225,16 +456,17 @@ pub async fn load_hard_rules(
                 None,
             );
         }
+        heads.insert(entry_id.clone(), head);
 
-        let byte_start = match usize::try_from(row.get::<i64, _>("byte_start")) {
+        let byte_start = match usize::try_from(row.byte_start) {
             Ok(offset) => offset,
             Err(_) => return corrupt("byte_start", "it is not a byte offset"),
         };
-        let byte_end = match usize::try_from(row.get::<i64, _>("byte_end")) {
+        let byte_end = match usize::try_from(row.byte_end) {
             Ok(offset) => offset,
             Err(_) => return corrupt("byte_end", "it is not a byte offset"),
         };
-        let span_digest: String = row.get("span_digest");
+        let span_digest = row.span_digest.clone();
 
         let key = (entry_id.clone(), version);
         if !blobs.contains_key(&key) {
@@ -295,23 +527,14 @@ pub async fn load_hard_rules(
         });
     }
 
-    let rows = match sqlx::query(RULE_FACTS)
-        .bind(collection)
-        .bind(HARD_RULE_ENTRY_TYPE)
-        .fetch_all(pool)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(error) => return storage("the rule facts could not be read", &error),
-    };
     let mut facts = Vec::new();
-    for row in &rows {
-        let entry_id: String = row.get("entry_id");
+    for row in &snapshot.facts {
+        let entry_id = row.entry_id.clone();
         if !admission.fact_admitted(collection, &entry_id) {
             continue;
         }
-        let payload: String = row.get("payload");
-        let revision: i64 = row.get("revision");
+        let payload = row.payload.clone();
+        let revision = row.revision;
         if !admission.fact_matches(
             collection,
             &entry_id,
@@ -335,7 +558,7 @@ pub async fn load_hard_rules(
             .filter(|anchor| !anchor.is_null())
             .cloned();
         facts.push(RuleFact {
-            collection: row.get("collection"),
+            collection: row.collection.clone(),
             entry_id,
             source_anchor,
             payload,
@@ -355,24 +578,16 @@ pub async fn load_hard_rules(
         );
     }
 
-    let rows = match sqlx::query(PROCEDURE_SECTIONS)
-        .bind(collection)
-        .fetch_all(pool)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(error) => return storage("the procedure sections could not be read", &error),
-    };
     let mut procedures = Vec::new();
     let mut unanchored = Vec::new();
-    for row in &rows {
-        let kind: String = row.get("kind");
+    for row in &snapshot.procedures {
+        let kind = row.kind.clone();
         debug_assert_eq!(
             kind, PROCEDURE_KIND,
             "the statement selects only procedure sections"
         );
-        let entry_id: String = row.get("entry_id");
-        let section_id: String = row.get("section_id");
+        let entry_id = row.entry_id.clone();
+        let section_id = row.section_id.clone();
         match admission.decide(collection, &entry_id, &section_id).await {
             SpokeResult::Ok(Suppression::Applicable) => {}
             SpokeResult::Ok(Suppression::Suppressed) => continue,
@@ -384,11 +599,11 @@ pub async fn load_hard_rules(
         }
         // A procedure never halts the frame, so a span that cannot be proven is named and skipped
         // instead of refusing the load.
-        if cursor_agrees(row).is_err() {
+        if row.cursor_agrees().is_err() {
             unanchored.push(section(collection, &entry_id, &section_id));
             continue;
         }
-        let version = match u64::try_from(row.get::<i64, _>("version")) {
+        let version = match u64::try_from(row.version) {
             Ok(version) => version,
             Err(_) => {
                 unanchored.push(section(collection, &entry_id, &section_id));
@@ -405,26 +620,26 @@ pub async fn load_hard_rules(
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let commit: String = row.get("commit_sha");
+        let commit = row.commit_sha.clone();
         if version != head.version || commit != head.commit {
             unanchored.push(section(collection, &entry_id, &section_id));
             continue;
         }
-        let byte_start = match usize::try_from(row.get::<i64, _>("byte_start")) {
+        let byte_start = match usize::try_from(row.byte_start) {
             Ok(offset) => offset,
             Err(_) => {
                 unanchored.push(section(collection, &entry_id, &section_id));
                 continue;
             }
         };
-        let byte_end = match usize::try_from(row.get::<i64, _>("byte_end")) {
+        let byte_end = match usize::try_from(row.byte_end) {
             Ok(offset) => offset,
             Err(_) => {
                 unanchored.push(section(collection, &entry_id, &section_id));
                 continue;
             }
         };
-        let span_digest: String = row.get("span_digest");
+        let span_digest = row.span_digest.clone();
         let key = (entry_id.clone(), version);
         if !blobs.contains_key(&key) {
             let document = DocumentRef {
@@ -465,6 +680,58 @@ pub async fn load_hard_rules(
         });
     }
 
+    // The external reads above ran with the tenant's connection free, so another operation could
+    // have published, compiled or revoked between them. A store-only publication moves the head
+    // without touching a row, so each applicable rule document's head is read again after its
+    // bytes: a moved one refuses, because the answer would be stale.
+    for (entry_id, verified) in &heads {
+        let head = match fence.head(collection, entry_id).await {
+            SpokeResult::Ok(Some(head)) => head,
+            SpokeResult::Ok(None) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!(
+                        "rule section {collection}/{entry_id} has no live published head any \
+                         more, so the rule set would be incomplete"
+                    ),
+                    None,
+                );
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if head.version != verified.version || head.commit != verified.commit {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!(
+                    "rule document {collection}/{entry_id} published version {} at commit {} \
+                     while the rule set was loaded, so the rule set would be stale",
+                    head.version, head.commit
+                ),
+                None,
+            );
+        }
+    }
+
+    // The rows the answer is built from must still be the store's rows: a suppressed or
+    // conflicting section and a procedure may move beside the load, an admitted section of any
+    // kind — including one that became a hard rule — or an admitted Fact may not.
+    let current = match read_snapshot(connection, collection).await {
+        SpokeResult::Ok(current) => current,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    if current.answered(collection, admission).await
+        != snapshot.answered(collection, admission).await
+    {
+        return spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!(
+                "the rule state of {collection} changed while it was loaded, so the rule set \
+                 would mix two states"
+            ),
+            None,
+        );
+    }
+
     SpokeResult::Ok(RuleSet {
         rules: sections,
         procedures,
@@ -481,41 +748,6 @@ fn section(collection: &str, entry_id: &str, section_id: &str) -> RuleConflict {
         entry_id: entry_id.to_string(),
         section_id: section_id.to_string(),
     }
-}
-
-/// Whether the rule document's cursor names the document row beside it.
-///
-/// `Ok` when the triple agrees; `Err` carries what the cursor says instead, for the refusal text.
-/// A partial cursor row is corruption this layer never writes.
-fn cursor_agrees(row: &sqlx::sqlite::SqliteRow) -> Result<(), String> {
-    let version: i64 = row.get("version");
-    let commit: String = row.get("commit_sha");
-    let compiler: String = row.get("compiler");
-    let (projected_version, projected_commit, projected_compiler) = match (
-        row.try_get::<Option<i64>, _>("projected_version"),
-        row.try_get::<Option<String>, _>("projected_commit"),
-        row.try_get::<Option<String>, _>("compiler_version"),
-    ) {
-        (Ok(Some(projected_version)), Ok(Some(projected_commit)), Ok(Some(projected_compiler))) => {
-            (projected_version, projected_commit, projected_compiler)
-        }
-        (Ok(None), Ok(None), Ok(None)) => {
-            return Err(format!(
-                "has no cursor for the row's version {version}, commit {commit}, compiler \
-                 {compiler}"
-            ));
-        }
-        _ => return Err("carries no readable cursor for the document row".to_string()),
-    };
-    if projected_version == version && projected_commit == commit && projected_compiler == compiler
-    {
-        return Ok(());
-    }
-    Err(format!(
-        "names version {projected_version}, commit {projected_commit}, compiler \
-         {projected_compiler} instead of the row's version {version}, commit {commit}, compiler \
-         {compiler}"
-    ))
 }
 
 /// BLAKE3-128 of `bytes` as 32 lowercase hex: the value `sections.span_digest` stores, rendered by

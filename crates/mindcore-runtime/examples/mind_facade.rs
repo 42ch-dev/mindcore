@@ -8,7 +8,7 @@
 //!
 //! Host provisioning: the subject row a memory write needs is the host's job, as on the served
 //! surface. A single row insert is a complete atomic write in SQLite, so the seed runs on the
-//! pool without an explicit transaction.
+//! store's one connection without an explicit transaction.
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::cognition::append_cognition_record;
@@ -71,7 +71,7 @@ async fn main() {
     )
     .bind(created.id.as_str())
     .bind(SUBJECT)
-    .execute(&store.pool())
+    .execute(&mut *store.connection().acquire().await.expect("conn"))
     .await
     .expect("provision the subject");
 

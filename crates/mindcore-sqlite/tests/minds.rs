@@ -13,12 +13,15 @@ use mindcore_sqlite::minds::{
     self, CreateMind, Mind, MindStatus, CARRIER_ENTRY_ID, MIND_ALREADY_EXISTS,
     MIND_CARRIER_CANNOT_BE_SUPERSEDED, MIND_COLLECTION_OCCUPIED, MIND_ID_INVALID,
 };
-use mindcore_sqlite::{write_entry, MindStore, SqliteMemoryRepository};
+use mindcore_sqlite::{
+    write_entry, ConnectionHandle, ConnectionLease, MindStore, SqliteMemoryRepository,
+};
 use serde_json::{Map, Number};
 use spoke_operations::{KnowledgeEntryPort, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::KnowledgeEntry;
-use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _, SqliteConnection};
 
 const TIME: &str = "2026-11-26T00:00:00.000Z";
 
@@ -34,8 +37,13 @@ fn request(mind_id: Option<&str>, owner: &str) -> CreateMind {
     }
 }
 
-async fn pool_begin(store: &MindStore) -> sqlx::Transaction<'static, sqlx::Sqlite> {
-    store.pool().begin().await.expect("begin a transaction")
+/// Holds the store's one connection for the caller's transaction.
+async fn hold(store: &MindStore) -> ConnectionLease {
+    store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection")
 }
 
 fn reject<T>(result: SpokeResult<T>) -> SpokeReject {
@@ -52,11 +60,16 @@ fn ok<T>(result: SpokeResult<T>) -> T {
     }
 }
 
-async fn count(pool: &SqlitePool, table: &str) -> i64 {
+async fn count(connection: &ConnectionHandle, table: &str) -> i64 {
     sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
-        .fetch_one(pool)
+        .fetch_one(&mut *hold_connection(connection).await)
         .await
         .expect("count rows")
+}
+
+/// Holds a handle's connection for one fixture statement.
+async fn hold_connection(connection: &ConnectionHandle) -> ConnectionLease {
+    connection.acquire().await.expect("the store's connection")
 }
 
 fn space_row(space_id: &str) -> MemorySpaceRow {
@@ -72,9 +85,10 @@ fn space_row(space_id: &str) -> MemorySpaceRow {
     }
 }
 
-async fn insert_space(pool: &SqlitePool, space_id: &str) {
+async fn insert_space(connection: &ConnectionHandle, space_id: &str) {
     let repo = SqliteMemoryRepository;
-    let mut tx = pool.begin().await.expect("begin");
+    let mut lease = hold_connection(connection).await;
+    let mut tx = lease.begin().await.expect("begin");
     repo.insert_space(&mut tx, &space_row(space_id))
         .await
         .expect("insert space");
@@ -103,9 +117,10 @@ fn grant_row(
     }
 }
 
-async fn insert_grant(pool: &SqlitePool, row: &MemoryGrantRow) {
+async fn insert_grant(connection: &ConnectionHandle, row: &MemoryGrantRow) {
     let repo = SqliteMemoryRepository;
-    let mut tx = pool.begin().await.expect("begin");
+    let mut lease = hold_connection(connection).await;
+    let mut tx = lease.begin().await.expect("begin");
     repo.insert_grant(&mut tx, row).await.expect("insert grant");
     tx.commit().await.expect("commit");
 }
@@ -131,19 +146,16 @@ fn plain_carrier(entry_id: &str) -> KnowledgeEntry {
     }
 }
 
-/// A pool on the same file without the migrator or the foreign-key enforcement, copied from
-/// `store_migrations.rs`.
-async fn raw_pool(path: &Path) -> SqlitePool {
-    sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true)
-                .foreign_keys(false),
-        )
+/// A test-owned connection on the same file without the migrator or the foreign-key
+/// enforcement, copied from `store_migrations.rs`.
+async fn raw_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(false)
+        .connect()
         .await
-        .expect("open a raw pool on the store file")
+        .expect("open a raw connection on the store file")
 }
 
 #[tokio::test]
@@ -162,10 +174,10 @@ async fn create_with_a_named_id_writes_space_carrier_record_and_grant() {
     assert_eq!(mind.knowledge.collection, "mind:wren");
     assert_eq!(mind.carrier_entry_id, CARRIER_ENTRY_ID);
 
-    let pool = store.pool();
     let repo = SqliteMemoryRepository;
     let space_id = SpaceId::new("wren");
-    let mut tx = pool.begin().await.expect("begin");
+    let mut lease = hold(&store).await;
+    let mut tx = lease.begin().await.expect("begin");
     let space = repo
         .space(&mut tx, &space_id)
         .await
@@ -181,6 +193,7 @@ async fn create_with_a_named_id_writes_space_carrier_record_and_grant() {
         .await
         .expect("read grants");
     tx.commit().await.expect("commit");
+    drop(lease);
     assert_eq!(grants.len(), 1, "exactly one grant for the owner");
     let grant = &grants[0];
     let specified: std::collections::BTreeSet<&str> = [
@@ -213,7 +226,7 @@ async fn create_with_a_named_id_writes_space_carrier_record_and_grant() {
         "SELECT knowledge_collection, carrier_entry_id FROM minds WHERE space_id = ?",
     )
     .bind("wren")
-    .fetch_one(&pool)
+    .fetch_one(&mut *hold(&store).await)
     .await
     .expect("the minds row exists");
     assert_eq!(minds_row.0, "mind:wren");
@@ -222,7 +235,7 @@ async fn create_with_a_named_id_writes_space_carrier_record_and_grant() {
     let subjects =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_subjects WHERE space_id = ?")
             .bind("wren")
-            .fetch_one(&pool)
+            .fetch_one(&mut *hold(&store).await)
             .await
             .expect("count subjects");
     assert_eq!(subjects, 0, "create establishes no subject");
@@ -267,14 +280,18 @@ async fn create_refuses_an_empty_id_or_owner() {
     );
     assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
 
-    let pool = store.pool();
+    let connection = store.connection();
     for table in [
         "memory_spaces",
         "knowledge_entries",
         "minds",
         "memory_grants",
     ] {
-        assert_eq!(count(&pool, table).await, 0, "nothing written in {table}");
+        assert_eq!(
+            count(&connection, table).await,
+            0,
+            "nothing written in {table}"
+        );
     }
 }
 
@@ -283,8 +300,8 @@ async fn a_taken_space_is_refused_and_writes_nothing() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
-    insert_space(&pool, "wren").await;
+    let connection = store.connection();
+    insert_space(&connection, "wren").await;
 
     let refused = reject(
         store
@@ -301,7 +318,11 @@ async fn a_taken_space_is_refused_and_writes_nothing() {
         Some(MIND_ALREADY_EXISTS)
     );
     for table in ["knowledge_entries", "minds", "memory_grants"] {
-        assert_eq!(count(&pool, table).await, 0, "nothing written in {table}");
+        assert_eq!(
+            count(&connection, table).await,
+            0,
+            "nothing written in {table}"
+        );
     }
     let listed = ok(store.list_minds(&CallerId::new("caller_wren")).await);
     assert!(listed.is_empty());
@@ -312,13 +333,15 @@ async fn a_taken_carrier_slot_leaves_no_row() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
-    let mut tx = pool.begin().await.expect("begin");
+    let connection = store.connection();
+    let mut lease = hold(&store).await;
+    let mut tx = lease.begin().await.expect("begin");
     match write_entry(&mut tx, "mind:wren", plain_carrier(CARRIER_ENTRY_ID), None).await {
         SpokeResult::Ok(_) => {}
         SpokeResult::Reject(reject) => panic!("seed the carrier slot: {reject:?}"),
     }
     tx.commit().await.expect("commit");
+    drop(lease);
 
     let refused = reject(
         store
@@ -340,7 +363,11 @@ async fn a_taken_carrier_slot_leaves_no_row() {
         refused.message
     );
     for table in ["memory_spaces", "minds", "memory_grants"] {
-        assert_eq!(count(&pool, table).await, 0, "nothing written in {table}");
+        assert_eq!(
+            count(&connection, table).await,
+            0,
+            "nothing written in {table}"
+        );
     }
 }
 
@@ -351,17 +378,17 @@ async fn a_taken_registry_row_leaves_no_row() {
     let store = open_store(&path).await;
     store.close().await;
 
-    let raw = raw_pool(&path).await;
+    let mut raw = raw_connection(&path).await;
     sqlx::query(
         "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) VALUES (?, ?, ?)",
     )
     .bind("wren")
     .bind("mind:elsewhere")
     .bind("ke_elsewhere")
-    .execute(&raw)
+    .execute(&mut raw)
     .await
     .expect("write the orphan registry row");
-    raw.close().await;
+    raw.close().await.expect("close the raw connection");
 
     let store = open_store(&path).await;
     let refused = reject(
@@ -378,20 +405,20 @@ async fn a_taken_registry_row_leaves_no_row() {
             .and_then(|reason| reason.as_str()),
         Some(MIND_ALREADY_EXISTS)
     );
-    let pool = store.pool();
-    assert_eq!(count(&pool, "memory_spaces").await, 0);
+    let connection = store.connection();
+    assert_eq!(count(&connection, "memory_spaces").await, 0);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM knowledge_entries WHERE collection = ?")
             .bind("mind:wren")
-            .fetch_one(&pool)
+            .fetch_one(&mut *hold(&store).await)
             .await
             .expect("count the carrier entries"),
         0,
         "the carrier the refused create wrote is rolled back"
     );
-    assert_eq!(count(&pool, "memory_grants").await, 0);
+    assert_eq!(count(&connection, "memory_grants").await, 0);
     assert_eq!(
-        count(&pool, "minds").await,
+        count(&connection, "minds").await,
         1,
         "the orphan row is untouched"
     );
@@ -402,10 +429,10 @@ async fn a_grant_named_like_a_mind_in_another_space_does_not_block_it() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
-    insert_space(&pool, "spc_other").await;
+    let connection = store.connection();
+    insert_space(&connection, "spc_other").await;
     insert_grant(
-        &pool,
+        &connection,
         &grant_row("grt_wren", "spc_other", "caller_other", None),
     )
     .await;
@@ -417,7 +444,7 @@ async fn a_grant_named_like_a_mind_in_another_space_does_not_block_it() {
     let grant_ids: Vec<String> =
         sqlx::query_scalar("SELECT grant_id FROM memory_grants WHERE space_id = ?")
             .bind("wren")
-            .fetch_all(&pool)
+            .fetch_all(&mut *hold(&store).await)
             .await
             .expect("read the wren grants");
     assert_eq!(grant_ids.len(), 1, "exactly one default grant row");
@@ -436,36 +463,40 @@ async fn the_borrowed_create_commits_only_with_the_callers_transaction() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
+    let connection = store.connection();
 
-    let mut tx = pool
+    let mut lease = hold(&store).await;
+    let mut tx = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin the write");
     ok(minds::create(&mut tx, &request(Some("wren"), "caller_wren")).await);
     tx.rollback().await.expect("roll back");
+    drop(lease);
     for table in [
         "memory_spaces",
         "knowledge_entries",
         "minds",
         "memory_grants",
     ] {
-        assert_eq!(count(&pool, table).await, 0, "rolled back in {table}");
+        assert_eq!(count(&connection, table).await, 0, "rolled back in {table}");
     }
 
-    let mut tx = pool
+    let mut lease = hold(&store).await;
+    let mut tx = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin the write");
     ok(minds::create(&mut tx, &request(Some("wren"), "caller_wren")).await);
     tx.commit().await.expect("commit");
+    drop(lease);
     for table in [
         "memory_spaces",
         "knowledge_entries",
         "minds",
         "memory_grants",
     ] {
-        assert_eq!(count(&pool, table).await, 1, "committed in {table}");
+        assert_eq!(count(&connection, table).await, 1, "committed in {table}");
     }
 }
 
@@ -474,7 +505,7 @@ async fn list_answers_the_minds_the_caller_holds_a_live_grant_in() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
+    let connection = store.connection();
     ok(store
         .create_mind(&request(Some("wren"), "caller_wren"))
         .await);
@@ -498,13 +529,13 @@ async fn list_answers_the_minds_the_caller_holds_a_live_grant_in() {
     sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE space_id = ?")
         .bind(TIME)
         .bind("wren")
-        .execute(&pool)
+        .execute(&mut *hold(&store).await)
         .await
         .expect("revoke the wren grant");
     assert!(ok(store.list_minds(&wren).await).is_empty());
 
     insert_grant(
-        &pool,
+        &connection,
         &grant_row(
             "grt_expired",
             "studio",
@@ -516,7 +547,7 @@ async fn list_answers_the_minds_the_caller_holds_a_live_grant_in() {
     assert!(ok(store.list_minds(&CallerId::new("caller_expired")).await).is_empty());
 
     insert_grant(
-        &pool,
+        &connection,
         &grant_row(
             "grt_future",
             "studio",
@@ -531,12 +562,12 @@ async fn list_answers_the_minds_the_caller_holds_a_live_grant_in() {
     );
 
     insert_grant(
-        &pool,
+        &connection,
         &grant_row("grt_both_wren", "wren", "caller_both", None),
     )
     .await;
     insert_grant(
-        &pool,
+        &connection,
         &grant_row("grt_both_studio", "studio", "caller_both", None),
     )
     .await;
@@ -579,10 +610,11 @@ async fn a_frozen_space_freezes_the_mind_and_unfreezing_reactivates_it() {
         .await);
     let caller = CallerId::new("caller_wren");
 
-    let pool = store.pool();
+    let connection = store.connection();
     let repo = SqliteMemoryRepository;
     let space_id = SpaceId::new("wren");
-    let mut tx = pool.begin().await.expect("begin");
+    let mut lease = hold(&store).await;
+    let mut tx = lease.begin().await.expect("begin");
     let mut space = repo
         .space(&mut tx, &space_id)
         .await
@@ -598,6 +630,7 @@ async fn a_frozen_space_freezes_the_mind_and_unfreezing_reactivates_it() {
         "the freeze applies"
     );
     tx.commit().await.expect("commit");
+    drop(lease);
 
     let frozen = ok(store.get_mind(&caller, &MindId::new("wren")).await);
     assert_eq!(frozen.status, MindStatus::Frozen);
@@ -605,7 +638,8 @@ async fn a_frozen_space_freezes_the_mind_and_unfreezing_reactivates_it() {
     assert_eq!(listed.len(), 1, "a frozen Mind stays listed");
     assert_eq!(listed[0].status, MindStatus::Frozen);
 
-    let mut tx = pool.begin().await.expect("begin");
+    let mut lease = hold(&store).await;
+    let mut tx = lease.begin().await.expect("begin");
     let mut space = repo
         .space(&mut tx, &space_id)
         .await
@@ -621,11 +655,12 @@ async fn a_frozen_space_freezes_the_mind_and_unfreezing_reactivates_it() {
         "the unfreeze applies"
     );
     tx.commit().await.expect("commit");
+    drop(lease);
 
     let active = ok(store.get_mind(&caller, &MindId::new("wren")).await);
     assert_eq!(active.status, MindStatus::Active);
     assert_eq!(
-        count(&pool, "minds").await,
+        count(&connection, "minds").await,
         1,
         "one registry row throughout"
     );
@@ -636,13 +671,15 @@ async fn a_populated_collection_is_refused_and_the_seed_survives() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
-    let mut tx = pool.begin().await.expect("begin");
+    let connection = store.connection();
+    let mut lease = hold(&store).await;
+    let mut tx = lease.begin().await.expect("begin");
     match write_entry(&mut tx, "mind:wren", plain_carrier("ke_foreign"), None).await {
         SpokeResult::Ok(_) => {}
         SpokeResult::Reject(reject) => panic!("seed the foreign entry: {reject:?}"),
     }
     tx.commit().await.expect("commit");
+    drop(lease);
 
     let refused = reject(
         store
@@ -664,7 +701,7 @@ async fn a_populated_collection_is_refused_and_the_seed_survives() {
         )
         .bind("mind:wren")
         .bind("ke_foreign")
-        .fetch_one(&pool)
+        .fetch_one(&mut *hold(&store).await)
         .await
         .expect("count the seeded entry"),
         1,
@@ -673,14 +710,18 @@ async fn a_populated_collection_is_refused_and_the_seed_survives() {
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM knowledge_entries WHERE collection = ?")
             .bind("mind:wren")
-            .fetch_one(&pool)
+            .fetch_one(&mut *hold(&store).await)
             .await
             .expect("count the collection"),
         1,
         "no carrier joined the populated collection"
     );
     for table in ["memory_spaces", "minds", "memory_grants"] {
-        assert_eq!(count(&pool, table).await, 0, "nothing written in {table}");
+        assert_eq!(
+            count(&connection, table).await,
+            0,
+            "nothing written in {table}"
+        );
     }
 }
 
@@ -715,7 +756,7 @@ async fn an_id_the_schema_cannot_hold_is_invalid_input() {
     let mind = ok(store.create_mind(&request).await);
     assert_eq!(mind.id.as_str(), long_id);
 
-    let pool = store.pool();
+    let connection = store.connection();
     for table in [
         "memory_spaces",
         "knowledge_entries",
@@ -723,7 +764,7 @@ async fn an_id_the_schema_cannot_hold_is_invalid_input() {
         "memory_grants",
     ] {
         assert_eq!(
-            count(&pool, table).await,
+            count(&connection, table).await,
             1,
             "exactly the successful create's row in {table}"
         );
@@ -735,13 +776,13 @@ async fn a_malformed_expiry_hides_the_mind() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
+    let connection = store.connection();
     ok(store
         .create_mind(&request(Some("wren"), "caller_wren"))
         .await);
 
     insert_grant(
-        &pool,
+        &connection,
         &grant_row(
             "grt_broken",
             "wren",
@@ -767,13 +808,13 @@ async fn an_expired_grant_before_a_live_one_lists_the_mind_once() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
+    let connection = store.connection();
     ok(store
         .create_mind(&request(Some("wren"), "caller_wren"))
         .await);
 
     insert_grant(
-        &pool,
+        &connection,
         &grant_row(
             "grt_aa_expired",
             "wren",
@@ -783,7 +824,7 @@ async fn an_expired_grant_before_a_live_one_lists_the_mind_once() {
     )
     .await;
     insert_grant(
-        &pool,
+        &connection,
         &grant_row("grt_bb_live", "wren", "caller_pair", None),
     )
     .await;
@@ -801,18 +842,18 @@ async fn two_live_grants_for_one_caller_list_the_mind_once() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
+    let connection = store.connection();
     ok(store
         .create_mind(&request(Some("wren"), "caller_wren"))
         .await);
 
     insert_grant(
-        &pool,
+        &connection,
         &grant_row("grt_cc_recall", "wren", "caller_pair", None),
     )
     .await;
     insert_grant(
-        &pool,
+        &connection,
         &grant_row("grt_dd_capture", "wren", "caller_pair", None),
     )
     .await;
@@ -826,7 +867,7 @@ async fn a_grant_expiring_during_the_connection_wait_is_not_live() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
+    let connection = store.connection();
     ok(store
         .create_mind(&request(Some("wren"), "caller_wren"))
         .await);
@@ -835,19 +876,22 @@ async fn a_grant_expiring_during_the_connection_wait_is_not_live() {
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
     insert_grant(
-        &pool,
+        &connection,
         &grant_row("grt_fleeting", "wren", "caller_wait", Some(&expiry)),
     )
     .await;
 
     let (release, held) = tokio::sync::oneshot::channel::<()>();
     let (started_tx, mut started_rx) = tokio::sync::mpsc::channel::<()>(1);
-    let blocker_pool = pool.clone();
+    let blocker_connection = connection.clone();
     let blocker = tokio::spawn(async move {
-        let connection = blocker_pool.acquire().await.expect("hold the connection");
+        let lease = blocker_connection
+            .acquire()
+            .await
+            .expect("hold the connection");
         started_tx.send(()).await.expect("signal the hold");
         let _ = held.await;
-        drop(connection);
+        drop(lease);
     });
     started_rx
         .recv()
@@ -881,12 +925,14 @@ async fn a_registered_carrier_cannot_be_superseded() {
         .await);
     let port = store.knowledge(mind.knowledge.clone());
 
-    let mut tx = pool_begin(&store).await;
+    let mut lease = hold(&store).await;
+    let mut tx = lease.begin().await.expect("begin a transaction");
     match write_entry(&mut tx, "mind:wren", plain_carrier("ke_next"), None).await {
         SpokeResult::Ok(_) => {}
         SpokeResult::Reject(reject) => panic!("seed the successor: {reject:?}"),
     }
     tx.commit().await.expect("commit");
+    drop(lease);
 
     let refused = reject(port.supersede_entry(CARRIER_ENTRY_ID, 1, "ke_next").await);
     assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
@@ -916,7 +962,8 @@ async fn an_unregistered_entry_in_a_minds_collection_still_supersedes() {
     let port = store.knowledge(mind.knowledge.clone());
 
     for entry_id in ["ke_note", "ke_note_next"] {
-        let mut tx = pool_begin(&store).await;
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin a transaction");
         match write_entry(&mut tx, "mind:wren", plain_carrier(entry_id), None).await {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("seed {entry_id}: {reject:?}"),
@@ -938,7 +985,8 @@ async fn an_entry_in_an_unregistered_collection_still_supersedes() {
     let port = store.knowledge(mindcore_base::knowledge::KnowledgeScope::new("unrelated"));
 
     for entry_id in [CARRIER_ENTRY_ID, "ke_next"] {
-        let mut tx = pool_begin(&store).await;
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin a transaction");
         match write_entry(&mut tx, "unrelated", plain_carrier(entry_id), None).await {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("seed {entry_id}: {reject:?}"),
@@ -974,14 +1022,13 @@ async fn a_good_grant_after_an_undecodable_row_still_lists_the_mind() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
     let caller = CallerId::new("caller_wren");
     ok(store
         .create_mind(&request(Some("wren"), "caller_wren"))
         .await);
 
     sqlx::query("DELETE FROM memory_grants WHERE space_id = 'wren'")
-        .execute(&pool)
+        .execute(&mut *hold(&store).await)
         .await
         .expect("drop the created grant");
     for (grant_id, expires_at) in [
@@ -995,7 +1042,7 @@ async fn a_good_grant_after_an_undecodable_row_still_lists_the_mind() {
              VALUES ('{grant_id}', 'wren', NULL, 'caller_wren', '[\"recall\"]', '[]', 0, \
               {expires_at}, NULL, 1, '{TIME}')"
         )))
-        .execute(&pool)
+        .execute(&mut *hold(&store).await)
         .await
         .expect("insert grant");
     }
@@ -1015,7 +1062,8 @@ async fn a_good_grant_after_an_undecodable_row_still_lists_the_mind() {
         "the point read applies the same rule"
     );
 
-    let mut tx = pool_begin(&store).await;
+    let mut lease = hold(&store).await;
+    let mut tx = lease.begin().await.expect("begin a transaction");
     assert_eq!(
         ok(mindcore_sqlite::minds::visible_mind_ids(&mut tx, "caller_wren").await),
         vec!["wren".to_string()],
@@ -1034,24 +1082,23 @@ async fn a_mind_without_its_space_row_is_invisible_to_every_visibility_read() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = open_store(&path).await;
-    let pool = store.pool();
     let caller = CallerId::new("caller_wren");
     ok(store
         .create_mind(&request(Some("wren"), "caller_wren"))
         .await);
 
     {
-        let mut conn = pool.acquire().await.expect("acquire a connection");
+        let mut lease = hold(&store).await;
         sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(&mut *conn)
+            .execute(&mut *lease)
             .await
             .expect("disable the foreign keys");
         sqlx::query("DELETE FROM memory_spaces WHERE space_id = 'wren'")
-            .execute(&mut *conn)
+            .execute(&mut *lease)
             .await
             .expect("drop the space row");
         sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&mut *conn)
+            .execute(&mut *lease)
             .await
             .expect("restore the foreign keys");
     }
@@ -1068,7 +1115,8 @@ async fn a_mind_without_its_space_row_is_invisible_to_every_visibility_read() {
         "the point read applies the same join"
     );
 
-    let mut tx = pool_begin(&store).await;
+    let mut lease = hold(&store).await;
+    let mut tx = lease.begin().await.expect("begin a transaction");
     assert!(
         ok(mindcore_sqlite::minds::visible_mind_ids(&mut tx, "caller_wren").await).is_empty(),
         "the served list's id read applies the same join"

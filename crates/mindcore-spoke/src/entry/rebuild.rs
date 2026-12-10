@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_sqlite::projection;
+use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::SqlitePool;
 
 use super::catchup::{catch_up_collection, CatchUpOutcome, CollectionOutcome};
 use super::evidence;
@@ -56,8 +56,11 @@ pub struct RebuildOutcome {
 /// records the same refresh obligations. They are discharged here — the rebuild classifies every
 /// document itself, which is exactly what a refresh would have done — and a refusal leaves them
 /// for the next access, which is the same recovery every other path gets.
-pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult<RebuildOutcome> {
-    let dropped = match projection::drop_derived(pool).await {
+pub async fn rebuild(
+    connection: &ConnectionHandle,
+    store: &GitDocumentStore,
+) -> SpokeResult<RebuildOutcome> {
+    let dropped = match projection::drop_derived(connection).await {
         SpokeResult::Ok(dropped) => dropped,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -83,7 +86,7 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
     // Every document the replay advanced, at the version the replay recorded.
     let mut advanced: Vec<(String, String, u64)> = Vec::new();
     for collection in &collections {
-        match catch_up_collection(pool, store, collection).await {
+        match catch_up_collection(connection, store, collection).await {
             SpokeResult::Ok(outcome) => {
                 for (document, answer) in &outcome.documents {
                     if let CatchUpOutcome::Applied { advanced: moved } = answer {
@@ -95,7 +98,7 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
                             )
                         }));
                     }
-                    match evidence::rebuild(pool, store, document, &retained).await {
+                    match evidence::rebuild(connection, store, document, &retained).await {
                         SpokeResult::Ok(rebuilt) => {
                             if !rebuilt.unclassifiable.is_empty() {
                                 gapped.insert((
@@ -118,7 +121,7 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
     // be classified: the target's own pass is clean, the refresh of that source is not, and
     // clearing the target's row would then leave the source's gap with nothing protecting it —
     // the next read would find the target `Current` and never retry.
-    let sources_of = match evidence::inbound_index(pool, store, &retained).await {
+    let sources_of = match evidence::inbound_index(connection, store, &retained).await {
         SpokeResult::Ok(index) => index,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -135,7 +138,7 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
                 })
         })
         .collect();
-    match projection::clear_refreshes(pool, &discharged).await {
+    match projection::clear_refreshes(connection, &discharged).await {
         SpokeResult::Ok(()) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }

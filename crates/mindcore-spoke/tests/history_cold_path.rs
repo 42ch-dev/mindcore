@@ -9,8 +9,9 @@
 
 use std::sync::Arc;
 
+use mindcore_sqlite::ConnectionHandle;
 use serde_json::json;
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
@@ -63,7 +64,7 @@ struct Harness {
     _dir: TempDir,
     authorities: Arc<TenantAuthorities>,
     repos: Arc<TenantRepos>,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     store: Arc<GitDocumentStore>,
 }
 
@@ -84,7 +85,12 @@ impl Harness {
         let database = authority.directory.join("authority.sqlite3");
         let mind_store = MindStore::open(&database).await.expect("a migrated store");
         for mind in minds {
-            let mut tx = mind_store.pool().begin().await.expect("begin");
+            let mut lease = mind_store
+                .connection()
+                .acquire()
+                .await
+                .expect("the tenant's connection");
+            let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
             expect_ok(
                 mindcore_sqlite::minds::create(
                     &mut tx,
@@ -103,7 +109,7 @@ impl Harness {
             _dir: dir,
             repos: Arc::new(TenantRepos::new(Arc::clone(&authorities))),
             authorities,
-            pool: mind_store.pool(),
+            connection: mind_store.connection(),
             store,
         }
     }
@@ -125,11 +131,11 @@ impl Harness {
     }
 
     async fn grant(&self, space: &str, principal: &str, capabilities: &[&str]) {
-        grant_in(&self.pool, space, principal, capabilities).await;
+        grant_in(&self.connection, space, principal, capabilities).await;
     }
 
     async fn share(&self, collection: &str, space: &str) {
-        share_in(&self.pool, collection, space).await;
+        share_in(&self.connection, collection, space).await;
     }
 
     /// One tenant's document store, from this harness's own repository cache.
@@ -151,11 +157,11 @@ impl Harness {
         disclosure: Option<&str>,
         owner: Option<&str>,
     ) {
-        seed_entry_in(&self.pool, collection, entry_id, disclosure, owner).await;
+        seed_entry_in(&self.connection, collection, entry_id, disclosure, owner).await;
     }
 
     async fn project(&self, collection: &str) {
-        project_in(&self.pool, &self.store, collection).await;
+        project_in(&self.connection, &self.store, collection).await;
     }
 }
 
@@ -183,10 +189,10 @@ async fn publish_body(store: &GitDocumentStore, collection: &str, entry_id: &str
         .expect("a published head");
 }
 
-/// One live entry row in `pool`: the document's disclosure record. `disclosure`/`owner` are `None`
+/// One live entry row in `connection`: the document's disclosure record. `disclosure`/`owner` are `None`
 /// for the ordinary shared declaration.
 async fn seed_entry_in(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
     disclosure: Option<&str>,
@@ -216,16 +222,26 @@ async fn seed_entry_in(
         status: "confirmed".to_owned(),
         updated_at: None,
     };
-    let mut tx = pool.begin().await.expect("begin the entry row");
+    let mut lease = connection.acquire().await.expect("the tenant's connection");
+    let mut tx = lease
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin the entry row");
     expect_ok(
         mindcore_sqlite::write_entry(&mut tx, collection, entry, None).await,
         "the document's disclosure record",
     );
     tx.commit().await.expect("commit the entry row");
+    drop(lease);
 }
 
-/// One live grant row in `pool`.
-async fn grant_in(pool: &SqlitePool, space: &str, principal: &str, capabilities: &[&str]) {
+/// One live grant row in `connection`.
+async fn grant_in(
+    connection: &ConnectionHandle,
+    space: &str,
+    principal: &str,
+    capabilities: &[&str],
+) {
     sqlx::query(
         "INSERT INTO memory_grants \
          (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -237,39 +253,39 @@ async fn grant_in(pool: &SqlitePool, space: &str, principal: &str, capabilities:
     .bind(principal)
     .bind(serde_json::to_string(capabilities).expect("capabilities"))
     .bind(NOW)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("seed the grant");
 }
 
-/// One shared-collection read row in `pool`.
-async fn share_in(pool: &SqlitePool, collection: &str, space: &str) {
+/// One shared-collection read row in `connection`.
+async fn share_in(connection: &ConnectionHandle, collection: &str, space: &str) {
     sqlx::query("INSERT INTO shared_collection_access (collection, space_id) VALUES (?, ?)")
         .bind(collection)
         .bind(space)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("seed the shared read row");
 }
 
 /// Retire one document's disclosure record: the row stays, its liveness marker moves, exactly as a
 /// revocation leaves it.
-async fn retire_in(pool: &SqlitePool, collection: &str, entry_id: &str) {
+async fn retire_in(connection: &ConnectionHandle, collection: &str, entry_id: &str) {
     sqlx::query(
         "UPDATE knowledge_entries SET revoked_at = ? WHERE collection = ? AND entry_id = ?",
     )
     .bind(NOW)
     .bind(collection)
     .bind(entry_id)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("retire the disclosure record");
 }
 
 /// Project one collection through the tenant walk.
-async fn project_in(pool: &SqlitePool, store: &GitDocumentStore, collection: &str) {
+async fn project_in(connection: &ConnectionHandle, store: &GitDocumentStore, collection: &str) {
     expect_ok(
-        catch_up_collection(pool, store, collection).await,
+        catch_up_collection(connection, store, collection).await,
         "the projection walk",
     );
 }
@@ -473,7 +489,13 @@ async fn history_log_and_diff_replay_versions_the_ranked_surface_does_not_hold()
         sqlx::query_scalar("SELECT version FROM documents WHERE collection = ? AND entry_id = ?")
             .bind(&collection)
             .bind("spec.guide")
-            .fetch_one(&harness.pool)
+            .fetch_one(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the projected version");
     assert_eq!(projected, 2, "a cold read moved no head");
@@ -483,7 +505,13 @@ async fn history_log_and_diff_replay_versions_the_ranked_surface_does_not_hold()
     )
     .bind(&collection)
     .bind("spec.guide")
-    .fetch_all(&harness.pool)
+    .fetch_all(
+        &mut *harness
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("the document index row");
     assert_eq!(
@@ -501,7 +529,13 @@ async fn history_log_and_diff_replay_versions_the_ranked_surface_does_not_hold()
         sqlx::query_scalar("SELECT text FROM section_index WHERE collection = ? AND entry_id = ?")
             .bind(&collection)
             .bind("spec.guide")
-            .fetch_all(&harness.pool)
+            .fetch_all(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the section index rows");
     assert_eq!(section_text.len(), 2, "the head's two sections");
@@ -881,7 +915,7 @@ async fn a_missing_or_retired_disclosure_record_answers_absent() {
     harness
         .seed_entry(&collection, "spec.retired", None, None)
         .await;
-    retire_in(&harness.pool, &collection, "spec.retired").await;
+    retire_in(&harness.connection, &collection, "spec.retired").await;
     harness.project(&collection).await;
 
     let reads = harness.reads();
@@ -1002,7 +1036,12 @@ async fn a_foreign_tenant_never_reads_this_tenants_history() {
     let globex_store = MindStore::open(&globex.directory.join("authority.sqlite3"))
         .await
         .expect("a migrated globex store");
-    let mut tx = globex_store.pool().begin().await.expect("begin");
+    let mut lease = globex_store
+        .connection()
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
     expect_ok(
         mindcore_sqlite::minds::create(
             &mut tx,
@@ -1016,11 +1055,25 @@ async fn a_foreign_tenant_never_reads_this_tenants_history() {
         "globex's Mind registry row",
     );
     tx.commit().await.expect("commit globex's Mind");
+    drop(lease);
     let globex_repo = harness.store_of("globex").await;
     publish_body(&globex_repo, &collection, "spec.guide", &shared_bytes()).await;
-    seed_entry_in(&globex_store.pool(), &collection, "spec.guide", None, None).await;
-    project_in(&globex_store.pool(), &globex_repo, &collection).await;
-    grant_in(&globex_store.pool(), MIND, READER, &["knowledge_read"]).await;
+    seed_entry_in(
+        &globex_store.connection(),
+        &collection,
+        "spec.guide",
+        None,
+        None,
+    )
+    .await;
+    project_in(&globex_store.connection(), &globex_repo, &collection).await;
+    grant_in(
+        &globex_store.connection(),
+        MIND,
+        READER,
+        &["knowledge_read"],
+    )
+    .await;
 
     let reads = harness.reads();
     let guide = document(&collection, "spec.guide");
