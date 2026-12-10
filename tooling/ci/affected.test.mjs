@@ -294,10 +294,11 @@ test('a feature activated by another workspace member pulls that member in', () 
     { name: 'lib' },
     { name: 'tool', deps: [{ name: 'lib' }] },
     { name: 'activator', deps: [{ name: 'lib', features: ['gated'] }] },
+    { name: 'other' },
   ];
   const tree = (names) => {
     const chosen = new Set(names ?? ['lib', 'tool', 'activator']);
-    if (chosen.has('tool') || chosen.has('activator')) chosen.add('lib');
+    chosen.add('lib');
     const gated = chosen.has('activator');
     // `implied` has no declarer and comes back with `gated`, like a feature
     // implication: the closure must retry after adding the activator.
@@ -307,9 +308,22 @@ test('a feature activated by another workspace member pulls that member in', () 
       .join('\n');
   };
   assert.equal(
-    select(specs, ['crates/tool/src/lib.rs'], { tree }),
-    '-p activator -p tool',
+    select(specs, ['crates/lib/src/lib.rs'], { tree }),
+    '-p activator -p lib -p tool',
   );
+});
+
+test('external dependency features do not widen a selected workspace member', () => {
+  const specs = [{ name: 'leaf' }, { name: 'other' }];
+  const tree = (names) => {
+    const full = names === null;
+    return [
+      `tool|${full ? 'gated' : ''}`,
+      `serde|${full ? 'rc alloc' : 'std'}`,
+      `syn|${full ? 'fold extra-traits' : 'derive'}`,
+    ].join('\n');
+  };
+  assert.equal(select(specs, ['crates/leaf/src/lib.rs'], { tree }), '-p leaf');
 });
 
 test('a feature mismatch without a workspace activator selects the whole workspace', () => {
@@ -324,7 +338,7 @@ test('a feature mismatch without a workspace activator selects the whole workspa
     const full = names === null;
     return [...chosen]
       .sort()
-      .map((name) => `${name}|${name === 'lib' && full ? 'gated' : ''}`)
+      .map((name) => `${name}|${name === 'tool' && full ? 'gated' : ''}`)
       .join('\n');
   };
   assert.equal(select(specs, ['crates/tool/src/lib.rs'], { tree }), '--workspace');

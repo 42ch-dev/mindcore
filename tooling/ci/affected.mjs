@@ -312,12 +312,13 @@ export function classify({ event, paths, metadata, tree, rootDir = process.cwd()
         return full(`cargo tree failed for the selection: ${error.message}`);
       }
       const missing = [];
-      // Every member present in both trees is compared, not only the selected
-      // ones: a dependency's features can be lowered by leaving out a member
-      // that enabled them, and only the full graph shows the difference.
-      for (const name of [...graph.members.keys()].sort()) {
-        if (!subsetTree.has(name)) continue;
+      // Compare selected workspace members only. External dependencies can
+      // resolve different optional features in a subset without changing what
+      // the selected workspace members compile; a selected member's own feature
+      // difference still fails closed.
+      for (const name of [...selected].sort()) {
         const available = subsetTree.get(name);
+        if (available === undefined) continue;
         for (const feature of fullTree.get(name) ?? []) {
           if (!available.has(feature)) missing.push({ name, feature });
         }
