@@ -7034,6 +7034,7 @@ async fn a_written_document_is_still_searchable_after_the_mind_reopens() {
         "the writer ranks its own document"
     );
     drop(handle);
+    fixture.store.close().await;
 
     let authorities = Arc::new(ok(mindcore_runtime::TenantAuthorities::open(
         fixture._dir.path().join("authority"),
