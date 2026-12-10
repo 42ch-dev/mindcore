@@ -33,6 +33,11 @@ fails closed: an empty change, an unreadable history or a detector failure runs 
 documentation-only pull request skips `rust`, `corpus` and CodeQL, and a push always runs all of
 them.
 
+Workspace tests run under `tooling/ci/test-supervisor.sh`. It preserves the command's output and
+exit status, applies the documented credential masking, and on its deadline retains process/thread
+diagnostics before terminating the supervised tree. A hang must be fixed at its owning test or
+synchronization boundary; a longer timeout or a manual waiver is not a root-cause fix.
+
 ## Decisions
 
 One decision, one ADR. When a change picks one option among real alternatives — a type boundary, a
