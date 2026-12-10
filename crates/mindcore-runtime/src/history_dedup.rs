@@ -972,11 +972,13 @@ mod tests {
     async fn an_unsettled_claim_answers_evicted_after_the_file_is_reopened() {
         let dir = TempDir::new().expect("temporary directory");
         {
-            let (_store, dedup) = open(&dir).await;
+            let (store, dedup) = open(&dir).await;
             assert_eq!(
                 dedup.lookup(&key_for("prn_one", "key-one")).await,
                 HistoryDedupLookup::Unseen
             );
+            drop(dedup);
+            store.close().await;
         }
         let (_store, dedup) = open(&dir).await;
         assert_eq!(
@@ -1207,6 +1209,7 @@ mod tests {
 
         assert_eq!(recorded(dedup.lookup(&key).await, "before reopen"), written);
         drop(dedup);
+        store.close().await;
         let (_store, reopened) = open(&dir).await;
         assert_eq!(
             recorded(reopened.lookup(&key).await, "after reopen"),

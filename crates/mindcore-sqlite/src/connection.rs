@@ -13,6 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -25,6 +26,7 @@ use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection as _, Sqlite, Transaction};
 
 use crate::executor::LocalExecutor;
+use crate::open_lock::OwnerToken;
 use crate::schema::SchemaRefusal;
 
 /// Everything opening a store can fail with.
@@ -44,6 +46,9 @@ pub enum StoreError {
     ConnectionClosed,
     #[error("the store connection acquisition timeout must be nonzero")]
     InvalidAcquireTimeout,
+    /// Another independent open in this process already owns this database file.
+    #[error("the store {} is already open in this process", .0.display())]
+    AlreadyOpen(PathBuf),
 }
 
 /// A cloneable handle to one SQLite connection owned by this store.
@@ -1065,11 +1070,33 @@ impl ConnectionHandle {
     }
 
     /// Adopts an already initialized connection onto a worker of its own.
+    ///
+    /// An unregistered adoption: the connection carries no process ownership claim, so this is the
+    /// seam for test, in-memory and tenant handles.
     pub(crate) fn adopt(
         connection: SqliteConnection,
         acquire_timeout: Duration,
     ) -> Result<Self, StoreError> {
+        Self::adopt_with_owner(connection, acquire_timeout, None)
+    }
+
+    /// [`Self::adopt`] carrying a claim the worker releases only when it exits.
+    pub(crate) fn adopt_owned(
+        connection: SqliteConnection,
+        acquire_timeout: Duration,
+        owner: OwnerToken,
+    ) -> Result<Self, StoreError> {
+        Self::adopt_with_owner(connection, acquire_timeout, Some(owner))
+    }
+
+    fn adopt_with_owner(
+        connection: SqliteConnection,
+        acquire_timeout: Duration,
+        owner: Option<OwnerToken>,
+    ) -> Result<Self, StoreError> {
         if acquire_timeout.is_zero() {
+            // Nothing will serve this connection: close it on this thread, never in a destructor.
+            let _ = futures_executor::block_on(connection.close());
             return Err(StoreError::InvalidAcquireTimeout);
         }
         let (commands, receiver) = mpsc::channel();
@@ -1092,15 +1119,29 @@ impl ConnectionHandle {
                 exited: false,
             }),
         });
+        // The caller holds its own reference, so a worker that never starts cannot leave the
+        // connection open or the claim taken.
+        let owner = owner.map(Arc::new);
+        #[cfg(test)]
+        if REFUSE_WORKER_START.with(|flag| flag.replace(false)) {
+            let refused = StoreError::Sqlx(sqlx::Error::Configuration(
+                "the store connection worker could not be started".into(),
+            ));
+            return Err(close_unserved(&inner, owner, refused));
+        }
+        let worker_owner = owner.clone();
+        let unwind = next_unwind();
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
             .name("mindcore-sqlite-connection".to_string())
-            .spawn(move || run_worker(receiver, weak))
+            .spawn(move || run_worker(receiver, weak, worker_owner, unwind))
             .map_err(|error| {
-                // The connection was never served; it closes on this thread with its own worker.
-                StoreError::Sqlx(sqlx::Error::Configuration(
+                // The connection was never served: it closes on this thread, and only then is the
+                // claim released.
+                let refused = StoreError::Sqlx(sqlx::Error::Configuration(
                     format!("the store connection worker could not be started: {error}").into(),
-                ))
+                ));
+                close_unserved(&inner, owner, refused)
             })?;
         Ok(Self { inner })
     }
@@ -1460,14 +1501,42 @@ fn wake(wakers: impl IntoIterator<Item = Waker>) {
     }
 }
 
+/// A connection no worker was started for: close it on the calling thread, then release the claim.
+fn close_unserved(
+    inner: &Arc<ConnectionInner>,
+    owner: Option<Arc<OwnerToken>>,
+    error: StoreError,
+) -> StoreError {
+    let parked = inner.lock().parked.take();
+    if let Some(connection) = parked {
+        let _ = futures_executor::block_on(connection.close());
+    }
+    drop(owner);
+    error
+}
+
 /// Runs the handle's worker: closes the connection on request and wakes deadline waiters.
 ///
 /// The worker sleeps no longer than the earliest queued deadline, so a caller parked on an
 /// executor that only re-polls on a wake still observes its timeout when the lease never returns.
 /// It exits when the last handle — a lease keeps one alive — is dropped, so a handle dropped
 /// without close still releases its connection on this thread.
-fn run_worker(commands: mpsc::Receiver<Command>, inner: std::sync::Weak<ConnectionInner>) {
-    let _exit = ExitGuard(inner.clone());
+fn run_worker(
+    commands: mpsc::Receiver<Command>,
+    inner: std::sync::Weak<ConnectionInner>,
+    owner: Option<Arc<OwnerToken>>,
+    unwind: UnwindWorker,
+) {
+    let mut exit = ExitGuard {
+        inner: inner.clone(),
+        owner,
+    };
+    #[cfg(test)]
+    if unwind.0 {
+        panic!("test: the connection worker unwinds");
+    }
+    #[cfg(not(test))]
+    let _ = unwind;
     loop {
         let limit = match inner.upgrade() {
             Some(inner) => {
@@ -1505,6 +1574,9 @@ fn run_worker(commands: mpsc::Receiver<Command>, inner: std::sync::Weak<Connecti
                 if let Some(connection) = parked {
                     let _ = futures_executor::block_on(connection.close());
                 }
+                // The native close comes first, and the claim is free before the exit is
+                // acknowledged, so a caller may reopen the file the moment `close` resolves.
+                drop(exit.owner.take());
                 if let Some(inner) = inner.upgrade() {
                     inner.mark_exited();
                 }
@@ -1514,14 +1586,55 @@ fn run_worker(commands: mpsc::Receiver<Command>, inner: std::sync::Weak<Connecti
     }
 }
 
-/// Marks the handle exited even when the worker unwinds, so close never waits forever.
-struct ExitGuard(std::sync::Weak<ConnectionInner>);
+/// Settles the worker on every exit — close, disconnect or unwind: closes the connection it still
+/// parks, releases the claim, and only then marks the handle exited.
+struct ExitGuard {
+    inner: std::sync::Weak<ConnectionInner>,
+    owner: Option<Arc<OwnerToken>>,
+}
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        if let Some(inner) = self.0.upgrade() {
-            inner.mark_exited();
+        let Some(inner) = self.inner.upgrade() else {
+            drop(self.owner.take());
+            return;
+        };
+        let parked = inner.lock().parked.take();
+        if let Some(connection) = parked {
+            let _ = futures_executor::block_on(connection.close());
         }
+        drop(self.owner.take());
+        inner.mark_exited();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the next adoption on this thread answers as a worker that could not start.
+    static REFUSE_WORKER_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test seam: the next worker started from this thread unwinds before serving.
+    static PANIC_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What a worker is told about unwinding before it serves: a seam value, empty in production.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct UnwindWorker(bool);
+
+/// What a worker is told about unwinding before it serves: a seam value, empty in production.
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+struct UnwindWorker;
+
+/// Takes this thread's unwind seam, so no other thread's adoption can consume it.
+fn next_unwind() -> UnwindWorker {
+    #[cfg(test)]
+    {
+        UnwindWorker(PANIC_WORKER.with(|flag| flag.replace(false)))
+    }
+    #[cfg(not(test))]
+    {
+        UnwindWorker
     }
 }
 
@@ -2000,5 +2113,75 @@ mod tests {
         });
         assert_eq!(count, 1, "the inline job's fence committed its work");
         futures_executor::block_on(handle.close()).expect("close the handle");
+    }
+
+    /// A worker that never starts leaves neither a served connection nor a taken claim: the
+    /// adoption closes the connection on this thread and only then releases the key.
+    #[test]
+    fn a_refused_worker_start_closes_the_connection_and_releases_the_claim() {
+        let temp = tempfile::tempdir().expect("private temporary root");
+        let path = temp.path().join("mindcore.db");
+        let owner = OwnerToken::claim(&path).expect("claim the key");
+        let connection = futures_executor::block_on(SqliteConnection::connect_with(
+            &crate::store::base_options(&path),
+        ))
+        .expect("open a file connection");
+
+        REFUSE_WORKER_START.with(|flag| flag.set(true));
+        let refused = ConnectionHandle::adopt_owned(
+            connection,
+            ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+            owner,
+        )
+        .err()
+        .expect("the refused start answers an error");
+        assert!(
+            matches!(refused, StoreError::Sqlx(sqlx::Error::Configuration(_))),
+            "a start that never happened is a storage failure, got {refused:?}"
+        );
+
+        let reclaimed = OwnerToken::claim(&path).expect("the refused start released the key");
+        assert!(
+            matches!(OwnerToken::claim(&path), Err(StoreError::AlreadyOpen(_))),
+            "the released key is exclusive again"
+        );
+        drop(reclaimed);
+    }
+
+    /// An unwinding worker settles its exit guard: the parked connection is closed, the claim is
+    /// released, and only then is the handle marked exited.
+    #[test]
+    fn an_unwinding_worker_releases_the_claim_before_the_exit() {
+        let temp = tempfile::tempdir().expect("private temporary root");
+        let path = temp.path().join("mindcore.db");
+        let owner = OwnerToken::claim(&path).expect("claim the key");
+        let connection = futures_executor::block_on(SqliteConnection::connect_with(
+            &crate::store::base_options(&path),
+        ))
+        .expect("open a file connection");
+
+        PANIC_WORKER.with(|flag| flag.set(true));
+        let handle = ConnectionHandle::adopt_owned(
+            connection,
+            ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+            owner,
+        )
+        .expect("the handle is created before the worker unwinds");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reclaimed = loop {
+            match OwnerToken::claim(&path) {
+                Ok(reclaimed) => break reclaimed,
+                Err(_) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the unwinding worker kept the claim"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        drop(reclaimed);
+        futures_executor::block_on(handle.close()).expect("the exited handle closes");
     }
 }

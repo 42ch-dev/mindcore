@@ -301,7 +301,11 @@ async fn an_unknown_run_is_not_found_and_a_bare_handle_imports_nothing() {
         SpokeRejectCode::NotFound
     );
 
-    // The unaudited handle is the documented unauthenticated open; it confers no write path.
+    // The unaudited handle is the documented unauthenticated open; it confers no write path. One
+    // process serves this authority database through one store, so the authenticated owner closes
+    // before the bare handle's store opens the same file.
+    drop(host.handle);
+    host.store.close().await;
     let store = MindStore::open(&host.store_path)
         .await
         .expect("the authority store opens");

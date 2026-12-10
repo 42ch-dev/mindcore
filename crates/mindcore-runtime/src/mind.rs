@@ -101,6 +101,9 @@ pub struct Mind {
     /// One run's extractor, reviewer and settlement policy. The handle never invents them; a run
     /// that still has work refuses before its first model call without them.
     ingest: Option<crate::ingest::IngestProviders>,
+    /// This handle's in-process ingest execution state: fresh at every open, so independent opens
+    /// of one Mind never coordinate, and every clone of this handle shares it.
+    pub(crate) ingest_state: crate::ingest::IngestState,
     /// The host-configured shared adoption source. `None` refuses every adoption before a read:
     /// the handle never invents a source, and no request value selects one.
     adoption: Option<crate::AdoptionRoute>,
@@ -471,6 +474,7 @@ impl Mind {
                 scoped: None,
                 port: None,
                 ingest: None,
+                ingest_state: crate::ingest::IngestState::default(),
                 adoption: None,
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),

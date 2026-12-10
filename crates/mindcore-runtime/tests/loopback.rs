@@ -4607,13 +4607,37 @@ mod tenant_boundary {
         rows: &[(&str, &str, &str)],
         with: fn(&mut ServeFaces),
     ) -> (MindcoreSurface, TempDir) {
+        let (surface, host, _connection) = surface_over_owned(root, database, rows, with).await;
+        (surface, host)
+    }
+
+    /// [`surface_over`] that also returns the served connection, so a caller can read through the
+    /// one owner instead of opening the file again.
+    async fn surface_over_owned(
+        root: &std::path::Path,
+        database: &std::path::Path,
+        rows: &[(&str, &str, &str)],
+        with: fn(&mut ServeFaces),
+    ) -> (MindcoreSurface, TempDir, crate::ConnectionHandle) {
+        let store = MindStore::open(database)
+            .await
+            .expect("open the serving database");
+        surface_over_store(store, root, rows, with).await
+    }
+
+    /// [`surface_over_owned`] serving a store the caller already opened: the caller keeps the
+    /// returned handle, so one owner serves the file and answers its reads.
+    async fn surface_over_store(
+        store: MindStore,
+        root: &std::path::Path,
+        rows: &[(&str, &str, &str)],
+        with: fn(&mut ServeFaces),
+    ) -> (MindcoreSurface, TempDir, crate::ConnectionHandle) {
         let tenants = Arc::new(match TenantAuthorities::open(root.to_path_buf()).await {
             SpokeResult::Ok(tenants) => tenants,
             SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
         });
-        let store = MindStore::open(database)
-            .await
-            .expect("open the serving database");
+        let connection = store.connection();
         let (principals, principal_tenants) = peer_rows(rows);
         let mut faces = super::faces(
             super::hello("runtime", &KNOWLEDGE_CAPABILITIES),
@@ -4630,7 +4654,7 @@ mod tenant_boundary {
         );
         let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
         let host = TempDir::new().expect("host database");
-        (surface, host)
+        (surface, host, connection)
     }
 
     fn knowledge_only(faces: &mut ServeFaces) {
@@ -4924,12 +4948,7 @@ mod tenant_boundary {
         // A host database of its own, with no Mind of this id: the split the daemon serves.
         let host = TempDir::new().expect("host database");
         let host_database = host.path().join("host.sqlite3");
-        MindStore::open(&host_database)
-            .await
-            .expect("create the host database")
-            .close()
-            .await;
-        let (surface, _keep) = surface_over(
+        let (surface, _keep, host_connection) = surface_over_owned(
             root.path(),
             &host_database,
             &[(&dialer, "p_wren", "acme")],
@@ -4972,6 +4991,13 @@ mod tenant_boundary {
             .await
             .expect("count the tenant's dedup rows");
         assert_eq!(recorded, 1, "the outcome settled on the tenant's authority");
+
+        drop(session);
+        drop(surface);
+        host_connection
+            .close()
+            .await
+            .expect("close the host connection");
 
         let host_store = MindStore::open(&host_database)
             .await
@@ -5138,9 +5164,9 @@ mod tenant_boundary {
             .expect("reopen the tenant's authority");
 
         let dialer = dialer_peer_id();
-        let (surface, _host) = surface_over(
+        let (surface, _host, tenant_connection) = surface_over_store(
+            tenant,
             root.path(),
-            &database,
             &[(&dialer, "p_writer", "acme")],
             knowledge_only,
         )
@@ -5217,12 +5243,12 @@ mod tenant_boundary {
         assert_eq!(receipt_state(&created), "committed");
         assert_eq!(created["revision"], 1);
         assert_eq!(
-            claimed_state(&tenant.connection(), "spec.policy").await,
+            claimed_state(&tenant_connection, "spec.policy").await,
             "Published",
             "the gate claimed the id"
         );
         assert_eq!(
-            row_types_of(&tenant.connection(), "spec.policy").await,
+            row_types_of(&tenant_connection, "spec.policy").await,
             vec!["spec".to_owned()],
             "the publish seats the document's own metadata row and no dynamic row"
         );
@@ -5262,17 +5288,17 @@ mod tenant_boundary {
         );
         assert_eq!(staging_refs(), staged, "the retry staged nothing");
         assert_eq!(
-            row_types_of(&tenant.connection(), "spec.policy").await,
+            row_types_of(&tenant_connection, "spec.policy").await,
             vec!["spec".to_owned()],
             "the retry added no row and rewrote none"
         );
         assert_eq!(
-            claimed_state(&tenant.connection(), "spec.policy").await,
+            claimed_state(&tenant_connection, "spec.policy").await,
             "Published",
             "the document is unchanged at v1"
         );
         let row =
-            match mindcore_sqlite::entry::read_intent(&tenant.connection(), "p_writer", "req-w1")
+            match mindcore_sqlite::entry::read_intent(&tenant_connection, "p_writer", "req-w1")
                 .await
             {
                 SpokeResult::Ok(Some(row)) => row,
@@ -5300,12 +5326,12 @@ mod tenant_boundary {
             "occupied reject: {occupied:?}"
         );
         assert_eq!(
-            rows_of(&tenant.connection(), "spec.occupied").await,
+            rows_of(&tenant_connection, "spec.occupied").await,
             1,
             "the row survives"
         );
         assert_eq!(
-            claimed_state(&tenant.connection(), "spec.occupied").await,
+            claimed_state(&tenant_connection, "spec.occupied").await,
             "LegacyOccupied",
             "no document claimed the id"
         );
@@ -5345,7 +5371,7 @@ mod tenant_boundary {
         );
         assert_eq!(staging_refs(), staged, "nothing staged");
         assert_eq!(
-            claimed_state(&tenant.connection(), "spec.occupied").await,
+            claimed_state(&tenant_connection, "spec.occupied").await,
             "LegacyOccupied",
             "the claim is unchanged"
         );
@@ -5399,7 +5425,7 @@ mod tenant_boundary {
             "the refusal names the caller's fence: {stale:?}"
         );
         assert_eq!(
-            claimed_state(&tenant.connection(), "spec.policy").await,
+            claimed_state(&tenant_connection, "spec.policy").await,
             "Published",
             "the refused retry changed nothing"
         );
@@ -5458,7 +5484,7 @@ mod tenant_boundary {
             Some("DOCUMENT_REF_MISMATCH")
         );
         assert_eq!(
-            rows_of(&tenant.connection(), "spec.mismatch").await,
+            rows_of(&tenant_connection, "spec.mismatch").await,
             0,
             "nothing was written"
         );
@@ -5487,7 +5513,7 @@ mod tenant_boundary {
             "the wire dynamic write",
         ));
         assert_eq!(legacy["entry_id"], "ke_wire_plain");
-        assert_eq!(rows_of(&tenant.connection(), "ke_wire_plain").await, 1);
+        assert_eq!(rows_of(&tenant_connection, "ke_wire_plain").await, 1);
         let reserved: KnowledgeEntry = serde_json::from_value(json!({
             "schema_version": 1,
             "entry_id": "spec.reserved",
@@ -5519,7 +5545,7 @@ mod tenant_boundary {
         );
         assert!(
             matches!(
-                mindcore_sqlite::entry::is_activated(&tenant.connection()).await,
+                mindcore_sqlite::entry::is_activated(&tenant_connection).await,
                 SpokeResult::Ok(true)
             ),
             "the tenant is the one every refusal judged"
@@ -5552,7 +5578,7 @@ mod tenant_boundary {
         // The same request carrying the recorded digest echoes it as a string; both shapes are
         // admitted by the advertised output.
         let recorded =
-            match mindcore_sqlite::entry::read_intent(&tenant.connection(), "p_writer", "req-w2")
+            match mindcore_sqlite::entry::read_intent(&tenant_connection, "p_writer", "req-w2")
                 .await
             {
                 SpokeResult::Ok(Some(intent)) => intent.request_digest,
@@ -5758,7 +5784,7 @@ mod tenant_boundary {
         assert_eq!(conflict.code, SpokeRejectCode::IdempotencyConflict);
 
         assert_eq!(
-            claimed_state(&tenant.connection(), "spec.policy").await,
+            claimed_state(&tenant_connection, "spec.policy").await,
             "Published",
             "the deleted document's claim is still the one publication left"
         );
@@ -8135,7 +8161,10 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
     );
 
     drop(serve);
-    drop(connection);
+    connection
+        .close()
+        .await
+        .expect("close the prune replay connection");
 
     let reopened = MindStore::open(&path)
         .await
@@ -8938,6 +8967,7 @@ async fn an_adoption_destination_under_the_reserved_prefix_is_refused() {
         "activate the destination tenant",
     );
     let database = tenant_database(fixture.dir.path());
+    let owner = fixture.store.connection();
     let (_dir, serve) = fixture.serve();
     let surface = adoption_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &ADOPTION_CAPABILITIES).await;
@@ -8962,8 +8992,12 @@ async fn an_adoption_destination_under_the_reserved_prefix_is_refused() {
             .and_then(Value::as_str),
         Some("DOCUMENT_NAMESPACE_RESERVED")
     );
-    // The fixture owns the store; borrow it back out of the serve handle's drop guard is not
-    // possible, so the row count is asserted through a fresh open of the same database file.
+    // The serve owns the fixture's store, so its connection owner closes before the same file is
+    // opened again for the row count.
+    owner
+        .close()
+        .await
+        .expect("close the adoption store connection");
     let connection = MindStore::open(&database).await.expect("reopen");
     let rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = 'spec.shadow'")

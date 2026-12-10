@@ -2372,9 +2372,13 @@ async fn publication_blocks_no_executor_progress_and_commits_after_it_confirms()
         .with_journal_publisher(journal_dir(&journal_root));
     let candidate_id = capture_candidate(&handle, "cap-offworker", "a parked publication").await;
 
-    let observer = MindStore::open(&dir.path().join("minds.db"))
-        .await
-        .expect("open the observer store");
+    // The fixture already owns this file, so the observer is a raw second connection beside it:
+    // it reads committed rows without contending for the publisher's handle.
+    let mut observer = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("minds.db")),
+    )
+    .await
+    .expect("open the observer connection");
 
     let (entered, is_entered) = mpsc::channel::<()>();
     let (release, is_released) = tokio::sync::oneshot::channel::<()>();
@@ -2415,7 +2419,10 @@ async fn publication_blocks_no_executor_progress_and_commits_after_it_confirms()
     }
     probe.await.expect("the probe joins");
     assert_eq!(
-        count_records(&observer.connection()).await,
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_records")
+            .fetch_one(&mut observer)
+            .await
+            .expect("count record rows"),
         0,
         "nothing commits before the publication confirms"
     );
@@ -2580,6 +2587,108 @@ async fn a_cancelled_review_keeps_the_transaction_until_the_publication_ends() {
         "exactly one intent across both attempts"
     );
     disarm.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A deadline bounds the wait to open the write fence, never a transaction that already started:
+/// a publication held past the expired deadline still commits, durably and exactly once. The gate
+/// is released on every exit, so a failed assertion cannot park the worker.
+#[tokio::test]
+async fn a_publication_outliving_the_deadline_commits_the_started_transaction() {
+    use std::sync::{Condvar, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+
+    let (dir, store) = fixture().await;
+    let store = store.with_host_services(mindcore_spi::HostServices::new(
+        Arc::new(TokioTimer),
+        Arc::new(BlockingWorker),
+    ));
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let journal_root = dir.path().to_path_buf();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(&journal_root));
+    let candidate_id =
+        capture_candidate(&handle, "cap-deadline", "a deadline expires mid-write").await;
+
+    // The caller's own deadline, short enough that the held publication provably outlives it.
+    let acquire_timeout = Duration::from_secs(1);
+    store
+        .connection()
+        .set_acquire_timeout(acquire_timeout)
+        .expect("a caller deadline");
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    struct Release(Arc<(StdMutex<bool>, Condvar)>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            *self.0 .0.lock().expect("the release gate") = true;
+            self.0 .1.notify_all();
+        }
+    }
+    let _release = Release(Arc::clone(&release));
+    let publish = {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        let root = journal_root.clone();
+        move |targets: &[Value]| {
+            journal_dir(&root)(targets)?;
+            entered.notify_one();
+            // Hold the publication while the test waits past the fence's deadline; bounded, so a
+            // publication nobody releases fails the test instead of parking the worker forever.
+            let (lock, wake) = &*release;
+            let gate = Instant::now() + Duration::from_secs(10);
+            let mut released = lock.lock().expect("the release gate");
+            while !*released {
+                let left = gate.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "the publication gate was never released");
+                released = wake
+                    .wait_timeout(released, left)
+                    .expect("the release gate")
+                    .0;
+            }
+            Ok(())
+        }
+    };
+    let parked = ok(Mind::open(&store, &owner, &created.id).await).with_journal_publisher(publish);
+
+    let review = tokio::spawn(async move {
+        parked
+            .review(&candidate_id, &promote(), "rev-deadline")
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the publication entered the fence");
+    // The fence's deadline was fixed before this publication ran, so waiting this long after the
+    // entry proves the deadline expired while the transaction was still open.
+    let expired = Instant::now() + acquire_timeout;
+    while Instant::now() < expired {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    *release.0.lock().expect("the release gate") = true;
+    release.1.notify_all();
+
+    let reviewed = ok(tokio::time::timeout(Duration::from_secs(10), review)
+        .await
+        .expect("the held publication finished")
+        .expect("the review task joins"));
+    assert_eq!(
+        value_of(&reviewed)["status"],
+        "committed",
+        "the started transaction commits after its deadline: {reviewed:?}"
+    );
+    assert_eq!(
+        count_records(&store.connection()).await,
+        1,
+        "the commit is durable"
+    );
+    assert_eq!(
+        count_intents(&store.connection()).await,
+        1,
+        "the settled intent is durable"
+    );
 }
 
 /// `cognition_read` reads only the collection its admitted Mind resolved at open: a colliding
@@ -6925,6 +7034,7 @@ async fn a_written_document_is_still_searchable_after_the_mind_reopens() {
         "the writer ranks its own document"
     );
     drop(handle);
+    fixture.store.close().await;
 
     let authorities = Arc::new(ok(mindcore_runtime::TenantAuthorities::open(
         fixture._dir.path().join("authority"),

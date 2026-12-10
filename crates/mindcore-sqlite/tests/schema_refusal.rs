@@ -451,10 +451,11 @@ async fn a_refusal_keeps_a_pending_wal_byte_identical() {
     );
 }
 
-/// Cooperating first opens of one fresh store serialize on the root lock, so none of them can read
-/// a half-initialized catalog and call a database this build is creating foreign.
+/// One process serves one canonical file once: of several fresh opens racing on the same path,
+/// exactly one is served and every other is refused with `AlreadyOpen` before any SQLite work, so
+/// the owner stays operable and the key is free again once it closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn concurrent_fresh_opens_serialize_on_the_store_root_lock() {
+async fn concurrent_fresh_opens_yield_one_owner_and_refuse_the_rest() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
@@ -467,31 +468,348 @@ async fn concurrent_fresh_opens_serialize_on_the_store_root_lock() {
             MindStore::open(&path).await.map(|store| store.connection())
         }));
     }
+    let mut served = Vec::new();
+    let mut refused = Vec::new();
     for task in tasks {
-        let connection = task
-            .await
-            .expect("the open task")
-            .expect("a fresh store opens for every cooperating opener");
-        let mut lease = connection
-            .acquire()
-            .await
-            .expect("the opened store's connection");
-        let applied: Vec<i64> =
-            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&mut *lease)
-                .await
-                .expect("read the applied set");
-        assert_eq!(applied, embedded_versions(), "one complete migration set");
-        drop(lease);
-        connection
-            .close()
-            .await
-            .expect("close the opened store's connection");
+        match task.await.expect("the open task") {
+            Ok(connection) => served.push(connection),
+            Err(error) => refused.push(error),
+        }
     }
+    assert_eq!(
+        served.len(),
+        1,
+        "exactly one of the eight racing opens is served"
+    );
+    assert_eq!(refused.len(), 7, "every other open is refused");
+    let canonical = std::fs::canonicalize(&path).expect("the served file's canonical path");
+    for error in refused {
+        match error {
+            StoreError::AlreadyOpen(claimed) => assert_eq!(
+                claimed, canonical,
+                "the refusal names the one canonical file the owner serves"
+            ),
+            other => panic!("expected an already-open refusal, got {other:?}"),
+        }
+    }
+
+    let connection = served.pop().expect("the served connection");
+    let mut lease = connection
+        .acquire()
+        .await
+        .expect("the owner's connection stays operable");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut *lease)
+            .await
+            .expect("read the applied set from the owner");
+    assert_eq!(applied, embedded_versions(), "one complete migration set");
+    drop(lease);
+    connection
+        .close()
+        .await
+        .expect("close the owner's connection");
+
+    MindStore::open(&path)
+        .await
+        .expect("the closed owner's key is free again")
+        .close()
+        .await;
     assert!(
         open_lock_path(&path).is_file(),
         "the root lock artifact remains"
     );
+}
+
+/// The claimed key is the canonical file, so a redundant component and a linked store root name
+/// the same owner; the owner keeps serving, and the released key reopens through either alias.
+#[tokio::test]
+async fn an_alias_of_the_same_database_is_refused_as_the_same_owner() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = MindStore::open(&path).await.expect("open the store");
+    let canonical = std::fs::canonicalize(&path).expect("the store file's canonical path");
+    let root = path.parent().expect("the store root");
+    let dotted = root.join(".").join("mindcore.db");
+
+    for alias in [dotted.clone()]
+        .into_iter()
+        .chain(linked_alias(temp.path(), root))
+    {
+        match MindStore::open(&alias).await {
+            Err(StoreError::AlreadyOpen(claimed)) => assert_eq!(
+                claimed,
+                canonical,
+                "{} names the same owner as the canonical file",
+                alias.display()
+            ),
+            Err(other) => panic!("expected an already-open refusal, got {other:?}"),
+            Ok(second) => {
+                second.close().await;
+                panic!("{} opened the file the owner serves", alias.display());
+            }
+        }
+    }
+
+    assert_eq!(
+        applied_versions(&store).await,
+        embedded_versions(),
+        "the owner keeps serving through the refusals"
+    );
+    store.close().await;
+    MindStore::open(&dotted)
+        .await
+        .expect("the released key is served through the alias")
+        .close()
+        .await;
+}
+
+/// A symbolic link at the database leaf is refused rather than followed: following it would let
+/// the target's owner and the link be claimed as two databases over one file. The target is not
+/// rewritten and the owner keeps serving.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_database_leaf_is_refused_without_touching_its_target() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let root = temp.path().join("store");
+    std::fs::create_dir(&root).expect("the store root");
+    let path = root.join("mindcore.db");
+    let store = MindStore::open(&path).await.expect("open the store");
+    let before = file_bytes(&path);
+
+    let link = temp.path().join("mindcore.db");
+    std::os::unix::fs::symlink(&path, &link).expect("a link at a database leaf");
+    let error = MindStore::open(&link)
+        .await
+        .err()
+        .expect("a symlinked leaf is refused");
+    match error {
+        StoreError::Sqlx(sqlx::Error::Io(error)) => {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "the leaf's link is refused as invalid input"
+            );
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal names the link: {error}"
+            );
+        }
+        other => panic!("expected a storage refusal, got {other:?}"),
+    }
+    assert_eq!(file_bytes(&path), before, "the target is not rewritten");
+    assert_eq!(
+        applied_versions(&store).await,
+        embedded_versions(),
+        "the owner keeps serving through the refusal"
+    );
+    store.close().await;
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("the link survives")
+            .file_type()
+            .is_symlink(),
+        "nothing replaced or unlinked the link"
+    );
+}
+
+/// A hard link names the same inode, so it meets the same owner even though its path key differs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hard_link_to_the_same_database_is_refused_as_the_same_owner() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = MindStore::open(&path).await.expect("open the store");
+    let link = temp.path().join("linked-name.db");
+    std::fs::hard_link(&path, &link).expect("a hard link to the store file");
+
+    match MindStore::open(&link).await {
+        Err(StoreError::AlreadyOpen(claimed)) => assert_eq!(
+            claimed,
+            std::fs::canonicalize(&link).expect("the link's canonical path"),
+            "the refusal names the file the caller asked for"
+        ),
+        Err(other) => panic!("expected an already-open refusal, got {other:?}"),
+        Ok(second) => {
+            second.close().await;
+            panic!("a hard link opened the file the owner serves");
+        }
+    }
+    assert_eq!(
+        applied_versions(&store).await,
+        embedded_versions(),
+        "the owner keeps serving through the refusal"
+    );
+    store.close().await;
+}
+
+/// A case variant of the path names the same inode on a case-insensitive volume, so it meets the
+/// same owner. On a case-sensitive volume the variant is a different name and the probe returns.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_case_variant_of_the_same_database_is_refused_as_the_same_owner() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let root = temp.path().join("store");
+    std::fs::create_dir(&root).expect("the store root");
+    let path = root.join("mindcore.db");
+    let store = MindStore::open(&path).await.expect("open the store");
+    let variant = root.join("MINDCORE.DB");
+
+    let same_file = match (std::fs::metadata(&path), std::fs::metadata(&variant)) {
+        (Ok(original), Ok(alias)) => original.dev() == alias.dev() && original.ino() == alias.ino(),
+        _ => false,
+    };
+    if !same_file {
+        // A case-sensitive filesystem: the variant is another name, not another alias.
+        store.close().await;
+        return;
+    }
+
+    match MindStore::open(&variant).await {
+        Err(StoreError::AlreadyOpen(_)) => {}
+        Err(other) => panic!("expected an already-open refusal, got {other:?}"),
+        Ok(second) => {
+            second.close().await;
+            panic!("a case variant opened the file the owner serves");
+        }
+    }
+    assert_eq!(
+        applied_versions(&store).await,
+        embedded_versions(),
+        "the owner keeps serving through the refusal"
+    );
+    store.close().await;
+}
+
+/// The linked store root naming the same database, when the platform has symlinks.
+fn linked_alias(temp: &Path, root: &Path) -> Vec<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        let link = temp.join("linked-root");
+        std::os::unix::fs::symlink(root, &link).expect("a linked store root");
+        vec![link.join("mindcore.db")]
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (temp, root);
+        Vec::new()
+    }
+}
+
+/// Retries until the released key is served, so this test races no worker exit.
+async fn open_until_released(path: &Path) -> MindStore {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match MindStore::open(path).await {
+            Ok(store) => return store,
+            Err(StoreError::AlreadyOpen(_)) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("the released store did not reopen: {error:?}"),
+        }
+    }
+}
+
+/// A connection clone outlives its store, so the worker — and the claim it holds — outlives it
+/// too: the file is refused until the last clone is dropped.
+#[tokio::test]
+async fn a_surviving_connection_clone_keeps_the_database_claimed() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = MindStore::open(&path).await.expect("open the store");
+    let survivor = store.connection();
+    drop(store);
+
+    let error = MindStore::open(&path)
+        .await
+        .err()
+        .expect("a surviving clone keeps the key claimed");
+    assert!(
+        matches!(error, StoreError::AlreadyOpen(_)),
+        "the surviving clone keeps the key claimed, got {error:?}"
+    );
+
+    survivor
+        .close()
+        .await
+        .expect("close the last clone's connection");
+    open_until_released(&path).await.close().await;
+}
+
+/// The last clone dropped rather than closed still releases the key: the worker exits on the
+/// disconnect, and the next open is served.
+#[tokio::test]
+async fn the_last_dropped_clone_releases_the_database() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = MindStore::open(&path).await.expect("open the store");
+    let survivor = store.connection();
+    drop(store);
+    drop(survivor);
+
+    open_until_released(&path).await.close().await;
+}
+
+/// A failed initialization never keeps the key: the same refusal answers again instead of an
+/// already-open refusal.
+#[tokio::test]
+async fn a_failed_initialization_releases_the_claim() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let mut connection = raw_connection(&path).await;
+    sqlx::query("CREATE TABLE foreign_only (id INTEGER PRIMARY KEY)")
+        .execute(&mut connection)
+        .await
+        .expect("write a schema this build did not produce");
+    connection.close().await.expect("close the test connection");
+
+    for attempt in ["first", "second"] {
+        let refusal = refusal(
+            MindStore::open(&path)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("the {attempt} open is refused")),
+        );
+        assert_eq!(
+            refusal.kind,
+            SchemaRefusalKind::UnrecognizedSchema,
+            "the {attempt} open meets the schema refusal, not a held claim"
+        );
+    }
+}
+
+/// Ownership follows the worker: a normal close frees the key for the next open, and a zero
+/// deadline is refused before any claim is taken.
+#[tokio::test]
+async fn a_closed_store_reopens_and_a_zero_deadline_never_claims() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    MindStore::open(&path)
+        .await
+        .expect("first open")
+        .close()
+        .await;
+    MindStore::open(&path)
+        .await
+        .expect("the closed store's key is free")
+        .close()
+        .await;
+
+    let zero = MindStore::open_with_acquire_timeout(&path, std::time::Duration::ZERO)
+        .await
+        .err()
+        .expect("a zero deadline is refused");
+    assert!(
+        matches!(zero, StoreError::InvalidAcquireTimeout),
+        "a zero deadline is its own refusal, got {zero:?}"
+    );
+    MindStore::open(&path)
+        .await
+        .expect("the zero-deadline open claimed nothing")
+        .close()
+        .await;
 }
 
 /// The open lock is a persistent, regular, owner-only artifact inside the store root, released on

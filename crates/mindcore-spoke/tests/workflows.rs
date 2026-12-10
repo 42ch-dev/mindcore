@@ -4521,30 +4521,23 @@ async fn a_refused_recall_keeps_no_query_vector() {
 #[tokio::test]
 async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
     let (harness, _) = vector_page().await;
-    let connection = MindStore::open_with_acquire_timeout(
-        &harness.root.join("workflows.db"),
-        Duration::from_millis(1),
+    // The harness already owns this file: the binding shares its connection, and the competing
+    // writer is a raw connection beside it rather than a second MindStore.
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
+
+    let mut holder = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(harness.root.join("workflows.db")),
     )
     .await
-    .expect("open zero-wait connection")
-    .connection();
-    let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(connection, true));
-
-    let holder_store = MindStore::open(&harness.root.join("workflows.db"))
-        .await
-        .expect("open the second writer");
-    let mut holder_lease = holder_store
-        .connection()
-        .acquire()
-        .await
-        .expect("the second writer's connection");
-    let mut reservation = holder_lease
-        .begin_with("BEGIN IMMEDIATE")
+    .expect("open the competing writer");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut holder)
         .await
         .expect("hold the write reservation");
     sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE grant_id = 'grt_recall'")
         .bind(NOW)
-        .execute(&mut *reservation)
+        .execute(&mut holder)
         .await
         .expect("stage the revocation");
 
@@ -4588,12 +4581,11 @@ async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
         reject.message
     );
 
-    reservation
-        .rollback()
+    sqlx::query("ROLLBACK")
+        .execute(&mut holder)
         .await
         .expect("release the write reservation");
-    drop(holder_lease);
-    holder_store.close().await;
+    holder.close().await.expect("close the competing writer");
 
     workflows
         .recall_context(
