@@ -2155,13 +2155,13 @@ fn release_read_lock(mut reader: SqliteConnection) {
     })
 }
 
-/// A terminal cancelled across its own await quarantines the lease: after `finish` began, before
-/// the terminal answered.
+/// A terminal cancelled across its own await quarantines the lease: after `finish` began, with the
+/// real terminal dispatched and its answer still owed.
 ///
 /// A commit takes the exclusive lock, so an independent reader's shared one keeps its answer owed. A
 /// rollback takes no lock at all — it discards the journal and releases what the transaction held —
-/// so no holder can keep it owed: the handle's own terminal hold pauses it after the guard decided
-/// the quarantine and before it dispatched the terminal.
+/// so no holder can keep it owed: the handle's own terminal hold pauses it after the real SQLx
+/// rollback future first suspended.
 fn assert_a_pending_terminal_quarantines(rollback: bool) {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
@@ -2202,18 +2202,17 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
         Box::pin(guard.commit())
     };
     if let Some(hold) = hold.as_ref() {
-        // The held terminal answers `Pending` from the guard's own pause, never from the worker, so
-        // the cancel below lands after `finish` began and before the terminal was dispatched.
+        // The hold sits past the real rollback future's first suspension, so the cancel below
+        // abandons a rollback SQLx had already dispatched and whose answer was still owed.
         while !hold.entered() {
             assert!(
                 poll_once(&mut terminal, &waker).is_pending(),
-                "the terminal is held before it dispatches"
+                "the terminal stays pending until it reaches the hold"
             );
         }
-        assert_eq!(
-            handle.terminal_suspensions(),
-            0,
-            "the cancel lands before the terminal reaches the worker"
+        assert!(
+            handle.terminal_suspensions() > 0,
+            "the cancelled terminal was polled to a suspension before the hold"
         );
     } else {
         // The terminal drains the command channel first, so it only reaches the worker on a later
@@ -2260,8 +2259,8 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
     .expect("count the rows");
     futures_executor::block_on(reopened.close()).expect("close the reopened connection");
     if rollback {
-        // The cancel left the rollback undispatched, so the staged row was still in the transaction
-        // the quarantined close rolled back.
+        // The dispatched rollback discards the staged row; a close that wins the race rolls the
+        // abandoned transaction back instead. The row is gone either way.
         assert_eq!(
             count, 0,
             "the aborted transaction's row is gone with the close"
