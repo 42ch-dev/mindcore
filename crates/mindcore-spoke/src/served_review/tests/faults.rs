@@ -258,7 +258,11 @@ async fn a_tombstone_between_admission_and_the_written_probe_refuses() {
 /// A stale non-delete replay cannot recreate a row after the delete that removed it: step 8 holds
 /// the publication fence from its head observation to its row write, so the delete that would
 /// overtake it cannot land inside that window.
-#[tokio::test]
+///
+/// The metadata park runs inside step 8's synchronous fence, so it blocks the thread that runs the
+/// store's inline worker — the test body itself on a current-thread runtime, which could never then
+/// send the release. Two workers keep the body and the parked replay on different threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_replays_metadata_row_cannot_outlive_the_delete_that_removed_it() {
     let _guard = fault_guard().await;
     let fixture = Arc::new(Fixture::open().await);
