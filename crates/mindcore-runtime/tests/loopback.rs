@@ -8164,7 +8164,7 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
     connection
         .close()
         .await
-        .expect("close the store connection");
+        .expect("close the prune replay connection");
 
     let reopened = MindStore::open(&path)
         .await
@@ -8994,7 +8994,10 @@ async fn an_adoption_destination_under_the_reserved_prefix_is_refused() {
     );
     // The serve owns the fixture's store, so its connection owner closes before the same file is
     // opened again for the row count.
-    owner.close().await.expect("close the store connection");
+    owner
+        .close()
+        .await
+        .expect("close the adoption store connection");
     let connection = MindStore::open(&database).await.expect("reopen");
     let rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = 'spec.shadow'")
