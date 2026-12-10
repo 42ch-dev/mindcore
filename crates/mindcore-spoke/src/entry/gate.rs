@@ -1676,11 +1676,11 @@ fn settle_publication_i2(
     moves: &[DependencyMove],
 ) -> SpokeResult<()> {
     let state = receipt::terminal_state(outcomes);
-    // The same one-shot fault the batch I2 honours: a single-document publication is the other
-    // producer of this row, so a test that arms it must see the failure here too.
+    // The single document's own I2 site, keyed apart from the batch step-7 one: a test that arms
+    // this failure proves it ran here, and not in the receipt path a batch takes instead.
     #[cfg(test)]
     if faults::fires(&format!(
-        "gate-i2:{}/{}",
+        "gate-i2-single:{}/{}",
         intent.principal_id, intent.request_id
     )) {
         return internal("the receipt transaction failed");
@@ -6296,13 +6296,14 @@ mod tests {
         assert_eq!(head(&fixture, "spec.b").await.expect("head b").version, 1);
     }
 
-    // F6 (I2 half): the gate's step-7 write fails. §2.3 requires the write itself to answer
+    // F6 (I2 half): the single document's I2 write fails. §2.3 requires the write itself to answer
     // `INTERNAL_ERROR` — a caller that got success could not tell a durable write had failed —
     // and the **next** read to repair from the commit and the witness.
     #[tokio::test]
     async fn a_failed_i2_refuses_and_the_next_read_repairs() {
         let fixture = fixture().await;
-        faults::arm("gate-i2:peer.acme/req-i2");
+        // This request is a single document: its own I2 site is the one this arm reaches.
+        faults::arm("gate-i2-single:peer.acme/req-i2");
         let request = GateRequest {
             principal_id: PRINCIPAL,
             session_id: SESSION,
@@ -6320,6 +6321,12 @@ mod tests {
             reject.code,
             SpokeRejectCode::InternalError,
             "§2.3's step-7 row is INTERNAL_ERROR: {reject:?}"
+        );
+
+        // The site that failed is this one: its one-shot arm is gone.
+        assert!(
+            !faults::fires("gate-i2-single:peer.acme/req-i2"),
+            "the failure came from the single document's own I2 site"
         );
 
         // The commit and the settlement stand, and the row was not repaired by this call.
