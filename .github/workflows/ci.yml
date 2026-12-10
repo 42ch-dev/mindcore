@@ -2,8 +2,10 @@ name: CI
 
 on:
   # Every pull request head, every merge-queue entry and every push to main is
-  # covered exactly once; a feature-branch push produces no run here, because
-  # its pull request already ran the same jobs on the same head commit.
+  # covered exactly once. A pull request runs against the synthetic merge of its
+  # head into its base, not the pushed head commit, and a feature-branch push
+  # produces no run here: its pull request already ran the same jobs on that
+  # merge.
   push:
     branches: [main]
   pull_request:
@@ -14,12 +16,12 @@ permissions:
   contents: read
 
 jobs:
-# A pull request whose changed files (against the merge base of its head and its
-# base) are all documentation cannot change the result of `rust`: it checks Rust
-# sources, manifests, migrations and tooling scripts, none of which read Markdown
-# or the architecture assets. `corpus` does read Markdown — it lints
-# `.agents/specs` and `.agents/adr` — so it runs on every pull request, merge
-# group and main push, pure documentation included (issue #169): a malformed
+# A pull request or merge-queue entry whose changed files (against the merge base
+# of its head and its base) are all documentation cannot change the result of
+# `rust`: it checks Rust sources, manifests, migrations and tooling scripts, none
+# of which read Markdown or the architecture assets. `corpus` does read Markdown
+# — it lints `.agents/specs` and `.agents/adr` — so it runs on every pull request,
+# merge group and main push, pure documentation included (issue #169): a malformed
 # spec or ADR must fail before merge, not after.
 #
 # "Documentation" is the narrow allowlist in tooling/ci/docs-only.mjs — `README*.md`
@@ -31,18 +33,22 @@ jobs:
 # below those trees.
 #
 # The judgement comes from tooling/ci/docs-only-gate.sh running the classifier
-# the BASE commit carries, never the pull request's copy, and it fails closed: an
-# empty change, an invalid SHA, a git failure, a missing or failing base
+# the BASE commit carries, never the head's copy, and it fails closed: an empty
+# change, a missing or invalid SHA, a git failure, a missing or failing base
 # classifier, or any other path is not pure documentation. While the gate itself
 # is being rolled out the base does not carry it yet; the job then applies the
-# same allowlist from this workflow definition, never from a pull request file.
-# `rust` skips only when the detector's job succeeded and its output is exactly
-# `true`; a failed, cancelled or skipped detector, or a missing output, runs it.
-# This job runs on pull requests only: a push has no pull-request comparison to
-# make, and a merge group carries its own base and head SHAs but no pull-request
-# payload, so both skip the detector here and `rust` runs.
+# same allowlist from this workflow definition, never from a file in the head's
+# tree. `rust` skips only when the detector's job succeeded and its output is
+# exactly `true`; a failed, cancelled or skipped detector, or a missing output,
+# runs it.
+#
+# This job runs on a pull request and on a merge-queue entry, the two events that
+# carry a base/head SHA pair: the pull-request payload supplies the head GitHub
+# merges into its base, `merge_group.base_sha`/`head_sha` supply the queue
+# entry's own pair. A push to main has no base to compare against, so it skips
+# the detector and `rust` runs.
   docs-only:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -50,13 +56,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The base tree carries the trusted gate and classifier; the pull
-          # request's head is only input data to them.
-          ref: ${{ github.event.pull_request.base.sha }}
+          # The base tree carries the trusted gate and classifier; the head is
+          # only input data to them. Both events this job runs on supply a base.
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           persist-credentials: false
           # The merge base can sit arbitrarily far behind either end, and the
-          # clone also needs the pull request's head commit: both need history,
-          # not a single commit.
+          # clone also needs the head commit: both need history, not one commit.
           fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -64,8 +69,10 @@ jobs:
           package-manager-cache: false
       - id: check
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # A merge group has no pull-request payload; it names the same pair
+          # itself. An empty SHA makes the gate call fail, so `rust` runs.
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         # The base tree carries the trusted gate and classifier. While the gate
         # itself is being rolled out the base does not have it yet: the fallback
         # below then applies the same judgement from this workflow definition,
