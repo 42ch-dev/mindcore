@@ -115,6 +115,8 @@ for (const path of [
   'tooling/guide.md',
   '.github/x.md',
   'CONTRIBUTING.md',
+  // A root-README pattern must not reach a nested path that starts with README.
+  'README-fixtures/input.md',
 ]) {
   test(`a non-documentation file keeps the change non-doc: ${path}`, (t) => {
     const s = withCode(t);
@@ -385,6 +387,11 @@ for (const workflow of WORKFLOWS) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'true\n');
 
+    // The root-README branch still accepts the other root README variants.
+    result = runFallback(scenario({ 'README.zh-CN.md': undefined }));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'true\n');
+
     result = runFallback(
       scenario({ 'README.md': undefined, 'crates/lib.rs': 'pub fn b() {}\n' }),
     );
@@ -403,10 +410,13 @@ for (const workflow of WORKFLOWS) {
 
     // Markdown outside the documentation trees is not documentation, so a head
     // that only edits a fixture, tooling or workflow Markdown file runs the jobs.
+    // `README-fixtures/input.md` covers the root-README pattern reaching a nested
+    // path, which a bare `README*.md` case pattern would accept.
     for (const path of [
       'crates/mindcore-knowledge/tests/fixtures/answer.md',
       'tooling/guide.md',
       '.github/x.md',
+      'README-fixtures/input.md',
     ]) {
       result = runFallback(scenario({ [path]: undefined }));
       assert.equal(result.status, 0, result.stderr);

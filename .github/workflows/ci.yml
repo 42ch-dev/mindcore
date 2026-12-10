@@ -83,15 +83,20 @@ jobs:
               while IFS= read -r -d '' path; do
                 count=$((count + 1))
                 case "$path" in
-                  README*.md | docs/*.md | .agents/*.md) ;;
-                  LICENSE | docs/assets/architecture.archify.json | docs/assets/architecture.svg) ;;
+                  docs/*.md | .agents/*.md | LICENSE) ;;
+                  docs/assets/architecture.archify.json | docs/assets/architecture.svg) ;;
                   */.gitkeep)
                     case "$path" in
                       docs/* | .agents/*) ;;
                       *) docs_only=false ;;
                     esac
                     ;;
-                  *) docs_only=false ;;
+                  *)
+                    # A README is documentation only at the repository root. A
+                    # case pattern's `*` matches `/`, so `README*.md` alone would
+                    # also accept README-fixtures/input.md; test the slash first.
+                    [[ "$path" != */* && "$path" == README*.md ]] || docs_only=false
+                    ;;
                 esac
               done <"$paths"
               [ "$count" -gt 0 ] || docs_only=false
