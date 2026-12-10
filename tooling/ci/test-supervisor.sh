@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Bounded supervisor for one long test command (the rust job's workspace test).
 #
-# - Runs the command in its own process group, streams its output to the
-#   console and keeps a copy in CI_TEST_DIAGNOSTICS_DIR/command.log.
+# - Runs the command in its own process group. Its output goes through one
+#   stream filter to the console and to a retained log, so the log and every
+#   diagnostic line share the same masking boundary and the command's own exit
+#   status is preserved.
 # - On the deadline: captures the process tree, per-thread wait state,
 #   /proc/locks, bounded gdb backtraces and the last output plus candidate
 #   test lines, then TERMs the verified group, waits a grace period, KILLs
@@ -15,12 +17,20 @@
 # Environment:
 #   CI_TEST_TIMEOUT_SECONDS     hard deadline, default 600 (below the job timeout)
 #   CI_TEST_KILL_GRACE_SECONDS  TERM -> KILL grace period, default 10
+#   CI_TEST_DRAIN_SECONDS       output drain bound after the command ends, default 10
 #   CI_TEST_GDB_TIMEOUT_SECONDS per-process backtrace bound, default 20
 #   CI_TEST_DIAGNOSTICS_DIR     artifact directory, default ${RUNNER_TEMP:-/tmp}/mindcore-test-diagnostics
 #
+# Masking boundary: the filter redacts URL userinfo (scheme://user:secret@host),
+# "Bearer <token>" values and the values of password/passwd/secret/token/
+# api-key/api_key/authorization labels in "key=value" or "key: value" form. It is
+# NOT a general secret scanner: unlabelled, encoded or re-formatted secrets in
+# test output are not detected.
+#
 # Limitation: a descendant that leaves the process group with setsid() and is
-# reparented before the deadline escapes both the group signal and the
-# ppid-based enumeration; no enclosing cgroup is available here to close it.
+# reparented before the deadline is signalled from the pre-termination pid
+# snapshot, but a process started after that snapshot is out of reach; no
+# enclosing cgroup is available here to close that race.
 set -uo pipefail
 
 if [ $# -eq 0 ]; then
@@ -30,12 +40,14 @@ fi
 
 DEADLINE=${CI_TEST_TIMEOUT_SECONDS:-600}
 GRACE=${CI_TEST_KILL_GRACE_SECONDS:-10}
+DRAIN=${CI_TEST_DRAIN_SECONDS:-10}
 GDB_BOUND=${CI_TEST_GDB_TIMEOUT_SECONDS:-20}
 DIAG_DIR=${CI_TEST_DIAGNOSTICS_DIR:-${RUNNER_TEMP:-/tmp}/mindcore-test-diagnostics}
 LOG=$DIAG_DIR/command.log
 DIAG=$DIAG_DIR/diagnostics.txt
 TAIL_LINES=40
-GDB_CAP=5
+GDB_HELPERS=2
+GDB_BUDGET=$(( GDB_BOUND * 6 ))
 
 mkdir -p "$DIAG_DIR" || { echo "supervisor: cannot create $DIAG_DIR" >&2; exit 2; }
 if ! command -v ps >/dev/null 2>&1; then
@@ -44,17 +56,54 @@ if ! command -v ps >/dev/null 2>&1; then
 fi
 : >"$LOG"
 
-report() { printf '%s\n' "$*" >&2; }
-# Diagnostics stay off the command log: that file is the command's own output.
-say() { printf '%s\n' "$*" | tee -a "$DIAG" >&2; }
-say_block() { tee -a "$DIAG" >&2; }
-# Redact URL userinfo; the supervisor never echoes its own environment.
-sanitize() { sed -E 's#(://)[^/@[:space:]]+:[^/@[:space:]]*@#\1<redacted>@#g'; }
+# Raw process output and gdb output stay outside the artifact directory so no
+# unmasked copy is ever published next to the sanitized artifacts.
+TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/test-supervisor.XXXXXX") || exit 2
+FIFO=$TMP_ROOT/stream
+GDB_RAW=$TMP_ROOT/gdb.out
+mkfifo "$FIFO" || exit 2
+# The supervisor holds both ends so the reader never sees EOF and the write
+# below never blocks; the reader is stopped only after it emitted the sentinel.
+exec 9<>"$FIFO" || exit 2
+SENTINEL="__mindcore-test-supervisor-$$__"
+DRAINED=$TMP_ROOT/drained
+
+# One masking boundary for every console line and artifact line. Each rule
+# replaces in place and cannot re-match its own replacement, so the loops end.
+# The reader ends its stream when it sees the drain sentinel and records that in
+# the done file, which is what proves the last line reached the log.
+SCRUB='
+function scrub(s,   t, i, end, n) {
+  n = 0
+  while (n++ < 1000 && match(s, /:\/\/[^\/@[:space:]]+:[^\/@[:space:]]*@/))
+    s = substr(s, 1, RSTART + 2) "<redacted>@" substr(s, RSTART + RLENGTH)
+  n = 0
+  while (n++ < 1000 && match(s, /[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+[A-Za-z0-9._~+\/=-]+/))
+    s = substr(s, 1, RSTART + 5) " <redacted>" substr(s, RSTART + RLENGTH)
+  n = 0
+  while (n++ < 1000 && match(tolower(s), /(password|passwd|secret|token|api[_-]?key|authorization)[[:space:]]*[=:][[:space:]]*[^[:space:]",;<>=]+/)) {
+    t = substr(s, RSTART, RLENGTH)
+    i = index(t, "=")
+    if (i == 0) i = index(t, ":")
+    end = RSTART + i - 1
+    while (substr(s, end + 1, 1) == " " || substr(s, end + 1, 1) == "\t") end++
+    s = substr(s, 1, end) "<redacted>" substr(s, RSTART + RLENGTH)
+  }
+  return s
+}
+{ if (done != "" && $0 == sent) { print "" >> done; close(done); next }
+  l = scrub($0); print l >> out; print l; fflush(out); fflush() }
+'
+
+# Copy stdin to the console and to $1, masked. One program, every writer.
+scrub_out() { LC_ALL=C awk -v out="$1" "$SCRUB"; }
+report() { printf '%s\n' "$*" | scrub_out /dev/null; }
+say() { printf '%s\n' "$*" | scrub_out "$DIAG"; }
 
 pgid_of() { ps -o pgid= -p "$1" 2>/dev/null | tr -d ' '; }
 
-# Pids of $1's process group plus every descendant of a member, so a
-# setsid()ed escapee is still reached while its parent is visible. Zombies are
+# Pids of $1's process group plus every descendant of a member, so a child that
+# left the group is still reached while its parent is visible. Zombies are
 # excluded: they are already dead, only waiting to be reaped.
 tree_pids() {
   ps -A -o pid=,ppid=,pgid=,stat= 2>/dev/null | awk -v root="$1" -v self="$$" '
@@ -72,34 +121,48 @@ tree_pids() {
     }' | sort -n
 }
 
-# Signal the command's processes: the group, only once it is verified to be the
-# command's own (a shared group would take unrelated processes with it), plus
-# every enumerated descendant by pid.
-signal_tree() {
-  local root=$1 sig=$2 pg p
+# The still-running subset of an already captured pid list.
+live_of() {
+  local out='' p st
+  for p in $*; do
+    st=$(ps -o stat= -p "$p" 2>/dev/null | tr -d ' ')
+    case $st in '' | Z*) ;; *) out="$out $p" ;; esac
+  done
+  echo $out
+}
+
+# Signal the captured pid set and, first, the command's group when that group is
+# verified to be the command's own (a shared group would take unrelated
+# processes with it). Signalling the captured pids by number is what reaches a
+# child that leaves the group and is reparented once its parent dies.
+signal_pids() {
+  local root=$1 sig=$2 pids=$3 pg p
   pg=$(pgid_of "$root")
   if [ -n "$pg" ] && [ "$pg" = "$root" ]; then
     kill -"$sig" -- "-$pg" 2>/dev/null
   fi
-  for p in $(tree_pids "$root"); do
+  for p in $pids; do
     [ "$p" -gt 1 ] && kill -"$sig" -- "$p" 2>/dev/null
   done
 }
 
 stop_tree() {
-  local root=$1 end left
-  signal_tree "$root" TERM
+  local root=$1 pids end live
+  pids=$(tree_pids "$root")
+  signal_pids "$root" TERM "$pids"
   end=$(( $(date +%s) + GRACE ))
-  while [ -n "$(tree_pids "$root")" ] && [ "$(date +%s)" -lt "$end" ]; do
+  while [ "$(date +%s)" -lt "$end" ]; do
+    live=$(live_of $pids)
+    [ -z "$live" ] && break
     sleep 1
   done
-  left=$(tree_pids "$root")
-  if [ -n "$left" ]; then
-    signal_tree "$root" KILL
+  live=$(live_of $pids)
+  if [ -n "$live" ]; then
+    signal_pids "$root" KILL "$live"
     sleep 1
-    left=$(tree_pids "$root")
+    live=$(live_of $live)
   fi
-  [ -z "$left" ] || report "supervisor: could not terminate pids: $(echo $left)"
+  [ -z "$live" ] || report "supervisor: could not terminate pids:$live"
 }
 
 # Block until pid $1 exits or epoch $2 passes: 0 = exited, 124 = deadline.
@@ -114,7 +177,7 @@ wait_until() {
   return 0
 }
 
-# One bounded backtrace. An attach failure is recorded as such, never as a stack.
+# One bounded backtrace. Attach failure is recorded as such, never as a stack.
 backtrace() {
   local pid=$1 gpid rc
   if ! command -v gdb >/dev/null 2>&1; then
@@ -123,23 +186,62 @@ backtrace() {
   fi
   say "### gdb -p $pid (bounded ${GDB_BOUND}s)"
   set -m
-  gdb -batch -ex 'set pagination off' -ex 'thread apply all bt' -p "$pid" >>"$DIAG" 2>&1 &
+  gdb -batch -ex 'set pagination off' -ex 'thread apply all bt' -p "$pid" >"$GDB_RAW" 2>&1 &
   gpid=$!
   set +m
   if wait_until "$gpid" $(( $(date +%s) + GDB_BOUND )); then
     wait "$gpid"
     rc=$?
+    scrub_out "$DIAG" <"$GDB_RAW"
     say "gdb: exit $rc for pid $pid (a nonzero exit means attach failed; no stack claimed)"
   else
     kill -KILL -- "-$gpid" 2>/dev/null || kill -KILL "$gpid" 2>/dev/null
     wait "$gpid" 2>/dev/null
     say "gdb: bounded after ${GDB_BOUND}s for pid $pid; backtrace incomplete"
   fi
+  : >"$GDB_RAW"
+}
+
+# Cargo/test processes take a backtrace first; helpers only up to GDB_HELPERS.
+# Every attempt is bounded and the whole phase has a budget, so a large tree
+# cannot extend the job indefinitely.
+backtraces() {
+  local pids=$1 relevant= helpers= p args end skipped total
+  for p in $pids; do
+    args=$(ps -o args= -p "$p" 2>/dev/null)
+    case $args in
+      *cargo* | */deps/* | *target/debug* | *target/release* | *libtest*)
+        relevant="$relevant $p" ;;
+      *) helpers="$helpers $p" ;;
+    esac
+  done
+  end=$(( $(date +%s) + GDB_BUDGET ))
+  say "## backtraces"
+  for p in $relevant; do
+    if [ "$(date +%s)" -ge "$end" ]; then
+      say "gdb: ${GDB_BUDGET}s backtrace budget exhausted before pid $p; remaining cargo/test pids have no backtrace"
+      return 0
+    fi
+    backtrace "$p"
+  done
+  skipped=0
+  total=$(echo $helpers | wc -w)
+  for p in $helpers; do
+    [ "$skipped" -lt "$GDB_HELPERS" ] || break
+    if [ "$(date +%s)" -ge "$end" ]; then
+      say "gdb: ${GDB_BUDGET}s backtrace budget exhausted; remaining pids have no backtrace"
+      break
+    fi
+    skipped=$(( skipped + 1 ))
+    backtrace "$p"
+  done
+  [ "$total" -le "$GDB_HELPERS" ] ||
+    say "gdb: ${total} helper pids, backtraces for the first ${GDB_HELPERS} (cargo/test pids take priority)"
 }
 
 # Everything the log cannot show by itself, captured before any signal is sent.
 capture_diagnostics() {
-  local root=$1 pids p t seen=0
+  local root=$1 pids p t
   pids=$(tree_pids "$root")
   say "supervisor: deadline ${DEADLINE}s reached; capturing diagnostics before termination"
   say "time: $(date -u +%Y-%m-%dT%H:%M:%SZ)  leader: $root  pgid: $(pgid_of "$root")"
@@ -152,19 +254,19 @@ capture_diagnostics() {
         ps -o pid=,ppid=,pgid=,stat=,etime=,args= -p "$p" 2>/dev/null
       done
     fi
-  } | sanitize | say_block
+  } | scrub_out "$DIAG"
 
   {
     echo
-    echo "## thread state (/proc/<pid>/task/<tid> wchan syscall state)"
+    echo "## thread state (/proc/<pid>/task/<tid>: state stat-field-3, wchan, syscall)"
     if [ -d /proc ]; then
       for p in $pids; do
         for t in /proc/"$p"/task/*; do
           [ -d "$t" ] || continue
-          printf '%s/%s wchan=%s syscall=%s state=%s\n' "$p" "${t##*/}" \
+          printf '%s/%s state=%s wchan=%s syscall=%s\n' "$p" "${t##*/}" \
+            "$(awk '{ print $3 }' "$t/stat" 2>/dev/null)" \
             "$(cat "$t/wchan" 2>/dev/null)" \
-            "$(cat "$t/syscall" 2>/dev/null)" \
-            "$(cat "$t/state" 2>/dev/null)"
+            "$(cat "$t/syscall" 2>/dev/null)"
         done
       done
     else
@@ -173,7 +275,7 @@ capture_diagnostics() {
     echo
     echo "## /proc/locks"
     cat /proc/locks 2>/dev/null || echo "(unavailable)"
-  } | say_block
+  } | scrub_out "$DIAG"
 
   {
     echo
@@ -183,21 +285,31 @@ capture_diagnostics() {
     echo "## candidate tests: recent libtest lines (candidates only, NOT proof of the blocked thread)"
     grep -a -E '^ *Running ' "$LOG" 2>/dev/null | tail -n 1
     grep -a -E '^test .* \.\.\.' "$LOG" 2>/dev/null | tail -n 10
-  } | sanitize | say_block
+  } | scrub_out "$DIAG"
 
-  say "## backtraces"
-  for p in $pids; do
-    seen=$((seen + 1))
-    if [ "$seen" -gt "$GDB_CAP" ]; then
-      say "gdb: skipped the remaining pids (cap ${GDB_CAP})"
-      break
-    fi
-    backtrace "$p"
+  backtraces "$pids"
+}
+
+# Wait (bounded) until the masking reader has emitted every line written before
+# the sentinel, then stop it. This is a stream position, not a timeout guess, so
+# the last output line always reaches the console and the log.
+drain_stream() {
+  local end
+  [ -n "$READER" ] || return 0
+  printf '%s\n' "$SENTINEL" >&9 2>/dev/null
+  end=$(( $(date +%s) + DRAIN ))
+  while [ "$(date +%s)" -lt "$end" ] && [ ! -f "$DRAINED" ]; do
+    sleep 0.1
   done
+  [ -f "$DRAINED" ] ||
+    report "supervisor: output drain did not reach the sentinel within ${DRAIN}s; the last lines may be missing"
+  kill "$READER" 2>/dev/null
+  wait "$READER" 2>/dev/null
+  READER=''
 }
 
 RUNNER=''
-STREAMER=''
+READER=''
 STOPPED=0
 
 cleanup() {
@@ -209,10 +321,8 @@ cleanup() {
     stop_tree "$RUNNER"
     wait "$RUNNER" 2>/dev/null
   fi
-  if [ -n "$STREAMER" ]; then
-    kill "$STREAMER" 2>/dev/null
-    wait "$STREAMER" 2>/dev/null
-  fi
+  drain_stream
+  rm -rf "$TMP_ROOT"
   exit "$status"
 }
 trap cleanup EXIT
@@ -223,14 +333,14 @@ trap 'report "supervisor: cancelled (SIGHUP)"; exit 129' HUP
 report "supervisor: deadline ${DEADLINE}s, diagnostics in ${DIAG_DIR}"
 report "supervisor: command: $*"
 
-# The command appends to the log and tail mirrors it, so output stays live
-# without piping the command through tee (which would hide its exit status and
-# put the pipeline, not the command, in the supervised slot).
-tail -n +1 -f "$LOG" &
-STREAMER=$!
+# The command writes into the pipe; the reader masks every line once, for the
+# console and the artifact. drain_stream pushes a sentinel through the same
+# stream, so the reader is stopped only after the last command line was copied.
+LC_ALL=C awk -v out="$LOG" -v sent="$SENTINEL" -v done="$DRAINED" "$SCRUB" <"$FIFO" &
+READER=$!
 
 set -m
-"$@" >>"$LOG" 2>&1 &
+"$@" >"$FIFO" 2>&1 &
 RUNNER=$!
 set +m
 
@@ -256,9 +366,7 @@ fi
 wait "$RUNNER"
 STATUS=$?
 
-kill "$STREAMER" 2>/dev/null
-wait "$STREAMER" 2>/dev/null
-STREAMER=''
+drain_stream
 
 if [ "$TIMEOUT" = 1 ]; then
   report "supervisor: TIMEOUT after ${DEADLINE}s, supervised process tree terminated; diagnostics: $DIAG"

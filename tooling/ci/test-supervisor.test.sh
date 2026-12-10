@@ -11,6 +11,7 @@ BASH_BIN=$(command -v bash)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/test-supervisor.XXXXXX")
 FAILED=0
 SENTINEL=''
+PLATFORM=$(uname -s)
 
 ok() { printf 'ok   %s\n' "$*"; }
 not_ok() {
@@ -22,11 +23,13 @@ check() {
   shift
   if "$@"; then ok "$name"; else not_ok "$name"; fi
 }
+contains() { grep -qF -- "$2" "$1"; }
+lacks() { ! grep -qF -- "$2" "$1"; }
 
 cleanup() {
   local pid
   [ -n "$SENTINEL" ] && kill "$SENTINEL" 2>/dev/null
-  for pid in "$TMP"/*/fixture.pid; do
+  for pid in "$TMP"/*/*.pid; do
     [ -f "$pid" ] && kill -KILL "$(cat "$pid")" 2>/dev/null
   done
   rm -rf "$TMP"
@@ -53,37 +56,92 @@ wait_for_file() {
 
 alive() { [ -n "$(ps -o pid= -p "$1" 2>/dev/null)" ]; }
 
-# --- normal completion keeps the command's own exit status -----------------
-run_sup "$TMP/ok" /bin/sh -c 'echo hello-stdout; echo hello-stderr >&2' >/dev/null 2>&1
+# --- normal completion keeps the command's own exit status and streams it ----
+run_sup "$TMP/ok" /bin/sh -c 'echo hello-stdout; echo hello-stderr >&2' >"$TMP/ok.console" 2>&1
 check "success: exit status 0 preserved" test "$?" -eq 0
+check "success: stdout reaches the console before the reader stops" contains "$TMP/ok.console" hello-stdout
+check "success: stderr reaches the console before the reader stops" contains "$TMP/ok.console" hello-stderr
 check "success: stdout and stderr retained in the log" bash -c 'grep -q hello-stdout "$1" && grep -q hello-stderr "$1"' _ "$TMP/ok/command.log"
 check "success: no diagnostics artifact" test ! -e "$TMP/ok/diagnostics.txt"
 
-run_sup "$TMP/fail" /bin/sh -c 'exit 7' >/dev/null 2>&1
+run_sup "$TMP/fail" /bin/sh -c 'echo boom-console; exit 7' >"$TMP/fail.console" 2>&1
 check "failure: exit status 7 preserved" test "$?" -eq 7
+check "failure: last line still reaches the console" contains "$TMP/fail.console" boom-console
+check "failure: no diagnostics artifact" test ! -e "$TMP/fail/diagnostics.txt"
+
+# --- one masking boundary for console, log and diagnostics ------------------
+mask_dir=$TMP/mask
+mkdir -p "$mask_dir"
+run_sup "$mask_dir" /bin/sh -c '
+  echo "db https://ci-user:s3cr3t-url-pass@db.example.test/x?token=s3cr3t-url-token"
+  echo "Authorization: Bearer s3cr3t-bearer-value"
+  echo "token=s3cr3t-token-value"
+  echo "kept db.example.test"' >"$mask_dir/console" 2>&1
+check "masking: console hides URL userinfo" lacks "$mask_dir/console" s3cr3t-url-pass
+check "masking: console hides bearer tokens" lacks "$mask_dir/console" s3cr3t-bearer-value
+check "masking: console hides labelled token values" lacks "$mask_dir/console" s3cr3t-token-value
+check "masking: log hides the same secrets" bash -c '! grep -q s3cr3t "$1"' _ "$mask_dir/command.log"
+check "masking: log keeps the redaction marker and the non-secret part" bash -c 'grep -q "<redacted>" "$1" && grep -q db.example.test "$1"' _ "$mask_dir/command.log"
 
 # --- deadline: diagnostics, candidate tests, terminated tree ---------------
 timeout_dir=$TMP/timeout
 timeout_pid=$timeout_dir/fixture.pid
 mkdir -p "$timeout_dir"
-CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=2 \
+CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
   run_sup "$timeout_dir" /bin/sh -c "
     echo \$\$ > '$timeout_pid'
     echo '     Running tests/fake.rs (target/debug/deps/fake-abc)'
     echo 'test slow_case ... ok'
-    sleep 300" >"$TMP/timeout.out" 2>&1
+    echo 'test waiting_on_worker ... '
+    echo 'url https://ci-user:s3cr3t-diag-pass@db.example.test/x'
+    sleep 300" >"$TMP/timeout.console" 2>&1
 check "timeout: exit status 124" test "$?" -eq 124
 fixture=$(cat "$timeout_pid" 2>/dev/null)
 check "timeout: fixture recorded its pid" test -n "$fixture"
 check "timeout: fixture process tree terminated" bash -c '! ps -o pid= -p "$1" >/dev/null 2>&1' _ "${fixture:-0}"
 check "timeout: diagnostics artifact retained" test -s "$timeout_dir/diagnostics.txt"
-check "timeout: diagnostic names the deadline" grep -q 'deadline 2s reached' "$timeout_dir/diagnostics.txt"
+check "timeout: diagnostic names the deadline" contains "$timeout_dir/diagnostics.txt" 'deadline 2s reached'
 check "timeout: process tree lists the hung child with its group" \
   bash -c 'grep -Eq "^ *$1 +[0-9]+ +$1 +" "$2"' _ "${fixture:-0}" "$timeout_dir/diagnostics.txt"
 check "timeout: candidate tests extracted from libtest lines" \
-  bash -c 'grep -q "test slow_case ... ok" "$1" && grep -q "Running tests/fake.rs" "$1"' _ "$timeout_dir/diagnostics.txt"
-check "timeout: backtrace availability recorded" grep -q 'gdb' "$timeout_dir/diagnostics.txt"
-check "timeout: command output retained in the log" grep -q 'test slow_case ... ok' "$timeout_dir/command.log"
+  bash -c 'grep -q "test waiting_on_worker" "$1" && grep -q "Running tests/fake.rs" "$1"' _ "$timeout_dir/diagnostics.txt"
+check "timeout: diagnostics hide secrets too" lacks "$timeout_dir/diagnostics.txt" s3cr3t-diag-pass
+check "timeout: backtrace availability recorded" contains "$timeout_dir/diagnostics.txt" gdb
+if [ "$PLATFORM" = Linux ]; then
+  check "timeout: per-thread state read from /proc" \
+    bash -c 'grep -Eq "^[0-9]+/[0-9]+ state=[A-Z]" "$1"' _ "$timeout_dir/diagnostics.txt"
+else
+  check "timeout: missing /proc disclosed on this platform" contains "$timeout_dir/diagnostics.txt" '(no /proc on this platform)'
+fi
+
+# --- a child that leaves the process group is still terminated --------------
+# setsid(1) when the platform has it, else sh job control: either way the child
+# is in its own process group and is reparented once its parent dies.
+if command -v setsid >/dev/null 2>&1; then
+  escaped_child='setsid sleep 300'
+  escape_note='setsid'
+else
+  escaped_child='set -m; sleep 300'
+  escape_note='sh job control (no setsid on this platform)'
+fi
+printf '     escaped child fixture uses: %s\n' "$escape_note"
+escape_dir=$TMP/escape
+escape_pid=$escape_dir/escape.pid
+escape_fixture=$escape_dir/fixture.pid
+mkdir -p "$escape_dir"
+CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
+  run_sup "$escape_dir" /bin/sh -c "
+    $escaped_child &
+    echo \$! > '$escape_pid'
+    echo \$\$ > '$escape_fixture'
+    sleep 300" >"$TMP/escape.console" 2>&1
+check "escaped child: exit status 124" test "$?" -eq 124
+escaped=$(cat "$escape_pid" 2>/dev/null)
+escaper=$(cat "$escape_fixture" 2>/dev/null)
+check "escaped child: escaped pid recorded" test -n "$escaped"
+check "escaped child: group leader terminated" bash -c '! ps -o pid= -p "$1" >/dev/null 2>&1' _ "${escaper:-0}"
+check "escaped child: out-of-group descendant terminated from the pid snapshot" \
+  bash -c '! ps -o pid= -p "$1" >/dev/null 2>&1' _ "${escaped:-0}"
 
 # --- cancellation cleans up the tree, not the caller's processes -----------
 cancel_dir=$TMP/cancel
@@ -105,11 +163,44 @@ check "cancellation: unrelated caller process untouched" alive "$SENTINEL"
 kill "$SENTINEL" 2>/dev/null
 SENTINEL=''
 
+# --- backtraces prefer cargo/test pids over the first pids of the tree ------
+gdb_dir=$TMP/gdb
+mkdir -p "$gdb_dir/fakebin"
+cat >"$gdb_dir/fakebin/gdb" <<'STUB'
+#!/bin/sh
+# Stand-in for gdb: records the pid it was asked to attach to and fails the way
+# a denied ptrace attach does.
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-p" ]; then
+    shift
+    echo "$1" >>"$GDB_LOG"
+  fi
+  shift
+done
+echo "ptrace: Operation not permitted" >&2
+exit 1
+STUB
+chmod +x "$gdb_dir/fakebin/gdb"
+GDB_LOG=$gdb_dir/attached
+CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 GDB_LOG=$GDB_LOG PATH=$gdb_dir/fakebin:$PATH \
+  run_sup "$gdb_dir" /bin/sh -c "
+    i=0
+    while [ \$i -lt 6 ]; do sleep 300 & i=\$((i+1)); done
+    /bin/sh -c 'sleep 300; true' $gdb_dir/cargo-test-binary &
+    echo \$! > '$gdb_dir/cargo.pid'
+    sleep 300" >"$TMP/gdb.console" 2>&1
+check "backtraces: exit status 124" test "$?" -eq 124
+cargo_pid=$(cat "$gdb_dir/cargo.pid" 2>/dev/null)
+check "backtraces: cargo/test pid beyond the first five pids is attached" \
+  bash -c 'grep -qx "$1" "$2"' _ "${cargo_pid:-0}" "$GDB_LOG"
+check "backtraces: attach failure recorded instead of a stack" contains "$gdb_dir/diagnostics.txt" 'attach failed'
+check "backtraces: helper truncation disclosed" contains "$gdb_dir/diagnostics.txt" 'cargo/test pids take priority'
+
 # --- a missing diagnostic tool is visible, the timeout still fails ---------
 # Restricted PATH with the utilities the supervisor needs and no debugger.
 BIN=$TMP/bin
 mkdir -p "$BIN"
-for tool in sh date sleep tail tee ps awk tr sort sed grep cat mkdir; do
+for tool in sh date sleep tail tee ps awk tr sort sed grep cat mkdir mktemp mkfifo rm wc; do
   # type -P bypasses the shell's preloaded builtins and yields the real file.
   tool_path=$(type -P "$tool") && ln -s "$tool_path" "$BIN/$tool"
 done
@@ -118,10 +209,12 @@ mkdir -p "$nodbg_dir"
 PATH=$BIN CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 CI_TEST_DIAGNOSTICS_DIR="$nodbg_dir" \
   "$BASH_BIN" "$SUPERVISOR" /bin/sh -c 'sleep 300' >/dev/null 2>&1
 check "missing gdb: deadline still fails the run" test "$?" -eq 124
-check "missing gdb: absence recorded in diagnostics" grep -q 'not installed' "$nodbg_dir/diagnostics.txt"
+check "missing gdb: absence recorded in diagnostics" contains "$nodbg_dir/diagnostics.txt" 'not installed'
 
-# --- no environment-specific paths in the supervisor ----------------------
-check "no hard-coded repository or user paths" bash -c '! grep -Eq "/(Users|home)/[^/]+" "$1"' _ "$SUPERVISOR"
+# --- default artifact directory follows RUNNER_TEMP ------------------------
+RUNNER_TEMP=$TMP/runner-temp run_sup '' /bin/sh -c 'echo default-dir' >/dev/null 2>&1
+check "default directory: artifacts under \$RUNNER_TEMP" \
+  test -f "$TMP/runner-temp/mindcore-test-diagnostics/command.log"
 
 printf '\n%s\n' "$([ "$FAILED" -eq 0 ] && echo 'all supervisor tests passed' || echo 'supervisor tests failed')"
 exit "$FAILED"
