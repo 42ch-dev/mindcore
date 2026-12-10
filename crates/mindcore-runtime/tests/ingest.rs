@@ -711,10 +711,12 @@ async fn a_panicking_extractor_is_the_join_failure_refusal() {
 }
 
 /// A gated extractor: the first call reports it entered, then blocks until the test releases it,
-/// and never longer than [`GATE_TIMEOUT`] even if the release never arrives.
+/// and never longer than [`GATE_TIMEOUT`]. An expired deadline is recorded and answered as a
+/// provider error, never silently treated as a released gate.
 fn gated_extractor(
     entered: Arc<tokio::sync::Notify>,
     release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    timed_out: Arc<AtomicBool>,
 ) -> (Arc<dyn Reasoner>, Arc<AtomicUsize>) {
     scripted(move |_: &StructuredReasonRequest<'_>| {
         entered.notify_one();
@@ -724,10 +726,19 @@ fn gated_extractor(
         while !*released {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                break;
+                timed_out.store(true, Ordering::SeqCst);
+                return Err(SpiError::ReasonerFailed(
+                    "the provider gate timed out".to_owned(),
+                ));
             }
-            let (next, _) = wake.wait_timeout(released, left).expect("the release gate");
+            let (next, expired) = wake.wait_timeout(released, left).expect("the release gate");
             released = next;
+            if expired.timed_out() && !*released {
+                timed_out.store(true, Ordering::SeqCst);
+                return Err(SpiError::ReasonerFailed(
+                    "the provider gate timed out".to_owned(),
+                ));
+            }
         }
         Ok(json!({ "claims": [] }))
     })
@@ -761,8 +772,13 @@ async fn a_run_executing_on_a_handle_refuses_that_handles_second_call_exactly() 
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let timed_out = Arc::new(AtomicBool::new(false));
     let _release_guard = GateRelease(Arc::clone(&release));
-    let (extractor, calls) = gated_extractor(Arc::clone(&entered), Arc::clone(&release));
+    let (extractor, calls) = gated_extractor(
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&timed_out),
+    );
     let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
     let fixture = fixture_with(bindings(
         Arc::clone(&extractor),
@@ -818,6 +834,10 @@ async fn a_run_executing_on_a_handle_refuses_that_handles_second_call_exactly() 
         .await
         .expect("the executing call finished")
         .expect("the executing call joined"));
+    assert!(
+        !timed_out.load(Ordering::SeqCst),
+        "the gated provider timed out instead of being released"
+    );
     assert_eq!(completed.state, "completed", "{completed:?}");
 }
 
@@ -830,8 +850,13 @@ async fn independently_opened_minds_of_one_id_do_not_share_in_flight_runs() {
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let timed_out = Arc::new(AtomicBool::new(false));
     let _release_guard = GateRelease(Arc::clone(&release));
-    let (gated, gated_calls) = gated_extractor(Arc::clone(&entered), Arc::clone(&release));
+    let (gated, gated_calls) = gated_extractor(
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&timed_out),
+    );
     let (panicking, panicking_calls) =
         scripted(|_| -> Result<Value, SpiError> { panic!("the independent extractor panicked") });
     let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
@@ -896,6 +921,10 @@ async fn independently_opened_minds_of_one_id_do_not_share_in_flight_runs() {
         .await
         .expect("the executing call finished")
         .expect("the executing call joined"));
+    assert!(
+        !timed_out.load(Ordering::SeqCst),
+        "the gated provider timed out instead of being released"
+    );
     assert_eq!(completed.state, "completed", "{completed:?}");
     assert_eq!(gated_calls.load(Ordering::SeqCst), 1);
 
