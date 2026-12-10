@@ -264,7 +264,7 @@ backtrace() {
 backtraces() {
   local pids=$1 relevant= helpers= p args end skipped total bound remaining
   for p in $pids; do
-    args=$(ps -o args= -p "$p" 2>/dev/null)
+    args=$(proc_cmdline "$p")
     case $args in
       *cargo* | */deps/* | *target/debug* | *target/release* | *libtest*)
         relevant="$relevant $p" ;;
@@ -307,6 +307,17 @@ proc_text() {
   local path=$1 limit=${2:-256} out
   out=$(head -c "$limit" -- "$path" 2>/dev/null) || out=''
   printf '%s' "$out" | tr -d '\0' | tr '\n' ' ' | sed 's/ *$//'
+}
+
+# ps truncates args to terminal width and can cut a quoted credential before
+# its closing quote. Prefer Linux's complete NUL-delimited command line.
+proc_cmdline() {
+  local pid=$1
+  if [ -r "$PROC_ROOT/$pid/cmdline" ]; then
+    proc_text "$PROC_ROOT/$pid/cmdline" 32768
+  else
+    ps -o args= -p "$pid" 2>/dev/null
+  fi
 }
 
 # Kernel-side evidence: whether a thread sat in uninterruptible sleep (D) or
@@ -356,7 +367,9 @@ capture_diagnostics() {
     echo "## processes (pid ppid pgid stat etime args)"
     if [ -n "$pids" ]; then
       for p in $pids; do
-        ps -o pid=,ppid=,pgid=,stat=,etime=,args= -p "$p" 2>/dev/null
+        printf '%s %s %s %s %s %s\n' "$p" "$(ps -o ppid= -p "$p" 2>/dev/null)" \
+          "$(ps -o pgid= -p "$p" 2>/dev/null)" "$(ps -o stat= -p "$p" 2>/dev/null)" \
+          "$(ps -o etime= -p "$p" 2>/dev/null)" "$(proc_cmdline "$p")"
       done
     fi
   } | scrub_out "$DIAG"

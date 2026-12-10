@@ -208,6 +208,7 @@ mkdir -p "$CI_TEST_PROC_ROOT/$me/task/$me" "$CI_TEST_PROC_ROOT/$me/task/999999"
 printf 'mindcore-worker\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/comm"
 printf '%s (fake) S 0 1 1 0 -1\n' "$me" >"$CI_TEST_PROC_ROOT/$me/task/$me/stat"
 printf 'futex_wait_queue_me\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/wchan"
+printf 'mindcore-worker --token=full-proc-secret\n' >"$CI_TEST_PROC_ROOT/$me/cmdline"
 printf '202 0x1 0x2 0x3 0x4 0x5 0x6\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/syscall"
 printf '[<0>] __schedule+0x2d/0x120\n[<0>] futex_wait+0x11/0x80\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/stack"
 printf 'denied-thread\n' >"$CI_TEST_PROC_ROOT/$me/task/999999/comm"
@@ -220,6 +221,7 @@ threads_diag=$proc_dir/diagnostics.txt
 check "threads: thread comm captured" contains "$threads_diag" 'comm=mindcore-worker'
 check "threads: thread state captured" contains "$threads_diag" 'state=S'
 check "threads: thread wchan captured" contains "$threads_diag" 'wchan=futex_wait_queue_me'
+check "threads: full proc cmdline retained and masked" bash -c 'grep -q "mindcore-worker --token=<redacted>" "$1" && ! grep -q full-proc-secret "$1"' _ "$threads_diag"
 check "threads: thread syscall captured" contains "$threads_diag" 'syscall=202'
 check "threads: thread kernel stack captured" contains "$threads_diag" '__schedule+0x2d'
 check "threads: a denied stack is disclosed, not fatal" contains "$threads_diag" 'stack: unavailable'
