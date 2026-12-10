@@ -104,6 +104,7 @@ mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 spoke-operations = "0.20.0"
 spoke-schemas = "0.20.0"
+# This sample drives its futures on Tokio; the library itself requires no runtime.
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
@@ -172,6 +173,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+```
+
+`MindStore::open` defaults to the single-threaded host services, and the facade never looks a
+runtime up: `tokio` above is only this sample's host-selected driver, used here because
+`#[tokio::main]` conveniently polls the futures. A host with its own executor supplies `HostServices`
+through `open_with_services`; a bare synchronous host can drive the same futures itself, which
+`crates/mindcore-consumer-tests/tests/host_runtime.rs` proves — it opens, writes, reads, closes and
+reopens a default-feature store on a bare poll loop, and runs a workflow deadline with no runtime at
+all:
+
+```sh
+cargo test --locked -p mindcore-consumer-tests --test host_runtime
 ```
 
 The facade path — create a Mind, capture, review, recall, write the carrier and read the derived
@@ -313,13 +326,28 @@ host-supplied string, and the runtime refuses to invent what only a host can dec
 identity, admission and the journal publisher. An embedding host that supplies the same builds its
 own responder and needs no daemon.
 
+The Connect seam is opt-in, not part of the default build. `mindcore-runtime`, `mindcore-spoke` and
+`mindcore-sqlite` compile it only with their `serving` feature, the default closure links neither
+`spoke-connect` nor `libp2p`, and `mindcore-daemon` enables the feature on all three. A host that
+only calls the facade keeps the default features and compiles no transport; a host that serves peers
+selects `serving` and supplies the transport, identity, admission and publisher itself.
+
 The obligations the host takes, the `ServeFaces` fields and the served-operation list are in
 [docs/serving.md](docs/serving.md).
 
 ## Storage and guarantees
 
-- **One embedded store.** `mindcore-sqlite` opens the SQLite file through `MindStore::open` over
-  one connection pool and one embedded migration, with WAL, foreign keys and a busy timeout.
+- **One embedded store, one owner.** `mindcore-sqlite` opens the SQLite file through
+  `MindStore::open` over one connection and one append-only embedded migration set, with WAL,
+  foreign keys and a busy timeout. In one process a canonical file has one owner: a second
+  independent open answers `StoreError::AlreadyOpen` without touching the file, clones of the
+  store's connection handle share that one connection and owner, and `close` releases it so the
+  next `open` reopens the file. The open lock is advisory and covers only the initialization
+  window: cooperating openers serialize classification and migration, the lock is not a lifetime
+  lock, and `MindStore` provides no cross-process lifetime exclusion — its one-owner rule is
+  process-local. A symbolic link at the store path is refused as `InvalidInput` rather than
+  followed, so its target and the link cannot be claimed as two databases. The daemon has its own
+  single-instance lock, and running two processes against one file is unsupported.
 - **Idempotent writes.** A repeated idempotency key re-answers the recorded outcome instead of
   repeating the effect, and a replay reads the receipt rather than re-running the operation.
 - **Conditional revisions.** `expected_base_revision` makes every knowledge update a
@@ -351,11 +379,14 @@ version policy behind it is [SemVer](docs/semver.md).
   cross-process contract is SPOKE Connect.
 - **No data movement.** Moving an existing store or provider into Mindcore is not implemented, and
   there is no upgrade tool.
-- **One store per database file.** Each opened `MindStore` owns one pool, and two stores on one
-  file are unsupported; the daemon's lock is how one process keeps that.
+- **One process per database file.** The single-owner rule is process-local: nothing in the library
+  detects a second process on the same canonical file, running one is unsupported, and the daemon's
+  single-instance lock is how the peer form stays one process.
 - **The addon is built, not shipped.** `bindings/node` loads `libmindcore_binding` from
   `target/{debug,release}` or from the path `MINDCORE_BINDING_PATH` names; build it with
   `cargo build -p mindcore-binding`.
+- **nshm is future work.** `mindcore-nshm`, the proposed native-module form, is not implemented at
+  this head and has no crate; the Node addon above is retained, and no proposed ADR is in force.
 
 ## Contributing / Changelog
 

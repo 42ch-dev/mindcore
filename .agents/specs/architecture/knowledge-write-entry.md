@@ -367,13 +367,15 @@ leaves its decisions to the next pass rather than queueing behind a writer (belo
 
 Three rules follow, and each one was a defect before it was a rule:
 
-- **Nothing inside the fence awaits the pool.** The transaction holds the tenant's one connection; a
-  pool call made while it is up waits for a connection that cannot arrive. A refusal that needs SQL —
+- **Nothing inside the fence acquires the tenant's connection again.** The transaction holds that
+  connection's one lease; a lease request made while it is up waits for a connection that cannot
+  arrive. A refusal that needs SQL —
   the release (`## 5.3`), the receipt read, the batch's decision read — therefore runs after the
   fence is dropped, so a refused publish still leaves its attempt recoverable instead of wedging
   the tenant for the acquire timeout.
 - **The fence covers the head move, not the step.** The outcomes of a publication are read and
-  recorded afterwards, and each of those reads is a connection of its own.
+  recorded afterwards, and each of those reads acquires its own lease on the same tenant connection
+  after the fence is dropped.
 - **A settlement takes the fence too.** `settle_pending` moves heads without touching SQLite, so the
   fence is the only thing that orders it against a guarded row write: a served write holds one
   `BEGIN IMMEDIATE` across its guard, reads a head inside it, and commits against that head. The
@@ -384,7 +386,7 @@ Three rules follow, and each one was a defect before it was a rule:
   `SETTLEMENT_FENCE_WAIT`, then answers `Settlement::Busy` and the pass skips **the whole tenant pass** — the release scan needs the same
   connection, so settlement and release both wait for the next tick, and nothing is counted as a
   failure. The sweeper's async half is
-  `Sweeper::run_pass`, what `run_once_until` awaits and the daemon's blocking task drives; a caller
+  `Sweeper::run_pass`, what `run_once_until` awaits and the daemon's pass task drives; a caller
   may poll it directly.
 
 The fence carries no state: dropping it rolls back, so a settlement that skipped a held fence costs
@@ -575,7 +577,7 @@ The daemon sweeper owns attempt lease expiry (seam gap G4; the clock never enter
 ```rust
 // crates/mindcore-spoke/src/entry/sweep.rs
 pub struct Sweeper {
-    tenants: Arc<TenantAuthorities>,   // mindcore-sqlite: pool per tenant
+    tenants: Arc<TenantAuthorities>,   // mindcore-sqlite: one owned connection per tenant
     repos: Arc<TenantRepos>,           // mindcore-spoke::entry: one GitDocumentStore per tenant
     ttl: Duration,                     // 600 s
     pass_budget: usize,                // 64 intents
@@ -666,12 +668,13 @@ listener and a `JoinSet` (`serve.rs:671-706`). The sweeper is one task:
 
 - started in `serve::run` after `prepare()` returns and before `accept()` starts, so a started
   daemon sweeps;
-- `tokio::time::interval(Duration::from_secs(30))` with `MissedTickBehavior::Delay`; each tick runs
-  `Sweeper::run_once` on `tokio::task::spawn_blocking` (the store's settlement path is blocking) and
-  the task awaits that pass before the next tick, so two passes never overlap;
+- `tokio::time::interval(Duration::from_secs(30))` with `MissedTickBehavior::Delay`; each tick spawns
+  one pass task, the pass hands its synchronous settlement to the host's blocking service, and the
+  task awaits that pass before the next tick, so two passes never overlap and no executor thread is
+  parked for filesystem work;
 - stopped through a `tokio::sync::watch::Sender<bool>` held by `run` and signalled in the shutdown
-  branch, and `run` awaits the task's `JoinHandle` **before** `pool.close()` and before
-  `drain_sessions`, so no pass holds a pool while it closes (`serve.rs:320-330`);
+  branch, and `run` awaits the task's `JoinHandle` **before** the store's connection is closed and
+  before `drain_sessions`, so no pass holds the connection while it closes;
 - logging: one line per pass with the report's counts, and one line per failure with the tenant and
   refusal.
 
@@ -767,12 +770,12 @@ returns first.
 | unit | crate / module | holds |
 |------|----------------|-------|
 | gate, intent, receipt, claims, dependencies, release, sweeper, activation, export | `crates/mindcore-spoke/src/entry/` | the state machines and the seven-step driver |
-| intent/claim/finding SQL, per-tenant pools, migration | `crates/mindcore-sqlite/src/entry.rs`, `src/tenants.rs`, `migrations/0003_write_entry.sql` | statements over the tenant authority, one `sqlx::Transaction` per rule above |
+| intent/claim/finding SQL, per-tenant connections, migration | `crates/mindcore-sqlite/src/entry.rs`, `src/tenants.rs`, `migrations/0003_write_entry.sql` | statements over the tenant authority, one `sqlx::Transaction` per rule above |
 | attribution, trailer keys, `stage_attributed`, `pending_batches` | `crates/mindcore-knowledge/src/store/` | commit composition and trailer reading |
 
 Why not `mindcore-knowledge`: that crate is a dependency-light provider (its own `Cargo.toml` carries
 `mindcore-spi`, `gix`, `blake3`, `serde`, `serde_json` and nothing else), and the write entry needs a
-SQLite pool and a wall clock. Adding them would put two clock owners in the crate whose purity note
+SQLite connection and a wall clock. Adding them would put two clock owners in the crate whose purity note
 exists to keep the clock out of the compile path. Why not a new crate: the protocol adapter is the
 ADR-designated owner of replay and compare-and-swap rules
 (`2026-11-20-storage-ir-layering.md:18`), the request digest already lives there
@@ -812,7 +815,7 @@ on, so no store or entry symbol can become a compile input.
 ## Change obligations
 
 - Any new path that moves a document head must take the publication fence (`## 2.6`), and nothing inside
-  that fence may await the pool: the tenant owns one connection and the fence transaction is its
+  that fence may acquire the tenant's connection again: the tenant owns one connection and the fence transaction is its
   holder.
 - Any change to the decider's read order or to a transaction must keep `unknown` unreachable for a landed write (D39, D43), keep the witness append-only (D40), and carry a fixture that fails when the rule is reverted. Test counts must not decrease.
 - The publication fence (`## 2.6`) and a guarded row write's transaction are one lock on the tenant's
