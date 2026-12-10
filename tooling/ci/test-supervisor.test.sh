@@ -250,6 +250,10 @@ echo '[Fri Dec 11 00:00:01 2026] INFO: task fake:42 blocked for more than 120 se
 echo '[Fri Dec 11 00:00:02 2026] harmless boot line'
 echo '[Fri Dec 11 00:00:03 2026] audit: type=1400: comm="sh" name="x" exe="/bin/sh" terminal="pts/0" res=success" PID=1 comm="sh" exe="/bin/sh" key=(null) AUDIT-2401'
 printf '%s\n' 'audit: argv="/bin/sh -c \x22printf \\\x22{\\\x22token\\\x22: \\\x22audit-secret-value\\\x22}\\\x22"'
+printf '%s\n' 'audit: argv="token=\x22first-secret-line\x0asecond-secret-line\x22"'
+printf '%s\n' 'audit: argv="password=\x27third-secret-line\x0d-fourth-secret-line\x27"'
+printf '%s\n' 'audit: argv="token=\x22fifth-secret-line\x0Afifth-secret-continuation\x22"'
+printf '%s\n' 'audit: argv="password=\x27sixth-secret-line\x0D-sixth-secret-continuation\x27"'
 STUB
 chmod +x "$dmesg_dir/fakebin/sudo"
 printf '#!/bin/sh\nexit 0\n' >"$dmesg_dir/fakebin/dmesg"
@@ -261,6 +265,8 @@ check "kernel log: hung-task line retained" contains "$dmesg_dir/diagnostics.txt
 check "kernel log: block-IO line retained" contains "$dmesg_dir/diagnostics.txt" 'QID 3 timeout'
 check "kernel log: the full tail is kept" contains "$dmesg_dir/diagnostics.txt" 'harmless boot line'
 check "kernel log: C-escaped argv credentials are masked" lacks "$dmesg_dir/diagnostics.txt" 'audit-secret-value'
+check "kernel log: escaped line breaks cannot split a credential" \
+  bash -c '! grep -qE "first-secret-line|second-secret-line|third-secret-line|fourth-secret-line|fifth-secret-line|fifth-secret-continuation|sixth-secret-line|sixth-secret-continuation" "$1" && ! grep -qE "^(first|second|third|fourth|fifth|sixth)-secret" "$2"' _ "$dmesg_dir/diagnostics.txt" "$TMP/dmesg.console"
 
 # --- a child that leaves the process group is still terminated --------------
 # setsid(1) when the platform has it, else sh job control: either way the child
