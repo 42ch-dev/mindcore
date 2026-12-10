@@ -374,7 +374,8 @@ Three rules follow, and each one was a defect before it was a rule:
   fence is dropped, so a refused publish still leaves its attempt recoverable instead of wedging
   the tenant for the acquire timeout.
 - **The fence covers the head move, not the step.** The outcomes of a publication are read and
-  recorded afterwards, and each of those reads is a connection of its own.
+  recorded afterwards, and each of those reads acquires its own lease on the same tenant connection
+  after the fence is dropped.
 - **A settlement takes the fence too.** `settle_pending` moves heads without touching SQLite, so the
   fence is the only thing that orders it against a guarded row write: a served write holds one
   `BEGIN IMMEDIATE` across its guard, reads a head inside it, and commits against that head. The

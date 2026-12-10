@@ -333,22 +333,23 @@ loop
 `drain` begins on `SIGTERM` or `SIGINT` (`tokio::signal::unix`) and runs in this order:
 
 1. Drop the accept future, and with it the listener, so no further connection is accepted.
-2. Call `ConnectResponder::close` on every tracked responder. It is synchronous and idempotent: it
+2. Stop and await the sweeper task, so no pass outlives the store it reads.
+3. Call `ConnectResponder::close` on every tracked responder. It is synchronous and idempotent: it
    marks the session `Closed`, fails pending reverse invokes with `session_closed`, aborts the
    in-flight serve dispatches and releases the transport.
-3. Shut the connection set down: abort and join every task, including one still setting up.
-4. Call `close` again on whatever was tracked inside that window.
-5. Remove `socket_path`, but only while the name is still the socket this daemon bound. A name
+4. Shut the connection set down: abort and join every task, including one still setting up.
+5. Call `close` again on whatever was tracked inside that window.
+6. Remove `socket_path`, but only while the name is still the socket this daemon bound. A name
    that is gone already is the intended end state; a name replaced since the bind belongs to
    whoever replaced it and is refused.
-6. Close the store's connection. `MindcoreServe` consumes the store, so the daemon closes the
+7. Close the store's connection. `MindcoreServe` consumes the store, so the daemon closes the
    `ConnectionHandle` it kept: the effect of `MindStore::close`.
-7. Drain every registered mutating worker.
-8. Drop the lock guard.
+8. Drain every registered mutating worker.
+9. Drop the lock guard.
 
-The process then exits 0 when step 5 removed the name or found it absent, and exits 1 with a
+The process then exits 0 when step 6 removed the name or found it absent, and exits 1 with a
 `socket:` refusal otherwise. A daemon that leaves its name behind does not claim a clean stop. A
-daemon killed before step 5 leaves the socket name behind, and the next start removes it at
+daemon killed before step 6 leaves the socket name behind, and the next start removes it at
 `listen`.
 
 ### End-to-end evidence
