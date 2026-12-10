@@ -40,7 +40,7 @@
 //! is bound to it. A rule in a shared collection is not the primary collection's and is not read
 //! before the admitted read set exists (S6).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use mindcore_spi::frame::{
     FrameAdmission, ProcedureSection, RuleConflict, RuleFact, RuleSection, RuleSet,
@@ -131,41 +131,57 @@ LEFT JOIN projection_cursors c ON c.collection = d.collection AND c.entry_id = d
 WHERE s.collection = ?1 AND s.kind = 'procedure' \
 ORDER BY s.entry_id, s.byte_start, s.section_id";
 
-/// The rule state one load is decided from, read on one lease so the three statements name one
-/// commit.
+/// Every non-procedure section of one collection, with the document row and the cursor.
+///
+/// The rule loop reads only reserved kinds, but the answer is compared on the whole admitted group:
+/// a section that becomes a hard rule beside the load must not be answered unseen. A procedure's
+/// movement is soft and excluded here.
+const COLLECTION_SECTIONS: &str = "\
+SELECT s.collection, s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, \
+       d.version, d.commit_sha, d.compiler, \
+       c.projected_version, c.projected_commit, c.compiler_version \
+FROM sections s \
+JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
+LEFT JOIN projection_cursors c ON c.collection = d.collection AND c.entry_id = d.entry_id \
+WHERE s.collection = ?1 AND s.kind <> 'procedure' \
+ORDER BY s.entry_id, s.byte_start, s.section_id";
+
+/// The rule state one load is decided from, read on one lease so the statements name one commit.
 #[derive(Debug, PartialEq, Eq)]
 struct RuleSnapshot {
     rules: Vec<SectionRow>,
     facts: Vec<FactRow>,
     procedures: Vec<SectionRow>,
+    /// Every non-procedure section row, whatever its kind: the group the answer is compared on.
+    sections: Vec<SectionRow>,
 }
 
 impl RuleSnapshot {
-    /// The part of a snapshot a rule set is answered from: the applicable rule sections and the
-    /// admitted Facts.
+    /// The section and Fact state the caller admitted, as the answer is compared on it.
     ///
-    /// A suppressed or unadmitted section and every procedure are soft or hidden, so their
-    /// movement while the load waits on the store is not a reason to refuse it. A hard rule's or
-    /// an admitted Fact's movement still is, because the answer would mix two states.
-    fn answered(
-        &self,
-        applicable: &BTreeSet<(String, String)>,
-        admitted: impl Fn(&str) -> bool,
-    ) -> RuleSnapshot {
+    /// Every admission-applicable section row is kept, whatever its kind, so a section that becomes
+    /// a hard rule beside the load is never answered unseen. A suppressed or conflicting section
+    /// and every procedure are soft or hidden, so their movement is not a reason to refuse.
+    async fn answered(&self, collection: &str, admission: &FrameAdmission) -> RuleSnapshot {
+        let mut sections = Vec::new();
+        for row in &self.sections {
+            if let SpokeResult::Ok(Suppression::Applicable) = admission
+                .decide(collection, &row.entry_id, &row.section_id)
+                .await
+            {
+                sections.push(row.clone());
+            }
+        }
         RuleSnapshot {
-            rules: self
-                .rules
-                .iter()
-                .filter(|row| applicable.contains(&(row.entry_id.clone(), row.section_id.clone())))
-                .cloned()
-                .collect(),
+            rules: Vec::new(),
             facts: self
                 .facts
                 .iter()
-                .filter(|row| admitted(&row.entry_id))
+                .filter(|row| admission.fact_admitted(collection, &row.entry_id))
                 .cloned()
                 .collect(),
             procedures: Vec::new(),
+            sections,
         }
     }
 }
@@ -292,6 +308,17 @@ async fn read_snapshot(
             return storage("the procedure sections could not be read", &error);
         }
     };
+    let sections: Vec<SectionRow> = match sqlx::query(COLLECTION_SECTIONS)
+        .bind(collection)
+        .fetch_all(&mut **transaction)
+        .await
+    {
+        Ok(rows) => rows.iter().map(section_row).collect(),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            return storage("the rule sections could not be read", &error);
+        }
+    };
     if let Err(error) = transaction.commit().await {
         return storage("the rule sections could not be read", &error);
     }
@@ -299,6 +326,7 @@ async fn read_snapshot(
         rules,
         facts,
         procedures,
+        sections,
     })
 }
 
@@ -352,9 +380,8 @@ pub async fn load_hard_rules(
     let mut blobs: BTreeMap<(String, u64), Vec<u8>> = BTreeMap::new();
     let mut sections = Vec::new();
     let mut conflicts = Vec::new();
-    // The admitted section identities and the head each was checked against: the two states this
-    // answer is revalidated on once the external reads are done.
-    let mut applicable = BTreeSet::new();
+    // The head each applicable rule document was checked against: the state the answer is
+    // revalidated on once the external reads are done.
     let mut heads: BTreeMap<String, mindcore_spi::RuleHead> = BTreeMap::new();
     for row in &snapshot.rules {
         let kind = row.kind.clone();
@@ -381,8 +408,6 @@ pub async fn load_hard_rules(
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
-        applicable.insert((entry_id.clone(), section_id.clone()));
-
         // An applicable rule is only loadable from a projection that still names the document row
         // it was compiled from; anything else is a refusal, never a silently incomplete rule set.
         if let Err(detail) = row.cursor_agrees() {
@@ -687,14 +712,16 @@ pub async fn load_hard_rules(
         }
     }
 
-    // The rows the answer is built from must still be the store's rows: a hidden section or a
-    // procedure may move beside the load, an applicable rule or an admitted Fact may not.
+    // The rows the answer is built from must still be the store's rows: a suppressed or
+    // conflicting section and a procedure may move beside the load, an admitted section of any
+    // kind — including one that became a hard rule — or an admitted Fact may not.
     let current = match read_snapshot(connection, collection).await {
         SpokeResult::Ok(current) => current,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    let admitted = |entry: &str| admission.fact_admitted(collection, entry);
-    if current.answered(&applicable, admitted) != snapshot.answered(&applicable, admitted) {
+    if current.answered(collection, admission).await
+        != snapshot.answered(collection, admission).await
+    {
         return spoke_reject(
             SpokeRejectCode::InternalError,
             format!(

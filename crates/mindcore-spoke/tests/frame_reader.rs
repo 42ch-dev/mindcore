@@ -1631,7 +1631,8 @@ async fn a_hidden_or_procedure_only_change_while_the_blob_is_parked_keeps_the_lo
     .await;
     let suppression = SyntheticSuppression::new()
         .with("spec.hidden", "keep", Suppression::Suppressed)
-        .with("spec.hidden", "optional", Suppression::Suppressed);
+        .with("spec.hidden", "optional", Suppression::Suppressed)
+        .with("spec.hidden", "note", Suppression::Suppressed);
     let admission = admission(&connection, "mind_a", &suppression).await;
 
     let loading = {
@@ -1755,6 +1756,94 @@ async fn an_applicable_rule_that_moves_while_the_blob_is_parked_refuses_the_load
         ),
         SpokeResult::Ok(rules) => panic!(
             "a moved rule document answered {} rule sections",
+            rules.rules.len()
+        ),
+    }
+}
+
+/// A document whose only section is soft, so the first snapshot carries no hard rule for it.
+const NOTE_ONLY_BYTES: &[u8] = b"---\ncanonical_path: docs/spec.note\nsummary: Notes\n---\n\n\
+# Notes\n\n\
+## Kept {#kept kind=note}\n\nsoft content\n";
+
+/// The same document recompiled so the section a frame saw as soft is now a hard rule.
+const NOTE_TO_RULE_BYTES: &[u8] = b"---\ncanonical_path: docs/spec.note\nsummary: Notes\n---\n\n\
+# Notes\n\n\
+## Kept {#kept kind=rule}\n\nBecomes a hard rule.\n";
+
+/// A soft section that becomes a hard rule while the load waits refuses it: the answer would omit
+/// a rule the store now carries, which no applicable-rule whitelist taken from the first snapshot
+/// could see.
+#[tokio::test]
+async fn a_section_that_becomes_a_hard_rule_while_the_blob_is_parked_refuses_the_load() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let connection = store.connection();
+    let documents = Arc::new(ParkedBlob::new());
+    let note = publish_bytes(&documents.inner, "mind_a", "spec.note", NOTE_ONLY_BYTES).await;
+    seed(
+        &connection,
+        &rows(
+            "mind_a",
+            "spec.note",
+            note,
+            NOTE_ONLY_BYTES,
+            &compile_of(NOTE_ONLY_BYTES),
+        ),
+    )
+    .await;
+    let version = publish(&documents.inner, "mind_a", "spec.rules").await;
+    seed(
+        &connection,
+        &rows("mind_a", "spec.rules", version, BYTES, &compile()),
+    )
+    .await;
+    let admission = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
+
+    let loading = {
+        let documents = Arc::clone(&documents);
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            let fence = SyntheticFence::new();
+            load_hard_rules(
+                &connection,
+                documents.as_ref(),
+                "mind_a",
+                &admission,
+                &fence,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), documents.entered.notified())
+        .await
+        .expect("the load reaches the document store's blob read");
+    reseed(
+        &connection,
+        &CursorFence {
+            version: note,
+            commit: COMMIT.to_string(),
+            compiler: VERSION.to_string(),
+        },
+        &rows(
+            "mind_a",
+            "spec.note",
+            note + 1,
+            NOTE_TO_RULE_BYTES,
+            &compile_of(NOTE_TO_RULE_BYTES),
+        ),
+    )
+    .await;
+    documents.release.notify_one();
+
+    match loading.await.expect("the load task") {
+        SpokeResult::Reject(reject) => assert!(
+            reject.message.contains("changed while it was loaded"),
+            "the new hard rule refused with {}",
+            reject.message
+        ),
+        SpokeResult::Ok(rules) => panic!(
+            "a section that became a hard rule answered {} rule sections",
             rules.rules.len()
         ),
     }
