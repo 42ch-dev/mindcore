@@ -299,31 +299,36 @@ test('a feature activated by another workspace member pulls that member in', () 
   const tree = (names) => {
     const chosen = new Set(names ?? ['lib', 'tool', 'activator']);
     chosen.add('lib');
-    const gated = chosen.has('activator');
-    // `implied` has no declarer and comes back with `gated`, like a feature
-    // implication: the closure must retry after adding the activator.
+    // The full workspace activates gated through activator. A subset that does
+    // not include activator must lose it, then repair by adding that member.
+    const gated = names === null || chosen.has('activator');
     return [...chosen]
       .sort()
       .map((name) => `${name}|${name === 'lib' && gated ? 'gated implied' : ''}`)
       .join('\n');
   };
   assert.equal(
-    select(specs, ['crates/lib/src/lib.rs'], { tree }),
-    '-p activator -p lib -p tool',
+    select(specs, ['crates/tool/src/lib.rs'], { tree }),
+    '-p activator -p tool',
   );
 });
 
-test('external dependency features do not widen a selected workspace member', () => {
-  const specs = [{ name: 'leaf' }, { name: 'other' }];
+test('a workspace dependency member losing a feature fails closed', () => {
+  const specs = [
+    { name: 'leaf' },
+    { name: 'util', deps: [{ name: 'leaf' }] },
+    { name: 'other' },
+  ];
   const tree = (names) => {
+    const chosen = new Set(names ?? ['leaf', 'util', 'other']);
+    chosen.add('leaf');
     const full = names === null;
-    return [
-      `tool|${full ? 'gated' : ''}`,
-      `serde|${full ? 'rc alloc' : 'std'}`,
-      `syn|${full ? 'fold extra-traits' : 'derive'}`,
-    ].join('\n');
+    return [...chosen]
+      .sort()
+      .map((name) => `${name}|${name === 'util' && full ? 'gated' : ''}`)
+      .join('\n');
   };
-  assert.equal(select(specs, ['crates/leaf/src/lib.rs'], { tree }), '-p leaf');
+  assert.equal(select(specs, ['crates/leaf/src/lib.rs'], { tree }), '--workspace');
 });
 
 test('a feature mismatch without a workspace activator selects the whole workspace', () => {

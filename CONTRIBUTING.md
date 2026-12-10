@@ -68,9 +68,8 @@ A pull request or merge-queue entry only builds and runs the packages its change
 `tooling/ci/affected.mjs` computes the reverse dependency closure (normal, dev and build edges,
 including inactive optional path dependencies), adds the members whose feature declarations a
 subset would otherwise lose, and checks every `required-features` target of the selected packages.
-Feature parity is checked for selected workspace members; external dependency feature differences do
-not widen the run. It runs from the copy the *base* commit carries, never the head's own, and fails
-closed to `--workspace`: CI first creates a local two-parent synthetic merge commit with `git merge-tree`
+It runs from the copy the *base* commit carries, never the head's own, and fails closed to
+`--workspace`: CI first creates a local two-parent synthetic merge commit with `git merge-tree`
 and `git commit-tree`, then checks out and classifies that same commit. An empty change, a path
 outside the member roots, a global path (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `.sqlx/`,
 `.config/`, `tooling/`, `.github/`, `bindings/`, `docs/`, `.agents/`, toolchain and linter
