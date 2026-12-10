@@ -6,16 +6,21 @@
 //! and a real pinned-version read with no file system and no provider.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::Row;
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 use mindcore_knowledge::{CanonicalCompiler, VERSION};
 use mindcore_spi::frame::{FrameAdmission, RuleConflict, RuleFact, RuleSection, RuleSet};
 use mindcore_spi::knowledge::{
-    Compilation, Compiler, DocumentRef, DocumentStore, MemoryDocumentStore, StageRequest,
+    AttemptCredential, BatchOutcome, ChangeEntry, Compilation, Compiler, DocumentDiff,
+    DocumentHead, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError, LineageRecord,
+    MemoryDocumentStore, StageRequest, StagedCandidate, StoreCapabilities,
 };
 use mindcore_spi::retrieval::{
     RuleHead, RuleSuppression, RuleVersionFence, Suppression, HARD_RULE_ENTRY_TYPE,
@@ -1323,4 +1328,159 @@ async fn the_reader_names_one_collection_and_reads_nothing_outside_it() {
         .all(|section| section.collection == "mind_a" && section.entry_id == "spec.a"));
     assert!(rules.facts.iter().all(|fact| fact.collection == "mind_a"));
     assert!(!rules.rules.is_empty() && !rules.facts.is_empty());
+}
+
+/// A document store whose blob read parks until the test releases it, so an acquisition made while
+/// the read is in flight measures whether the load still holds the tenant's one connection.
+struct ParkedBlob {
+    inner: MemoryDocumentStore,
+    entered: Notify,
+    release: Notify,
+}
+
+impl ParkedBlob {
+    fn new() -> Self {
+        Self {
+            inner: MemoryDocumentStore::new(),
+            entered: Notify::new(),
+            release: Notify::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl DocumentStore for ParkedBlob {
+    fn capabilities(&self) -> StoreCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
+        self.inner.begin_attempt().await
+    }
+
+    async fn head(&self, document: &DocumentRef) -> Result<Option<DocumentHead>, KnowledgeError> {
+        self.inner.head(document).await
+    }
+
+    async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.inner.blob(version).await
+    }
+
+    async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError> {
+        self.inner.stage(request).await
+    }
+
+    async fn publish(
+        &self,
+        attempt: &AttemptCredential,
+        candidate: &StagedCandidate,
+    ) -> Result<DocumentVersion, KnowledgeError> {
+        self.inner.publish(attempt, candidate).await
+    }
+
+    async fn publish_batch(
+        &self,
+        operation_id: &str,
+        attempt: &AttemptCredential,
+        candidates: &[StagedCandidate],
+        lineage: Option<&LineageRecord>,
+        require_atomic: bool,
+    ) -> Result<BatchOutcome, KnowledgeError> {
+        self.inner
+            .publish_batch(operation_id, attempt, candidates, lineage, require_atomic)
+            .await
+    }
+
+    async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+        self.inner.discard(attempt).await
+    }
+
+    async fn lineage(&self, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError> {
+        self.inner.lineage(operation_id).await
+    }
+
+    async fn write_lineage(&self, record: &LineageRecord) -> Result<(), KnowledgeError> {
+        self.inner.write_lineage(record).await
+    }
+
+    async fn changes(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+        self.inner.changes(document).await
+    }
+
+    async fn log(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+        self.inner.log(from, to).await
+    }
+
+    async fn diff(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<DocumentDiff, KnowledgeError> {
+        self.inner.diff(from, to).await
+    }
+}
+
+/// The tenant's one connection is free while a rule load waits on the document store: an
+/// independent operation acquires it and answers while the load's blob read is parked.
+#[tokio::test]
+async fn a_parked_blob_read_leaves_the_tenant_connection_free() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let connection = store.connection();
+    connection
+        .set_acquire_timeout(Duration::from_secs(2))
+        .expect("a nonzero acquisition deadline");
+    let documents = Arc::new(ParkedBlob::new());
+    let version = publish(&documents.inner, "mind_a", "spec.rules").await;
+    seed(
+        &connection,
+        &rows("mind_a", "spec.rules", version, BYTES, &compile()),
+    )
+    .await;
+    let admission = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
+
+    let loading = {
+        let documents = Arc::clone(&documents);
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            let fence = SyntheticFence::new();
+            load_hard_rules(
+                &connection,
+                documents.as_ref(),
+                "mind_a",
+                &admission,
+                &fence,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), documents.entered.notified())
+        .await
+        .expect("the load reaches the document store's blob read");
+
+    let mut lease = connection
+        .acquire()
+        .await
+        .expect("the connection is free while the blob read is parked");
+    let answer: i64 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *lease)
+        .await
+        .expect("an independent statement");
+    assert_eq!(answer, 1);
+    drop(lease);
+    documents.release.notify_one();
+
+    match loading.await.expect("the load task") {
+        SpokeResult::Ok(rules) => {
+            let section = expect_rule_section(&rules, "keep");
+            assert_eq!(section.version, version);
+        }
+        SpokeResult::Reject(reject) => panic!("the rules were refused: {reject:?}"),
+    }
 }
