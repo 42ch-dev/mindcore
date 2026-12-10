@@ -31,6 +31,7 @@ use mindcore_spi::{
     PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
 };
 use mindcore_spoke::entry::batch::{self, BatchIdentity, BatchState, DocumentItem, Family};
+use mindcore_spoke::entry::receipt::{self as receipts, Receipt};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindHistoryReads;
@@ -332,6 +333,29 @@ async fn imports_plain_text_and_metadata_free_markdown_byte_exactly_after_reopen
     assert_eq!(replay.documents, result.documents);
     assert_eq!(replay.request_id, result.request_id);
     assert_eq!(replay.request_digest, result.request_digest);
+
+    // The receipt lookup is keyed by the caller's own request id and answers the outcomes that id
+    // committed.
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
+    match ok(receipts::receipt(
+        &fixture.store.connection(),
+        &documents,
+        fixture.handle.row().knowledge.collection.as_str(),
+        OWNER,
+        &result.request_id,
+    )
+    .await)
+    {
+        Receipt::Committed(outcomes) => {
+            let published: BTreeSet<&str> = outcomes
+                .iter()
+                .filter(|outcome| outcome.published)
+                .map(|outcome| outcome.entry_id.as_str())
+                .collect();
+            assert_eq!(published, BTreeSet::from(["spec.alpha", "spec.beta"]));
+        }
+        other => panic!("the committed import answers its own receipt: {other:?}"),
+    }
 
     // A reopened handle reads the same pinned versions.
     drop(fixture.handle);
@@ -707,6 +731,237 @@ async fn a_panicking_extractor_is_the_join_failure_refusal() {
     assert_eq!(
         refused.message,
         "a role call failed to join: the role call panicked"
+    );
+}
+
+/// A gated extractor: the first call reports it entered, then blocks until the test releases it,
+/// and never longer than [`GATE_TIMEOUT`]. An expired deadline is recorded and answered as a
+/// provider error, never silently treated as a released gate.
+fn gated_extractor(
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    timed_out: Arc<AtomicBool>,
+) -> (Arc<dyn Reasoner>, Arc<AtomicUsize>) {
+    scripted(move |_: &StructuredReasonRequest<'_>| {
+        entered.notify_one();
+        let (lock, wake) = &*release;
+        let deadline = std::time::Instant::now() + GATE_TIMEOUT;
+        let mut released = lock.lock().expect("the release gate");
+        loop {
+            if *released {
+                break;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                timed_out.store(true, Ordering::SeqCst);
+                return Err(SpiError::ReasonerFailed(
+                    "the provider gate timed out".to_owned(),
+                ));
+            }
+            let (guard, expired) = wake.wait_timeout(released, left).expect("the release gate");
+            // An expired wait is a timeout whatever the release flag says: a late release must
+            // never hide the gap the test is waiting on.
+            if expired.timed_out() {
+                timed_out.store(true, Ordering::SeqCst);
+                return Err(SpiError::ReasonerFailed(
+                    "the provider gate timed out".to_owned(),
+                ));
+            }
+            released = guard;
+        }
+        Ok(json!({ "claims": [] }))
+    })
+}
+
+/// Releases a gated provider however the test ends, so a failed assertion can never leave a
+/// provider thread waiting and hang the suite.
+struct GateRelease(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl Drop for GateRelease {
+    fn drop(&mut self) {
+        release_gate(&self.0);
+    }
+}
+
+/// Every wait on a gated provider is bounded by this deadline.
+const GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn release_gate(release: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+    let (lock, wake) = release;
+    *lock.lock().expect("the release gate") = true;
+    wake.notify_all();
+}
+
+/// Q03: a second call on the same handle is refused by that handle's own in-flight run, with the
+/// exact code, message and details the process-global guard answered, and the refused call never
+/// reaches a provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_executing_on_a_handle_refuses_that_handles_second_call_exactly() {
+    use std::sync::{Condvar, Mutex as StdMutex};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let _release_guard = GateRelease(Arc::clone(&release));
+    let (extractor, calls) = gated_extractor(
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&timed_out),
+    );
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let fixture = fixture_with(bindings(
+        Arc::clone(&extractor),
+        Arc::clone(&reviewer),
+        Arc::new(AutoPolicy),
+    ))
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.shared", "shared line\n"))
+        .await);
+    let handle = Arc::new(
+        reopen_with(
+            &fixture,
+            bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+        )
+        .await,
+    );
+
+    let running = {
+        let handle = Arc::clone(&handle);
+        let request = run_request("run-shared", imported.clone(), "Record it.");
+        tokio::spawn(async move { handle.start_ingest(&request).await })
+    };
+    tokio::time::timeout(GATE_TIMEOUT, entered.notified())
+        .await
+        .expect("the first call entered the provider");
+    let refused = rejected(
+        tokio::time::timeout(
+            GATE_TIMEOUT,
+            handle.start_ingest(&run_request("run-shared", imported, "Record it.")),
+        )
+        .await
+        .expect("the second call returned instead of blocking on the executing run"),
+    );
+    assert_eq!(
+        refused,
+        SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message: "ingest run run-shared is already executing in this process".to_owned(),
+            details: json!({ "retry_class": "retryable" }).as_object().cloned(),
+        },
+        "the refusal keeps its exact code, message and details"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the refused call never reached the provider"
+    );
+
+    release_gate(&release);
+    let completed = ok(tokio::time::timeout(GATE_TIMEOUT, running)
+        .await
+        .expect("the executing call finished")
+        .expect("the executing call joined"));
+    assert!(
+        !timed_out.load(Ordering::SeqCst),
+        "the gated provider timed out instead of being released"
+    );
+    assert_eq!(completed.state, "completed", "{completed:?}");
+}
+
+/// Q03: a second, independently opened handle of the same Mind keeps its own execution state, so
+/// it runs its own provider instead of being refused by the first handle's in-flight run; closing
+/// it leaves the journal readable by the surviving handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independently_opened_minds_of_one_id_do_not_share_in_flight_runs() {
+    use std::sync::{Condvar, Mutex as StdMutex};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let _release_guard = GateRelease(Arc::clone(&release));
+    let (gated, gated_calls) = gated_extractor(
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&timed_out),
+    );
+    let (panicking, panicking_calls) =
+        scripted(|_| -> Result<Value, SpiError> { panic!("the independent extractor panicked") });
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let fixture = fixture_with(bindings(
+        Arc::clone(&gated),
+        Arc::clone(&reviewer),
+        Arc::new(AutoPolicy),
+    ))
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.isolated", "isolated line\n"))
+        .await);
+    let first = Arc::new(
+        reopen_with(
+            &fixture,
+            bindings(gated, Arc::clone(&reviewer), Arc::new(AutoPolicy)),
+        )
+        .await,
+    );
+    let second = reopen_with(
+        &fixture,
+        bindings(panicking, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+
+    let running = {
+        let first = Arc::clone(&first);
+        let request = run_request("run-isolated", imported.clone(), "Record it.");
+        tokio::spawn(async move { first.start_ingest(&request).await })
+    };
+    tokio::time::timeout(GATE_TIMEOUT, entered.notified())
+        .await
+        .expect("the first call entered the provider");
+    let refused = rejected(
+        tokio::time::timeout(
+            GATE_TIMEOUT,
+            second.start_ingest(&run_request("run-isolated", imported, "Record it.")),
+        )
+        .await
+        .expect("the independent handle returned instead of blocking on the executing run"),
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "the independent handle ran its own provider instead of refusing the first handle's run: \
+         {refused:?}"
+    );
+    assert_eq!(
+        refused.message,
+        "a role call failed to join: the role call panicked"
+    );
+    assert_eq!(
+        panicking_calls.load(Ordering::SeqCst),
+        1,
+        "the independent handle reached its own extractor"
+    );
+    drop(second);
+
+    release_gate(&release);
+    let completed = ok(tokio::time::timeout(GATE_TIMEOUT, running)
+        .await
+        .expect("the executing call finished")
+        .expect("the executing call joined"));
+    assert!(
+        !timed_out.load(Ordering::SeqCst),
+        "the gated provider timed out instead of being released"
+    );
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(gated_calls.load(Ordering::SeqCst), 1);
+
+    let surviving = reopen_with(&fixture, default_providers()).await;
+    assert_eq!(
+        ok(surviving.ingest_status("run-isolated").await),
+        completed,
+        "closing one independently opened handle leaves the run readable by another"
     );
 }
 
@@ -1192,6 +1447,20 @@ async fn start_refuses_without_a_receipt_that_names_the_committed_documents() {
         rejected(fixture.handle.start_ingest(&unknown).await).code,
         SpokeRejectCode::InvalidInput
     );
+    // The same lookup the run just made answers from the caller's request id alone.
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
+    assert_eq!(
+        ok(receipts::receipt(
+            &fixture.store.connection(),
+            &documents,
+            fixture.handle.row().knowledge.collection.as_str(),
+            OWNER,
+            "req-never-decided",
+        )
+        .await),
+        Receipt::Unknown,
+        "an id the gate never decided has no receipt"
+    );
     assert_eq!(
         rejected(fixture.handle.ingest_status("run-unknown").await).code,
         SpokeRejectCode::NotFound,
@@ -1439,6 +1708,7 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     }])
     .to_string();
     let incomplete_digest = "a".repeat(64);
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
     sqlx::query(
         "INSERT INTO write_intents (collection, principal_id, request_id, session_id, \
          request_digest, tool, compiler, targets, dependencies, state, attempt, attempt_seq, \
@@ -1458,6 +1728,23 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     .await
     .expect("a stored incomplete receipt");
 
+    // The caller's request id answers the persisted state, never the journal's own account.
+    assert!(
+        matches!(
+            ok(receipts::receipt(
+                &fixture.store.connection(),
+                &documents,
+                collection.as_str(),
+                OWNER,
+                "req-incomplete",
+            )
+            .await),
+            Receipt::Incomplete(outcomes)
+                if outcomes.len() == 1 && outcomes[0].entry_id == "spec.absent" && !outcomes[0].published
+        ),
+        "a settled receipt names an unpublished target"
+    );
+
     let mut request = run_request("run-incomplete", imported.clone(), "Never.");
     request.import.request_id = "req-incomplete".to_owned();
     request.import.request_digest = incomplete_digest;
@@ -1469,7 +1756,6 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     );
 
     // `in_flight`: a live attempt can still publish, so the gate has no terminal receipt yet.
-    let documents = ok(fixture.repos.for_tenant(TENANT).await);
     let attempt = documents.begin_attempt().await.expect("a live attempt").0;
     let in_flight_digest = "b".repeat(64);
     sqlx::query(
@@ -1490,6 +1776,23 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("a staging intent over a live attempt");
+
+    // The same request id answers the derived live state: no terminal receipt is stored, and the
+    // intent's own record is what the lookup reads.
+    assert!(
+        matches!(
+            ok(receipts::receipt(
+                &fixture.store.connection(),
+                &documents,
+                collection.as_str(),
+                OWNER,
+                "req-in-flight",
+            )
+            .await),
+            Receipt::InFlight
+        ),
+        "a live attempt is in flight, never a stored terminal state"
+    );
 
     let mut request = run_request("run-in-flight", imported, "Never.");
     request.import.request_id = "req-in-flight".to_owned();
@@ -3784,7 +4087,11 @@ async fn a_blocked_second_call_does_not_withhold_the_first_checkpoint() {
             .unwrap_or_default()
             .contains("two")
         {
+            let deadline = std::time::Instant::now() + GATE_TIMEOUT;
             while !release_in.load(Ordering::SeqCst) {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }

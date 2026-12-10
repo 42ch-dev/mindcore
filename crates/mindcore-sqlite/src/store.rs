@@ -13,7 +13,7 @@ use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection, SqliteConnection};
 
 use crate::connection::{ConnectionHandle, StoreError};
-use crate::open_lock::OpenLock;
+use crate::open_lock::{OpenLock, OwnerToken};
 use crate::schema::{classify, SchemaRefusal, SchemaRefusalKind};
 
 pub(crate) static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -534,18 +534,26 @@ impl<T, E> Drop for StartupWorker<T, E> {
 
 /// Opens the database at `path` for serving, serialized with every other cooperating opener.
 ///
-/// The store root's open lock is taken before a connection exists and held until the returned
-/// connection is delivered or closed. One read-write connection runs the whole window —
-/// classification, WAL when the file is accepted, and the migrator — so the migrator runs on the
-/// connection that classified the file. A refusal closes that connection with no-checkpoint-on-close
-/// still enabled and releases the lock only afterwards: committed frames pending in a `-wal` stay
-/// there, and the main database is not rewritten.
+/// The process-local claim on `path` is taken first: while any other MindStore in this process
+/// serves the same canonical file, this open answers [`StoreError::AlreadyOpen`] and touches
+/// neither the owner nor the file. Otherwise the store root's open lock is taken before a
+/// connection exists and held until the returned connection is delivered or closed. One read-write
+/// connection runs the whole window — classification, WAL when the file is accepted, and the
+/// migrator — so the migrator runs on the connection that classified the file. A refusal closes
+/// that connection with no-checkpoint-on-close still enabled and releases the lock only afterwards:
+/// committed frames pending in a `-wal` stay there, and the main database is not rewritten.
 ///
-/// The answer carries the still-held lock, so the caller's worker releases it only after the
-/// connection it established is delivered or closed and torn down.
-pub(crate) async fn initialize(path: &Path) -> Result<(SqliteConnection, OpenLock), StoreError> {
+/// The answer carries the still-held lock and the claim, so the caller's worker releases both only
+/// after the connection it established is delivered or closed and torn down.
+pub(crate) async fn initialize(
+    path: &Path,
+) -> Result<(SqliteConnection, OpenLock, OwnerToken), StoreError> {
+    let owner = OwnerToken::claim(path)?;
     let lock = OpenLock::acquire(path).map_err(|error| StoreError::Sqlx(sqlx::Error::Io(error)))?;
-    initialize_locked(path, lock).await
+    let (connection, lock) = initialize_locked(path, lock).await?;
+    // The file exists now, so the claim also holds its physical identity: a hard link or a case
+    // variant of it meets the same owner.
+    Ok((connection, lock, owner.with_identity(path)))
 }
 
 /// [`initialize`] for a caller that already holds the root's lock, so it can serialize the steps
@@ -724,9 +732,9 @@ impl MindStore {
         let owned = path.to_path_buf();
         let served = startup_worker(
             move |answer| {
-                let (connection, lock) = futures_executor::block_on(initialize(&owned))?;
+                let (connection, lock, owner) = futures_executor::block_on(initialize(&owned))?;
                 // The same initialized connection serves the store; there is no second one.
-                let handle = ConnectionHandle::adopt(connection, acquire_timeout)?;
+                let handle = ConnectionHandle::adopt_owned(connection, acquire_timeout, owner)?;
                 let handover = answer.handover(handle.clone());
                 if !(handover.queued() && handover.wait()) {
                     // The caller took nothing: close the connection it will never own and only

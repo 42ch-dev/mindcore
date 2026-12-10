@@ -4,9 +4,9 @@
 //! shared route: revision replay, the adoption anchor and its retirement chain, holder disclosure
 //! before and after retirement, a personal write that leaves the shared row alone, the carrier
 //! head settling with its entry inside one `BEGIN IMMEDIATE`, a closed store copied as a file and
-//! reopened with every earlier fact intact, and two stores on that file with one write reservation
-//! between them. Nothing here changes product code; the rehearsal is the deliverable. Each block
-//! names the item it covers, so a failure maps to an acceptance line.
+//! reopened with every earlier fact intact, and a second store on that file refused while the first
+//! serves it and served once it closes. Nothing here changes product code; the rehearsal is the
+//! deliverable. Each block names the item it covers, so a failure maps to an acceptance line.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use mindcore_spi::{adopt_knowledge_entry, AdoptionOutcome};
 use mindcore_sqlite::cognition::read_records;
 use mindcore_sqlite::{
     bind_caller, read_carrier_header, read_entry, write_entry, ConnectionHandle, ConnectionLease,
-    MindStore, RoutedKnowledgeStore, TenantAuthorities,
+    MindStore, RoutedKnowledgeStore, StoreError, TenantAuthorities,
 };
 use serde_json::{json, Value};
 use spoke_operations::{KnowledgeEntryPort, ScopedKnowledgePort, SpokeRejectCode, SpokeResult};
@@ -976,69 +976,40 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "I-000009 item 6 (backup/restore): the rolled-back rewrite left no checkpoint on the copy"
     );
 
+    // I-000009 item 7 (single-writer switch): the process serves this file once, so a second
+    // independent store is refused before it can hold a connection — a stronger switch than
+    // SQLite's own write reservation — while the first store keeps serving.
+    let error = match MindStore::open(&restored_path).await {
+        Ok(second) => {
+            second.close().await;
+            panic!(
+                "I-000009 item 7 (single-writer switch): a second store opened the file the first \
+                 one serves"
+            );
+        }
+        Err(error) => error,
+    };
+    match error {
+        StoreError::AlreadyOpen(claimed) => assert_eq!(
+            claimed,
+            std::fs::canonicalize(&restored_path).expect("the restored file's canonical path"),
+            "I-000009 item 7 (single-writer switch): the refusal names the file the first store \
+             serves"
+        ),
+        other => panic!(
+            "I-000009 item 7 (single-writer switch): expected the ownership refusal, got {other:?}"
+        ),
+    }
+    expect_ok(
+        shared.get_knowledge_entry("ke_keeper_log_copy").await,
+        "item 7: the serving store still reads after the refused second open",
+    );
+
+    restored.close().await;
     let second = MindStore::open(&restored_path)
         .await
-        .expect("open a second store on the restored file");
-    let mut second_lease = second
-        .connection()
-        .acquire()
-        .await
-        .expect("acquire the second store's single connection");
-    sqlx::query("PRAGMA busy_timeout = 0")
-        .execute(&mut *second_lease)
-        .await
-        .expect("shorten the second store's busy timeout");
-    drop(second_lease);
+        .expect("item 7: the closed store's file is free again");
     let second_shared = second.knowledge(KnowledgeScope::new(SHARED));
-
-    let mut reservation_lease = hold(&connection).await;
-    let reservation = reservation_lease
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("item 7: hold the write reservation on the first store");
-    let refusal = match second_shared
-        .put_knowledge_entry(entry("ke_switch_probe", "note", SWITCH_PROBE), None)
-        .await
-    {
-        SpokeResult::Ok(written) => panic!(
-            "I-000009 item 7 (single-writer switch): the second store wrote while the first held \
-             the write reservation: {written:?}"
-        ),
-        SpokeResult::Reject(reject) => reject,
-    };
-    assert_eq!(
-        refusal.code,
-        SpokeRejectCode::InternalError,
-        "I-000009 item 7 (single-writer switch): the refusal is a storage failure, not a \
-         validation answer"
-    );
-    assert!(
-        refusal.message.contains("knowledge write could not begin"),
-        "I-000009 item 7 (single-writer switch): the write must be refused at the reservation, \
-         got: {}",
-        refusal.message
-    );
-    assert!(
-        refusal.message.contains("locked"),
-        "I-000009 item 7 (single-writer switch): the refusal must carry SQLite's lock condition, \
-         got: {}",
-        refusal.message
-    );
-    assert_eq!(
-        expect_reject(
-            second_shared.get_knowledge_entry("ke_switch_probe").await,
-            "item 7: read the refused entry",
-        ),
-        SpokeRejectCode::KnowledgeEntryNotFound,
-        "I-000009 item 7 (single-writer switch): the refused write left no partial row"
-    );
-
-    reservation
-        .rollback()
-        .await
-        .expect("item 7: release the write reservation");
-    drop(reservation_lease);
-    restored.close().await;
     expect_ok(
         second_shared
             .put_knowledge_entry(entry("ke_switch_probe", "note", SWITCH_PROBE), None)

@@ -1058,10 +1058,11 @@ async fn entries_survive_reopen() {
 #[tokio::test]
 async fn cross_handle_cas_lets_exactly_one_writer_win() {
     let path = database_path("cross-handle");
-    let left_store = MindStore::open(&path).await.expect("open left store");
-    let right_store = MindStore::open(&path).await.expect("open right store");
-    let left = left_store.knowledge(KnowledgeScope::new("wren"));
-    let right = right_store.knowledge(KnowledgeScope::new("wren"));
+    // One process owns this file once, so the competing writers are two ports over the owner's
+    // single connection: the guarded write still lets exactly one of them land.
+    let store = MindStore::open(&path).await.expect("open store");
+    let left = store.knowledge(KnowledgeScope::new("wren"));
+    let right = store.knowledge(KnowledgeScope::new("wren"));
 
     expect_ok(
         left.put_knowledge_entry(entry_with("ke_gate", "closed after dusk"), None)
@@ -1088,8 +1089,7 @@ async fn cross_handle_cas_lets_exactly_one_writer_win() {
         assert_eq!(as_json(&fetched), as_json(&winner));
     }
 
-    left_store.close().await;
-    right_store.close().await;
+    store.close().await;
     remove_database(&path);
 }
 
@@ -3895,22 +3895,23 @@ impl AdoptionWritePort for GatedDestination {
 #[tokio::test]
 async fn two_handles_adopt_one_copy_and_agree_on_it() {
     let path = database_path("adopt-cross-handle");
-    let left_store = MindStore::open(&path).await.expect("open left store");
-    let right_store = MindStore::open(&path).await.expect("open right store");
-    let left_src = left_store.knowledge(KnowledgeScope::new("shared"));
-    let right_src = right_store.knowledge(KnowledgeScope::new("shared"));
-    let left_dst = left_store.knowledge(KnowledgeScope::new("wren"));
-    let right_dst = right_store.knowledge(KnowledgeScope::new("wren"));
+    // One process owns this file once: the two handles are ports and connection clones over that
+    // one owner, and the test connection beside them is raw SQLx, outside cooperative ownership.
+    let store = MindStore::open(&path).await.expect("open store");
+    let left_src = store.knowledge(KnowledgeScope::new("shared"));
+    let right_src = store.knowledge(KnowledgeScope::new("shared"));
+    let left_dst = store.knowledge(KnowledgeScope::new("wren"));
+    let right_dst = store.knowledge(KnowledgeScope::new("wren"));
     let first_absent = Arc::new(Barrier::new(2));
     let left_gated = GatedDestination::new(
-        left_store.knowledge(KnowledgeScope::new("wren")),
-        left_store.connection(),
+        store.knowledge(KnowledgeScope::new("wren")),
+        store.connection(),
         "wren",
         Arc::clone(&first_absent),
     );
     let right_gated = GatedDestination::new(
-        right_store.knowledge(KnowledgeScope::new("wren")),
-        right_store.connection(),
+        store.knowledge(KnowledgeScope::new("wren")),
+        store.connection(),
         "wren",
         first_absent,
     );
@@ -3973,8 +3974,7 @@ async fn two_handles_adopt_one_copy_and_agree_on_it() {
     assert_eq!(rows, 1);
 
     reader.close().await.expect("close the test connection");
-    left_store.close().await;
-    right_store.close().await;
+    store.close().await;
     remove_database(&path);
 }
 
