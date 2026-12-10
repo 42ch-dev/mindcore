@@ -8,7 +8,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SUPERVISOR=$HERE/test-supervisor.sh
 BASH_BIN=$(command -v bash)
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/test-supervisor.XXXXXX")
+TMP=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/test-supervisor.XXXXXX")
 FAILED=0
 SENTINEL=''
 PLATFORM=$(uname -s)
