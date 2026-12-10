@@ -138,7 +138,7 @@ where
             // before the unwind leaves this worker.
             let mut answered: Option<Result<T, E>> = None;
             let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lease.fenced_until(
+                lease.fenced_until_observed(
                     deadline,
                     |_fence| {
                         let answer = job();
@@ -150,11 +150,14 @@ where
                 )
             }));
             match fenced {
-                Ok(Ok(committed)) => {
-                    // A post-commit step runs in this same worker, after the fence committed and
+                Ok(Ok((_, terminal))) => {
+                    // A post-commit step runs in this same worker, after the fence *committed* and
                     // before the ownership is released: a decided batch's I2 is submitted here, so
-                    // a caller that disappears cannot leave the settlement without its receipt.
-                    if committed {
+                    // a caller that disappears cannot leave the settlement without its receipt. A
+                    // rollback — decided, or forced by a cancelled caller — runs none of it.
+                    let stands = terminal == mindcore_sqlite::FenceTerminal::Committed
+                        && !cancelled.is_cancelled();
+                    if stands {
                         if let Some(after_commit) = after_commit {
                             after_commit(&mut lease);
                         }

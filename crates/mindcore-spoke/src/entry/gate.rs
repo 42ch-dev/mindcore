@@ -381,7 +381,7 @@ async fn publish_guarded<T: Send + 'static>(
             let deadline = std::time::Instant::now() + fence_window;
             let mut answered: Option<Result<T, KnowledgeError>> = None;
             let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lease.fenced_until(
+                lease.fenced_until_observed(
                     deadline,
                     |_fence| {
                         #[cfg(test)]
@@ -419,10 +419,16 @@ async fn publish_guarded<T: Send + 'static>(
                 )
             }));
             match fenced {
-                Ok(Ok(committed)) => {
+                Ok(Ok((_, terminal))) => {
                     let answer = answered
                         .take()
                         .expect("a completed fence carries its job's answer");
+                    // Q01: post-commit work belongs to the worker only when the database proved a
+                    // commit *and* the caller it works for is still there. A fence that rolled back,
+                    // or one that committed after the caller was cancelled, is the worker's release
+                    // — never a receipt the caller could not read.
+                    let committed = terminal == mindcore_sqlite::FenceTerminal::Committed
+                        && !cancelled.is_cancelled();
                     // The receipt phase's own entry: the fence stands and the worker's I2 has not
                     // run yet, so a test parked here has observed both.
                     #[cfg(test)]
@@ -445,19 +451,22 @@ async fn publish_guarded<T: Send + 'static>(
                         _ => None,
                     };
                     // A replay's `AlreadyExists` is settled by the caller, never unwound. Every
-                    // other refusal or cancellation releases the intent after the rollback.
-                    let release =
-                        if !committed && !matches!(answer, Err(KnowledgeError::AlreadyExists(_))) {
-                            Some(sweep::release_owned(
-                                &mut lease,
-                                &store,
-                                &observed,
-                                ownership,
-                                sweep::FenceWait::Wait,
-                            ))
-                        } else {
-                            None
-                        };
+                    // other refusal or cancellation releases the intent: after a rollback, and also
+                    // when a caller that went away left a batch with no one to write its receipt.
+                    let abandoned_batch = i2.is_none() && cancelled.is_cancelled();
+                    let release = if (!committed || abandoned_batch)
+                        && !matches!(answer, Err(KnowledgeError::AlreadyExists(_)))
+                    {
+                        Some(sweep::release_owned(
+                            &mut lease,
+                            &store,
+                            &observed,
+                            ownership,
+                            sweep::FenceWait::Wait,
+                        ))
+                    } else {
+                        None
+                    };
                     #[cfg(test)]
                     publication_trace::record(
                         &observed.request_id,
@@ -2509,6 +2518,63 @@ mod tests {
             "the fence after the job",
         );
         drop(fence);
+    }
+
+    /// QC2/Q01: a settlement worker whose caller vanished before its job ran rolls the fence back
+    /// and must not run its post-commit step — there is no commit for that receipt to describe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_settlement_worker_skips_its_after_commit_step() {
+        let fixture = fixture().await;
+        let connection = fixture.db.connection.clone();
+        let (services, gate) = crate::entry::host_fixture::gated();
+        let fence = expect_ok(
+            crate::entry::acquire(&connection).await,
+            "the settlement fence",
+        );
+        let guard = crate::entry::SettlementGuard {
+            lease: fence,
+            ownership: mindcore_knowledge::store::StoreOwnership {
+                registration: None,
+                exclusion: fixture.store.acquire_writer_exclusion().await,
+            },
+        };
+        let after_commit_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&after_commit_ran);
+        let awaiting = tokio::spawn(async move {
+            crate::entry::fenced_job(
+                &services,
+                guard,
+                || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
+                Some(Box::new(
+                    move |_lease: &mut mindcore_sqlite::ConnectionLease| {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    },
+                )),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+        assert!(
+            gate.wait_started(std::time::Duration::from_secs(5)),
+            "the settlement job was submitted"
+        );
+        awaiting.abort();
+        let _ = awaiting.await;
+        gate.release();
+        let fence = expect_ok(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::entry::acquire(&connection),
+            )
+            .await
+            .expect("the worker ended and released the connection"),
+            "the fence after the cancelled settlement",
+        );
+        drop(fence);
+        assert!(
+            !after_commit_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "a cancelled settlement worker ran its post-commit step"
+        );
     }
 
     /// Q01-AC28/AC33/AC31: a real single/batch write cancelled inside its publication worker must
@@ -7585,6 +7651,96 @@ mod tests {
             head(&fixture, "spec.a").await.is_some(),
             "the Git half the receipt records does not stand"
         );
+    }
+
+    /// Q02 `I-000372`/QC2: a multi-target batch cancelled at its terminal decision still gets the
+    /// worker's own cleanup — no receipt the absent caller cannot read, and no reservation left on
+    /// either target.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancelled_batch_still_gets_the_workers_cleanup() {
+        let (services, _ran_on) = crate::entry::host_fixture::threaded();
+        let fixture = fixture_with_services(services.clone()).await;
+        let request_id = "req-cancel-batch-terminal";
+        let park = format!("publication-i2:{PRINCIPAL}/{request_id}");
+        let root = fixture.store.repository_path().to_path_buf();
+        let root_gate = receipt::gate::RootGuard::new(&root);
+        root_gate.arm(&park);
+
+        let connection = fixture.db.connection.clone();
+        let write_store = fixture.store.clone();
+        let write_services = services.clone();
+        let mut writing = tokio::spawn(async move {
+            let bytes: Vec<Vec<u8>> = (0..2)
+                .map(|index| document(&format!("spec.{index}"), "first", "cancelled batch"))
+                .collect();
+            let targets: Vec<Target> = bytes
+                .iter()
+                .enumerate()
+                .map(|(index, bytes)| target(&format!("spec.{index}"), None, bytes))
+                .collect();
+            super::write(
+                &connection,
+                &write_store,
+                &GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id,
+                    request_digest: &digest(50),
+                    tool: "knowledge-port",
+                    targets,
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                },
+                &write_services,
+            )
+            .await
+        });
+
+        wait_parked(root, park.clone()).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut writing)
+                .await
+                .is_err(),
+            "the batch returned before the caller was cancelled"
+        );
+        writing.abort();
+        let _ = writing.await;
+        root_gate.release(&park);
+
+        let trace = trace_of(request_id).await;
+        assert!(
+            trace.cancelled && trace.completion_ok && trace.answer_ok,
+            "the worker did not take the cancelled batch over: {trace:?}"
+        );
+        // Q01: the worker's own release settled the batch the Git half proved — the caller's absence
+        // left neither target reserved and no receipt pending.
+        let writer = Independent::new(&fixture);
+        assert_eq!(
+            trace.release,
+            Some(sweep::Release::Settled),
+            "the cancelled batch was not settled by the worker: {trace:?}"
+        );
+        assert_eq!(
+            writer.intent(request_id),
+            Some(("settled".to_owned(), "committed".to_owned())),
+            "the cancelled batch carries its worker-written receipt"
+        );
+        for entry in ["spec.0", "spec.1"] {
+            assert_eq!(
+                writer.claims(entry, "published"),
+                1,
+                "{entry} did not settle with the batch receipt"
+            );
+            assert_eq!(
+                writer.claims(entry, "reserved"),
+                0,
+                "{entry} kept a reservation the cancelled caller left"
+            );
+            assert!(
+                head(&fixture, entry).await.is_some(),
+                "{entry} did not publish"
+            );
+        }
     }
 
     /// Q02 `I-000371`/`I-000379`: a fence the deadline stops under an independent writer answers a
