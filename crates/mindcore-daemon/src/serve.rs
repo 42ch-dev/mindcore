@@ -1837,8 +1837,8 @@ mod tests {
     async fn quarantined_abandonment_and_observed_rollback_reuse_the_connection() {
         use std::time::Duration;
 
-        // A submission the host never accepted: its guard is dropped without a terminal, so the
-        // lease's return closes the connection rather than parking a state nothing proved.
+        // A guard dropped without a terminal: the lease's return closes the connection rather than
+        // parking a state nothing proved.
         let abandoned = Fixture::open().await;
         let authority = match abandoned.tenants().for_tenant("acme").await {
             SpokeResult::Ok(authority) => authority,
@@ -1861,8 +1861,7 @@ mod tests {
             "no later caller is served inside the abandoned transaction"
         );
 
-        // An accepted publication that is refused completes its own rollback, and the observed
-        // terminal leaves the connection reusable instead of quarantined.
+        // An observed rollback: its terminal leaves the connection reusable instead of quarantined.
         let refused = Fixture::open().await;
         let authority = match refused.tenants().for_tenant("acme").await {
             SpokeResult::Ok(authority) => authority,
