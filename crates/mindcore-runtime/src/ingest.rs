@@ -4505,9 +4505,17 @@ mod role_call_tests {
             })
         };
         // Bounded wait on the mark itself: the cancellation has started, its flag is raised, and
-        // it is waiting for the paused admitted poll.
+        // it is waiting for the paused admitted poll. `try_lock` keeps the outer deadline in
+        // charge: a blocked lock would let the cancellation hold this check indefinitely.
+        let cancelled = |cancellation: &RoleCancellation| -> bool {
+            cancellation
+                .state
+                .try_lock()
+                .map(|state| state.cancelled)
+                .unwrap_or(false)
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !cancellation.cancelled() {
+        while !cancelled(&cancellation) {
             assert!(
                 Instant::now() < deadline,
                 "the cancellation mark was never raised"
