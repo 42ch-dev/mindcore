@@ -2,10 +2,10 @@ name: CI
 
 on:
   # Every pull request head, every merge-queue entry and every push to main is
-  # covered exactly once. A pull request runs against the synthetic merge of its
-  # head into its base, not the pushed head commit, and a feature-branch push
-  # produces no run here: its pull request already ran the same jobs on that
-  # merge.
+  # covered exactly once. The docs-only detector classifies the pushed head
+  # against its base; the code-checking lanes use GitHub's synthetic PR merge.
+  # A feature-branch push produces no run here: its pull request runs the same
+  # jobs on that merge.
   push:
     branches: [main]
   pull_request:
@@ -132,9 +132,10 @@ jobs:
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Must equal `tests`: rust-cache hashes RUSTFLAGS into the key, so only
-    # identical values keep both lanes on one cache entry. Build scripts link even
-    # under check/clippy, so every lane that sets this installs mold.
+    # Must equal `tests`: identical RUSTFLAGS keep both lanes on one Cargo
+    # fingerprint and rust-cache entry. Job-level RUSTFLAGS currently replaces
+    # any future config-file rustflags, so such flags must be added here too.
+    # Build scripts link even under check/clippy, so both lanes install mold.
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:

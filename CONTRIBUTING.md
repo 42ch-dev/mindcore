@@ -39,10 +39,11 @@ its head is one of:
 `.github/**`, other root files — is source or test input, and so is any executable, workflow,
 script or config file below the documentation trees.
 `tooling/ci/docs-only-gate.sh` makes that call with the classifier the *base* commit carries, never
-the head's own copy, and `node --test tooling/ci/docs-only.test.mjs` tests both. Both workflows check
+the head's own copy, and `node --test tooling/ci/docs-only.test.mjs` tests both. `ci.yml` checks
 out the base with full history — `github.event.pull_request.base.sha` on a pull request,
 `github.event.merge_group.base_sha` on a merge-queue entry — and that classifier then computes the
-merge base against the head. A base commit older than this gate has no gate to run, so the workflow
+merge base against the head. `codeql.yml` has no pull-request trigger; its merge-queue analysis uses
+`github.event.merge_group.base_sha`. A base commit older than this gate has no gate to run, so the workflow
 definition applies the same allowlist itself; no file from the head's tree is ever executed. The gate
 fails closed — an empty change, an unreadable base, an unobtainable head commit, a missing or invalid
 SHA, or a detector failure runs every job. Only a documentation-only pull request or merge-queue
