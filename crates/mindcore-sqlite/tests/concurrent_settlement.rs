@@ -1,10 +1,10 @@
-//! Competing handles on one database: the retain and settlement paths are exercised by two
-//! independent stores, so a double apply or a torn journal/receipt pair fails here instead of
-//! passing on a sequential simulation.
+//! Competing callers on one database: the retain and settlement paths are exercised over two
+//! connections, so a double apply or a torn journal/receipt pair fails here instead of passing on
+//! a sequential simulation.
 //!
-//! One store's pool holds a single connection (`MindStore::open`), so genuine competition needs
-//! two handles over the same file; `cross_handle_cas_lets_exactly_one_writer_win` in
-//! `tests/knowledge.rs` establishes the same shape for knowledge writes. Settlement contention is
+//! One process serves a database file through at most one store (`MindStore::open` refuses a
+//! second independent open), so the store owns this file and the competing caller is a test-owned
+//! raw connection opened on the same file with the store's options. Settlement contention is
 //! constructed rather than scheduled: both caller transactions read the pending pair before
 //! either settles, so the loser cannot be a replay of the winner's commit.
 //!
@@ -27,12 +27,18 @@ const REFUSED_BEFORE_COMMIT: &str = "a concurrent writer refused this transactio
 #[path = "support/embedded_story.rs"]
 mod embedded_story;
 
+use std::path::Path;
+use std::time::Duration;
+
 use mindcore_base::ids::SpaceId;
-use mindcore_spoke::MemoryAdapter;
-use mindcore_sqlite::MindStore;
+use mindcore_base::ir::MemoryRepository;
+use mindcore_spoke::{MemoryAdapter, MemoryStage};
+use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
 use serde_json::{json, Value};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::{Connection as _, Sqlite, Transaction};
+use spoke_schemas::Principal;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _, Sqlite, SqliteConnection, Transaction};
 
 use embedded_story::{
     attempt_retain, capture, create, ensure_subject, expect_ok, principal, recalled, record_ids,
@@ -86,15 +92,168 @@ async fn assert_pending_pair(tx: &mut Transaction<'_, Sqlite>, receipt_id: &str)
     assert_eq!(state, "pending", "intent pending before either settlement");
 }
 
+/// A test-owned connection on the store's file: one process serves the database through one
+/// store, so the competing caller is this raw participant, not a second store.
+async fn second_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5))
+        .connect()
+        .await
+        .expect("open the competing connection")
+}
+
+fn review_request(candidate_id: &str, key: &str) -> Value {
+    json!({
+        "space_id": "wren",
+        "candidate_id": candidate_id,
+        "decision": { "action": "promote" },
+        "expected_revision": 1,
+        "idempotency_key": key,
+    })
+}
+
+/// `stage_review` over the competing connection: the same review, target publication and pending
+/// receipt, driven by a transaction this connection owns.
+async fn stage_review_raw(
+    connection: &mut SqliteConnection,
+    adapter: &MemoryAdapter,
+    caller: &Principal,
+    root: &Path,
+    candidate_id: &str,
+    key: &str,
+) -> SpokeResult<String> {
+    let mut tx = connection.begin().await.expect("begin the review");
+    let stage = adapter
+        .review_candidate(&mut tx, caller, review_request(candidate_id, key))
+        .await;
+    let receipt_id = match stage {
+        SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => receipt_id,
+        SpokeResult::Ok(other) => panic!("review must stage a journal intent, got {other:?}"),
+        SpokeResult::Reject(reject) => {
+            tx.rollback().await.expect("rollback the refused review");
+            return SpokeResult::Reject(reject);
+        }
+    };
+    tx.commit().await.expect("commit the review");
+
+    let mut tx = connection.begin().await.expect("begin the journal read");
+    let intent = SqliteMemoryRepository
+        .journal_intent(&mut tx, &SpaceId::new("wren"), &receipt_id)
+        .await
+        .expect("journal intent")
+        .expect("the staged receipt holds a journal intent");
+    tx.rollback().await.expect("rollback the journal read");
+    let owed = intent.targets;
+    assert!(!owed.is_empty(), "the staged intent owes file targets");
+    for target in &owed {
+        let path = root.join(target["path"].as_str().expect("target path"));
+        std::fs::create_dir_all(path.parent().expect("target directory"))
+            .expect("create the target directory");
+        std::fs::write(&path, target["content"].as_str().expect("target content"))
+            .expect("publish the target");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read the published target"),
+            target["content"].as_str().expect("target content"),
+            "the published bytes are the intent's"
+        );
+    }
+    SpokeResult::Ok(receipt_id)
+}
+
+/// `settle_receipt` over the competing connection: one caller transaction this connection owns.
+async fn settle_receipt_raw(
+    connection: &mut SqliteConnection,
+    adapter: &MemoryAdapter,
+    space: &str,
+    receipt_id: &str,
+) -> SpokeResult<Value> {
+    let mut tx = connection.begin().await.expect("begin the settlement");
+    let settled = adapter
+        .settle_journal(&mut tx, &SpaceId::new(space), receipt_id)
+        .await;
+    match settled {
+        SpokeResult::Ok(receipt) => {
+            tx.commit().await.expect("commit the settlement");
+            SpokeResult::Ok(receipt)
+        }
+        SpokeResult::Reject(reject) => {
+            tx.rollback()
+                .await
+                .expect("rollback the refused settlement");
+            SpokeResult::Reject(reject)
+        }
+    }
+}
+
+/// One full retain attempt over the competing connection: stage, publish, settle.
+async fn attempt_retain_raw(
+    connection: &mut SqliteConnection,
+    adapter: &MemoryAdapter,
+    caller: &Principal,
+    root: &Path,
+    candidate_id: &str,
+    key: &str,
+) -> SpokeResult<(String, String)> {
+    let receipt_id =
+        match stage_review_raw(connection, adapter, caller, root, candidate_id, key).await {
+            SpokeResult::Ok(receipt_id) => receipt_id,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+    let receipt = match settle_receipt_raw(connection, adapter, "wren", &receipt_id).await {
+        SpokeResult::Ok(receipt) => receipt,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    assert_eq!(receipt["status"], json!("committed"));
+    let record_id = receipt["result"]["record_ids"][0]
+        .as_str()
+        .expect("retained record id")
+        .to_string();
+    SpokeResult::Ok((receipt_id, record_id))
+}
+
+/// `recalled` over the competing connection: the same projection, read in a transaction this
+/// connection owns.
+async fn recalled_raw(
+    connection: &mut SqliteConnection,
+    adapter: &MemoryAdapter,
+    caller: &Principal,
+    space: &str,
+    selection: Value,
+) -> Vec<Value> {
+    let mut tx = connection.begin().await.expect("begin the recall");
+    let body = match expect_ok(
+        adapter
+            .recall(
+                &mut tx,
+                caller,
+                json!({
+                    "space_id": space,
+                    "subject_id": "wren",
+                    "selection": selection,
+                    "budget": { "max_items": 10 },
+                }),
+            )
+            .await,
+        "recall",
+    ) {
+        MemoryStage::Ready(body) => body,
+        other => panic!("recall: expected a ready recall, got {other:?}"),
+    };
+    tx.rollback().await.expect("rollback the recall");
+    body["records"].as_array().expect("records array").clone()
+}
+
 #[tokio::test]
 async fn competing_handles_retain_one_candidate() {
     let temp = TempDb::new("retain-race");
     let path = temp.database_path();
-    let left = MindStore::open(&path).await.expect("open the left handle");
+    let left = MindStore::open(&path).await.expect("open the store");
     let left_connection = left.connection();
     create(&left, "wren", "caller_wren").await;
-    let right = MindStore::open(&path).await.expect("open the right handle");
-    let right_connection = right.connection();
+    let mut right = second_connection(&path).await;
     let caller = principal("caller_wren");
     let adapter = MemoryAdapter::new(false);
     ensure_subject(&left_connection, &adapter, &caller).await;
@@ -109,8 +268,8 @@ async fn competing_handles_retain_one_candidate() {
             &candidate,
             "race-left"
         ),
-        attempt_retain(
-            &right_connection,
+        attempt_retain_raw(
+            &mut right,
             &adapter,
             &caller,
             temp.root(),
@@ -136,9 +295,13 @@ async fn competing_handles_retain_one_candidate() {
         _ => panic!("exactly one concurrent retention must win"),
     };
 
-    for connection in [left_connection.clone(), right_connection.clone()] {
-        let records = recalled(
-            &connection,
+    let mut left_lease = left_connection
+        .acquire()
+        .await
+        .expect("the store's connection");
+    for connection in [&mut *left_lease, &mut right] {
+        let records = recalled_raw(
+            connection,
             &adapter,
             &caller,
             "wren",
@@ -150,34 +313,33 @@ async fn competing_handles_retain_one_candidate() {
             vec![winner.as_str()],
             "the race must leave exactly the winner's record"
         );
-        let mut lease = connection.acquire().await.expect("the handle's connection");
         let applied: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM memory_journal WHERE state = 'applied'")
-                .fetch_one(&mut *lease)
+                .fetch_one(&mut *connection)
                 .await
                 .expect("count applied intents");
         assert_eq!(applied, 1, "exactly one journal intent is applied");
         let pending: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM memory_receipts WHERE status = 'pending'")
-                .fetch_one(&mut *lease)
+                .fetch_one(&mut *connection)
                 .await
                 .expect("count pending receipts");
         assert_eq!(pending, 0, "no receipt is left pending");
     }
+    drop(left_lease);
 
     left.close().await;
-    right.close().await;
+    right.close().await.expect("close the competing connection");
 }
 
 #[tokio::test]
 async fn competing_settlements_keep_the_pending_pair_atomic() {
     let temp = TempDb::new("settle-race");
     let path = temp.database_path();
-    let left = MindStore::open(&path).await.expect("open the left handle");
+    let left = MindStore::open(&path).await.expect("open the store");
     let left_connection = left.connection();
     create(&left, "wren", "caller_wren").await;
-    let right = MindStore::open(&path).await.expect("open the right handle");
-    let right_connection = right.connection();
+    let mut right = second_connection(&path).await;
     let caller = principal("caller_wren");
     let adapter = MemoryAdapter::new(false);
     ensure_subject(&left_connection, &adapter, &caller).await;
@@ -199,19 +361,12 @@ async fn competing_settlements_keep_the_pending_pair_atomic() {
         let mut winner_lease = left_connection
             .acquire()
             .await
-            .expect("the left handle's connection");
-        let mut loser_lease = right_connection
-            .acquire()
-            .await
-            .expect("the right handle's connection");
+            .expect("the store's connection");
         let mut winner_tx = winner_lease
             .begin()
             .await
             .expect("begin the left settlement");
-        let mut loser_tx = loser_lease
-            .begin()
-            .await
-            .expect("begin the right settlement");
+        let mut loser_tx = right.begin().await.expect("begin the competing settlement");
         for tx in [&mut winner_tx, &mut loser_tx] {
             assert_pending_pair(tx, &receipt).await;
         }
@@ -296,5 +451,5 @@ async fn competing_settlements_keep_the_pending_pair_atomic() {
     assert_eq!(records.len(), 1, "settlement applies the retention once");
 
     left.close().await;
-    right.close().await;
+    right.close().await.expect("close the competing connection");
 }
