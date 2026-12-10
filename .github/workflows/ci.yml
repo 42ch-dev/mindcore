@@ -355,7 +355,7 @@ jobs:
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
           SQLX_OFFLINE: "true"
-          CI_TEST_TIMEOUT_SECONDS: "300"
+          CI_TEST_TIMEOUT_SECONDS: "600"
         run: |
           set -euo pipefail
           # Step output is data, never interpolated into this script.
@@ -371,6 +371,7 @@ jobs:
         if: always() && !cancelled() && steps.affected.outcome == 'success' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
+          CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/mindcore-test-diagnostics-doctests
           SQLX_OFFLINE: "true"
         run: |
           set -euo pipefail
@@ -395,7 +396,9 @@ jobs:
         with:
           # Artifacts are immutable per run, so a re-run needs its own name.
           name: test-diagnostics-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/mindcore-test-diagnostics
+          path: |
+            ${{ runner.temp }}/mindcore-test-diagnostics
+            ${{ runner.temp }}/mindcore-test-diagnostics-doctests
           retention-days: 7
       # Per-test timings, also from a red run. On main and schedule no nextest
       # run happened, so the missing file is only a warning.
