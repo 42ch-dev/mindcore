@@ -1160,6 +1160,17 @@ mod tests {
             .connection()
     }
 
+    /// A second physical connection on the fixture file, outside the process ownership claim: the
+    /// shape a second process's writer has beside this store's owner.
+    async fn unowned_connection_on(path: &Path) -> ConnectionHandle {
+        let connection =
+            <SqliteConnection as sqlx::Connection>::connect_with(&crate::store::base_options(path))
+                .await
+                .expect("a second physical connection");
+        ConnectionHandle::adopt(connection, ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT)
+            .expect("adopt the second connection")
+    }
+
     /// Runs one fixture statement on the fixture's own connection.
     async fn execute(connection: &ConnectionHandle, sql: &str) {
         let mut lease = connection.acquire().await.expect("a lease");
@@ -1342,10 +1353,10 @@ mod tests {
     {
         let temp = tempfile::TempDir::with_prefix("projection-snapshot").expect("a temporary root");
         let path = temp.path().join("authority.sqlite3");
-        // Two stores on one file are two owned connections: the writer's commit is a second
-        // connection's commit, the shape a single tenant database admits only from a second process.
+        // Two physical connections on one file: the store's owned reader and a writer outside the
+        // process claim, the shape a second process's commit has.
         let reader = connection_on(&path).await;
-        let writer = connection_on(&path).await;
+        let writer = unowned_connection_on(&path).await;
 
         expect_ok(
             replace_document(&writer, None, &rows(1, COMMIT_1)).await,
