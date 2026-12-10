@@ -315,20 +315,20 @@ test('a feature activated by another workspace member pulls that member in', () 
 
 test('a workspace dependency member losing a feature fails closed', () => {
   const specs = [
-    { name: 'leaf' },
-    { name: 'util', deps: [{ name: 'leaf' }] },
+    { name: 'dep' },
+    { name: 'consumer', deps: [{ name: 'dep' }] },
     { name: 'other' },
   ];
   const tree = (names) => {
-    const chosen = new Set(names ?? ['leaf', 'util', 'other']);
-    chosen.add('leaf');
+    const chosen = new Set(names ?? ['dep', 'consumer', 'other']);
+    chosen.add('dep');
     const full = names === null;
     return [...chosen]
       .sort()
-      .map((name) => `${name}|${name === 'util' && full ? 'gated' : ''}`)
+      .map((name) => `${name}|${name === 'dep' && full ? 'gated' : ''}`)
       .join('\n');
   };
-  assert.equal(select(specs, ['crates/leaf/src/lib.rs'], { tree }), '--workspace');
+  assert.equal(select(specs, ['crates/consumer/src/lib.rs'], { tree }), '--workspace');
 });
 
 test('a feature mismatch without a workspace activator selects the whole workspace', () => {
