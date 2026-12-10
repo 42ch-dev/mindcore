@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -1424,17 +1424,79 @@ async fn admitted_carrier_on_host(
     let connection = connection.clone();
     let principal_id = principal_id.to_owned();
     let space_id = space_id.to_owned();
-    match mindcore_spi::off_caller(services, move || {
-        LocalExecutor::run(mindcore_spoke::admitted_carrier_entry(
+    if !services.completion_is_inline() {
+        return match mindcore_spi::off_caller(services, move || {
+            LocalExecutor::run(mindcore_spoke::admitted_carrier_entry(
+                &connection,
+                &principal_id,
+                &space_id,
+            ))
+        })
+        .await
+        {
+            Ok(answer) => answer,
+            Err(error) => Err(workflow_reject(error)),
+        };
+    }
+    // An inline host would run the whole admission on this thread during `off_caller`'s first
+    // poll, so a held store would hold the caller past its deadline. One plain thread owns the
+    // admission and the caller only waits on its answer: a timeout drops that wait, never the
+    // transaction the worker is completing.
+    let answer = Arc::new(AdmissionAnswer::default());
+    let worker = Arc::clone(&answer);
+    std::thread::spawn(move || {
+        worker.send(LocalExecutor::run(mindcore_spoke::admitted_carrier_entry(
             &connection,
             &principal_id,
             &space_id,
-        ))
-    })
-    .await
-    {
-        Ok(answer) => answer,
-        Err(error) => Err(workflow_reject(error)),
+        )));
+    });
+    answer.recv().await
+}
+
+/// One admission worker's answer, woken into the caller's task.
+struct AdmissionAnswer<T> {
+    state: Mutex<AdmissionAnswerState<T>>,
+}
+
+struct AdmissionAnswerState<T> {
+    value: Option<T>,
+    waiter: Option<std::task::Waker>,
+}
+
+impl<T> Default for AdmissionAnswer<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(AdmissionAnswerState {
+                value: None,
+                waiter: None,
+            }),
+        }
+    }
+}
+
+impl<T> AdmissionAnswer<T> {
+    fn send(&self, value: T) {
+        let waiter = {
+            let mut state = self.state.lock().expect("the admission answer");
+            state.value = Some(value);
+            state.waiter.take()
+        };
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+    }
+
+    async fn recv(&self) -> T {
+        poll_fn(|cx| {
+            let mut state = self.state.lock().expect("the admission answer");
+            if let Some(value) = state.value.take() {
+                return Poll::Ready(value);
+            }
+            state.waiter = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
     }
 }
 

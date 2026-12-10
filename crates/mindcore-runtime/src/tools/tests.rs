@@ -1017,6 +1017,55 @@ async fn deliberate_admits_before_the_workflow_and_its_coverage() {
     );
 }
 
+/// The inline host runs the admission on its own thread, so a held store cannot hold the caller
+/// past its deadline: the first call answers `deadline_exceeded` in time and the same route serves
+/// once the lease is released.
+#[tokio::test]
+async fn an_inline_host_answers_a_held_admission_with_its_deadline() {
+    let fake = Arc::new(Fake::default());
+    fake.reply_deliberate(Ok(DeliberateOutcome::NoChange {
+        verdict: json!({}),
+        judgment: judgment(),
+    }));
+    let connection = registry_connection().await;
+    let held = connection.acquire().await.expect("the held lease");
+    let tool = tools_over(Arc::clone(&fake), connection.clone()).await;
+
+    let mut arguments = deliberate_arguments();
+    arguments["timeout_ms"] = json!(50);
+    let began = std::time::Instant::now();
+    let refused = expect_reject(
+        tool.call(DELIBERATE, "peer-driver", arguments).await,
+        "a held admission ends at the request deadline",
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "the deadline ended the wait: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("kind"))
+            .and_then(Value::as_str),
+        Some("deadline_exceeded"),
+    );
+    assert!(
+        fake.seen().is_empty(),
+        "a timed-out admission never reaches the workflow"
+    );
+
+    drop(held);
+    let served = expect_ok(
+        tool.call(DELIBERATE, "peer-driver", deliberate_arguments())
+            .await,
+        "the same route serves once the lease is free",
+    );
+    assert_eq!(served["status"], "no_change");
+    assert_eq!(fake.seen().len(), 1, "the second call reached the workflow");
+}
+
 /// A caller timeout on the admission stops only the wait: the admission's transaction finishes on
 /// the host worker, so the same route still serves the next deliberate instead of refusing it with
 /// the quarantined connection.
