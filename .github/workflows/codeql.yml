@@ -21,8 +21,10 @@ jobs:
   # exactly the root `LICENSE`, exactly docs/assets/architecture.archify.json and
   # docs/assets/architecture.svg, and `.gitkeep` under docs/ or .agents/. The
   # classifier is the one the BASE commit carries, run through
-  # tooling/ci/docs-only-gate.sh, never the pull request's copy. Only a
-  # successful `true` judgement on a pull request skips the analyses; a failed,
+  # tooling/ci/docs-only-gate.sh, never the pull request's copy. While the gate is
+  # being rolled out the base does not carry it yet, and the job applies the same
+  # allowlist from this workflow definition, never from a pull request file. Only
+  # a successful `true` judgement on a pull request skips the analyses; a failed,
   # cancelled or skipped detector, a missing output, an empty change or any
   # other path runs them.
   docs-only:
@@ -48,8 +50,46 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # The base tree carries the trusted gate and classifier. While the gate
+        # itself is being rolled out the base does not have it yet: the fallback
+        # below then applies the same judgement from this workflow definition,
+        # never from a file in the pull request's tree, and stops being executed
+        # once the base carries the gate.
         run: |
-          result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
+          set -euo pipefail
+          if [ -f tooling/ci/docs-only-gate.sh ]; then
+            result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
+          else
+            result="$(
+              bash <<'FALLBACK'
+              # >>> docs-only fallback
+              set -euo pipefail
+              base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+              [ -n "$base" ]
+              paths=$(mktemp)
+              trap 'rm -f "$paths"' EXIT
+              git diff --name-only --no-renames -z "$base" "$HEAD_SHA" >"$paths"
+              docs_only=true
+              count=0
+              while IFS= read -r -d '' path; do
+                count=$((count + 1))
+                case "$path" in
+                  *.md | LICENSE | docs/assets/architecture.archify.json | docs/assets/architecture.svg) ;;
+                  */.gitkeep)
+                    case "$path" in
+                      docs/* | .agents/*) ;;
+                      *) docs_only=false ;;
+                    esac
+                    ;;
+                  *) docs_only=false ;;
+                esac
+              done <"$paths"
+              [ "$count" -gt 0 ] || docs_only=false
+              printf '%s\n' "$docs_only"
+              # <<< docs-only fallback
+          FALLBACK
+            )"
+          fi
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
 
   analyze:

@@ -30,11 +30,12 @@ Markdown, the root `LICENSE`, `docs/assets/architecture.archify.json`,
 `docs/assets/architecture.svg`, or a `.gitkeep` under `docs/` or `.agents/`. Markdown is the only
 suffix that counts: an executable, workflow, script or config file is code even below those trees.
 `tooling/ci/docs-only-gate.sh` makes that call with the classifier the *base* commit carries, never
-the pull request's own copy, and `node --test tooling/ci/docs-only.test.mjs` tests both. The gate
-fails closed: an empty change, an unreadable history, a missing head commit or a detector failure
-runs every job. Only a documentation-only pull request skips `rust`, `corpus` and CodeQL; skipping
-`corpus` is deliberate, and the next push re-lints the merged documentation. A push always runs all
-of them.
+the pull request's own copy, and `node --test tooling/ci/docs-only.test.mjs` tests both. While that
+gate is being rolled out — the base commit does not have it yet — the workflow definition applies the
+same allowlist itself; no pull-request file is ever executed. The gate fails closed: an empty change,
+an unreadable history, a missing head commit or a detector failure runs every job. Only a
+documentation-only pull request skips `rust`, `corpus` and CodeQL; skipping `corpus` is deliberate,
+and the next push re-lints the merged documentation. A push always runs all of them.
 
 Workspace tests run under `tooling/ci/test-supervisor.sh`. It preserves the command's output and
 exit status, applies the documented credential masking, and on its deadline retains process/thread

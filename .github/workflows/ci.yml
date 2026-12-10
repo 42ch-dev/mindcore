@@ -19,9 +19,12 @@ jobs:
 # The judgement comes from tooling/ci/docs-only-gate.sh running the classifier
 # the BASE commit carries, never the pull request's copy, and it fails closed: an
 # empty change, an invalid SHA, a git failure, a missing or failing base
-# classifier, or any other path is not pure documentation. The heavy jobs skip
-# only when the detector's job succeeded and its output is exactly `true`; a
-# failed, cancelled or skipped detector, or a missing output, runs them.
+# classifier, or any other path is not pure documentation. While the gate itself
+# is being rolled out the base does not carry it yet; the job then applies the
+# same allowlist from this workflow definition, never from a pull request file.
+# The heavy jobs skip only when the detector's job succeeded and its output is
+# exactly `true`; a failed, cancelled or skipped detector, or a missing output,
+# runs them.
 #
 # This job runs on pull requests only. A pure-documentation pull request skips
 # `corpus` with `rust` by design; the next push runs both, so a malformed
@@ -51,11 +54,46 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        # The gate prints nothing and fails when it cannot classify, so this step
-        # writes no output and the heavy jobs, which also require this job's
-        # `result` to be `success`, run instead of skipping.
+        # The base tree carries the trusted gate and classifier. While the gate
+        # itself is being rolled out the base does not have it yet: the fallback
+        # below then applies the same judgement from this workflow definition,
+        # never from a file in the pull request's tree, and stops being executed
+        # once the base carries the gate.
         run: |
-          result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
+          set -euo pipefail
+          if [ -f tooling/ci/docs-only-gate.sh ]; then
+            result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
+          else
+            result="$(
+              bash <<'FALLBACK'
+              # >>> docs-only fallback
+              set -euo pipefail
+              base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+              [ -n "$base" ]
+              paths=$(mktemp)
+              trap 'rm -f "$paths"' EXIT
+              git diff --name-only --no-renames -z "$base" "$HEAD_SHA" >"$paths"
+              docs_only=true
+              count=0
+              while IFS= read -r -d '' path; do
+                count=$((count + 1))
+                case "$path" in
+                  *.md | LICENSE | docs/assets/architecture.archify.json | docs/assets/architecture.svg) ;;
+                  */.gitkeep)
+                    case "$path" in
+                      docs/* | .agents/*) ;;
+                      *) docs_only=false ;;
+                    esac
+                    ;;
+                  *) docs_only=false ;;
+                esac
+              done <"$paths"
+              [ "$count" -gt 0 ] || docs_only=false
+              printf '%s\n' "$docs_only"
+              # <<< docs-only fallback
+          FALLBACK
+            )"
+          fi
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
   rust:
     needs: docs-only
