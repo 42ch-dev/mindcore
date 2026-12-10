@@ -120,6 +120,11 @@ test still passes.
   hold it.
 - A fixture that relies on pool fairness registers before it asserts, and states which fairness fact
   it proves — the semaphore's queue order, never the scheduler's.
+- A fault park inside a synchronous fence blocks the thread that drives it, so the test that must
+  release it cannot share that thread: a park entered through `LocalExecutor::run` runs under
+  `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`. Wrapping the parked call in
+  `spawn_blocking` would move the whole production call, and `tokio::task::block_in_place` panics on
+  a current-thread runtime, so neither is the fix.
 
 ## Where it lives
 

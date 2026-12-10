@@ -2155,9 +2155,13 @@ fn release_read_lock(mut reader: SqliteConnection) {
     })
 }
 
-/// A terminal cancelled across its own await quarantines the lease. The first poll is pending
-/// because an independent reader holds the lock the terminal needs, so the drop lands in the real
-/// cancellation window: after the statement was dispatched, before its answer.
+/// A terminal cancelled across its own await quarantines the lease: after `finish` began, with the
+/// real terminal dispatched and its answer still owed.
+///
+/// A commit takes the exclusive lock, so an independent reader's shared one keeps its answer owed. A
+/// rollback takes no lock at all — it discards the journal and releases what the transaction held —
+/// so no holder can keep it owed: the handle's own terminal hold pauses it after the real SQLx
+/// rollback future first suspended.
 fn assert_a_pending_terminal_quarantines(rollback: bool) {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
@@ -2170,7 +2174,7 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
                 .execute(&mut *lease)
                 .await
                 .expect("create the table");
-            // The rollback journal makes the reader's shared lock block the terminal's exclusive
+            // The rollback journal makes the reader's shared lock block the commit's exclusive
             // one; the case then decides the pending poll, never the worker's speed.
             sqlx::query("PRAGMA journal_mode = DELETE")
                 .execute(&mut *lease)
@@ -2187,26 +2191,55 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
         sqlx::query("INSERT INTO guard_inflight (v) VALUES (7)").execute(&mut **guard),
     )
     .expect("stage the row");
-    let reader = hold_read_lock(&path, "SELECT COUNT(*) FROM guard_inflight");
+    // Only the commit needs a holder: it waits for the exclusive lock the reader's shared one blocks.
+    let reader = (!rollback).then(|| hold_read_lock(&path, "SELECT COUNT(*) FROM guard_inflight"));
+    let hold = rollback.then(|| handle.hold_next_finish());
 
     let (_counter, waker) = counting_waker();
     let mut terminal: Pin<Box<dyn Future<Output = Result<(), sqlx::Error>>>> = if rollback {
-        Box::pin(guard.rollback())
+        // Answered `Pending` by the case, never by the worker: the first poll leaves the rollback
+        // untouched, and a later one would drive it. The drop below cancels it in that window.
+        let mut inner = Box::pin(guard.rollback());
+        let mut first = true;
+        Box::pin(std::future::poll_fn(move |context: &mut Context<'_>| {
+            if std::mem::take(&mut first) {
+                return Poll::Pending;
+            }
+            inner.as_mut().poll(context)
+        }))
     } else {
         Box::pin(guard.commit())
     };
-    // The terminal drains the command channel first, so it only reaches the worker on a later poll;
-    // the reader keeps its answer owed from there. The recorded suspension proves the cancel below
-    // lands while the terminal is in flight.
-    wait_until(|| {
+    if let Some(hold) = hold.as_ref() {
+        // The hold sits past the real rollback future's first suspension, so the cancel below
+        // abandons a rollback SQLx had already dispatched and whose answer was still owed.
+        while !hold.entered() {
+            assert!(
+                poll_once(&mut terminal, &waker).is_pending(),
+                "the terminal stays pending until it reaches the hold"
+            );
+        }
         assert!(
-            poll_once(&mut terminal, &waker).is_pending(),
-            "the reader holds the terminal's answer"
+            handle.terminal_suspensions() > 0,
+            "the cancelled terminal was polled to a suspension before the hold"
         );
-        handle.terminal_suspensions() >= 1
-    });
-    // Cancelled like an outer deadline would, with the terminal already dispatched.
+    } else {
+        // The terminal drains the command channel first, so it only reaches the worker on a later
+        // poll; the reader keeps its answer owed from there. The recorded suspension proves the
+        // cancel below lands while the terminal is in flight.
+        while handle.terminal_suspensions() == 0 {
+            assert!(
+                poll_once(&mut terminal, &waker).is_pending(),
+                "the reader holds the terminal's answer"
+            );
+        }
+    }
+    // Cancelled like an outer deadline would, with `finish` in flight.
     drop(terminal);
+    if let Some(hold) = hold.as_ref() {
+        // The cancelled finish left its arm behind; clearing it must not need the dropped future.
+        hold.release();
+    }
     assert!(
         lease.is_retired(),
         "a cancelled terminal quarantines the lease"
@@ -2220,7 +2253,9 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
         "the lease return waited on the worker instead of closing the connection: {waited:?}"
     );
     assert_refused_after_return(&handle);
-    release_read_lock(reader);
+    if let Some(reader) = reader {
+        release_read_lock(reader);
+    }
     LocalExecutor::run(store.close());
 
     let mut reopened = futures_executor::block_on(SqliteConnection::connect_with(
@@ -2233,7 +2268,12 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
     .expect("count the rows");
     futures_executor::block_on(reopened.close()).expect("close the reopened connection");
     if rollback {
-        assert_eq!(count, 0, "the rollback in flight discarded the staged row");
+        // The dispatched rollback discards the staged row; a close that wins the race rolls the
+        // abandoned transaction back instead. The row is gone either way.
+        assert_eq!(
+            count, 0,
+            "the aborted transaction's row is gone with the close"
+        );
     } else {
         // The commit was already dispatched, so it lands once the reader releases. Quarantine
         // guarantees that no later acquisition is served, never that the statement's outcome is

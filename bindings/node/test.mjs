@@ -2,7 +2,7 @@
 // mind_facade.rs` through `index.js`, then the three refusals that are cheapest to get wrong.
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   mkdtempSync,
   mkdirSync,
@@ -44,6 +44,7 @@ function scratchDirectory(prefix) {
 }
 const root = scratchDirectory('mindcore-binding-');
 after(() => {
+  stopClients();
   for (const directory of temporaryDirectories) {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -56,6 +57,166 @@ function open(name, { journal = true } = {}) {
     callerId: CALLER,
     journalDir: journal ? join(root, `${name}-journal`) : undefined,
   });
+}
+
+/**
+ * One client in its own OS process. One process serves each database file once, so two clients of
+ * one store are two independent owners only across processes; a case about two of them has to be
+ * two processes. The program opens the client, names its Mind on stdout, waits for the operations
+ * line on stdin, then runs them all at once and answers on stdout. That line, not a sleep, is what
+ * makes the start simultaneous.
+ */
+const CLIENT_PROGRAM = `
+const spec = JSON.parse(process.env.MINDCORE_CLIENT_SPEC);
+const { MindcoreClient } = await import(spec.index);
+const client = await MindcoreClient.open(spec.options);
+let mindId = null;
+if (spec.createMind) {
+  mindId = (await client.createMind({ displayName: spec.createMind })).id;
+  for (const subject of spec.ensureSubjects) await client.ensureSubject(mindId, subject);
+}
+process.stdout.write(JSON.stringify({ ready: true, mindId }) + '\\n');
+
+const line = await new Promise((resolve) => {
+  let received = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    received += chunk;
+    const end = received.indexOf('\\n');
+    if (end >= 0) resolve(received.slice(0, end));
+  });
+  process.stdin.on('end', () => resolve(null));
+});
+if (line === null) process.exit(0);
+
+async function run(op) {
+  if (op.op === 'ensureSubject') {
+    await client.ensureSubject(op.mindId, op.subject);
+    return true;
+  }
+  if (op.op === 'capture') {
+    const mind = await client.getMind(op.mindId);
+    const captured = await mind.capture({
+      subject: op.subject,
+      content: { text: op.text },
+      extensions: op.extensions,
+      idempotencyKey: op.idempotencyKey,
+    });
+    return captured.result.candidate_ids[0];
+  }
+  throw new Error('unknown op ' + op.op);
+}
+
+const answer = await Promise.all(JSON.parse(line).ops.map(run)).then(
+  (results) => ({ results }),
+  (error) => ({ error: { code: error.code, message: error.message, details: error.details } }),
+);
+process.stdout.write(JSON.stringify(answer) + '\\n', () => process.exit(0));
+`;
+
+/** Every client process a case started, so a failed case still leaves none behind. */
+const clientProcesses = new Set();
+
+/** How long one client may take to answer before the case ends it, rather than wait forever. */
+const CLIENT_TIMEOUT = 60_000;
+
+/**
+ * Starts one client process and opens its store. `options` are the addon's open options,
+ * `createMind` names a Mind it creates (and `ensureSubjects` provisions on it) before it reports.
+ * The returned handle's `run` sends one batch to that process and settles with its answers.
+ */
+function startClient({ options, createMind, ensureSubjects = [] }) {
+  const spec = {
+    index: new URL('./index.js', import.meta.url).href,
+    options,
+    createMind,
+    ensureSubjects,
+  };
+  const child = spawn(process.execPath, ['--input-type=module', '-e', CLIENT_PROGRAM], {
+    env: { ...process.env, MINDCORE_CLIENT_SPEC: JSON.stringify(spec) },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  clientProcesses.add(child);
+  // A client this case is closing has no reader left; its own exit is the answer.
+  child.stdin.on('error', () => {});
+
+  const queued = [];
+  const waiting = [];
+  let gone = null;
+  let partial = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    partial += chunk;
+    for (let end; (end = partial.indexOf('\n')) >= 0; ) {
+      const message = JSON.parse(partial.slice(0, end));
+      partial = partial.slice(end + 1);
+      if (waiting.length) waiting.shift().resolve(message);
+      else queued.push(message);
+    }
+  });
+  child.on('exit', (code, signal) => {
+    clientProcesses.delete(child);
+    gone = new Error(`the client process exited ${code ?? signal} before answering`);
+    for (const failed of waiting.splice(0)) failed.reject(gone);
+  });
+  const next = () =>
+    queued.length
+      ? Promise.resolve(queued.shift())
+      : gone
+        ? Promise.reject(gone)
+        : new Promise((resolve, reject) => {
+            let guard;
+            const waiter = {
+              resolve: (message) => {
+                clearTimeout(guard);
+                resolve(message);
+              },
+              reject: (error) => {
+                clearTimeout(guard);
+                reject(error);
+              },
+            };
+            waiting.push(waiter);
+            guard = setTimeout(() => {
+              waiting.splice(waiting.indexOf(waiter), 1);
+              child.kill();
+              reject(new Error(`the client process did not answer within ${CLIENT_TIMEOUT}ms`));
+            }, CLIENT_TIMEOUT);
+          });
+
+  return {
+    /** The client opened and its setup ran; `mindId` is the Mind it created, if it created one. */
+    ready: next,
+    /** Runs `ops` together in that process: their answers in order, or the refusal one raised. */
+    async run(ops) {
+      child.stdin.write(`${JSON.stringify({ ops })}\n`);
+      const answer = await next();
+      if (answer.error) {
+        throw new MindcoreError(answer.error.code, answer.error.message, answer.error.details);
+      }
+      return answer.results;
+    },
+    async close() {
+      if (gone) return;
+      child.stdin.end();
+      await new Promise((resolve) => {
+        const guard = setTimeout(() => {
+          child.kill();
+          resolve();
+        }, 5_000);
+        child.once('exit', () => {
+          clearTimeout(guard);
+          resolve();
+        });
+      });
+    },
+  };
+}
+
+/** Ends every client process still running; a client also exits when its stdin closes. */
+function stopClients() {
+  for (const child of clientProcesses) child.kill();
+  clientProcesses.clear();
 }
 
 /**
@@ -257,47 +418,67 @@ describe('the in-process binding', () => {
     );
   });
 
-  it('provisions subjects on one store from two clients while the other writes', async () => {
-    // `ensureSubject` takes the write lock up front (`BEGIN IMMEDIATE`): a deferred transaction that
-    // upgrades after another connection's commit cannot be waited out, and SQLite answers
-    // SQLITE_BUSY_SNAPSHOT instead of retrying. Both clients share one file, so their write locks
-    // interleave — every call must settle as success.
+  it('provisions subjects on one store from two client processes while the other writes', { timeout: 60_000 }, async () => {
+    // One process serves each database file once, so two clients of one store are two owners only
+    // across processes. `ensureSubject` takes the write lock up front (`BEGIN IMMEDIATE`): a
+    // deferred transaction that upgrades after another connection's commit cannot be waited out,
+    // and SQLite answers SQLITE_BUSY_SNAPSHOT instead of retrying. Both processes share one file,
+    // so their write locks interleave across it — every call must settle as success.
     const storePath = join(root, 'race.db');
-    const writer = await MindcoreClient.open({
-      storePath,
-      callerId: CALLER,
-      journalDir: join(root, 'race-journal'),
-    });
-    const mind = await writer.createMind({ displayName: 'Raced' });
-    const other = await MindcoreClient.open({
-      storePath,
-      callerId: CALLER,
-      journalDir: join(root, 'race-journal'),
-    });
-
     // The capture's subject exists before anything races: an unprovisioned subject is a
     // `NOT_FOUND` by contract, so starting its provisioning in the same batch would make this case
-    // assert on which promise the scheduler ran first.
-    await writer.ensureSubject(mind.id, 'subj_race_writer');
-
-    // Two racers now. Eight distinct subjects from the second client, and the same subject from
-    // both clients at once — provisioning is an upsert, so that pair is order-independent and the
-    // race is real rather than merely concurrent.
-    const distinct = Array.from({ length: 8 }, (_, index) =>
-      other.ensureSubject(mind.id, `subj_race_${index}`),
-    );
-    const sameSubject = [
-      other.ensureSubject(mind.id, 'subj_race_shared'),
-      writer.ensureSubject(mind.id, 'subj_race_shared'),
-    ];
-    const capture = mind.capture({
-      subject: 'subj_race_writer',
-      content: { text: TEXT },
-      extensions: { mindcore: { source_id: "docs/north-gate", quote_span: { start: 0, end: TEXT.length } } },
-      idempotencyKey: 'cap-race',
+    // assert on which write the file scheduler ran first.
+    const writer = startClient({
+      options: { storePath, callerId: CALLER },
+      createMind: 'Raced',
+      ensureSubjects: ['subj_race_writer'],
     });
-    // Every one of these must resolve: a busy or stale-snapshot refusal fails the case.
-    await Promise.all([...distinct, ...sameSubject, capture]);
+    let other;
+    try {
+      const { mindId } = await writer.ready();
+      assert.match(mindId, /^spc_/, 'the writer created the Mind it reports');
+      // The second process opens the same file while the first still serves it.
+      other = startClient({ options: { storePath, callerId: CALLER } });
+      await other.ready();
+
+      // Eight distinct subjects from the second process, and the same subject from both at once —
+      // provisioning is an upsert, so that pair is order-independent and the race is real rather
+      // than merely concurrent. Both processes are parked on the same `go` line until it arrives,
+      // so the two batches start in one tick, and the capture keeps a write of another kind in the
+      // mix. Every one of these must resolve: a busy or stale-snapshot refusal fails the case.
+      const [provisioned, written] = await Promise.all([
+        other.run([
+          ...Array.from({ length: 8 }, (_, index) => ({
+            op: 'ensureSubject',
+            mindId,
+            subject: `subj_race_${index}`,
+          })),
+          { op: 'ensureSubject', mindId, subject: 'subj_race_shared' },
+        ]),
+        writer.run([
+          { op: 'ensureSubject', mindId, subject: 'subj_race_shared' },
+          {
+            op: 'capture',
+            mindId,
+            subject: 'subj_race_writer',
+            text: TEXT,
+            extensions: {
+              mindcore: {
+                source_id: 'docs/north-gate',
+                quote_span: { start: 0, end: TEXT.length },
+              },
+            },
+            idempotencyKey: 'cap-race',
+          },
+        ]),
+      ]);
+
+      assert.deepEqual(provisioned, Array(9).fill(true), 'every subject the racer named answered');
+      assert.ok(written[0], 'the writer provisioned the shared subject');
+      assert.ok(written[1], 'the capture staged one candidate');
+    } finally {
+      await Promise.all([writer.close(), other?.close()]);
+    }
   });
 
   it('creates a Mind when createMind is called with no argument', async () => {
@@ -365,11 +546,29 @@ describe('the in-process binding', () => {
     );
   });
 
-  it('opens a store through a symlink to a file, and refuses one to a directory', async () => {
+  it('refuses a store through a symlink to a file, and one to a directory', async () => {
+    // Q03 refuses a symbolic link at the database leaf rather than following it: following it
+    // would claim the link and its target as two databases over one file. The claim's failure is
+    // io `InvalidInput`, which reaches a caller through the store-open refusal's own envelope:
+    // `INTERNAL_ERROR` naming the path and that io kind, since the path is one the open could not
+    // serve rather than one the caller spelled wrong in a way a retry fixes.
     const target = join(root, 'real.db');
     const linkedFile = join(root, 'linked.db');
     symlinkSync(target, linkedFile);
-    const client = await MindcoreClient.open({ storePath: linkedFile, callerId: CALLER });
+    await assert.rejects(
+      () => MindcoreClient.open({ storePath: linkedFile, callerId: CALLER }),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INTERNAL_ERROR');
+        assert.equal(error.details.storePath, join(realpathSync(root), 'linked.db'));
+        assert.equal(error.details.kind, 'invalid input parameter');
+        assert.match(error.message, /is a symbolic link/);
+        return true;
+      },
+    );
+
+    // The file the link named is a store like any other: it is the link that is refused.
+    const client = await MindcoreClient.open({ storePath: target, callerId: CALLER });
     const mind = await client.createMind({ displayName: 'Through a link' });
     assert.match(mind.id, /^spc_/);
 
@@ -392,24 +591,33 @@ describe('the in-process binding', () => {
     );
   });
 
-  it('refuses ensureSubject for a caller without a grant on that Mind', async () => {
+  it('refuses ensureSubject for a caller without a grant on that Mind', { timeout: 60_000 }, async () => {
     // The binding performs no authorization of its own: the adapter's admission answers, so the
-    // refusal arrives with its own code rather than one the binding invented.
-    const owner = await open('authorized');
-    const mind = await owner.createMind({ displayName: 'Wren' });
-    const stranger = await MindcoreClient.open({
-      storePath: join(root, 'authorized.db'),
-      callerId: 'caller_stranger',
-      journalDir: join(root, 'authorized-journal'),
+    // refusal arrives with its own code rather than one the binding invented. The owner and the
+    // stranger are separate processes, each admitted by its own caller over the one store.
+    const storePath = join(root, 'authorized.db');
+    const owner = startClient({
+      options: { storePath, callerId: CALLER, journalDir: join(root, 'authorized-journal') },
+      createMind: 'Wren',
     });
-    await assert.rejects(
-      () => stranger.ensureSubject(mind.id, SUBJECT),
-      (error) => {
-        assert.ok(error instanceof MindcoreError);
-        assert.equal(error.code, 'NOT_AUTHORIZED');
-        return true;
-      },
-    );
+    let stranger;
+    try {
+      const { mindId } = await owner.ready();
+      stranger = startClient({
+        options: { storePath, callerId: 'caller_stranger' },
+      });
+      await stranger.ready();
+      await assert.rejects(
+        () => stranger.run([{ op: 'ensureSubject', mindId, subject: SUBJECT }]),
+        (error) => {
+          assert.ok(error instanceof MindcoreError);
+          assert.equal(error.code, 'NOT_AUTHORIZED');
+          return true;
+        },
+      );
+    } finally {
+      await Promise.all([owner.close(), stranger?.close()]);
+    }
   });
 
   it('keeps a relative journal root pointing where it did at open', async () => {

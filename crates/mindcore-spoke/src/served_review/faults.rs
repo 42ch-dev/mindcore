@@ -61,3 +61,14 @@ pub(crate) async fn park(kind: &str, root: &str) {
     let _ = arrived.send(());
     let _ = release.recv().await;
 }
+
+/// Drop an armed park without waiting for it.
+///
+/// A test whose call never reached its park must not leave the arm standing: the next call on
+/// this root would take it and wait for a release nobody sends.
+pub(crate) fn disarm(kind: &str, root: &str) {
+    PARKS
+        .lock()
+        .expect("the re-anchor parks")
+        .remove(&entry(kind, root));
+}

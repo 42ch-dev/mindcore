@@ -5295,7 +5295,7 @@ mod tests {
             entry_id: "spec.i2".to_owned(),
         };
 
-        crate::entry::gate::faults::arm("gate-i2:p_i2/delete-i2");
+        crate::entry::gate::faults::arm("gate-i2-single:p_i2/delete-i2");
         let reject = match port.delete_document(&scope, &document, "delete-i2").await {
             SpokeResult::Reject(reject) => reject,
             SpokeResult::Ok(deleted) => {

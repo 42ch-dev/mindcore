@@ -8,54 +8,111 @@ permissions:
   contents: read
 
 jobs:
-# A pull request whose changed files (against the merge base of its head and
-# its base) are all *.md, under docs/assets/, or exactly LICENSE cannot change
-# the `rust` job's result: that job checks Rust sources, manifests, migrations
-# and the tooling scripts, none of which read Markdown or the assets. This job
-# computes that so `rust` can skip. It runs on pull requests only: on `push`
-# the `rust` job runs anyway. If this job fails or is skipped, `rust` still
-# runs unless the run itself was cancelled, because its `if` starts with
-# `!cancelled()` — that is what keeps a failed judgement from skipping the
-# Rust job. `corpus` has no `if` and no `needs`, so this filter does not
-# skip it: linting the Markdown corpus is exactly its job.
+# A pull request whose changed files (against the merge base of its head and its
+# base) are all documentation cannot change the result of `rust`: it checks Rust
+# sources, manifests, migrations and tooling scripts, none of which read Markdown
+# or the architecture assets. `corpus` does read Markdown — it lints
+# `.agents/specs` and `.agents/adr` — so it runs on every pull request and every
+# push, pure documentation included (issue #169): a malformed spec or ADR must
+# fail before merge, not after.
+#
+# "Documentation" is the narrow allowlist in tooling/ci/docs-only.mjs — `README*.md`
+# at the root, Markdown under docs/ or .agents/, exactly the root `LICENSE`,
+# exactly docs/assets/architecture.archify.json and
+# docs/assets/architecture.svg, and `.gitkeep` under docs/ or .agents/. Markdown
+# anywhere else (crates/ test fixtures, tooling/, .github/, other root files) is
+# source or test input, and so is any executable, workflow, script or config file
+# below those trees.
+#
+# The judgement comes from tooling/ci/docs-only-gate.sh running the classifier
+# the BASE commit carries, never the pull request's copy, and it fails closed: an
+# empty change, an invalid SHA, a git failure, a missing or failing base
+# classifier, or any other path is not pure documentation. While the gate itself
+# is being rolled out the base does not carry it yet; the job then applies the
+# same allowlist from this workflow definition, never from a pull request file.
+# `rust` skips only when the detector's job succeeded and its output is exactly
+# `true`; a failed, cancelled or skipped detector, or a missing output, runs it.
+# This job runs on pull requests only: a push runs `rust` as well.
   docs-only:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       is-docs-only: ${{ steps.check.outputs.is-docs-only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The base tree carries the trusted gate and classifier; the pull
+          # request's head is only input data to them.
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-          # The merge base can sit arbitrarily far behind either end, so the
-          # clone needs full history, not a single commit.
+          # The merge base can sit arbitrarily far behind either end, and the
+          # clone also needs the pull request's head commit: both need history,
+          # not a single commit.
           fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
       - id: check
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # The base tree carries the trusted gate and classifier. While the gate
+        # itself is being rolled out the base does not have it yet: the fallback
+        # below then applies the same judgement from this workflow definition,
+        # never from a file in the pull request's tree, and stops being executed
+        # once the base carries the gate.
         run: |
-          base="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
-          docs_only=true
-          count=0
-          while IFS= read -r -d '' path; do
-            count=$((count + 1))
-            case "$path" in
-              *.md | docs/assets/* | LICENSE) ;;
-              *) docs_only=false ;;
-            esac
-          # --no-renames: a rename must surface as a deletion plus an addition,
-          # or moving a Rust source under docs/assets/ would look docs-only.
-          done < <(git diff --name-only --no-renames -z "$base" "$HEAD_SHA")
-          # An empty changed-file list must run the Rust job, not skip it.
-          [ "$count" -gt 0 ] || docs_only=false
-          echo "is-docs-only=$docs_only" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f tooling/ci/docs-only-gate.sh ]; then
+            result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
+          else
+            result="$(
+              bash <<'FALLBACK'
+              # >>> docs-only fallback
+              set -euo pipefail
+              base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+              [ -n "$base" ]
+              paths=$(mktemp)
+              trap 'rm -f "$paths"' EXIT
+              git diff --name-only --no-renames -z "$base" "$HEAD_SHA" >"$paths"
+              docs_only=true
+              count=0
+              while IFS= read -r -d '' path; do
+                count=$((count + 1))
+                case "$path" in
+                  docs/*.md | .agents/*.md | LICENSE) ;;
+                  docs/assets/architecture.archify.json | docs/assets/architecture.svg) ;;
+                  */.gitkeep)
+                    case "$path" in
+                      docs/* | .agents/*) ;;
+                      *) docs_only=false ;;
+                    esac
+                    ;;
+                  *)
+                    # A README is documentation only at the repository root. A
+                    # case pattern's `*` matches `/`, so `README*.md` alone would
+                    # also accept README-fixtures/input.md; test the slash first.
+                    [[ "$path" != */* && "$path" == README*.md ]] || docs_only=false
+                    ;;
+                esac
+              done <"$paths"
+              [ "$count" -gt 0 ] || docs_only=false
+              printf '%s\n' "$docs_only"
+              # <<< docs-only fallback
+          FALLBACK
+            )"
+          fi
+          printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
   rust:
     needs: docs-only
     # A prerequisite that fails or is skipped must still let the Rust job run;
-    # `!cancelled()` sees to that and gives way only to a cancelled run.
-    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.outputs.is-docs-only != 'true')"
+    # `!cancelled()` sees to that and gives way only to a cancelled run, and the
+    # `result` guard keeps a failed detector from turning into a skip.
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,12 +165,20 @@ jobs:
         run: node tooling/migrations/check.mjs
       - name: Test the release checkers
         run: node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/release/reconcile-intents.test.mjs tooling/eval/manifest.test.mjs tooling/eval/build-corpus.test.mjs tooling/eval/validate-questions.test.mjs tooling/eval/pilot-40.test.mjs
+      - name: Test the docs-only classifier
+        run: node --test tooling/ci/docs-only.test.mjs
+      - name: Test the test supervisor
+        run: bash tooling/ci/test-supervisor.test.sh
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         env:
           SQLX_OFFLINE: "true"
-      - run: cargo test --locked --workspace
+      # The supervisor keeps this exact Cargo selection and libtest parallelism,
+      # adds a hard deadline below the job timeout, and leaves the hang
+      # diagnostics the artifact step below uploads.
+      - name: workspace tests
         env:
           SQLX_OFFLINE: "true"
+        run: bash tooling/ci/test-supervisor.sh cargo test --locked --workspace
       - name: binding
         env:
           SQLX_OFFLINE: "true"
@@ -123,9 +188,23 @@ jobs:
           # fails, rather than skips, when either is absent.
           npm ci --prefix bindings/node --no-audit --no-fund
           npm test --prefix bindings/node
+      # Runs after a failure or cancellation, when the supervisor's diagnostics
+      # directory holds the useful evidence. `runner.temp` is RUNNER_TEMP, the
+      # base of the supervisor's default ${RUNNER_TEMP:-/tmp}/mindcore-test-diagnostics.
+      - name: Upload test diagnostics
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          # Artifacts are immutable per run, so a re-run needs its own name.
+          name: test-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mindcore-test-diagnostics
+          retention-days: 7
 
   corpus:
+    # Runs on every pull request and every push, pure documentation included:
+    # this job lints the Markdown that the `docs-only` gate would otherwise skip.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

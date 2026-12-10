@@ -146,6 +146,27 @@ impl Fixture {
         }
     }
 
+    /// The same directory after a process restart.
+    ///
+    /// A call cancelled inside its transaction closes the connection it held — its lease is never
+    /// served again — so a test that simulates a crash and then retries must build the tenant's
+    /// authorities again over the same directory, exactly as a restarted process would. This
+    /// fixture's own `connection` is a second open and stays as it is.
+    pub(crate) async fn restart(&mut self) {
+        let root = self._dir.path().join("root");
+        let authorities = Arc::new(match TenantAuthorities::open(root).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => panic!("the restarted authority root: {reject:?}"),
+        });
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        self.authorities = authorities;
+        self.repos = Arc::clone(&repos);
+        self.store = match repos.for_tenant(TENANT).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("the restarted repository: {reject:?}"),
+        };
+    }
+
     /// The document's own disclosure record: without one the document is not admitted at all.
     pub(crate) async fn seed_document(&self) {
         if let SpokeResult::Reject(reject) = self.try_seed_document("spec.source").await {

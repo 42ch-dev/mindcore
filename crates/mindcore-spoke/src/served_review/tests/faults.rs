@@ -90,27 +90,58 @@ async fn a_publication_after_the_write_rolls_the_write_back() {
 #[tokio::test]
 async fn a_crash_rolls_back_the_claim_and_the_owner_write() {
     let _guard = fault_guard().await;
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let (key, target) = key_and_target(&fixture).await;
-    let review = fixture.review();
-    let port = fixture.port();
     let caller = principal();
     let request_scope = scope();
     let document = fixture.document();
 
     let (arrived, mut reached) = unbounded_channel();
+    // The park is never released: the crash is the call being dropped while it waits there.
     let (_release, parked) = unbounded_channel();
     let root = fixture.park_root().await;
     faults::arm(faults::POST_WRITE, &root, arrived, parked);
-    let crash = tokio::time::timeout(
-        std::time::Duration::from_millis(50),
-        review.reanchor(&port, &caller, &request_scope, &document, &key, &target),
-    )
-    .await;
-    assert!(crash.is_err(), "the call was dropped inside its guard");
-    let _ = reached.try_recv();
-    // The dropped transaction's rollback is scheduled by the driver; let it settle.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let first = {
+        let review = fixture.review();
+        let port = fixture.port();
+        let caller = principal();
+        let request_scope = scope();
+        let document = fixture.document();
+        let key = key.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
+            review
+                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
+                .await
+        })
+    };
+    // The crash is a crash only once the call is inside its guard. A call dropped before the park
+    // would leave the one-shot arm standing, and the retry would then wait on that arm for a
+    // release nobody sends; a park that never arrives is disarmed before this test fails.
+    let reached_the_write = matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached.recv()).await,
+        Ok(Some(()))
+    );
+    if !reached_the_write {
+        faults::disarm(faults::POST_WRITE, &root);
+        panic!("the call never reached the write inside its guard");
+    }
+    first.abort();
+    assert!(
+        first.await.is_err(),
+        "the call was dropped inside its guard"
+    );
+    // The cancelled call left its transaction owed, so its connection closes instead of serving
+    // it; that close is what rolls the claim and the write back. Waiting for it takes the place of
+    // sleeping at the rollback.
+    match fixture.authorities.for_tenant(TENANT).await {
+        SpokeResult::Ok(db) => db
+            .connection
+            .close()
+            .await
+            .expect("the crashed handle's close"),
+        SpokeResult::Reject(reject) => panic!("the tenant after the crash: {reject:?}"),
+    }
     assert_eq!(
         fixture.count("finding_reanchor_operations").await,
         0,
@@ -123,9 +154,20 @@ async fn a_crash_rolls_back_the_claim_and_the_owner_write() {
     );
     assert_eq!(fixture.count("finding_review_decisions").await, 0);
 
+    // The crash closed the connection the dropped call held, so the retry is a restarted process:
+    // one fresh authority root over the same directory, writing once.
+    fixture.restart().await;
     let reanchored = expect_ok(
-        review
-            .reanchor(&port, &caller, &request_scope, &document, &key, &target)
+        fixture
+            .review()
+            .reanchor(
+                &fixture.port(),
+                &caller,
+                &request_scope,
+                &document,
+                &key,
+                &target,
+            )
             .await,
         "the retry after the crash",
     );
@@ -258,7 +300,11 @@ async fn a_tombstone_between_admission_and_the_written_probe_refuses() {
 /// A stale non-delete replay cannot recreate a row after the delete that removed it: step 8 holds
 /// the publication fence from its head observation to its row write, so the delete that would
 /// overtake it cannot land inside that window.
-#[tokio::test]
+///
+/// The metadata park runs inside step 8's synchronous fence, so it blocks the thread that runs the
+/// store's inline worker — the test body itself on a current-thread runtime, which could never then
+/// send the release. Two workers keep the body and the parked replay on different threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_replays_metadata_row_cannot_outlive_the_delete_that_removed_it() {
     let _guard = fault_guard().await;
     let fixture = Arc::new(Fixture::open().await);

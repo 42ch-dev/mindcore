@@ -1968,44 +1968,15 @@ mod tests {
         );
     }
 
-    /// A host that installed its own executor keeps the release's I2/I3 there: a refusing executor
-    /// answers the refusal, so the capability check never falls back to the inline driver.
+    /// A host whose worker refuses the release's job answers the refusal: the cleanup's SQL is
+    /// never driven on the caller's thread as a fallback, so the row is left for the next pass.
+    ///
+    /// The cleanup runs as one job on the host's worker — the owned lease and the exclusion travel
+    /// with it — so the worker's refusal is the release's answer whatever executor the host also
+    /// installed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_release_with_a_host_executor_sends_its_sql_there() {
-        use std::future::Future;
-        use std::pin::Pin;
-
-        use mindcore_spi::{BlockingJoin, Completion};
-
-        struct Refusing;
-        impl Completion for Refusing {
-            fn complete(
-                &self,
-                _task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-            ) -> Result<(), BlockingJoin> {
-                Err(BlockingJoin::new(Box::new(())))
-            }
-
-            fn complete_erased(
-                &self,
-                _task: Pin<
-                    Box<dyn Future<Output = Box<dyn std::any::Any + Send>> + Send + 'static>,
-                >,
-            ) -> Result<Box<dyn std::any::Any + Send>, BlockingJoin> {
-                Err(BlockingJoin::new(Box::new(())))
-            }
-
-            fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
-                cleanup();
-            }
-        }
-
+    async fn a_release_whose_host_worker_refuses_answers_the_refusal() {
         let (services, _ran_on) = crate::entry::host_fixture::threaded();
-        let services = services.with_completion(Arc::new(Refusing));
-        assert!(
-            !services.completion_is_inline(),
-            "the fixture installed an executor"
-        );
         let world = world_on(&["acme"], services).await;
         let tenant = &world.tenants["acme"];
         admit(&tenant.db, PRINCIPAL, "req-worker", &["alpha"], EXPIRED).await;
@@ -2021,10 +1992,20 @@ mod tests {
         stage(&tenant.store, &attempt, PRINCIPAL, "req-worker", "alpha").await;
         let observed = read_row(&tenant.db, PRINCIPAL, "req-worker").await;
 
-        let refused = release(&tenant.db.connection, &tenant.store, &observed).await;
+        // Only the release's composition refuses; the world above was built on a working worker.
+        let refusing = tenant
+            .store
+            .as_ref()
+            .clone()
+            .with_host_services(crate::entry::host_fixture::failing());
+        assert!(
+            !refusing.services().completion_is_inline(),
+            "the composed host still installed an executor"
+        );
+        let refused = release(&tenant.db.connection, &refusing, &observed).await;
         let reject = match refused {
             SpokeResult::Reject(reject) => reject,
-            other => panic!("the host executor owned I3, so the release refuses: {other:?}"),
+            other => panic!("the host worker refused the release job: {other:?}"),
         };
         assert_eq!(reject.code, SpokeRejectCode::InternalError);
         assert_eq!(

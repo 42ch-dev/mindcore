@@ -1,0 +1,132 @@
+name: CodeQL
+
+# Repository-controlled advanced CodeQL, replacing GitHub's dynamic default
+# setup (owner-authorized). It keeps the coverage observed there: one analysis
+# per language (`actions`, `javascript-typescript`, `rust` — `javascript` and
+# `typescript` are aliases of the combined language), the `extended` query suite
+# (`security-extended`), no build, the standard hosted runner and a weekly
+# schedule. The weekly time is newly chosen; the API only reported "weekly".
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '20 14 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Same fail-closed gate as ci.yml, and the same narrow allowlist: `README*.md`
+  # at the root, Markdown under docs/ or .agents/, exactly the root `LICENSE`,
+  # exactly docs/assets/architecture.archify.json and
+  # docs/assets/architecture.svg, and `.gitkeep` under docs/ or .agents/.
+  # Markdown anywhere else (crates/ test fixtures, tooling/, .github/) is source
+  # or test input. The classifier is the one the BASE commit carries, run through
+  # tooling/ci/docs-only-gate.sh, never the pull request's copy. While the gate is
+  # being rolled out the base does not carry it yet, and the job applies the same
+  # allowlist from this workflow definition, never from a pull request file. Only
+  # a successful `true` judgement on a pull request skips the analyses; a failed,
+  # cancelled or skipped detector, a missing output, an empty change or any
+  # other path runs them.
+  docs-only:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      is-docs-only: ${{ steps.check.outputs.is-docs-only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The base tree carries the trusted gate and classifier.
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          # The merge base can sit arbitrarily far behind either end, and the
+          # clone also needs the pull request's head commit.
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+      - id: check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # The base tree carries the trusted gate and classifier. While the gate
+        # itself is being rolled out the base does not have it yet: the fallback
+        # below then applies the same judgement from this workflow definition,
+        # never from a file in the pull request's tree, and stops being executed
+        # once the base carries the gate.
+        run: |
+          set -euo pipefail
+          if [ -f tooling/ci/docs-only-gate.sh ]; then
+            result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
+          else
+            result="$(
+              bash <<'FALLBACK'
+              # >>> docs-only fallback
+              set -euo pipefail
+              base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+              [ -n "$base" ]
+              paths=$(mktemp)
+              trap 'rm -f "$paths"' EXIT
+              git diff --name-only --no-renames -z "$base" "$HEAD_SHA" >"$paths"
+              docs_only=true
+              count=0
+              while IFS= read -r -d '' path; do
+                count=$((count + 1))
+                case "$path" in
+                  docs/*.md | .agents/*.md | LICENSE) ;;
+                  docs/assets/architecture.archify.json | docs/assets/architecture.svg) ;;
+                  */.gitkeep)
+                    case "$path" in
+                      docs/* | .agents/*) ;;
+                      *) docs_only=false ;;
+                    esac
+                    ;;
+                  *)
+                    # A README is documentation only at the repository root. A
+                    # case pattern's `*` matches `/`, so `README*.md` alone would
+                    # also accept README-fixtures/input.md; test the slash first.
+                    [[ "$path" != */* && "$path" == README*.md ]] || docs_only=false
+                    ;;
+                esac
+              done <"$paths"
+              [ "$count" -gt 0 ] || docs_only=false
+              printf '%s\n' "$docs_only"
+              # <<< docs-only fallback
+          FALLBACK
+            )"
+          fi
+          printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
+
+  analyze:
+    # The job name plus the matrix keeps the check names the default setup
+    # produced: `Analyze (actions)` and its two siblings.
+    name: Analyze
+    needs: docs-only
+    if: "!cancelled() && (github.event_name != 'pull_request' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, rust]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          # All three languages are analyzed without a build, as default setup did.
+          build-mode: none
+          queries: security-extended
+      - name: Analyze
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:${{ matrix.language }}
