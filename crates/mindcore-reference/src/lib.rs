@@ -1,6 +1,6 @@
 //! Optional host-side conventions over the frame and pack contracts.
 //!
-//! All rendering entry points are side-effect free.
+//! Rendering is deterministic for a given frame and pack.
 //!
 //! Rendering belongs to the host: [`render`] and [`render_pack`] are a pure
 //! reference a host may call or replace. They read only the structures they are
