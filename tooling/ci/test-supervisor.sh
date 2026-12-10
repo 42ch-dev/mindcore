@@ -358,7 +358,7 @@ kernel_log() {
 # a quoted credential is recognizable, but keep every kernel record on one line:
 # a decoded newline would split a credential away from its label before masking.
 audit_unescape() {
-  perl -pe 's/\\(x([0-9A-Fa-f]{2})|.)/defined $2 ? ($2 eq "0a" || $2 eq "0d" ? " " : chr(hex($2))) : $1 eq "n" || $1 eq "r" ? " " : $1 eq "t" ? "\t" : $1/ge'
+  perl -pe 's/\\(x([0-9A-Fa-f]{2})|.)/defined $2 ? (hex($2) == 10 || hex($2) == 13 ? " " : chr(hex($2))) : $1 eq "n" || $1 eq "r" ? " " : $1 eq "t" ? "\t" : $1/ge'
 }
 
 # Everything the log cannot show by itself, captured before any signal is sent.
