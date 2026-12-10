@@ -1,0 +1,236 @@
+// The classifier is driven through the real script against throwaway Git
+// repositories: real commits, real merge bases, real renames.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SCRIPT = join(HERE, 'docs-only.mjs');
+
+// No dependence on the developer's global or system Git config.
+const GIT_ENV = {
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_SYSTEM: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_AUTHOR_NAME: 'test',
+  GIT_AUTHOR_EMAIL: 'test@example.invalid',
+  GIT_COMMITTER_NAME: 'test',
+  GIT_COMMITTER_EMAIL: 'test@example.invalid',
+};
+
+function sandbox() {
+  const root = mkdtempSync(join(tmpdir(), 'docs-only-'));
+  const env = { ...process.env, ...GIT_ENV };
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', env });
+    assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  git('init', '--quiet', '--initial-branch', 'main');
+  git('config', 'commit.gpgsign', 'false');
+  git('config', 'tag.gpgsign', 'false');
+  const write = (path, body = 'body\n') => {
+    const absolute = join(root, path);
+    mkdirSync(dirname(absolute), { recursive: true });
+    writeFileSync(absolute, body);
+  };
+  const commit = (message) => {
+    git('add', '--all');
+    git('commit', '--quiet', '-m', message);
+    return git('rev-parse', 'HEAD');
+  };
+  const run = (args, extraEnv = {}) =>
+    spawnSync(process.execPath, [SCRIPT, ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...env, ...extraEnv },
+    });
+  return { root, git, write, commit, run };
+}
+
+// Every case starts from a commit holding code, so only the reviewed change is
+// under test.
+function withCode(t) {
+  const s = sandbox();
+  t.after(() => rmSync(s.root, { recursive: true, force: true }));
+  s.write('crates/lib.rs', 'pub fn a() {}\n');
+  const base = s.commit('base');
+  return { ...s, base };
+}
+
+test('a change confined to documentation is true', (t) => {
+  const s = withCode(t);
+  s.write('README.md');
+  s.write('docs/guide.md');
+  s.write('.agents/specs/thing.md');
+  s.write('LICENSE', 'license\n');
+  s.write('docs/assets/architecture.archify.json', '{}\n');
+  s.write('docs/assets/architecture.svg', '<svg/>\n');
+  s.write('docs/.gitkeep', '');
+  s.write('.agents/specs/.gitkeep', '');
+  const head = s.commit('docs');
+
+  const result = s.run([s.base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
+});
+
+test('a change with documentation and code is false', (t) => {
+  const s = withCode(t);
+  s.write('README.md');
+  s.write('crates/lib.rs', 'pub fn b() {}\n');
+  const head = s.commit('docs and code');
+
+  const result = s.run([s.base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'false\n');
+});
+
+// An allowlisted suffix is not enough: an executable, workflow, script or data
+// file below a documentation tree is code.
+for (const path of [
+  'docs/run.sh',
+  'docs/ci.yml',
+  'docs/tool.mjs',
+  '.agents/specs/x.rs',
+  'docs/data.json',
+  '.gitkeep',
+]) {
+  test(`a non-documentation file keeps the change non-doc: ${path}`, (t) => {
+    const s = withCode(t);
+    s.write('README.md');
+    s.write(path, path.endsWith('.gitkeep') ? '' : 'x\n');
+    const head = s.commit('non-doc');
+
+    const result = s.run([s.base, head]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'false\n');
+  });
+}
+
+test('a source renamed into a documentation path is false', (t) => {
+  const s = withCode(t);
+  s.write('docs/.gitkeep', '');
+  s.git('mv', 'crates/lib.rs', 'docs/lib.md');
+  const head = s.commit('rename into docs');
+
+  const result = s.run([s.base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'false\n');
+});
+
+test('a documentation file renamed into a source path is false', (t) => {
+  const s = withCode(t);
+  s.write('docs/guide.md');
+  s.git('add', '--all');
+  s.git('commit', '--quiet', '-m', 'docs');
+  const base = s.git('rev-parse', 'HEAD');
+  s.git('mv', 'docs/guide.md', 'crates/guide.rs');
+  const head = s.commit('rename into source');
+
+  const result = s.run([base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'false\n');
+});
+
+test('a documentation file renamed within documentation is true', (t) => {
+  const s = withCode(t);
+  s.write('docs/guide.md');
+  s.git('add', '--all');
+  s.git('commit', '--quiet', '-m', 'docs');
+  const base = s.git('rev-parse', 'HEAD');
+  s.git('mv', 'docs/guide.md', 'docs/handbook.md');
+  const head = s.commit('rename in docs');
+
+  const result = s.run([base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
+});
+
+test('an empty change is false', (t) => {
+  const s = withCode(t);
+
+  const result = s.run([s.base, s.base]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'false\n');
+});
+
+test('an unknown SHA fails without a classification', (t) => {
+  const s = withCode(t);
+
+  const result = s.run([s.base, '0'.repeat(40)]);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+});
+
+test('a merge base ignores what only the base side changed', (t) => {
+  const s = withCode(t);
+  s.git('checkout', '--quiet', '-b', 'feature');
+  s.write('docs/feature.md');
+  const feature = s.commit('feature docs');
+  s.git('checkout', '--quiet', 'main');
+  s.write('crates/other.rs', 'pub fn c() {}\n');
+  s.write('README.md');
+  const baseTip = s.commit('base code and docs');
+
+  const result = s.run([baseTip, feature]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
+});
+
+test('names with spaces and newlines parse from the NUL-delimited list', (t) => {
+  const s = withCode(t);
+  s.write('docs/name with space.md');
+  s.write('docs/line\nbreak.md');
+  const head = s.commit('odd names');
+
+  const result = s.run([s.base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
+});
+
+test('a Git that prints a documentation path then fails never yields true', (t) => {
+  const s = withCode(t);
+  s.write('docs/guide.md');
+  const head = s.commit('docs');
+  const mergeBase = s.git('merge-base', s.base, head);
+
+  const fake = join(s.root, 'fake-bin');
+  mkdirSync(fake);
+  const script = `#!/bin/sh
+case "$1" in
+  merge-base) printf '%s\\n' '${mergeBase}' ;;
+  diff) printf 'docs/guide.md\\0'; exit 1 ;;
+esac
+exit 1
+`;
+  writeFileSync(join(fake, 'git'), script, { mode: 0o755 });
+
+  const result = s.run([s.base, head], { PATH: fake });
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+});
+
+test('a missing Git fails without a classification', (t) => {
+  const s = withCode(t);
+  const empty = join(s.root, 'empty-bin');
+  mkdirSync(empty);
+
+  const result = s.run([s.base, s.base], { PATH: empty });
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+});
+
+test('no arguments is a usage error, not a classification', (t) => {
+  const s = sandbox();
+  t.after(() => rmSync(s.root, { recursive: true, force: true }));
+
+  const result = s.run([]);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /usage/);
+});

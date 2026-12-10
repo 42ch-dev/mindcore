@@ -8,19 +8,18 @@ permissions:
   contents: read
 
 jobs:
-# A pull request whose changed files (against the merge base of its head and
-# its base) are all *.md, under docs/assets/, or exactly LICENSE cannot change
-# the `rust` job's result: that job checks Rust sources, manifests, migrations
-# and the tooling scripts, none of which read Markdown or the assets. This job
-# computes that so `rust` can skip. It runs on pull requests only: on `push`
-# the `rust` job runs anyway. If this job fails or is skipped, `rust` still
-# runs unless the run itself was cancelled, because its `if` starts with
-# `!cancelled()` — that is what keeps a failed judgement from skipping the
-# Rust job. `corpus` has no `if` and no `needs`, so this filter does not
-# skip it: linting the Markdown corpus is exactly its job.
+# A pull request whose changed files (against the merge base of its head and its
+# base) are all documentation cannot change the result of `rust` or `corpus`:
+# neither job reads Markdown or the architecture assets. `tooling/ci/docs-only.mjs`
+# decides that, fail-closed — an empty change, an invalid SHA, a git failure or any
+# non-documentation file is not pure documentation. The heavy jobs skip only when
+# the detector's job succeeded and its output is exactly `true`; a failed,
+# cancelled or skipped detector, or a missing output, runs them. This job runs on
+# pull requests only: a push always runs the heavy jobs.
   docs-only:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       is-docs-only: ${{ steps.check.outputs.is-docs-only }}
     steps:
@@ -30,32 +29,28 @@ jobs:
           # The merge base can sit arbitrarily far behind either end, so the
           # clone needs full history, not a single commit.
           fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
       - id: check
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # A failed classifier prints nothing and fails this step, so the output
+        # is never written and the heavy jobs, which also require this job's
+        # `result` to be `success`, run instead of skipping.
         run: |
-          base="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
-          docs_only=true
-          count=0
-          while IFS= read -r -d '' path; do
-            count=$((count + 1))
-            case "$path" in
-              *.md | docs/assets/* | LICENSE) ;;
-              *) docs_only=false ;;
-            esac
-          # --no-renames: a rename must surface as a deletion plus an addition,
-          # or moving a Rust source under docs/assets/ would look docs-only.
-          done < <(git diff --name-only --no-renames -z "$base" "$HEAD_SHA")
-          # An empty changed-file list must run the Rust job, not skip it.
-          [ "$count" -gt 0 ] || docs_only=false
-          echo "is-docs-only=$docs_only" >> "$GITHUB_OUTPUT"
+          result="$(node tooling/ci/docs-only.mjs "$BASE_SHA" "$HEAD_SHA")"
+          printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
   rust:
     needs: docs-only
     # A prerequisite that fails or is skipped must still let the Rust job run;
-    # `!cancelled()` sees to that and gives way only to a cancelled run.
-    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.outputs.is-docs-only != 'true')"
+    # `!cancelled()` sees to that and gives way only to a cancelled run, and the
+    # `result` guard keeps a failed detector from turning into a skip.
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,6 +103,8 @@ jobs:
         run: node tooling/migrations/check.mjs
       - name: Test the release checkers
         run: node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/release/reconcile-intents.test.mjs tooling/eval/manifest.test.mjs tooling/eval/build-corpus.test.mjs tooling/eval/validate-questions.test.mjs tooling/eval/pilot-40.test.mjs
+      - name: Test the docs-only classifier
+        run: node --test tooling/ci/docs-only.test.mjs
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         env:
           SQLX_OFFLINE: "true"
@@ -125,7 +122,12 @@ jobs:
           npm test --prefix bindings/node
 
   corpus:
+    needs: docs-only
+    # Same gate as `rust`: a pure-documentation pull request skips the corpus
+    # lint too, and every other event or detector outcome runs it.
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

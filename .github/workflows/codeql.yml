@@ -1,0 +1,76 @@
+name: CodeQL
+
+# Repository-controlled advanced CodeQL, replacing GitHub's dynamic default
+# setup (owner-authorized). It keeps the coverage observed there: one analysis
+# per language (`actions`, `javascript-typescript`, `rust` — `javascript` and
+# `typescript` are aliases of the combined language), the `extended` query suite
+# (`security-extended`), no build, the standard hosted runner and a weekly
+# schedule. The weekly time is newly chosen; the API only reported "weekly".
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '20 14 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Same fail-closed gate as ci.yml: only a successful `true` judgement on a pull
+  # request skips the analyses. A failed, cancelled or skipped detector, a missing
+  # output, an empty change or any non-documentation file runs them.
+  docs-only:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      is-docs-only: ${{ steps.check.outputs.is-docs-only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge base can sit arbitrarily far behind either end.
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+      - id: check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          result="$(node tooling/ci/docs-only.mjs "$BASE_SHA" "$HEAD_SHA")"
+          printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
+
+  analyze:
+    # The job name plus the matrix keeps the check names the default setup
+    # produced: `Analyze (actions)` and its two siblings.
+    name: Analyze
+    needs: docs-only
+    if: "!cancelled() && (github.event_name != 'pull_request' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, rust]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          # All three languages are analyzed without a build, as default setup did.
+          build-mode: none
+          queries: security-extended
+      - name: Analyze
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:${{ matrix.language }}

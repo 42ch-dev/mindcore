@@ -18,6 +18,21 @@ cargo test --locked --workspace
 Use `--locked` on every Cargo command that resolves dependencies. A dependency change carries its
 updated `Cargo.lock` in the same commit; never let a build rewrite the lockfile silently.
 
+## CI
+
+`.github/workflows/ci.yml` runs the `rust` job (the three checks above plus SQLx offline-cache
+freshness, the tooling tests and the Node binding tests) and the `corpus` job (specs/ADR lint and
+the release tooling) on every push and pull request; `.github/workflows/codeql.yml` holds the
+advanced CodeQL analyses.
+
+A pull request is documentation-only when every file between its merge base and its head is
+Markdown, the root `LICENSE`, `docs/assets/architecture.archify.json`,
+`docs/assets/architecture.svg`, or a `.gitkeep` under `docs/` or `.agents/`. The shared classifier
+is `tooling/ci/docs-only.mjs` and `node --test tooling/ci/docs-only.test.mjs` tests it. The gate
+fails closed: an empty change, an unreadable history or a detector failure runs every job. Only a
+documentation-only pull request skips `rust`, `corpus` and CodeQL, and a push always runs all of
+them.
+
 ## Decisions
 
 One decision, one ADR. When a change picks one option among real alternatives — a type boundary, a
