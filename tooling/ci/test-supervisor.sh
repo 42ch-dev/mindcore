@@ -85,7 +85,7 @@ function scrub(s,   t, i, e1, e2, end, tail, n) {
   # Unquoted values end at the first delimiter; a quoted value (single or double
   # quotes, optionally backslash-escaped) is masked whole, spaces included.
   n = 0
-  while (n++ < 1000 && match(tolower(s), /\\?"?(password|passwd|secret|token|api[_-]?key|authorization)\\?"?[[:space:]]*[=:][[:space:]]*(\\?"[^"<>]*\\?"|\\?'[^'<>]*\\?'|[^[:space:]"',;<>=]+)/)) {
+  while (n++ < 1000 && match(tolower(s), /\\?"?(password|passwd|secret|token|api[_-]?key|authorization)\\?"?[[:space:]]*[=:][[:space:]]*(\\?"([^"\\<>]|\\.)*\\?"|\\?'([^'\\<>]|\\.)*\\?'|[^[:space:]"',;<>=]+)/)) {
     t = substr(s, RSTART, RLENGTH)
     e1 = index(t, "=")
     e2 = index(t, ":")
