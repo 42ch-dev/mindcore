@@ -423,6 +423,10 @@ async fn publish_guarded<T: Send + 'static>(
                     let answer = answered
                         .take()
                         .expect("a completed fence carries its job's answer");
+                    // Q01: post-commit work belongs to the worker only when the database proved a
+                    // commit *and* the caller it works for is still there. A fence that rolled back,
+                    // or one that committed after the caller was cancelled, is the worker's release
+                    // — never a receipt the caller could not read.
                     let committed = terminal == mindcore_sqlite::FenceTerminal::Committed
                         && !cancelled.is_cancelled();
                     // The receipt phase's own entry: the fence stands and the worker's I2 has not
