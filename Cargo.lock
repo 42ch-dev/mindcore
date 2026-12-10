@@ -3151,6 +3151,7 @@ dependencies = [
  "mindcore-base",
  "mindcore-spi",
  "mindcore-spoke",
+ "mindcore-sqlite",
  "serde",
  "serde_jcs 0.4.0",
  "serde_json",

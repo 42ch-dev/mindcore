@@ -2155,9 +2155,13 @@ fn release_read_lock(mut reader: SqliteConnection) {
     })
 }
 
-/// A terminal cancelled across its own await quarantines the lease. The first poll is pending
-/// because an independent reader holds the lock the terminal needs, so the drop lands in the real
-/// cancellation window: after the statement was dispatched, before its answer.
+/// A terminal cancelled across its own await quarantines the lease: after `finish` began, before
+/// the terminal answered.
+///
+/// A commit takes the exclusive lock, so an independent reader's shared one keeps its answer owed. A
+/// rollback takes no lock at all — it discards the journal and releases what the transaction held —
+/// so no holder can keep it owed: the handle's own terminal hold pauses it after the guard decided
+/// the quarantine and before it dispatched the terminal.
 fn assert_a_pending_terminal_quarantines(rollback: bool) {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
@@ -2170,7 +2174,7 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
                 .execute(&mut *lease)
                 .await
                 .expect("create the table");
-            // The rollback journal makes the reader's shared lock block the terminal's exclusive
+            // The rollback journal makes the reader's shared lock block the commit's exclusive
             // one; the case then decides the pending poll, never the worker's speed.
             sqlx::query("PRAGMA journal_mode = DELETE")
                 .execute(&mut *lease)
@@ -2187,7 +2191,9 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
         sqlx::query("INSERT INTO guard_inflight (v) VALUES (7)").execute(&mut **guard),
     )
     .expect("stage the row");
-    let reader = hold_read_lock(&path, "SELECT COUNT(*) FROM guard_inflight");
+    // Only the commit needs a holder: it waits for the exclusive lock the reader's shared one blocks.
+    let reader = (!rollback).then(|| hold_read_lock(&path, "SELECT COUNT(*) FROM guard_inflight"));
+    let hold = rollback.then(|| handle.hold_next_finish());
 
     let (_counter, waker) = counting_waker();
     let mut terminal: Pin<Box<dyn Future<Output = Result<(), sqlx::Error>>>> = if rollback {
@@ -2195,18 +2201,37 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
     } else {
         Box::pin(guard.commit())
     };
-    // The terminal drains the command channel first, so it only reaches the worker on a later poll;
-    // the reader keeps its answer owed from there. The recorded suspension proves the cancel below
-    // lands while the terminal is in flight.
-    wait_until(|| {
-        assert!(
-            poll_once(&mut terminal, &waker).is_pending(),
-            "the reader holds the terminal's answer"
+    if let Some(hold) = hold.as_ref() {
+        // The held terminal answers `Pending` from the guard's own pause, never from the worker, so
+        // the cancel below lands after `finish` began and before the terminal was dispatched.
+        while !hold.entered() {
+            assert!(
+                poll_once(&mut terminal, &waker).is_pending(),
+                "the terminal is held before it dispatches"
+            );
+        }
+        assert_eq!(
+            handle.terminal_suspensions(),
+            0,
+            "the cancel lands before the terminal reaches the worker"
         );
-        handle.terminal_suspensions() >= 1
-    });
-    // Cancelled like an outer deadline would, with the terminal already dispatched.
+    } else {
+        // The terminal drains the command channel first, so it only reaches the worker on a later
+        // poll; the reader keeps its answer owed from there. The recorded suspension proves the
+        // cancel below lands while the terminal is in flight.
+        while handle.terminal_suspensions() == 0 {
+            assert!(
+                poll_once(&mut terminal, &waker).is_pending(),
+                "the reader holds the terminal's answer"
+            );
+        }
+    }
+    // Cancelled like an outer deadline would, with `finish` in flight.
     drop(terminal);
+    if let Some(hold) = hold.as_ref() {
+        // The cancelled finish left its arm behind; clearing it must not need the dropped future.
+        hold.release();
+    }
     assert!(
         lease.is_retired(),
         "a cancelled terminal quarantines the lease"
@@ -2220,7 +2245,9 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
         "the lease return waited on the worker instead of closing the connection: {waited:?}"
     );
     assert_refused_after_return(&handle);
-    release_read_lock(reader);
+    if let Some(reader) = reader {
+        release_read_lock(reader);
+    }
     LocalExecutor::run(store.close());
 
     let mut reopened = futures_executor::block_on(SqliteConnection::connect_with(
@@ -2233,7 +2260,12 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
     .expect("count the rows");
     futures_executor::block_on(reopened.close()).expect("close the reopened connection");
     if rollback {
-        assert_eq!(count, 0, "the rollback in flight discarded the staged row");
+        // The cancel left the rollback undispatched, so the staged row was still in the transaction
+        // the quarantined close rolled back.
+        assert_eq!(
+            count, 0,
+            "the aborted transaction's row is gone with the close"
+        );
     } else {
         // The commit was already dispatched, so it lands once the reader releases. Quarantine
         // guarantees that no later acquisition is served, never that the statement's outcome is
