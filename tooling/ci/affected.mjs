@@ -312,9 +312,10 @@ export function classify({ event, paths, metadata, tree, rootDir = process.cwd()
         return full(`cargo tree failed for the selection: ${error.message}`);
       }
       const missing = [];
-      // Every member present in both trees is compared, not only the selected
-      // ones: a dependency's features can be lowered by leaving out a member
-      // that enabled them, and only the full graph shows the difference.
+      // Every workspace member present in both trees is compared, not only
+      // selected roots: an unselected dependency member can lose features when
+      // another member stops activating them. External packages are excluded by
+      // graph.members; workspace dependencies remain fail-closed.
       for (const name of [...graph.members.keys()].sort()) {
         if (!subsetTree.has(name)) continue;
         const available = subsetTree.get(name);
