@@ -108,7 +108,7 @@ impl WorkflowTools {
             .map(|(capability_id, description, input, output)| {
                 self.install(
                     capability_id,
-                    descriptor(capability_id, description, input(), output()),
+                    descriptor(capability_id, &description, input(), output()),
                 )
             })
             .collect()
@@ -121,7 +121,7 @@ impl WorkflowTools {
         Self::advertised()
             .into_iter()
             .map(|(capability_id, description, input, output)| {
-                descriptor(capability_id, description, input(), output())
+                descriptor(capability_id, &description, input(), output())
             })
             .collect()
     }
@@ -137,29 +137,33 @@ impl WorkflowTools {
 
     /// The one list both advertisement and installation read.
     #[allow(clippy::type_complexity)]
-    fn advertised() -> [(&'static str, &'static str, fn() -> Value, fn() -> Value); 4] {
+    fn advertised() -> [(&'static str, String, fn() -> Value, fn() -> Value); 4] {
         [
             (
                 RECALL_CONTEXT,
-                "Recall a context pack under a token budget.",
+                "Recall a context pack under a token budget.".to_string(),
                 recall_input,
                 recall_output,
             ),
             (
                 ABSORB,
-                "Capture candidates and settle what each one becomes.",
+                "Capture candidates and settle what each one becomes.".to_string(),
                 absorb_input,
                 absorb_output,
             ),
             (
                 DELIBERATE,
-                "Derive a validated verdict over supplied evidence.",
+                format!(
+                    "Derive a validated verdict over supplied evidence. `timeout_ms` is the \
+                     budget the admitted pre-check and the workflow share, clamped to \
+                     {MAX_DELIBERATE_BUDGET_MS} ms."
+                ),
                 deliberate_input,
                 deliberate_output,
             ),
             (
                 READ_COGNITION,
-                "Read a Mind's current judgment and its derived mind state.",
+                "Read a Mind's current judgment and its derived mind state.".to_string(),
                 read_cognition_input,
                 read_cognition_output,
             ),
@@ -1381,6 +1385,11 @@ async fn absorb(
     }
 }
 
+/// The longest budget a client may hold this tool for. `deliberate` answers at this ceiling, so no
+/// client can keep an admission worker (and the responder session behind it) busy past it, and the
+/// advertised `timeout_ms` maximum is this same number.
+const MAX_DELIBERATE_BUDGET_MS: u64 = 60_000;
+
 /// The budget the workflow still has after `spent`: a pre-check that consumed the request's
 /// deadline leaves `None`, and a zero remainder is spent rather than an empty allowance.
 fn remaining_budget(budget: Duration, spent: Duration) -> Option<Duration> {
@@ -1408,6 +1417,11 @@ async fn within<T>(
     .await
 }
 
+/// Test-only: the one space whose admission panics on the worker, so the failure channel is
+/// exercised without a store fault.
+#[cfg(test)]
+const PANICKING_SPACE: &str = "spc_panic";
+
 /// The admitted carrier a deliberate write binds to, read on the host's worker rather than on the
 /// awaiting caller.
 ///
@@ -1415,6 +1429,10 @@ async fn within<T>(
 /// keeps it outliving a caller timeout: the timeout stops only this wait, while the guard is
 /// completed on the worker. A guard dropped mid-transaction would quarantine the host's shared
 /// store and every later workflow tool on the same route would refuse.
+///
+/// A worker that never answered would read as that deadline, so its answer is unconditional: an
+/// unwind — which is how the lease and guard code signal state it cannot prove — and a thread the
+/// host refused both answer this invocation with their own typed refusal.
 async fn admitted_carrier_on_host(
     connection: &ConnectionHandle,
     principal_id: &str,
@@ -1430,14 +1448,54 @@ async fn admitted_carrier_on_host(
     // worker is completing itself.
     let answer = Arc::new(AdmissionAnswer::default());
     let worker = Arc::clone(&answer);
-    std::thread::spawn(move || {
-        worker.send(LocalExecutor::run(mindcore_spoke::admitted_carrier_entry(
-            &connection,
-            &principal_id,
-            &space_id,
-        )));
-    });
+    let started = std::thread::Builder::new()
+        .name("mindcore-admit".into())
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                if space_id == PANICKING_SPACE {
+                    panic!("the admission worker panics on the test's own space");
+                }
+                LocalExecutor::run(mindcore_spoke::admitted_carrier_entry(
+                    &connection,
+                    &principal_id,
+                    &space_id,
+                ))
+            }))
+            .unwrap_or_else(|_| Err(admission_panicked()));
+            worker.send(outcome);
+        });
+    if let Err(error) = started {
+        return Err(admission_worker_refused(&error));
+    }
     answer.recv().await
+}
+
+/// The worker unwound before it answered. The lease code signals its state by unwinding, so the
+/// admission's own outcome is unknown — answered as uncertain, never as the retryable deadline a
+/// caller would read as "the store is merely slow" and repeat against a quarantined connection.
+fn admission_panicked() -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::OutcomeUncertain,
+        message: "the admission worker did not answer; the store's state is unknown".into(),
+        details: Some(Map::from_iter([
+            ("kind".to_string(), json!("admission_worker_panicked")),
+            ("retry_class".to_string(), json!("uncertain")),
+        ])),
+    }
+}
+
+/// The host refused the worker a thread before the admission started: nothing was read and nothing
+/// is pending, so this is the terminal internal refusal and the handler itself never panics.
+fn admission_worker_refused(error: &std::io::Error) -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: format!("the admission worker could not start: {error}"),
+        details: Some(Map::from_iter([(
+            "kind".to_string(),
+            json!("admission_worker_unavailable"),
+        )])),
+    }
 }
 
 /// One admission worker's answer, woken into the caller's task.
@@ -1498,7 +1556,14 @@ async fn deliberate(
         Ok(arguments) => arguments,
         Err(reject) => return SpokeResult::Reject(reject),
     };
-    let budget = Duration::from_millis(arguments.timeout_ms.get() as u64);
+    // The caller's value is a request, not the wait: a budget above the ceiling is clamped to it,
+    // so no client can pin this invocation's worker for longer than the advertised maximum.
+    let budget = Duration::from_millis(
+        arguments
+            .timeout_ms
+            .get()
+            .min(MAX_DELIBERATE_BUDGET_MS as usize) as u64,
+    );
     let started = Instant::now();
     let carrier_entry_id = match within(
         services.timer(),
@@ -2147,7 +2212,11 @@ fn deliberate_input() -> Value {
                     },
                 },
             },
-            "timeout_ms": { "type": "integer", "minimum": 1 },
+            "timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_DELIBERATE_BUDGET_MS,
+            },
         },
     });
     schema["definitions"] = Value::Object(cognition_definitions(&["CognitionTarget"]));
