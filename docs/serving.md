@@ -19,6 +19,12 @@ the assembled surface advertises.
   single-instance lock, the store, the journal root, the Unix-socket listener and the drain — and
   supplies what the runtime leaves to a host.
 
+The Connect seam is a Cargo feature, not the default. `mindcore-runtime`, `mindcore-spoke` and
+`mindcore-sqlite` compile it only with `serving`; their default closure links neither
+`spoke-connect` nor `libp2p`, and the daemon enables the feature on all three. An embedding host
+that serves a peer selects it and supplies the transport, identity, admission and publisher itself;
+one that only calls the facade keeps the default features and links no transport.
+
 Every form reads and writes the same store through `mindcore-sqlite`, and the cross-process
 contract is SPOKE Connect. No HTTP surface exists.
 
@@ -80,8 +86,8 @@ The phases run in one order, and every phase begins only after the previous one 
    the surface's handlers are registered, so a peer cannot establish a session into an empty
    handler registry.
 7. On `SIGTERM` or `SIGINT`, drain: close every live session, stop accepting, remove the socket
-   name — only while it is still the socket this daemon bound — close the pool and release the
-   lock. A clean drain exits `0`.
+   name — only while it is still the socket this daemon bound — close the store's connection and
+   release the lock. A clean drain exits `0`.
 
 A second instance on the same store is refused by the lock and exits `2`; every other start
 failure exits `1`. A store reachable under more than one name is refused rather than locked. A
@@ -126,22 +132,38 @@ tools are derived from what is served; the daemon supplies no capability string 
 ## What the runtime assembles
 
 ```rust
-use mindcore_runtime::MindcoreServe;
+use std::sync::Arc;
 
-let serve = MindcoreServe::new(
-    store,
-    false, // matches the memory adapter's reflection setting
-    |targets| {
-        // Must publish every staged target. Returning Ok(()) without writing loses them.
-        publish_journal_targets(targets)
-    },
+use mindcore_runtime::{MindcoreServe, TenantAuthorities, TenantRepos};
+use spoke_operations::SpokeResult;
+
+// The host already opened the store and its authority root. `TenantAuthorities` caches one
+// authority database per tenant; `TenantRepos` is the document-store cache built over it.
+let tenants = Arc::new(match TenantAuthorities::open(authority_root).await {
+    SpokeResult::Ok(tenants) => tenants,
+    SpokeResult::Reject(reject) => return Err(reject.into()),
+});
+let repos = Arc::new(
+    TenantRepos::new(Arc::clone(&tenants)).with_host_services(store.host_services().clone()),
 );
+
+let serve = match MindcoreServe::new(store, tenants, repos, false, |targets| {
+    // Must publish every staged target. Returning Ok(()) without writing loses them.
+    publish_journal_targets(targets)
+}) {
+    SpokeResult::Ok(serve) => serve,
+    SpokeResult::Reject(reject) => return Err(reject.into()),
+};
 ```
 
-`reflections` matches the memory adapter instance the host serves. `publish` is the host's journal
-publisher: a settlement leg without one is refused by the binding, and the runtime never supplies a
-no-op. The engine runs on the same pool the store serves, so a tool call and a registry read see
-one snapshot boundary; it never opens a transaction across provider work.
+`tenants` is the host's authority cache, and `repos` the one document-store cache over that host's
+tenants, composed with the store's own `HostServices`: the constructor refuses an assembly whose
+store and cache were composed twice. `crates/mindcore-runtime/tests/loopback.rs` composes its
+surface from the same pair. `reflections` matches the memory adapter instance the host serves.
+`publish` is the host's journal publisher: a settlement leg without one is refused by the binding,
+and the runtime never supplies a no-op. The engine runs on the same connection the store serves, so
+a tool call and a registry read see one snapshot boundary; it never opens a transaction across
+provider work.
 
 ### Fill `ServeFaces`
 
@@ -161,8 +183,10 @@ scope's `scope_id`), admission maps the peer to its `Principal`, and the Mind's 
 the collection and the carrier. No host-supplied field selects a collection per principal.
 
 The knowledge, history and adoption admissions are synchronous callbacks that Connect runs on its
-blocking pool; they drive the store through `Handle::block_on`, so the host must run the responder
-on a **multi-thread** runtime. A single-thread runtime cannot run the callback's store read.
+blocking pool; each drives its own store read through a runtime-neutral local driver on the calling
+thread, so it needs no Tokio handle of its own. The host still runs its transport tasks and signals
+on the runtime it chose — the reference daemon uses a multi-thread Tokio runtime and composes its
+`HostServices` from it.
 
 ### Assemble, then register
 

@@ -96,6 +96,7 @@ mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 spoke-operations = "0.20.0"
 spoke-schemas = "0.20.0"
+# 本示例用 Tokio 驱动 future；库本身不要求任何 runtime。
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
@@ -161,6 +162,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+```
+
+`MindStore::open` 默认使用单线程的 host services，facade 从不查找 runtime：上面的 `tokio` 只是
+本示例在宿主侧选用的 driver，用 `#[tokio::main]` 来方便地轮询 future。自带 executor 的宿主通过
+`open_with_services` 提供 `HostServices`；纯同步宿主可以自行驱动同一批 future，
+`crates/mindcore-consumer-tests/tests/host_runtime.rs` 证明了这一点——它在裸 poll 循环上打开、写入、
+读取、关闭并重开一个默认 feature 的 store，并在完全没有 runtime 的情况下跑通一次 workflow deadline：
+
+```sh
+cargo test --locked -p mindcore-consumer-tests --test host_runtime
 ```
 
 facade 路径——创建 Mind、capture、review、recall、写入 carrier 并读取推导出的 judgment，以及在
@@ -271,12 +282,24 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
 提供的能力推导，而不是来自宿主传入的字符串；runtime 也拒绝替宿主臆造只有宿主才能决定的东西——
 transport、身份、准入与 journal publisher。提供同样东西的嵌入式宿主自行构建 responder，无需 daemon。
 
+Connect 表面是 opt-in 的，不在默认构建里。`mindcore-runtime`、`mindcore-spoke` 与
+`mindcore-sqlite` 只在各自的 `serving` feature 下编译它，默认闭包不链接 `spoke-connect` 与
+`libp2p`，而 `mindcore-daemon` 在三个 crate 上都启用了该 feature。只调用 facade 的宿主保留默认
+feature，不编译任何 transport；要服务对端的宿主自行选用 `serving`，并自己提供 transport、身份、
+准入与 publisher。
+
 宿主承担的义务、`ServeFaces` 的字段与实际提供的操作清单见 [docs/serving.md](docs/serving.md)。
 
 ## 存储与保证
 
-- **单一嵌入式存储。** `mindcore-sqlite` 通过 `MindStore::open` 在单连接池与一个内嵌 migration 上
-  打开该 SQLite 文件，启用 WAL、外键与 busy timeout。
+- **单一嵌入式存储，单一 owner。** `mindcore-sqlite` 通过 `MindStore::open` 在一条连接与一套只追加的
+  内嵌 migration 集合上打开该 SQLite 文件，启用 WAL、外键与 busy timeout。一个进程内，同一个 canonical
+  文件只有一个 owner：第二次独立打开会回答 `StoreError::AlreadyOpen` 且不触碰该文件，store 连接句柄的
+  clone 共享这一条连接与这个 owner，`close` 释放它之后下一次 `open` 可以重开该文件。open lock 是
+  advisory 的，只覆盖初始化窗口：协作的打开者在这一窗口内串行完成分类与 migration，它不是生命周期锁；
+  `MindStore` 不提供跨进程的生命周期互斥——单 owner 规则只在进程内生效。store 路径上的符号链接会以
+  `InvalidInput` 拒绝而不会被跟随，因此它的目标与链接不会被当成两个数据库。daemon 有自己的单实例锁；
+  让两个进程同时使用同一个文件不受支持。
 - **幂等写入。** 重复的 idempotency key 会重新返回已记录的结果，而不是再次执行；重放读取的是
   receipt，而不是重跑操作。
 - **条件修订。** `expected_base_revision` 让每次 knowledge 更新成为 compare-and-swap，拒绝不会改动
@@ -301,11 +324,13 @@ transport、身份、准入与 journal publisher。提供同样东西的嵌入�
 - **没有 HTTP 表面。** 本仓库不含任何 HTTP listener、route 或 request type；跨进程契约是
   SPOKE Connect。
 - **尚无数据搬迁。** 把既有 store 或 provider 迁入 Mindcore 尚未实现，也没有升级工具。
-- **每个数据库文件一个 store。** 每个打开的 `MindStore` 拥有一个连接池，同一文件上开两个 store
-  不受支持；daemon 的锁就是单个进程维持这一点的办法。
+- **每个数据库文件一个进程。** 单 owner 规则是进程内的：库不会检测同一 canonical 文件上的第二个进程，
+  这样运行不受支持；daemon 的单实例锁是对端形态保持单进程的方式。
 - **addon 需要构建，不在发布物里。** `bindings/node` 从 `target/{debug,release}` 或
   `MINDCORE_BINDING_PATH` 指定的路径加载 `libmindcore_binding`；构建命令为
   `cargo build -p mindcore-binding`。
+- **nshm 属于未来工作。** `mindcore-nshm` 是提议中的 native module 形态，在当前 HEAD 尚未实现，
+  也没有对应 crate；上面的 Node addon 仍然保留，任何 proposed ADR 都尚未生效。
 
 ## 贡献与变更日志
 
