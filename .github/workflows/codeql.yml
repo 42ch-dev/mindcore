@@ -7,8 +7,14 @@ name: CodeQL
 # (`security-extended`), no build, the standard hosted runner and a weekly
 # schedule. The weekly time is newly chosen; the API only reported "weekly".
 on:
+  # Same coverage as ci.yml: one analysis per pull request head, per
+  # merge-queue entry and per push to main; a feature-branch push runs nothing
+  # here because its pull request already analyzed the same head commit.
   push:
+    branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: '20 14 * * 1'
   workflow_dispatch:
@@ -26,9 +32,9 @@ jobs:
   # tooling/ci/docs-only-gate.sh, never the pull request's copy. While the gate is
   # being rolled out the base does not carry it yet, and the job applies the same
   # allowlist from this workflow definition, never from a pull request file. Only
-  # a successful `true` judgement on a pull request skips the analyses; a failed,
-  # cancelled or skipped detector, a missing output, an empty change or any
-  # other path runs them.
+  # a successful `true` judgement on a pull request skips the analyses; a push, a
+  # merge group (no pull-request payload), a failed, cancelled or skipped
+  # detector, a missing output, an empty change or any other path runs them.
   docs-only:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest

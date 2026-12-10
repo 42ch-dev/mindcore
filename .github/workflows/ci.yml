@@ -1,8 +1,14 @@
 name: CI
 
 on:
+  # Every pull request head, every merge-queue entry and every push to main is
+  # covered exactly once; a feature-branch push produces no run here, because
+  # its pull request already ran the same jobs on the same head commit.
   push:
+    branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -12,9 +18,9 @@ jobs:
 # base) are all documentation cannot change the result of `rust`: it checks Rust
 # sources, manifests, migrations and tooling scripts, none of which read Markdown
 # or the architecture assets. `corpus` does read Markdown — it lints
-# `.agents/specs` and `.agents/adr` — so it runs on every pull request and every
-# push, pure documentation included (issue #169): a malformed spec or ADR must
-# fail before merge, not after.
+# `.agents/specs` and `.agents/adr` — so it runs on every pull request, merge
+# group and main push, pure documentation included (issue #169): a malformed
+# spec or ADR must fail before merge, not after.
 #
 # "Documentation" is the narrow allowlist in tooling/ci/docs-only.mjs — `README*.md`
 # at the root, Markdown under docs/ or .agents/, exactly the root `LICENSE`,
@@ -32,7 +38,9 @@ jobs:
 # same allowlist from this workflow definition, never from a pull request file.
 # `rust` skips only when the detector's job succeeded and its output is exactly
 # `true`; a failed, cancelled or skipped detector, or a missing output, runs it.
-# This job runs on pull requests only: a push runs `rust` as well.
+# This job runs on pull requests only: a push has no pull-request comparison to
+# make, and a merge group carries its own base and head SHAs but no pull-request
+# payload, so both skip the detector here and `rust` runs.
   docs-only:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -201,8 +209,9 @@ jobs:
           retention-days: 7
 
   corpus:
-    # Runs on every pull request and every push, pure documentation included:
-    # this job lints the Markdown that the `docs-only` gate would otherwise skip.
+    # Runs on every pull request, merge group and main push, pure documentation
+    # included: this job lints the Markdown that the `docs-only` gate would
+    # otherwise skip.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
