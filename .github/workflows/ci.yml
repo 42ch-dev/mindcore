@@ -105,12 +105,18 @@ jobs:
         run: node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/release/reconcile-intents.test.mjs tooling/eval/manifest.test.mjs tooling/eval/build-corpus.test.mjs tooling/eval/validate-questions.test.mjs tooling/eval/pilot-40.test.mjs
       - name: Test the docs-only classifier
         run: node --test tooling/ci/docs-only.test.mjs
+      - name: Test the test supervisor
+        run: bash tooling/ci/test-supervisor.test.sh
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         env:
           SQLX_OFFLINE: "true"
-      - run: cargo test --locked --workspace
+      # The supervisor keeps this exact Cargo selection and libtest parallelism,
+      # adds a hard deadline below the job timeout, and leaves the hang
+      # diagnostics the artifact step below uploads.
+      - name: workspace tests
         env:
           SQLX_OFFLINE: "true"
+        run: bash tooling/ci/test-supervisor.sh cargo test --locked --workspace
       - name: binding
         env:
           SQLX_OFFLINE: "true"
@@ -120,6 +126,17 @@ jobs:
           # fails, rather than skips, when either is absent.
           npm ci --prefix bindings/node --no-audit --no-fund
           npm test --prefix bindings/node
+      # Runs after a failure or cancellation, when the supervisor's diagnostics
+      # directory holds the useful evidence. `runner.temp` is RUNNER_TEMP, the
+      # base of the supervisor's default ${RUNNER_TEMP:-/tmp}/mindcore-test-diagnostics.
+      - name: Upload test diagnostics
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          # Artifacts are immutable per run, so a re-run needs its own name.
+          name: test-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mindcore-test-diagnostics
+          retention-days: 7
 
   corpus:
     needs: docs-only
