@@ -723,7 +723,10 @@ fn gated_extractor(
         let (lock, wake) = &*release;
         let deadline = std::time::Instant::now() + GATE_TIMEOUT;
         let mut released = lock.lock().expect("the release gate");
-        while !*released {
+        loop {
+            if *released {
+                break;
+            }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 timed_out.store(true, Ordering::SeqCst);
@@ -731,14 +734,16 @@ fn gated_extractor(
                     "the provider gate timed out".to_owned(),
                 ));
             }
-            let (next, expired) = wake.wait_timeout(released, left).expect("the release gate");
-            released = next;
-            if expired.timed_out() && !*released {
+            let (guard, expired) = wake.wait_timeout(released, left).expect("the release gate");
+            // An expired wait is a timeout whatever the release flag says: a late release must
+            // never hide the gap the test is waiting on.
+            if expired.timed_out() {
                 timed_out.store(true, Ordering::SeqCst);
                 return Err(SpiError::ReasonerFailed(
                     "the provider gate timed out".to_owned(),
                 ));
             }
+            released = guard;
         }
         Ok(json!({ "claims": [] }))
     })
