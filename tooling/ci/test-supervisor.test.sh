@@ -358,7 +358,7 @@ check "backtraces: seven-relevant fixture recorded seven attempts" \
 # Restricted PATH with the utilities the supervisor needs and no debugger.
 BIN=$TMP/bin
 mkdir -p "$BIN"
-for tool in sh date sleep tail head tee ps awk tr sort sed grep cat mkdir mktemp mkfifo rm wc; do
+for tool in sh date sleep tail head tee ps awk tr sort sed grep cat mkdir mktemp mkfifo rm wc perl; do
   # type -P bypasses the shell's preloaded builtins and yields the real file.
   tool_path=$(type -P "$tool") && ln -s "$tool_path" "$BIN/$tool"
 done
@@ -368,6 +368,12 @@ PATH=$BIN CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 CI_TEST_DIAGNOS
   "$BASH_BIN" "$SUPERVISOR" /bin/sh -c 'sleep 300' >/dev/null 2>&1
 check "missing gdb: deadline still fails the run" test "$?" -eq 124
 check "missing gdb: absence recorded in diagnostics" contains "$nodbg_dir/diagnostics.txt" 'not installed'
+
+# --- a missing decoder is a loud preflight failure, never a silent gap -------
+rm "$BIN/perl"
+PATH=$BIN CI_TEST_DIAGNOSTICS_DIR="$nodbg_dir" "$BASH_BIN" "$SUPERVISOR" /bin/true >"$TMP/no-perl.console" 2>&1
+check "missing perl: preflight exits 2" test "$?" -eq 2
+check "missing perl: required dependency named" contains "$TMP/no-perl.console" 'ps, awk and perl are required'
 
 # --- default artifact directory follows RUNNER_TEMP ------------------------
 RUNNER_TEMP=$TMP/runner-temp run_sup '' /bin/sh -c 'echo default-dir' >/dev/null 2>&1

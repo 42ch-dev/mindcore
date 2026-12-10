@@ -62,8 +62,8 @@ DMESG_TAIL=60
 STACK_LINES=16
 
 mkdir -p "$DIAG_DIR" || { echo "supervisor: cannot create $DIAG_DIR" >&2; exit 2; }
-if ! command -v ps >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
-  echo "supervisor: ps and awk are required to supervise and mask the output" >&2
+if ! command -v ps >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1 || ! command -v perl >/dev/null 2>&1; then
+  echo "supervisor: ps, awk and perl are required to supervise and mask the output" >&2
   exit 2
 fi
 : >"$LOG"
@@ -358,7 +358,7 @@ kernel_log() {
 # a quoted credential is recognizable; this only feeds the scrubber, not stored
 # kernel evidence.
 audit_unescape() {
-  perl -pe 's/\\x([0-9A-Fa-f]{2})/chr(hex($1))/ge; s/\\n/\n/g; s/\\t/\t/g'
+  perl -pe 's/\\(x([0-9A-Fa-f]{2})|.)/defined $2 ? chr(hex($2)) : $1 eq "n" ? "\n" : $1 eq "t" ? "\t" : $1/ge'
 }
 
 # Everything the log cannot show by itself, captured before any signal is sent.
