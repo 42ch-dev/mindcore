@@ -31,6 +31,7 @@ use mindcore_spi::{
     PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
 };
 use mindcore_spoke::entry::batch::{self, BatchIdentity, BatchState, DocumentItem, Family};
+use mindcore_spoke::entry::receipt::{self as receipts, Receipt};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindHistoryReads;
@@ -332,6 +333,29 @@ async fn imports_plain_text_and_metadata_free_markdown_byte_exactly_after_reopen
     assert_eq!(replay.documents, result.documents);
     assert_eq!(replay.request_id, result.request_id);
     assert_eq!(replay.request_digest, result.request_digest);
+
+    // The receipt lookup is keyed by the caller's own request id and answers the outcomes that id
+    // committed.
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
+    match ok(receipts::receipt(
+        &fixture.store.connection(),
+        &documents,
+        fixture.handle.row().knowledge.collection.as_str(),
+        OWNER,
+        &result.request_id,
+    )
+    .await)
+    {
+        Receipt::Committed(outcomes) => {
+            let published: BTreeSet<&str> = outcomes
+                .iter()
+                .filter(|outcome| outcome.published)
+                .map(|outcome| outcome.entry_id.as_str())
+                .collect();
+            assert_eq!(published, BTreeSet::from(["spec.alpha", "spec.beta"]));
+        }
+        other => panic!("the committed import answers its own receipt: {other:?}"),
+    }
 
     // A reopened handle reads the same pinned versions.
     drop(fixture.handle);
@@ -1423,6 +1447,20 @@ async fn start_refuses_without_a_receipt_that_names_the_committed_documents() {
         rejected(fixture.handle.start_ingest(&unknown).await).code,
         SpokeRejectCode::InvalidInput
     );
+    // The same lookup the run just made answers from the caller's request id alone.
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
+    assert_eq!(
+        ok(receipts::receipt(
+            &fixture.store.connection(),
+            &documents,
+            fixture.handle.row().knowledge.collection.as_str(),
+            OWNER,
+            "req-never-decided",
+        )
+        .await),
+        Receipt::Unknown,
+        "an id the gate never decided has no receipt"
+    );
     assert_eq!(
         rejected(fixture.handle.ingest_status("run-unknown").await).code,
         SpokeRejectCode::NotFound,
@@ -1670,6 +1708,7 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     }])
     .to_string();
     let incomplete_digest = "a".repeat(64);
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
     sqlx::query(
         "INSERT INTO write_intents (collection, principal_id, request_id, session_id, \
          request_digest, tool, compiler, targets, dependencies, state, attempt, attempt_seq, \
@@ -1689,6 +1728,23 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     .await
     .expect("a stored incomplete receipt");
 
+    // The caller's request id answers the persisted state, never the journal's own account.
+    assert!(
+        matches!(
+            ok(receipts::receipt(
+                &fixture.store.connection(),
+                &documents,
+                collection.as_str(),
+                OWNER,
+                "req-incomplete",
+            )
+            .await),
+            Receipt::Incomplete(outcomes)
+                if outcomes.len() == 1 && outcomes[0].entry_id == "spec.absent" && !outcomes[0].published
+        ),
+        "a settled receipt names an unpublished target"
+    );
+
     let mut request = run_request("run-incomplete", imported.clone(), "Never.");
     request.import.request_id = "req-incomplete".to_owned();
     request.import.request_digest = incomplete_digest;
@@ -1700,7 +1756,6 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     );
 
     // `in_flight`: a live attempt can still publish, so the gate has no terminal receipt yet.
-    let documents = ok(fixture.repos.for_tenant(TENANT).await);
     let attempt = documents.begin_attempt().await.expect("a live attempt").0;
     let in_flight_digest = "b".repeat(64);
     sqlx::query(
@@ -1721,6 +1776,23 @@ async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
     .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("a staging intent over a live attempt");
+
+    // The same request id answers the derived live state: no terminal receipt is stored, and the
+    // intent's own record is what the lookup reads.
+    assert!(
+        matches!(
+            ok(receipts::receipt(
+                &fixture.store.connection(),
+                &documents,
+                collection.as_str(),
+                OWNER,
+                "req-in-flight",
+            )
+            .await),
+            Receipt::InFlight
+        ),
+        "a live attempt is in flight, never a stored terminal state"
+    );
 
     let mut request = run_request("run-in-flight", imported, "Never.");
     request.import.request_id = "req-in-flight".to_owned();
