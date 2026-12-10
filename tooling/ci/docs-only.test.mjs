@@ -203,7 +203,7 @@ test('a Git that prints a documentation path then fails never yields true', (t) 
   mkdirSync(fake);
   const script = `#!/bin/sh
 case "$1" in
-  merge-base) printf '%s\\n' '${mergeBase}' ;;
+  merge-base) printf '%s\\n' '${mergeBase}'; exit 0 ;;
   diff) printf 'docs/guide.md\\0'; exit 1 ;;
 esac
 exit 1
@@ -213,6 +213,9 @@ exit 1
   const result = s.run([s.base, head], { PATH: fake });
   assert.notEqual(result.status, 0);
   assert.equal(result.stdout, '');
+  // The merge base succeeded; the failure is the diff that printed a
+  // documentation path first.
+  assert.match(result.stderr, /git diff .* failed/);
 });
 
 test('a missing Git fails without a classification', (t) => {
