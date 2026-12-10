@@ -12,7 +12,7 @@ use std::any::Any;
 use std::future::{ready, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -511,38 +511,46 @@ struct BareTimer;
 impl Timer for BareTimer {
     fn sleep(&self, duration: Duration) -> DeadlineTimer {
         DeadlineTimer::new(Box::pin(Sleeper {
-            state: Arc::new(Mutex::new(SleepState {
-                deadline: Instant::now() + duration,
-                expired: false,
-                armed: false,
-                waker: None,
-            })),
+            state: Arc::new((
+                Mutex::new(SleepState {
+                    deadline: Instant::now() + duration,
+                    expired: false,
+                    stopped: false,
+                    armed: false,
+                    waker: None,
+                }),
+                Condvar::new(),
+            )),
         }))
     }
 }
 
-/// The deadline one sleeper waits on: the expiry, whether the sleeper is armed, and the latest
-/// waiter. Every field is read and written under the same lock, so the expiry and a registration
-/// can never cross each other unheard.
+/// The deadline one sleeper waits on: the expiry, the drop stop, whether the sleeper is armed, and
+/// the latest waiter. Every field is read and written under the same lock, so the expiry, the stop
+/// and a registration can never cross each other unheard.
 struct SleepState {
     deadline: Instant,
     expired: bool,
+    /// Set by dropping the timer: the sleeper exits without waiting for the deadline.
+    stopped: bool,
     armed: bool,
     /// The latest waiter: each pending poll replaces it and the sleeper takes it at expiry.
     waker: Option<Waker>,
 }
 
-/// One default-host deadline: polls read the clock and keep the latest waiter, the sleeper ends it.
+/// One default-host deadline: polls read the clock and keep the latest waiter, the sleeper ends it,
+/// and dropping the wait stops the sleeper immediately instead of leaving it parked to the deadline.
 struct Sleeper {
-    state: Arc<Mutex<SleepState>>,
+    state: Arc<(Mutex<SleepState>, Condvar)>,
 }
 
 impl Future for Sleeper {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let mut state = self.state.lock().expect("the default host's deadline");
-        if state.expired || Instant::now() >= state.deadline {
+        let (lock, _) = &*self.state;
+        let mut state = lock.lock().expect("the default host's deadline");
+        if state.expired || state.stopped || Instant::now() >= state.deadline {
             state.expired = true;
             state.waker = None;
             return Poll::Ready(());
@@ -554,15 +562,33 @@ impl Future for Sleeper {
             std::thread::Builder::new()
                 .name("mindcore-deadline".to_owned())
                 .spawn(move || {
-                    let deadline = shared.lock().expect("the default host's deadline").deadline;
-                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    #[cfg(test)]
+                    let _active = crate::host::tests::sleepers::active();
+                    let (lock, wake) = &*shared;
+                    let mut state = lock.lock().expect("the default host's deadline");
+                    loop {
+                        if state.expired || state.stopped {
+                            break;
+                        }
+                        let left = state.deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            state.expired = true;
+                            break;
+                        }
+                        // The wait is interruptible: dropping the timer notifies this thread, so
+                        // it exits instead of sleeping to a deadline nobody waits for.
+                        let (next, _) = wake
+                            .wait_timeout(state, left)
+                            .expect("the default host's deadline");
+                        state = next;
+                    }
+                    if state.stopped {
+                        return;
+                    }
                     // One critical section: the expiry is published together with the waker it
                     // ends, so a registration that lands after this poll still reads it.
-                    let waker = {
-                        let mut state = shared.lock().expect("the default host's deadline");
-                        state.expired = true;
-                        state.waker.take()
-                    };
+                    let waker = state.waker.take();
+                    drop(state);
                     if let Some(waker) = waker {
                         waker.wake();
                     }
@@ -570,6 +596,15 @@ impl Future for Sleeper {
                 .expect("the default host's deadline sleeper");
         }
         Poll::Pending
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.state;
+        let mut state = lock.lock().expect("the default host's deadline");
+        state.stopped = true;
+        wake.notify_all();
     }
 }
 
@@ -591,10 +626,74 @@ impl Blocking for Inline {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
+
+    /// Test-only live count of default-host sleeper threads: the regressions wait on it instead of
+    /// guessing with sleeps.
+    pub(crate) mod sleepers {
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        static LIVE: Mutex<usize> = Mutex::new(0);
+        static IDLE: Condvar = Condvar::new();
+
+        /// One running sleeper; its drop records the exit.
+        pub(crate) struct Active;
+
+        /// Record one running sleeper.
+        pub(crate) fn active() -> Active {
+            *LIVE.lock().expect("the sleeper count") += 1;
+            IDLE.notify_all();
+            Active
+        }
+
+        impl Drop for Active {
+            fn drop(&mut self) {
+                let mut live = LIVE.lock().expect("the sleeper count");
+                *live -= 1;
+                if *live == 0 {
+                    IDLE.notify_all();
+                }
+            }
+        }
+
+        /// Wait (bounded) until at least `count` sleepers run.
+        pub(crate) fn wait_for(count: usize, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut live = LIVE.lock().expect("the sleeper count");
+            loop {
+                if *live >= count {
+                    return true;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                let (next, _) = IDLE.wait_timeout(live, left).expect("the sleeper count");
+                live = next;
+            }
+        }
+
+        /// Wait (bounded) until every sleeper exited.
+        pub(crate) fn wait_drained(timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut live = LIVE.lock().expect("the sleeper count");
+            loop {
+                if *live == 0 {
+                    return true;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                let (next, _) = IDLE.wait_timeout(live, left).expect("the sleeper count");
+                live = next;
+            }
+        }
+    }
 
     /// A waker that only counts its wakes.
     struct CountingWaker(AtomicUsize);
@@ -658,5 +757,29 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         let (_, waker) = counting();
         assert!(delay.poll(&mut Context::from_waker(&waker)).is_ready());
+    }
+
+    /// Dropping a not-yet-expired deadline stops its sleeper immediately: no thread sleeps to the
+    /// deadline and the dropped wait is never woken.
+    #[test]
+    fn a_dropped_deadline_stops_its_sleeper() {
+        let mut delay = BareTimer.sleep(Duration::from_secs(60));
+        let (counter, waker) = counting();
+        assert!(delay.poll(&mut Context::from_waker(&waker)).is_pending());
+        assert!(
+            sleepers::wait_for(1, Duration::from_secs(5)),
+            "the pending poll armed a sleeper"
+        );
+
+        drop(delay);
+        assert!(
+            sleepers::wait_drained(Duration::from_secs(5)),
+            "a dropped deadline left its sleeper running to the deadline"
+        );
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            0,
+            "a dropped deadline wakes nobody"
+        );
     }
 }

@@ -157,12 +157,17 @@ struct AsyncGate {
 #[derive(Default)]
 struct GateState {
     held: bool,
-    waiters: Vec<Waker>,
+    /// The next waiter id, so a waiter can replace its own parked waker and remove it on drop.
+    next_waiter: u64,
+    waiters: Vec<(u64, Waker)>,
 }
 
 impl AsyncGate {
     fn acquire(&self) -> GateWait<'_> {
-        GateWait(self)
+        GateWait {
+            gate: self,
+            id: None,
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, GateState> {
@@ -172,25 +177,56 @@ impl AsyncGate {
     }
 }
 
-struct GateWait<'a>(&'a AsyncGate);
+struct GateWait<'a> {
+    gate: &'a AsyncGate,
+    /// This waiter's registration, removed when the wait is dropped without taking the gate.
+    id: Option<u64>,
+}
 
 impl<'a> Future for GateWait<'a> {
     type Output = GateGuard<'a>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.0.state();
+        let this = self.get_mut();
+        let mut state = this.gate.state();
         if state.held {
-            if !state
-                .waiters
-                .iter()
-                .any(|waker| waker.will_wake(context.waker()))
-            {
-                state.waiters.push(context.waker().clone());
+            match this.id {
+                Some(id) => {
+                    // A release drained the registrations while this future was not polled:
+                    // re-register under a fresh id.
+                    if let Some((_, waker)) = state.waiters.iter_mut().find(|(slot, _)| *slot == id)
+                    {
+                        *waker = context.waker().clone();
+                    } else {
+                        let id = state.next_waiter;
+                        state.next_waiter += 1;
+                        state.waiters.push((id, context.waker().clone()));
+                        this.id = Some(id);
+                    }
+                }
+                None => {
+                    let id = state.next_waiter;
+                    state.next_waiter += 1;
+                    state.waiters.push((id, context.waker().clone()));
+                    this.id = Some(id);
+                }
             }
             return Poll::Pending;
         }
         state.held = true;
-        Poll::Ready(GateGuard(self.0))
+        // The gate was won: its release drained the registrations this wait no longer needs.
+        this.id = None;
+        Poll::Ready(GateGuard(this.gate))
+    }
+}
+
+impl Drop for GateWait<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.id else {
+            return;
+        };
+        let mut state = self.gate.state();
+        state.waiters.retain(|(slot, _)| *slot != id);
     }
 }
 
@@ -202,7 +238,7 @@ impl Drop for GateGuard<'_> {
         state.held = false;
         let waiters = std::mem::take(&mut state.waiters);
         drop(state);
-        for waker in waiters {
+        for (_, waker) in waiters {
             waker.wake();
         }
     }
@@ -860,6 +896,58 @@ fn invalid_tenant<T>(tenant: &str) -> SpokeResult<T> {
 
 #[cfg(test)]
 mod tests {
+    /// A waiter cancelled while the tenant-open gate is held leaves no waker behind: the gate's
+    /// release has nothing stale to wake.
+    #[test]
+    fn a_cancelled_gate_waiter_leaves_no_registration() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountingWaker(AtomicUsize);
+
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let gate = AsyncGate::default();
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+
+        let mut first = Box::pin(gate.acquire());
+        let guard = match first.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => panic!("the free gate admits its first caller"),
+        };
+
+        let mut second = Box::pin(gate.acquire());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        assert_eq!(gate.state().waiters.len(), 1, "the waiter registered");
+
+        drop(second);
+        assert_eq!(
+            gate.state().waiters.len(),
+            0,
+            "a cancelled tenant-open waiter left its waker behind"
+        );
+        drop(guard);
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            0,
+            "the release woke nobody after the cancellation"
+        );
+    }
+
     use super::*;
 
     /// The pool's first statement writes to the file (the migration table, then WAL), so a fresh
