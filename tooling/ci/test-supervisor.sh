@@ -50,8 +50,8 @@ GDB_HELPERS=2
 GDB_BUDGET=$(( GDB_BOUND * 6 ))
 
 mkdir -p "$DIAG_DIR" || { echo "supervisor: cannot create $DIAG_DIR" >&2; exit 2; }
-if ! command -v ps >/dev/null 2>&1; then
-  echo "supervisor: ps is required to supervise the process tree" >&2
+if ! command -v ps >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
+  echo "supervisor: ps and awk are required to supervise and mask the output" >&2
   exit 2
 fi
 : >"$LOG"
@@ -62,16 +62,9 @@ TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/test-supervisor.XXXXXX") || exit 2
 FIFO=$TMP_ROOT/stream
 GDB_RAW=$TMP_ROOT/gdb.out
 mkfifo "$FIFO" || exit 2
-# The supervisor holds both ends so the reader never sees EOF and the write
-# below never blocks; the reader is stopped only after it emitted the sentinel.
-exec 9<>"$FIFO" || exit 2
-SENTINEL="__mindcore-test-supervisor-$$__"
-DRAINED=$TMP_ROOT/drained
 
 # One masking boundary for every console line and artifact line. Each rule
 # replaces in place and cannot re-match its own replacement, so the loops end.
-# The reader ends its stream when it sees the drain sentinel and records that in
-# the done file, which is what proves the last line reached the log.
 SCRUB='
 function scrub(s,   t, i, end, n) {
   n = 0
@@ -91,8 +84,7 @@ function scrub(s,   t, i, end, n) {
   }
   return s
 }
-{ if (done != "" && $0 == sent) { print "" >> done; close(done); next }
-  l = scrub($0); print l >> out; print l; fflush(out); fflush() }
+{ l = scrub($0); print l >> out; print l; fflush(out); fflush() }
 '
 
 # Copy stdin to the console and to $1, masked. One program, every writer.
@@ -277,6 +269,12 @@ capture_diagnostics() {
     cat /proc/locks 2>/dev/null || echo "(unavailable)"
   } | scrub_out "$DIAG"
 
+  backtraces "$pids"
+}
+
+# The command's own output and the candidate test lines, read after the stream
+# was drained: before that the reader may still be behind the writer.
+capture_output() {
   {
     echo
     echo "## last ${TAIL_LINES} lines of ${LOG}"
@@ -286,24 +284,22 @@ capture_diagnostics() {
     grep -a -E '^ *Running ' "$LOG" 2>/dev/null | tail -n 1
     grep -a -E '^test .* \.\.\.' "$LOG" 2>/dev/null | tail -n 10
   } | scrub_out "$DIAG"
-
-  backtraces "$pids"
 }
 
-# Wait (bounded) until the masking reader has emitted every line written before
-# the sentinel, then stop it. This is a stream position, not a timeout guess, so
-# the last output line always reaches the console and the log.
+# Wait for the reader to reach EOF, i.e. until every writer closed the pipe, so
+# the last command line is copied before the reader stops. Bounded: a leaked
+# descendant that still holds the pipe open may keep it from ending.
 drain_stream() {
   local end
   [ -n "$READER" ] || return 0
-  printf '%s\n' "$SENTINEL" >&9 2>/dev/null
   end=$(( $(date +%s) + DRAIN ))
-  while [ "$(date +%s)" -lt "$end" ] && [ ! -f "$DRAINED" ]; do
+  while kill -0 "$READER" 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; do
     sleep 0.1
   done
-  [ -f "$DRAINED" ] ||
-    report "supervisor: output drain did not reach the sentinel within ${DRAIN}s; the last lines may be missing"
-  kill "$READER" 2>/dev/null
+  if kill -0 "$READER" 2>/dev/null; then
+    report "supervisor: output drain still open after ${DRAIN}s; a descendant holds the pipe, stopping the reader"
+    kill "$READER" 2>/dev/null
+  fi
   wait "$READER" 2>/dev/null
   READER=''
 }
@@ -334,9 +330,8 @@ report "supervisor: deadline ${DEADLINE}s, diagnostics in ${DIAG_DIR}"
 report "supervisor: command: $*"
 
 # The command writes into the pipe; the reader masks every line once, for the
-# console and the artifact. drain_stream pushes a sentinel through the same
-# stream, so the reader is stopped only after the last command line was copied.
-LC_ALL=C awk -v out="$LOG" -v sent="$SENTINEL" -v done="$DRAINED" "$SCRUB" <"$FIFO" &
+# console and the artifact, and ends at EOF when the last writer closes.
+LC_ALL=C awk -v out="$LOG" "$SCRUB" <"$FIFO" &
 READER=$!
 
 set -m
@@ -369,6 +364,7 @@ STATUS=$?
 drain_stream
 
 if [ "$TIMEOUT" = 1 ]; then
+  capture_output
   report "supervisor: TIMEOUT after ${DEADLINE}s, supervised process tree terminated; diagnostics: $DIAG"
   exit 124
 fi
