@@ -24,9 +24,11 @@
 # Masking boundary: the filter redacts URL userinfo with or without a password
 # (scheme://user:secret@host and scheme://token@host), "Bearer <token>" values,
 # and the values of password/passwd/secret/token/api-key/api_key/authorization
-# labels in "key=value", "key: value", "key": "value" and "key"="value" form. It
-# is NOT a general secret scanner: unlabelled, encoded or re-formatted secrets in
-# test output are not detected.
+# labels in "key=value", "key: value", "key": "value" and "key"="value" form.
+# A quoted value (single or double quotes, also when backslash-escaped) is masked
+# whole, spaces included; an unquoted value is masked up to the next delimiter.
+# It is NOT a general secret scanner: unlabelled, encoded or re-formatted
+# secrets in test output are not detected.
 #
 # Limitation: a descendant that leaves the process group with setsid() and is
 # reparented before the deadline is signalled from the pre-termination pid
@@ -69,8 +71,8 @@ mkfifo "$FIFO" || exit 2
 
 # One masking boundary for every console line and artifact line. Each rule
 # replaces in place and cannot re-match its own replacement, so the loops end.
-SCRUB='
-function scrub(s,   t, i, end, n) {
+SCRUB=$(cat <<'AWK'
+function scrub(s,   t, i, e1, e2, end, tail, n) {
   n = 0
   while (n++ < 1000 && match(s, /:\/\/[^\/@[:space:]]+:[^\/@[:space:]]*@/))
     s = substr(s, 1, RSTART + 2) "<redacted>@" substr(s, RSTART + RLENGTH)
@@ -80,22 +82,33 @@ function scrub(s,   t, i, end, n) {
   n = 0
   while (n++ < 1000 && match(s, /[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+[A-Za-z0-9._~+\/=-]+/))
     s = substr(s, 1, RSTART + 5) " <redacted>" substr(s, RSTART + RLENGTH)
+  # Unquoted values end at the first delimiter; a quoted value (single or double
+  # quotes, optionally backslash-escaped) is masked whole, spaces included.
   n = 0
-  while (n++ < 1000 && match(tolower(s), /\\?"?(password|passwd|secret|token|api[_-]?key|authorization)\\?"?[[:space:]]*[=:][[:space:]]*\\?"?[^[:space:]",;<>=]+/)) {
+  while (n++ < 1000 && match(tolower(s), /\\?"?(password|passwd|secret|token|api[_-]?key|authorization)\\?"?[[:space:]]*[=:][[:space:]]*(\\?"[^"<>]*\\?"|\\?'[^'<>]*\\?'|[^[:space:]"',;<>=]+)/)) {
     t = substr(s, RSTART, RLENGTH)
-    i = index(t, "=")
-    if (i == 0) i = index(t, ":")
+    e1 = index(t, "=")
+    e2 = index(t, ":")
+    i = 0
+    if (e1 > 0 && (e2 == 0 || e1 < e2)) i = e1
+    else i = e2
     end = RSTART + i - 1
     while (substr(s, end + 1, 1) == " " || substr(s, end + 1, 1) == "\t") end++
-    if (substr(s, end + 1, 1) == "\\" && substr(s, end + 2, 1) == "\"") end += 2
-    else if (substr(s, end + 1, 1) == "\"") end++
-    s = substr(s, 1, end) "<redacted>" substr(s, RSTART + RLENGTH)
+    if (substr(s, end + 1, 1) == "\\" && (substr(s, end + 2, 1) == "\"" || substr(s, end + 2, 1) == "'")) end += 2
+    else if (substr(s, end + 1, 1) == "\"" || substr(s, end + 1, 1) == "'") end++
+    tail = RSTART + RLENGTH
+    if (substr(s, tail - 1, 1) == "\"" || substr(s, tail - 1, 1) == "'") {
+      if (substr(s, tail - 2, 1) == "\\") tail -= 2
+      else tail -= 1
+    }
+    s = substr(s, 1, end) "<redacted>" substr(s, tail)
   }
   return s
 }
 { l = scrub($0); print l >> out; print l; fflush(out); fflush() }
 END { if (done != "") { print "" >> done; close(done) } }
-'
+AWK
+)
 
 # Copy stdin to the console and to $1, masked. One program, every writer.
 scrub_out() { LC_ALL=C awk -v out="$1" "$SCRUB"; }
