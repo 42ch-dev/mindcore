@@ -404,10 +404,11 @@ test('the tests lane selects from the base copy and keeps main native', () => {
     job,
     /- name: Select affected packages\n\s+id: affected\n\s+if: github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'/,
   );
-  // It classifies the synthetic merge commit the checkout tests, not the raw
-  // pull-request head; a missing merge commit falls back to --workspace.
-  assert.ok(job.includes('github.event.pull_request.merge_commit_sha'));
-  assert.ok(!job.includes('github.event.pull_request.head.sha'));
+  // Preparation creates the two-parent merge commit that the checkout and
+  // selector share; a missing or invalid preparation falls back to --workspace.
+  assert.ok(job.includes('steps.prepare-merge.outputs.sha'));
+  assert.ok(job.includes('git merge-tree --write-tree'));
+  assert.ok(!job.includes('github.event.pull_request.merge_commit_sha'));
 
   // Pull requests and merge queues run nextest (process-per-test) plus the
   // selected packages' doctests, which nextest cannot run.
