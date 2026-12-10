@@ -8,7 +8,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SUPERVISOR=$HERE/test-supervisor.sh
 BASH_BIN=$(command -v bash)
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/test-supervisor.XXXXXX")
+TMP=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/test-supervisor.XXXXXX")
 FAILED=0
 SENTINEL=''
 PLATFORM=$(uname -s)
@@ -32,8 +32,9 @@ cleanup() {
   for pid in "$TMP"/*/*.pid; do
     [ -f "$pid" ] && kill -KILL "$(cat "$pid")" 2>/dev/null
   done
-  rm -rf "$TMP"
+  if [ "$FAILED" -eq 0 ]; then rm -rf "$TMP"; fi
 }
+# Keep the failed run's fixtures for the CI artifact; successful runs clean up.
 trap cleanup EXIT
 
 # Run the supervisor for one fixture; $1 = diagnostics dir.
@@ -84,6 +85,8 @@ run_sup "$mask_dir" /bin/sh -c '
   echo "postgres://user:pa/ss@host/db"
   echo "https://token@part@host/path"
   printf "%s\n" "{\"password\": \"alpha <SECRET-ANGLE> omega\"}"
+  printf "%s\n" "{\"token\": \"truncated-double-secret"
+  printf "%s\n" "token=${sq}truncated-single-secret"
   echo "kept https://example.com/plain/path"
   echo "AWS_SECRET_ACCESS_KEY=aws-secret-value"
   echo "SECRET_KEY_BASE=secret-key-base-value"
@@ -110,12 +113,22 @@ check "masking: a slash inside a URL password is masked" bash -c '! grep -q "pa/
 check "masking: an extra @ inside URL userinfo is masked" bash -c '! grep -q "token@part" "$1" && grep -q "https://<redacted>@host/path" "$1"' _ "$mask_dir/command.log"
 check "masking: a URL without userinfo keeps its path" contains "$mask_dir/command.log" 'https://example.com/plain/path'
 check "masking: a quoted value with angle brackets is masked whole" bash -c '! grep -q "SECRET-ANGLE" "$1" && ! grep -q "omega" "$1"' _ "$mask_dir/command.log"
+check "masking: an unterminated quoted value is masked through line end" bash -c '! grep -q "truncated-double-secret" "$1" && ! grep -q "truncated-single-secret" "$1"' _ "$mask_dir/command.log"
 check "masking: console holds no userinfo or angle-bracket residue" bash -c '! grep -q "pa/ss" "$1" && ! grep -q "token@part" "$1" && ! grep -q "SECRET-ANGLE" "$1" && ! grep -q "omega" "$1"' _ "$mask_dir/console"
 check "masking: prefixed credential labels are masked" bash -c '! grep -q "aws-secret-value" "$1" && ! grep -q "secret-key-base-value" "$1" && ! grep -q "db-password-value" "$1" && grep -q "AWS_SECRET_ACCESS_KEY=<redacted>" "$1"' _ "$mask_dir/command.log"
 check "masking: console hides prefixed credential values" bash -c '! grep -q "aws-secret-value" "$1" && ! grep -q "secret-key-base-value" "$1" && ! grep -q "db-password-value" "$1"' _ "$mask_dir/console"
 check "masking: a non-credential label keeps its value" contains "$mask_dir/command.log" 'tokenizer_salt=not-a-secret-here'
 check "masking: log masks a bare-token URL userinfo" contains "$mask_dir/command.log" 'https://<redacted>@host.example.test/path'
 check "masking: log keeps the redaction marker and the non-secret part" bash -c 'grep -q "<redacted>" "$1" && grep -q db.example.test "$1"' _ "$mask_dir/command.log"
+
+COLUMNS=80 CI_TEST_TIMEOUT_SECONDS=1 CI_TEST_KILL_GRACE_SECONDS=1 \
+  run_sup "$TMP/narrow" /bin/sh -c '
+  echo "{\"token\": \"truncated-narrow-terminal-secret"
+  sleep 300' >"$TMP/narrow.console" 2>&1
+check "masking: narrow terminal produces a diagnostic artifact" test -s "$TMP/narrow/diagnostics.txt"
+check "masking: narrow terminal process args cannot leak a truncated quote" \
+  bash -c '! grep -q truncated-narrow-terminal-secret "$1" && ! grep -q truncated-narrow-terminal-secret "$2" && ! grep -q truncated-narrow-terminal-secret "$3"' \
+  _ "$TMP/narrow.console" "$TMP/narrow/command.log" "$TMP/narrow/diagnostics.txt"
 
 # --- the last line of a short command survives consecutive runs ------------
 # The drain must end on the reader's own end-of-stream marker, never on a
@@ -147,6 +160,7 @@ CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
     printf '%s\n' '{\"password\": \"quoted secret phrase\"}'
     printf '%s\n' '{\"password\": \"alpha \\\" bravo-charlie\"}'
     printf 'token=\047single secret phrase\047\n'
+    printf 'token=\047octal-secret-value\047\n'
     echo "postgres://user:pa/ss@host/db"
     echo "https://token@part@host/path"
     echo "AWS_SECRET_ACCESS_KEY=aws-secret-value"
@@ -154,7 +168,7 @@ CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
     echo "DB_PASSWORD=db-password-value"
     echo "tokenizer_salt=not-a-secret-here"
     printf '%s\n' '{\"password\": \"alpha <SECRET-ANGLE> omega\"}'
-    sleep 300" >"$TMP/timeout.console" 2>&1
+    sleep 300 & wait" >"$TMP/timeout.console" 2>&1
 check "timeout: exit status 124" test "$?" -eq 124
 fixture=$(cat "$timeout_pid" 2>/dev/null)
 check "timeout: fixture recorded its pid" test -n "$fixture"
@@ -170,6 +184,7 @@ check "timeout: diagnostics hide a bare-token URL userinfo" lacks "$timeout_dir/
 check "timeout: diagnostics hide a quoted JSON token value" lacks "$timeout_dir/diagnostics.txt" s3cr3t-diag-json
 check "timeout: diagnostics hide a double-quoted multiword value" lacks "$timeout_dir/diagnostics.txt" 'quoted secret phrase'
 check "timeout: diagnostics hide a single-quoted multiword value" lacks "$timeout_dir/diagnostics.txt" 'single secret phrase'
+check "timeout: diagnostics hide an octal-quoted single-line value" lacks "$timeout_dir/diagnostics.txt" 'octal-secret-value'
 check "timeout: diagnostics hide an escaped quote inside a quoted value" lacks "$timeout_dir/diagnostics.txt" bravo-charlie
 check "timeout: diagnostics hide a slash inside a URL password" lacks "$timeout_dir/diagnostics.txt" 'pa/ss'
 check "timeout: diagnostics hide an extra @ inside URL userinfo" lacks "$timeout_dir/diagnostics.txt" 'token@part'
@@ -179,10 +194,62 @@ check "timeout: diagnostics keep a non-credential label" contains "$timeout_dir/
 check "timeout: backtrace availability recorded" contains "$timeout_dir/diagnostics.txt" gdb
 if [ "$PLATFORM" = Linux ]; then
   check "timeout: per-thread state read from /proc" \
-    bash -c 'grep -Eq "^[0-9]+/[0-9]+ state=[A-Z]" "$1"' _ "$timeout_dir/diagnostics.txt"
+    bash -c 'grep -Eq "^[0-9]+/[0-9]+ comm=.* state=[A-Z]" "$1"' _ "$timeout_dir/diagnostics.txt"
 else
   check "timeout: missing /proc disclosed on this platform" contains "$timeout_dir/diagnostics.txt" '(no /proc on this platform)'
 fi
+
+# --- per-thread comm, wchan, syscall and stack from a fake proc tree --------
+# A fixture proc tree keyed by the fixture's own pid: no privileged CI needed,
+# and a thread whose stack file is absent must not break the timeout path.
+proc_root=$TMP/proc
+proc_dir=$TMP/threads
+mkdir -p "$proc_root" "$proc_dir"
+cat >"$proc_dir/fixture.sh" <<'FIX'
+me=$$
+mkdir -p "$CI_TEST_PROC_ROOT/$me/task/$me" "$CI_TEST_PROC_ROOT/$me/task/999999"
+printf 'mindcore-worker\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/comm"
+printf '%s (fake) S 0 1 1 0 -1\n' "$me" >"$CI_TEST_PROC_ROOT/$me/task/$me/stat"
+printf 'futex_wait_queue_me\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/wchan"
+printf 'mindcore-worker\0--token=full-proc-secret\0' >"$CI_TEST_PROC_ROOT/$me/cmdline"
+printf '202 0x1 0x2 0x3 0x4 0x5 0x6\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/syscall"
+printf '[<0>] __schedule+0x2d/0x120\n[<0>] futex_wait+0x11/0x80\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/stack"
+printf 'denied-thread\n' >"$CI_TEST_PROC_ROOT/$me/task/999999/comm"
+sleep 300
+FIX
+CI_TEST_PROC_ROOT=$proc_root CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
+  run_sup "$proc_dir" /bin/sh "$proc_dir/fixture.sh" >"$TMP/threads.console" 2>&1
+check "threads: exit status 124" test "$?" -eq 124
+threads_diag=$proc_dir/diagnostics.txt
+check "threads: thread comm captured" contains "$threads_diag" 'comm=mindcore-worker'
+check "threads: thread state captured" contains "$threads_diag" 'state=S'
+check "threads: thread wchan captured" contains "$threads_diag" 'wchan=futex_wait_queue_me'
+check "threads: full proc cmdline retained and masked" bash -c 'grep -q "mindcore-worker --token=<redacted>" "$1" && ! grep -q full-proc-secret "$1" && ! grep -q "mindcore-worker--token" "$1"' _ "$threads_diag"
+check "threads: thread syscall captured" contains "$threads_diag" 'syscall=202'
+check "threads: thread kernel stack captured" contains "$threads_diag" '__schedule+0x2d'
+check "threads: a denied stack is disclosed, not fatal" contains "$threads_diag" 'stack: unavailable'
+
+# --- kernel log capture: hung-task and block-IO lines keep their tail -------
+dmesg_dir=$TMP/dmesg
+mkdir -p "$dmesg_dir/fakebin"
+cat >"$dmesg_dir/fakebin/sudo" <<'STUB'
+#!/bin/sh
+echo '[Fri Dec 11 00:00:00 2026] nvme0n1: I/O 4321 QID 3 timeout, aborting'
+echo '[Fri Dec 11 00:00:01 2026] INFO: task fake:42 blocked for more than 120 seconds.'
+echo '[Fri Dec 11 00:00:02 2026] harmless boot line'
+echo '[Fri Dec 11 00:00:03 2026] audit: type=1400: comm="sh" name="x" exe="/bin/sh" terminal="pts/0" res=success" PID=1 comm="sh" exe="/bin/sh" key=(null) AUDIT-2401'
+printf '%s\n' 'audit: argv="/bin/sh -c \x22printf \\\x22{\\\x22token\\\x22: \\\x22audit-secret-value\\\x22}\\\x22"'
+STUB
+chmod +x "$dmesg_dir/fakebin/sudo"
+printf '#!/bin/sh\nexit 0\n' >"$dmesg_dir/fakebin/dmesg"
+chmod +x "$dmesg_dir/fakebin/dmesg"
+CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 PATH=$dmesg_dir/fakebin:$PATH \
+  run_sup "$dmesg_dir" /bin/sh -c 'sleep 300' >"$TMP/dmesg.console" 2>&1
+check "kernel log: exit status 124" test "$?" -eq 124
+check "kernel log: hung-task line retained" contains "$dmesg_dir/diagnostics.txt" 'blocked for more than 120 seconds'
+check "kernel log: block-IO line retained" contains "$dmesg_dir/diagnostics.txt" 'QID 3 timeout'
+check "kernel log: the full tail is kept" contains "$dmesg_dir/diagnostics.txt" 'harmless boot line'
+check "kernel log: C-escaped argv credentials are masked" lacks "$dmesg_dir/diagnostics.txt" 'audit-secret-value'
 
 # --- a child that leaves the process group is still terminated --------------
 # setsid(1) when the platform has it, else sh job control: either way the child
@@ -291,7 +358,7 @@ check "backtraces: seven-relevant fixture recorded seven attempts" \
 # Restricted PATH with the utilities the supervisor needs and no debugger.
 BIN=$TMP/bin
 mkdir -p "$BIN"
-for tool in sh date sleep tail tee ps awk tr sort sed grep cat mkdir mktemp mkfifo rm wc; do
+for tool in sh date sleep tail head tee ps awk tr sort sed grep cat mkdir mktemp mkfifo rm wc perl; do
   # type -P bypasses the shell's preloaded builtins and yields the real file.
   tool_path=$(type -P "$tool") && ln -s "$tool_path" "$BIN/$tool"
 done
@@ -302,10 +369,17 @@ PATH=$BIN CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 CI_TEST_DIAGNOS
 check "missing gdb: deadline still fails the run" test "$?" -eq 124
 check "missing gdb: absence recorded in diagnostics" contains "$nodbg_dir/diagnostics.txt" 'not installed'
 
+# --- a missing decoder is a loud preflight failure, never a silent gap -------
+rm "$BIN/perl"
+PATH=$BIN CI_TEST_DIAGNOSTICS_DIR="$nodbg_dir" "$BASH_BIN" "$SUPERVISOR" /bin/true >"$TMP/no-perl.console" 2>&1
+check "missing perl: preflight exits 2" test "$?" -eq 2
+check "missing perl: required dependency named" contains "$TMP/no-perl.console" 'ps, awk and perl are required'
+
 # --- default artifact directory follows RUNNER_TEMP ------------------------
 RUNNER_TEMP=$TMP/runner-temp run_sup '' /bin/sh -c 'echo default-dir' >/dev/null 2>&1
 check "default directory: artifacts under \$RUNNER_TEMP" \
   test -f "$TMP/runner-temp/mindcore-test-diagnostics/command.log"
 
+printf 'supervisor fixtures retained at %s\n' "$TMP"
 printf '\n%s\n' "$([ "$FAILED" -eq 0 ] && echo 'all supervisor tests passed' || echo 'supervisor tests failed')"
 exit "$FAILED"
