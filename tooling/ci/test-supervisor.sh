@@ -74,18 +74,38 @@ mkfifo "$FIFO" || exit 2
 # One masking boundary for every console line and artifact line. Each rule
 # replaces in place and cannot re-match its own replacement, so the loops end.
 SCRUB=$(cat <<'AWK'
-function mask_key(s,   pos, n, seg, st, len, t, e1, e2, i, end, tail) {
-  # Scan forward only: a key already masked is never revisited, so the value
-  # class may accept any character (angle brackets included) without the
-  # replacement re-matching itself.
+function sensitive(label,   parts, n, k, w) {
+  # A label is sensitive when one of its [_.-]-separated words is a credential
+  # word (api + key counts as one), so AWS_SECRET_ACCESS_KEY and DB_PASSWORD
+  # match while tokenizer_salt does not.
+  n = split(label, parts, /[_.-]+/)
+  for (k = 1; k <= n; k++) {
+    w = parts[k]
+    if (w == "password" || w == "passwd" || w == "secret" || w == "token" ||
+        w == "authorization" || w == "authorisation") return 1
+    if (w == "api" && k < n && parts[k + 1] == "key") return 1
+  }
+  return 0
+}
+function mask_key(s,   pos, n, seg, st, len, t, e1, e2, i, end, tail, lab) {
+  # Scan forward only: a masked key is never revisited, so the value class may
+  # accept any character (angle brackets included) without the replacement
+  # re-matching itself.
   pos = 1
   n = 0
   while (n++ < 1000 && pos <= length(s)) {
     seg = substr(s, pos)
-    if (!match(tolower(seg), /\\?"?(password|passwd|secret|token|api[_-]?key|authorization)\\?"?[[:space:]]*[=:][[:space:]]*(\\?"([^"\\]|\\.)*\\?"|\\?'([^'\\]|\\.)*\\?'|[^[:space:]"',;<>=]+)/)) break
+    if (!match(tolower(seg), /\\?"?[a-z0-9_.-]+\\?"?[[:space:]]*[=:][[:space:]]*(\\?"([^"\\]|\\.)*\\?"|\\?'([^'\\]|\\.)*\\?'|[^[:space:]"',;<>=]+)/)) break
     st = pos + RSTART - 1
     len = RLENGTH
-    t = substr(s, st, len)
+    t = substr(tolower(seg), RSTART, len)
+    lab = t
+    sub(/[[:space:]]*[=:].*$/, "", lab)
+    gsub(/["\\]/, "", lab)
+    if (!sensitive(lab)) {
+      pos = st + len
+      continue
+    }
     e1 = index(t, "=")
     e2 = index(t, ":")
     i = 0
@@ -105,6 +125,7 @@ function mask_key(s,   pos, n, seg, st, len, t, e1, e2, i, end, tail) {
   }
   return s
 }
+
 function scrub(s,   n) {
   # Userinfo is everything between "://" and the last "@" of the authority
   # component; "/" and "@" inside a password are part of it.
