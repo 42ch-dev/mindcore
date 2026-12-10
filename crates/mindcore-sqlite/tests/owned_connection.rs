@@ -2155,9 +2155,12 @@ fn release_read_lock(mut reader: SqliteConnection) {
     })
 }
 
-/// A terminal cancelled across its own await quarantines the lease. The first poll is pending
-/// because an independent reader holds the lock the terminal needs, so the drop lands in the real
-/// cancellation window: after the statement was dispatched, before its answer.
+/// A terminal cancelled across its own await quarantines the lease. A pending poll puts the drop in
+/// the real cancellation window: after the statement was dispatched, before its answer.
+///
+/// A commit takes the exclusive lock, so an independent reader's shared one keeps its answer owed. A
+/// rollback takes no lock at all — it discards the journal and releases what the transaction held —
+/// so no holder can keep it owed: the case makes the rollback's first poll pending itself.
 fn assert_a_pending_terminal_quarantines(rollback: bool) {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
@@ -2187,24 +2190,41 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
         sqlx::query("INSERT INTO guard_inflight (v) VALUES (7)").execute(&mut **guard),
     )
     .expect("stage the row");
-    let reader = hold_read_lock(&path, "SELECT COUNT(*) FROM guard_inflight");
+    // Only the commit needs a holder: it waits for the exclusive lock the reader's shared one blocks.
+    let reader = (!rollback).then(|| hold_read_lock(&path, "SELECT COUNT(*) FROM guard_inflight"));
 
     let (_counter, waker) = counting_waker();
     let mut terminal: Pin<Box<dyn Future<Output = Result<(), sqlx::Error>>>> = if rollback {
-        Box::pin(guard.rollback())
+        // Answered `Pending` by the case, never by the worker: the first poll leaves the rollback
+        // untouched, and a later one would drive it. The drop below cancels it in that window.
+        let mut inner = Box::pin(guard.rollback());
+        let mut first = true;
+        Box::pin(std::future::poll_fn(move |context: &mut Context<'_>| {
+            if std::mem::take(&mut first) {
+                return Poll::Pending;
+            }
+            inner.as_mut().poll(context)
+        }))
     } else {
         Box::pin(guard.commit())
     };
-    // The terminal drains the command channel first, so it only reaches the worker on a later poll;
-    // the reader keeps its answer owed from there. The recorded suspension proves the cancel below
-    // lands while the terminal is in flight.
-    wait_until(|| {
+    if rollback {
         assert!(
             poll_once(&mut terminal, &waker).is_pending(),
-            "the reader holds the terminal's answer"
+            "the case answers the rollback's first poll pending"
         );
-        handle.terminal_suspensions() >= 1
-    });
+    } else {
+        // The terminal drains the command channel first, so it only reaches the worker on a later
+        // poll; the reader keeps its answer owed from there. The recorded suspension proves the
+        // cancel below lands while the terminal is in flight.
+        wait_until(|| {
+            assert!(
+                poll_once(&mut terminal, &waker).is_pending(),
+                "the reader holds the terminal's answer"
+            );
+            handle.terminal_suspensions() >= 1
+        });
+    }
     // Cancelled like an outer deadline would, with the terminal already dispatched.
     drop(terminal);
     assert!(
@@ -2220,7 +2240,9 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
         "the lease return waited on the worker instead of closing the connection: {waited:?}"
     );
     assert_refused_after_return(&handle);
-    release_read_lock(reader);
+    if let Some(reader) = reader {
+        release_read_lock(reader);
+    }
     LocalExecutor::run(store.close());
 
     let mut reopened = futures_executor::block_on(SqliteConnection::connect_with(
@@ -2233,7 +2255,12 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
     .expect("count the rows");
     futures_executor::block_on(reopened.close()).expect("close the reopened connection");
     if rollback {
-        assert_eq!(count, 0, "the rollback in flight discarded the staged row");
+        // The cancel left the rollback unrun, so the staged row was still in the transaction the
+        // quarantined close rolled back.
+        assert_eq!(
+            count, 0,
+            "the aborted transaction's row is gone with the close"
+        );
     } else {
         // The commit was already dispatched, so it lands once the reader releases. Quarantine
         // guarantees that no later acquisition is served, never that the statement's outcome is
