@@ -97,25 +97,51 @@ async fn a_crash_rolls_back_the_claim_and_the_owner_write() {
     let document = fixture.document();
 
     let (arrived, mut reached) = unbounded_channel();
+    // The park is never released: the crash is the call being dropped while it waits there.
     let (_release, parked) = unbounded_channel();
     let root = fixture.park_root().await;
     faults::arm(faults::POST_WRITE, &root, arrived, parked);
-    let crash = tokio::time::timeout(
-        std::time::Duration::from_millis(50),
-        fixture.review().reanchor(
-            &fixture.port(),
-            &caller,
-            &request_scope,
-            &document,
-            &key,
-            &target,
-        ),
-    )
-    .await;
-    assert!(crash.is_err(), "the call was dropped inside its guard");
-    let _ = reached.try_recv();
-    // The dropped transaction's rollback is scheduled by the driver; let it settle.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let first = {
+        let review = fixture.review();
+        let port = fixture.port();
+        let caller = principal();
+        let request_scope = scope();
+        let document = fixture.document();
+        let key = key.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
+            review
+                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
+                .await
+        })
+    };
+    // The crash is a crash only once the call is inside its guard. A call dropped before the park
+    // would leave the one-shot arm standing, and the retry would then wait on that arm for a
+    // release nobody sends; a park that never arrives is disarmed before this test fails.
+    let reached_the_write = matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached.recv()).await,
+        Ok(Some(()))
+    );
+    if !reached_the_write {
+        faults::disarm(faults::POST_WRITE, &root);
+        panic!("the call never reached the write inside its guard");
+    }
+    first.abort();
+    assert!(
+        first.await.is_err(),
+        "the call was dropped inside its guard"
+    );
+    // The cancelled call left its transaction owed, so its connection closes instead of serving
+    // it; that close is what rolls the claim and the write back. Waiting for it takes the place of
+    // sleeping at the rollback.
+    match fixture.authorities.for_tenant(TENANT).await {
+        SpokeResult::Ok(db) => db
+            .connection
+            .close()
+            .await
+            .expect("the crashed handle's close"),
+        SpokeResult::Reject(reject) => panic!("the tenant after the crash: {reject:?}"),
+    }
     assert_eq!(
         fixture.count("finding_reanchor_operations").await,
         0,
