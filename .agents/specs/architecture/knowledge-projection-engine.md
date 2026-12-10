@@ -87,9 +87,10 @@ The CAS runs **first** inside the step's transaction, and its `rows_affected` de
   `desync`: the caller re-reads the cursor and re-runs the classification in §2.2, which yields
   `current` (another writer finished the same work), `lag` with a matching compiler (walk again),
   a compiler mismatch (rebuild again, §3.2) or `desync` (refuse). The retry runs at most once; a
-  second lost fence on one invocation means a persistent competing writer, which the tenant's one
-  owned connection only allows from another process, so the invocation answers `ProviderFailed`
-  rather than spinning.
+  second lost fence on one invocation means a persistent competing writer. The tenant's one owned
+  connection serializes statements, not the read-then-apply window, so another lease or request in
+  the same process can interleave — and another process can too — so the invocation answers
+  `ProviderFailed` rather than spinning.
 
 Two concurrent catch-ups of the same document therefore produce one applied step and one no-op, and
 a rebuild racing an apply at the same version produces exactly one of the two, the loser re-running

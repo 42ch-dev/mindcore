@@ -132,19 +132,31 @@ tools are derived from what is served; the daemon supplies no capability string 
 ## What the runtime assembles
 
 ```rust
-use mindcore_runtime::MindcoreServe;
+use std::sync::Arc;
 
-let serve = MindcoreServe::new(
-    store,
-    false, // matches the memory adapter's reflection setting
-    |targets| {
-        // Must publish every staged target. Returning Ok(()) without writing loses them.
-        publish_journal_targets(targets)
-    },
-);
+use mindcore_runtime::{MindcoreServe, TenantAuthorities, TenantRepos};
+use spoke_operations::SpokeResult;
+
+// The host already opened the store and its authority root. `TenantAuthorities` caches one
+// authority database per tenant; `TenantRepos` is the document-store cache built over it.
+let tenants = Arc::new(match TenantAuthorities::open(authority_root).await {
+    SpokeResult::Ok(tenants) => tenants,
+    SpokeResult::Reject(reject) => return Err(reject.into()),
+});
+let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+
+let serve = match MindcoreServe::new(store, tenants, repos, false, |targets| {
+    // Must publish every staged target. Returning Ok(()) without writing loses them.
+    publish_journal_targets(targets)
+}) {
+    SpokeResult::Ok(serve) => serve,
+    SpokeResult::Reject(reject) => return Err(reject.into()),
+};
 ```
 
-`reflections` matches the memory adapter instance the host serves. `publish` is the host's journal
+`tenants` is the host's authority cache and `repos` the one document-store cache built over it;
+`crates/mindcore-runtime/tests/loopback.rs` composes its surface from the same pair. `reflections`
+matches the memory adapter instance the host serves. `publish` is the host's journal
 publisher: a settlement leg without one is refused by the binding, and the runtime never supplies a
 no-op. The engine runs on the same connection the store serves, so a tool call and a registry read
 see one snapshot boundary; it never opens a transaction across provider work.

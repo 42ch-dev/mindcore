@@ -56,6 +56,7 @@ the file without taking it is outside this promise. There is no other compatibil
 | Nonempty file with user tables but no `_sqlx_migrations` table | Refused `SchemaRefusalKind::UnrecognizedSchema` before the table is created. |
 | Nonempty file with user tables and an existing but empty `_sqlx_migrations` table | Refused `SchemaRefusalKind::UnrecognizedSchema` before WAL setup and the migrator: an empty table is not evidence of a new file, and `0001` would rerun over those tables. |
 | Migration table records an unfinished migration (`success = false`) | Refused `SchemaRefusalKind::DirtySchema`; `version` is the dirty version. |
+| A symbolic link at the store's leaf path | Refused as `InvalidInput` — an I/O error carried in `StoreError::Sqlx` — before the open claim or any SQLite work; the link is not followed, so its target and the link cannot be claimed as two databases. |
 
 Before that ordering, a file that carries user tables and no usable applied history — no migration
 table, or an existing but empty one — is refused as `UnrecognizedSchema`. Everything else classifies

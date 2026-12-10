@@ -297,7 +297,8 @@ feature，不编译任何 transport；要服务对端的宿主自行选用 `serv
   文件只有一个 owner：第二次独立打开会回答 `StoreError::AlreadyOpen` 且不触碰该文件，store 连接句柄的
   clone 共享这一条连接与这个 owner，`close` 释放它之后下一次 `open` 可以重开该文件。open lock 是
   advisory 的，只覆盖初始化窗口：协作的打开者在这一窗口内串行完成分类与 migration，它不是生命周期锁；
-  `MindStore` 不提供跨进程的生命周期互斥——单 owner 规则只在进程内生效。daemon 有自己的单实例锁；
+  `MindStore` 不提供跨进程的生命周期互斥——单 owner 规则只在进程内生效。store 路径上的符号链接会以
+  `InvalidInput` 拒绝而不会被跟随，因此它的目标与链接不会被当成两个数据库。daemon 有自己的单实例锁；
   让两个进程同时使用同一个文件不受支持。
 - **幂等写入。** 重复的 idempotency key 会重新返回已记录的结果，而不是再次执行；重放读取的是
   receipt，而不是重跑操作。

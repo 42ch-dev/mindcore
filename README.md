@@ -345,8 +345,9 @@ The obligations the host takes, the `ServeFaces` fields and the served-operation
   next `open` reopens the file. The open lock is advisory and covers only the initialization
   window: cooperating openers serialize classification and migration, the lock is not a lifetime
   lock, and `MindStore` provides no cross-process lifetime exclusion — its one-owner rule is
-  process-local. The daemon has its own single-instance lock, and running two processes against
-  one file is unsupported.
+  process-local. A symbolic link at the store path is refused as `InvalidInput` rather than
+  followed, so its target and the link cannot be claimed as two databases. The daemon has its own
+  single-instance lock, and running two processes against one file is unsupported.
 - **Idempotent writes.** A repeated idempotency key re-answers the recorded outcome instead of
   repeating the effect, and a replay reads the receipt rather than re-running the operation.
 - **Conditional revisions.** `expected_base_revision` makes every knowledge update a
