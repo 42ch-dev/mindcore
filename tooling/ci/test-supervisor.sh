@@ -103,7 +103,9 @@ function mask_key(s,   pos, n, seg, st, len, t, e1, e2, i, end, tail, lab) {
   n = 0
   while (n++ < 1000 && pos <= length(s)) {
     seg = substr(s, pos)
-    if (!match(tolower(seg), /\\?"?[a-z0-9_.-]+\\?"?[[:space:]]*[=:][[:space:]]*(\\?"([^"\\]|\\.)*\\?"|\\?'([^'\\]|\\.)*\\?'|[^[:space:]"',;<>=]+)/)) break
+    if (!match(tolower(seg), /\\?"?[a-z0-9_.-]+\\?"?[[:space:]]*[=:][[:space:]]*(\\?"([^"\\]|\\.)*\\?"|\\?'([^'\\]|\\.)*\\?'|[^[:space:]"',;<>=]+)/) &&
+        !match(tolower(seg), /\\?"?[a-z0-9_.-]+\\?"?[[:space:]]*[=:][[:space:]]*\\?"([^"\\]|\\.)*$/) &&
+        !match(tolower(seg), /\\?"?[a-z0-9_.-]+\\?"?[[:space:]]*[=:][[:space:]]*\\?'([^'\\]|\\.)*$/)) break
     st = pos + RSTART - 1
     len = RLENGTH
     t = substr(tolower(seg), RSTART, len)

@@ -84,6 +84,8 @@ run_sup "$mask_dir" /bin/sh -c '
   echo "postgres://user:pa/ss@host/db"
   echo "https://token@part@host/path"
   printf "%s\n" "{\"password\": \"alpha <SECRET-ANGLE> omega\"}"
+  printf "%s\n" "{\"token\": \"truncated-double-secret"
+  printf "%s\n" "token=${sq}truncated-single-secret"
   echo "kept https://example.com/plain/path"
   echo "AWS_SECRET_ACCESS_KEY=aws-secret-value"
   echo "SECRET_KEY_BASE=secret-key-base-value"
@@ -110,12 +112,22 @@ check "masking: a slash inside a URL password is masked" bash -c '! grep -q "pa/
 check "masking: an extra @ inside URL userinfo is masked" bash -c '! grep -q "token@part" "$1" && grep -q "https://<redacted>@host/path" "$1"' _ "$mask_dir/command.log"
 check "masking: a URL without userinfo keeps its path" contains "$mask_dir/command.log" 'https://example.com/plain/path'
 check "masking: a quoted value with angle brackets is masked whole" bash -c '! grep -q "SECRET-ANGLE" "$1" && ! grep -q "omega" "$1"' _ "$mask_dir/command.log"
+check "masking: an unterminated quoted value is masked through line end" bash -c '! grep -q "truncated-double-secret" "$1" && ! grep -q "truncated-single-secret" "$1"' _ "$mask_dir/command.log"
 check "masking: console holds no userinfo or angle-bracket residue" bash -c '! grep -q "pa/ss" "$1" && ! grep -q "token@part" "$1" && ! grep -q "SECRET-ANGLE" "$1" && ! grep -q "omega" "$1"' _ "$mask_dir/console"
 check "masking: prefixed credential labels are masked" bash -c '! grep -q "aws-secret-value" "$1" && ! grep -q "secret-key-base-value" "$1" && ! grep -q "db-password-value" "$1" && grep -q "AWS_SECRET_ACCESS_KEY=<redacted>" "$1"' _ "$mask_dir/command.log"
 check "masking: console hides prefixed credential values" bash -c '! grep -q "aws-secret-value" "$1" && ! grep -q "secret-key-base-value" "$1" && ! grep -q "db-password-value" "$1"' _ "$mask_dir/console"
 check "masking: a non-credential label keeps its value" contains "$mask_dir/command.log" 'tokenizer_salt=not-a-secret-here'
 check "masking: log masks a bare-token URL userinfo" contains "$mask_dir/command.log" 'https://<redacted>@host.example.test/path'
 check "masking: log keeps the redaction marker and the non-secret part" bash -c 'grep -q "<redacted>" "$1" && grep -q db.example.test "$1"' _ "$mask_dir/command.log"
+
+COLUMNS=80 CI_TEST_TIMEOUT_SECONDS=1 CI_TEST_KILL_GRACE_SECONDS=1 \
+  run_sup "$TMP/narrow" /bin/sh -c '
+  echo "{\"token\": \"truncated-narrow-terminal-secret"
+  sleep 300' >"$TMP/narrow.console" 2>&1
+check "masking: narrow terminal produces a diagnostic artifact" test -s "$TMP/narrow/diagnostics.txt"
+check "masking: narrow terminal process args cannot leak a truncated quote" \
+  bash -c '! grep -q truncated-narrow-terminal-secret "$1" && ! grep -q truncated-narrow-terminal-secret "$2" && ! grep -q truncated-narrow-terminal-secret "$3"' \
+  _ "$TMP/narrow.console" "$TMP/narrow/command.log" "$TMP/narrow/diagnostics.txt"
 
 # --- the last line of a short command survives consecutive runs ------------
 # The drain must end on the reader's own end-of-stream marker, never on a
