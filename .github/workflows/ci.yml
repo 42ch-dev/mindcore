@@ -9,14 +9,20 @@ permissions:
 
 jobs:
 # A pull request whose changed files (against the merge base of its head and its
-# base) are all documentation cannot change the result of `rust` or `corpus`:
-# neither job reads Markdown or the architecture assets. "Documentation" is the
-# narrow allowlist in tooling/ci/docs-only.mjs — `README*.md` at the root,
-# Markdown under docs/ or .agents/, exactly the root `LICENSE`, exactly
-# docs/assets/architecture.archify.json and docs/assets/architecture.svg, and
-# `.gitkeep` under docs/ or .agents/. Markdown anywhere else (crates/ test
-# fixtures, tooling/, .github/, other root files) is source or test input, and so
-# is any executable, workflow, script or config file below those trees.
+# base) are all documentation cannot change the result of `rust`: it checks Rust
+# sources, manifests, migrations and tooling scripts, none of which read Markdown
+# or the architecture assets. `corpus` does read Markdown — it lints
+# `.agents/specs` and `.agents/adr` — so skipping it on such a pull request is a
+# deliberate trade asked for by issue #169: the push that lands the merge runs it,
+# and a malformed spec or ADR is caught after merge rather than before.
+#
+# "Documentation" is the narrow allowlist in tooling/ci/docs-only.mjs — `README*.md`
+# at the root, Markdown under docs/ or .agents/, exactly the root `LICENSE`,
+# exactly docs/assets/architecture.archify.json and
+# docs/assets/architecture.svg, and `.gitkeep` under docs/ or .agents/. Markdown
+# anywhere else (crates/ test fixtures, tooling/, .github/, other root files) is
+# source or test input, and so is any executable, workflow, script or config file
+# below those trees.
 #
 # The judgement comes from tooling/ci/docs-only-gate.sh running the classifier
 # the BASE commit carries, never the pull request's copy, and it fails closed: an
@@ -26,11 +32,8 @@ jobs:
 # same allowlist from this workflow definition, never from a pull request file.
 # The heavy jobs skip only when the detector's job succeeded and its output is
 # exactly `true`; a failed, cancelled or skipped detector, or a missing output,
-# runs them.
-#
-# This job runs on pull requests only. A pure-documentation pull request skips
-# `corpus` with `rust` by design; the next push runs both, so a malformed
-# spec/ADR Markdown file is caught after merge rather than before.
+# runs them. This job runs on pull requests only: a push always runs both heavy
+# jobs.
   docs-only:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
