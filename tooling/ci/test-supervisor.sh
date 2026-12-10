@@ -21,10 +21,11 @@
 #   CI_TEST_GDB_TIMEOUT_SECONDS per-process backtrace bound, default 20
 #   CI_TEST_DIAGNOSTICS_DIR     artifact directory, default ${RUNNER_TEMP:-/tmp}/mindcore-test-diagnostics
 #
-# Masking boundary: the filter redacts URL userinfo (scheme://user:secret@host),
-# "Bearer <token>" values and the values of password/passwd/secret/token/
-# api-key/api_key/authorization labels in "key=value" or "key: value" form. It is
-# NOT a general secret scanner: unlabelled, encoded or re-formatted secrets in
+# Masking boundary: the filter redacts URL userinfo with or without a password
+# (scheme://user:secret@host and scheme://token@host), "Bearer <token>" values,
+# and the values of password/passwd/secret/token/api-key/api_key/authorization
+# labels in "key=value", "key: value", "key": "value" and "key"="value" form. It
+# is NOT a general secret scanner: unlabelled, encoded or re-formatted secrets in
 # test output are not detected.
 #
 # Limitation: a descendant that leaves the process group with setsid() and is
@@ -71,15 +72,20 @@ function scrub(s,   t, i, end, n) {
   while (n++ < 1000 && match(s, /:\/\/[^\/@[:space:]]+:[^\/@[:space:]]*@/))
     s = substr(s, 1, RSTART + 2) "<redacted>@" substr(s, RSTART + RLENGTH)
   n = 0
+  while (n++ < 1000 && match(s, /:\/\/[^\/@[:space:]:<>]+@/))
+    s = substr(s, 1, RSTART + 2) "<redacted>@" substr(s, RSTART + RLENGTH)
+  n = 0
   while (n++ < 1000 && match(s, /[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+[A-Za-z0-9._~+\/=-]+/))
     s = substr(s, 1, RSTART + 5) " <redacted>" substr(s, RSTART + RLENGTH)
   n = 0
-  while (n++ < 1000 && match(tolower(s), /(password|passwd|secret|token|api[_-]?key|authorization)[[:space:]]*[=:][[:space:]]*[^[:space:]",;<>=]+/)) {
+  while (n++ < 1000 && match(tolower(s), /\\?"?(password|passwd|secret|token|api[_-]?key|authorization)\\?"?[[:space:]]*[=:][[:space:]]*\\?"?[^[:space:]",;<>=]+/)) {
     t = substr(s, RSTART, RLENGTH)
     i = index(t, "=")
     if (i == 0) i = index(t, ":")
     end = RSTART + i - 1
     while (substr(s, end + 1, 1) == " " || substr(s, end + 1, 1) == "\t") end++
+    if (substr(s, end + 1, 1) == "\\" && substr(s, end + 2, 1) == "\"") end += 2
+    else if (substr(s, end + 1, 1) == "\"") end++
     s = substr(s, 1, end) "<redacted>" substr(s, RSTART + RLENGTH)
   }
   return s
@@ -171,17 +177,17 @@ wait_until() {
 
 # One bounded backtrace. Attach failure is recorded as such, never as a stack.
 backtrace() {
-  local pid=$1 gpid rc
+  local pid=$1 bound=${2:-$GDB_BOUND} gpid rc
   if ! command -v gdb >/dev/null 2>&1; then
     say "gdb: not installed; no backtrace attempted for pid $pid"
     return 0
   fi
-  say "### gdb -p $pid (bounded ${GDB_BOUND}s)"
+  say "### gdb -p $pid (bounded ${bound}s)"
   set -m
   gdb -batch -ex 'set pagination off' -ex 'thread apply all bt' -p "$pid" >"$GDB_RAW" 2>&1 &
   gpid=$!
   set +m
-  if wait_until "$gpid" $(( $(date +%s) + GDB_BOUND )); then
+  if wait_until "$gpid" $(( $(date +%s) + bound )); then
     wait "$gpid"
     rc=$?
     scrub_out "$DIAG" <"$GDB_RAW"
@@ -189,16 +195,15 @@ backtrace() {
   else
     kill -KILL -- "-$gpid" 2>/dev/null || kill -KILL "$gpid" 2>/dev/null
     wait "$gpid" 2>/dev/null
-    say "gdb: bounded after ${GDB_BOUND}s for pid $pid; backtrace incomplete"
+    say "gdb: bounded after ${bound}s for pid $pid; backtrace incomplete"
   fi
   : >"$GDB_RAW"
 }
 
-# Cargo/test processes take a backtrace first; helpers only up to GDB_HELPERS.
-# Every attempt is bounded and the whole phase has a budget, so a large tree
-# cannot extend the job indefinitely.
+# Every cargo/test process gets one attempt, its per-attempt bound compressed to
+# fit the phase budget; helpers come after, up to GDB_HELPERS, budget permitting.
 backtraces() {
-  local pids=$1 relevant= helpers= p args end skipped total
+  local pids=$1 relevant= helpers= p args end skipped total bound remaining
   for p in $pids; do
     args=$(ps -o args= -p "$p" 2>/dev/null)
     case $args in
@@ -209,12 +214,18 @@ backtraces() {
   done
   end=$(( $(date +%s) + GDB_BUDGET ))
   say "## backtraces"
+  total=$(echo $relevant | wc -w)
   for p in $relevant; do
-    if [ "$(date +%s)" -ge "$end" ]; then
-      say "gdb: ${GDB_BUDGET}s backtrace budget exhausted before pid $p; remaining cargo/test pids have no backtrace"
-      return 0
+    bound=$GDB_BOUND
+    if [ "$total" -gt 0 ]; then
+      remaining=$(( end - $(date +%s) ))
+      if [ "$remaining" -lt $(( GDB_BOUND * total )) ]; then
+        bound=$(( remaining / total ))
+        [ "$bound" -ge 1 ] || bound=1
+      fi
+      total=$(( total - 1 ))
     fi
-    backtrace "$p"
+    backtrace "$p" "$bound"
   done
   skipped=0
   total=$(echo $helpers | wc -w)
