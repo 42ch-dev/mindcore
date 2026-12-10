@@ -121,6 +121,13 @@ jobs:
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # mold links every binary the workspace builds; ubuntu-latest's GCC (>= 12.1)
+    # resolves -fuse-ld=mold to the ld.mold the install step below provides. The
+    # variable is job-level so rust-cache's default `RUST` env-prefix hash keys
+    # the cache on the linker choice and every Cargo invocation links with mold.
+    # mold keeps the debug sections the supervisor's gdb diagnostics read.
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -132,6 +139,13 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+      # Installs mold and its `ld.mold` name into PATH from the release the
+      # action's pin selects. Must precede rust-cache: the cache step records the
+      # toolchain environment, and every build below links through this linker.
+      - name: Install mold
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
+        with:
+          tool: mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Only main writes: a pull request's cache lands under refs/pull/<N>/merge,
