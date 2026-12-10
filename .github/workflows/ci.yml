@@ -334,6 +334,19 @@ jobs:
             echo "affected: the base commit carries no tooling/ci/affected.mjs; running the full workspace"
           fi
           printf 'args=%s\n' "$selection" >> "$GITHUB_OUTPUT"
+      # Build the selected binaries under the compile budget before nextest's
+      # process-per-test execution, so a cold compile cannot consume its wall.
+      - name: Build PR tests
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
+          SQLX_OFFLINE: "true"
+        run: |
+          set -euo pipefail
+          args=--workspace
+          if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
+          read -r -a cargo_args <<< "$args"
+          bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" --profile ci --no-run
       # Process-per-test: a hung test is killed by the ci profile's 360s bound
       # instead of the supervisor ending the whole lane. Nextest also stops
       # after a failure by default, which is why the profile disables fail-fast.
@@ -342,6 +355,7 @@ jobs:
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
           SQLX_OFFLINE: "true"
+          CI_TEST_TIMEOUT_SECONDS: "300"
         run: |
           set -euo pipefail
           # Step output is data, never interpolated into this script.
@@ -363,7 +377,7 @@ jobs:
           args=--workspace
           if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
           read -r -a cargo_args <<< "$args"
-          cargo test --locked --doc "${cargo_args[@]}"
+          bash tooling/ci/test-supervisor.sh cargo test --locked --doc "${cargo_args[@]}"
       # Native execution includes doctest rustdoc work, so it has a separate
       # budget from the --no-run build above.
       - name: workspace tests

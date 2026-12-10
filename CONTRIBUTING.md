@@ -60,9 +60,9 @@ synchronization boundary; a longer timeout or a manual waiver is not a root-caus
 A pull request or merge-queue entry runs `cargo nextest run` under the supervisor with the `ci`
 profile in `.config/nextest.toml`: one process per test, no retries, no fail-fast, a 360-second
 per-test bound and a JUnit report of per-test timings. Nextest cannot run doctests, so
-`cargo test --locked --doc` follows for the same packages. A push to `main`, the nightly schedule
-and every other event run the native `cargo test --locked --workspace` instead; main is never
-narrowed and remains the full correctness and cache anchor.
+`cargo test --locked --doc` follows under the same supervisor for the same packages. A push to
+`main`, the nightly schedule and every other event run the native `cargo test --locked --workspace`
+instead; main is never narrowed and remains the full correctness and cache anchor.
 
 A pull request or merge-queue entry only builds and runs the packages its change can affect.
 `tooling/ci/affected.mjs` computes the reverse dependency closure (normal, dev and build edges,
