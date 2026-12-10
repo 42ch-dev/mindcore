@@ -75,7 +75,7 @@ function run(command, args, { binary = false } = {}) {
 const git = (args) => run('git', args, { binary: true });
 const cargo = (args) => run('cargo', args);
 
-function changedPaths(base, head) {
+export function changedPaths(base, head) {
   // A criss-cross history can have several merge bases; the first is what a
   // single-base `git diff` uses, and ambiguity only ever selects more.
   const mergeBase = git(['merge-base', base, head]).split('\n')[0].trim();
@@ -90,15 +90,16 @@ function changedPaths(base, head) {
 const readMetadata = () => JSON.parse(cargo(['metadata', '--locked', '--format-version', '1']));
 
 // `cargo tree`'s feature graph is "much closer to a feature-unified graph" than
-// the metadata graph, not an exact proof; the caller pairs it with the
-// required-features guard and fails closed on every mismatch.
+// the metadata graph, not an exact proof. The test lane builds dev-dependencies,
+// so both trees include normal, build and dev edges; the caller pairs this with
+// the required-features guard and fails closed on every mismatch.
 function readFeatureTree(names) {
   const selection = names === null ? ['--workspace'] : names.flatMap((name) => ['-p', name]);
   return cargo([
     'tree',
     '--locked',
     '-e',
-    'normal,build',
+    'normal,build,dev',
     '--prefix',
     'none',
     '--no-dedupe',
