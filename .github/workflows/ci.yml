@@ -319,7 +319,7 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin "$PR_HEAD_SHA"
           tree=$(git merge-tree --write-tree "$BASE_SHA" "$PR_HEAD_SHA")
-          commit=$(printf 'CI synthetic merge\n' | git commit-tree "$tree" -p "$BASE_SHA" -p "$PR_HEAD_SHA")
+          commit=$(printf 'CI synthetic merge\n' | git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree "$tree" -p "$BASE_SHA" -p "$PR_HEAD_SHA")
           git checkout --detach "$commit"
           printf 'sha=%s\n' "$commit" >> "$GITHUB_OUTPUT"
           echo "Prepared synthetic merge $commit"
