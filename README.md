@@ -338,12 +338,15 @@ The obligations the host takes, the `ServeFaces` fields and the served-operation
 ## Storage and guarantees
 
 - **One embedded store, one owner.** `mindcore-sqlite` opens the SQLite file through
-  `MindStore::open` over one connection and one embedded migration, with WAL, foreign keys and a
-  busy timeout. In one process a canonical file has one owner: a second independent open answers
-  `StoreError::AlreadyOpen` without touching the file, clones of the store's connection handle
-  share that one connection and owner, and `close` releases it so the next `open` reopens the file.
-  The open lock serializes initialization across processes only — it is not a lifetime lock — and
-  running two processes against one file is unsupported.
+  `MindStore::open` over one connection and one append-only embedded migration set, with WAL,
+  foreign keys and a busy timeout. In one process a canonical file has one owner: a second
+  independent open answers `StoreError::AlreadyOpen` without touching the file, clones of the
+  store's connection handle share that one connection and owner, and `close` releases it so the
+  next `open` reopens the file. The open lock is advisory and covers only the initialization
+  window: cooperating openers serialize classification and migration, the lock is not a lifetime
+  lock, and `MindStore` provides no cross-process lifetime exclusion — its one-owner rule is
+  process-local. The daemon has its own single-instance lock, and running two processes against
+  one file is unsupported.
 - **Idempotent writes.** A repeated idempotency key re-answers the recorded outcome instead of
   repeating the effect, and a replay reads the receipt rather than re-running the operation.
 - **Conditional revisions.** `expected_base_revision` makes every knowledge update a

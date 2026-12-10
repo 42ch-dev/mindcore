@@ -292,11 +292,13 @@ feature，不编译任何 transport；要服务对端的宿主自行选用 `serv
 
 ## 存储与保证
 
-- **单一嵌入式存储，单一 owner。** `mindcore-sqlite` 通过 `MindStore::open` 在一条连接与一个内嵌
-  migration 上打开该 SQLite 文件，启用 WAL、外键与 busy timeout。一个进程内，同一个 canonical 文件只有
-  一个 owner：第二次独立打开会回答 `StoreError::AlreadyOpen` 且不触碰该文件，store 连接句柄的 clone 共享
-  这一条连接与这个 owner，`close` 释放它之后下一次 `open` 可以重开该文件。open lock 只让跨进程的初始化串行，
-  它不是生命周期锁；让两个进程同时使用同一个文件不受支持。
+- **单一嵌入式存储，单一 owner。** `mindcore-sqlite` 通过 `MindStore::open` 在一条连接与一套只追加的
+  内嵌 migration 集合上打开该 SQLite 文件，启用 WAL、外键与 busy timeout。一个进程内，同一个 canonical
+  文件只有一个 owner：第二次独立打开会回答 `StoreError::AlreadyOpen` 且不触碰该文件，store 连接句柄的
+  clone 共享这一条连接与这个 owner，`close` 释放它之后下一次 `open` 可以重开该文件。open lock 是
+  advisory 的，只覆盖初始化窗口：协作的打开者在这一窗口内串行完成分类与 migration，它不是生命周期锁；
+  `MindStore` 不提供跨进程的生命周期互斥——单 owner 规则只在进程内生效。daemon 有自己的单实例锁；
+  让两个进程同时使用同一个文件不受支持。
 - **幂等写入。** 重复的 idempotency key 会重新返回已记录的结果，而不是再次执行；重放读取的是
   receipt，而不是重跑操作。
 - **条件修订。** `expected_base_revision` 让每次 knowledge 更新成为 compare-and-swap，拒绝不会改动
