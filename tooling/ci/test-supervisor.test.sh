@@ -238,7 +238,7 @@ echo '[Fri Dec 11 00:00:00 2026] nvme0n1: I/O 4321 QID 3 timeout, aborting'
 echo '[Fri Dec 11 00:00:01 2026] INFO: task fake:42 blocked for more than 120 seconds.'
 echo '[Fri Dec 11 00:00:02 2026] harmless boot line'
 echo '[Fri Dec 11 00:00:03 2026] audit: type=1400: comm="sh" name="x" exe="/bin/sh" terminal="pts/0" res=success" PID=1 comm="sh" exe="/bin/sh" key=(null) AUDIT-2401'
-echo 'audit: argv="/bin/sh -c \x22printf \\\x22{\\\x22token\\\x22: \\\x22audit-secret-value\\\x22}\\\x22"'
+printf '%s\n' 'audit: argv="/bin/sh -c \x22printf \\\x22{\\\x22token\\\x22: \\\x22audit-secret-value\\\x22}\\\x22"'
 STUB
 chmod +x "$dmesg_dir/fakebin/sudo"
 printf '#!/bin/sh\nexit 0\n' >"$dmesg_dir/fakebin/dmesg"
