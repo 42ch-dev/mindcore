@@ -2,9 +2,11 @@
 // shapes from a synthetic workspace and a stand-in for `cargo tree`; the real
 // Cargo resolver, Git and the workflow are asserted from the checked-in files.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { classify, isGlobalTrigger, validateSelection } from './affected.mjs';
 
@@ -159,7 +161,7 @@ test('an inactive optional path dependency still selects its consumer', () => {
   assert.equal(select(specs, ['crates/dep/src/lib.rs']), '-p consumer -p dep');
 });
 
-test('a cross-package rename selects both owners', () => {
+test('a change touching two package roots selects both owners', () => {
   const specs = [{ name: 'a' }, { name: 'b' }, { name: 'c' }];
   assert.equal(select(specs, ['crates/a/src/lib.rs', 'crates/b/src/lib.rs']), '-p a -p b');
 });
@@ -167,6 +169,51 @@ test('a cross-package rename selects both owners', () => {
 test('a member root is a path prefix, not a string prefix', () => {
   const specs = [{ name: 'foo' }, { name: 'foo-bar' }];
   assert.equal(select(specs, ['crates/foo-bar/src/lib.rs']), '-p foo-bar');
+});
+
+test('a real cross-package move reports both the old and new owner', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'affected-rename-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', env });
+    assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  git('init', '--quiet', '--initial-branch', 'main');
+  git('config', 'commit.gpgsign', 'false');
+  mkdirSync(join(root, 'crates/a/src'), { recursive: true });
+  mkdirSync(join(root, 'crates/b/src'), { recursive: true });
+  writeFileSync(join(root, 'crates/a/src/lib.rs'), 'pub fn moved() {}\n');
+  writeFileSync(join(root, 'crates/b/src/lib.rs'), 'pub fn b() {}\n');
+  git('add', '--all');
+  git('commit', '--quiet', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  git('mv', 'crates/a/src/lib.rs', 'crates/b/src/moved.rs');
+  git('commit', '--quiet', '-m', 'move across crates');
+  const head = git('rev-parse', 'HEAD');
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { changedPaths } from ${JSON.stringify(pathToFileURL(join(HERE, 'affected.mjs')).href)}; console.log(JSON.stringify(changedPaths(process.argv[1], process.argv[2])))`,
+      base,
+      head,
+    ],
+    { cwd: root, encoding: 'utf8', env },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), ['crates/a/src/lib.rs', 'crates/b/src/moved.rs']);
 });
 
 test('global paths always select the whole workspace', () => {
@@ -287,6 +334,7 @@ test('an unmet required-features target selects the whole workspace', () => {
   const specs = [
     { name: 'lib', targets: [{ kind: ['test'], 'required-features': ['gated'] }] },
     { name: 'tool', deps: [{ name: 'lib' }] },
+    { name: 'other' },
   ];
   assert.equal(select(specs, ['crates/lib/src/lib.rs']), '--workspace');
 });
