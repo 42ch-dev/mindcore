@@ -1,9 +1,24 @@
 # Storage compatibility
 
-`MindStore::open` owns one SQLite file and one embedded migration set
+`MindStore::open` owns one SQLite file, one connection and one embedded migration set
 (`crates/mindcore-sqlite/migrations/`, compiled in by `sqlx::migrate!`). This page is the contract
 those files are held to from the first published release onward, and the matrix of databases `open`
 accepts.
+
+## One owner per process
+
+Each process serves each canonical database file once. `open` claims the file before it creates a
+connection: while any other `MindStore` in this process serves the same canonical path, a second
+independent open answers `StoreError::AlreadyOpen` and touches neither the owner nor the file.
+Clones of the store's connection handle share that one connection and owner, and `MindStore::close`
+releases the claim, so the next `open` reopens the file. One connection then serves every operation;
+the store opens no second connection for the accepted file.
+
+The claim is process-local. The store root's open lock (`<canonical database
+directory>/.mindcore-open.lock`) serializes initialization across cooperating processes, but it is
+not a lifetime lock: another process that opens the same file is not detected by the owner rule,
+and running two processes against one file is unsupported. The daemon's single-instance lock is what
+keeps the peer form to one process.
 
 ## Published set
 
@@ -24,7 +39,7 @@ Published files are immutable.
 ## What `open` accepts
 
 `open` takes the store root's open lock (`<canonical database directory>/.mindcore-open.lock`)
-before it opens the database and holds it until the serving pool exists. One read-write connection
+before it opens the database and holds it until the serving connection exists. One read-write connection
 then runs the whole initialization window: one catalog snapshot classifies the file, WAL is enabled
 only for a file this build serves, and the migrator runs on that same connection. Cooperating
 openers — direct and tenant, in one process or several — therefore serialize, and no opener can
