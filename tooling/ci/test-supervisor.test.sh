@@ -81,6 +81,10 @@ run_sup "$mask_dir" /bin/sh -c '
   printf "%s\n" "token=${sq}single secret phrase${sq}"
   printf "%s\n" "{\"password\": \"alpha \\\" bravo-charlie\"}"
   printf "token=${sq}delta \\\\${sq} \\145cho-foxtrot${sq}\n"
+  echo "postgres://user:pa/ss@host/db"
+  echo "https://token@part@host/path"
+  printf "%s\n" "{\"password\": \"alpha <SECRET-ANGLE> omega\"}"
+  echo "kept https://example.com/plain/path"
   echo "Authorization: Bearer s3cr3t-bearer-value"
   echo "token=s3cr3t-token-value"
   echo "kept db.example.test"' >"$mask_dir/console" 2>&1
@@ -98,6 +102,11 @@ check "masking: single-quoted value keeps its quotes around the mask" contains "
 check "masking: an escaped quote inside a double-quoted value stays masked" bash -c '! grep -q "bravo-charlie" "$1" && grep -q "<redacted>" "$1"' _ "$mask_dir/command.log"
 check "masking: an escaped quote inside a single-quoted value stays masked" bash -c '! grep -q "echo-foxtrot" "$1" && grep -q "<redacted>" "$1"' _ "$mask_dir/command.log"
 check "masking: console holds no escaped-quote residue" bash -c '! grep -q "bravo-charlie" "$1" && ! grep -q "echo-foxtrot" "$1"' _ "$mask_dir/console"
+check "masking: a slash inside a URL password is masked" bash -c '! grep -q "pa/ss" "$1" && grep -q "postgres://<redacted>@host/db" "$1"' _ "$mask_dir/command.log"
+check "masking: an extra @ inside URL userinfo is masked" bash -c '! grep -q "token@part" "$1" && grep -q "https://<redacted>@host/path" "$1"' _ "$mask_dir/command.log"
+check "masking: a URL without userinfo keeps its path" contains "$mask_dir/command.log" 'https://example.com/plain/path'
+check "masking: a quoted value with angle brackets is masked whole" bash -c '! grep -q "SECRET-ANGLE" "$1" && ! grep -q "omega" "$1"' _ "$mask_dir/command.log"
+check "masking: console holds no userinfo or angle-bracket residue" bash -c '! grep -q "pa/ss" "$1" && ! grep -q "token@part" "$1" && ! grep -q "SECRET-ANGLE" "$1" && ! grep -q "omega" "$1"' _ "$mask_dir/console"
 check "masking: log masks a bare-token URL userinfo" contains "$mask_dir/command.log" 'https://<redacted>@host.example.test/path'
 check "masking: log keeps the redaction marker and the non-secret part" bash -c 'grep -q "<redacted>" "$1" && grep -q db.example.test "$1"' _ "$mask_dir/command.log"
 
@@ -131,6 +140,9 @@ CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
     printf '%s\n' '{\"password\": \"quoted secret phrase\"}'
     printf '%s\n' '{\"password\": \"alpha \\\" bravo-charlie\"}'
     printf 'token=\047single secret phrase\047\n'
+    echo "postgres://user:pa/ss@host/db"
+    echo "https://token@part@host/path"
+    printf '%s\n' '{\"password\": \"alpha <SECRET-ANGLE> omega\"}'
     sleep 300" >"$TMP/timeout.console" 2>&1
 check "timeout: exit status 124" test "$?" -eq 124
 fixture=$(cat "$timeout_pid" 2>/dev/null)
@@ -148,6 +160,9 @@ check "timeout: diagnostics hide a quoted JSON token value" lacks "$timeout_dir/
 check "timeout: diagnostics hide a double-quoted multiword value" lacks "$timeout_dir/diagnostics.txt" 'quoted secret phrase'
 check "timeout: diagnostics hide a single-quoted multiword value" lacks "$timeout_dir/diagnostics.txt" 'single secret phrase'
 check "timeout: diagnostics hide an escaped quote inside a quoted value" lacks "$timeout_dir/diagnostics.txt" bravo-charlie
+check "timeout: diagnostics hide a slash inside a URL password" lacks "$timeout_dir/diagnostics.txt" 'pa/ss'
+check "timeout: diagnostics hide an extra @ inside URL userinfo" lacks "$timeout_dir/diagnostics.txt" 'token@part'
+check "timeout: diagnostics hide an angle-bracket quoted value" lacks "$timeout_dir/diagnostics.txt" SECRET-ANGLE
 check "timeout: backtrace availability recorded" contains "$timeout_dir/diagnostics.txt" gdb
 if [ "$PLATFORM" = Linux ]; then
   check "timeout: per-thread state read from /proc" \

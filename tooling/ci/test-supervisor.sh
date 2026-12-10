@@ -22,13 +22,15 @@
 #   CI_TEST_DIAGNOSTICS_DIR     artifact directory, default ${RUNNER_TEMP:-/tmp}/mindcore-test-diagnostics
 #
 # Masking boundary: the filter redacts URL userinfo with or without a password
-# (scheme://user:secret@host and scheme://token@host), "Bearer <token>" values,
-# and the values of password/passwd/secret/token/api-key/api_key/authorization
-# labels in "key=value", "key: value", "key": "value" and "key"="value" form.
-# A quoted value (single or double quotes, also when backslash-escaped) is masked
-# whole, spaces included; an unquoted value is masked up to the next delimiter.
-# It is NOT a general secret scanner: unlabelled, encoded or re-formatted
-# secrets in test output are not detected.
+# (everything between "://" and the last "@" of the authority component, so "/"
+# and "@" inside a password are covered), "Bearer <token>" values, and the values
+# of password/passwd/secret/token/api-key/api_key/authorization labels in
+# "key=value", "key: value", "key": "value" and "key"="value" form. A quoted
+# value (single or double quotes, also when backslash-escaped) is masked through
+# its closing quote whatever it contains, spaces and angle brackets included; an
+# unquoted value is masked up to the next delimiter. A URL whose path contains
+# "@" is over-redacted (safe direction). It is NOT a general secret scanner:
+# unlabelled, encoded or re-formatted secrets in test output are not detected.
 #
 # Limitation: a descendant that leaves the process group with setsid() and is
 # reparented before the deadline is signalled from the pre-termination pid
@@ -72,38 +74,47 @@ mkfifo "$FIFO" || exit 2
 # One masking boundary for every console line and artifact line. Each rule
 # replaces in place and cannot re-match its own replacement, so the loops end.
 SCRUB=$(cat <<'AWK'
-function scrub(s,   t, i, e1, e2, end, tail, n) {
+function mask_key(s,   pos, n, seg, st, len, t, e1, e2, i, end, tail) {
+  # Scan forward only: a key already masked is never revisited, so the value
+  # class may accept any character (angle brackets included) without the
+  # replacement re-matching itself.
+  pos = 1
   n = 0
-  while (n++ < 1000 && match(s, /:\/\/[^\/@[:space:]]+:[^\/@[:space:]]*@/))
-    s = substr(s, 1, RSTART + 2) "<redacted>@" substr(s, RSTART + RLENGTH)
-  n = 0
-  while (n++ < 1000 && match(s, /:\/\/[^\/@[:space:]:<>]+@/))
-    s = substr(s, 1, RSTART + 2) "<redacted>@" substr(s, RSTART + RLENGTH)
-  n = 0
-  while (n++ < 1000 && match(s, /[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+[A-Za-z0-9._~+\/=-]+/))
-    s = substr(s, 1, RSTART + 5) " <redacted>" substr(s, RSTART + RLENGTH)
-  # Unquoted values end at the first delimiter; a quoted value (single or double
-  # quotes, optionally backslash-escaped) is masked whole, spaces included.
-  n = 0
-  while (n++ < 1000 && match(tolower(s), /\\?"?(password|passwd|secret|token|api[_-]?key|authorization)\\?"?[[:space:]]*[=:][[:space:]]*(\\?"([^"\\<>]|\\.)*\\?"|\\?'([^'\\<>]|\\.)*\\?'|[^[:space:]"',;<>=]+)/)) {
-    t = substr(s, RSTART, RLENGTH)
+  while (n++ < 1000 && pos <= length(s)) {
+    seg = substr(s, pos)
+    if (!match(tolower(seg), /\\?"?(password|passwd|secret|token|api[_-]?key|authorization)\\?"?[[:space:]]*[=:][[:space:]]*(\\?"([^"\\]|\\.)*\\?"|\\?'([^'\\]|\\.)*\\?'|[^[:space:]"',;<>=]+)/)) break
+    st = pos + RSTART - 1
+    len = RLENGTH
+    t = substr(s, st, len)
     e1 = index(t, "=")
     e2 = index(t, ":")
     i = 0
     if (e1 > 0 && (e2 == 0 || e1 < e2)) i = e1
     else i = e2
-    end = RSTART + i - 1
+    end = st + i - 1
     while (substr(s, end + 1, 1) == " " || substr(s, end + 1, 1) == "\t") end++
     if (substr(s, end + 1, 1) == "\\" && (substr(s, end + 2, 1) == "\"" || substr(s, end + 2, 1) == "'")) end += 2
     else if (substr(s, end + 1, 1) == "\"" || substr(s, end + 1, 1) == "'") end++
-    tail = RSTART + RLENGTH
+    tail = st + len
     if (substr(s, tail - 1, 1) == "\"" || substr(s, tail - 1, 1) == "'") {
       if (substr(s, tail - 2, 1) == "\\") tail -= 2
       else tail -= 1
     }
     s = substr(s, 1, end) "<redacted>" substr(s, tail)
+    pos = end + 11
   }
   return s
+}
+function scrub(s,   n) {
+  # Userinfo is everything between "://" and the last "@" of the authority
+  # component; "/" and "@" inside a password are part of it.
+  n = 0
+  while (n++ < 1000 && match(s, /:\/\/[^[:space:]?#<>"',;]*@/))
+    s = substr(s, 1, RSTART + 2) "<redacted>@" substr(s, RSTART + RLENGTH)
+  n = 0
+  while (n++ < 1000 && match(s, /[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+[A-Za-z0-9._~+\/=-]+/))
+    s = substr(s, 1, RSTART + 5) " <redacted>" substr(s, RSTART + RLENGTH)
+  return mask_key(s)
 }
 { l = scrub($0); print l >> out; print l; fflush(out); fflush() }
 END { if (done != "") { print "" >> done; close(done) } }
