@@ -1123,17 +1123,18 @@ impl ConnectionHandle {
         // connection open or the claim taken.
         let owner = owner.map(Arc::new);
         #[cfg(test)]
-        if REFUSE_WORKER_START.swap(false, Ordering::SeqCst) {
+        if REFUSE_WORKER_START.with(|flag| flag.replace(false)) {
             let refused = StoreError::Sqlx(sqlx::Error::Configuration(
                 "the store connection worker could not be started".into(),
             ));
             return Err(close_unserved(&inner, owner, refused));
         }
         let worker_owner = owner.clone();
+        let unwind = next_unwind();
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
             .name("mindcore-sqlite-connection".to_string())
-            .spawn(move || run_worker(receiver, weak, worker_owner))
+            .spawn(move || run_worker(receiver, weak, worker_owner, unwind))
             .map_err(|error| {
                 // The connection was never served: it closes on this thread, and only then is the
                 // claim released.
@@ -1524,15 +1525,18 @@ fn run_worker(
     commands: mpsc::Receiver<Command>,
     inner: std::sync::Weak<ConnectionInner>,
     owner: Option<Arc<OwnerToken>>,
+    unwind: UnwindWorker,
 ) {
     let mut exit = ExitGuard {
         inner: inner.clone(),
         owner,
     };
     #[cfg(test)]
-    if PANIC_WORKER.swap(false, Ordering::SeqCst) {
+    if unwind.0 {
         panic!("test: the connection worker unwinds");
     }
+    #[cfg(not(test))]
+    let _ = unwind;
     loop {
         let limit = match inner.upgrade() {
             Some(inner) => {
@@ -1604,14 +1608,35 @@ impl Drop for ExitGuard {
     }
 }
 
-/// Test seam: the next adoption answers as a worker that could not be started.
 #[cfg(test)]
-static REFUSE_WORKER_START: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Test seam: the next adoption on this thread answers as a worker that could not start.
+    static REFUSE_WORKER_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test seam: the next worker started from this thread unwinds before serving.
+    static PANIC_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-/// Test seam: the next worker unwinds before serving.
+/// What a worker is told about unwinding before it serves: a seam value, empty in production.
 #[cfg(test)]
-static PANIC_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Copy)]
+struct UnwindWorker(bool);
+
+/// What a worker is told about unwinding before it serves: a seam value, empty in production.
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+struct UnwindWorker;
+
+/// Takes this thread's unwind seam, so no other thread's adoption can consume it.
+fn next_unwind() -> UnwindWorker {
+    #[cfg(test)]
+    {
+        UnwindWorker(PANIC_WORKER.with(|flag| flag.replace(false)))
+    }
+    #[cfg(not(test))]
+    {
+        UnwindWorker
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2102,7 +2127,7 @@ mod tests {
         ))
         .expect("open a file connection");
 
-        REFUSE_WORKER_START.store(true, Ordering::SeqCst);
+        REFUSE_WORKER_START.with(|flag| flag.set(true));
         let refused = ConnectionHandle::adopt_owned(
             connection,
             ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
@@ -2135,7 +2160,7 @@ mod tests {
         ))
         .expect("open a file connection");
 
-        PANIC_WORKER.store(true, Ordering::SeqCst);
+        PANIC_WORKER.with(|flag| flag.set(true));
         let handle = ConnectionHandle::adopt_owned(
             connection,
             ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
