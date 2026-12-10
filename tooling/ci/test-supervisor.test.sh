@@ -74,13 +74,19 @@ mask_dir=$TMP/mask
 mkdir -p "$mask_dir"
 run_sup "$mask_dir" /bin/sh -c '
   echo "db https://ci-user:s3cr3t-url-pass@db.example.test/x?token=s3cr3t-url-token"
+  echo "raw https://s3cr3t-bare-token@host.example.test/path"
+  printf "%s\n" "{\"token\": \"s3cr3t-json-value\"}"
   echo "Authorization: Bearer s3cr3t-bearer-value"
   echo "token=s3cr3t-token-value"
   echo "kept db.example.test"' >"$mask_dir/console" 2>&1
 check "masking: console hides URL userinfo" lacks "$mask_dir/console" s3cr3t-url-pass
 check "masking: console hides bearer tokens" lacks "$mask_dir/console" s3cr3t-bearer-value
 check "masking: console hides labelled token values" lacks "$mask_dir/console" s3cr3t-token-value
+check "masking: console hides a URL userinfo without a password" lacks "$mask_dir/console" s3cr3t-bare-token
+check "masking: console hides a quoted JSON token value" lacks "$mask_dir/console" s3cr3t-json-value
 check "masking: log hides the same secrets" bash -c '! grep -q s3cr3t "$1"' _ "$mask_dir/command.log"
+check "masking: log keeps the quoted key and masks only its value" contains "$mask_dir/command.log" '"token": "<redacted>"'
+check "masking: log masks a bare-token URL userinfo" contains "$mask_dir/command.log" 'https://<redacted>@host.example.test/path' 
 check "masking: log keeps the redaction marker and the non-secret part" bash -c 'grep -q "<redacted>" "$1" && grep -q db.example.test "$1"' _ "$mask_dir/command.log"
 
 # --- deadline: diagnostics, candidate tests, terminated tree ---------------
@@ -94,6 +100,8 @@ CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
     echo 'test slow_case ... ok'
     echo 'test waiting_on_worker ... '
     echo 'url https://ci-user:s3cr3t-diag-pass@db.example.test/x'
+    echo 'raw https://s3cr3t-diag-bare@host.example.test/path'
+    printf '%s\n' '{\"token\": \"s3cr3t-diag-json\"}'
     sleep 300" >"$TMP/timeout.console" 2>&1
 check "timeout: exit status 124" test "$?" -eq 124
 fixture=$(cat "$timeout_pid" 2>/dev/null)
@@ -106,6 +114,8 @@ check "timeout: process tree lists the hung child with its group" \
 check "timeout: candidate tests extracted from libtest lines" \
   bash -c 'grep -q "test waiting_on_worker" "$1" && grep -q "Running tests/fake.rs" "$1"' _ "$timeout_dir/diagnostics.txt"
 check "timeout: diagnostics hide secrets too" lacks "$timeout_dir/diagnostics.txt" s3cr3t-diag-pass
+check "timeout: diagnostics hide a bare-token URL userinfo" lacks "$timeout_dir/diagnostics.txt" s3cr3t-diag-bare
+check "timeout: diagnostics hide a quoted JSON token value" lacks "$timeout_dir/diagnostics.txt" s3cr3t-diag-json
 check "timeout: backtrace availability recorded" contains "$timeout_dir/diagnostics.txt" gdb
 if [ "$PLATFORM" = Linux ]; then
   check "timeout: per-thread state read from /proc" \
@@ -195,6 +205,27 @@ check "backtraces: cargo/test pid beyond the first five pids is attached" \
   bash -c 'grep -qx "$1" "$2"' _ "${cargo_pid:-0}" "$GDB_LOG"
 check "backtraces: attach failure recorded instead of a stack" contains "$gdb_dir/diagnostics.txt" 'attach failed'
 check "backtraces: helper truncation disclosed" contains "$gdb_dir/diagnostics.txt" 'cargo/test pids take priority'
+
+# --- every relevant pid gets a backtrace attempt, not just the first pids ---
+seven_dir=$TMP/seven
+mkdir -p "$seven_dir"
+CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 GDB_LOG=$GDB_LOG PATH=$gdb_dir/fakebin:$PATH \
+  run_sup "$seven_dir" /bin/sh -c "
+    i=0
+    while [ \$i -lt 7 ]; do
+      /bin/sh -c 'sleep 300; true' $seven_dir/cargo-relevant-\$i &
+      echo \$! >>'$seven_dir/relevant.pids'
+      i=\$((i+1))
+    done
+    sleep 300" >"$TMP/seven.console" 2>&1
+check "backtraces: seven-relevant fixture exits 124" test "$?" -eq 124
+seven_missing=0
+while read -r pid; do
+  grep -qx "$pid" "$GDB_LOG" || seven_missing=$(( seven_missing + 1 ))
+done <"$seven_dir/relevant.pids"
+check "backtraces: all seven cargo/test pids were attempted" test "$seven_missing" -eq 0
+check "backtraces: seven-relevant fixture recorded seven attempts" \
+  test "$(wc -l <"$GDB_LOG")" -ge 7
 
 # --- a missing diagnostic tool is visible, the timeout still fails ---------
 # Restricted PATH with the utilities the supervisor needs and no debugger.
