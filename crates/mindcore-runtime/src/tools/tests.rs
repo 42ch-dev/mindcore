@@ -1066,6 +1066,87 @@ async fn an_inline_host_answers_a_held_admission_with_its_deadline() {
     assert_eq!(fake.seen().len(), 1, "the second call reached the workflow");
 }
 
+/// A mixed host — inline worker with an installed executor — still runs the admission off the
+/// caller's thread: a held store cannot hold the deadline, and the route serves once it is free.
+#[tokio::test]
+async fn a_mixed_host_answers_a_held_admission_with_its_deadline() {
+    use std::any::Any;
+    use std::pin::Pin;
+
+    use mindcore_spi::{BlockingJoin, Completion};
+
+    struct ImmediateCompletion;
+
+    impl Completion for ImmediateCompletion {
+        fn complete(
+            &self,
+            task: Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            futures_executor::block_on(task);
+            Ok(())
+        }
+
+        fn complete_erased(
+            &self,
+            task: Pin<Box<dyn std::future::Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            Ok(futures_executor::block_on(task))
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            cleanup();
+        }
+    }
+
+    let fake = Arc::new(Fake::default());
+    fake.reply_deliberate(Ok(DeliberateOutcome::NoChange {
+        verdict: json!({}),
+        judgment: judgment(),
+    }));
+    let services = HostServices::single_threaded().with_completion(Arc::new(ImmediateCompletion));
+    assert!(
+        !services.completion_is_inline(),
+        "the mixed host installed its own executor"
+    );
+    let connection = registry_connection().await;
+    let held = connection.acquire().await.expect("the held lease");
+    let tool = tools_over_services(Arc::clone(&fake), connection, services).await;
+
+    let mut arguments = deliberate_arguments();
+    arguments["timeout_ms"] = json!(50);
+    let began = std::time::Instant::now();
+    let refused = expect_reject(
+        tool.call(DELIBERATE, "peer-driver", arguments).await,
+        "a held admission ends at the request deadline",
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "the deadline ended the wait: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("kind"))
+            .and_then(Value::as_str),
+        Some("deadline_exceeded"),
+    );
+    assert!(
+        fake.seen().is_empty(),
+        "a timed-out admission never reaches the workflow"
+    );
+
+    drop(held);
+    let served = expect_ok(
+        tool.call(DELIBERATE, "peer-driver", deliberate_arguments())
+            .await,
+        "the same route serves once the lease is free",
+    );
+    assert_eq!(served["status"], "no_change");
+    assert_eq!(fake.seen().len(), 1, "the second call reached the workflow");
+}
+
 /// A caller timeout on the admission stops only the wait: the admission's transaction finishes on
 /// the host worker, so the same route still serves the next deliberate instead of refusing it with
 /// the quarantined connection.

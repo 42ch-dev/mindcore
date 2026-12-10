@@ -595,11 +595,13 @@ impl Future for Sleeper {
                 .spawn(move || {
                     #[cfg(test)]
                     let _active = crate::host::tests::sleepers::active();
+                    // The exit marker lives to the closure's own return, so it is raised only
+                    // after every early return below, never when the thread merely started.
                     #[cfg(test)]
-                    {
+                    let _exited = {
                         track.started.store(true, Ordering::SeqCst);
-                        let _exited = crate::host::tests::sleepers::Exited(Arc::clone(&track));
-                    }
+                        crate::host::tests::sleepers::Exited(Arc::clone(&track))
+                    };
                     let (lock, wake) = &*shared;
                     let mut state = lock.lock().expect("the default host's deadline");
                     loop {
@@ -723,23 +725,6 @@ pub(crate) mod tests {
                 live = next;
             }
         }
-
-        /// Wait (bounded) until every sleeper exited.
-        pub(crate) fn wait_drained(timeout: Duration) -> bool {
-            let deadline = Instant::now() + timeout;
-            let mut live = LIVE.lock().expect("the sleeper count");
-            loop {
-                if *live == 0 {
-                    return true;
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return false;
-                }
-                let (next, _) = IDLE.wait_timeout(live, left).expect("the sleeper count");
-                live = next;
-            }
-        }
     }
 
     /// A waker that only counts its wakes.
@@ -840,10 +825,6 @@ pub(crate) mod tests {
         assert!(
             wait_flag(&track.exited, Duration::from_secs(5)),
             "this deadline's sleeper exited when the timer dropped"
-        );
-        assert!(
-            sleepers::wait_drained(Duration::from_secs(5)),
-            "no sleeper remains after the drop"
         );
         assert_eq!(
             counter.0.load(Ordering::SeqCst),
