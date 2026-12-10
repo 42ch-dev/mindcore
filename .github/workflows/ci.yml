@@ -263,6 +263,13 @@ jobs:
           add-job-id-key: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+      # The supervisor's deadline diagnostics attach gdb to every cargo/test
+      # process to name the blocked thread; without it a timeout reports no
+      # stack. Installed after the cache restore so it cannot perturb the key.
+      - name: Install gdb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gdb
       # The supervisor keeps this exact Cargo selection and libtest parallelism,
       # adds a hard deadline below the job timeout, and leaves the hang
       # diagnostics the artifact step below uploads.

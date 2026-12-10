@@ -179,10 +179,57 @@ check "timeout: diagnostics keep a non-credential label" contains "$timeout_dir/
 check "timeout: backtrace availability recorded" contains "$timeout_dir/diagnostics.txt" gdb
 if [ "$PLATFORM" = Linux ]; then
   check "timeout: per-thread state read from /proc" \
-    bash -c 'grep -Eq "^[0-9]+/[0-9]+ state=[A-Z]" "$1"' _ "$timeout_dir/diagnostics.txt"
+    bash -c 'grep -Eq "^[0-9]+/[0-9]+ comm=.* state=[A-Z]" "$1"' _ "$timeout_dir/diagnostics.txt"
 else
   check "timeout: missing /proc disclosed on this platform" contains "$timeout_dir/diagnostics.txt" '(no /proc on this platform)'
 fi
+
+# --- per-thread comm, wchan, syscall and stack from a fake proc tree --------
+# A fixture proc tree keyed by the fixture's own pid: no privileged CI needed,
+# and a thread whose stack file is absent must not break the timeout path.
+proc_root=$TMP/proc
+proc_dir=$TMP/threads
+mkdir -p "$proc_root" "$proc_dir"
+cat >"$proc_dir/fixture.sh" <<'FIX'
+me=$$
+mkdir -p "$CI_TEST_PROC_ROOT/$me/task/$me" "$CI_TEST_PROC_ROOT/$me/task/999999"
+printf 'mindcore-worker\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/comm"
+printf '%s (fake) S 0 1 1 0 -1\n' "$me" >"$CI_TEST_PROC_ROOT/$me/task/$me/stat"
+printf 'futex_wait_queue_me\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/wchan"
+printf '202 0x1 0x2 0x3 0x4 0x5 0x6\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/syscall"
+printf '[<0>] __schedule+0x2d/0x120\n[<0>] futex_wait+0x11/0x80\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/stack"
+printf 'denied-thread\n' >"$CI_TEST_PROC_ROOT/$me/task/999999/comm"
+sleep 300
+FIX
+CI_TEST_PROC_ROOT=$proc_root CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
+  run_sup "$proc_dir" /bin/sh "$proc_dir/fixture.sh" >"$TMP/threads.console" 2>&1
+check "threads: exit status 124" test "$?" -eq 124
+threads_diag=$proc_dir/diagnostics.txt
+check "threads: thread comm captured" contains "$threads_diag" 'comm=mindcore-worker'
+check "threads: thread state captured" contains "$threads_diag" 'state=S'
+check "threads: thread wchan captured" contains "$threads_diag" 'wchan=futex_wait_queue_me'
+check "threads: thread syscall captured" contains "$threads_diag" 'syscall=202'
+check "threads: thread kernel stack captured" contains "$threads_diag" '__schedule+0x2d'
+check "threads: a denied stack is disclosed, not fatal" contains "$threads_diag" 'stack: unavailable'
+
+# --- kernel log capture: hung-task and block-IO lines keep their tail -------
+dmesg_dir=$TMP/dmesg
+mkdir -p "$dmesg_dir/fakebin"
+cat >"$dmesg_dir/fakebin/sudo" <<'STUB'
+#!/bin/sh
+echo '[Fri Dec 11 00:00:00 2026] nvme0n1: I/O 4321 QID 3 timeout, aborting'
+echo '[Fri Dec 11 00:00:01 2026] INFO: task fake:42 blocked for more than 120 seconds.'
+echo '[Fri Dec 11 00:00:02 2026] harmless boot line'
+STUB
+chmod +x "$dmesg_dir/fakebin/sudo"
+printf '#!/bin/sh\nexit 0\n' >"$dmesg_dir/fakebin/dmesg"
+chmod +x "$dmesg_dir/fakebin/dmesg"
+CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 PATH=$dmesg_dir/fakebin:$PATH \
+  run_sup "$dmesg_dir" /bin/sh -c 'sleep 300' >"$TMP/dmesg.console" 2>&1
+check "kernel log: exit status 124" test "$?" -eq 124
+check "kernel log: hung-task line retained" contains "$dmesg_dir/diagnostics.txt" 'blocked for more than 120 seconds'
+check "kernel log: block-IO line retained" contains "$dmesg_dir/diagnostics.txt" 'QID 3 timeout'
+check "kernel log: the full tail is kept" contains "$dmesg_dir/diagnostics.txt" 'harmless boot line'
 
 # --- a child that leaves the process group is still terminated --------------
 # setsid(1) when the platform has it, else sh job control: either way the child
@@ -291,7 +338,7 @@ check "backtraces: seven-relevant fixture recorded seven attempts" \
 # Restricted PATH with the utilities the supervisor needs and no debugger.
 BIN=$TMP/bin
 mkdir -p "$BIN"
-for tool in sh date sleep tail tee ps awk tr sort sed grep cat mkdir mktemp mkfifo rm wc; do
+for tool in sh date sleep tail head tee ps awk tr sort sed grep cat mkdir mktemp mkfifo rm wc; do
   # type -P bypasses the shell's preloaded builtins and yields the real file.
   tool_path=$(type -P "$tool") && ln -s "$tool_path" "$BIN/$tool"
 done

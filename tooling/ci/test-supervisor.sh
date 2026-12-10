@@ -5,10 +5,11 @@
 #   stream filter to the console and to a retained log, so the log and every
 #   diagnostic line share the same masking boundary and the command's own exit
 #   status is preserved.
-# - On the deadline: captures the process tree, per-thread wait state,
-#   /proc/locks, bounded gdb backtraces and the last output plus candidate
-#   test lines, then TERMs the verified group, waits a grace period, KILLs
-#   what remains and exits 124.
+# - On the deadline: captures the process tree, per-thread comm/state/wchan/
+#   syscall and, where permitted, the kernel stack, /proc/locks, the kernel log
+#   (hung-task and block-IO lines included), bounded gdb backtraces and the
+#   last output plus candidate test lines, then TERMs the verified group,
+#   waits a grace period, KILLs what remains and exits 124.
 # - On normal completion it exits with the command's own status; on a
 #   cancellation signal it terminates the same group and exits 128+signal.
 #
@@ -19,7 +20,9 @@
 #   CI_TEST_KILL_GRACE_SECONDS  TERM -> KILL grace period, default 10
 #   CI_TEST_DRAIN_SECONDS       output drain bound after the command ends, default 10
 #   CI_TEST_GDB_TIMEOUT_SECONDS per-process backtrace bound, default 20
+#   CI_TEST_DMESG_TIMEOUT_SECONDS kernel-log bound, default 10
 #   CI_TEST_DIAGNOSTICS_DIR     artifact directory, default ${RUNNER_TEMP:-/tmp}/mindcore-test-diagnostics
+#   CI_TEST_PROC_ROOT           procfs root, default /proc (fixture seam: a fake tree)
 #
 # Masking boundary: the filter redacts URL userinfo with or without a password
 # (everything between "://" and the last "@" of the authority component, so "/"
@@ -47,12 +50,16 @@ DEADLINE=${CI_TEST_TIMEOUT_SECONDS:-600}
 GRACE=${CI_TEST_KILL_GRACE_SECONDS:-10}
 DRAIN=${CI_TEST_DRAIN_SECONDS:-10}
 GDB_BOUND=${CI_TEST_GDB_TIMEOUT_SECONDS:-20}
+DMESG_BOUND=${CI_TEST_DMESG_TIMEOUT_SECONDS:-10}
 DIAG_DIR=${CI_TEST_DIAGNOSTICS_DIR:-${RUNNER_TEMP:-/tmp}/mindcore-test-diagnostics}
+PROC_ROOT=${CI_TEST_PROC_ROOT:-/proc}
 LOG=$DIAG_DIR/command.log
 DIAG=$DIAG_DIR/diagnostics.txt
 TAIL_LINES=40
 GDB_HELPERS=2
 GDB_BUDGET=$(( GDB_BOUND * 6 ))
+DMESG_TAIL=60
+STACK_LINES=16
 
 mkdir -p "$DIAG_DIR" || { echo "supervisor: cannot create $DIAG_DIR" >&2; exit 2; }
 if ! command -v ps >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
@@ -66,6 +73,7 @@ fi
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/test-supervisor.XXXXXX") || exit 2
 FIFO=$TMP_ROOT/stream
 GDB_RAW=$TMP_ROOT/gdb.out
+DMESG_RAW=$TMP_ROOT/dmesg.out
 # Written by the reader at its own EOF: the only proof that the last line was
 # copied. Never derived from kill -0 or from the supervisor's own timing.
 DRAINED=$TMP_ROOT/reader.done
@@ -291,6 +299,49 @@ backtraces() {
     say "gdb: ${total} helper pids, backtraces for the first ${GDB_HELPERS} (cargo/test pids take priority)"
 }
 
+# One bounded proc file read folded onto one line. A denied or absent file
+# yields an empty value: diagnostics must never fail on a permission error.
+proc_text() {
+  local path=$1 limit=${2:-256} out
+  out=$(head -c "$limit" -- "$path" 2>/dev/null) || out=''
+  printf '%s' "$out" | tr -d '\0' | tr '\n' ' ' | sed 's/ *$//'
+}
+
+# Kernel-side evidence: whether a thread sat in uninterruptible sleep (D) or
+# the kernel announced a hung task or a block-IO error. Passwordless sudo is
+# expected on hosted runners; a refusal is recorded and the capture continues.
+kernel_log() {
+  local pid rc
+  say "### sudo dmesg -T (bounded ${DMESG_BOUND}s)"
+  if ! command -v sudo >/dev/null 2>&1 || ! command -v dmesg >/dev/null 2>&1; then
+    say "dmesg: not available on this image; kernel IO evidence missing"
+    return 0
+  fi
+  set -m
+  sudo -n dmesg -T >"$DMESG_RAW" 2>&1 &
+  pid=$!
+  set +m
+  if ! wait_until "$pid" $(( $(date +%s) + DMESG_BOUND )); then
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    say "dmesg: bounded after ${DMESG_BOUND}s; kernel log incomplete"
+  else
+    wait "$pid"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      echo "## kernel log tail (last ${DMESG_TAIL} lines)" | scrub_out "$DIAG"
+      tail -n "$DMESG_TAIL" "$DMESG_RAW" | scrub_out "$DIAG"
+      echo "## kernel log: hung-task and block-IO lines (last 40)" | scrub_out "$DIAG"
+      grep -aiE 'blocked for more than|hung task|info: task|i/o error|blk_update_request|uninterruptible' "$DMESG_RAW" 2>/dev/null |
+        tail -n 40 | scrub_out "$DIAG"
+    else
+      say "dmesg: unavailable, sudo/dmesg exited $rc; kernel IO evidence missing"
+      scrub_out "$DIAG" <"$DMESG_RAW"
+    fi
+  fi
+  : >"$DMESG_RAW"
+}
+
 # Everything the log cannot show by itself, captured before any signal is sent.
 capture_diagnostics() {
   local root=$1 pids p t
@@ -310,25 +361,32 @@ capture_diagnostics() {
 
   {
     echo
-    echo "## thread state (/proc/<pid>/task/<tid>: state stat-field-3, wchan, syscall)"
-    if [ -d /proc ]; then
+    echo "## threads (${PROC_ROOT}/<pid>/task/<tid>: comm, state stat-field-3, wchan, syscall, kernel stack)"
+    if [ -d "$PROC_ROOT" ]; then
       for p in $pids; do
-        for t in /proc/"$p"/task/*; do
+        for t in "$PROC_ROOT/$p"/task/*; do
           [ -d "$t" ] || continue
-          printf '%s/%s state=%s wchan=%s syscall=%s\n' "$p" "${t##*/}" \
+          printf '%s/%s comm=%s state=%s wchan=%s syscall=%s\n' "$p" "${t##*/}" \
+            "$(proc_text "$t/comm" 64)" \
             "$(awk '{ print $3 }' "$t/stat" 2>/dev/null)" \
-            "$(cat "$t/wchan" 2>/dev/null)" \
-            "$(cat "$t/syscall" 2>/dev/null)"
+            "$(proc_text "$t/wchan" 64)" \
+            "$(proc_text "$t/syscall" 200)"
+          if stack=$(head -n "$STACK_LINES" -- "$t/stack" 2>/dev/null) && [ -n "$stack" ]; then
+            printf '%s\n' "$stack" | sed 's/^/    /'
+          else
+            printf '  stack: unavailable (kernel denied or task running)\n'
+          fi
         done
       done
     else
-      echo "(no /proc on this platform)"
+      echo "(no ${PROC_ROOT} on this platform)"
     fi
     echo
-    echo "## /proc/locks"
-    cat /proc/locks 2>/dev/null || echo "(unavailable)"
+    echo "## ${PROC_ROOT}/locks"
+    cat "$PROC_ROOT/locks" 2>/dev/null || echo "(unavailable)"
   } | scrub_out "$DIAG"
 
+  kernel_log
   backtraces "$pids"
 }
 
