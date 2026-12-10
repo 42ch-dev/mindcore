@@ -29,7 +29,9 @@ Each follows from the three-delivery-forms decision.
   one; consequently `tools.mindcore.deliberate` is advertised (the tool is registered) and is
   answered with the workflow's own unavailability refusal.
 - **No listener in a library crate.** `mindcore-runtime`, `mindcore-spoke` and `mindcore-sqlite`
-  stay libraries; the transport, the listener and the accept loop live in this crate alone.
+  stay libraries; the transport, the listener and the accept loop live in this crate alone. The
+  Connect seam those crates expose is behind the opt-in `serving` Cargo feature, which this crate
+  enables on all three; the default closure links neither `spoke-connect` nor `libp2p`.
 
 ## Current state
 
@@ -239,7 +241,7 @@ One `MindcoreSurface` is assembled once, at `surface`, and shared by every conne
 
 | Input | What the daemon supplies |
 |---|---|
-| `MindcoreServe::new(store, reflections, publish)` | the opened store; `reflections = false`, because no memory service is served; `publish = journal_dir(journal.dir)` |
+| `MindcoreServe::new(store, tenants, repos, reflections, publish)` | the opened store, its tenant authorities and repositories; `reflections = false`, because no memory service is served; `publish = journal_dir(journal.dir)` |
 | `ServeFaces.manifest` | `schema_version: 1`, `host_id` from config, `roles: ["data-store"]`, `namespaces: []`, `extensions: {}`, `capabilities` empty; `tools` is left to the schema's default |
 | `ServeFaces.memory` | `None` |
 | `ServeFaces.knowledge` | `true` |
@@ -274,10 +276,12 @@ The journal root is the host's to create and make durable before the first publi
 `journal` the daemon creates every missing level of `journal.dir`, syncs the parent of every level
 in the chain on every start, and refuses a component that is not a directory.
 
-The scoped knowledge and history admissions are synchronous callbacks — they map the peer through
-`principals` and then read the store — and Connect runs them on its blocking pool through
-`Handle::block_on`. The daemon therefore runs on a multi-thread Tokio runtime; a current-thread
-runtime would turn every such admission into an `INTERNAL_ERROR`.
+The scoped knowledge, history and adoption admissions are synchronous callbacks — they map the peer
+through `principals` and then read the store — and Connect runs them on its blocking pool; each
+drives its own store read through the runtime-free local driver on that calling thread, so it
+needs no Tokio handle of its own. The daemon runs a multi-thread Tokio runtime for its transport
+tasks and signals, and composes its `HostServices` from that runtime (`TokioTimer`, `TokioWorker`,
+`TokioCompletion`); the store never looks a runtime up.
 
 ### Accept loop
 
@@ -337,9 +341,10 @@ loop
 5. Remove `socket_path`, but only while the name is still the socket this daemon bound. A name
    that is gone already is the intended end state; a name replaced since the bind belongs to
    whoever replaced it and is refused.
-6. Close the store's connection pool. `MindcoreServe` consumes the store, so the daemon closes the
-   pool handle it kept: the same pool, with the effect of `MindStore::close`.
-7. Drop the lock guard.
+6. Close the store's connection. `MindcoreServe` consumes the store, so the daemon closes the
+   `ConnectionHandle` it kept: the effect of `MindStore::close`.
+7. Drain every registered mutating worker.
+8. Drop the lock guard.
 
 The process then exits 0 when step 5 removed the name or found it absent, and exits 1 with a
 `socket:` refusal otherwise. A daemon that leaves its name behind does not claim a clean stop. A
@@ -360,7 +365,7 @@ holds no live session; a drain that ends a live connection is covered in
 
 ### Implementation constraints
 
-**Store ownership and drain order.** `MindcoreServe` owns the store, so the pool handle is taken
+**Store ownership and drain order.** `MindcoreServe` owns the store, so its `ConnectionHandle` is taken
 before the surface is built: it is the route to the awaited close, and an early failure closes it
 instead of letting the runtime drop the connections. The drain closes every live session first so
 each can end its in-flight work, then shuts the accept side down, cancelling any task still between
@@ -445,7 +450,7 @@ signals, and one dial completes against the listen backlog before the accept loo
   `principals` mapping's, and Mind admission is the runtime's, on the caller's live grants.
 - A diagnostic never carries the seed's digits.
 - No library crate gains a listener, a transport or an accept loop.
-- The daemon runs on a multi-thread Tokio runtime.
+- The daemon runs on a multi-thread Tokio runtime for its transport tasks and signals.
 
 ## Where it lives
 
@@ -465,8 +470,9 @@ signals, and one dial completes against the listen backlog before the accept loo
 - `crates/mindcore-daemon/src/serve.rs` — the surface assembly, the journal root, the signal
   handlers, the socket-name rules, the accept loop and `drain`.
 - `crates/mindcore-daemon/tests/serve.rs` — the integration test over a real socket.
-- `crates/mindcore-runtime/src/lib.rs` — `MindcoreServe`, `ServeFaces`, `MindcoreSurface` and the
-  manifest derivation the daemon feeds.
+- `crates/mindcore-runtime/src/serving.rs` — `MindcoreServe`, `ServeFaces`, `MindcoreSurface` and the
+  manifest derivation the daemon feeds. The module compiles only with the crate's `serving`
+  feature, and `lib.rs` re-exports its public items.
 - `docs/serving.md` — the host obligations the daemon takes over.
 
 ## Change obligations

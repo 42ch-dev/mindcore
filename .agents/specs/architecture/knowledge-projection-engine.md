@@ -87,9 +87,9 @@ The CAS runs **first** inside the step's transaction, and its `rows_affected` de
   `desync`: the caller re-reads the cursor and re-runs the classification in §2.2, which yields
   `current` (another writer finished the same work), `lag` with a matching compiler (walk again),
   a compiler mismatch (rebuild again, §3.2) or `desync` (refuse). The retry runs at most once; a
-  second lost fence on one invocation means a persistent competing writer, which the tenant's
-  single-connection pool (`crates/mindcore-sqlite/src/tenants.rs:456`) only allows from a second
-  process, so the invocation answers `ProviderFailed` rather than spinning.
+  second lost fence on one invocation means a persistent competing writer, which the tenant's one
+  owned connection only allows from another process, so the invocation answers `ProviderFailed`
+  rather than spinning.
 
 Two concurrent catch-ups of the same document therefore produce one applied step and one no-op, and
 a rebuild racing an apply at the same version produces exactly one of the two, the loser re-running
@@ -143,9 +143,9 @@ changed blob at the active compiler version, applying one transaction per step. 
 the lag: a document already at its head performs no write and no compile.
 
 Store reads happen outside the transaction. The step body receives compiled content from its caller,
-so no file-store call is issued while a database transaction is open — the pool holds one connection
-per tenant (`crates/mindcore-sqlite/src/tenants.rs:456`), and a store read inside a transaction would
-deadlock the tenant rather than merely slow it.
+so no file-store call is issued while a database transaction is open — the tenant owns one
+connection, and a store read inside a transaction that holds it would deadlock the tenant rather
+than merely slow it.
 
 The store handle is the tenant's warmed `GitDocumentStore` behind `TenantRepos::for_tenant`
 (`crates/mindcore-spoke/src/entry/authority.rs:103`; compass D11): it already exposes the chain
@@ -308,8 +308,8 @@ explicit.
 7. No store read happens inside a database transaction.
 8. A rebuild drops the derived set by name and leaves every review decision intact.
 9. `index_ready` false means reindex, never `current` and never a refusal.
-10. The pool-reading variant of a statement is never called from inside a transaction on the same
-    single-connection pool; `read_document_in` exists for that caller.
+10. The lease-acquiring variant of a statement is never called from inside a transaction on the same
+    one owned connection; `read_document_in` exists for that caller.
 
 ## Where it lives
 
@@ -325,14 +325,15 @@ explicit.
   `crates/mindcore-sqlite/migrations/0008_revocation_and_supersedes.sql`.
 - Catch-up planning and the apply step: `crates/mindcore-knowledge/src/projection/` (a new module;
   `lib.rs:86-94` declares none today). It is outside the six-module purity list (`lib.rs:11-24`) and
-  still names neither the clock nor a pool.
+  still names neither the clock nor a connection.
 - Read discipline seam: `crates/mindcore-spoke/src/entry/catchup.rs` (new; `entry/mod.rs:4-13`
   declares none). Its store reads go through `TenantRepos` (`entry/authority.rs:103`), the handle
   only this layer holds because only it depends on both crates.
 - Wiring: `crates/mindcore-spoke/src/served_knowledge.rs` (`MindKnowledgePort::read`, `:195`) and the
-  surface that constructs the port (`crates/mindcore-runtime/src/lib.rs:293`).
+  surface that constructs the port (`crates/mindcore-runtime/src/serving.rs`, compiled with the
+  `serving` feature).
 
-No new crate. `mindcore-knowledge` stays free of the clock and the pool: the step receives compiled
+No new crate. `mindcore-knowledge` stays free of the clock and the connection: the step receives compiled
 content and returns rows, and the caller owns the transaction. The catch-up seam returns what it
 advanced — `CatchUpOutcome::Applied { advanced: Vec<(DocumentRef, u64)> }` — and calls nothing in
 the derived-views plan; that plan's refresh hangs off the outcome at the call site
