@@ -237,6 +237,8 @@ cat >"$dmesg_dir/fakebin/sudo" <<'STUB'
 echo '[Fri Dec 11 00:00:00 2026] nvme0n1: I/O 4321 QID 3 timeout, aborting'
 echo '[Fri Dec 11 00:00:01 2026] INFO: task fake:42 blocked for more than 120 seconds.'
 echo '[Fri Dec 11 00:00:02 2026] harmless boot line'
+echo '[Fri Dec 11 00:00:03 2026] audit: type=1400: comm="sh" name="x" exe="/bin/sh" terminal="pts/0" res=success" PID=1 comm="sh" exe="/bin/sh" key=(null) AUDIT-2401'
+echo 'audit: argv="/bin/sh -c \x22printf \\\x22{\\\x22token\\\x22: \\\x22audit-secret-value\\\x22}\\\x22"'
 STUB
 chmod +x "$dmesg_dir/fakebin/sudo"
 printf '#!/bin/sh\nexit 0\n' >"$dmesg_dir/fakebin/dmesg"
@@ -247,6 +249,7 @@ check "kernel log: exit status 124" test "$?" -eq 124
 check "kernel log: hung-task line retained" contains "$dmesg_dir/diagnostics.txt" 'blocked for more than 120 seconds'
 check "kernel log: block-IO line retained" contains "$dmesg_dir/diagnostics.txt" 'QID 3 timeout'
 check "kernel log: the full tail is kept" contains "$dmesg_dir/diagnostics.txt" 'harmless boot line'
+check "kernel log: C-escaped argv credentials are masked" lacks "$dmesg_dir/diagnostics.txt" 'audit-secret-value'
 
 # --- a child that leaves the process group is still terminated --------------
 # setsid(1) when the platform has it, else sh job control: either way the child

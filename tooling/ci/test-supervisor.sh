@@ -342,16 +342,23 @@ kernel_log() {
     rc=$?
     if [ "$rc" -eq 0 ]; then
       echo "## kernel log tail (last ${DMESG_TAIL} lines)" | scrub_out "$DIAG"
-      tail -n "$DMESG_TAIL" "$DMESG_RAW" | scrub_out "$DIAG"
+      tail -n "$DMESG_TAIL" "$DMESG_RAW" | audit_unescape | scrub_out "$DIAG"
       echo "## kernel log: hung-task and block-IO lines (last 40)" | scrub_out "$DIAG"
       grep -aiE 'blocked for more than|hung task|info: task|i/o error|blk_update_request|uninterruptible' "$DMESG_RAW" 2>/dev/null |
-        tail -n 40 | scrub_out "$DIAG"
+        tail -n 40 | audit_unescape | scrub_out "$DIAG"
     else
       say "dmesg: unavailable, sudo/dmesg exited $rc; kernel IO evidence missing"
       scrub_out "$DIAG" <"$DMESG_RAW"
     fi
   fi
   : >"$DMESG_RAW"
+}
+
+# The Linux audit log prints argv bytes as C escapes. Decode before masking so
+# a quoted credential is recognizable; this only feeds the scrubber, not stored
+# kernel evidence.
+audit_unescape() {
+  perl -pe 's/\\x([0-9A-Fa-f]{2})/chr(hex($1))/ge; s/\\n/\n/g; s/\\t/\t/g'
 }
 
 # Everything the log cannot show by itself, captured before any signal is sent.
