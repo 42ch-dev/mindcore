@@ -613,6 +613,76 @@ async fn a_symlinked_database_leaf_is_refused_without_touching_its_target() {
     );
 }
 
+/// A hard link names the same inode, so it meets the same owner even though its path key differs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hard_link_to_the_same_database_is_refused_as_the_same_owner() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = MindStore::open(&path).await.expect("open the store");
+    let link = temp.path().join("linked-name.db");
+    std::fs::hard_link(&path, &link).expect("a hard link to the store file");
+
+    match MindStore::open(&link).await {
+        Err(StoreError::AlreadyOpen(claimed)) => assert_eq!(
+            claimed,
+            std::fs::canonicalize(&link).expect("the link's canonical path"),
+            "the refusal names the file the caller asked for"
+        ),
+        Err(other) => panic!("expected an already-open refusal, got {other:?}"),
+        Ok(second) => {
+            second.close().await;
+            panic!("a hard link opened the file the owner serves");
+        }
+    }
+    assert_eq!(
+        applied_versions(&store).await,
+        embedded_versions(),
+        "the owner keeps serving through the refusal"
+    );
+    store.close().await;
+}
+
+/// A case variant of the path names the same inode on a case-insensitive volume, so it meets the
+/// same owner. On a case-sensitive volume the variant is a different name and the probe returns.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_case_variant_of_the_same_database_is_refused_as_the_same_owner() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let root = temp.path().join("store");
+    std::fs::create_dir(&root).expect("the store root");
+    let path = root.join("mindcore.db");
+    let store = MindStore::open(&path).await.expect("open the store");
+    let variant = root.join("MINCORE.DB");
+
+    let same_file = match (std::fs::metadata(&path), std::fs::metadata(&variant)) {
+        (Ok(original), Ok(alias)) => original.dev() == alias.dev() && original.ino() == alias.ino(),
+        _ => false,
+    };
+    if !same_file {
+        // A case-sensitive filesystem: the variant is another name, not another alias.
+        store.close().await;
+        return;
+    }
+
+    match MindStore::open(&variant).await {
+        Err(StoreError::AlreadyOpen(_)) => {}
+        Err(other) => panic!("expected an already-open refusal, got {other:?}"),
+        Ok(second) => {
+            second.close().await;
+            panic!("a case variant opened the file the owner serves");
+        }
+    }
+    assert_eq!(
+        applied_versions(&store).await,
+        embedded_versions(),
+        "the owner keeps serving through the refusal"
+    );
+    store.close().await;
+}
+
 /// The linked store root naming the same database, when the platform has symlinks.
 fn linked_alias(temp: &Path, root: &Path) -> Vec<std::path::PathBuf> {
     #[cfg(unix)]

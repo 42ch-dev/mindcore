@@ -31,30 +31,60 @@ static OWNERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// This process's exclusive claim on one database file, carried by its connection worker.
 ///
-/// Every handle clone shares the worker, so the claim lasts exactly as long as the served
-/// connection: a clone that survives a dropped store keeps the key claimed, and the key is free
-/// again only after the worker exits.
+/// A claim holds the file's physical identity when the file exists — `inode:<dev>:<ino>` on unix,
+/// the canonicalized full path elsewhere — and always its canonical parent-plus-name key, so the
+/// same path is refused even while the identifier is being created. Every handle clone shares the
+/// worker, so the claim lasts exactly as long as the served connection: a clone that survives a
+/// dropped store keeps the keys claimed, and they are free again only after the worker exits.
 pub(crate) struct OwnerToken {
-    key: PathBuf,
+    keys: Vec<PathBuf>,
 }
 
 impl OwnerToken {
-    /// Claims `database`'s canonical key, or names the key another open already holds.
+    /// Claims `database`'s keys, or names the canonical path another open already serves.
     ///
     /// The claim is taken before the root lock and before any SQLite work, so a second independent
     /// open is refused without affecting the owner or touching the file.
     pub(crate) fn claim(database: &Path) -> Result<Self, StoreError> {
-        let key =
-            canonical_key(database).map_err(|error| StoreError::Sqlx(sqlx::Error::Io(error)))?;
+        let canonical = canonical_path(database).map_err(io_failure)?;
+        let keys = claim_keys(&canonical).map_err(io_failure)?;
         let mut owners = OWNERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if owners.contains(&key) {
-            return Err(StoreError::AlreadyOpen(key));
+        if keys.iter().any(|key| owners.contains(key)) {
+            drop(owners);
+            return Err(StoreError::AlreadyOpen(canonical));
         }
-        owners.push(key.clone());
+        owners.extend(keys.iter().cloned());
         drop(owners);
-        Ok(Self { key })
+        Ok(Self { keys })
+    }
+
+    /// Adds the file's physical identity once initialization created it: a claim on a file that
+    /// did not exist yet held only its path key, and a hard link or a case variant of that file
+    /// must meet the same owner.
+    pub(crate) fn with_identity(mut self, database: &Path) -> Self {
+        let Ok(canonical) = canonical_path(database) else {
+            return self;
+        };
+        let Ok(metadata) = std::fs::symlink_metadata(&canonical) else {
+            return self;
+        };
+        if metadata.file_type().is_symlink() {
+            return self;
+        }
+        let identity = physical_identity(&canonical, &metadata);
+        if self.keys.contains(&identity) {
+            return self;
+        }
+        let mut owners = OWNERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !owners.contains(&identity) {
+            owners.push(identity.clone());
+            self.keys.push(identity);
+        }
+        self
     }
 }
 
@@ -63,7 +93,7 @@ impl Drop for OwnerToken {
         OWNERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|claimed| *claimed != self.key);
+            .retain(|claimed| !self.keys.contains(claimed));
     }
 }
 
@@ -94,21 +124,53 @@ fn canonical_root(database: &Path) -> io::Result<PathBuf> {
     parent.canonicalize()
 }
 
-/// The key two opens of one file must agree on: the canonical store root plus the file name, so a
-/// relative path or a linked directory names the same database as its canonical form.
-///
-/// A symbolic link at the leaf is refused rather than followed: its canonical form would name the
-/// target, so the target's owner and the link would be claimed as two databases over one file.
-/// An absent leaf is named by parent plus name; the open lock serializes the window that creates it.
-fn canonical_key(database: &Path) -> io::Result<PathBuf> {
-    let key = canonical_root(database)?.join(database.file_name().unwrap_or_default());
-    match std::fs::symlink_metadata(&key) {
+/// The requested database's canonical path: the canonical store root plus the file name, so a
+/// relative path or a linked directory names the same file as its canonical form.
+fn canonical_path(database: &Path) -> io::Result<PathBuf> {
+    Ok(canonical_root(database)?.join(database.file_name().unwrap_or_default()))
+}
+
+/// The keys one claim holds. A symbolic link at the leaf is refused rather than followed: its
+/// canonical form would name the target, so the target's owner and the link would be claimed as
+/// two databases over one file. An existing file adds its physical identity; an absent leaf is
+/// named by parent plus name, and the open lock serializes the window that creates it.
+fn claim_keys(canonical: &Path) -> io::Result<Vec<PathBuf>> {
+    match std::fs::symlink_metadata(canonical) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{} is a symbolic link", key.display()),
+            format!("{} is a symbolic link", canonical.display()),
         )),
-        _ => Ok(key),
+        Ok(metadata) => {
+            let identity = physical_identity(canonical, &metadata);
+            let mut keys = vec![canonical.to_path_buf()];
+            if identity != canonical {
+                keys.push(identity);
+            }
+            Ok(keys)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(vec![canonical.to_path_buf()]),
+        Err(error) => Err(error),
     }
+}
+
+/// The file's physical identity: the Unix device and inode, so a case variant or a hard link of
+/// one file meets the same owner. On other platforms the canonicalized full path is the best
+/// available name; a case variant that canonicalization does not fold stays a different key.
+#[cfg(unix)]
+fn physical_identity(_canonical: &Path, metadata: &std::fs::Metadata) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+
+    PathBuf::from(format!("inode:{}:{}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn physical_identity(canonical: &Path, _metadata: &std::fs::Metadata) -> PathBuf {
+    std::fs::canonicalize(canonical).unwrap_or_else(|_| canonical.to_path_buf())
+}
+
+/// An identity computation's own failure is a storage failure of the open, like the root lock's.
+fn io_failure(error: io::Error) -> StoreError {
+    StoreError::Sqlx(sqlx::Error::Io(error))
 }
 
 /// Opens the lock artifact, creating it owner-only when absent and refusing anything but a
