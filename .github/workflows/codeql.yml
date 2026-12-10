@@ -7,14 +7,12 @@ name: CodeQL
 # (`security-extended`), no build, the standard hosted runner and a weekly
 # schedule. The weekly time is newly chosen; the API only reported "weekly".
 on:
-  # Same coverage as ci.yml: one analysis per pull request head, per
-  # merge-queue entry and per push to main. A pull request analyzes the
-  # synthetic merge of its head into its base, not the pushed head commit; a
-  # feature-branch push runs nothing here because its pull request already
-  # covered that merge.
+  # Pull requests run no CodeQL: the analysis was the slowest blocking job on a
+  # PR, and the post-merge scan on main still sees every merged change. Analysis
+  # runs per push to main, per merge-queue entry and on the weekly schedule; a
+  # feature-branch push runs nothing here.
   push:
     branches: [main]
-  pull_request:
   merge_group:
     types: [checks_requested]
   schedule:
@@ -34,12 +32,12 @@ jobs:
   # tooling/ci/docs-only-gate.sh, never the head's own copy. While the gate is
   # being rolled out the base does not carry it yet, and the job applies the same
   # allowlist from this workflow definition, never from a file in the head's
-  # tree. It runs on a pull request and on a merge-queue entry, the two events
-  # carrying a base/head SHA pair. Only a successful `true` judgement on one of
-  # those skips the analyses; a push, a failed, cancelled or skipped detector, a
-  # missing output, an empty change or any other path runs them.
+  # tree. It runs on a merge-queue entry, the only event left here that carries a
+  # base/head SHA pair. Only a successful `true` judgement on one of those skips
+  # the analyses; a push, a failed, cancelled or skipped detector, a missing
+  # output, an empty change or any other path runs them.
   docs-only:
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -48,8 +46,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The base tree carries the trusted gate and classifier; the head is
-          # only input data to them. Both events this job runs on supply a base.
-          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          # only input data to them.
+          ref: ${{ github.event.merge_group.base_sha }}
           persist-credentials: false
           # The merge base can sit arbitrarily far behind either end, and the
           # clone also needs the head commit.
@@ -60,10 +58,9 @@ jobs:
           package-manager-cache: false
       - id: check
         env:
-          # A merge group has no pull-request payload; it names the same pair
-          # itself. An empty SHA makes the gate call fail, so the analyses run.
-          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+          # An empty SHA makes the gate call fail, so the analyses run.
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         # The base tree carries the trusted gate and classifier. While the gate
         # itself is being rolled out the base does not have it yet: the fallback
         # below then applies the same judgement from this workflow definition,

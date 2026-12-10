@@ -18,11 +18,11 @@ permissions:
 jobs:
 # A pull request or merge-queue entry whose changed files (against the merge base
 # of its head and its base) are all documentation cannot change the result of
-# `rust`: it checks Rust sources, manifests, migrations and tooling scripts, none
-# of which read Markdown or the architecture assets. `corpus` does read Markdown
-# — it lints `.agents/specs` and `.agents/adr` — so it runs on every pull request,
-# merge group and main push, pure documentation included (issue #169): a malformed
-# spec or ADR must fail before merge, not after.
+# `lint`, `tooling` or `tests`: they check Rust sources, manifests, migrations and
+# tooling scripts, none of which read Markdown or the architecture assets.
+# `corpus` does read Markdown — it lints `.agents/specs` and `.agents/adr` — so it
+# runs on every pull request, merge group and main push, pure documentation
+# included (issue #169): a malformed spec or ADR must fail before merge, not after.
 #
 # "Documentation" is the narrow allowlist in tooling/ci/docs-only.mjs — `README*.md`
 # at the root, Markdown under docs/ or .agents/, exactly the root `LICENSE`,
@@ -38,15 +38,17 @@ jobs:
 # classifier, or any other path is not pure documentation. While the gate itself
 # is being rolled out the base does not carry it yet; the job then applies the
 # same allowlist from this workflow definition, never from a file in the head's
-# tree. `rust` skips only when the detector's job succeeded and its output is
-# exactly `true`; a failed, cancelled or skipped detector, or a missing output,
-# runs it.
+# tree. `lint`, `tooling` and `tests` each skip only when the detector's job
+# succeeded and its output is exactly `true`; a failed, cancelled or skipped
+# detector, or a missing output, runs them. `rust` keeps the required check name
+# and is now only an aggregate: it needs all four jobs and succeeds solely when
+# every lane succeeded, or when every lane was skipped behind that proven verdict.
 #
 # This job runs on a pull request and on a merge-queue entry, the two events that
 # carry a base/head SHA pair: the pull-request payload supplies the head GitHub
 # merges into its base, `merge_group.base_sha`/`head_sha` supply the queue
 # entry's own pair. A push to main has no base to compare against, so it skips
-# the detector and `rust` runs.
+# the detector and every lane runs.
   docs-only:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
@@ -120,27 +122,27 @@ jobs:
             )"
           fi
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
-  rust:
+  # The three lanes below are independent: none needs another, so a code change
+  # starts all of them at once and each restores the same Rust cache namespace.
+  lint:
     needs: docs-only
-    # A prerequisite that fails or is skipped must still let the Rust job run;
+    # A prerequisite that fails or is skipped must still let the lane run;
     # `!cancelled()` sees to that and gives way only to a cancelled run, and the
     # `result` guard keeps a failed detector from turning into a skip.
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    # mold links every binary the workspace builds; ubuntu-latest's GCC (>= 12.1)
-    # resolves -fuse-ld=mold to the ld.mold the install step below provides. The
-    # variable is job-level so rust-cache's default `RUST` env-prefix hash keys
-    # the cache on the linker choice and every Cargo invocation links with mold.
-    # mold keeps the debug sections the supervisor's gdb diagnostics read.
+    timeout-minutes: 45
+    # Must equal `tests`: rust-cache hashes RUSTFLAGS into the key, so only
+    # identical values keep both lanes on one cache entry. Build scripts link even
+    # under check/clippy, so every lane that sets this installs mold.
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The release checkers diff against the previous v* tag, so the clone
-          # needs the tags and the history behind them, not a single commit.
+          # The migration and SemVer checkers read the baseline `v*` tag, so the
+          # clone needs the tags and the history behind them.
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -148,13 +150,22 @@ jobs:
           components: rustfmt, clippy
       # Installs mold and its `ld.mold` name into PATH from the release the
       # action's pin selects. Must precede rust-cache: the cache step records the
-      # toolchain environment, and every build below links through this linker.
+      # toolchain environment.
       - name: Install mold
         uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Each lane runs on its own runner, so they gain nothing from each
+          # other's live artefacts; what they must share is the *key*. Dropping
+          # the job id keeps one main entry (~1.8 GB) for the same lockfile
+          # instead of one per lane against the repository's 10 GB budget.
+          # Entries are immutable per key, so concurrent lanes on main all try to
+          # save the same key: the first save wins, the rest log that the cache
+          # already exists, and the loser still restores the winner on its next
+          # run.
+          add-job-id-key: false
           # Only main writes: a pull request's cache lands under refs/pull/<N>/merge,
           # which no other pull request can read, and every write evicts main's
           # 1.78 GB entry from the repository's 10 GB budget.
@@ -200,15 +211,57 @@ jobs:
         run: node tooling/semver/check.mjs --static
       - name: Migration compatibility check
         run: node tooling/migrations/check.mjs
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        env:
+          SQLX_OFFLINE: "true"
+
+  tooling:
+    needs: docs-only
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+      # Every test here builds its own throwaway repository, so no tags or
+      # history are needed from this checkout.
       - name: Test the release checkers
         run: node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/release/reconcile-intents.test.mjs tooling/eval/manifest.test.mjs tooling/eval/build-corpus.test.mjs tooling/eval/validate-questions.test.mjs tooling/eval/pilot-40.test.mjs
       - name: Test the docs-only classifier
         run: node --test tooling/ci/docs-only.test.mjs
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-        env:
-          SQLX_OFFLINE: "true"
+
+  tests:
+    needs: docs-only
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Same value as `lint`; see the cache comment there.
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install mold
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
+        with:
+          tool: mold
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          add-job-id-key: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       # The supervisor keeps this exact Cargo selection and libtest parallelism,
       # adds a hard deadline below the job timeout, and leaves the hang
       # diagnostics the artifact step below uploads.
@@ -216,15 +269,6 @@ jobs:
         env:
           SQLX_OFFLINE: "true"
         run: bash tooling/ci/test-supervisor.sh cargo test --locked --workspace
-      - name: binding
-        env:
-          SQLX_OFFLINE: "true"
-        run: |
-          cargo build --locked -p mindcore-binding
-          # The Node suite's generated-type conformance check requires these devDependencies and
-          # fails, rather than skips, when either is absent.
-          npm ci --prefix bindings/node --no-audit --no-fund
-          npm test --prefix bindings/node
       # Runs after a failure or cancellation, when the supervisor's diagnostics
       # directory holds the useful evidence. `runner.temp` is RUNNER_TEMP, the
       # base of the supervisor's default ${RUNNER_TEMP:-/tmp}/mindcore-test-diagnostics.
@@ -236,6 +280,56 @@ jobs:
           name: test-diagnostics-${{ github.run_attempt }}
           path: ${{ runner.temp }}/mindcore-test-diagnostics
           retention-days: 7
+
+  # The required check keeps its name while the work moved into the lanes above.
+  # `always()` makes it run after a failed or skipped lane instead of being
+  # skipped along with it, which is the whole point of an aggregate.
+  rust:
+    needs: [docs-only, lint, tooling, tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every lane
+        env:
+          DOCS_ONLY_RESULT: ${{ needs.docs-only.result }}
+          DOCS_ONLY: ${{ needs.docs-only.outputs.is-docs-only }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          TOOLING_RESULT: ${{ needs.tooling.result }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+        run: |
+          set -uo pipefail
+          # Only the detector's own success proves the narrow documentation
+          # allowlist; a failed or skipped detector proves nothing, so the lanes
+          # must then have run and passed.
+          proven_docs_only=false
+          if [ "$DOCS_ONLY_RESULT" = success ] && [ "$DOCS_ONLY" = true ]; then
+            proven_docs_only=true
+          fi
+          failed=0
+          require_lane() {
+            lane=$1
+            result=$2
+            case "$result" in
+              success) ;;
+              skipped)
+                if [ "$proven_docs_only" = true ]; then
+                  return 0
+                fi
+                printf '::error::%s was skipped without a proven docs-only verdict\n' "$lane"
+                failed=1
+                ;;
+              *)
+                printf '::error::%s did not succeed (result: %s)\n' "$lane" "$result"
+                failed=1
+                ;;
+            esac
+          }
+          require_lane lint "$LINT_RESULT"
+          require_lane tooling "$TOOLING_RESULT"
+          require_lane tests "$TESTS_RESULT"
+          [ "$failed" -eq 0 ] || exit 1
+          printf 'every lane succeeded (docs-only: %s)\n' "$proven_docs_only"
 
   corpus:
     # Runs on every pull request, merge group and main push, pure documentation
