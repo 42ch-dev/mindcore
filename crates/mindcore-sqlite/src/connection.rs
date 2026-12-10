@@ -973,7 +973,7 @@ pub struct FinishHold {
 
 #[cfg(any(test, feature = "test-gates"))]
 impl FinishHold {
-    /// Whether the held terminal suspended and reached its pause.
+    /// Whether the held terminal reached its pause.
     #[doc(hidden)]
     pub fn entered(&self) -> bool {
         self.entered.try_recv().is_ok()
