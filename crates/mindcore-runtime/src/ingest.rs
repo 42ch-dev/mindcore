@@ -693,15 +693,6 @@ pub(crate) struct IngestState {
     in_flight: Arc<Mutex<BTreeSet<String>>>,
 }
 
-impl IngestState {
-    /// Whether two handles are backed by one state, the property a clone keeps and two opens do
-    /// not: only the construction tests need to observe it.
-    #[cfg(test)]
-    pub(crate) fn shared_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.in_flight, &other.in_flight)
-    }
-}
-
 pub(crate) struct IngestGuard {
     state: IngestState,
     key: Option<String>,

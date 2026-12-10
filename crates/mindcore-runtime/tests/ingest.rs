@@ -710,7 +710,8 @@ async fn a_panicking_extractor_is_the_join_failure_refusal() {
     );
 }
 
-/// A gated extractor: the first call reports it entered, then blocks until the test releases it.
+/// A gated extractor: the first call reports it entered, then blocks until the test releases it,
+/// and never longer than [`GATE_TIMEOUT`] even if the release never arrives.
 fn gated_extractor(
     entered: Arc<tokio::sync::Notify>,
     release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
@@ -718,13 +719,32 @@ fn gated_extractor(
     scripted(move |_: &StructuredReasonRequest<'_>| {
         entered.notify_one();
         let (lock, wake) = &*release;
+        let deadline = std::time::Instant::now() + GATE_TIMEOUT;
         let mut released = lock.lock().expect("the release gate");
         while !*released {
-            released = wake.wait(released).expect("the release gate");
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (next, _) = wake.wait_timeout(released, left).expect("the release gate");
+            released = next;
         }
         Ok(json!({ "claims": [] }))
     })
 }
+
+/// Releases a gated provider however the test ends, so a failed assertion can never leave a
+/// provider thread waiting and hang the suite.
+struct GateRelease(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl Drop for GateRelease {
+    fn drop(&mut self) {
+        release_gate(&self.0);
+    }
+}
+
+/// Every wait on a gated provider is bounded by this deadline.
+const GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn release_gate(release: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
     let (lock, wake) = release;
@@ -741,6 +761,7 @@ async fn a_run_executing_on_a_handle_refuses_that_handles_second_call_exactly() 
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let _release_guard = GateRelease(Arc::clone(&release));
     let (extractor, calls) = gated_extractor(Arc::clone(&entered), Arc::clone(&release));
     let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
     let fixture = fixture_with(bindings(
@@ -766,11 +787,16 @@ async fn a_run_executing_on_a_handle_refuses_that_handles_second_call_exactly() 
         let request = run_request("run-shared", imported.clone(), "Record it.");
         tokio::spawn(async move { handle.start_ingest(&request).await })
     };
-    entered.notified().await;
+    tokio::time::timeout(GATE_TIMEOUT, entered.notified())
+        .await
+        .expect("the first call entered the provider");
     let refused = rejected(
-        handle
-            .start_ingest(&run_request("run-shared", imported, "Record it."))
-            .await,
+        tokio::time::timeout(
+            GATE_TIMEOUT,
+            handle.start_ingest(&run_request("run-shared", imported, "Record it.")),
+        )
+        .await
+        .expect("the second call returned instead of blocking on the executing run"),
     );
     assert_eq!(
         refused,
@@ -788,7 +814,10 @@ async fn a_run_executing_on_a_handle_refuses_that_handles_second_call_exactly() 
     );
 
     release_gate(&release);
-    let completed = ok(running.await.expect("the executing call joined"));
+    let completed = ok(tokio::time::timeout(GATE_TIMEOUT, running)
+        .await
+        .expect("the executing call finished")
+        .expect("the executing call joined"));
     assert_eq!(completed.state, "completed", "{completed:?}");
 }
 
@@ -801,6 +830,7 @@ async fn independently_opened_minds_of_one_id_do_not_share_in_flight_runs() {
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let _release_guard = GateRelease(Arc::clone(&release));
     let (gated, gated_calls) = gated_extractor(Arc::clone(&entered), Arc::clone(&release));
     let (panicking, panicking_calls) =
         scripted(|_| -> Result<Value, SpiError> { panic!("the independent extractor panicked") });
@@ -833,11 +863,16 @@ async fn independently_opened_minds_of_one_id_do_not_share_in_flight_runs() {
         let request = run_request("run-isolated", imported.clone(), "Record it.");
         tokio::spawn(async move { first.start_ingest(&request).await })
     };
-    entered.notified().await;
+    tokio::time::timeout(GATE_TIMEOUT, entered.notified())
+        .await
+        .expect("the first call entered the provider");
     let refused = rejected(
-        second
-            .start_ingest(&run_request("run-isolated", imported, "Record it."))
-            .await,
+        tokio::time::timeout(
+            GATE_TIMEOUT,
+            second.start_ingest(&run_request("run-isolated", imported, "Record it.")),
+        )
+        .await
+        .expect("the independent handle returned instead of blocking on the executing run"),
     );
     assert_eq!(
         refused.code,
@@ -857,7 +892,10 @@ async fn independently_opened_minds_of_one_id_do_not_share_in_flight_runs() {
     drop(second);
 
     release_gate(&release);
-    let completed = ok(running.await.expect("the executing call joined"));
+    let completed = ok(tokio::time::timeout(GATE_TIMEOUT, running)
+        .await
+        .expect("the executing call finished")
+        .expect("the executing call joined"));
     assert_eq!(completed.state, "completed", "{completed:?}");
     assert_eq!(gated_calls.load(Ordering::SeqCst), 1);
 
@@ -3943,7 +3981,11 @@ async fn a_blocked_second_call_does_not_withhold_the_first_checkpoint() {
             .unwrap_or_default()
             .contains("two")
         {
+            let deadline = std::time::Instant::now() + GATE_TIMEOUT;
             while !release_in.load(Ordering::SeqCst) {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
