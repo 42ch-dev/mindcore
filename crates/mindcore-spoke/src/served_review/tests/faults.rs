@@ -90,10 +90,8 @@ async fn a_publication_after_the_write_rolls_the_write_back() {
 #[tokio::test]
 async fn a_crash_rolls_back_the_claim_and_the_owner_write() {
     let _guard = fault_guard().await;
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let (key, target) = key_and_target(&fixture).await;
-    let review = fixture.review();
-    let port = fixture.port();
     let caller = principal();
     let request_scope = scope();
     let document = fixture.document();
@@ -104,7 +102,14 @@ async fn a_crash_rolls_back_the_claim_and_the_owner_write() {
     faults::arm(faults::POST_WRITE, &root, arrived, parked);
     let crash = tokio::time::timeout(
         std::time::Duration::from_millis(50),
-        review.reanchor(&port, &caller, &request_scope, &document, &key, &target),
+        fixture.review().reanchor(
+            &fixture.port(),
+            &caller,
+            &request_scope,
+            &document,
+            &key,
+            &target,
+        ),
     )
     .await;
     assert!(crash.is_err(), "the call was dropped inside its guard");
@@ -123,9 +128,20 @@ async fn a_crash_rolls_back_the_claim_and_the_owner_write() {
     );
     assert_eq!(fixture.count("finding_review_decisions").await, 0);
 
+    // The crash closed the connection the dropped call held, so the retry is a restarted process:
+    // one fresh authority root over the same directory, writing once.
+    fixture.restart().await;
     let reanchored = expect_ok(
-        review
-            .reanchor(&port, &caller, &request_scope, &document, &key, &target)
+        fixture
+            .review()
+            .reanchor(
+                &fixture.port(),
+                &caller,
+                &request_scope,
+                &document,
+                &key,
+                &target,
+            )
             .await,
         "the retry after the crash",
     );
