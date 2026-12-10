@@ -687,9 +687,9 @@ impl<'a> TransactionGuard<'a> {
         // suspension, so a caller cancelled at the hold abandons a statement SQLx already sent.
         #[cfg(any(test, feature = "test-gates"))]
         let answer = if commit {
-            gated_terminal(transaction.commit(), &self.inner).await
+            gated_terminal(transaction.commit(), self.inner).await
         } else {
-            gated_terminal(transaction.rollback(), &self.inner).await
+            gated_terminal(transaction.rollback(), self.inner).await
         };
         if answer.is_ok() {
             // The observed terminal ended the transaction and cleared SQLx's depth, so the lease is
