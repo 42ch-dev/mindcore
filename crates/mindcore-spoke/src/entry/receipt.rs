@@ -36,13 +36,13 @@ use mindcore_knowledge::store::{
 };
 use mindcore_spi::knowledge::{DocumentRef, KnowledgeError};
 use mindcore_sqlite::entry::{
-    read_intent_in, read_staged_commits, settle_intent, ClaimTarget, DependencyMove, FindingRow,
+    read_intent_in, read_staged_commits, settle_intent_on, ClaimTarget, DependencyMove, FindingRow,
     IntentTarget, ReceiptState, Settlement, StagedCommit, WriteIntent,
 };
 use serde::{Deserialize, Serialize};
 
+use mindcore_sqlite::{ConnectionHandle, ConnectionLease};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::SqlitePool;
 
 #[cfg(test)]
 use mindcore_sqlite::entry::read_intent;
@@ -93,13 +93,13 @@ pub enum Receipt {
 ///
 /// The reads are the spec's, in its order, each stopping before the next is attempted.
 pub async fn receipt(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     collection: &str,
     principal_id: &str,
     request_id: &str,
 ) -> SpokeResult<Receipt> {
-    match receipt_with(pool, store, collection, principal_id, request_id).await {
+    match receipt_with(connection, store, collection, principal_id, request_id).await {
         SpokeResult::Ok((answer, _)) => SpokeResult::Ok(answer),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
@@ -111,7 +111,7 @@ pub async fn receipt(
 /// answered from a receipt a concurrent repair wrote (or from one that was stored before the call
 /// began), so a caller that counts settlements must not count it as its own work.
 pub async fn receipt_with(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     collection: &str,
     principal_id: &str,
@@ -120,11 +120,11 @@ pub async fn receipt_with(
     // 1. The intent row for this principal's request in this Mind. An absent key is unknown before
     //    the store is consulted at all: another principal's records, and another Mind's row under
     //    the same id, are not this request's.
-    let intent = ok!(read_intent_in(pool, collection, principal_id, request_id).await);
+    let intent = ok!(read_intent_in(connection, collection, principal_id, request_id).await);
     let Some(intent) = intent else {
         return SpokeResult::Ok((Receipt::Unknown, false));
     };
-    receipt_of(pool, store, &intent).await
+    receipt_of(connection, store, &intent).await
 }
 
 /// Where one receipt decision's Git reads run.
@@ -155,7 +155,7 @@ impl ProofReads<'_> {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum WitnessSource<'a> {
     /// Read per target, as an ordinary receipt read always has.
-    Live(&'a SqlitePool),
+    Live(&'a ConnectionHandle),
     /// Read by the caller's SQL-only preparation, in target order.
     Prepared(&'a [Vec<StagedCommit>]),
 }
@@ -168,9 +168,9 @@ impl WitnessSource<'_> {
         target: &IntentTarget,
     ) -> SpokeResult<Vec<StagedCommit>> {
         match self {
-            Self::Live(pool) => {
+            Self::Live(connection) => {
                 read_staged_commits(
-                    pool,
+                    connection,
                     &intent.principal_id,
                     &intent.request_id,
                     &target.collection,
@@ -295,12 +295,12 @@ impl ProofReads<'_> {
 /// D41's freshness is untouched: the closing row read compares `attempt_seq`, so a row that moved
 /// after the caller's read answers `in_flight` exactly as it would behind a fresh read.
 pub(crate) async fn receipt_of(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     intent: &WriteIntent,
 ) -> SpokeResult<(Receipt, bool)> {
     let reads = ProofReads::Offloaded(store);
-    let witness = WitnessSource::Live(pool);
+    let witness = WitnessSource::Live(connection);
     let decision = match decide(&reads, &witness, intent).await {
         SpokeResult::Ok(decision) => decision,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -309,15 +309,22 @@ pub(crate) async fn receipt_of(
         Decision::Stored(stored) => {
             SpokeResult::Ok((answer(stored, ok!(stored_outcomes(intent))), false))
         }
-        Decision::Record(record) => settle_from_record(pool, store, intent, &record).await,
+        Decision::Record(record) => settle_from_record(connection, store, intent, &record).await,
         Decision::Proven(outcomes) => {
-            let wrote = ok!(repair(pool, store, intent, ReceiptState::Committed, &outcomes).await);
+            let wrote = ok!(repair(
+                connection,
+                store,
+                intent,
+                ReceiptState::Committed,
+                &outcomes
+            )
+            .await);
             SpokeResult::Ok((Receipt::Committed(outcomes), wrote))
         }
         Decision::InFlight => SpokeResult::Ok((Receipt::InFlight, false)),
         Decision::Undecided => {
             let closing = ok!(read_intent_in(
-                pool,
+                connection,
                 &intent.collection,
                 &intent.principal_id,
                 &intent.request_id,
@@ -336,14 +343,14 @@ pub(crate) async fn receipt_of(
 /// `false` on the flag means a concurrent repair won the guarded settle and this call only read
 /// the receipt it wrote.
 async fn settle_from_record(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     intent: &WriteIntent,
     record: &SettledRecord,
 ) -> SpokeResult<(Receipt, bool)> {
     let outcomes = ok!(outcomes_from_record(intent, record));
     let state = terminal_state(&outcomes);
-    let wrote = ok!(repair(pool, store, intent, state, &outcomes).await);
+    let wrote = ok!(repair(connection, store, intent, state, &outcomes).await);
     SpokeResult::Ok((answer(state, outcomes), wrote))
 }
 
@@ -703,7 +710,7 @@ fn operation(principal_id: &str, collection: &str, request_id: &str) -> SpokeRes
 /// published targets are exactly those the outcomes report published; the unpublished ones still
 /// hold this request's reservation when the record settles them, and I2 deletes exactly those.
 async fn repair(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     intent: &WriteIntent,
     state: ReceiptState,
@@ -728,16 +735,16 @@ async fn repair(
     {
         let _ownership = ownership;
         let moves = ok!(deps::observe_dependency_moves(store, intent).await);
-        return settle_proven(pool, intent, state, outcomes, &moves).await;
+        return settle_proven(connection, intent, state, outcomes, &moves).await;
     }
-    let worker_pool = pool.clone();
+    let worker_connection = connection.clone();
     let worker_intent = intent.clone();
     let worker_outcomes = outcomes.to_vec();
     let (wrote, _ownership) = match super::git_job(store, move |store| {
         let result = match deps::observe_dependency_moves_sync(store, &worker_intent) {
             SpokeResult::Ok(moves) => super::on_host(store.services(), async move {
                 settle_proven(
-                    &worker_pool,
+                    &worker_connection,
                     &worker_intent,
                     state,
                     &worker_outcomes,
@@ -767,7 +774,25 @@ async fn repair(
 /// its own — the release cleanup submits exactly this after its direct Git segment. `true` means
 /// this call wrote the terminal row.
 pub(crate) async fn settle_proven(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
+    intent: &WriteIntent,
+    state: ReceiptState,
+    outcomes: &[Outcome],
+    moves: &[DependencyMove],
+) -> SpokeResult<bool> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage_reject(),
+    };
+    settle_proven_on(&mut lease, intent, state, outcomes, moves).await
+}
+
+/// Transaction I2 on a lease the caller already holds.
+///
+/// The release cleanup and the fence's worker own one connection from `BEGIN` through their last
+/// statement, so they run I2 there instead of reacquiring the handle they are holding.
+pub(crate) async fn settle_proven_on(
+    lease: &mut ConnectionLease,
     intent: &WriteIntent,
     state: ReceiptState,
     outcomes: &[Outcome],
@@ -797,8 +822,8 @@ pub(crate) async fn settle_proven(
             ))
         }
     };
-    let wrote = ok!(settle_intent(
-        pool,
+    let wrote = ok!(settle_intent_on(
+        lease,
         &Settlement {
             collection: &intent.collection,
             principal_id: &intent.principal_id,
@@ -862,6 +887,15 @@ pub(crate) fn internal_reject(message: &str) -> SpokeReject {
         message: message.to_string(),
         details: None,
     }
+}
+
+/// The shared refusal for a contended or closed tenant connection.
+fn storage_reject<T>() -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        "mind storage is unavailable",
+        None,
+    )
 }
 
 /// The test-only per-root park registry shared by receipts, publication and sweep hooks.
@@ -966,13 +1000,17 @@ mod tests {
         }
     }
 
-    async fn admit(pool: &SqlitePool, entry_ids: &[&str]) {
-        admit_request(pool, REQUEST, entry_ids).await;
+    async fn admit(connection: &mindcore_sqlite::ConnectionHandle, entry_ids: &[&str]) {
+        admit_request(connection, REQUEST, entry_ids).await;
     }
 
     /// The same admission under a caller's request id: the park points the tests arm are keyed by
     /// the operation id, so concurrent tests must not share one.
-    async fn admit_request(pool: &SqlitePool, request_id: &'static str, entry_ids: &[&str]) {
+    async fn admit_request(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        request_id: &'static str,
+        entry_ids: &[&str],
+    ) {
         let digest = "0".repeat(64);
         let targets: Vec<AdmittedTarget<'_>> = entry_ids
             .iter()
@@ -994,7 +1032,7 @@ mod tests {
             dependencies: &[],
             lease_expires_at: LEASE,
         };
-        let admission = match crate::entry::intent::admit(pool, &intent).await {
+        let admission = match crate::entry::intent::admit(connection, &intent).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => panic!("admission: {reject:?}"),
         };
@@ -1123,7 +1161,7 @@ mod tests {
         std::path::PathBuf,
     ) {
         let fixture = fixture().await;
-        admit_request(&fixture.db.pool, request_id, &["spec.a", "spec.b"]).await;
+        admit_request(&fixture.db.connection, request_id, &["spec.a", "spec.b"]).await;
         let attempt = fixture.store.begin_attempt().await.expect("attempt");
         let admitted = ["spec.a", "spec.b"]
             .iter()
@@ -1134,7 +1172,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let advanced = match mindcore_sqlite::entry::advance_intent(
-            &fixture.db.pool,
+            &fixture.db.connection,
             PRINCIPAL,
             request_id,
             0,
@@ -1251,7 +1289,7 @@ mod tests {
         }];
         expect_ok(
             insert_intent(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &NewIntent {
                     collection: "mind:other",
                     principal_id: PRINCIPAL,
@@ -1271,7 +1309,7 @@ mod tests {
         assert_eq!(
             expect_ok(
                 receipt(
-                    &fixture.db.pool,
+                    &fixture.db.connection,
                     &fixture.store,
                     "mind:other",
                     PRINCIPAL,
@@ -1313,7 +1351,7 @@ mod tests {
         );
         let answer = expect_ok(
             receipt(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &fixture.store,
                 COLLECTION,
                 PRINCIPAL,
@@ -1335,7 +1373,7 @@ mod tests {
         );
         let settled = expect_ok(
             receipt(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &fixture.store,
                 COLLECTION,
                 PRINCIPAL,
@@ -1358,7 +1396,7 @@ mod tests {
     async fn a_settlement_landing_before_the_final_settled_read_answers_its_outcome() {
         let request = "req-d38a";
         let (fixture, a, b, operation, guard) = busy_batch_fixture(request).await;
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let store = Arc::clone(&fixture.store);
         let key = format!("receipt-settled:{}", operation.key());
         let root_gate = gate::RootGuard::new(fixture.store.repository_path());
@@ -1368,7 +1406,13 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            runtime.block_on(receipt_with(&pool, &store, COLLECTION, PRINCIPAL, request))
+            runtime.block_on(receipt_with(
+                &connection,
+                &store,
+                COLLECTION,
+                PRINCIPAL,
+                request,
+            ))
         });
 
         root_gate.wait_until_parked(&key);
@@ -1389,7 +1433,7 @@ mod tests {
             "the final settled read sees the settlement that landed after the marker"
         );
         assert!(written, "this call is what wrote the receipt");
-        let stored = match read_intent(&fixture.db.pool, PRINCIPAL, request).await {
+        let stored = match read_intent(&fixture.db.connection, PRINCIPAL, request).await {
             SpokeResult::Ok(value) => value.expect("the intent"),
             SpokeResult::Reject(reject) => panic!("intent: {reject:?}"),
         };
@@ -1404,7 +1448,7 @@ mod tests {
     async fn a_settlement_missing_the_final_record_answers_in_flight_until_the_next_call() {
         let request = "req-d38b";
         let (fixture, a, b, operation, guard) = busy_batch_fixture(request).await;
-        let pool = fixture.db.pool.clone();
+        let connection = fixture.db.connection.clone();
         let store = Arc::clone(&fixture.store);
         let key = format!("receipt-closing:{}", operation.key());
         let root_gate = gate::RootGuard::new(fixture.store.repository_path());
@@ -1414,7 +1458,13 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            runtime.block_on(receipt_with(&pool, &store, COLLECTION, PRINCIPAL, request))
+            runtime.block_on(receipt_with(
+                &connection,
+                &store,
+                COLLECTION,
+                PRINCIPAL,
+                request,
+            ))
         });
 
         root_gate.wait_until_parked(&key);
@@ -1435,7 +1485,7 @@ mod tests {
         // The next call reads the record and is the one that settles.
         let (answer, written) = expect_ok(
             receipt_with(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &fixture.store,
                 COLLECTION,
                 PRINCIPAL,
@@ -1453,7 +1503,7 @@ mod tests {
             "only the call that sees the record answers terminal"
         );
         assert!(written, "this call is what wrote the receipt");
-        let stored = match read_intent(&fixture.db.pool, PRINCIPAL, request).await {
+        let stored = match read_intent(&fixture.db.connection, PRINCIPAL, request).await {
             SpokeResult::Ok(value) => value.expect("the intent"),
             SpokeResult::Reject(reject) => panic!("intent: {reject:?}"),
         };
@@ -1467,7 +1517,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_is_unreachable_while_a_candidate_is_reachable() {
         let fixture = fixture().await;
-        admit(&fixture.db.pool, &["spec.policy"]).await;
+        admit(&fixture.db.connection, &["spec.policy"]).await;
         let first = fixture.store.begin_attempt().await.expect("attempt");
         let v1 = stage(&fixture.store, &first, "spec.policy", REQUEST, "v1").await;
         let witness_entry = [mindcore_sqlite::entry::StagedCommit {
@@ -1477,7 +1527,14 @@ mod tests {
             commit: v1.commit.0.clone(),
         }];
         assert!(expect_ok(
-            record_staged_commits(&fixture.db.pool, PRINCIPAL, REQUEST, 0, &witness_entry).await,
+            record_staged_commits(
+                &fixture.db.connection,
+                PRINCIPAL,
+                REQUEST,
+                0,
+                &witness_entry
+            )
+            .await,
             "the witness",
         ));
         fixture
@@ -1498,7 +1555,7 @@ mod tests {
 
         let answer = expect_ok(
             receipt(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &fixture.store,
                 COLLECTION,
                 PRINCIPAL,
@@ -1524,7 +1581,7 @@ mod tests {
     #[tokio::test]
     async fn a_recorded_unchanged_base_ends_the_proof_at_the_base() {
         let fixture = fixture().await;
-        admit(&fixture.db.pool, &["spec.policy"]).await;
+        admit(&fixture.db.connection, &["spec.policy"]).await;
 
         // v1 is this request's publication, staged and published directly so no witness row was
         // ever recorded for it; v2 is a later request's supersession, so the head does not carry
@@ -1555,7 +1612,7 @@ mod tests {
         }];
         let advanced = expect_ok(
             mindcore_sqlite::entry::advance_intent(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 PRINCIPAL,
                 REQUEST,
                 0,
@@ -1575,14 +1632,14 @@ mod tests {
             commit: v3.commit.0.clone(),
         }];
         assert!(expect_ok(
-            record_staged_commits(&fixture.db.pool, PRINCIPAL, REQUEST, 1, &witness).await,
+            record_staged_commits(&fixture.db.connection, PRINCIPAL, REQUEST, 1, &witness).await,
             "the witness",
         ));
 
         assert_eq!(
             expect_ok(
                 receipt(
-                    &fixture.db.pool,
+                    &fixture.db.connection,
                     &fixture.store,
                     COLLECTION,
                     PRINCIPAL,
@@ -1602,7 +1659,7 @@ mod tests {
     #[tokio::test]
     async fn an_intent_with_no_recorded_witness_answers_unknown_after_another_request_published() {
         let fixture = fixture().await;
-        admit(&fixture.db.pool, &["spec.a"]).await;
+        admit(&fixture.db.connection, &["spec.a"]).await;
         let attempt = fixture.store.begin_attempt().await.expect("attempt");
         let a = stage(&fixture.store, &attempt, "spec.a", "req-foreign", "a").await;
         fixture
@@ -1618,7 +1675,7 @@ mod tests {
 
         assert_eq!(
             match receipt(
-                &fixture.db.pool,
+                &fixture.db.connection,
                 &fixture.store,
                 COLLECTION,
                 PRINCIPAL,

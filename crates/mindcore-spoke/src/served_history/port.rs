@@ -10,6 +10,7 @@ use async_trait::async_trait;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_sqlite::TenantAuthorities;
+use mindcore_sqlite::TransactionGuard;
 use spoke_operations::{
     HistoryPort, HistoryPruneResult, HistoryRevisionDiff, HistoryRevisionList, SpokeResult,
 };
@@ -57,7 +58,11 @@ impl MindHistoryPort {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let space = SpaceId::new(scope.scope_id.as_str());
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -73,7 +78,10 @@ impl MindHistoryPort {
                 Ok(()) => SpokeResult::Ok(()),
                 Err(_) => storage_unavailable(),
             },
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                SpokeResult::Reject(reject)
+            }
         }
     }
 }

@@ -20,6 +20,7 @@ use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::KnowledgeEntry;
 
+use crate::connection::TransactionGuard;
 use crate::knowledge::{internal, write_entry};
 use crate::repository::SqliteMemoryRepository;
 use crate::store::MindStore;
@@ -371,12 +372,16 @@ fn mind_of(
 /// the same group is live. A row whose columns do not decode is invisible rather than fatal:
 /// it is skipped and the read keeps going, so a good row sorted after it still lists the Mind.
 async fn read_visible(store: &MindStore, caller: &CallerId) -> SpokeResult<Vec<Mind>> {
+    let mut lease = match store.connection().acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage_unavailable(),
+    };
     let mut rows = sqlx::query(concat!(
         grant_columns!(),
         " WHERE g.principal_id = ?1 AND g.revoked_at IS NULL ORDER BY m.space_id, g.grant_id"
     ))
     .bind(caller.as_str())
-    .fetch(&store.pool);
+    .fetch(&mut *lease);
     let mut minds = Vec::new();
     let mut emitted: Option<String> = None;
     while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
@@ -432,13 +437,17 @@ async fn read_one_visible(
     caller: &CallerId,
     id: &MindId,
 ) -> SpokeResult<Vec<Mind>> {
+    let mut lease = match store.connection().acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage_unavailable(),
+    };
     let mut rows = sqlx::query(concat!(
         grant_columns!(),
         " WHERE g.principal_id = ?1 AND g.space_id = ?2 AND g.revoked_at IS NULL ORDER BY g.grant_id"
     ))
     .bind(caller.as_str())
     .bind(id.as_str())
-    .fetch(&store.pool);
+    .fetch(&mut *lease);
     while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
         let row = match row {
             Ok(row) => row,
@@ -551,14 +560,21 @@ where
 impl MindStore {
     /// `create` in one immediate-write transaction.
     pub async fn create_mind(&self, request: &CreateMind) -> SpokeResult<Mind> {
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection().acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
         let created = create(&mut transaction, request).await;
         let mind = match created {
             SpokeResult::Ok(mind) => mind,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if transaction.commit().await.is_err() {
             return storage_unavailable();

@@ -6,32 +6,31 @@ use std::path::Path;
 
 use mindcore_sqlite::{MindStore, SchemaRefusal, SchemaRefusalKind, StoreError};
 use spoke_operations::SpokeRejectCode;
-use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _, SqliteConnection};
 
-/// A pool on the same file without the migrator, so a test can build or doctor the database.
+/// A test-owned connection on the same file without the migrator, so a test can build or
+/// doctor the database.
 ///
 /// It never sets a journal mode, so a fixture it creates is a real non-WAL (rollback journal)
 /// database — the input a refusal must leave untouched.
-async fn raw_pool(path: &Path) -> SqlitePool {
-    sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true),
-        )
+async fn raw_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .connect()
         .await
-        .expect("open a raw pool on the store file")
+        .expect("open a raw connection on the store file")
 }
 
 /// The journal mode the file persists, read without setting one.
 async fn journal_mode(path: &Path) -> String {
-    let pool = raw_pool(path).await;
+    let mut connection = raw_connection(path).await;
     let mode = sqlx::query_scalar("PRAGMA journal_mode")
-        .fetch_one(&pool)
+        .fetch_one(&mut connection)
         .await
         .expect("read the journal mode");
-    pool.close().await;
+    connection.close().await.expect("close the test connection");
     mode
 }
 
@@ -49,7 +48,7 @@ fn embedded_versions() -> Vec<i64> {
 fn refusal(error: StoreError) -> SchemaRefusal {
     match error {
         StoreError::Schema(refusal) => refusal,
-        StoreError::Sqlx(error) => panic!("expected a schema refusal, got {error:?}"),
+        other => panic!("expected a schema refusal, got {other:?}"),
     }
 }
 
@@ -58,8 +57,13 @@ fn file_bytes(path: &Path) -> Vec<u8> {
 }
 
 async fn applied_versions(store: &MindStore) -> Vec<i64> {
+    let mut lease = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
     sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations ORDER BY version")
-        .fetch_all(&store.pool())
+        .fetch_all(&mut *lease)
         .await
         .expect("read the applied set")
 }
@@ -73,9 +77,9 @@ async fn an_unknown_newer_version_is_refused_without_touching_the_file() {
     // A real non-WAL database: the migration set is written by a rollback-journal connection, so
     // the refusal has a header to preserve.
     const NEWER: i64 = 9_999;
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     sqlx::migrate!("./migrations")
-        .run(&pool)
+        .run(&mut connection)
         .await
         .expect("write the embedded set without WAL");
     sqlx::query(
@@ -83,10 +87,10 @@ async fn an_unknown_newer_version_is_refused_without_touching_the_file() {
          VALUES (?1, 'written by a newer build', TRUE, X'00', -1)",
     )
     .bind(NEWER)
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("record the newer migration");
-    pool.close().await;
+    connection.close().await.expect("close the test connection");
     assert_eq!(
         journal_mode(&path).await,
         "delete",
@@ -157,13 +161,13 @@ async fn an_unfinished_migration_is_refused_as_dirty() {
 
     let versions = embedded_versions();
     let interrupted = *versions.last().expect("the embedded set is not empty");
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     sqlx::query("UPDATE _sqlx_migrations SET success = FALSE WHERE version = ?1")
         .bind(interrupted)
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("mark the last migration unfinished");
-    pool.close().await;
+    connection.close().await.expect("close the test connection");
     assert_eq!(
         journal_mode(&path).await,
         "wal",
@@ -195,18 +199,18 @@ async fn an_unfinished_migration_is_refused_as_dirty() {
 async fn user_tables_beside_an_empty_migration_table_are_refused_without_migrating() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     sqlx::query("CREATE TABLE foreign_things (thing_id INTEGER PRIMARY KEY)")
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("write a foreign table");
     sqlx::query(
         "CREATE TABLE _sqlx_migrations (              version BIGINT PRIMARY KEY,              description TEXT NOT NULL,              installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,              success BOOLEAN NOT NULL,              checksum BLOB NOT NULL,              execution_time BIGINT NOT NULL          )",
     )
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("write an empty migration table");
-    pool.close().await;
+    connection.close().await.expect("close the test connection");
     assert_eq!(
         journal_mode(&path).await,
         "delete",
@@ -238,12 +242,12 @@ async fn user_tables_beside_an_empty_migration_table_are_refused_without_migrati
 async fn a_nonempty_file_without_a_migration_table_is_refused_before_one_is_created() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     sqlx::query("CREATE TABLE foreign_things (thing_id INTEGER PRIMARY KEY)")
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("write a foreign table");
-    pool.close().await;
+    connection.close().await.expect("close the test connection");
     assert_eq!(
         journal_mode(&path).await,
         "delete",
@@ -268,13 +272,13 @@ async fn a_nonempty_file_without_a_migration_table_is_refused_before_one_is_crea
         "no table is created and no byte is written"
     );
 
-    let pool = raw_pool(&path).await;
+    let mut connection = raw_connection(&path).await;
     let tables: Vec<String> =
         sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-            .fetch_all(&pool)
+            .fetch_all(&mut connection)
             .await
             .expect("list the tables");
-    pool.close().await;
+    connection.close().await.expect("close the test connection");
     assert_eq!(
         tables,
         vec!["foreign_things".to_owned()],
@@ -302,9 +306,12 @@ async fn a_known_older_set_takes_the_remaining_migrations() {
         ),
         ..embedded
     };
-    let pool = raw_pool(&path).await;
-    older.run(&pool).await.expect("write an older database");
-    pool.close().await;
+    let mut connection = raw_connection(&path).await;
+    older
+        .run(&mut connection)
+        .await
+        .expect("write an older database");
+    connection.close().await.expect("close the test connection");
 
     let store = MindStore::open(&path)
         .await
@@ -376,13 +383,13 @@ async fn pending_wal_copy(source: &Path, target: &Path, version: i64) {
         .expect("create the source store")
         .close()
         .await;
-    let pool = raw_pool(source).await;
+    let mut connection = raw_connection(source).await;
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
          VALUES (?1, 'written by a newer build', TRUE, X'00', -1)",
     )
     .bind(version)
-    .execute(&pool)
+    .execute(&mut connection)
     .await
     .expect("record the newer migration in the WAL");
     let pending = std::fs::metadata(wal_path(source)).expect("the fixture leaves a -wal");
@@ -397,7 +404,7 @@ async fn pending_wal_copy(source: &Path, target: &Path, version: i64) {
     std::fs::copy(wal_path(source), wal_path(target)).expect("copy the pending -wal");
     // The fixture writer stops after the copy; a checkpoint it runs belongs to the source, not to
     // the copy the refusal is asserted on.
-    pool.close().await;
+    connection.close().await.expect("close the test connection");
 }
 
 /// A refusal of a database whose newer version is committed but uncheckpointed leaves the main
@@ -457,21 +464,29 @@ async fn concurrent_fresh_opens_serialize_on_the_store_root_lock() {
         let barrier = std::sync::Arc::clone(&barrier);
         tasks.push(tokio::spawn(async move {
             barrier.wait().await;
-            MindStore::open(&path).await.map(|store| store.pool())
+            MindStore::open(&path).await.map(|store| store.connection())
         }));
     }
     for task in tasks {
-        let pool = task
+        let connection = task
             .await
             .expect("the open task")
             .expect("a fresh store opens for every cooperating opener");
+        let mut lease = connection
+            .acquire()
+            .await
+            .expect("the opened store's connection");
         let applied: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&pool)
+                .fetch_all(&mut *lease)
                 .await
                 .expect("read the applied set");
         assert_eq!(applied, embedded_versions(), "one complete migration set");
-        pool.close().await;
+        drop(lease);
+        connection
+            .close()
+            .await
+            .expect("close the opened store's connection");
     }
     assert!(
         open_lock_path(&path).is_file(),

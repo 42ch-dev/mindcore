@@ -237,40 +237,45 @@ async fn publish_document(store: &MindStore, root: &Path, mind: &MindId) {
         .publish(&attempt, &staged)
         .await
         .expect("a published head");
-    let mut tx = store
-        .pool()
-        .begin()
-        .await
-        .expect("begin the disclosure row");
+    {
+        let mut lease = store
+            .connection()
+            .acquire()
+            .await
+            .expect("the store's connection");
+        let mut guard = mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+            .await
+            .expect("begin the disclosure row");
+        ok(
+            write_entry(
+                &mut guard,
+                &collection,
+                KnowledgeEntry {
+                    adoption_anchor: None,
+                    body: Default::default(),
+                    canonical_name: DOC_ENTRY.try_into().expect("a non-empty canonical name"),
+                    created_at: None,
+                    disclosure: None,
+                    entry_id: DOC_ENTRY.to_owned(),
+                    entry_type: "spec".to_owned(),
+                    extensions: Default::default(),
+                    modules: Default::default(),
+                    owner: None,
+                    revision: None,
+                    schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
+                    source_anchor: None,
+                    status: "confirmed".to_owned(),
+                    updated_at: None,
+                },
+                None,
+            )
+            .await,
+            "the document's disclosure row",
+        );
+        guard.commit().await.expect("commit the disclosure row");
+    }
     ok(
-        write_entry(
-            &mut tx,
-            &collection,
-            KnowledgeEntry {
-                adoption_anchor: None,
-                body: Default::default(),
-                canonical_name: DOC_ENTRY.try_into().expect("a non-empty canonical name"),
-                created_at: None,
-                disclosure: None,
-                entry_id: DOC_ENTRY.to_owned(),
-                entry_type: "spec".to_owned(),
-                extensions: Default::default(),
-                modules: Default::default(),
-                owner: None,
-                revision: None,
-                schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
-                source_anchor: None,
-                status: "confirmed".to_owned(),
-                updated_at: None,
-            },
-            None,
-        )
-        .await,
-        "the document's disclosure row",
-    );
-    tx.commit().await.expect("commit the disclosure row");
-    ok(
-        catch_up_collection(&store.pool(), documents.as_ref(), &collection).await,
+        catch_up_collection(&store.connection(), documents.as_ref(), &collection).await,
         "the projection walk",
     );
 }
@@ -998,6 +1003,7 @@ async fn a_bypassed_gate_admits_the_second_invoke_into_the_provider() {
 #[tokio::test]
 async fn a_newer_host_store_names_its_schema_kind_and_version() {
     use mindcore_daemon::lock::StoreLock;
+    use sqlx::Connection as _;
 
     let dir = TempDir::new().expect("a scratch directory");
     let root = dir.path().join(STORE_FILE);
@@ -1008,19 +1014,21 @@ async fn a_newer_host_store_names_its_schema_kind_and_version() {
         .expect("create the host store")
         .close()
         .await;
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
-        .await
-        .expect("open a raw pool on the host store");
+    // An outside writer's own connection: a pool would need a SQLx runtime feature the libraries
+    // no longer enable, and one connection is all this seed needs.
+    let mut writer = sqlx::sqlite::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&database),
+    )
+    .await
+    .expect("open a raw connection on the host store");
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
          VALUES (9999, 'newer than this build', TRUE, X'00', -1)",
     )
-    .execute(&pool)
+    .execute(&mut writer)
     .await
     .expect("record a version this build does not embed");
-    pool.close().await;
+    writer.close().await.expect("close the outside writer");
 
     write_seed(dir.path());
     let socket = dir.path().join(SOCKET_FILE);

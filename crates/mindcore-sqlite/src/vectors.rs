@@ -272,6 +272,15 @@ where
 mod tests {
     use super::*;
 
+    /// Holds the store's one connection for the fixture statements that run on it.
+    async fn hold(store: &crate::MindStore) -> crate::ConnectionLease {
+        store
+            .connection()
+            .acquire()
+            .await
+            .expect("the store's connection")
+    }
+
     fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
         match result {
             SpokeResult::Ok(value) => value,
@@ -411,8 +420,9 @@ mod tests {
         page: &[(&str, u64)],
         dim: usize,
     ) -> Vec<Option<Vec<f32>>> {
+        let mut lease = hold(store).await;
         expect_ok(
-            read_record_vectors(&store.pool(), identity, page, dim).await,
+            read_record_vectors(&mut *lease, identity, page, dim).await,
             "read page",
         )
     }
@@ -429,7 +439,7 @@ mod tests {
         let retired = hash("provider", "model", "old-version", 2);
 
         expect_ok(
-            upsert_record_vector(&store.pool(), "rec_1", &active, 1, &[1.0, 2.0]).await,
+            upsert_record_vector(&mut *hold(&store).await, "rec_1", &active, 1, &[1.0, 2.0]).await,
             "first write",
         );
         assert_eq!(
@@ -442,7 +452,7 @@ mod tests {
         );
 
         expect_ok(
-            upsert_record_vector(&store.pool(), "rec_1", &active, 2, &[3.0, 4.0]).await,
+            upsert_record_vector(&mut *hold(&store).await, "rec_1", &active, 2, &[3.0, 4.0]).await,
             "replace revision",
         );
         assert_eq!(
@@ -455,12 +465,12 @@ mod tests {
         );
 
         expect_ok(
-            upsert_record_vector(&store.pool(), "rec_1", &retired, 2, &[3.0, 4.0]).await,
+            upsert_record_vector(&mut *hold(&store).await, "rec_1", &retired, 2, &[3.0, 4.0]).await,
             "write retired identity",
         );
         assert_eq!(
             expect_ok(
-                delete_identity_vectors(&store.pool(), &retired).await,
+                delete_identity_vectors(&mut *hold(&store).await, &retired).await,
                 "retire"
             ),
             1
@@ -489,13 +499,26 @@ mod tests {
         let other = hash("provider", "model", "other", 2);
         for (record_id, revision) in [("rec_hit", 3), ("rec_stale", 1), ("rec_second", 2)] {
             expect_ok(
-                upsert_record_vector(&store.pool(), record_id, &active, revision, &[1.0, 0.0])
-                    .await,
+                upsert_record_vector(
+                    &mut *hold(&store).await,
+                    record_id,
+                    &active,
+                    revision,
+                    &[1.0, 0.0],
+                )
+                .await,
                 "write",
             );
         }
         expect_ok(
-            upsert_record_vector(&store.pool(), "rec_other", &other, 3, &[1.0, 0.0]).await,
+            upsert_record_vector(
+                &mut *hold(&store).await,
+                "rec_other",
+                &other,
+                3,
+                &[1.0, 0.0],
+            )
+            .await,
             "write another identity",
         );
 
@@ -540,7 +563,10 @@ mod tests {
         ];
         for sql in rejected {
             assert!(
-                sqlx::query(sql).execute(&store.pool()).await.is_err(),
+                sqlx::query(sql)
+                    .execute(&mut *hold(&store).await)
+                    .await
+                    .is_err(),
                 "the schema must reject: {sql}"
             );
         }

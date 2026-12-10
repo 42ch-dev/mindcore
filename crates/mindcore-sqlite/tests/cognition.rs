@@ -24,8 +24,8 @@ use spoke_schemas::knowledge_entry::{
     KnowledgeEntryModulesValue,
 };
 use spoke_schemas::KnowledgeEntry;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _, SqliteConnection};
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -206,16 +206,13 @@ fn module_keys(records: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-/// A second single-connection pool on the same file, so a test can hold SQLite's
-/// write reservation itself: storage-level appends borrow its transactions.
-async fn second_pool(path: &Path) -> SqlitePool {
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .foreign_keys(true),
-        )
+/// A test-owned connection on the same file, so a test can hold SQLite's write
+/// reservation itself and read what the store committed.
+async fn second_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .foreign_keys(true)
+        .connect()
         .await
         .expect("open second connection")
 }
@@ -243,8 +240,12 @@ async fn seed_in(
     entry: KnowledgeEntry,
     expected_base_revision: Option<u64>,
 ) -> SpokeResult<KnowledgeEntry> {
-    let mut tx = store
-        .pool()
+    let mut lease = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
+    let mut tx = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin the carrier seed");
@@ -792,16 +793,19 @@ async fn record_rows_keep_append_order_and_scoped_ids() {
         "create carrier",
     );
 
-    let pool = second_pool(&path).await;
+    let mut connection = second_connection(&path).await;
 
     let header = expect_ok(
-        read_carrier_header(&pool, "wren", "ke_wren").await,
+        read_carrier_header(&mut connection, "wren", "ke_wren").await,
         "header",
     );
     assert_eq!((header.revision, header.head_seq), (1, None));
 
     let second_by_storage = with_order(belief("cog_early", 0.6), 2);
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     expect_ok(
         append_cognition(&mut tx, "wren", "ke_wren", 1, &belief("cog_late", 0.4)).await,
         "first record",
@@ -816,11 +820,14 @@ async fn record_rows_keep_append_order_and_scoped_ids() {
     }
     tx.commit().await.expect("commit");
 
-    let records = expect_ok(read_records(&pool, "wren", "ke_wren").await, "records");
+    let records = expect_ok(
+        read_records(&mut connection, "wren", "ke_wren").await,
+        "records",
+    );
     assert_eq!(module_keys(&records), vec!["cog_late", "cog_early"]);
 
     let scoped = expect_ok(
-        read_record(&pool, "wren", "ke_wren", "cog_early").await,
+        read_record(&mut connection, "wren", "ke_wren", "cog_early").await,
         "scoped read",
     )
     .expect("the stored record is addressable by its scoped id");
@@ -841,9 +848,12 @@ async fn append_rejects_a_stale_revision_without_touching_rows() {
         seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
-    let pool = second_pool(&path).await;
+    let mut connection = second_connection(&path).await;
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let assigned = expect_ok(
         append_cognition(&mut tx, "wren", "ke_wren", 1, &belief("cog_hearsay", 0.4)).await,
         "first append",
@@ -852,11 +862,14 @@ async fn append_rejects_a_stale_revision_without_touching_rows() {
     tx.commit().await.expect("commit");
 
     let committed = expect_ok(
-        read_records(&pool, "wren", "ke_wren").await,
+        read_records(&mut connection, "wren", "ke_wren").await,
         "committed records",
     );
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     match append_cognition(&mut tx, "wren", "ke_wren", 1, &belief("cog_newer", 0.5)).await {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::StoredRevisionStale);
@@ -887,11 +900,14 @@ async fn append_rejects_a_stale_revision_without_touching_rows() {
     tx.rollback().await.expect("rollback");
 
     let header = expect_ok(
-        read_carrier_header(&pool, "wren", "ke_wren").await,
+        read_carrier_header(&mut connection, "wren", "ke_wren").await,
         "header",
     );
     assert_eq!((header.revision, header.head_seq), (2, Some(1)));
-    let records = expect_ok(read_records(&pool, "wren", "ke_wren").await, "records");
+    let records = expect_ok(
+        read_records(&mut connection, "wren", "ke_wren").await,
+        "records",
+    );
     assert_eq!(module_keys(&records), vec!["cog_hearsay"]);
     store.close().await;
 }
@@ -907,9 +923,12 @@ async fn append_rejects_a_duplicate_id_at_the_current_revision() {
         seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
-    let pool = second_pool(&path).await;
+    let mut connection = second_connection(&path).await;
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let assigned = expect_ok(
         append_cognition(&mut tx, "wren", "ke_wren", 1, &belief("cog_hearsay", 0.4)).await,
         "first append",
@@ -918,11 +937,14 @@ async fn append_rejects_a_duplicate_id_at_the_current_revision() {
     tx.commit().await.expect("commit");
 
     let committed = expect_ok(
-        read_records(&pool, "wren", "ke_wren").await,
+        read_records(&mut connection, "wren", "ke_wren").await,
         "committed records",
     );
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     match append_cognition(&mut tx, "wren", "ke_wren", 2, &belief("cog_hearsay", 0.9)).await {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
@@ -964,12 +986,12 @@ async fn append_rejects_a_duplicate_id_at_the_current_revision() {
     tx.rollback().await.expect("rollback");
 
     let header = expect_ok(
-        read_carrier_header(&pool, "wren", "ke_wren").await,
+        read_carrier_header(&mut connection, "wren", "ke_wren").await,
         "header",
     );
     assert_eq!((header.revision, header.head_seq), (2, Some(1)));
     let current = expect_ok(
-        read_current_record(&pool, "wren", "ke_wren").await,
+        read_current_record(&mut connection, "wren", "ke_wren").await,
         "current",
     )
     .expect("the committed record is the head");
@@ -992,9 +1014,12 @@ async fn rollback_discards_an_append_entirely() {
         seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
-    let pool = second_pool(&path).await;
+    let mut connection = second_connection(&path).await;
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     match append_cognition(
         &mut tx,
         "wren",
@@ -1010,7 +1035,7 @@ async fn rollback_discards_an_append_entirely() {
     tx.rollback().await.expect("rollback");
 
     let header = expect_ok(
-        read_carrier_header(&pool, "wren", "ke_wren").await,
+        read_carrier_header(&mut connection, "wren", "ke_wren").await,
         "header",
     );
     assert_eq!(
@@ -1018,11 +1043,14 @@ async fn rollback_discards_an_append_entirely() {
         (1, None),
         "the rollback restores the empty carrier"
     );
-    let records = expect_ok(read_records(&pool, "wren", "ke_wren").await, "records");
+    let records = expect_ok(
+        read_records(&mut connection, "wren", "ke_wren").await,
+        "records",
+    );
     assert!(records.is_empty(), "no record row survives the rollback");
     assert_eq!(
         expect_ok(
-            read_current_record(&pool, "wren", "ke_wren").await,
+            read_current_record(&mut connection, "wren", "ke_wren").await,
             "current"
         ),
         None
@@ -1039,7 +1067,7 @@ async fn missing_and_empty_cognition_modules_stay_explicit() {
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let pool = second_pool(&path).await;
+    let mut connection = second_connection(&path).await;
 
     let created = expect_ok(
         seed(&store, carrier("ke_plain", None), None).await,
@@ -1086,13 +1114,19 @@ async fn missing_and_empty_cognition_modules_stay_explicit() {
         Err(MindError::NoRecords)
     ));
     for entry_id in ["ke_plain", "ke_empty"] {
-        let header = expect_ok(read_carrier_header(&pool, "wren", entry_id).await, "header");
+        let header = expect_ok(
+            read_carrier_header(&mut connection, "wren", entry_id).await,
+            "header",
+        );
         assert_eq!(header.head_seq, None, "{entry_id} has no rows to point at");
     }
 
     let mut seeded = belief("cog_seeded", 0.4);
     seeded["holder"] = reference("knowledge_entry", "ke_plain");
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     match append_cognition(&mut tx, "wren", "ke_plain", 1, &seeded).await {
         SpokeResult::Ok(assigned) => assert_eq!(assigned, 2),
         SpokeResult::Reject(reject) => {
@@ -1113,7 +1147,7 @@ async fn missing_and_empty_cognition_modules_stay_explicit() {
         "the seeded envelope matches the full-put shape"
     );
     let header = expect_ok(
-        read_carrier_header(&pool, "wren", "ke_plain").await,
+        read_carrier_header(&mut connection, "wren", "ke_plain").await,
         "seeded header",
     );
     assert_eq!((header.revision, header.head_seq), (2, Some(1)));
@@ -1129,7 +1163,7 @@ async fn append_onto_a_module_without_records_is_projected() {
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let pool = second_pool(&path).await;
+    let mut connection = second_connection(&path).await;
     expect_ok(
         seed(
             &store,
@@ -1153,13 +1187,16 @@ async fn append_onto_a_module_without_records_is_projected() {
         .bind(serde_json::to_string(&foreign).expect("foreign payload serializes"))
         .bind("wren")
         .bind("ke_partial")
-        .execute(&pool)
+        .execute(&mut connection)
         .await
         .expect("foreign payload write");
 
     let mut record = belief("cog_partial", 0.4);
     record["holder"] = reference("knowledge_entry", "ke_partial");
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let assigned = expect_ok(
         append_cognition(&mut tx, "wren", "ke_partial", 1, &record).await,
         "append onto a module without records",
@@ -1361,7 +1398,7 @@ async fn holders_and_collections_isolate_heads_records_and_ids() {
     let temp = TempDb::new();
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
-    let pool = second_pool(&path).await;
+    let mut connection = second_connection(&path).await;
 
     expect_ok(
         seed(&store, carrier("ke_wren", None), None).await,
@@ -1382,7 +1419,10 @@ async fn holders_and_collections_isolate_heads_records_and_ids() {
         record
     };
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let w1 = expect_ok(
         append_cognition(
             &mut tx,
@@ -1439,19 +1479,19 @@ async fn holders_and_collections_isolate_heads_records_and_ids() {
     tx.commit().await.expect("commit");
 
     let wren_current = expect_ok(
-        read_current_record(&pool, "wren", "ke_wren").await,
+        read_current_record(&mut connection, "wren", "ke_wren").await,
         "wren current",
     )
     .expect("wren has a head");
     assert_eq!(wren_current["record_id"].as_str(), Some("cog_w2"));
     let fox_current = expect_ok(
-        read_current_record(&pool, "wren", "ke_fox").await,
+        read_current_record(&mut connection, "wren", "ke_fox").await,
         "fox current",
     )
     .expect("fox has a head");
     assert_eq!(fox_current["record_id"].as_str(), Some("cog_f1"));
     let studio_current = expect_ok(
-        read_current_record(&pool, "studio", "ke_wren").await,
+        read_current_record(&mut connection, "studio", "ke_wren").await,
         "studio current",
     )
     .expect("studio has a head");
@@ -1459,11 +1499,14 @@ async fn holders_and_collections_isolate_heads_records_and_ids() {
     assert_eq!(studio_current["q"]["value"].as_f64(), Some(0.9));
 
     let fox_sees_w1 = expect_ok(
-        read_record(&pool, "wren", "ke_fox", "cog_w1").await,
+        read_record(&mut connection, "wren", "ke_fox", "cog_w1").await,
         "fox scoped lookup",
     );
     assert_eq!(fox_sees_w1, None);
-    let fox_records = expect_ok(read_records(&pool, "wren", "ke_fox").await, "fox records");
+    let fox_records = expect_ok(
+        read_records(&mut connection, "wren", "ke_fox").await,
+        "fox records",
+    );
     assert_eq!(module_keys(&fox_records), vec!["cog_f1"]);
 
     for (collection, entry_id, expected) in [
@@ -1472,7 +1515,7 @@ async fn holders_and_collections_isolate_heads_records_and_ids() {
         ("studio", "ke_wren", (3, Some(2))),
     ] {
         let header = expect_ok(
-            read_carrier_header(&pool, collection, entry_id).await,
+            read_carrier_header(&mut connection, collection, entry_id).await,
             "header",
         );
         assert_eq!(
@@ -1491,7 +1534,7 @@ async fn historical_records_stay_addressable_while_the_head_moves() {
     let temp = TempDb::new();
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
-    let pool = second_pool(&path).await;
+    let mut connection = second_connection(&path).await;
     expect_ok(
         seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
@@ -1501,7 +1544,10 @@ async fn historical_records_stay_addressable_while_the_head_moves() {
     let middle = with_order(belief("cog_middle", 0.5), 1);
     let newest = with_order(belief("cog_newest", 0.8), 2);
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     for (expected, record) in [(1, &oldest), (2, &middle), (3, &newest)] {
         let assigned = expect_ok(
             append_cognition(&mut tx, "wren", "ke_wren", expected, record).await,
@@ -1512,37 +1558,40 @@ async fn historical_records_stay_addressable_while_the_head_moves() {
     tx.commit().await.expect("commit");
 
     let historical = expect_ok(
-        read_record(&pool, "wren", "ke_wren", "cog_oldest").await,
+        read_record(&mut connection, "wren", "ke_wren", "cog_oldest").await,
         "oldest lookup",
     )
     .expect("the historical row is addressable");
     assert_eq!(historical["q"]["value"].as_f64(), Some(0.2));
     let middle_read = expect_ok(
-        read_record(&pool, "wren", "ke_wren", "cog_middle").await,
+        read_record(&mut connection, "wren", "ke_wren", "cog_middle").await,
         "middle lookup",
     )
     .expect("the historical row is addressable");
     assert_eq!(middle_read["q"]["value"].as_f64(), Some(0.5));
     let missing = expect_ok(
-        read_record(&pool, "wren", "ke_wren", "cog_absent").await,
+        read_record(&mut connection, "wren", "ke_wren", "cog_absent").await,
         "missing lookup",
     );
     assert_eq!(missing, None);
 
-    let records = expect_ok(read_records(&pool, "wren", "ke_wren").await, "records");
+    let records = expect_ok(
+        read_records(&mut connection, "wren", "ke_wren").await,
+        "records",
+    );
     assert_eq!(
         module_keys(&records),
         vec!["cog_oldest", "cog_middle", "cog_newest"],
         "append order, not the DTO order field"
     );
     let current = expect_ok(
-        read_current_record(&pool, "wren", "ke_wren").await,
+        read_current_record(&mut connection, "wren", "ke_wren").await,
         "current",
     )
     .expect("the head is the newest record");
     assert_eq!(current["record_id"].as_str(), Some("cog_newest"));
     let header = expect_ok(
-        read_carrier_header(&pool, "wren", "ke_wren").await,
+        read_carrier_header(&mut connection, "wren", "ke_wren").await,
         "header",
     );
     assert_eq!((header.revision, header.head_seq), (4, Some(3)));
@@ -1557,7 +1606,7 @@ async fn a_superseded_carrier_has_no_current_judgment() {
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
     let port = store.knowledge(KnowledgeScope::new("wren"));
-    let pool = second_pool(&path).await;
+    let mut connection = second_connection(&path).await;
     expect_ok(
         seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
@@ -1567,7 +1616,10 @@ async fn a_superseded_carrier_has_no_current_judgment() {
         "create successor",
     );
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
     let revision = expect_ok(
         append_cognition(&mut tx, "wren", "ke_wren", 1, &belief("cog_last", 0.8)).await,
         "append",
@@ -1575,7 +1627,7 @@ async fn a_superseded_carrier_has_no_current_judgment() {
     tx.commit().await.expect("commit");
     assert_eq!(revision, 2);
     let current = expect_ok(
-        read_current_record(&pool, "wren", "ke_wren").await,
+        read_current_record(&mut connection, "wren", "ke_wren").await,
         "current before marking",
     )
     .expect("the live carrier has a head");
@@ -1589,14 +1641,14 @@ async fn a_superseded_carrier_has_no_current_judgment() {
 
     assert_eq!(
         expect_ok(
-            read_current_record(&pool, "wren", "ke_wren").await,
+            read_current_record(&mut connection, "wren", "ke_wren").await,
             "current after marking"
         ),
         None,
         "a superseded carrier offers no current judgment"
     );
     let historical = expect_ok(
-        read_record(&pool, "wren", "ke_wren", "cog_last").await,
+        read_record(&mut connection, "wren", "ke_wren", "cog_last").await,
         "record lookup after marking",
     )
     .expect("the record stays addressable by scoped id");
@@ -1615,7 +1667,7 @@ async fn a_superseded_carrier_has_no_current_judgment() {
         ),
         vec!["cog_last"]
     );
-    let header = read_carrier_header(&pool, "wren", "ke_wren").await;
+    let header = read_carrier_header(&mut connection, "wren", "ke_wren").await;
     match header {
         SpokeResult::Ok(header) => {
             panic!("carrier header of a superseded entry returned {header:?}")

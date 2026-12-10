@@ -15,8 +15,8 @@ use mindcore_base::cognition::CARRIER_NAMESPACE;
 use mindcore_base::knowledge::{adoption_anchor_parts, KnowledgeScope};
 use mindcore_spi::{adopt_knowledge_entry, AdoptionOutcome};
 use mindcore_sqlite::{
-    append_cognition, prune_entry_history, MindStore, PruneReport, RoutedKnowledgeStore,
-    TenantAuthorities,
+    append_cognition, prune_entry_history, ConnectionHandle, ConnectionLease, MindStore,
+    PruneReport, RoutedKnowledgeStore, TenantAuthorities,
 };
 use serde_json::{json, Map, Value};
 use spoke_operations::{
@@ -29,7 +29,7 @@ use spoke_schemas::knowledge_entry::{
     KnowledgeEntryModulesKey, KnowledgeEntryModulesValue, KnowledgeEntryOwner,
 };
 use spoke_schemas::{KnowledgeEntry, Principal, Scope};
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -53,7 +53,13 @@ fn database_path(label: &str) -> PathBuf {
 
 /// The Mind registry row the served face resolves its route from: the space row, then the
 /// registry row naming the collection and a live entry of it.
-async fn register_mind(pool: &SqlitePool, space_id: &str, collection: &str, carrier: &str) {
+async fn register_mind(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    collection: &str,
+    carrier: &str,
+) {
+    let mut lease = connection.acquire().await.expect("the store's connection");
     sqlx::query(
         "INSERT INTO memory_spaces \
          (space_id, display_name, authority_host_id, authority_generation, status, revision, \
@@ -61,7 +67,7 @@ async fn register_mind(pool: &SqlitePool, space_id: &str, collection: &str, carr
          VALUES (?, NULL, 'host_1', 1, 'active', 1, '2026-11-26T09:00:00.000Z')",
     )
     .bind(space_id)
-    .execute(pool)
+    .execute(&mut *lease)
     .await
     .expect("seed the mind's space row");
     sqlx::query(
@@ -70,7 +76,7 @@ async fn register_mind(pool: &SqlitePool, space_id: &str, collection: &str, carr
     .bind(space_id)
     .bind(collection)
     .bind(carrier)
-    .execute(pool)
+    .execute(&mut *lease)
     .await
     .expect("seed the mind registry row");
 }
@@ -305,19 +311,30 @@ fn expect_history_truncated<T: std::fmt::Debug>(result: SpokeResult<T>, floor: i
     }
 }
 
-async fn history_floor(pool: &SqlitePool, collection: &str, entry_id: &str) -> i64 {
+async fn hold(connection: &ConnectionHandle) -> ConnectionLease {
+    connection.acquire().await.expect("the store's connection")
+}
+
+async fn history_floor(connection: &ConnectionHandle, collection: &str, entry_id: &str) -> i64 {
+    let mut lease = hold(connection).await;
     sqlx::query_scalar(
         "SELECT history_floor_revision FROM knowledge_entries \
          WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *lease)
     .await
     .expect("stored history floor")
 }
 
-async fn seed_history_floor(pool: &SqlitePool, collection: &str, entry_id: &str, floor: i64) {
+async fn seed_history_floor(
+    connection: &ConnectionHandle,
+    collection: &str,
+    entry_id: &str,
+    floor: i64,
+) {
+    let mut lease = hold(connection).await;
     sqlx::query(
         "UPDATE knowledge_entries SET history_floor_revision = ? \
          WHERE collection = ? AND entry_id = ?",
@@ -325,19 +342,24 @@ async fn seed_history_floor(pool: &SqlitePool, collection: &str, entry_id: &str,
     .bind(floor)
     .bind(collection)
     .bind(entry_id)
-    .execute(pool)
+    .execute(&mut *lease)
     .await
     .expect("seed a history floor");
 }
 
-async fn checkpoint_revisions(pool: &SqlitePool, collection: &str, entry_id: &str) -> Vec<i64> {
+async fn checkpoint_revisions(
+    connection: &ConnectionHandle,
+    collection: &str,
+    entry_id: &str,
+) -> Vec<i64> {
+    let mut lease = hold(connection).await;
     sqlx::query_scalar(
         "SELECT revision FROM knowledge_entry_revisions \
          WHERE collection = ? AND entry_id = ? ORDER BY revision ASC",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *lease)
     .await
     .expect("stored checkpoint revisions")
 }
@@ -730,7 +752,7 @@ async fn knowledge_history_floor_refuses_pruned_revisions_across_reopen() {
         "third revision",
     );
 
-    let pool = store.pool();
+    let pool = store.connection();
     assert_eq!(history_floor(&pool, "shared", "entry-f").await, 1);
 
     for (revision, expected) in [
@@ -804,7 +826,10 @@ async fn knowledge_history_floor_refuses_pruned_revisions_across_reopen() {
     store.close().await;
     let store = MindStore::open(&path).await.expect("reopen the store");
     let shared = store.knowledge(KnowledgeScope::new("shared"));
-    assert_eq!(history_floor(&store.pool(), "shared", "entry-f").await, 2);
+    assert_eq!(
+        history_floor(&store.connection(), "shared", "entry-f").await,
+        2
+    );
     expect_history_truncated(
         shared.get_entry_at_revision("entry-f", 1).await,
         2,
@@ -882,7 +907,7 @@ async fn knowledge_prune_bounds_history_and_keeps_replay_above_the_floor() {
         "fourth revision",
     );
 
-    let pool = store.pool();
+    let pool = store.connection();
     assert_eq!(
         checkpoint_revisions(&pool, "shared", "entry-f").await,
         [1, 2, 3]
@@ -1066,8 +1091,12 @@ async fn knowledge_prune_keeps_revisions_derived_across_a_gap_replayable() {
             .await,
         "second revision",
     );
-    let mut appended = store
-        .pool()
+    let mut lease = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
+    let mut appended = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin the first dedicated append");
@@ -1087,6 +1116,7 @@ async fn knowledge_prune_keeps_revisions_derived_across_a_gap_replayable() {
         .commit()
         .await
         .expect("commit the first dedicated append");
+    drop(lease);
     expect_ok(
         shared
             .put_knowledge_entry(
@@ -1100,8 +1130,12 @@ async fn knowledge_prune_keeps_revisions_derived_across_a_gap_replayable() {
             .await,
         "fourth revision",
     );
-    let mut appended = store
-        .pool()
+    let mut lease = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
+    let mut appended = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin the second dedicated append");
@@ -1121,6 +1155,7 @@ async fn knowledge_prune_keeps_revisions_derived_across_a_gap_replayable() {
         .commit()
         .await
         .expect("commit the second dedicated append");
+    drop(lease);
     expect_ok(
         shared
             .put_knowledge_entry(
@@ -1139,7 +1174,7 @@ async fn knowledge_prune_keeps_revisions_derived_across_a_gap_replayable() {
         "sixth revision",
     );
 
-    let pool = store.pool();
+    let pool = store.connection();
     assert_eq!(
         checkpoint_revisions(&pool, "shared", "entry-p").await,
         [1, 3, 5]
@@ -1235,7 +1270,7 @@ async fn knowledge_history_survives_writes_and_reopen_until_an_explicit_prune() 
         assert_eq!(written.revision, Some(expected + 1));
     }
 
-    let pool = store.pool();
+    let pool = store.connection();
     assert_eq!(
         checkpoint_revisions(&pool, "shared", "entry-r").await,
         [1, 2, 3],
@@ -1247,11 +1282,14 @@ async fn knowledge_history_survives_writes_and_reopen_until_an_explicit_prune() 
     store.close().await;
     let store = MindStore::open(&path).await.expect("reopen the store");
     assert_eq!(
-        checkpoint_revisions(&store.pool(), "shared", "entry-r").await,
+        checkpoint_revisions(&store.connection(), "shared", "entry-r").await,
         [1, 2, 3],
         "reopening a store keeps every checkpoint"
     );
-    assert_eq!(history_floor(&store.pool(), "shared", "entry-r").await, 1);
+    assert_eq!(
+        history_floor(&store.connection(), "shared", "entry-r").await,
+        1
+    );
 
     let shared = store.knowledge(KnowledgeScope::new("shared"));
     let pruned: PruneReport = expect_ok(
@@ -1261,11 +1299,14 @@ async fn knowledge_history_survives_writes_and_reopen_until_an_explicit_prune() 
     assert_eq!(pruned.deleted, 1);
     assert_eq!(pruned.floor, Some(2));
     assert_eq!(
-        checkpoint_revisions(&store.pool(), "shared", "entry-r").await,
+        checkpoint_revisions(&store.connection(), "shared", "entry-r").await,
         [2, 3],
         "the explicit prune leaves exactly the kept window"
     );
-    assert_eq!(history_floor(&store.pool(), "shared", "entry-r").await, 2);
+    assert_eq!(
+        history_floor(&store.connection(), "shared", "entry-r").await,
+        2
+    );
 
     store.close().await;
     remove_database(&path);
@@ -1367,7 +1408,7 @@ async fn the_history_port_maps_store_refusals_to_contract_codes() {
             "seed entry-l",
         );
     }
-    register_mind(&store.pool(), "spc_shared", "shared", "entry-l").await;
+    register_mind(&store.connection(), "spc_shared", "shared", "entry-l").await;
     expect_ok(
         shared
             .put_knowledge_entry(private_entry("entry-private", "mira's private notes"), None)
@@ -1437,7 +1478,10 @@ async fn the_history_port_maps_store_refusals_to_contract_codes() {
     );
     assert_eq!(pruned.deleted, 1);
     assert_eq!(pruned.floor_revision, Some(2));
-    assert_eq!(history_floor(&store.pool(), "shared", "entry-l").await, 2);
+    assert_eq!(
+        history_floor(&store.connection(), "shared", "entry-l").await,
+        2
+    );
 
     let details = expect_history_reject(
         port.get_history_snapshot(&peer, &admitted, "knowledge_entry", "entry-l", 1)
@@ -1580,7 +1624,10 @@ async fn the_history_port_maps_store_refusals_to_contract_codes() {
     );
     assert_eq!(noop.deleted, 0);
     assert_eq!(noop.floor_revision, None);
-    assert_eq!(history_floor(&store.pool(), "shared", "entry-l").await, 2);
+    assert_eq!(
+        history_floor(&store.connection(), "shared", "entry-l").await,
+        2
+    );
     expect_ok(
         port.get_history_snapshot(&peer, &admitted, "knowledge_entry", "entry-l", 2)
             .await,
@@ -1626,12 +1673,18 @@ async fn a_stored_pre_020_payload_replays_byte_identically() {
             .await,
         "seed entry-019",
     );
-    register_mind(&store.pool(), "spc_shared", "shared", "entry-019").await;
+    register_mind(&store.connection(), "spc_shared", "shared", "entry-019").await;
     sqlx::query("UPDATE knowledge_entries SET payload = ? WHERE collection = ? AND entry_id = ?")
         .bind(STORED_PRE_020_PAYLOAD)
         .bind("shared")
         .bind("entry-019")
-        .execute(&store.pool())
+        .execute(
+            &mut *store
+                .connection()
+                .acquire()
+                .await
+                .expect("the store's connection"),
+        )
         .await
         .expect("write the pre-0.20 payload");
 
@@ -1719,19 +1772,29 @@ async fn a_dedicated_append_keeps_the_pre_append_snapshot_faithful() {
                 .await,
             "seed the legacy entry",
         );
-        register_mind(&store.pool(), SHARED_SCOPE, "shared", entry_id).await;
+        register_mind(&store.connection(), SHARED_SCOPE, "shared", entry_id).await;
         sqlx::query(
             "UPDATE knowledge_entries SET payload = ? WHERE collection = ? AND entry_id = ?",
         )
         .bind(&payload)
         .bind("shared")
         .bind(entry_id)
-        .execute(&store.pool())
+        .execute(
+            &mut *store
+                .connection()
+                .acquire()
+                .await
+                .expect("the store's connection"),
+        )
         .await
         .expect("write the pre-0.20 payload");
 
-        let mut appended = store
-            .pool()
+        let mut lease = store
+            .connection()
+            .acquire()
+            .await
+            .expect("the store's connection");
+        let mut appended = lease
             .begin_with("BEGIN IMMEDIATE")
             .await
             .expect("begin the dedicated append");
@@ -1755,6 +1818,7 @@ async fn a_dedicated_append_keeps_the_pre_append_snapshot_faithful() {
             .commit()
             .await
             .expect("commit the dedicated append");
+        drop(lease);
 
         let replayed = expect_ok(
             port.get_history_snapshot(&peer, &admitted, "knowledge_entry", entry_id, 1)
@@ -1852,7 +1916,13 @@ async fn a_history_diff_transforms_the_served_snapshot_across_a_full_put() {
         .bind(legacy_payload("entry-wire", Some(json!({}))))
         .bind("shared")
         .bind("entry-wire")
-        .execute(&store.pool())
+        .execute(
+            &mut *store
+                .connection()
+                .acquire()
+                .await
+                .expect("the store's connection"),
+        )
         .await
         .expect("write the pre-0.20 payload");
     expect_ok(
@@ -1861,9 +1931,9 @@ async fn a_history_diff_transforms_the_served_snapshot_across_a_full_put() {
             .await,
         "displace the legacy payload with a full put",
     );
-    register_mind(&store.pool(), "spc_shared", "shared", "entry-wire").await;
+    register_mind(&store.connection(), "spc_shared", "shared", "entry-wire").await;
     assert_eq!(
-        checkpoint_revisions(&store.pool(), "shared", "entry-wire").await,
+        checkpoint_revisions(&store.connection(), "shared", "entry-wire").await,
         [1],
         "the displaced revision is the stored checkpoint"
     );
@@ -1950,7 +2020,7 @@ async fn a_history_replay_outside_the_admitted_scope_answers_the_generic_absence
             .await,
         "append entry-v's fourth revision",
     );
-    register_mind(&store.pool(), "spc_shared", "shared", "entry-v").await;
+    register_mind(&store.connection(), "spc_shared", "shared", "entry-v").await;
 
     let details = expect_history_reject(
         port.get_history_snapshot(&peer, &admitted, "knowledge_entry", "entry-v", 1)
@@ -2025,10 +2095,14 @@ async fn the_history_port_redacts_a_stored_decode_fault() {
             .await,
         "seed entry-f",
     );
-    register_mind(&store.pool(), "spc_shared", "shared", "entry-f").await;
+    register_mind(&store.connection(), "spc_shared", "shared", "entry-f").await;
 
-    let mut transaction = store
-        .pool()
+    let mut lease = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
+    let mut transaction = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin the direct prune");
@@ -2043,6 +2117,7 @@ async fn the_history_port_redacts_a_stored_decode_fault() {
         }
     }
     drop(transaction);
+    drop(lease);
 
     sqlx::query(
         "UPDATE knowledge_entries SET payload = 'not a knowledge entry' \
@@ -2050,7 +2125,13 @@ async fn the_history_port_redacts_a_stored_decode_fault() {
     )
     .bind("shared")
     .bind("entry-f")
-    .execute(&store.pool())
+    .execute(
+        &mut *store
+            .connection()
+            .acquire()
+            .await
+            .expect("the store's connection"),
+    )
     .await
     .expect("corrupt the stored payload");
 
@@ -2110,7 +2191,7 @@ async fn a_served_revocation_conceals_every_target_it_cannot_withdraw() {
             "seed the served entry",
         );
     }
-    register_mind(&store.pool(), SHARED_SCOPE, "shared", "ke_carrier").await;
+    register_mind(&store.connection(), SHARED_SCOPE, "shared", "ke_carrier").await;
     let (_authorities, port, admitted) = served(&root).await;
     let mut narrow: Value = serde_json::to_value(&admitted).expect("the admitted scope serializes");
     narrow["entry_ids"] = json!(["ke_visible"]);
@@ -2136,7 +2217,13 @@ async fn a_served_revocation_conceals_every_target_it_cannot_withdraw() {
         "SELECT revoked_at, revision FROM knowledge_entries \
          WHERE collection = 'shared' AND entry_id = 'ke_hidden'",
     )
-    .fetch_one(&store.pool())
+    .fetch_one(
+        &mut *store
+            .connection()
+            .acquire()
+            .await
+            .expect("the store's connection"),
+    )
     .await
     .expect("read the concealed row");
     assert_eq!(
@@ -2194,7 +2281,7 @@ async fn the_served_history_list_pages_from_the_floor_with_bound_cursors() {
             .await,
         "seed entry-m",
     );
-    register_mind(&store.pool(), "spc_shared", "shared", "entry-n").await;
+    register_mind(&store.connection(), "spc_shared", "shared", "entry-n").await;
 
     let first = expect_ok(
         port.list_history_revisions(&peer, &admitted, "knowledge_entry", "entry-n", 2, None)
@@ -2327,7 +2414,7 @@ async fn a_stale_history_cursor_resumes_at_the_current_floor() {
             "seed entry-c",
         );
     }
-    register_mind(&store.pool(), "spc_shared", "shared", "entry-c").await;
+    register_mind(&store.connection(), "spc_shared", "shared", "entry-c").await;
 
     let first = expect_ok(
         port.list_history_revisions(&peer, &admitted, "knowledge_entry", "entry-c", 2, None)
@@ -2413,8 +2500,12 @@ async fn the_served_history_list_reconstructs_revisions_across_append_gaps() {
             .await,
         "second revision",
     );
-    let mut appended = store
-        .pool()
+    let mut lease = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
+    let mut appended = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin the dedicated append");
@@ -2434,6 +2525,7 @@ async fn the_served_history_list_reconstructs_revisions_across_append_gaps() {
         .commit()
         .await
         .expect("commit the dedicated append");
+    drop(lease);
     expect_ok(
         shared
             .put_knowledge_entry(
@@ -2450,9 +2542,9 @@ async fn the_served_history_list_reconstructs_revisions_across_append_gaps() {
             .await,
         "fourth revision",
     );
-    register_mind(&store.pool(), "spc_shared", "shared", "entry-gap").await;
+    register_mind(&store.connection(), "spc_shared", "shared", "entry-gap").await;
     assert_eq!(
-        checkpoint_revisions(&store.pool(), "shared", "entry-gap").await,
+        checkpoint_revisions(&store.connection(), "shared", "entry-gap").await,
         [1, 3],
         "the append advanced the revision without a checkpoint"
     );
@@ -2519,7 +2611,7 @@ async fn the_served_history_diff_is_deterministic_and_empty_at_equal_endpoints()
             "seed entry-d",
         );
     }
-    register_mind(&store.pool(), "spc_shared", "shared", "entry-d").await;
+    register_mind(&store.connection(), "spc_shared", "shared", "entry-d").await;
 
     let patch = expect_ok(
         port.diff_history_revisions(&peer, &admitted, "knowledge_entry", "entry-d", 1, 3)
@@ -2616,7 +2708,7 @@ async fn the_served_history_list_and_diff_conceal_every_target_they_cannot_read(
             .await,
         "seed entry-live",
     );
-    register_mind(&store.pool(), "spc_shared", "shared", "entry-live").await;
+    register_mind(&store.connection(), "spc_shared", "shared", "entry-live").await;
     expect_ok(
         shared
             .put_knowledge_entry(entry_with("entry-retired", REVISION_TWO), None)

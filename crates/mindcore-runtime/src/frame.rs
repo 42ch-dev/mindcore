@@ -19,7 +19,7 @@ use mindcore_spoke::{
     admitted_mind_at, authorize_knowledge_at, MindKnowledgePort, ProjectionReadBinding,
     SqliteReadAdmission,
 };
-use mindcore_sqlite::{principal_tenant, retrieval::SqliteRetrieval, TenantDb};
+use mindcore_sqlite::{principal_tenant, retrieval::SqliteRetrieval, TenantDb, TransactionGuard};
 use spoke_operations::{
     filter_knowledge_entries_by_scope, SpokeReject, SpokeRejectCode, SpokeResult,
 };
@@ -79,7 +79,7 @@ impl FrameComposition {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         SpokeResult::Ok(Self {
-            retrieval: SqliteRetrieval::new(db.pool.clone()),
+            retrieval: SqliteRetrieval::new(db.connection.clone()),
             principal,
             authority: db,
             documents,
@@ -122,14 +122,22 @@ impl FrameComposition {
         mind_id: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> SpokeResult<FrameAdmissionDecision> {
-        let pool = &self.authority.pool;
-        let mind = match admitted_mind_at(pool, self.principal.principal_id.as_str(), mind_id, now)
-            .await
+        let mind = match admitted_mind_at(
+            &self.authority.connection,
+            self.principal.principal_id.as_str(),
+            mind_id,
+            now,
+        )
+        .await
         {
             Ok(mind) => mind,
             Err(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match pool.begin().await {
+        let mut lease = match self.authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return frame_storage_error(),
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return frame_storage_error(),
         };
@@ -142,22 +150,32 @@ impl FrameComposition {
         )
         .await
         {
+            let _ = tx.rollback().await;
             return SpokeResult::Reject(reject);
         }
         if tx.commit().await.is_err() {
             return frame_storage_error();
         }
-        if let SpokeResult::Reject(reject) =
-            MindKnowledgePort::ensure_collection(pool, self.documents.as_ref(), &mind.collection)
-                .await
+        // The catch-up opens its own lease of the same handle: this one has to go back first.
+        drop(lease);
+        if let SpokeResult::Reject(reject) = MindKnowledgePort::ensure_collection(
+            &self.authority.connection,
+            self.documents.as_ref(),
+            &mind.collection,
+        )
+        .await
         {
             return SpokeResult::Reject(reject);
         }
+        let mut lease = match self.authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return frame_storage_error(),
+        };
         let rows = match sqlx::query(
             "SELECT s.entry_id, s.section_id, s.kind, s.span_digest, d.path \
              FROM sections s JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
              WHERE s.collection = ? ORDER BY s.entry_id, s.section_id",
-        ).bind(&mind.collection).fetch_all(pool).await {
+        ).bind(&mind.collection).fetch_all(&mut *lease).await {
             Ok(rows) => rows,
             Err(_) => return frame_storage_error(),
         };
@@ -180,7 +198,7 @@ impl FrameComposition {
         let rows = match sqlx::query(
             "SELECT source_collection, source_entry_id, source_section_id, target_collection, target_entry_id, target_section_id \
              FROM supersedes_index WHERE source_collection = ? ORDER BY source_entry_id, source_section_id",
-        ).bind(&mind.collection).fetch_all(pool).await {
+        ).bind(&mind.collection).fetch_all(&mut *lease).await {
             Ok(rows) => rows,
             Err(_) => return frame_storage_error(),
         };
@@ -272,7 +290,7 @@ impl FrameComposition {
              ORDER BY entry_id",
         )
         .bind(&mind.collection)
-        .fetch_all(pool)
+        .fetch_all(&mut *lease)
         .await
         {
             Ok(rows) => rows,
@@ -398,7 +416,7 @@ impl RuleReader for FrameComposition {
         freshness: &dyn mindcore_spi::RuleVersionFence,
     ) -> SpokeResult<RuleSet> {
         load_hard_rules(
-            &self.authority.pool,
+            &self.authority.connection,
             documents,
             collection,
             admission,
@@ -560,7 +578,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         // retired in between moves it, and the frame refuses instead of admitting content the
         // caller may no longer see. The scope's collection is the Mind's registered one.
         let collection = match admitted_mind_at(
-            &self.authority.pool,
+            &self.authority.connection,
             self.principal.principal_id.as_str(),
             mind_id,
             authorization_time,
@@ -573,7 +591,11 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         // The caller's `knowledge_read` grant is verified before the catch-up attempt: a catch-up
         // is a write. The check and the write are separate transactions, so a revocation in
         // between can still race; the release checkpoint catches it. The decision re-runs the check.
-        let mut tx = match self.authority.pool.begin().await {
+        let mut lease = match self.authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return Err(frame_spi_error()),
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return Err(frame_spi_error()),
         };
@@ -586,15 +608,18 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         )
         .await
         {
+            let _ = tx.rollback().await;
             return Err(mindcore_spi::SpiError::Settlement(reject));
         }
         if tx.commit().await.is_err() {
             return Err(frame_spi_error());
         }
+        // The catch-up opens its own lease of the same handle: this one goes back first.
+        drop(lease);
         // The collection's projection must exist before the first snapshot: the decision ensures
         // it too, and a projection created between the two derivations would read as a moved set.
         if let SpokeResult::Reject(reject) = MindKnowledgePort::ensure_collection(
-            &self.authority.pool,
+            &self.authority.connection,
             self.documents.as_ref(),
             &collection,
         )
@@ -607,7 +632,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             collection: collection.clone(),
         };
         let admission = mindcore_spoke::SqliteReadAdmission::new(
-            self.authority.pool.clone(),
+            self.authority.connection.clone(),
             self.principal.principal_id.as_str().to_owned(),
         );
         let before = admitted_read_set(&admission, &scope, authorization_time).await?;
@@ -618,13 +643,17 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             SpokeResult::Ok(decision) => decision,
             SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
         };
+        let mut lease = match self.authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return Err(frame_spi_error()),
+        };
         let grants = sqlx::query(
             "SELECT grant_id, subject_id, capabilities_json, context_ids_json, shared_access, expires_at, revoked_at, revision \
              FROM memory_grants WHERE space_id = ? AND principal_id = ? ORDER BY grant_id",
         )
         .bind(mind_id)
         .bind(self.principal.principal_id.as_str())
-        .fetch_all(&self.authority.pool)
+        .fetch_all(&mut *lease)
         .await
         .map_err(|_| frame_spi_error())?;
         let grants: Vec<_> = grants
@@ -647,11 +676,13 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
                 .to_hex()
                 .to_string();
         let rev: i64 = sqlx::query_scalar("SELECT rev FROM knowledge_rev WHERE id = 1")
-            .fetch_one(&self.authority.pool)
+            .fetch_one(&mut *lease)
             .await
             .map_err(|_| frame_spi_error())?;
         let rows = sqlx::query("SELECT collection, entry_id, projected_version, projected_commit, compiler_version FROM projection_cursors WHERE collection = ? ORDER BY entry_id")
-            .bind(&decision.collection).fetch_all(&self.authority.pool).await.map_err(|_| frame_spi_error())?;
+            .bind(&decision.collection).fetch_all(&mut *lease).await.map_err(|_| frame_spi_error())?;
+        // The admitted read set below takes its own lease through the admission port.
+        drop(lease);
         let projection = rows
             .into_iter()
             .map(|row| mindcore_spi::frame::ProjectionWatermark {
@@ -793,9 +824,11 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         request: &spoke_schemas::MemoryRecallRequest,
         query: Option<&mindcore_spi::VectorQuery>,
     ) -> Result<mindcore_spi::PageVectors, mindcore_spi::SpiError> {
-        let binding =
-            mindcore_spoke::MemoryWorkflowBinding::new(self.session.authority.pool.clone(), false)
-                .with_frame_authorization_time(self.session.clock.now());
+        let binding = mindcore_spoke::MemoryWorkflowBinding::new(
+            self.session.authority.connection.clone(),
+            false,
+        )
+        .with_frame_authorization_time(self.session.clock.now());
         let records = binding
             .frame_memory_page(&self.session.principal, request)
             .await?;
@@ -803,7 +836,7 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         if let Some(query) = query {
             let expected = mindcore_spi::page_fact(&records);
             let binding = mindcore_spoke::MemoryWorkflowBinding::new(
-                self.session.authority.pool.clone(),
+                self.session.authority.connection.clone(),
                 false,
             )
             .with_frame_authorization_time(self.session.clock.now());
@@ -832,7 +865,7 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
     /// or item body is released. The clock is the host clock, never the caller's assembly time.
     async fn revalidate_release(&self) -> Result<(), mindcore_spi::SpiError> {
         let admission = mindcore_spoke::SqliteReadAdmission::new(
-            self.session.authority.pool.clone(),
+            self.session.authority.connection.clone(),
             self.session.principal.principal_id.as_str().to_owned(),
         );
         admission
@@ -884,12 +917,13 @@ impl AdmittedFrame<'_> {
         // the read set and release do; the wall clock would refuse a grant live at host time.
         // The port samples the clock per authorization, so no anchor reuses another's instant.
         let admission = SqliteReadAdmission::new(
-            self.session.authority.pool.clone(),
+            self.session.authority.connection.clone(),
             self.session.principal.principal_id.as_str().to_owned(),
         )
         .with_clock(Arc::clone(&self.session.clock));
         let documents: Arc<dyn DocumentStore> = self.session.documents.clone();
-        let binding = ProjectionReadBinding::new(self.session.authority.pool.clone(), documents);
+        let binding =
+            ProjectionReadBinding::new(self.session.authority.connection.clone(), documents);
         let reader = AdmittedReadBinding {
             binding: &binding,
             admission: &admission,
@@ -983,12 +1017,13 @@ impl AdmittedFrame<'_> {
         records: &[spoke_schemas::RetainedRecord],
     ) -> Result<(), mindcore_spi::SpiError> {
         let admission = SqliteReadAdmission::new(
-            self.session.authority.pool.clone(),
+            self.session.authority.connection.clone(),
             self.session.principal.principal_id.as_str().to_owned(),
         )
         .with_clock(Arc::clone(&self.session.clock));
         let documents: Arc<dyn DocumentStore> = self.session.documents.clone();
-        let binding = ProjectionReadBinding::new(self.session.authority.pool.clone(), documents);
+        let binding =
+            ProjectionReadBinding::new(self.session.authority.connection.clone(), documents);
         let reader = AdmittedReadBinding {
             binding: &binding,
             admission: &admission,
@@ -1373,7 +1408,7 @@ mod tests {
             principal: principal("acme"),
             authority: Arc::clone(&db),
             documents: Arc::clone(&store),
-            retrieval: mindcore_sqlite::retrieval::SqliteRetrieval::new(db.pool.clone()),
+            retrieval: mindcore_sqlite::retrieval::SqliteRetrieval::new(db.connection.clone()),
             clock: Arc::new(mindcore_spi::frame::SystemFrameClock),
         };
         let frame = admitted_for(&composition, "c1");
@@ -1405,7 +1440,7 @@ mod tests {
             principal: principal("acme"),
             authority: Arc::clone(&db),
             documents: Arc::clone(&refusing_store),
-            retrieval: mindcore_sqlite::retrieval::SqliteRetrieval::new(db.pool.clone()),
+            retrieval: mindcore_sqlite::retrieval::SqliteRetrieval::new(db.connection.clone()),
             clock: Arc::new(mindcore_spi::frame::SystemFrameClock),
         };
         let frame = admitted_for(&refusing_composition, "c1");
@@ -1514,7 +1549,8 @@ mod tests {
             mindcore_sqlite::MindStore::open(&authority.directory.join("authority.sqlite3"))
                 .await
                 .unwrap();
-        let mut tx = authority.pool.begin().await.unwrap();
+        let mut lease = authority.connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
         match mindcore_sqlite::minds::create(
             &mut tx,
             &mindcore_sqlite::minds::CreateMind {
@@ -1529,6 +1565,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("{reject:?}"),
         }
         tx.commit().await.unwrap();
+        drop(lease);
         let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new("mind"));
         // A document the collection's catch-up would project, if it were ever allowed to run.
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
@@ -1557,7 +1594,7 @@ mod tests {
             "UPDATE memory_grants SET capabilities_json = '[\"recall\"]' \
              WHERE space_id = 'mind' AND principal_id = 'test'",
         )
-        .execute(&authority.pool)
+        .execute(&mut *authority.connection.acquire().await.unwrap())
         .await
         .expect("the narrowed grant");
 
@@ -1576,7 +1613,7 @@ mod tests {
         let projected: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE collection = ?")
                 .bind(&collection)
-                .fetch_one(&authority.pool)
+                .fetch_one(&mut *authority.connection.acquire().await.unwrap())
                 .await
                 .expect("the projection count");
         assert_eq!(
@@ -1608,7 +1645,8 @@ mod tests {
             mindcore_sqlite::MindStore::open(&authority.directory.join("authority.sqlite3"))
                 .await
                 .unwrap();
-        let mut tx = authority.pool.begin().await.unwrap();
+        let mut lease = authority.connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
         match mindcore_sqlite::minds::create(
             &mut tx,
             &mindcore_sqlite::minds::CreateMind {
@@ -1623,6 +1661,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("{reject:?}"),
         }
         tx.commit().await.unwrap();
+        drop(lease);
         let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new("mind"));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let documents = match repos.for_tenant("acme").await {
@@ -1646,7 +1685,7 @@ mod tests {
             .unwrap();
         documents.publish(&attempt, &staged).await.unwrap();
         match mindcore_spoke::entry::catchup::catch_up_collection(
-            &authority.pool,
+            &authority.connection,
             documents.as_ref(),
             &collection,
         )
@@ -1655,7 +1694,8 @@ mod tests {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("{reject:?}"),
         }
-        let mut tx = authority.pool.begin().await.unwrap();
+        let mut lease = authority.connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
         match mindcore_sqlite::write_entry(
             &mut tx,
             &collection,
@@ -1688,6 +1728,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("{reject:?}"),
         }
         tx.commit().await.unwrap();
+        drop(lease);
 
         let composition =
             match FrameComposition::for_authenticated_principal(principal("acme"), &repos).await {
@@ -1706,7 +1747,7 @@ mod tests {
             )
             .bind(&collection)
             .bind("spec.doc")
-            .execute(&authority.pool)
+            .execute(&mut *authority.connection.acquire().await.unwrap())
             .await
             .unwrap();
             release.notify_one();
@@ -1825,7 +1866,7 @@ mod tests {
             vectors: vec![],
         };
         assert!(matches!(
-            replace_document(&db.pool, None, &rows).await,
+            replace_document(&db.connection, None, &rows).await,
             SpokeResult::Ok(true)
         ));
         let mut visible = VisibleSet::new();
@@ -1860,8 +1901,9 @@ mod tests {
                 SpokeResult::Ok(value) => value,
                 SpokeResult::Reject(error) => panic!("{error:?}"),
             };
-        let pool = &composition.authority.pool;
-        let mut tx = pool.begin().await.unwrap();
+        let connection = &composition.authority.connection;
+        let mut lease = connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
         let mind = match mindcore_sqlite::minds::create(
             &mut tx,
             &mindcore_sqlite::minds::CreateMind {
@@ -1876,6 +1918,7 @@ mod tests {
             SpokeResult::Reject(error) => panic!("{error:?}"),
         };
         tx.commit().await.unwrap();
+        drop(lease);
         let other_tenant =
             match FrameComposition::for_authenticated_principal(principal("other"), &repos).await {
                 SpokeResult::Ok(value) => value,
@@ -1911,7 +1954,7 @@ mod tests {
         )
         .bind(&collection)
         .bind(&mind.carrier_entry_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *connection.acquire().await.unwrap())
         .await
         .unwrap();
         let mut fact: serde_json::Value = serde_json::from_str(&template).unwrap();
@@ -1923,7 +1966,7 @@ mod tests {
         hidden["owner"] = serde_json::json!("other");
         for (id, payload) in [("spec.rules", fact), ("private", hidden)] {
             sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) VALUES (?, ?, 1, ?, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
-                .bind(&collection).bind(id).bind(payload.to_string()).execute(pool).await.unwrap();
+                .bind(&collection).bind(id).bind(payload.to_string()).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         }
         for (id, successor, revoked) in [
             ("old", Some("spec.rules"), None),
@@ -1932,16 +1975,16 @@ mod tests {
             ("cycle-b", None, None),
         ] {
             sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at, superseded_by, revoked_at) VALUES (?, ?, 1, json_set(?, '$.entry_id', ?, '$.entry_type', 'rule'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', ?, ?)")
-                .bind(&collection).bind(id).bind(&template).bind(id).bind(successor).bind(revoked).execute(pool).await.unwrap();
+                .bind(&collection).bind(id).bind(&template).bind(id).bind(successor).bind(revoked).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         }
         sqlx::query("UPDATE knowledge_entries SET superseded_by = CASE entry_id WHEN 'cycle-a' THEN 'cycle-b' ELSE 'cycle-a' END WHERE collection = ? AND entry_id IN ('cycle-a', 'cycle-b')")
-            .bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         sqlx::query("UPDATE knowledge_entries SET superseded_by = 'private' WHERE collection = ? AND entry_id = 'spec.rules'")
-            .bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         sqlx::query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 513) \
             INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
             SELECT ?, 'soft-' || i, 1, json_set(?, '$.entry_id', 'soft-' || i, '$.entry_type', 'note'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM n")
-            .bind(&collection).bind(&template).execute(pool).await.unwrap();
+            .bind(&collection).bind(&template).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -1974,9 +2017,9 @@ mod tests {
             matches!(loaded, SpokeResult::Ok(rules) if rules.rules.iter().any(|rule| rule.section_id == "keep") && rules.facts.iter().any(|fact| fact.entry_id == "spec.rules"))
         );
         let original: String = sqlx::query_scalar("SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.rules'")
-            .bind(&collection).fetch_one(pool).await.unwrap();
+            .bind(&collection).fetch_one(&mut *connection.acquire().await.unwrap()).await.unwrap();
         sqlx::query("UPDATE knowledge_entries SET revision = revision + 1, payload = json_set(payload, '$.disclosure', 'owner-private', '$.owner', 'other') WHERE collection = ? AND entry_id = 'spec.rules'")
-            .bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         assert!(matches!(
             composition
                 .read_rules(
@@ -1989,9 +2032,9 @@ mod tests {
             SpokeResult::Reject(_)
         ));
         sqlx::query("UPDATE knowledge_entries SET revision = revision + 1, payload = ? WHERE collection = ? AND entry_id = 'spec.rules'")
-            .bind(original).bind(&collection).execute(pool).await.unwrap();
+            .bind(original).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'outside', 'other', 'hidden', 'section')")
-            .bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2001,7 +2044,7 @@ mod tests {
             Suppression::Applicable
         );
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'outside-same', ?, 'missing', 'section')")
-            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2011,15 +2054,15 @@ mod tests {
             Suppression::Applicable
         );
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'outside-same'")
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'outside'")
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'binding-a', ?, 'spec.rules', 'note')")
-            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2040,7 +2083,7 @@ mod tests {
             matches!(loaded, SpokeResult::Ok(rules) if rules.rules.is_empty() && rules.facts.len() == 1)
         );
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'binding-c', ?, 'spec.rules', 'keep')")
-            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2051,11 +2094,11 @@ mod tests {
         );
         assert!(!decision.visible.contains("spec.rules", "note"));
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'binding-c'")
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'note', 'binding-b', ?, 'spec.rules', 'keep')")
-            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2073,7 +2116,7 @@ mod tests {
         );
         sqlx::query("DELETE FROM supersedes_index WHERE source_collection = ?")
             .bind(&collection)
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         let mut decision = match composition.admit_frame_content(mind.id.as_str()).await {
@@ -2142,7 +2185,7 @@ mod tests {
             Suppression::Conflict
         );
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'same-key', ?, 'spec.other', 'keep')")
-            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+            .bind(&collection).bind(&collection).execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let replacement = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2158,12 +2201,12 @@ mod tests {
             Suppression::Applicable
         );
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'same-key'")
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'cycle-a', ?, 'spec.rules', 'note'), (?, 'spec.rules', 'note', 'cycle-b', ?, 'spec.rules', 'keep')")
             .bind(&collection).bind(&collection).bind(&collection).bind(&collection)
-            .execute(pool).await.unwrap();
+            .execute(&mut *connection.acquire().await.unwrap()).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -2181,7 +2224,7 @@ mod tests {
             Suppression::Applicable
         );
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id IN ('cycle-a', 'cycle-b')")
-            .execute(pool)
+            .execute(&mut *connection.acquire().await.unwrap())
             .await
             .unwrap();
         let lineage_document = DocumentRef {
@@ -2231,7 +2274,7 @@ mod tests {
             "UPDATE memory_grants SET capabilities_json = '[\"recall\"]' WHERE space_id = ?",
         )
         .bind(mind.id.as_str())
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.unwrap())
         .await
         .unwrap();
         assert!(matches!(
@@ -2245,7 +2288,7 @@ mod tests {
             "UPDATE memory_grants SET revoked_at = '2020-01-01T00:00:00Z' WHERE space_id = ?",
         )
         .bind(mind.id.as_str())
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.unwrap())
         .await
         .unwrap();
         assert!(matches!(

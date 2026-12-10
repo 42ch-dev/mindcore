@@ -1,4 +1,4 @@
-//! The `history.revisions.prune` dedup record, on the store's own pool.
+//! The `history.revisions.prune` dedup record, on the store's own connection.
 //!
 //! Connect calls the store only after the port returned, so the prune is already committed when
 //! its outcome is written. A record-only store would leave the window between the two open: a
@@ -90,7 +90,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
 
 use mindcore_sqlite::{TenantAuthorities, TenantDb};
 use spoke_connect::remote::{HistoryDedupLookup, HistoryDedupRecord, HistoryDedupStore};
@@ -113,7 +112,7 @@ pub(crate) struct TenantIndex {
     authorities: Arc<TenantAuthorities>,
     /// Every tenant this connection has opened, cached for its life. A tenant absent from here is
     /// opened on first use, and only that tenant's failure can answer `None` for its principals.
-    opened: tokio::sync::Mutex<BTreeMap<String, Arc<TenantDb>>>,
+    opened: std::sync::Mutex<BTreeMap<String, Arc<TenantDb>>>,
 }
 
 impl TenantIndex {
@@ -124,7 +123,7 @@ impl TenantIndex {
         Self {
             by_principal,
             authorities,
-            opened: tokio::sync::Mutex::new(BTreeMap::new()),
+            opened: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -136,13 +135,15 @@ impl TenantIndex {
     /// into a refusal.
     async fn authority(&self, principal: &str) -> Option<Arc<TenantDb>> {
         let tenant = self.by_principal.get(principal)?;
-        let mut opened = self.opened.lock().await;
-        if let Some(db) = opened.get(tenant) {
+        if let Some(db) = self.opened.lock().expect("the opened tenants").get(tenant) {
             return Some(Arc::clone(db));
         }
         match self.authorities.for_tenant(tenant).await {
             SpokeResult::Ok(db) => {
-                opened.insert(tenant.clone(), Arc::clone(&db));
+                self.opened
+                    .lock()
+                    .expect("the opened tenants")
+                    .insert(tenant.clone(), Arc::clone(&db));
                 Some(db)
             }
             SpokeResult::Reject(reject) => {
@@ -221,11 +222,14 @@ fn scope_of(key: &str) -> Option<String> {
 /// `Ok(None)` for a key that names no Mind and for a Mind with no registry row — neither may claim
 /// a row or settle one. `Err` is a registry read that failed, which is not the same answer: on the
 /// settlement path it must not read as "nothing to settle", because the prune may have committed.
-async fn namespace_of(pool: &SqlitePool, key: &str) -> Result<Option<String>, SpokeReject> {
+async fn namespace_of(
+    connection: &mut sqlx::SqliteConnection,
+    key: &str,
+) -> Result<Option<String>, SpokeReject> {
     let Some(scope_id) = scope_of(key) else {
         return Ok(None);
     };
-    match mindcore_sqlite::minds::registered_collection(pool, &scope_id).await {
+    match mindcore_sqlite::minds::registered_collection(&mut *connection, &scope_id).await {
         SpokeResult::Ok(collection) => Ok(collection),
         SpokeResult::Reject(reject) => Err(reject),
     }
@@ -265,7 +269,7 @@ fn is_storage_fault(code: SpokeRejectCode) -> bool {
 /// the caller its prune settled while a same-key retry reads the claim back as
 /// `RECEIPT_EXPIRED` — an acknowledged outcome that does not exist. Connect's own fault channel
 /// is the same one the runtime's admission uses: the whole served invoke runs in a detached
-/// `tokio::spawn` and the responder receives its result over a oneshot
+/// the host's detached task and the responder receives its result over a oneshot
 /// (`responder.rs:2286-2300`), so a panic here drops that channel, and the responder answers the
 /// prune `OUTCOME_UNCERTAIN` with `details.retry_class = "uncertain"` rather than any success
 /// (`responder.rs:1006-1016`). The prune may well have committed; the transport says so instead
@@ -278,9 +282,9 @@ fn outcome_not_settled(diagnostic: impl std::fmt::Display) -> ! {
 }
 
 /// One dedup record per retry identity, in the database file the knowledge store already serves
-/// with, under the namespace of the admitted Mind's registered collection. The pool holds a single
-/// connection, so the claim, the port call and the record never hold two at once: each takes and
-/// releases its own.
+/// with, under the namespace of the admitted Mind's registered collection. One connection serves
+/// the whole store, so the claim, the port call and the record never hold two at once: each takes
+/// and releases its own.
 pub(crate) struct SqliteHistoryDedupStore {
     /// The authority the key's principal names: the registry read and every dedup row land on the
     /// admitted tenant's database, never on a host-wide one.
@@ -295,7 +299,7 @@ pub(crate) struct SqliteHistoryDedupStore {
 
 impl SqliteHistoryDedupStore {
     /// No namespace: the admitted Mind names it, and the registry resolves it on every call. The
-    /// pool is selected per key from the principal the key carries.
+    /// connection is selected per key from the principal the key carries.
     pub(crate) fn new(tenants: Arc<TenantIndex>) -> Self {
         Self {
             tenants,
@@ -308,8 +312,8 @@ impl SqliteHistoryDedupStore {
     /// authority cannot open.
     ///
     /// Every statement of this store passes through here first: the registry read, the claim, the
-    /// outcome read, the release and the settle all run on the returned pool, so no dedup row of any
-    /// tenant is reachable without naming its tenant.
+    /// outcome read, the release and the settle all run on the returned connection, so no dedup row
+    /// of any tenant is reachable without naming its tenant.
     /// The authority the key's principal names, opened on first use.
     ///
     /// Every statement of this store passes through here first. `None` is per principal: no tenant
@@ -355,7 +359,7 @@ impl SqliteHistoryDedupStore {
     ///
     /// So the release is attempted exactly where a call has just created a claim, or arrived to
     /// settle one and failed. Paths that answer without it never had a claim to release: `lookup`'s
-    /// namespace fault and its pool-acquisition and claim-statement faults answer `Evicted` before
+    /// namespace fault and its lease-acquisition and claim-statement faults answer `Evicted` before
     /// any row exists, and `record` returns early, writing nothing, for a key whose namespace
     /// resolves to no Mind — `lookup` answered `Evicted` for that key, so no prune ran and there is
     /// no outcome to settle.
@@ -375,7 +379,17 @@ impl SqliteHistoryDedupStore {
         let Some(db) = self.authority(key).await else {
             return;
         };
-        let released = match self.namespace_for_release(&db.pool, key).await {
+        let mut lease = match db.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "mindcore history dedup claim release fault: {error}"
+                );
+                return;
+            }
+        };
+        let released = match self.namespace_for_release(&mut lease, key).await {
             Some(namespace) => sqlx::query(
                 "DELETE FROM history_dedup \
                  WHERE namespace = ? AND key = ? \
@@ -383,7 +397,7 @@ impl SqliteHistoryDedupStore {
             )
             .bind(&namespace)
             .bind(key)
-            .execute(&db.pool)
+            .execute(&mut *lease)
             .await
             .map(|result| result.rows_affected()),
             None => sqlx::query(
@@ -391,7 +405,7 @@ impl SqliteHistoryDedupStore {
                    AND payload_digest IS NULL AND outcome_json IS NULL",
             )
             .bind(key)
-            .execute(&db.pool)
+            .execute(&mut *lease)
             .await
             .map(|result| result.rows_affected()),
         };
@@ -437,9 +451,13 @@ impl SqliteHistoryDedupStore {
     /// The namespace a release needs, resolved without the fault branch: a key naming no Mind has
     /// no row to release, and a registry fault here leaves the claim for the retry's own `lookup`
     /// to answer.
-    async fn namespace_for_release(&self, pool: &SqlitePool, key: &str) -> Option<String> {
+    async fn namespace_for_release(
+        &self,
+        connection: &mut sqlx::SqliteConnection,
+        key: &str,
+    ) -> Option<String> {
         let scope_id = scope_of(key)?;
-        match mindcore_sqlite::minds::registered_collection(pool, &scope_id).await {
+        match mindcore_sqlite::minds::registered_collection(&mut *connection, &scope_id).await {
             SpokeResult::Ok(collection) => collection,
             SpokeResult::Reject(_) => None,
         }
@@ -452,14 +470,14 @@ impl HistoryDedupStore for SqliteHistoryDedupStore {
         let Some(db) = self.authority(key).await else {
             return HistoryDedupLookup::Evicted;
         };
-        let namespace = match namespace_of(&db.pool, key).await {
+        let mut lease = match db.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => return fault("claim", error),
+        };
+        let namespace = match namespace_of(&mut lease, key).await {
             Ok(Some(namespace)) => namespace,
             Ok(None) => return HistoryDedupLookup::Evicted,
             Err(reject) => return fault("namespace", reject.message),
-        };
-        let mut conn = match db.pool.acquire().await {
-            Ok(conn) => conn,
-            Err(error) => return fault("claim", error),
         };
         let principal = principal_of(key);
         let claimed = match sqlx::query(
@@ -474,18 +492,18 @@ impl HistoryDedupStore for SqliteHistoryDedupStore {
         .bind(&namespace)
         .bind(&principal)
         .bind(HISTORY_DEDUP_CAPACITY)
-        .execute(&mut *conn)
+        .execute(&mut *lease)
         .await
         {
             Ok(result) => result.rows_affected() == 1,
             Err(error) => return fault("claim", error),
         };
-        let stored = self.outcome_read(&namespace, key, &mut conn).await;
+        let stored = self.outcome_read(&namespace, key, &mut lease).await;
         let row = match stored {
             Ok(row) => row,
             Err(error) => {
                 if claimed {
-                    drop(conn);
+                    drop(lease);
                     self.release_claim(key).await;
                 }
                 return fault("lookup", error);
@@ -512,16 +530,25 @@ impl HistoryDedupStore for SqliteHistoryDedupStore {
         let Some(db) = self.authority(key).await else {
             return;
         };
-        let namespace = match namespace_of(&db.pool, key).await {
+        let mut lease = match db.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.release_claim(key).await;
+                outcome_not_settled(error);
+            }
+        };
+        let namespace = match namespace_of(&mut lease, key).await {
             Ok(Some(namespace)) => namespace,
             Ok(None) => return,
             Err(reject) => {
+                drop(lease);
                 self.release_claim(key).await;
                 outcome_not_settled(reject.message);
             }
         };
         if let SpokeResult::Reject(reject) = &record.outcome {
             if is_storage_fault(reject.code) {
+                drop(lease);
                 self.release_claim(key).await;
                 outcome_not_settled(format!(
                     "the port answered {}: {}",
@@ -547,9 +574,10 @@ impl HistoryDedupStore for SqliteHistoryDedupStore {
         .bind(&outcome_json)
         .bind(&namespace)
         .bind(key)
-        .execute(&db.pool)
+        .execute(&mut *lease)
         .await;
         if let Err(error) = written {
+            drop(lease);
             self.release_claim(key).await;
             outcome_not_settled(error);
         }
@@ -675,7 +703,7 @@ mod tests {
     const OTHER_COLLECTION: &str = "mind:spc_mora";
 
     /// One fresh database file through the production open path, with one registered Mind and the
-    /// store bound to its pool. The store resolves its namespace from the registry, so no test
+    /// store bound to its connection. The store resolves its namespace from the registry, so no test
     /// passes a collection in.
     async fn open(dir: &TempDir) -> (MindStore, SqliteHistoryDedupStore) {
         // Single-tenant fixture: the authority root holds one tenant, and the fixture's writer
@@ -735,8 +763,11 @@ mod tests {
                     )])),
                     "seed the registry: {reject:?}"
                 );
-                let registered =
-                    mindcore_sqlite::minds::registered_collection(&store.pool(), mind).await;
+                let registered = mindcore_sqlite::minds::registered_collection(
+                    &mut *store.connection().acquire().await.expect("conn"),
+                    mind,
+                )
+                .await;
                 match registered {
                     SpokeResult::Ok(Some(registered)) => assert_eq!(registered, collection),
                     other => panic!("a seeded Mind reads back its collection: {other:?}"),
@@ -748,7 +779,7 @@ mod tests {
     async fn row_count(store: &MindStore, namespace: &str) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM history_dedup WHERE namespace = ?")
             .bind(namespace)
-            .fetch_one(&store.pool())
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("count the namespace's rows")
     }
@@ -759,7 +790,7 @@ mod tests {
         )
         .bind(namespace)
         .bind(principal)
-        .fetch_one(&store.pool())
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("count the principal's rows")
     }
@@ -964,7 +995,7 @@ mod tests {
         .bind(stored)
         .bind(COLLECTION)
         .bind(key)
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("install an invalid outcome");
     }
@@ -1159,7 +1190,7 @@ mod tests {
 
         let columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('history_dedup') ORDER BY cid")
-                .fetch_all(&store.pool())
+                .fetch_all(&mut *store.connection().acquire().await.expect("conn"))
                 .await
                 .expect("read the table's columns");
         assert_eq!(
@@ -1203,7 +1234,7 @@ mod tests {
              WHEN NEW.payload_digest IS NOT NULL \
              BEGIN SELECT RAISE(ABORT, 'settlement refused'); END",
         )
-        .execute(&store.pool())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
         .await
         .expect("install the settlement fault");
 
@@ -1241,7 +1272,7 @@ mod tests {
             "the failed settlement neither wrote an outcome nor left a claim"
         );
         sqlx::query("DROP TRIGGER refuse_settlement")
-            .execute(&store.pool())
+            .execute(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("remove the settlement fault");
         assert_eq!(
@@ -1384,7 +1415,7 @@ mod tests {
         let key = key_for("prn_one", "key-one");
         assert_eq!(dedup.lookup(&key).await, HistoryDedupLookup::Unseen);
         sqlx::query("DROP TABLE minds")
-            .execute(&store.pool())
+            .execute(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("drop the registry");
 

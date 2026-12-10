@@ -16,7 +16,7 @@ use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::projection;
-use mindcore_sqlite::TenantAuthorities;
+use mindcore_sqlite::{ConnectionHandle, TenantAuthorities};
 use spoke_operations::SpokeResult;
 
 use mindcore_daemon::lock::{self, StoreLock};
@@ -75,10 +75,10 @@ async fn fixture() -> Fixture {
         .await
         .expect("a staged candidate");
     store.publish(&attempt, &staged).await.expect("a head");
-    // The pool holds the database's page cache: until it closes, its checkpoint can rewrite
+    // The connection holds the database's page cache: until it closes, its checkpoint can rewrite
     // anything an assertion writes over the file. The command reopens what it needs.
     let db = ok(authorities.for_tenant(TENANT).await, "the tenant database");
-    db.pool.close().await;
+    db.connection.close().await.expect("close the tenant");
     drop(store);
     drop(repos);
     drop(authorities);
@@ -116,12 +116,12 @@ async fn fixture() -> Fixture {
 
 /// Reopening the tenant the way a caller after the command would, so an assertion reads what the
 /// command left and not what the fixture held.
-async fn reopened(fixture: &Fixture) -> (sqlx::SqlitePool, Arc<GitDocumentStore>) {
+async fn reopened(fixture: &Fixture) -> (ConnectionHandle, Arc<GitDocumentStore>) {
     let authorities = open_authorities(&fixture.root).await;
     let repos = TenantRepos::new(Arc::clone(&authorities));
     let db = ok(authorities.for_tenant(TENANT).await, "the reopened tenant");
     let store = ok(repos.for_tenant(TENANT).await, "the reopened store");
-    (db.pool.clone(), store)
+    (db.connection.clone(), store)
 }
 
 #[tokio::test]
@@ -138,9 +138,9 @@ async fn the_command_rebuilds_a_tenant_the_root_holds() {
     );
     assert_eq!(report.replayed, 1, "the tenant's one document is replayed");
 
-    let (pool, _store) = reopened(&fixture).await;
+    let (connection, _store) = reopened(&fixture).await;
     let stored = ok(
-        projection::read_document(&pool, COLLECTION, "spec.a").await,
+        projection::read_document(&connection, COLLECTION, "spec.a").await,
         "the projection read",
     )
     .expect("the document is projected at its head");
@@ -392,7 +392,8 @@ mod binary {
 async fn the_command_names_unclassifiable_anchors_and_exits_three() {
     let fixture = fixture().await;
     {
-        let (pool, _store) = reopened(&fixture).await;
+        let (connection, _store) = reopened(&fixture).await;
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
         // (owner id, section, version): `ghost` is absent from v1's compiled document, and v9 is
         // absent from the chain.
         for (owner, section, version) in [("ke_ghost", "ghost", 1), ("ke_lost", "rule", 9)] {
@@ -424,11 +425,12 @@ async fn the_command_names_unclassifiable_anchors_and_exits_three() {
             .bind(COLLECTION)
             .bind(owner)
             .bind(payload.to_string())
-            .execute(&pool)
+            .execute(&mut *lease)
             .await
             .expect("the owner row");
         }
-        pool.close().await;
+        drop(lease);
+        connection.close().await.expect("close the tenant");
     }
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_mindcore-daemon"))
@@ -484,25 +486,29 @@ async fn the_command_names_unclassifiable_anchors_and_exits_three() {
 /// operator can tell a downgrade from a dirty or divergent history.
 #[tokio::test]
 async fn a_newer_tenant_authority_names_its_schema_kind_and_version() {
+    use sqlx::Connection as _;
+
     let fixture = fixture().await;
     let database = fixture
         .root
         .join("tenants")
         .join(TENANT)
         .join("authority.sqlite3");
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
-        .await
-        .expect("open a raw pool on the tenant authority");
+    // An outside writer's own connection: a pool would need a SQLx runtime feature the libraries
+    // no longer enable, and one connection is all this seed needs.
+    let mut writer = sqlx::sqlite::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&database),
+    )
+    .await
+    .expect("open a raw connection on the tenant authority");
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
          VALUES (9999, 'newer than this build', TRUE, X'00', -1)",
     )
-    .execute(&pool)
+    .execute(&mut writer)
     .await
     .expect("record a version this build does not embed");
-    pool.close().await;
+    writer.close().await.expect("close the outside writer");
 
     let error = rebuild::rebuild(&fixture.config, TENANT)
         .await

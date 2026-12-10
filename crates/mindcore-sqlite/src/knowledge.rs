@@ -1,12 +1,14 @@
 //! `KnowledgeEntryPort` adapter: a fixed-collection local port and the registry-routed served
-//! face, over the store's shared pool.
+//! face, over the store's shared connection.
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Executor, Sqlite, SqliteConnection, SqlitePool, Transaction};
+use sqlx::{Executor, Sqlite, SqliteConnection, Transaction};
+
+use crate::connection::{ConnectionHandle, TransactionGuard};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -341,15 +343,15 @@ pub struct PruneReport {
 /// payload keeps the module envelope without the inline array. A present `modules.cognition` is
 /// gated here, so no caller can commit a module that the next derivation would reject.
 pub struct ScopedKnowledgeStore {
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     scope: KnowledgeScope,
     seam: Arc<SnapshotSeam>,
 }
 
 impl ScopedKnowledgeStore {
-    pub fn new(pool: SqlitePool, scope: KnowledgeScope) -> Self {
+    pub fn new(connection: ConnectionHandle, scope: KnowledgeScope) -> Self {
         Self {
-            pool,
+            connection,
             scope,
             seam: Arc::new(SnapshotSeam::default()),
         }
@@ -368,18 +370,30 @@ impl ScopedKnowledgeStore {
     /// one whole committed state, never a carrier revision paired with records it
     /// never had.
     pub async fn list_entries(&self) -> SpokeResult<Vec<KnowledgeEntry>> {
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(error) => {
                 return internal(format!("knowledge entries could not be listed: {error}"))
             }
         };
-        match entries(&mut tx, &self.scope.collection, &self.seam).await {
-            SpokeResult::Ok(listed) => match tx.commit().await {
-                Ok(()) => SpokeResult::Ok(listed),
-                Err(error) => internal(format!("knowledge entries could not be listed: {error}")),
-            },
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        let listed = match entries(&mut tx, &self.scope.collection, &self.seam).await {
+            SpokeResult::Ok(listed) => listed,
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        match tx.commit().await {
+            Ok(()) => SpokeResult::Ok(listed),
+            Err(error) => internal(format!("knowledge entries could not be listed: {error}")),
         }
     }
 
@@ -396,7 +410,15 @@ impl ScopedKnowledgeStore {
         entry_id: &str,
         revision: u64,
     ) -> SpokeResult<KnowledgeEntry> {
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(error) => {
                 return internal(format!(
@@ -404,14 +426,20 @@ impl ScopedKnowledgeStore {
                 ))
             }
         };
-        match read_entry_at_revision(&mut tx, &self.scope.collection, entry_id, revision).await {
-            SpokeResult::Ok(entry) => match tx.commit().await {
-                Ok(()) => SpokeResult::Ok(entry),
-                Err(error) => internal(format!(
-                    "knowledge entry revision could not be read: {error}"
-                )),
-            },
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        let entry =
+            match read_entry_at_revision(&mut tx, &self.scope.collection, entry_id, revision).await
+            {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
+        match tx.commit().await {
+            Ok(()) => SpokeResult::Ok(entry),
+            Err(error) => internal(format!(
+                "knowledge entry revision could not be read: {error}"
+            )),
         }
     }
 
@@ -432,7 +460,15 @@ impl ScopedKnowledgeStore {
         if entry_id == superseding_entry_id {
             return invalid_input("a knowledge entry cannot be superseded by itself");
         }
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("knowledge supersede could not begin: {error}")),
         };
@@ -442,17 +478,19 @@ impl ScopedKnowledgeStore {
         )
         .bind(&self.scope.collection)
         .bind(entry_id)
-        .fetch_one(&mut *transaction)
+        .fetch_one(&mut **transaction)
         .await;
         match registered {
             Ok(0) => {}
             Ok(_) => {
+                let _ = transaction.rollback().await;
                 return crate::minds::carrier_cannot_be_superseded(entry_id);
             }
             Err(error) => {
+                let _ = transaction.rollback().await;
                 return internal(format!(
                     "the carrier registration could not be read: {error}"
-                ))
+                ));
             }
         }
         let source = match read_stored_row(
@@ -464,26 +502,36 @@ impl ScopedKnowledgeStore {
         .await
         {
             SpokeResult::Ok(source) => source,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         let Ok(stored) = u64::try_from(source.revision) else {
+            let _ = transaction.rollback().await;
             return internal(format!(
                 "knowledge entry {entry_id} revision column is not a valid revision"
             ));
         };
         if source.superseded_by.is_some() || source.revoked_at.is_some() {
+            let _ = transaction.rollback().await;
             return invalid_input(format!("knowledge entry {entry_id} is already superseded"));
         }
         let mut marked = match decode(&source.payload) {
             SpokeResult::Ok(entry) => entry,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if marked.revision != Some(stored) {
+            let _ = transaction.rollback().await;
             return internal(format!(
                 "knowledge entry {entry_id} revision column and payload disagree"
             ));
         }
         if stored != expected_base_revision {
+            let _ = transaction.rollback().await;
             return stale(entry_id, Some(expected_base_revision), Some(stored));
         }
         let target = match read_stored_row(
@@ -495,23 +543,32 @@ impl ScopedKnowledgeStore {
         .await
         {
             SpokeResult::Ok(target) => target,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if target.superseded_by.is_some() || target.revoked_at.is_some() {
+            let _ = transaction.rollback().await;
             return invalid_input(format!(
                 "knowledge entry {superseding_entry_id} is already superseded"
             ));
         }
         let Some(next) = stored.checked_add(1) else {
+            let _ = transaction.rollback().await;
             return internal(format!("knowledge entry {entry_id} revision is exhausted"));
         };
         let Ok(revision) = i64::try_from(next) else {
+            let _ = transaction.rollback().await;
             return internal(format!("knowledge entry {entry_id} revision is exhausted"));
         };
         marked.revision = Some(next);
         let payload = match encode(&marked) {
             SpokeResult::Ok(payload) => payload,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         let written = sqlx::query(
             "UPDATE knowledge_entries \
@@ -524,9 +581,10 @@ impl ScopedKnowledgeStore {
         .bind(encode_timestamp(Utc::now()))
         .bind(&self.scope.collection)
         .bind(entry_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await;
         if let Err(error) = written {
+            let _ = transaction.rollback().await;
             return internal(format!("knowledge supersede could not be written: {error}"));
         }
         if let Err(error) = transaction.commit().await {
@@ -563,7 +621,15 @@ impl ScopedKnowledgeStore {
         if !allow_adoption_anchor && entry.adoption_anchor.is_some() {
             return adoption_anchor_reserved(&entry.entry_id);
         }
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("carrier write could not begin: {error}")),
         };
@@ -576,7 +642,10 @@ impl ScopedKnowledgeStore {
         .await
         {
             SpokeResult::Ok(entry) => entry,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if let Err(error) = transaction.commit().await {
             return internal(format!("carrier write could not commit: {error}"));
@@ -591,7 +660,15 @@ impl ScopedKnowledgeStore {
     /// taken before the revocation cannot reproduce the entry afterwards; the row, its payload
     /// history and its `revoked_at` stay readable at their pinned versions.
     pub async fn revoke_entry(&self, entry_id: &str) -> SpokeResult<u64> {
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return internal(format!("knowledge revocation could not begin: {error}"))
@@ -599,7 +676,10 @@ impl ScopedKnowledgeStore {
         };
         let next = match revoke_entry(&mut transaction, &self.scope.collection, entry_id).await {
             SpokeResult::Ok(next) => next,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if let Err(error) = transaction.commit().await {
             return internal(format!("knowledge revocation could not commit: {error}"));
@@ -624,7 +704,15 @@ impl ScopedKnowledgeStore {
         if keep == 0 {
             return invalid_input("a history prune keeps at least one checkpoint");
         }
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("history prune could not begin: {error}")),
         };
@@ -633,7 +721,10 @@ impl ScopedKnowledgeStore {
                 .await
             {
                 SpokeResult::Ok(report) => report,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                SpokeResult::Reject(reject) => {
+                    let _ = transaction.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
             };
         if let Err(error) = transaction.commit().await {
             return internal(format!("history prune could not commit: {error}"));
@@ -650,13 +741,24 @@ impl ScopedKnowledgeStore {
         &self,
         entry_id: &str,
     ) -> SpokeResult<KnowledgeEntryLifecycle> {
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(error) => return internal(format!("knowledge entry could not be read: {error}")),
         };
         let mut lifecycle = match read_lifecycle(&mut tx, &self.scope.collection, entry_id).await {
             SpokeResult::Ok(lifecycle) => lifecycle,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if let SpokeResult::Reject(reject) = hydrate_cognition_records(
             &mut tx,
@@ -666,6 +768,7 @@ impl ScopedKnowledgeStore {
         )
         .await
         {
+            let _ = tx.rollback().await;
             return SpokeResult::Reject(reject);
         }
         match tx.commit().await {
@@ -689,7 +792,15 @@ impl ScopedKnowledgeStore {
             ));
         };
         let source_id = source_id.to_string();
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(error) => {
                 return internal(format!(
@@ -701,6 +812,7 @@ impl ScopedKnowledgeStore {
         let mut visited = HashSet::new();
         loop {
             if !visited.insert(current.clone()) {
+                let _ = tx.rollback().await;
                 return internal(format!(
                     "adoption anchor {source_id} resolves through a cycle at knowledge entry \
                      {current}"
@@ -711,17 +823,25 @@ impl ScopedKnowledgeStore {
                 SpokeResult::Reject(reject)
                     if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
                 {
-                    return entry_not_found(&self.scope.collection, &source_id)
+                    let _ = tx.rollback().await;
+                    return entry_not_found(&self.scope.collection, &source_id);
                 }
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
             };
             if !knowledge_entry_visible_to_viewpoint(&lifecycle.entry, None)
                 || lifecycle.revoked_at.is_some()
             {
+                let _ = tx.rollback().await;
                 return entry_not_found(&self.scope.collection, &source_id);
             }
             match lifecycle.superseded_by {
-                None => return SpokeResult::Ok(current),
+                None => {
+                    let _ = tx.rollback().await;
+                    return SpokeResult::Ok(current);
+                }
                 Some(successor) => current = successor,
             }
         }
@@ -790,10 +910,10 @@ async fn entries(
 }
 
 impl MindStore {
-    /// A port for `scope`, sharing this store's single pool and its read-projection seam.
+    /// A port for `scope`, sharing this store's single connection and its read-projection seam.
     pub fn knowledge(&self, scope: KnowledgeScope) -> ScopedKnowledgeStore {
         ScopedKnowledgeStore {
-            pool: self.pool.clone(),
+            connection: self.connection(),
             scope,
             seam: Arc::clone(&self.seam),
         }
@@ -887,30 +1007,48 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
         let collection = match self.admit(&mut tx, scope).await {
             SpokeResult::Ok(collection) => collection,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         let entry = match read_entry(&mut tx, &collection, entry_id).await {
-            SpokeResult::Ok(entry) => match tx.commit().await {
-                Ok(()) => entry,
-                Err(_) => return storage_unavailable(),
-            },
+            SpokeResult::Ok(entry) => entry,
             SpokeResult::Reject(reject)
                 if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
             {
-                return not_found(entry_id)
+                let _ = tx.rollback().await;
+                return not_found(entry_id);
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         match visible(&entry, scope) {
-            SpokeResult::Ok(true) => SpokeResult::Ok(entry),
-            SpokeResult::Ok(false) => not_found(entry_id),
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            SpokeResult::Ok(true) => {}
+            SpokeResult::Ok(false) => {
+                let _ = tx.rollback().await;
+                return not_found(entry_id);
+            }
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        }
+        match tx.commit().await {
+            Ok(()) => SpokeResult::Ok(entry),
+            Err(_) => storage_unavailable(),
         }
     }
 
@@ -930,12 +1068,17 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
         let mut entry = entry;
         if let SpokeResult::Reject(reject) = guard.before(&mut transaction, &mut entry).await {
+            let _ = transaction.rollback().await;
             return SpokeResult::Reject(reject);
         }
         let stored = match write_served_entry(
@@ -947,9 +1090,13 @@ impl RoutedKnowledgeStore {
         .await
         {
             SpokeResult::Ok(stored) => stored,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if let SpokeResult::Reject(reject) = guard.after(&mut transaction, &stored).await {
+            let _ = transaction.rollback().await;
             return SpokeResult::Reject(reject);
         }
         if transaction.commit().await.is_err() {
@@ -968,24 +1115,38 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
         let collection = match self.admit(&mut tx, scope).await {
             SpokeResult::Ok(collection) => collection,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         let entries = match entries(&mut tx, &collection, &SnapshotSeam::default()).await {
-            SpokeResult::Ok(entries) => match tx.commit().await {
-                Ok(()) => entries,
-                Err(_) => return storage_unavailable(),
-            },
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Ok(entries) => entries,
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
-        match filter_knowledge_entries_by_scope(&entries, scope) {
-            SpokeResult::Ok(visible) => SpokeResult::Ok(visible.into_iter().cloned().collect()),
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        let visible = match filter_knowledge_entries_by_scope(&entries, scope) {
+            SpokeResult::Ok(visible) => visible.into_iter().cloned().collect::<Vec<_>>(),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        match tx.commit().await {
+            Ok(()) => SpokeResult::Ok(visible),
+            Err(_) => storage_unavailable(),
         }
     }
 
@@ -997,13 +1158,20 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
         let collection = match self.admit(&mut transaction, scope).await {
             SpokeResult::Ok(collection) => collection,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         // The same concealment as `served_put`: a missing, retired or revoked id and an entry the
         // caller's admitted selection hides answer one `NOT_AUTHORIZED`, so a narrow scope can
@@ -1013,25 +1181,42 @@ impl RoutedKnowledgeStore {
             SpokeResult::Reject(reject)
                 if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
             {
-                return not_authorized()
+                let _ = transaction.rollback().await;
+                return not_authorized();
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if stored.superseded_by.is_some() || stored.revoked_at.is_some() {
+            let _ = transaction.rollback().await;
             return not_authorized();
         }
         let stored_entry = match decode(&stored.payload) {
             SpokeResult::Ok(stored_entry) => stored_entry,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         match visible(&stored_entry, scope) {
             SpokeResult::Ok(true) => {}
-            SpokeResult::Ok(false) => return not_authorized(),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Ok(false) => {
+                let _ = transaction.rollback().await;
+                return not_authorized();
+            }
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         }
         let next = match revoke_entry(&mut transaction, &collection, entry_id).await {
             SpokeResult::Ok(next) => next,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if transaction.commit().await.is_err() {
             return storage_unavailable();
@@ -1194,60 +1379,98 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
         let collection = match self.admit_history(&mut tx, scope, entity_kind).await {
             SpokeResult::Ok(collection) => collection,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         let stored = match read_stored_row(&mut tx, &collection, entity_id, false).await {
             SpokeResult::Ok(stored) => stored,
             SpokeResult::Reject(reject)
                 if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
             {
-                return history_not_found(entity_id)
+                let _ = tx.rollback().await;
+                return history_not_found(entity_id);
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if stored.superseded_by.is_some() || stored.revoked_at.is_some() {
+            let _ = tx.rollback().await;
             return history_not_found(entity_id);
         }
         let entry = match decode(&stored.payload) {
             SpokeResult::Ok(entry) => entry,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         match visible(&entry, scope) {
             SpokeResult::Ok(true) => {}
-            SpokeResult::Ok(false) => return history_not_found(entity_id),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Ok(false) => {
+                let _ = tx.rollback().await;
+                return history_not_found(entity_id);
+            }
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         }
         let entity = match read_entity_at_revision(&mut tx, &collection, entity_id, revision).await
         {
             SpokeResult::Ok(entity) => entity,
             SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::HistoryTruncated => {
-                return SpokeResult::Reject(reject)
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
             }
             SpokeResult::Reject(reject)
                 if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
             {
-                return history_not_found(entity_id)
+                let _ = tx.rollback().await;
+                return history_not_found(entity_id);
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         let entry = match decode_entity(&entity) {
             SpokeResult::Ok(entry) => entry,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         match visible(&entry, scope) {
             SpokeResult::Ok(true) => {}
-            SpokeResult::Ok(false) => return history_not_found(entity_id),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Ok(false) => {
+                let _ = tx.rollback().await;
+                return history_not_found(entity_id);
+            }
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         }
         let snapshot = match history_snapshot(entity, entity_id, revision) {
             SpokeResult::Ok(snapshot) => snapshot,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         match tx.commit().await {
             Ok(()) => SpokeResult::Ok(snapshot),
@@ -1270,7 +1493,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
@@ -1279,9 +1506,13 @@ impl RoutedKnowledgeStore {
             .await
         {
             SpokeResult::Ok(collection) => collection,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if keep == 0 {
+            let _ = transaction.rollback().await;
             return invalid_input("a history prune keeps at least one checkpoint");
         }
         let stored = match read_stored_row(&mut transaction, &collection, entity_id, false).await {
@@ -1289,21 +1520,35 @@ impl RoutedKnowledgeStore {
             SpokeResult::Reject(reject)
                 if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
             {
-                return history_not_found(entity_id)
+                let _ = transaction.rollback().await;
+                return history_not_found(entity_id);
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if stored.superseded_by.is_some() || stored.revoked_at.is_some() {
+            let _ = transaction.rollback().await;
             return history_not_found(entity_id);
         }
         let entry = match decode(&stored.payload) {
             SpokeResult::Ok(entry) => entry,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         match visible(&entry, scope) {
             SpokeResult::Ok(true) => {}
-            SpokeResult::Ok(false) => return history_not_found(entity_id),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Ok(false) => {
+                let _ = transaction.rollback().await;
+                return history_not_found(entity_id);
+            }
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         }
         let report = match prune_entry_history(&mut transaction, &collection, entity_id, keep).await
         {
@@ -1311,9 +1556,13 @@ impl RoutedKnowledgeStore {
             SpokeResult::Reject(reject)
                 if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
             {
-                return history_not_found(entity_id)
+                let _ = transaction.rollback().await;
+                return history_not_found(entity_id);
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if transaction.commit().await.is_err() {
             return storage_unavailable();
@@ -1345,7 +1594,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -1354,7 +1607,10 @@ impl RoutedKnowledgeStore {
             .await
         {
             SpokeResult::Ok(admitted) => admitted,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         let floor: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
             "SELECT history_floor_revision FROM knowledge_entries \
@@ -1362,18 +1618,23 @@ impl RoutedKnowledgeStore {
         )
         .bind(&collection)
         .bind(entity_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await;
         let floor = match floor {
             Ok(Some(floor)) => floor,
-            Ok(None) => return history_not_found(entity_id),
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return history_not_found(entity_id);
+            }
             Err(error) => {
+                let _ = tx.rollback().await;
                 return internal(format!(
                     "knowledge history floor could not be read: {error}"
-                ))
+                ));
             }
         };
         let (Ok(floor), Ok(live)) = (u64::try_from(floor), u64::try_from(stored.revision)) else {
+            let _ = tx.rollback().await;
             return internal("knowledge entry revision is not a positive integer");
         };
         let binding = HistoryCursorBinding {
@@ -1385,13 +1646,19 @@ impl RoutedKnowledgeStore {
         let start = match cursor {
             Some(cursor) => match decode_history_cursor(cursor, &binding) {
                 SpokeResult::Ok(after) => after.saturating_add(1).max(floor),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
             },
             None => floor,
         };
         let live_created_at = match payload_created_at(&stored.payload) {
             SpokeResult::Ok(stamp) => stamp,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         // The page steps one revision at a time and each step is covered by the first saved
         // checkpoint at or above it. A checkpoint the disclosure predicate hides conceals the
@@ -1420,14 +1687,15 @@ impl RoutedKnowledgeStore {
                 .bind(entity_id)
                 .bind(fetched_through)
                 .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await;
                 let batch = match batch {
                     Ok(batch) => batch,
                     Err(error) => {
+                        let _ = tx.rollback().await;
                         return internal(format!(
                             "knowledge history checkpoints could not be read: {error}"
-                        ))
+                        ));
                     }
                 };
                 exhausted = (batch.len() as u64) < limit;
@@ -1452,7 +1720,10 @@ impl RoutedKnowledgeStore {
             if metadata.is_none() {
                 let decoded = match checkpoint_metadata(payload, scope) {
                     SpokeResult::Ok(decoded) => decoded,
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    SpokeResult::Reject(reject) => {
+                        let _ = tx.rollback().await;
+                        return SpokeResult::Reject(reject);
+                    }
                 };
                 *metadata = Some(decoded);
             }
@@ -1471,7 +1742,10 @@ impl RoutedKnowledgeStore {
             Some(last) if (revisions.len() as u64) == limit && revision <= live => {
                 match encode_history_cursor(&binding, last.revision) {
                     SpokeResult::Ok(cursor) => Some(cursor),
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    SpokeResult::Reject(reject) => {
+                        let _ = tx.rollback().await;
+                        return SpokeResult::Reject(reject);
+                    }
                 }
             }
             _ => None,
@@ -1506,7 +1780,11 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -1515,9 +1793,13 @@ impl RoutedKnowledgeStore {
             .await
         {
             SpokeResult::Ok(admitted) => admitted,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if from_revision > to_revision {
+            let _ = tx.rollback().await;
             return invalid_input("a history diff names from_revision <= to_revision");
         }
         let mut endpoints = Vec::with_capacity(2);
@@ -1533,23 +1815,37 @@ impl RoutedKnowledgeStore {
             {
                 SpokeResult::Ok(entity) => entity,
                 SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::HistoryTruncated => {
-                    return SpokeResult::Reject(reject)
+                    let _ = tx.rollback().await;
+                    return SpokeResult::Reject(reject);
                 }
                 SpokeResult::Reject(reject)
                     if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
                 {
-                    return history_not_found(entity_id)
+                    let _ = tx.rollback().await;
+                    return history_not_found(entity_id);
                 }
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
             };
             let entry = match decode_entity(&entity) {
                 SpokeResult::Ok(entry) => entry,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
             };
             match visible(&entry, scope) {
                 SpokeResult::Ok(true) => {}
-                SpokeResult::Ok(false) => return history_not_found(entity_id),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                SpokeResult::Ok(false) => {
+                    let _ = tx.rollback().await;
+                    return history_not_found(entity_id);
+                }
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
             }
             endpoints.push(entity);
         }
@@ -3211,16 +3507,29 @@ pub async fn append_cognition(
 #[async_trait]
 impl KnowledgeEntryPort for ScopedKnowledgeStore {
     async fn get_knowledge_entry(&self, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
-        let mut tx = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(error) => return internal(format!("knowledge entry could not be read: {error}")),
         };
-        match read_entry_seeded(&mut tx, &self.scope.collection, entry_id, &self.seam).await {
-            SpokeResult::Ok(entry) => match tx.commit().await {
-                Ok(()) => SpokeResult::Ok(entry),
-                Err(error) => internal(format!("knowledge entry could not be read: {error}")),
-            },
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        let entry =
+            match read_entry_seeded(&mut tx, &self.scope.collection, entry_id, &self.seam).await {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
+        match tx.commit().await {
+            Ok(()) => SpokeResult::Ok(entry),
+            Err(error) => internal(format!("knowledge entry could not be read: {error}")),
         }
     }
 
@@ -3229,7 +3538,15 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!(
+                    "the store connection could not be acquired: {error}"
+                ))
+            }
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("knowledge write could not begin: {error}")),
         };
@@ -3243,11 +3560,15 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
         {
             SpokeResult::Ok(row) => {
                 if row.superseded_by.is_some() || row.revoked_at.is_some() {
+                    let _ = transaction.rollback().await;
                     return not_authorized();
                 }
                 match decode(&row.payload) {
                     SpokeResult::Ok(stored) => Some(stored),
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    SpokeResult::Reject(reject) => {
+                        let _ = transaction.rollback().await;
+                        return SpokeResult::Reject(reject);
+                    }
                 }
             }
             SpokeResult::Reject(reject)
@@ -3255,12 +3576,17 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
             {
                 None
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if adoption_anchor_introduced(&entry, stored.as_ref()) {
+            let _ = transaction.rollback().await;
             return adoption_anchor_reserved(&entry.entry_id);
         }
         if fact_put_needs_anchor(&entry, stored.as_ref()) {
+            let _ = transaction.rollback().await;
             return source_anchor_required(&entry.entry_id);
         }
         let written = write_entry(
@@ -3272,7 +3598,10 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
         .await;
         let entry = match written {
             SpokeResult::Ok(entry) => entry,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         };
         if let Err(error) = transaction.commit().await {
             return internal(format!("knowledge write could not commit: {error}"));
@@ -3658,9 +3987,22 @@ async fn disclosed_head_on(
 
 #[cfg(test)]
 mod tests {
+    /// Holds the store's one connection for the fixture statements that run on it.
+    async fn hold(store: &MindStore) -> crate::ConnectionLease {
+        store
+            .connection()
+            .acquire()
+            .await
+            .expect("the store's connection")
+    }
+
     /// The admitted read set as a test reads it: one transaction, discarded after the read.
-    async fn admitted_read_set(pool: &SqlitePool, mind: &str) -> SpokeResult<Vec<String>> {
-        let mut tx = pool.begin().await.expect("a transaction");
+    async fn admitted_read_set(
+        connection: &ConnectionHandle,
+        mind: &str,
+    ) -> SpokeResult<Vec<String>> {
+        let mut lease = connection.acquire().await.expect("the store's connection");
+        let mut tx = lease.begin().await.expect("a transaction");
         let result = admitted_collections_in(&mut tx, mind).await;
         let _ = tx.rollback().await;
         result
@@ -3668,11 +4010,12 @@ mod tests {
 
     /// The candidate set as a test reads it: one transaction, discarded after the read.
     async fn candidate_read_set(
-        pool: &SqlitePool,
+        connection: &ConnectionHandle,
         collections: &[String],
         principal: &str,
     ) -> SpokeResult<Vec<mindcore_spi::knowledge::DocumentVersion>> {
-        let mut tx = pool.begin().await.expect("a transaction");
+        let mut lease = connection.acquire().await.expect("the store's connection");
+        let mut tx = lease.begin().await.expect("a transaction");
         let result = candidate_versions_in(&mut tx, collections, principal).await;
         let _ = tx.rollback().await;
         result
@@ -3690,7 +4033,9 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::ConnectOptions as _;
+    use sqlx::Connection as _;
 
     fn scope_of(scope_id: &str) -> Scope {
         serde_json::from_value(json!({ "scope_id": scope_id })).expect("scope JSON matches schema")
@@ -3994,7 +4339,7 @@ mod tests {
                 SpokeResult::Reject(reject) => panic!("{tenant}: {reject:?}"),
             };
             let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries")
-                .fetch_one(&db.pool)
+                .fetch_one(&mut *db.connection.acquire().await.expect("a lease"))
                 .await
                 .expect("count the tenant's rows");
             assert_eq!(rows, 0, "tenant {tenant} holds no row the forgery wrote");
@@ -4154,14 +4499,12 @@ mod tests {
         }
     }
 
-    async fn second_pool(path: &std::path::Path) -> SqlitePool {
-        SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(path)
-                    .foreign_keys(true),
-            )
+    /// A second, test-owned connection on the same file: the test commits while the store reads.
+    async fn second_connection(path: &std::path::Path) -> SqliteConnection {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .foreign_keys(true)
+            .connect()
             .await
             .expect("open second connection")
     }
@@ -4188,7 +4531,7 @@ mod tests {
         let path = temp.path().join("mindcore.db");
         let store = MindStore::open(&path).await.expect("open store");
         let port = store.knowledge(KnowledgeScope::new("wren"));
-        let second = second_pool(&path).await;
+        let mut second = second_connection(&path).await;
 
         expect_ok(
             port.write_carrier_entry(cognition_carrier("ke_wren"), None)
@@ -4288,7 +4631,7 @@ mod tests {
         assert_eq!(fresh.revision, Some(3));
         assert_eq!(record_ids(&fresh), vec!["cog_hearsay", "cog_newer"]);
 
-        second.close().await;
+        second.close().await.expect("close the second connection");
         store.close().await;
     }
 
@@ -4356,9 +4699,10 @@ mod tests {
         let store = MindStore::open(&temp.path().join("mindcore.db"))
             .await
             .expect("a migrated store");
-        let pool = store.pool();
+        let connection = store.connection();
         {
-            let mut tx = pool.begin().await.expect("begin");
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
             match crate::minds::create(
                 &mut tx,
                 &crate::minds::CreateMind {
@@ -4375,12 +4719,12 @@ mod tests {
             tx.commit().await.expect("commit mind");
         }
         sqlx::query("INSERT INTO shared_collection_access (collection, space_id) VALUES ('shared:design', 'spc_wren')")
-            .execute(&pool)
+            .execute(&mut *hold(&store).await)
             .await
             .expect("seed shared row");
 
         let admitted = expect_ok(
-            admitted_read_set(&pool, "spc_wren").await,
+            admitted_read_set(&connection, "spc_wren").await,
             "the registered Mind's read set",
         );
         assert_eq!(
@@ -4393,14 +4737,14 @@ mod tests {
         );
         assert!(
             expect_ok(
-                admitted_read_set(&pool, "spc_other").await,
+                admitted_read_set(&connection, "spc_other").await,
                 "another Mind's read set"
             )
             .is_empty(),
             "a Mind with no registry row and no shared row admits nothing"
         );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shared_collection_access")
-            .fetch_one(&pool)
+            .fetch_one(&mut *hold(&store).await)
             .await
             .expect("count rows");
         assert_eq!(rows, 1, "a Mind with no shared row grants no container");
@@ -4411,12 +4755,12 @@ mod tests {
             "INSERT INTO shared_collection_access (collection, space_id) \
              VALUES ('shared:stale', 'spc_ghost')",
         )
-        .execute(&pool)
+        .execute(&mut *hold(&store).await)
         .await
         .expect("seed a stale shared row");
         assert!(
             expect_ok(
-                admitted_read_set(&pool, "spc_ghost").await,
+                admitted_read_set(&connection, "spc_ghost").await,
                 "the unregistered Mind's read set"
             )
             .is_empty(),
@@ -4439,7 +4783,7 @@ mod tests {
         let store = MindStore::open(&temp.path().join("mindcore.db"))
             .await
             .expect("a migrated store");
-        let pool = store.pool();
+        let connection = store.connection();
         for (collection, entry_id) in [
             ("mind:spc_wren", "spec.rules"),
             ("mind:spc_wren", "spec.policy"),
@@ -4451,7 +4795,7 @@ mod tests {
                 .bind(entry_id)
                 .bind("a".repeat(40))
                 .bind("b".repeat(32))
-                .execute(&pool)
+                .execute(&mut *hold(&store).await)
                 .await
                 .expect("seed document row");
         }
@@ -4496,7 +4840,7 @@ mod tests {
             .bind(serde_json::to_string(&entry).expect("the entry payload"))
             .bind("2026-12-03T00:00:00.000Z")
             .bind("2026-12-03T00:00:00.000Z")
-            .execute(&pool)
+            .execute(&mut *hold(&store).await)
             .await
             .expect("seed the entry row");
         };
@@ -4507,7 +4851,7 @@ mod tests {
         // neither its head nor its hydration can be reached.
         assert_eq!(
             named(expect_ok(
-                candidate_read_set(&pool, &collections, "p_reader").await,
+                candidate_read_set(&connection, &collections, "p_reader").await,
                 "the candidate set"
             )),
             vec![
@@ -4516,16 +4860,19 @@ mod tests {
             ],
             "a document with no entry row is absent-like, not admitted by its collection"
         );
-        let mut tx = pool.begin().await.expect("begin");
-        assert_eq!(
-            expect_ok(
-                disclosed_head_in(&mut tx, "shared:design", "spec.brief", "p_reader").await,
-                "a rowless document's head"
-            ),
-            None,
-            "a missing disclosure record discloses nothing"
-        );
-        tx.rollback().await.expect("rollback");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            assert_eq!(
+                expect_ok(
+                    disclosed_head_in(&mut tx, "shared:design", "spec.brief", "p_reader").await,
+                    "a rowless document's head"
+                ),
+                None,
+                "a missing disclosure record discloses nothing"
+            );
+            tx.rollback().await.expect("rollback");
+        }
 
         // The same container, one child owner-private to another principal.
         let mut private = plain("spec.brief");
@@ -4535,7 +4882,7 @@ mod tests {
 
         assert_eq!(
             named(expect_ok(
-                candidate_read_set(&pool, &collections, "p_reader").await,
+                candidate_read_set(&connection, &collections, "p_reader").await,
                 "another principal's candidate set"
             )),
             vec![
@@ -4546,7 +4893,7 @@ mod tests {
         );
         assert_eq!(
             named(expect_ok(
-                candidate_read_set(&pool, &collections, "p_wren").await,
+                candidate_read_set(&connection, &collections, "p_wren").await,
                 "the owner's candidate set"
             ))
             .len(),
@@ -4554,7 +4901,8 @@ mod tests {
             "the owner still ranks the private child"
         );
         for (principal, expected) in [("p_wren", Some(3u64)), ("p_reader", None)] {
-            let mut tx = pool.begin().await.expect("begin");
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
             let head = expect_ok(
                 disclosed_head_in(&mut tx, "shared:design", "spec.brief", principal).await,
                 "the disclosed head",
@@ -4566,28 +4914,31 @@ mod tests {
         // A retired row hides the document from its owner too.
         sqlx::query("UPDATE knowledge_entries SET revoked_at = ? WHERE entry_id = 'spec.brief'")
             .bind("2026-12-03T12:00:00.000Z")
-            .execute(&pool)
+            .execute(&mut *hold(&store).await)
             .await
             .expect("revoke the row");
         assert_eq!(
             named(expect_ok(
-                candidate_read_set(&pool, &collections, "p_wren").await,
+                candidate_read_set(&connection, &collections, "p_wren").await,
                 "the owner's set after revocation"
             ))
             .len(),
             2,
             "a revoked entry row removes the document from its owner's set"
         );
-        let mut tx = pool.begin().await.expect("begin");
-        assert_eq!(
-            expect_ok(
-                disclosed_head_in(&mut tx, "shared:design", "spec.brief", "p_wren").await,
-                "a revoked row's head"
-            ),
-            None,
-            "a revoked row discloses nothing"
-        );
-        tx.rollback().await.expect("rollback");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            assert_eq!(
+                expect_ok(
+                    disclosed_head_in(&mut tx, "shared:design", "spec.brief", "p_wren").await,
+                    "a revoked row's head"
+                ),
+                None,
+                "a revoked row discloses nothing"
+            );
+            tx.rollback().await.expect("rollback");
+        }
 
         store.close().await;
     }
@@ -4600,7 +4951,8 @@ mod tests {
         let store = MindStore::open(&temp.path().join("page.db"))
             .await
             .expect("open store");
-        let mut tx = store.pool().begin().await.expect("begin");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
         for index in 0..rows {
             let mut entry = plain_carrier(&format!("ke_{index:04}"));
             entry.entry_type = entry_type.to_string();
@@ -4622,7 +4974,8 @@ mod tests {
         limit: usize,
         after: Option<&str>,
     ) -> SpokeResult<KnowledgeEntryPage> {
-        let mut tx = store.pool().begin().await.expect("begin");
+        let mut lease = hold(store).await;
+        let mut tx = lease.begin().await.expect("begin");
         let page = knowledge_entry_page(
             &mut tx,
             &KnowledgePageQuery {
@@ -4730,7 +5083,8 @@ mod tests {
         let store = MindStore::open(&temp.path().join("page.db"))
             .await
             .expect("open store");
-        let mut tx = store.pool().begin().await.expect("begin");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
         for (entry_id, disclosure) in [
             ("ke_0000", None),
             ("ke_0001", Some(("owner-private", "p_wren"))),
@@ -4753,6 +5107,7 @@ mod tests {
             );
         }
         tx.commit().await.expect("commit");
+        drop(lease);
 
         // The caller's viewpoint: its own `owner-private` rows are disclosed, another caller's and
         // a non-`owner-private` disclosure are not.
@@ -4798,7 +5153,8 @@ mod tests {
         // The other collection carries the same ids and revisions as `wren`, so the cursor's row
         // still exists there and only the bound collection changes between the two reads.
         {
-            let mut tx = store.pool().begin().await.expect("begin");
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
             for index in 0..5u32 {
                 expect_ok(
                     write_entry(
@@ -4817,7 +5173,7 @@ mod tests {
             "SELECT entry_id FROM knowledge_entries WHERE collection = 'other' \
              ORDER BY entry_id",
         )
-        .fetch_all(&store.pool())
+        .fetch_all(&mut *hold(&store).await)
         .await
         .expect("list the other collection");
         assert_eq!(
@@ -4912,7 +5268,8 @@ mod tests {
 
         // One insert past the page.
         {
-            let mut tx = store.pool().begin().await.expect("begin");
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
             expect_ok(
                 write_entry(&mut tx, "wren", plain_carrier("ke_9999"), None).await,
                 "a row arrives",
@@ -4943,7 +5300,8 @@ mod tests {
         );
         let cursor = first.next_cursor.clone().expect("the read continues");
         {
-            let mut tx = store.pool().begin().await.expect("begin");
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
             let mut bumped = plain_carrier("ke_0000");
             bumped.revision = Some(2);
             expect_ok(

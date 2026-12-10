@@ -7,13 +7,15 @@
 //! across a boundary write.
 //!
 //! The tables carry no tenant column — the database file is the tenant — so every function takes
-//! the tenant's pool and nothing else selects rows.
+//! the tenant's one connection and nothing else selects rows.
 
 use chrono::Utc;
 use serde_json::{Map, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
+use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
+
+use crate::connection::{ConnectionHandle, ConnectionLease};
 
 macro_rules! ok {
     ($result:expr) => {
@@ -202,14 +204,19 @@ const SELECT_ONE: &str =
 /// its first row, so the caller compares `list_digest`: equal is a resume, different is an
 /// identity conflict. J1 is all-or-nothing, so an existing row means every row of that batch
 /// exists.
-pub async fn admit_batch(pool: &SqlitePool, rows: &[NewItem<'_>]) -> SpokeResult<Admit> {
+pub async fn admit_batch(
+    connection: &ConnectionHandle,
+    rows: &[NewItem<'_>],
+) -> SpokeResult<Admit> {
+    // An empty declaration is the caller's own refusal: it resolves before the connection is
+    // asked for, so a contended store cannot turn it into a storage failure.
     let Some(first) = rows.first() else {
         return invalid("the batch declares no item");
     };
-    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(transaction) => transaction,
-        Err(_) => return storage(),
-    };
+    let mut lease = ok!(acquire(connection).await);
+    if lease.begin_transaction("BEGIN IMMEDIATE").await.is_err() {
+        return storage();
+    }
     let existing: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "SELECT position FROM batch_items \
          WHERE principal_id = ? AND scope_id = ? AND family = ? AND batch_id = ? \
@@ -220,12 +227,12 @@ pub async fn admit_batch(pool: &SqlitePool, rows: &[NewItem<'_>]) -> SpokeResult
     .bind(first.family.name())
     .bind(first.batch_id)
     .bind(first.correction_round)
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut *lease)
     .await;
     match existing {
         Ok(Some(_)) => {
             let row = fetch_one(
-                &mut transaction,
+                &mut lease,
                 first.principal_id,
                 first.scope_id,
                 first.family,
@@ -234,7 +241,7 @@ pub async fn admit_batch(pool: &SqlitePool, rows: &[NewItem<'_>]) -> SpokeResult
             )
             .await;
             let row = ok!(row);
-            if let Err(error) = transaction.commit().await {
+            if let Err(error) = lease.commit_transaction().await {
                 return internal(format!("the journal read could not commit: {error}"));
             }
             return SpokeResult::Ok(Admit::Existing(Box::new(row)));
@@ -266,13 +273,13 @@ pub async fn admit_batch(pool: &SqlitePool, rows: &[NewItem<'_>]) -> SpokeResult
         .bind(evidence)
         .bind(&now)
         .bind(&now)
-        .execute(&mut *transaction)
+        .execute(&mut *lease)
         .await;
         if let Err(error) = inserted {
             return internal(format!("the journal row could not be written: {error}"));
         }
     }
-    if let Err(error) = transaction.commit().await {
+    if let Err(error) = lease.commit_transaction().await {
         return internal(format!("the journal could not commit: {error}"));
     }
     SpokeResult::Ok(Admit::Fresh)
@@ -302,9 +309,10 @@ pub struct Declaration<'a> {
 /// the gate's own write intent an upgraded store carries from before that table existed. `None`
 /// means the identity is unbound, so a fresh declaration may bind it.
 pub async fn recorded_request_digest(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     declaration: &Declaration<'_>,
 ) -> SpokeResult<Option<String>> {
+    let mut lease = ok!(acquire(connection).await);
     let collection = crate::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(
         declaration.scope_id,
     ));
@@ -316,7 +324,7 @@ pub async fn recorded_request_digest(
     .bind(declaration.scope_id)
     .bind(declaration.batch_id)
     .bind(declaration.correction_round)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     match recorded {
         Ok(Some((digest,))) => return SpokeResult::Ok(Some(digest)),
@@ -330,7 +338,7 @@ pub async fn recorded_request_digest(
     .bind(&collection)
     .bind(declaration.principal_id)
     .bind(declaration.gate_request_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     match gate {
         Ok(gate) => SpokeResult::Ok(gate.map(|(digest,)| digest)),
@@ -376,19 +384,19 @@ pub enum Declared {
 ///   declaration and not admitted yet — so an identity recorded without an intent stays the
 ///   gate's until its own record says released.
 pub async fn declare_batch(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     declaration: &Declaration<'_>,
 ) -> SpokeResult<Declared> {
+    let mut lease = ok!(acquire(connection).await);
     if declaration.mechanism != GATE_MECHANISM && declaration.mechanism != SEQUENCE_MECHANISM {
         return invalid("unknown declaration mechanism");
     }
     let collection = crate::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(
         declaration.scope_id,
     ));
-    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(transaction) => transaction,
-        Err(_) => return storage(),
-    };
+    if lease.begin_transaction("BEGIN IMMEDIATE").await.is_err() {
+        return storage();
+    }
     let recorded: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
         "SELECT request_digest, mechanism FROM batch_declarations \
          WHERE principal_id = ? AND scope_id = ? AND batch_id = ? AND correction_round = ?",
@@ -397,7 +405,7 @@ pub async fn declare_batch(
     .bind(declaration.scope_id)
     .bind(declaration.batch_id)
     .bind(declaration.correction_round)
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut *lease)
     .await;
     let recorded = match recorded {
         Ok(recorded) => recorded,
@@ -412,7 +420,7 @@ pub async fn declare_batch(
     .bind(&collection)
     .bind(declaration.principal_id)
     .bind(declaration.gate_request_id)
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut *lease)
     .await;
     let gate = match gate {
         Ok(gate) => gate,
@@ -459,7 +467,7 @@ pub async fn declare_batch(
             .bind(&collection)
             .bind(declaration.principal_id)
             .bind(declaration.gate_request_id)
-            .execute(&mut *transaction)
+            .execute(&mut *lease)
             .await;
             if let Err(error) = reclaimed {
                 return internal(format!("the gate intent could not be reclaimed: {error}"));
@@ -473,12 +481,12 @@ pub async fn declare_batch(
             .bind(declaration.scope_id)
             .bind(declaration.batch_id)
             .bind(declaration.correction_round)
-            .execute(&mut *transaction)
+            .execute(&mut *lease)
             .await;
             if let Err(error) = transferred {
                 return internal(format!("the declaration could not transfer: {error}"));
             }
-            if let Err(error) = transaction.commit().await {
+            if let Err(error) = lease.commit_transaction().await {
                 return internal(format!("the declaration could not commit: {error}"));
             }
             return SpokeResult::Ok(Declared::Fresh);
@@ -516,7 +524,7 @@ pub async fn declare_batch(
         .bind(&collection)
         .bind(declaration.principal_id)
         .bind(declaration.gate_request_id)
-        .execute(&mut *transaction)
+        .execute(&mut *lease)
         .await;
         if let Err(error) = reclaimed {
             return internal(format!(
@@ -537,12 +545,12 @@ pub async fn declare_batch(
     .bind(declaration.gate_request_id)
     .bind(declaration.mechanism)
     .bind(timestamp())
-    .execute(&mut *transaction)
+    .execute(&mut *lease)
     .await;
     if let Err(error) = inserted {
         return internal(format!("the declaration could not be written: {error}"));
     }
-    if let Err(error) = transaction.commit().await {
+    if let Err(error) = lease.commit_transaction().await {
         return internal(format!("the declaration could not commit: {error}"));
     }
     SpokeResult::Ok(answer)
@@ -553,20 +561,20 @@ pub async fn declare_batch(
 /// `false` when the row was neither `prepared` nor `refused` — a caller that moved it owns it, and
 /// the caller answers from a re-read.
 pub async fn settle_item(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     key: &ItemKey<'_>,
     state: ItemState,
     evidence: &Map<String, Value>,
 ) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
     let encoded = match serde_json::to_string(evidence) {
         Ok(encoded) => encoded,
         Err(error) => return internal(format!("the evidence could not be encoded: {error}")),
     };
     let now = timestamp();
-    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(transaction) => transaction,
-        Err(_) => return storage(),
-    };
+    if lease.begin_transaction("BEGIN IMMEDIATE").await.is_err() {
+        return storage();
+    }
     let updated = sqlx::query(
         "UPDATE batch_items SET state = ?, evidence = ?, updated_at = ? \
          WHERE principal_id = ? AND scope_id = ? AND family = ? AND batch_id = ? \
@@ -581,13 +589,13 @@ pub async fn settle_item(
     .bind(key.batch_id)
     .bind(key.correction_round)
     .bind(key.position)
-    .execute(&mut *transaction)
+    .execute(&mut *lease)
     .await;
     let moved = match updated {
         Ok(result) => result.rows_affected() == 1,
         Err(error) => return internal(format!("the journal row could not be updated: {error}")),
     };
-    if let Err(error) = transaction.commit().await {
+    if let Err(error) = lease.commit_transaction().await {
         return internal(format!("the journal could not commit: {error}"));
     }
     SpokeResult::Ok(moved)
@@ -595,20 +603,21 @@ pub async fn settle_item(
 
 /// Every row of one batch in declared order.
 pub async fn read_batch(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     principal_id: &str,
     scope_id: &str,
     family: JournalFamily,
     batch_id: &str,
     correction_round: i64,
 ) -> SpokeResult<Vec<ItemRow>> {
+    let mut lease = ok!(acquire(connection).await);
     let rows: Result<Vec<SqliteRow>, sqlx::Error> = sqlx::query(SELECT_BATCH)
         .bind(principal_id)
         .bind(scope_id)
         .bind(family.name())
         .bind(batch_id)
         .bind(correction_round)
-        .fetch_all(pool)
+        .fetch_all(&mut *lease)
         .await;
     match rows {
         Ok(rows) => {
@@ -672,7 +681,7 @@ pub async fn read_fact_ancestor(
 }
 
 async fn fetch_one(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     principal_id: &str,
     scope_id: &str,
     family: JournalFamily,
@@ -685,7 +694,7 @@ async fn fetch_one(
         .bind(family.name())
         .bind(batch_id)
         .bind(correction_round)
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await;
     match row {
         Ok(Some(row)) => item_row(&row),
@@ -738,9 +747,32 @@ fn storage<T>() -> SpokeResult<T> {
     internal("mind storage is unavailable")
 }
 
+/// Takes the store's one connection, or answers the shared refusal for a contended store.
+async fn acquire(connection: &ConnectionHandle) -> SpokeResult<ConnectionLease> {
+    match connection.acquire().await {
+        Ok(lease) => SpokeResult::Ok(lease),
+        Err(error) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the store connection could not be acquired: {error}"),
+            None,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use sqlx::Connection as _;
+
+    /// Holds the store's one connection for the fixture statements that run on it.
+    async fn hold(store: &crate::MindStore) -> crate::ConnectionLease {
+        store
+            .connection()
+            .acquire()
+            .await
+            .expect("the store's connection")
+    }
 
     fn evidence(marker: &str) -> Map<String, Value> {
         Map::from_iter([("marker".to_owned(), Value::String(marker.to_owned()))])
@@ -759,7 +791,7 @@ mod tests {
         let store = crate::MindStore::open(&dir.path().join("journal.db"))
             .await
             .expect("store");
-        let pool = store.pool();
+        let connection = store.connection();
         let digest = "a".repeat(64);
         let item = |position: i64, item_id: &'static str| NewItem {
             principal_id: "p",
@@ -776,17 +808,25 @@ mod tests {
         };
         let declared = vec![item(0, "a"), item(1, "b")];
         assert!(matches!(
-            admit_batch(&pool, &declared).await,
+            admit_batch(&connection, &declared).await,
             SpokeResult::Ok(Admit::Fresh)
         ));
-        let existing = match admit_batch(&pool, &declared).await {
+        let existing = match admit_batch(&connection, &declared).await {
             SpokeResult::Ok(Admit::Existing(row)) => row,
             SpokeResult::Ok(Admit::Fresh) => panic!("the admitted batch was admitted again"),
             SpokeResult::Reject(reject) => panic!("{reject:?}"),
         };
         assert_eq!(existing.list_digest, digest);
 
-        let batch = ok(read_batch(&pool, "p", "mind_one", JournalFamily::Facts, "batch", 0).await);
+        let batch = ok(read_batch(
+            &connection,
+            "p",
+            "mind_one",
+            JournalFamily::Facts,
+            "batch",
+            0,
+        )
+        .await);
         let order: Vec<&str> = batch.iter().map(|row| row.item_id.as_str()).collect();
         assert_eq!(order, ["a", "b"]);
 
@@ -801,17 +841,25 @@ mod tests {
         let mut settled = evidence("a");
         settled.insert("revision".to_owned(), serde_json::json!(1));
         assert!(matches!(
-            settle_item(&pool, &key, ItemState::Settled, &settled).await,
+            settle_item(&connection, &key, ItemState::Settled, &settled).await,
             SpokeResult::Ok(true)
         ));
         assert!(
             matches!(
-                settle_item(&pool, &key, ItemState::Settled, &settled).await,
+                settle_item(&connection, &key, ItemState::Settled, &settled).await,
                 SpokeResult::Ok(false)
             ),
             "a terminal row never leaves its state"
         );
-        let batch = ok(read_batch(&pool, "p", "mind_one", JournalFamily::Facts, "batch", 0).await);
+        let batch = ok(read_batch(
+            &connection,
+            "p",
+            "mind_one",
+            JournalFamily::Facts,
+            "batch",
+            0,
+        )
+        .await);
         assert_eq!(batch[0].state, ItemState::Settled);
         assert_eq!(batch[1].state, ItemState::Prepared);
     }
@@ -843,7 +891,7 @@ mod tests {
         let store = crate::MindStore::open(&dir.path().join("foreign-intent.db"))
             .await
             .expect("store");
-        let pool = store.pool();
+        let connection = store.connection();
         let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
         let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
         let targets = [AdmittedTarget {
@@ -852,7 +900,7 @@ mod tests {
             operation: TargetOperation::Create,
         }];
         ok(insert_intent(
-            &pool,
+            &connection,
             &NewIntent {
                 collection: "mind:m",
                 principal_id: "p",
@@ -879,8 +927,11 @@ mod tests {
             mechanism: SEQUENCE_MECHANISM,
             gate_request_id: "b.req",
         };
-        assert_eq!(ok(declare_batch(&pool, &foreign).await), Declared::Fresh);
-        let mut conn = pool.acquire().await.expect("conn");
+        assert_eq!(
+            ok(declare_batch(&connection, &foreign).await),
+            Declared::Fresh
+        );
+        let mut conn = connection.acquire().await.expect("conn");
         let other = ok(declaration_binding(&mut conn, "n", "p", "b.req").await);
         assert_eq!(
             other.as_ref().map(|(_, digest)| digest.as_str()),
@@ -891,7 +942,7 @@ mod tests {
         drop(conn);
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM write_intents WHERE collection = 'mind:m'")
-                .fetch_one(&pool)
+                .fetch_one(&mut *hold(&store).await)
                 .await
                 .expect("rows");
         assert_eq!(rows, 1, "the foreign declaration reclaimed nothing");
@@ -905,7 +956,7 @@ mod tests {
         let store = crate::MindStore::open(&dir.path().join("foreign-reclaim.db"))
             .await
             .expect("store");
-        let pool = store.pool();
+        let connection = store.connection();
         let digest: &'static str = Box::leak("c".repeat(64).into_boxed_str());
         sqlx::query(
             "INSERT INTO write_intents \
@@ -918,7 +969,7 @@ mod tests {
                      '2026-12-03T00:00:00.000Z', '2026-12-03T00:00:00.000Z')",
         )
         .bind(digest)
-        .execute(&pool)
+        .execute(&mut *hold(&store).await)
         .await
         .expect("the foreign released intent");
         let foreign = Declaration {
@@ -930,10 +981,13 @@ mod tests {
             mechanism: SEQUENCE_MECHANISM,
             gate_request_id: "b.req",
         };
-        assert_eq!(ok(declare_batch(&pool, &foreign).await), Declared::Fresh);
+        assert_eq!(
+            ok(declare_batch(&connection, &foreign).await),
+            Declared::Fresh
+        );
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM write_intents WHERE collection = 'mind:m'")
-                .fetch_one(&pool)
+                .fetch_one(&mut *hold(&store).await)
                 .await
                 .expect("rows");
         assert_eq!(
@@ -943,7 +997,7 @@ mod tests {
         // The owning Mind still reclaims its own released intent under the same id.
         assert_eq!(
             ok(declare_batch(
-                &pool,
+                &connection,
                 &Declaration {
                     principal_id: "p",
                     scope_id: "m",
@@ -959,7 +1013,7 @@ mod tests {
         );
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM write_intents WHERE collection = 'mind:m'")
-                .fetch_one(&pool)
+                .fetch_one(&mut *hold(&store).await)
                 .await
                 .expect("rows");
         assert_eq!(rows, 0, "the owning Mind retires its own released intent");
@@ -971,41 +1025,49 @@ mod tests {
         let store = crate::MindStore::open(&dir.path().join("declarations.db"))
             .await
             .expect("store");
-        let pool = store.pool();
+        let connection = store.connection();
         let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
         let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            ok(declare_batch(&connection, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Fresh
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            ok(declare_batch(&connection, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Replayed
         );
         // The same identity under another declaration is refused, and the conflict wrote nothing:
         // the first declaration still answers a replay.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(second, 0, GATE_MECHANISM, "b.0")).await),
+            ok(declare_batch(&connection, &declaration(second, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Conflict
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            ok(declare_batch(&connection, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Replayed
         );
         // A correction round is its own declaration, with its own gate request id.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(second, 1, GATE_MECHANISM, "b.gate-1")).await),
+            ok(declare_batch(
+                &connection,
+                &declaration(second, 1, GATE_MECHANISM, "b.gate-1")
+            )
+            .await),
             Declared::Fresh
         );
         // A gate-bound identity with no gate intent anywhere proves nothing: a gate invocation may
         // still be between its declaration and its admission. The identity stays the gate's, and
         // the gate replays it.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            ok(declare_batch(
+                &connection,
+                &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")
+            )
+            .await),
             Declared::MechanismMismatch
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            ok(declare_batch(&connection, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Replayed
         );
     }
@@ -1019,7 +1081,7 @@ mod tests {
         let store = crate::MindStore::open(&dir.path().join("two-principals.db"))
             .await
             .expect("store");
-        let pool = store.pool();
+        let connection = store.connection();
         let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
         let shared_gate_id: &'static str =
             Box::leak(format!("b.{}", "a".repeat(64)).into_boxed_str());
@@ -1033,23 +1095,23 @@ mod tests {
             gate_request_id: shared_gate_id,
         };
         assert_eq!(
-            ok(declare_batch(&pool, &declaration("p1", GATE_MECHANISM)).await),
+            ok(declare_batch(&connection, &declaration("p1", GATE_MECHANISM)).await),
             Declared::Fresh
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration("p2", SEQUENCE_MECHANISM)).await),
+            ok(declare_batch(&connection, &declaration("p2", SEQUENCE_MECHANISM)).await),
             Declared::Fresh
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration("p1", GATE_MECHANISM)).await),
+            ok(declare_batch(&connection, &declaration("p1", GATE_MECHANISM)).await),
             Declared::Replayed
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration("p2", SEQUENCE_MECHANISM)).await),
+            ok(declare_batch(&connection, &declaration("p2", SEQUENCE_MECHANISM)).await),
             Declared::Replayed
         );
         let consulted = ok(declaration_mechanism(
-            &mut store.pool().acquire().await.expect("conn"),
+            &mut store.connection().acquire().await.expect("conn"),
             "m",
             "p2",
             shared_gate_id,
@@ -1057,7 +1119,7 @@ mod tests {
         .await);
         assert_eq!(consulted.as_deref(), Some(SEQUENCE_MECHANISM));
         let consulted = ok(declaration_mechanism(
-            &mut store.pool().acquire().await.expect("conn"),
+            &mut store.connection().acquire().await.expect("conn"),
             "m",
             "p1",
             shared_gate_id,
@@ -1074,7 +1136,7 @@ mod tests {
         let store = crate::MindStore::open(&dir.path().join("upgraded.db"))
             .await
             .expect("store");
-        let pool = store.pool();
+        let connection = store.connection();
         let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
         let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
         let targets = [AdmittedTarget {
@@ -1085,7 +1147,7 @@ mod tests {
         // An upgraded store: the gate ran before the declaration table existed, so only its write
         // intent carries the batch's declaration.
         ok(insert_intent(
-            &pool,
+            &connection,
             &NewIntent {
                 collection: "mind:m",
                 principal_id: "p",
@@ -1103,35 +1165,47 @@ mod tests {
         // Other bytes refuse against the gate's own record, whichever mechanism submits them, and
         // nothing is written: the refused declaration is never pinned over the recorded one.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(second, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            ok(declare_batch(
+                &connection,
+                &declaration(second, 0, SEQUENCE_MECHANISM, "b.0")
+            )
+            .await),
             Declared::Conflict
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(second, 0, GATE_MECHANISM, "b.0")).await),
+            ok(declare_batch(&connection, &declaration(second, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Conflict
         );
         // The original declaration is adopted: the gate keeps its own replay.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            ok(declare_batch(&connection, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Replayed
         );
         // A gate-submitted identity is not re-run by the sequence while the gate holds it.
         sqlx::query("DELETE FROM batch_declarations")
-            .execute(&pool)
+            .execute(&mut *hold(&store).await)
             .await
             .expect("forget the adopted declaration");
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            ok(declare_batch(
+                &connection,
+                &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")
+            )
+            .await),
             Declared::MechanismMismatch
         );
         // A released intent is a refused gate run: nothing published, so the sequence may take the
         // identity over.
         sqlx::query("UPDATE write_intents SET state = 'released'")
-            .execute(&pool)
+            .execute(&mut *hold(&store).await)
             .await
             .expect("release the gate intent");
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            ok(declare_batch(
+                &connection,
+                &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")
+            )
+            .await),
             Declared::Fresh
         );
     }
@@ -1146,7 +1220,7 @@ mod tests {
         let store = crate::MindStore::open(&dir.path().join("transfer.db"))
             .await
             .expect("store");
-        let pool = store.pool();
+        let connection = store.connection();
         let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
         let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
         let targets = [AdmittedTarget {
@@ -1157,7 +1231,7 @@ mod tests {
         // The real shape: the gate binds its declaration, then refuses before its decision point
         // and releases its intent.
         ok(insert_intent(
-            &pool,
+            &connection,
             &NewIntent {
                 collection: "mind:m",
                 principal_id: "p",
@@ -1174,21 +1248,25 @@ mod tests {
         .await);
         // Adopting its own intent answers as the replay it is.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            ok(declare_batch(&connection, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Replayed
         );
         sqlx::query("UPDATE write_intents SET state = 'released'")
-            .execute(&pool)
+            .execute(&mut *hold(&store).await)
             .await
             .expect("release the gate intent");
         // The identical reissue on the sequence transfers the identity to it.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            ok(declare_batch(
+                &connection,
+                &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")
+            )
+            .await),
             Declared::Fresh
         );
         let (mechanism,): (String,) =
             sqlx::query_as("SELECT mechanism FROM batch_declarations WHERE principal_id = 'p'")
-                .fetch_one(&pool)
+                .fetch_one(&mut *hold(&store).await)
                 .await
                 .expect("the transferred row");
         assert_eq!(mechanism, SEQUENCE_MECHANISM);
@@ -1201,7 +1279,7 @@ mod tests {
         }];
         assert_eq!(
             ok(advance_intent(
-                &pool,
+                &connection,
                 "p",
                 "b.0",
                 0,
@@ -1216,7 +1294,7 @@ mod tests {
         // own transaction and refuses by the ownership state — never replaying, never answering a
         // fabricated receipt.
         let fresh = crate::entry::insert_intent(
-            &pool,
+            &connection,
             &NewIntent {
                 collection: "mind:m",
                 principal_id: "p",
@@ -1250,15 +1328,23 @@ mod tests {
         // The sequence owns the identity now: the gate refuses it, the sequence replays, and other
         // bytes still conflict.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            ok(declare_batch(&connection, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::MechanismMismatch
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            ok(declare_batch(
+                &connection,
+                &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")
+            )
+            .await),
             Declared::Replayed
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(second, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            ok(declare_batch(
+                &connection,
+                &declaration(second, 0, SEQUENCE_MECHANISM, "b.0")
+            )
+            .await),
             Declared::Conflict
         );
     }
@@ -1269,14 +1355,13 @@ mod tests {
         let store = crate::MindStore::open(&dir.path().join("journal.db"))
             .await
             .expect("store");
-        let pool = store.pool();
         sqlx::query(
             "INSERT INTO knowledge_entries \
              (collection, entry_id, revision, payload, created_at, updated_at) \
              VALUES ('mind:m', 'ke', 2, 'live', '2026-12-03T00:00:00.000Z', \
                      '2026-12-03T00:00:00.000Z')",
         )
-        .execute(&pool)
+        .execute(&mut *hold(&store).await)
         .await
         .expect("entry");
         sqlx::query(
@@ -1284,10 +1369,11 @@ mod tests {
              (collection, entry_id, revision, payload, recorded_at) \
              VALUES ('mind:m', 'ke', 1, 'first', '2026-12-03T00:00:00.000Z')",
         )
-        .execute(&pool)
+        .execute(&mut *hold(&store).await)
         .await
         .expect("revision");
-        let mut tx = pool.begin().await.expect("begin");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
         let live = read_fact(&mut tx, "mind:m", "ke").await;
         let ancestor = read_fact_ancestor(&mut tx, "mind:m", "ke", 1).await;
         tx.commit().await.expect("commit");
@@ -1301,11 +1387,15 @@ mod tests {
         let store = crate::MindStore::open(&dir.path().join("declared-admission.db"))
             .await
             .expect("store");
-        let pool = store.pool();
+        let connection = store.connection();
         let declared: &'static str = Box::leak("a".repeat(64).into_boxed_str());
         let other: &'static str = Box::leak("b".repeat(64).into_boxed_str());
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(declared, 0, GATE_MECHANISM, "b.req")).await),
+            ok(declare_batch(
+                &connection,
+                &declaration(declared, 0, GATE_MECHANISM, "b.req")
+            )
+            .await),
             Declared::Fresh
         );
         let targets = [crate::entry::AdmittedTarget {
@@ -1326,9 +1416,11 @@ mod tests {
             lease_expires_at: "2026-12-03T00:00:00.000Z",
         };
         // Other bytes than the declaration: refused in the admission transaction, nothing inserted.
-        let mut tx = pool.begin().await.expect("begin");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
         let rejected = crate::entry::insert_intent_row(&mut tx, &intent(other)).await;
         tx.rollback().await.expect("rollback");
+        drop(lease);
         match rejected {
             SpokeResult::Reject(reject) => {
                 assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict);
@@ -1344,16 +1436,18 @@ mod tests {
             SpokeResult::Ok(()) => panic!("the mismatched admission was accepted"),
         }
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
-            .fetch_one(&pool)
+            .fetch_one(&mut *hold(&store).await)
             .await
             .expect("rows");
         assert_eq!(rows, 0, "the refusal wrote nothing");
         // The matching bytes still admit: the declaration did not pin the identity against them.
-        let mut tx = pool.begin().await.expect("begin");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
         ok(crate::entry::insert_intent_row(&mut tx, &intent(declared)).await);
         tx.commit().await.expect("commit");
+        drop(lease);
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
-            .fetch_one(&pool)
+            .fetch_one(&mut *hold(&store).await)
             .await
             .expect("rows");
         assert_eq!(rows, 1);
@@ -1365,7 +1459,7 @@ mod tests {
         let store = crate::MindStore::open(&dir.path().join("adopt-released.db"))
             .await
             .expect("store");
-        let pool = store.pool();
+        let connection = store.connection();
         let digest: &'static str = Box::leak("c".repeat(64).into_boxed_str());
         // An upgraded store's released intent, carried from before the declaration table existed.
         sqlx::query(
@@ -1379,20 +1473,24 @@ mod tests {
                      '2026-12-03T00:00:00.000Z', '2026-12-03T00:00:00.000Z')",
         )
         .bind(digest)
-        .execute(&pool)
+        .execute(&mut *hold(&store).await)
         .await
         .expect("the released intent");
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(digest, 0, SEQUENCE_MECHANISM, "b.req")).await),
+            ok(declare_batch(
+                &connection,
+                &declaration(digest, 0, SEQUENCE_MECHANISM, "b.req")
+            )
+            .await),
             Declared::Fresh
         );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
-            .fetch_one(&pool)
+            .fetch_one(&mut *hold(&store).await)
             .await
             .expect("rows");
         assert_eq!(rows, 0, "first adoption retires the released intent");
         // I1' cannot advance the retired intent's observation.
-        let mut conn = pool.acquire().await.expect("connection");
+        let mut conn = connection.acquire().await.expect("connection");
         let advanced = crate::entry::advance_intent_row(
             &mut conn,
             "mind:m",
@@ -1423,7 +1521,8 @@ mod tests {
             dependencies: &[],
             lease_expires_at: "2026-12-03T00:00:00.000Z",
         };
-        let mut tx = pool.begin().await.expect("begin");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
         let rejected = crate::entry::insert_intent_row(&mut tx, &intent).await;
         tx.rollback().await.expect("rollback");
         match rejected {

@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use spoke_operations::SpokeResult;
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::KnowledgeEntry;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePoolOptions};
-use sqlx::{ConnectOptions, Connection, SqlitePool};
+use sqlx::sqlite::SqliteConnection;
+use sqlx::Connection as _;
 use tempfile::TempDir;
 
 const COLLECTION: &str = "wren";
@@ -77,12 +77,6 @@ async fn remove_step_counter(connection: &mut SqliteConnection) {
     handle.remove_progress_handler();
 }
 
-/// The pooled connection holds at most one connection, so acquiring it pins the one
-/// the pool will reuse; the measurement brackets a statement-bounded operation on it.
-async fn measured_connection(pool: &SqlitePool) -> sqlx::pool::PoolConnection<sqlx::Sqlite> {
-    pool.acquire().await.expect("acquire the pooled connection")
-}
-
 /// The pinned belief record shape (the CAS suite's fixture), held by `ke_wren`.
 fn belief(record_id: &str) -> Value {
     json!({
@@ -135,11 +129,15 @@ fn belief(record_id: &str) -> Value {
 /// executed, counted on the single pooled connection, plus the revision the append
 /// assigned.
 async fn measured_append(
-    pool: &SqlitePool,
+    store: &MindStore,
     expected: u64,
     record_id: &str,
 ) -> (usize, i64, u64, u64) {
-    let mut connection = measured_connection(pool).await;
+    let mut connection = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
     install_step_counter(&mut connection).await;
     let before_steps = VDBE_STEPS.load(Ordering::Relaxed);
     let mut tx = connection
@@ -169,8 +167,12 @@ async fn measured_append(
 
 /// One measured current-judgment lookup: statements issued, VDBE steps executed, and
 /// the record id the holder's head points at.
-async fn measured_lookup(pool: &SqlitePool) -> (usize, u64, Option<String>) {
-    let mut connection = measured_connection(pool).await;
+async fn measured_lookup(store: &MindStore) -> (usize, u64, Option<String>) {
+    let mut connection = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
     install_step_counter(&mut connection).await;
     let before_steps = VDBE_STEPS.load(Ordering::Relaxed);
     let before_statements = STATEMENTS.load(Ordering::Relaxed);
@@ -204,17 +206,6 @@ async fn append_and_current_lookup_cost_the_same_at_one_and_at_one_thousand_reco
     let path = dir.path().join("mindcore.db");
 
     let store = MindStore::open(&path).await.expect("open store");
-    store.close().await;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .foreign_keys(true)
-                .log_statements(log::LevelFilter::Debug),
-        )
-        .await
-        .expect("open logging pool");
 
     let carrier = KnowledgeEntry {
         adoption_anchor: None,
@@ -234,7 +225,12 @@ async fn append_and_current_lookup_cost_the_same_at_one_and_at_one_thousand_reco
         status: "confirmed".to_string(),
         updated_at: None,
     };
-    let mut tx = pool
+    let mut lease = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
+    let mut tx = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin carrier write");
@@ -243,8 +239,9 @@ async fn append_and_current_lookup_cost_the_same_at_one_and_at_one_thousand_reco
         SpokeResult::Reject(reject) => panic!("carrier creation rejected: {reject:?}"),
     }
     tx.commit().await.expect("commit the carrier row");
+    drop(lease);
 
-    let (headless_lookup_statements, _, headless) = measured_lookup(&pool).await;
+    let (headless_lookup_statements, _, headless) = measured_lookup(&store).await;
     assert_eq!(
         headless, None,
         "a carrier without records has no current judgment"
@@ -254,7 +251,12 @@ async fn append_and_current_lookup_cost_the_same_at_one_and_at_one_thousand_reco
         "the headless lookup is one statement"
     );
 
-    let mut tx = pool
+    let mut lease = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
+    let mut tx = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin first append");
@@ -263,13 +265,19 @@ async fn append_and_current_lookup_cost_the_same_at_one_and_at_one_thousand_reco
         SpokeResult::Reject(reject) => panic!("first append rejected: {reject:?}"),
     }
     tx.commit().await.expect("commit the first append");
-    let (lookup_at_1, steps_at_1, current_at_1) = measured_lookup(&pool).await;
+    drop(lease);
+    let (lookup_at_1, steps_at_1, current_at_1) = measured_lookup(&store).await;
     assert_eq!(current_at_1.as_deref(), Some("cog_first"));
     let (append_at_1, rows_at_1, assigned_at_1, append_steps_at_1) =
-        measured_append(&pool, 2, "cog_second").await;
+        measured_append(&store, 2, "cog_second").await;
     assert_eq!(assigned_at_1, 3);
 
-    let mut tx = pool
+    let mut lease = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
+    let mut tx = lease
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin filler appends");
@@ -293,15 +301,16 @@ async fn append_and_current_lookup_cost_the_same_at_one_and_at_one_thousand_reco
         );
     }
     tx.commit().await.expect("commit the filler appends");
+    drop(lease);
 
-    let (lookup_at_1000, steps_at_1000, current_at_1000) = measured_lookup(&pool).await;
+    let (lookup_at_1000, steps_at_1000, current_at_1000) = measured_lookup(&store).await;
     assert_eq!(
         current_at_1000.as_deref(),
         Some("cog_fill_1000"),
         "the head is the newest row whatever the history"
     );
     let (append_at_1000, rows_at_1000, assigned_at_1000, append_steps_at_1000) =
-        measured_append(&pool, 1001, "cog_last").await;
+        measured_append(&store, 1001, "cog_last").await;
     assert_eq!(assigned_at_1000, 1002);
 
     println!("append at 1 record: {append_at_1} statements, {rows_at_1} rows, {append_steps_at_1} VDBE steps");
@@ -360,7 +369,17 @@ async fn append_and_current_lookup_cost_the_same_at_one_and_at_one_thousand_reco
         "the counter must see the lookup itself: {lookup_at_1}"
     );
 
-    let header = match read_carrier_header(&pool, COLLECTION, CARRIER).await {
+    let header = match read_carrier_header(
+        &mut *store
+            .connection()
+            .acquire()
+            .await
+            .expect("the store's connection"),
+        COLLECTION,
+        CARRIER,
+    )
+    .await
+    {
         SpokeResult::Ok(header) => header,
         SpokeResult::Reject(reject) => panic!("header read rejected: {reject:?}"),
     };

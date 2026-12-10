@@ -12,8 +12,6 @@ use mindcore_sqlite::ingest::{self, IngestChunk, StartOutcome};
 use mindcore_sqlite::MindStore;
 use serde_json::json;
 use spoke_operations::SpokeResult;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{ConnectOptions, SqlitePool};
 use tempfile::TempDir;
 
 const SPACE: &str = "spc_ingest_journal";
@@ -55,20 +53,6 @@ fn ok<T>(result: SpokeResult<T>) -> T {
     }
 }
 
-/// A logging pool over an already-migrated store file, so every statement is observable.
-async fn logging_pool(path: &std::path::Path) -> SqlitePool {
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .foreign_keys(true)
-                .log_statements(log::LevelFilter::Debug),
-        )
-        .await
-        .expect("open logging pool")
-}
-
 /// `count` chunks of one pinned document, in ordinal order.
 fn chunks(count: usize) -> Vec<IngestChunk> {
     (0..count)
@@ -96,17 +80,13 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
     tracing::subscriber::set_global_default(StatementCounter).expect("install statement counter");
     let dir = TempDir::new().expect("temporary directory");
     let path = dir.path().join("authority.sqlite3");
-    MindStore::open(&path)
-        .await
-        .expect("open store")
-        .close()
-        .await;
-    let pool = logging_pool(&path).await;
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
     let manifest = json!({"request_id": "b.journal", "sources": ["spec.dense"]});
 
     let before = STATEMENTS.load(Ordering::Relaxed);
     let created = ok(ingest::start(
-        &pool,
+        &connection,
         SPACE,
         REQUESTER,
         "run-dense",
@@ -131,7 +111,7 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
     );
 
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_chunks")
-        .fetch_one(&pool)
+        .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
         .await
         .expect("the chunk rows");
     assert_eq!(rows, 1_000, "every chunk row is written");
@@ -140,7 +120,7 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
     // row changes.
     let before = STATEMENTS.load(Ordering::Relaxed);
     let replayed = ok(ingest::start(
-        &pool,
+        &connection,
         SPACE,
         REQUESTER,
         "run-dense",
@@ -160,7 +140,7 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
          through a live counter, never the write transaction"
     );
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_chunks")
-        .fetch_one(&pool)
+        .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
         .await
         .expect("the chunk rows");
     assert_eq!(rows, 1_000, "the replay wrote no chunk row");
@@ -168,7 +148,7 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
     // A different manifest under the same run id conflicts and writes nothing.
     let before = STATEMENTS.load(Ordering::Relaxed);
     let conflicted = ok(ingest::start(
-        &pool,
+        &connection,
         SPACE,
         REQUESTER,
         "run-dense",
@@ -190,7 +170,7 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
     broken[0].start = u64::MAX;
     broken[0].end = u64::MAX;
     let refused = ingest::start(
-        &pool,
+        &connection,
         SPACE,
         REQUESTER,
         "run-broken",
@@ -201,7 +181,7 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
     .await;
     assert!(refused.is_reject(), "the overflow refuses the run");
     let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
-        .fetch_one(&pool)
+        .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
         .await
         .expect("the run rows");
     assert_eq!(runs, 1, "only the first run exists");

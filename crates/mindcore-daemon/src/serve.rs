@@ -31,7 +31,7 @@ use mindcore_runtime::{
 use mindcore_spoke::entry::activation;
 use mindcore_spoke::entry::sweep::{SweepReport, Sweeper};
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_sqlite::{MindStore, StoreError, TenantAuthorities};
+use mindcore_sqlite::{ConnectionHandle, MindStore, StoreError, TenantAuthorities};
 use serde_json::json;
 use spoke_connect::remote::{
     connect_responder, ConnectResponder, ConnectResponderOptions, MemoryAdmission, RemoteIdentity,
@@ -277,6 +277,14 @@ impl Drop for BoundSocket {
     }
 }
 
+/// Closes the host store's connection on a start that answers before its drain.
+///
+/// `close` marks the handle closed before it waits for the worker, so a fault it reports cannot
+/// change the refusal this start is already returning: the connection is closing either way.
+async fn close_host_store(connection: &ConnectionHandle) {
+    let _ = connection.close().await;
+}
+
 /// Runs the serving phase of the lifecycle order: store, journal, surface, listen, accept, drain.
 ///
 /// `store_path` is the authority root: the caller's one canonical resolution, the same path the
@@ -297,11 +305,11 @@ pub async fn run(
             DaemonError::Store(format!("{}: {}", database.display(), store_reason(&error)))
         })?
         .with_host_services(services.clone());
-    let pool = store.pool();
+    let connection = store.connection();
     let tenants = match TenantAuthorities::open(store_path.clone()).await {
         SpokeResult::Ok(tenants) => Arc::new(tenants),
         SpokeResult::Reject(reject) => {
-            pool.close().await;
+            close_host_store(&connection).await;
             return Err(DaemonError::Store(format!(
                 "{}: {}",
                 reject.code, reject.message
@@ -319,11 +327,11 @@ pub async fn run(
             .with_mutating_work_registry(drain.clone()),
     );
     if let Err(error) = activate_tenants(&tenants, &repos, &config, &store_path).await {
-        pool.close().await;
+        close_host_store(&connection).await;
         return Err(error);
     }
     if let Err(error) = journal_root(&config.journal.dir).await {
-        pool.close().await;
+        close_host_store(&connection).await;
         return Err(error);
     }
     let serve = match MindcoreServe::new(
@@ -339,7 +347,7 @@ pub async fn run(
     let serve = match serve {
         Ok(serve) => serve,
         Err(reject) => {
-            pool.close().await;
+            close_host_store(&connection).await;
             return Err(DaemonError::Surface(format!(
                 "one host composition could not be installed: {}: {}",
                 reject.code, reject.message
@@ -353,7 +361,7 @@ pub async fn run(
             Arc::new(surface)
         }
         SpokeResult::Reject(reject) => {
-            pool.close().await;
+            close_host_store(&connection).await;
             return Err(DaemonError::Surface(format!(
                 "{}: {}",
                 reject.code, reject.message
@@ -363,29 +371,30 @@ pub async fn run(
     let (mut terminate, mut interrupt) = match signals() {
         Ok(signals) => signals,
         Err(error) => {
-            pool.close().await;
+            close_host_store(&connection).await;
             return Err(error);
         }
     };
     let mut bound = match listen(&config).await {
         Ok(bound) => bound,
         Err(error) => {
-            pool.close().await;
+            close_host_store(&connection).await;
             return Err(error);
         }
     };
     let host = match prepare(surface, &config, &mut bound).await {
         Ok(prepared) => prepared,
         Err(error) => {
-            pool.close().await;
+            close_host_store(&connection).await;
             return Err(cleanup_refusal(&mut bound, error).await);
         }
     };
     let (listener, _) = bound.into_parts();
 
-    // The sweeper's lifetime is inside the pools': it starts before the accept loop and its task is
-    // joined below, before `pool.close()` and the drain, so no pass holds a pool while it closes
-    // (`write-entry-orchestration.md` §5.4). It reuses the repositories the startup phase opened.
+    // The sweeper's lifetime is inside the stores': it starts before the accept loop and its task
+    // is joined below, before the connection closes and the drain runs, so no pass holds a
+    // connection while it closes (`write-entry-orchestration.md` §5.4). It reuses the repositories
+    // the startup phase opened.
     let (stop_sweeper, sweep_task) = start_sweeper(&tenants, &repos, &store_path);
 
     let mut connections: JoinSet<()> = JoinSet::new();
@@ -404,13 +413,10 @@ pub async fn run(
     if let Err(error) = sweep_task.await {
         eprintln!("mindcore-daemon: sweeper task failed: {error}");
     }
-    // The join boundary is an artifact, not a claim: the host pool a pass could still touch is
-    // open here and only here, so a close moved ahead of the join trips this in every build. Only
-    // the trace mark beside it is test-only.
-    assert!(
-        !pool.is_closed(),
-        "the host pool closes only after the sweeper task has ended"
-    );
+    // The join boundary is an artifact, not a claim: this mark and the `connection-close` mark at
+    // the close are this start's own events, and the start test asserts they keep their order. The
+    // handle's `is_closed` cannot stand in for it — a retirement during serving closes the same
+    // handle, and a refusal here would skip the session, socket and worker drains.
     #[cfg(test)]
     trace::record(&store_path, "sweeper-joined");
     let live = std::mem::take(&mut *host.live.lock().expect("live lock"));
@@ -419,8 +425,8 @@ pub async fn run(
     drain_sessions(&std::mem::take(&mut *host.live.lock().expect("live lock")));
     let removed = remove_own_socket(&config.socket_path, host.socket).await;
     #[cfg(test)]
-    trace::record(&store_path, "pool-close");
-    pool.close().await;
+    trace::record(&store_path, "connection-close");
+    close_host_store(&connection).await;
     drain.drain().await;
     #[cfg(test)]
     trace::record(&store_path, "drained");
@@ -474,9 +480,9 @@ fn install_shutdown(root: &Path) -> tokio::sync::oneshot::Sender<()> {
 /// The lifecycle order this start performed, recorded only under `cfg(test)`.
 ///
 /// The acceptance criterion is an ordering, and the end state cannot show one: activation before
-/// the socket exists and the sweeper's task inside the pools' lifetime are both invisible once a
-/// start has finished. So each step appends its name here, and the tests assert the sequence
-/// (`tenant-authority.md` §6, `write-entry-orchestration.md` §5.4).
+/// the socket exists and the sweeper's task inside the connection's lifetime are both invisible
+/// once a start has finished. So each step appends its name here, and the tests assert the
+/// sequence (`tenant-authority.md` §6, `write-entry-orchestration.md` §5.4).
 #[cfg(test)]
 pub(crate) mod trace {
     use std::path::{Path, PathBuf};
@@ -554,7 +560,9 @@ pub(crate) fn open_reason(reject: &SpokeReject) -> String {
 pub(crate) fn store_reason(error: &StoreError) -> String {
     match error {
         StoreError::Schema(refusal) => open_reason(&refusal.clone().into_spoke_reject()),
-        StoreError::Sqlx(error) => error.to_string(),
+        // The seam's own refusals (deadline, closed handle, invalid deadline) and SQLx's answer are
+        // already the operator's sentence.
+        other => other.to_string(),
     }
 }
 
@@ -613,7 +621,7 @@ async fn activate_tenants(
                 reject.code, reject.message
             )));
         }
-        match activation::activate(&db.pool).await {
+        match activation::activate(&db.connection).await {
             SpokeResult::Ok(count) => {
                 #[cfg(test)]
                 trace::record(root, "activate");
@@ -631,7 +639,7 @@ async fn activate_tenants(
 }
 
 /// The host-owned drain registry: every detached mutating tenant worker registers before it is
-/// submitted and unregisters only after its fence, SQL unwind and claim/pool cleanup end.
+/// submitted and unregisters only after its fence, SQL unwind and claim/connection cleanup end.
 struct DrainRegistry {
     state: Arc<DrainState>,
 }
@@ -741,8 +749,8 @@ impl Blocking for TokioWorker {
 
 /// Starts the sweeper task and answers its stop signal beside its handle.
 ///
-/// The caller holds both: it signals on the way out and awaits the handle before the pools close, so
-/// a pass never outlives the authority it reads (`write-entry-orchestration.md` §5.4).
+/// The caller holds both: it signals on the way out and awaits the handle before the connection
+/// closes, so a pass never outlives the authority it reads (`write-entry-orchestration.md` §5.4).
 fn start_sweeper(
     tenants: &Arc<TenantAuthorities>,
     repos: &Arc<TenantRepos>,
@@ -1759,7 +1767,7 @@ static CWD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[cfg(test)]
 mod tests {
     /// Q01-AC29: a registered mutating worker keeps the drain pending until its last shared owner
-    /// releases it; the host pool has already closed when shutdown waits here.
+    /// releases it; the host connection has already closed when shutdown waits here.
     #[tokio::test]
     async fn shutdown_drains_mutating_workers_before_lock_release() {
         use mindcore_runtime::MutatingWorkRegistry;
@@ -1822,62 +1830,58 @@ mod tests {
         }
     }
 
-    /// The daemon's composition installs its own runtime as the completion executor: a fence the
-    /// composition abandons returns the tenant's one connection, and a rollback it completes
-    /// reports its real result. Neither path is driven by the thread that awaits a served call.
+    /// The tenant's one connection is owned: a publication abandoned without a terminal closes it
+    /// instead of serving a transaction nobody ended, while an observed rollback returns it for the
+    /// next caller.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn the_daemon_composition_releases_a_refused_fences_connection() {
+    async fn quarantined_abandonment_and_observed_rollback_reuse_the_connection() {
         use std::time::Duration;
 
-        let fixture = Fixture::open().await;
-        let services = host_services();
-        assert!(
-            !services.completion_is_inline(),
-            "the daemon installs its runtime as the completion executor"
-        );
-        let authority = match fixture.tenants().for_tenant("acme").await {
+        // A guard dropped without a terminal: the lease's return closes the connection rather than
+        // parking a state nothing proved.
+        let abandoned = Fixture::open().await;
+        let authority = match abandoned.tenants().for_tenant("acme").await {
             SpokeResult::Ok(authority) => authority,
             SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
         };
-        let pool = authority.pool.clone();
-
-        // A submission the host never accepted: the fence is abandoned, never completed here.
-        let abandoned = mindcore_sqlite::Fence::new(
-            pool.begin_with("BEGIN IMMEDIATE")
+        let handle = authority.connection.clone();
+        {
+            let mut lease = handle.acquire().await.expect("the publication's lease");
+            let guard = mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
                 .await
-                .expect("the publication fence"),
-            services.clone(),
+                .expect("the publication fence");
+            drop(guard);
+        }
+        assert!(
+            handle.is_closed(),
+            "an abandoned publication quarantines the connection"
         );
-        abandoned.abandon();
-        // The abandoned transaction's rollback queues on the daemon's runtime, so the tenant's
-        // one connection comes back.
-        let answer = tokio::time::timeout(
-            Duration::from_secs(5),
-            sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&pool),
-        )
-        .await
-        .expect("the abandoned fence must not strand the connection")
-        .expect("the tenant's connection");
-        assert_eq!(answer, 1);
+        assert!(
+            matches!(handle.acquire().await, Err(StoreError::ConnectionClosed)),
+            "no later caller is served inside the abandoned transaction"
+        );
 
-        // An accepted publication that is refused completes its own rollback — and a rollback
-        // failure would be reported, not swallowed.
-        let mut refused = mindcore_sqlite::Fence::new(
-            pool.begin_with("BEGIN IMMEDIATE")
-                .await
-                .expect("the publication fence"),
-            services,
-        );
-        // Completion belongs to a worker thread, never to the runtime thread that awaits the
-        // served call: the blocking pool drives it, so one runtime worker is enough.
-        let completed = tokio::task::spawn_blocking(move || refused.complete(false))
+        // An observed rollback: its terminal leaves the connection reusable instead of quarantined.
+        let refused = Fixture::open().await;
+        let authority = match refused.tenants().for_tenant("acme").await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        let handle = authority.connection.clone();
+        let mut lease = handle.acquire().await.expect("the publication's lease");
+        let guard = mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
             .await
-            .expect("the completion worker");
-        assert!(completed.is_ok(), "the rollback completed");
-        let answer = tokio::time::timeout(
-            Duration::from_secs(5),
-            sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&pool),
-        )
+            .expect("the publication fence");
+        // The terminal is driven through the connection's own worker, so one runtime worker that
+        // awaits here is enough.
+        guard.rollback().await.expect("the rollback completed");
+        drop(lease);
+        let answer = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut lease = handle.acquire().await.expect("the returned connection");
+            sqlx::query_scalar::<_, i64>("SELECT 1")
+                .fetch_one(&mut *lease)
+                .await
+        })
         .await
         .expect("the completed rollback returns the connection")
         .expect("the tenant's connection");
@@ -1919,7 +1923,7 @@ mod tests {
         /// The serving side over this fixture's store. `surface` reads the store, so one fixture
         /// answers as many assemblies as a test needs.
         ///
-        /// The temporary root travels with the surface: the served pool attaches the database's
+        /// The temporary root travels with the surface: the served connection attaches the database's
         /// WAL on its first statement, and a root removed first turns that statement into a storage
         /// failure.
         fn serve(self) -> Served {
@@ -2098,7 +2102,7 @@ mod tests {
         assert!(reason.contains("version 9999"), "{reason}");
     }
 
-    /// The fixture's store root outlives the served surface: the served pool attaches the database's
+    /// The fixture's store root outlives the served surface: the served connection attaches the database's
     /// WAL on its first statement, so an assembly that reads the registry must still find the root.
     /// The module once dropped the root with the fixture, and that read failed as
     /// "mind storage is unavailable".
@@ -2381,15 +2385,15 @@ mod tests {
         }
     }
 
-    /// A failure after the store opened closes its pool before returning, so the connections end in
-    /// order rather than being cut when the runtime drops.
+    /// A failure after the store opened closes its connection before returning, so the connection
+    /// ends in order rather than being cut when the runtime drops.
     ///
     /// This test pins the failure path's shape — the journal fault is reported and the store file is
-    /// left usable — but it does NOT prove the pool was closed: `SqlitePool::close` has no observable
-    /// effect from outside, the daemon crate has no `sqlx` dependency to reach `is_closed`, and a
-    /// second `MindStore::open` succeeds either way. Verified by rerunning with the `pool.close()`
-    /// removed: this test still passes. The close is required by the drain contract and is visible in
-    /// the source, not here.
+    /// left usable — but it does NOT prove the connection was closed: the handle is created inside
+    /// `run` and never handed back, so no assertion here can reach its `is_closed`, and a second
+    /// `MindStore::open` succeeds either way. Verified by rerunning with `close_host_store` removed:
+    /// this test still passes. The close is required by the drain contract and is visible in the
+    /// source, not here.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_journal_failure_reports_the_fault_and_leaves_the_store_usable() {
         let dir = TempDir::new().expect("temporary directory");
@@ -3551,7 +3555,7 @@ mod tests {
         }];
         expect_ok(
             mindcore_sqlite::entry::insert_intent(
-                &db.pool,
+                &db.connection,
                 &mindcore_sqlite::entry::NewIntent {
                     collection: "mind_wren",
                     principal_id: "prn_a",
@@ -3568,20 +3572,23 @@ mod tests {
             .await,
             "seed the expired intent",
         );
-        db.pool.close().await;
+        db.connection
+            .close()
+            .await
+            .expect("close the seeded tenant");
     }
 
     /// §6 and §5.4 in one start: every configured tenant activates before the socket exists, a
     /// labelled write refuses `ACTIVATION_REQUIRED` before that point and passes the same check
     /// after it, and the sweeper task starts, ticks (a stop lands inside the parked pass, so the
-    /// seeded intent is left for the next one) and is joined before the pools close.
+    /// seeded intent is left for the next one) and is joined before the connection closes.
     ///
-    /// Single-threaded on purpose: the stop write, the join record and the pool close are all on one
+    /// Single-threaded on purpose: the stop write, the join record and the connection close are all on one
     /// task's poll sequence, so removing the join cannot be hidden by a worker thread that resumed
     /// the test in the window between them. The sweeper's own pass hands its settlement to the
     /// worker seam, which is thread-independent.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_start_activates_every_tenant_before_it_binds_and_sweeps_inside_the_pools() {
+    async fn a_start_activates_every_tenant_before_it_binds_and_sweeps_inside_the_connection() {
         let dir = TempDir::new().expect("temporary directory");
         let config = three_tenant_config(dir.path());
         let store_path =
@@ -3596,7 +3603,7 @@ mod tests {
         ));
         for tenant in ["acme", "globex"] {
             let db = expect_ok(before.for_tenant(tenant).await, tenant);
-            match activation::require_activated(&db.pool).await {
+            match activation::require_activated(&db.connection).await {
                 SpokeResult::Reject(reject) => assert_eq!(
                     reason(&reject),
                     Some(activation::ACTIVATION_REQUIRED),
@@ -3686,18 +3693,18 @@ mod tests {
                 "sweeper-tick",
                 "sweeper-exit",
                 "sweeper-joined",
-                "pool-close",
+                "connection-close",
                 "drained",
             ],
             "activation precedes the real bind; the sweeper's task exits and is joined before the \
-             pools close, and the mutating-worker drain finishes before the lock is released"
+             connection closes, and the mutating-worker drain finishes before the lock is released"
         );
         assert!(
             !config.socket_path.exists(),
             "the drain removed the name it bound"
         );
         // The exit mark is written by the task itself, after its loop; the join mark by the start,
-        // after awaiting the handle. Their order is the task's own end before the pools close.
+        // after awaiting the handle. Their order is the task's own end before the connection closes.
         let steps = trace::steps(&store_path);
         let exit = steps.iter().position(|step| *step == "sweeper-exit");
         let joined = steps.iter().position(|step| *step == "sweeper-joined");
@@ -3719,7 +3726,7 @@ mod tests {
         for tenant in ["acme", "globex", "initech"] {
             let db = expect_ok(after.for_tenant(tenant).await, tenant);
             expect_ok(
-                activation::require_activated(&db.pool).await,
+                activation::require_activated(&db.connection).await,
                 "a labelled write's first check after the start",
             );
             assert!(
@@ -3733,7 +3740,7 @@ mod tests {
         // — and no further pass runs after the signal.
         let acme = expect_ok(after.for_tenant("acme").await, "acme");
         let intent = expect_ok(
-            mindcore_sqlite::entry::read_intent(&acme.pool, "prn_a", "req-swept").await,
+            mindcore_sqlite::entry::read_intent(&acme.connection, "prn_a", "req-swept").await,
             "read the swept intent",
         )
         .expect("the intent survives the stopped pass");
@@ -3967,14 +3974,14 @@ mod tests {
         );
         assert!(
             expect_ok(
-                mindcore_sqlite::entry::is_activated(&db.pool).await,
+                mindcore_sqlite::entry::is_activated(&db.connection).await,
                 "read the marker"
             ),
             "the marker survives the restart"
         );
         assert_eq!(
             expect_ok(
-                mindcore_sqlite::entry::read_claim(&db.pool, "mind_wren", "spec.a").await,
+                mindcore_sqlite::entry::read_claim(&db.connection, "mind_wren", "spec.a").await,
                 "read the seeded claim",
             )
             .map(|claim| claim.state),
@@ -3995,12 +4002,20 @@ mod tests {
             "extensions": {},
         }))
         .expect("entry JSON matches the schema");
-        let mut tx = db.pool.begin().await.expect("begin");
+        let mut lease = db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut guard = mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         expect_ok(
-            mindcore_sqlite::write_entry(&mut tx, "mind_wren", entry, None).await,
+            mindcore_sqlite::write_entry(&mut guard, "mind_wren", entry, None).await,
             "seed the dynamic row",
         );
-        tx.commit().await.expect("commit the row");
+        guard.commit().await.expect("commit the row");
+        drop(lease);
     }
 
     /// Waits, bounded, until `root`'s start recorded `step`.

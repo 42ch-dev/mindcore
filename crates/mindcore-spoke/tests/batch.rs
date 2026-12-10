@@ -11,6 +11,7 @@ use mindcore_spoke::entry::batch::{
 use mindcore_spoke::ScopedKnowledgeBoundary;
 use serde_json::Value;
 use spoke_operations::{SpokeReject, SpokeResult};
+use sqlx::Connection as _;
 
 /// The explicit runtime-free services a fixture composes: inline work, no thread.
 fn bare_services() -> &'static mindcore_spi::HostServices {
@@ -498,10 +499,10 @@ mod facts {
     use mindcore_spoke::entry::TenantRepos;
     use mindcore_spoke::MindKnowledgePort;
     use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
+    use mindcore_sqlite::ConnectionHandle;
     use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities};
     use spoke_operations::SpokeReject;
     use spoke_schemas::{KnowledgeEntry, Scope};
-    use sqlx::SqlitePool;
     use tempfile::TempDir;
 
     const MIND: &str = "spc_batch_facts";
@@ -511,7 +512,7 @@ mod facts {
 
     struct Fixture {
         _dir: TempDir,
-        pool: SqlitePool,
+        connection: ConnectionHandle,
         port: MindKnowledgePort,
     }
 
@@ -522,7 +523,12 @@ mod facts {
             "authority root",
         ));
         let db = expect_ok(authorities.for_tenant(TENANT).await, "tenant");
-        let mut transaction = db.pool.begin().await.expect("begin");
+        let mut lease = db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut transaction = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         expect_ok(
             mindcore_sqlite::minds::create(
                 &mut transaction,
@@ -536,7 +542,8 @@ mod facts {
             "the Mind",
         );
         transaction.commit().await.expect("commit");
-        seed_grant(&db.pool, &["knowledge_read", "knowledge_write"]).await;
+        drop(lease);
+        seed_grant(&db.connection, &["knowledge_read", "knowledge_write"]).await;
         let legacy = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let split = Arc::new(SplitKnowledgePort::new(
@@ -548,12 +555,12 @@ mod facts {
         let port = MindKnowledgePort::new(Arc::clone(&authorities), repos, store, legacy);
         Fixture {
             _dir: dir,
-            pool: db.pool.clone(),
+            connection: db.connection.clone(),
             port,
         }
     }
 
-    async fn seed_grant(pool: &SqlitePool, capabilities: &[&str]) {
+    async fn seed_grant(connection: &ConnectionHandle, capabilities: &[&str]) {
         sqlx::query(
             "INSERT INTO memory_grants \
              (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -565,7 +572,7 @@ mod facts {
         .bind(PRINCIPAL)
         .bind(serde_json::to_string(capabilities).expect("capabilities"))
         .bind("2026-12-03T00:00:00.000Z")
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the grant");
     }
@@ -624,7 +631,13 @@ mod facts {
             )
             .bind(knowledge_collection_of(&MindId::new(MIND)))
             .bind(id)
-            .fetch_one(&fixture.pool)
+            .fetch_one(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the stored revision");
             revisions.push(revision);
@@ -639,7 +652,7 @@ mod facts {
         scope
     }
 
-    async fn grant_for(pool: &SqlitePool, principal: &str) {
+    async fn grant_for(connection: &ConnectionHandle, principal: &str) {
         sqlx::query(
             "INSERT INTO memory_grants \
              (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -650,7 +663,7 @@ mod facts {
         .bind(format!("grt_{principal}"))
         .bind(MIND)
         .bind(principal)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("grant");
     }
@@ -719,7 +732,13 @@ mod facts {
              WHERE batch_id = ? ORDER BY correction_round",
         )
         .bind("facts-correction")
-        .fetch_all(&fixture.pool)
+        .fetch_all(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the journal rows");
         assert_eq!(rounds, [0, 1]);
@@ -824,7 +843,7 @@ mod facts {
     #[tokio::test]
     async fn another_principal_never_reads_this_journals_rows() {
         let fixture = open().await;
-        grant_for(&fixture.pool, "p_other").await;
+        grant_for(&fixture.connection, "p_other").await;
         let first = expect_ok(
             facts(
                 &fixture.port,
@@ -855,7 +874,13 @@ mod facts {
         }
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM batch_items WHERE batch_id = 'shared'")
-                .fetch_one(&fixture.pool)
+                .fetch_one(
+                    &mut *fixture
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("rows");
         assert_eq!(rows, 2, "each principal has its own journal row");
@@ -880,12 +905,24 @@ mod facts {
         assert_eq!(receipt.committed.len(), 1);
         let a_rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM batch_items WHERE batch_id = 'roots'")
-                .fetch_one(&a.pool)
+                .fetch_one(
+                    &mut *a
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("A rows");
         let b_rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM batch_items WHERE batch_id = 'roots'")
-                .fetch_one(&b.pool)
+                .fetch_one(
+                    &mut *b
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("B rows");
         assert_eq!(a_rows, 1);
@@ -894,14 +931,14 @@ mod facts {
             "SELECT revision FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.fact_a'",
         )
         .bind(knowledge_collection_of(&MindId::new(MIND)))
-        .fetch_optional(&a.pool)
+        .fetch_optional(&mut *a.connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("A fact");
         let b_fact: Option<i64> = sqlx::query_scalar(
             "SELECT revision FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.fact_a'",
         )
         .bind(knowledge_collection_of(&MindId::new(MIND)))
-        .fetch_optional(&b.pool)
+        .fetch_optional(&mut *b.connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("B fact");
         assert_eq!(a_fact, Some(1));
@@ -934,7 +971,13 @@ mod facts {
             "the batch",
         );
         sqlx::query("UPDATE memory_grants SET revoked_at = '2026-12-03T00:00:00.000Z'")
-            .execute(&fixture.pool)
+            .execute(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("revoke");
         let reject = expect_reject(
@@ -1098,10 +1141,10 @@ mod documents {
     use mindcore_spoke::entry::split::SplitKnowledgePort;
     use mindcore_spoke::entry::TenantRepos;
     use mindcore_sqlite::minds::CreateMind;
+    use mindcore_sqlite::ConnectionHandle;
     use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities};
     use spoke_operations::ScopedKnowledgePort;
     use spoke_schemas::{KnowledgeEntry, Scope};
-    use sqlx::SqlitePool;
     use tempfile::TempDir;
 
     const MIND: &str = "spc_batch_docs";
@@ -1111,7 +1154,7 @@ mod documents {
 
     struct Fixture {
         _dir: TempDir,
-        pool: SqlitePool,
+        connection: ConnectionHandle,
         split: Arc<SplitKnowledgePort>,
         repos: Arc<TenantRepos>,
         repo_path: std::path::PathBuf,
@@ -1124,7 +1167,12 @@ mod documents {
             "authority root",
         ));
         let db = expect_ok(authorities.for_tenant(TENANT).await, "tenant");
-        let mut transaction = db.pool.begin().await.expect("begin");
+        let mut lease = db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut transaction = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         expect_ok(
             mindcore_sqlite::minds::create(
                 &mut transaction,
@@ -1138,9 +1186,10 @@ mod documents {
             "the Mind",
         );
         transaction.commit().await.expect("commit");
-        seed_grant(&db.pool, &["knowledge_read", "knowledge_write"]).await;
+        drop(lease);
+        seed_grant(&db.connection, &["knowledge_read", "knowledge_write"]).await;
         expect_ok(
-            mindcore_sqlite::entry::activate(&db.pool).await,
+            mindcore_sqlite::entry::activate(&db.connection).await,
             "activation",
         );
         let legacy: Arc<dyn ScopedKnowledgeBoundary> =
@@ -1154,13 +1203,13 @@ mod documents {
         Fixture {
             _dir: dir,
             repo_path: db.repo_path.clone(),
-            pool: db.pool.clone(),
+            connection: db.connection.clone(),
             split,
             repos,
         }
     }
 
-    async fn seed_grant(pool: &SqlitePool, capabilities: &[&str]) {
+    async fn seed_grant(connection: &ConnectionHandle, capabilities: &[&str]) {
         sqlx::query(
             "INSERT INTO memory_grants \
              (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -1172,7 +1221,7 @@ mod documents {
         .bind(PRINCIPAL)
         .bind(serde_json::to_string(capabilities).expect("capabilities"))
         .bind("2026-12-03T00:00:00.000Z")
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the grant");
     }
@@ -1242,7 +1291,13 @@ mod documents {
         )
         .bind(PRINCIPAL)
         .bind(request_id)
-        .fetch_one(&fixture.pool)
+        .fetch_one(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the intent rows")
     }
@@ -1287,7 +1342,13 @@ mod documents {
         let targets: String =
             sqlx::query_scalar("SELECT targets FROM write_intents WHERE request_id = ?")
                 .bind(&request_id)
-                .fetch_one(&fixture.pool)
+                .fetch_one(
+                    &mut *fixture
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("the intent");
         let targets: Value = serde_json::from_str(&targets).expect("targets json");
@@ -1566,7 +1627,13 @@ mod documents {
         let state: String =
             sqlx::query_scalar("SELECT state FROM write_intents WHERE request_id = ?")
                 .bind(&request_id)
-                .fetch_one(&fixture.pool)
+                .fetch_one(
+                    &mut *fixture
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("the refused intent");
         assert_eq!(state, "released", "the refusal released its reservation");
@@ -1902,7 +1969,13 @@ mod documents {
         .bind(PRINCIPAL)
         .bind(MIND)
         .bind("fallback-strict")
-        .fetch_one(&fixture.pool)
+        .fetch_one(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the declarations");
         assert_eq!(declared, 0, "a strict refusal never pins the identity");
@@ -1967,7 +2040,13 @@ mod documents {
         let legacy: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = 'fact_legacy'",
         )
-        .fetch_one(&fixture.pool)
+        .fetch_one(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("legacy rows");
         assert_eq!(legacy, 0, "no legacy row was committed");
@@ -2453,7 +2532,13 @@ mod documents {
     async fn forget_declarations(fixture: &Fixture, batch_id: &str) {
         sqlx::query("DELETE FROM batch_declarations WHERE batch_id = ?")
             .bind(batch_id)
-            .execute(&fixture.pool)
+            .execute(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("forget the declarations");
     }
@@ -2473,7 +2558,13 @@ mod documents {
                      '2026-12-03T00:00:00.000Z', '2026-12-03T00:00:00.000Z')",
         )
         .bind(format!("mind:{MIND}"))
-        .execute(&fixture.pool)
+        .execute(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the held claim");
         let gate_run = expect_refused(
@@ -2715,7 +2806,7 @@ mod documents {
         let batch_collection =
             mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(MIND));
         let lookup = mindcore_spoke::entry::receipt::receipt(
-            &fixture.pool,
+            &fixture.connection,
             &store,
             &batch_collection,
             PRINCIPAL,
@@ -2803,9 +2894,9 @@ mod memory {
 
     use mindcore_spoke::entry::batch::{memory, BatchIdentity, MemoryItem};
     use mindcore_spoke::{MemoryAdapter, MemoryStage};
+    use mindcore_sqlite::ConnectionHandle;
     use mindcore_sqlite::MindStore;
     use spoke_schemas::Principal;
-    use sqlx::SqlitePool;
     use tempfile::TempDir;
 
     const SPACE: &str = "spc_batch_memory";
@@ -2815,16 +2906,17 @@ mod memory {
 
     struct Fixture {
         _dir: TempDir,
-        pool: SqlitePool,
+        connection: ConnectionHandle,
     }
 
     async fn open() -> Fixture {
         let dir = TempDir::new().expect("temporary directory");
-        let pool = MindStore::open(&dir.path().join("memory.db"))
+        let connection = MindStore::open(&dir.path().join("memory.db"))
             .await
             .expect("store")
-            .pool();
-        let mut transaction = pool.begin().await.expect("begin");
+            .connection();
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut transaction = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         mindcore_sqlite::SqliteMemoryRepository
             .insert_space(
                 &mut transaction,
@@ -2842,6 +2934,7 @@ mod memory {
             .await
             .expect("space");
         transaction.commit().await.expect("commit the space");
+        drop(lease);
         sqlx::query(
             "INSERT INTO memory_subjects \
              (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
@@ -2851,7 +2944,7 @@ mod memory {
         .bind(SPACE)
         .bind(SUBJECT)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("subject");
         sqlx::query(
@@ -2863,10 +2956,13 @@ mod memory {
         .bind(SPACE)
         .bind(PRINCIPAL)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("grant");
-        Fixture { _dir: dir, pool }
+        Fixture {
+            _dir: dir,
+            connection,
+        }
     }
 
     fn principal() -> Principal {
@@ -2895,14 +2991,26 @@ mod memory {
 
     async fn candidates(fixture: &Fixture) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
-            .fetch_one(&fixture.pool)
+            .fetch_one(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("candidates")
     }
 
     async fn receipts(fixture: &Fixture) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM memory_receipts WHERE op = 'memory.capture'")
-            .fetch_one(&fixture.pool)
+            .fetch_one(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("receipts")
     }
@@ -2913,7 +3021,15 @@ mod memory {
         items: &[MemoryItem],
     ) -> SpokeResult<BatchReceipt> {
         let adapter = MemoryAdapter::new(true);
-        let mut tx = fixture.pool.begin().await.expect("begin");
+        let mut lease_of_tx = fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         let answer = memory(
             &adapter,
             &mut tx,
@@ -3163,7 +3279,15 @@ mod memory {
     /// committed state only.
     async fn refuse_raw(fixture: &Fixture, request: serde_json::Value) -> SpokeReject {
         let adapter = MemoryAdapter::new(true);
-        let mut tx = fixture.pool.begin().await.expect("begin");
+        let mut lease_of_tx = fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         let answer = adapter.capture(&mut tx, &principal(), request).await;
         tx.rollback()
             .await
@@ -3176,9 +3300,13 @@ mod memory {
 
     /// The committed counts in a fresh read transaction, never inside the refused one.
     async fn assert_nothing_committed(fixture: &Fixture) {
-        let mut check = fixture
-            .pool
-            .begin()
+        let mut lease = fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut check = lease
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .expect("the verification transaction");
         let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
@@ -3190,6 +3318,7 @@ mod memory {
             .await
             .expect("receipts");
         check.rollback().await.expect("the verification rollback");
+        drop(lease);
         assert_eq!(stored, 0, "no candidate was committed");
         assert_eq!(receipts, 0, "no receipt was committed");
     }
@@ -3366,16 +3495,31 @@ mod memory {
             },
         });
         for request in [single, batch] {
-            let mut tx = fixture.pool.begin().await.expect("begin");
+            let mut lease_of_tx = fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection");
+            let mut tx = lease_of_tx
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .expect("begin");
             expect_ok(
                 adapter.capture(&mut tx, &principal(), request).await,
                 "the capture",
             );
             tx.commit().await.expect("commit");
+            drop(lease_of_tx);
         }
         let provenances: Vec<String> =
             sqlx::query_scalar("SELECT provenance_json FROM memory_candidates")
-                .fetch_all(&fixture.pool)
+                .fetch_all(
+                    &mut *fixture
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("provenances");
         assert_eq!(provenances.len(), 2);
@@ -3423,7 +3567,15 @@ mod memory {
             })
         };
 
-        let mut tx = fixture.pool.begin().await.expect("begin");
+        let mut lease_of_tx = fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         let stage = expect_ok(
             adapter
                 .review_candidate(
@@ -3443,14 +3595,29 @@ mod memory {
             "the settlement",
         );
         tx.commit().await.expect("commit the review");
+        drop(lease_of_tx);
 
         let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
-            .fetch_one(&fixture.pool)
+            .fetch_one(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("records");
         assert_eq!(records, 1);
 
-        let mut tx = fixture.pool.begin().await.expect("replay begin");
+        let mut lease_of_tx = fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("replay begin");
         let replayed = expect_ok(
             adapter
                 .review_candidate(&mut tx, &principal(), review(candidate_id, review_key))
@@ -3458,12 +3625,19 @@ mod memory {
             "the replayed review",
         );
         tx.commit().await.expect("commit the replay");
+        drop(lease_of_tx);
         assert!(
             matches!(replayed, MemoryStage::Ready(_)),
             "a replay answers the recorded settlement: {replayed:?}"
         );
         let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
-            .fetch_one(&fixture.pool)
+            .fetch_one(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("records");
         assert_eq!(after, 1, "no second record");
@@ -3482,7 +3656,15 @@ mod memory {
         }))
         .expect("request");
         let adapter = MemoryAdapter::new(true);
-        let mut tx = fixture.pool.begin().await.expect("begin");
+        let mut lease_of_tx = fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         let stage = expect_ok(
             adapter
                 .capture(
@@ -3494,6 +3676,7 @@ mod memory {
             "the single capture",
         );
         tx.commit().await.expect("commit");
+        drop(lease_of_tx);
         let MemoryStage::Ready(body) = stage else {
             panic!("the single capture staged an unserveable answer");
         };
@@ -3520,10 +3703,10 @@ mod cognition {
     };
     use mindcore_spoke::entry::batch::{cognition, BatchIdentity, CognitionItem};
     use mindcore_spoke::MemoryWorkflowBinding;
+    use mindcore_sqlite::ConnectionHandle;
     use mindcore_sqlite::MindStore;
     use serde_json::json;
     use spoke_schemas::Principal;
-    use sqlx::SqlitePool;
     use tempfile::TempDir;
 
     const SPACE: &str = "spc_batch_cognition";
@@ -3535,16 +3718,17 @@ mod cognition {
 
     struct Fixture {
         _dir: TempDir,
-        pool: SqlitePool,
+        connection: ConnectionHandle,
     }
 
     async fn open() -> Fixture {
         let dir = TempDir::new().expect("temporary directory");
-        let pool = MindStore::open(&dir.path().join("cognition.db"))
+        let connection = MindStore::open(&dir.path().join("cognition.db"))
             .await
             .expect("store")
-            .pool();
-        let mut transaction = pool.begin().await.expect("begin");
+            .connection();
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut transaction = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         mindcore_sqlite::SqliteMemoryRepository
             .insert_space(
                 &mut transaction,
@@ -3562,6 +3746,7 @@ mod cognition {
             .await
             .expect("space");
         transaction.commit().await.expect("commit the space");
+        drop(lease);
         sqlx::query(
             "INSERT INTO memory_subjects \
              (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
@@ -3571,7 +3756,7 @@ mod cognition {
         .bind(SPACE)
         .bind(SUBJECT)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("subject");
         sqlx::query(
@@ -3596,7 +3781,7 @@ mod cognition {
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("carrier");
         sqlx::query(
@@ -3605,7 +3790,7 @@ mod cognition {
         .bind(SPACE)
         .bind(COLLECTION)
         .bind(CARRIER)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("mind");
         sqlx::query(
@@ -3633,7 +3818,7 @@ mod cognition {
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("record");
         for (id, capability) in [
@@ -3652,11 +3837,14 @@ mod cognition {
             .bind(PRINCIPAL)
             .bind(json!([capability]).to_string())
             .bind(NOW)
-            .execute(&pool)
+            .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
             .await
             .expect("grant");
         }
-        Fixture { _dir: dir, pool }
+        Fixture {
+            _dir: dir,
+            connection,
+        }
     }
 
     fn principal() -> Principal {
@@ -3751,7 +3939,7 @@ mod cognition {
         items: &[CognitionItem<'_>],
     ) -> SpokeResult<BatchReceipt> {
         let workflows =
-            SpiMindWorkflows::new(MemoryWorkflowBinding::new(fixture.pool.clone(), true));
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(fixture.connection.clone(), true));
         let reasoner = FixedReasoner(verdict());
         let policy = AutoPolicy;
         let caps = MindCapabilities {
@@ -3775,11 +3963,11 @@ mod cognition {
     }
 
     fn fixture_authority(fixture: &Fixture) -> mindcore_sqlite::TenantDb {
-        // The cognition driver reads the journal and the carrier through the pool only, so the
+        // The cognition driver reads the journal and the carrier through the connection only, so the
         // tenant handle is built over the fixture's own database and directory.
         mindcore_sqlite::TenantDb {
             tenant: "acme".to_owned(),
-            pool: fixture.pool.clone(),
+            connection: fixture.connection.clone(),
             directory: fixture._dir.path().to_path_buf(),
             repo_path: fixture._dir.path().join("repo"),
         }
@@ -3844,7 +4032,13 @@ mod cognition {
         )
         .bind(COLLECTION)
         .bind(CARRIER)
-        .fetch_one(&fixture.pool)
+        .fetch_one(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("records");
         assert_eq!(records, 3);
@@ -3894,7 +4088,13 @@ mod cognition {
         )
         .bind(COLLECTION)
         .bind(CARRIER)
-        .fetch_one(&fixture.pool)
+        .fetch_one(
+            &mut *fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("records");
         assert_eq!(records, 1, "nothing was appended twice");
@@ -3923,10 +4123,10 @@ mod cross {
     use mindcore_spoke::entry::TenantRepos;
     use mindcore_spoke::{MemoryAdapter, MemoryWorkflowBinding, MindKnowledgePort};
     use mindcore_sqlite::minds::knowledge_collection_of;
+    use mindcore_sqlite::ConnectionHandle;
     use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities, TenantDb};
     use serde_json::json;
     use spoke_schemas::{Principal, Scope};
-    use sqlx::SqlitePool;
     use tempfile::TempDir;
 
     const MIND: &str = "spc_batch_cross";
@@ -3940,7 +4140,7 @@ mod cross {
     struct Fixture {
         _dir: TempDir,
         db: Arc<TenantDb>,
-        pool: SqlitePool,
+        connection: ConnectionHandle,
         port: MindKnowledgePort,
         split: Arc<SplitKnowledgePort>,
         repos: Arc<TenantRepos>,
@@ -3954,7 +4154,15 @@ mod cross {
             "authority",
         ));
         let db = expect_ok(authorities.for_tenant(TENANT).await, "tenant");
-        let mut tx = db.pool.begin().await.expect("begin");
+        let mut lease_of_tx = db
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease_of_tx
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         expect_ok(
             mindcore_sqlite::minds::create(
                 &mut tx,
@@ -3968,6 +4176,7 @@ mod cross {
             "the Mind",
         );
         tx.commit().await.expect("commit");
+        drop(lease_of_tx);
         let collection = knowledge_collection_of(&MindId::new(MIND));
         sqlx::query(
             "INSERT INTO memory_subjects \
@@ -3977,7 +4186,13 @@ mod cross {
         .bind(MIND)
         .bind(SUBJECT)
         .bind(NOW)
-        .execute(&db.pool)
+        .execute(
+            &mut *db
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("subject");
         sqlx::query(
@@ -4005,7 +4220,13 @@ mod cross {
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&db.pool)
+        .execute(
+            &mut *db
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("record");
         sqlx::query(
@@ -4030,13 +4251,25 @@ mod cross {
         )
         .bind(NOW)
         .bind(NOW)
-        .execute(&db.pool)
+        .execute(
+            &mut *db
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("carrier");
         sqlx::query("UPDATE minds SET carrier_entry_id = ? WHERE space_id = ?")
             .bind(CARRIER)
             .bind(MIND)
-            .execute(&db.pool)
+            .execute(
+                &mut *db
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("the carrier route");
         sqlx::query(
@@ -4059,11 +4292,17 @@ mod cross {
             .to_string(),
         )
         .bind(NOW)
-        .execute(&db.pool)
+        .execute(
+            &mut *db
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("grant");
         expect_ok(
-            mindcore_sqlite::entry::activate(&db.pool).await,
+            mindcore_sqlite::entry::activate(&db.connection).await,
             "activation",
         );
         let legacy = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
@@ -4083,10 +4322,11 @@ mod cross {
             store,
             revocation,
         );
-        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(db.pool.clone(), true));
+        let workflows =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(db.connection.clone(), true));
         Fixture {
             _dir: dir,
-            pool: db.pool.clone(),
+            connection: db.connection.clone(),
             db,
             port,
             split,
@@ -4246,7 +4486,15 @@ mod cross {
         );
         let adapter = MemoryAdapter::new(true);
         let memory = {
-            let mut tx = fixture.pool.begin().await.expect("memory begin");
+            let mut lease_of_tx = fixture
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection");
+            let mut tx = lease_of_tx
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .expect("memory begin");
             let receipt = expect_ok(
                 memory(
                     &adapter,
@@ -4262,6 +4510,7 @@ mod cross {
                 "memory",
             );
             tx.commit().await.expect("memory commit");
+            drop(lease_of_tx);
             receipt
         };
         let holder: spoke_schemas::data::cognition::CognitionReference =
@@ -4341,19 +4590,31 @@ mod cross {
             "SELECT revision FROM knowledge_entries WHERE collection = ? AND entry_id = 'fact_cross'",
         )
         .bind(&collection)
-        .fetch_one(&fixture.pool)
+        .fetch_one(&mut *fixture.connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the fact row");
         assert_eq!(fact_row, 1);
         let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
-            .fetch_one(&fixture.pool)
+            .fetch_one(
+                &mut *fixture
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
             .await
             .expect("candidates");
         assert_eq!(candidates, 1);
         let records: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM cognition_records WHERE entry_id = ?")
                 .bind(CARRIER)
-                .fetch_one(&fixture.pool)
+                .fetch_one(
+                    &mut *fixture
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("cognition records");
         assert_eq!(records, 1);

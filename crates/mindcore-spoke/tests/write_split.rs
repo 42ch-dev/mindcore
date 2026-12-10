@@ -8,8 +8,9 @@
 
 use std::sync::Arc;
 
+use mindcore_sqlite::ConnectionHandle;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
@@ -50,7 +51,7 @@ const BYTES: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention p
 struct Fixture {
     _dir: TempDir,
     split: SplitKnowledgePort,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     repo_path: std::path::PathBuf,
     /// The process's one cache, handed to the split exactly as the runtime hands it to a session's
     /// face. The fixture's own pre-read opens the same handle, so a case can pin that a refused
@@ -78,7 +79,9 @@ impl Fixture {
         let mind_store = MindStore::open(&db.directory.join("authority.sqlite3"))
             .await
             .expect("open the tenant's authority");
-        let mut tx = mind_store.pool().begin().await.expect("begin");
+        let connection = mind_store.connection();
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         expect_ok(
             mindcore_sqlite::minds::create(
                 &mut tx,
@@ -92,15 +95,11 @@ impl Fixture {
             "seed the mind",
         );
         tx.commit().await.expect("commit the mind");
-        seed_grant(
-            &mind_store.pool(),
-            WRITER,
-            &["knowledge_read", "knowledge_write"],
-        )
-        .await;
+        drop(lease);
+        seed_grant(&connection, WRITER, &["knowledge_read", "knowledge_write"]).await;
         if activated {
             expect_ok(
-                mindcore_sqlite::entry::activate(&db.pool).await,
+                mindcore_sqlite::entry::activate(&db.connection).await,
                 "activate the tenant",
             );
         }
@@ -110,7 +109,7 @@ impl Fixture {
         Self {
             _dir: dir,
             split: SplitKnowledgePort::new(Arc::clone(&authorities), legacy, Arc::clone(&repos)),
-            pool: mind_store.pool().clone(),
+            connection,
             repo_path: db.repo_path.clone(),
             repos,
         }
@@ -184,7 +183,13 @@ impl Fixture {
         )
         .bind(self.collection())
         .bind(entry_id)
-        .fetch_one(&self.pool)
+        .fetch_one(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("count the rows")
     }
@@ -197,7 +202,13 @@ impl Fixture {
         )
         .bind(self.collection())
         .bind(entry_id)
-        .fetch_all(&self.pool)
+        .fetch_all(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("the row types")
     }
@@ -231,7 +242,7 @@ impl Fixture {
 
     async fn claim_state(&self, entry_id: &str) -> Option<ClaimState> {
         expect_ok(
-            read_claim(&self.pool, &self.collection(), entry_id).await,
+            read_claim(&self.connection, &self.collection(), entry_id).await,
             "the claim",
         )
         .map(|claim| claim.state)
@@ -239,7 +250,12 @@ impl Fixture {
 
     /// Register a second Mind in the same tenant, so the same request id can aim at two subjects.
     async fn seed_mind(&self, mind_id: &str) {
-        let mut tx = self.pool.begin().await.expect("begin");
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         expect_ok(
             mindcore_sqlite::minds::create(
                 &mut tx,
@@ -253,11 +269,17 @@ impl Fixture {
             "seed the second Mind",
         );
         tx.commit().await.expect("commit the second Mind");
+        drop(lease);
     }
 
     /// Seed one dynamic row through the legacy writer, so activation can occupy its id.
     async fn seed_row(&self, entry_id: &str, body: &str) {
-        let mut tx = self.pool.begin().await.expect("begin");
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         expect_ok(
             write_entry(
                 &mut tx,
@@ -269,6 +291,7 @@ impl Fixture {
             "seed the row",
         );
         tx.commit().await.expect("commit the row");
+        drop(lease);
     }
 
     async fn seed_claim(
@@ -287,13 +310,19 @@ impl Fixture {
         .bind(state)
         .bind(principal)
         .bind(request)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed the claim");
     }
 }
 
-async fn seed_grant(pool: &SqlitePool, principal: &str, capabilities: &[&str]) {
+async fn seed_grant(connection: &ConnectionHandle, principal: &str, capabilities: &[&str]) {
     sqlx::query(
         "INSERT INTO memory_grants \
          (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
@@ -305,7 +334,7 @@ async fn seed_grant(pool: &SqlitePool, principal: &str, capabilities: &[&str]) {
     .bind(principal)
     .bind(serde_json::to_string(capabilities).expect("capabilities"))
     .bind(NOW)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
     .await
     .expect("seed the grant");
 }
@@ -405,7 +434,7 @@ async fn a_legacy_occupied_id_refuses_the_document_write() {
         .seed_row("spec.policy", "an existing dynamic row")
         .await;
     expect_ok(
-        mindcore_sqlite::entry::activate(&fixture.pool).await,
+        mindcore_sqlite::entry::activate(&fixture.connection).await,
         "activate over the seeded row",
     );
     assert_eq!(
@@ -483,7 +512,7 @@ async fn this_requests_own_reservation_answers_its_receipt() {
         "the replay stages nothing (§3.4)"
     );
     let row = expect_ok(
-        read_intent(&fixture.pool, WRITER, "req-4").await,
+        read_intent(&fixture.connection, WRITER, "req-4").await,
         "the intent",
     )
     .expect("the intent row exists");
@@ -636,7 +665,7 @@ async fn an_unlabelled_write_of_a_seeded_spec_row_stays_on_the_legacy_path() {
     let fixture = Fixture::open(false).await;
     fixture.seed_row("spec.seeded", "v1").await;
     expect_ok(
-        mindcore_sqlite::entry::activate(&fixture.pool).await,
+        mindcore_sqlite::entry::activate(&fixture.connection).await,
         "activate",
     );
     assert_eq!(
@@ -969,7 +998,7 @@ async fn admit_live_reservation(
     }];
     let admitted = expect_ok(
         intent::admit(
-            &fixture.pool,
+            &fixture.connection,
             &NewIntent {
                 collection: &collection,
                 principal_id: WRITER,
@@ -997,12 +1026,12 @@ async fn admit_live_reservation(
         .await
         .expect("the attempt");
     let row = expect_ok(
-        read_intent(&fixture.pool, WRITER, request_id).await,
+        read_intent(&fixture.connection, WRITER, request_id).await,
         "the seeded intent row",
     )
     .expect("the seeded intent row exists");
     let advanced = expect_ok(
-        intent::retry(&fixture.pool, &row, &attempt.0, LEASE, &targets).await,
+        intent::retry(&fixture.connection, &row, &attempt.0, LEASE, &targets).await,
         "the seeded attempt",
     );
     let sequence = advanced.expect("the attempt was installed");
@@ -1110,7 +1139,7 @@ async fn a_crash_window_replay_answers_committed_and_repairs_the_claim() {
     // through it (write-entry-orchestration.md §2.2, row 5).
     expect_ok(
         mindcore_sqlite::entry::record_staged_commits(
-            &fixture.pool,
+            &fixture.connection,
             WRITER,
             "req-17",
             sequence,
@@ -1181,7 +1210,7 @@ async fn the_same_request_id_over_a_different_base_conflicts() {
         "the conflicting write published nothing"
     );
     let row = expect_ok(
-        read_intent(&fixture.pool, WRITER, "req-19").await,
+        read_intent(&fixture.connection, WRITER, "req-19").await,
         "the intent",
     )
     .expect("the intent row exists");
@@ -1236,7 +1265,13 @@ async fn a_request_id_reused_across_minds_is_an_independent_write() {
     )
     .bind(&second_collection)
     .bind("spec.policy")
-    .fetch_one(&fixture.pool)
+    .fetch_one(
+        &mut *fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
     .await
     .expect("count the second Mind's rows");
     assert_eq!(second_rows, 1, "the second Mind wrote its own row");

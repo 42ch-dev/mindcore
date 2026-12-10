@@ -9,11 +9,13 @@ use mindcore_spi::knowledge::{
     ChangeEntry, DocumentDiff, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
 };
 use mindcore_sqlite::TenantAuthorities;
+use mindcore_sqlite::TransactionGuard;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{Principal, Scope};
 
 use crate::entry::TenantRepos;
 use crate::served_knowledge::{authorize_knowledge, refuse, storage_unavailable};
+
 use crate::KNOWLEDGE_READ;
 
 /// One document version replayed from the chain: the version it was asked for, whether that
@@ -211,37 +213,53 @@ impl MindHistoryReads {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
-        let space = SpaceId::new(scope.scope_id.as_str());
-        if let SpokeResult::Reject(reject) =
-            authorize_knowledge(&mut tx, principal, &space, &[KNOWLEDGE_READ]).await
-        {
-            return SpokeResult::Reject(reject);
-        }
-        let collections =
-            match mindcore_sqlite::admitted_collections_in(&mut tx, &scope.scope_id).await {
-                SpokeResult::Ok(collections) => collections,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-        for document in documents {
-            match mindcore_sqlite::history_document_admitted_in(
-                &mut tx,
-                &collections,
-                document,
-                principal,
-            )
-            .await
+        let admitted = async {
+            let space = SpaceId::new(scope.scope_id.as_str());
+            if let SpokeResult::Reject(reject) =
+                authorize_knowledge(&mut tx, principal, &space, &[KNOWLEDGE_READ]).await
             {
-                SpokeResult::Ok(true) => {}
-                SpokeResult::Ok(false) => return history_absent(document),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                return SpokeResult::Reject(reject);
             }
+            let collections =
+                match mindcore_sqlite::admitted_collections_in(&mut tx, &scope.scope_id).await {
+                    SpokeResult::Ok(collections) => collections,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+            for document in documents {
+                match mindcore_sqlite::history_document_admitted_in(
+                    &mut tx,
+                    &collections,
+                    document,
+                    principal,
+                )
+                .await
+                {
+                    SpokeResult::Ok(true) => {}
+                    SpokeResult::Ok(false) => return history_absent(document),
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
+            SpokeResult::Ok(())
         }
-        if tx.commit().await.is_err() {
-            return storage_unavailable();
+        .await;
+        match admitted {
+            SpokeResult::Ok(()) => {
+                if tx.commit().await.is_err() {
+                    return storage_unavailable();
+                }
+            }
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         }
         let Some(repos) = self.repos.as_ref() else {
             return spoke_reject(

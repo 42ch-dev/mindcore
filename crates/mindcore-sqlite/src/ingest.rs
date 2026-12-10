@@ -7,12 +7,14 @@
 //! rows, so a run is either wholly journaled or absent, and a run row is never rewritten.
 //!
 //! The tables carry no tenant column — the database file is the tenant — so every function takes
-//! the tenant's pool and nothing else selects rows.
+//! the tenant's one connection and nothing else selects rows.
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
+
+use crate::connection::ConnectionHandle;
 
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 
@@ -146,7 +148,7 @@ const CHUNK_INSERT_BATCH: usize = 500;
 /// between the read and the insert. The caller has already verified the source documents against
 /// their gate receipt; this function records the decision, it does not make it.
 pub async fn start(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     space_id: &str,
     requester: &str,
     run_id: &str,
@@ -159,7 +161,7 @@ pub async fn start(
     }
     // The replay read: no transaction, so a repeated start answers from the journal without ever
     // reserving the writer slot the next new run needs.
-    match status(pool, space_id, requester, run_id).await {
+    match status(connection, space_id, requester, run_id).await {
         SpokeResult::Ok(Some(run)) => {
             return if run.manifest_digest == manifest_digest {
                 SpokeResult::Ok(StartOutcome::Existing(run))
@@ -187,11 +189,14 @@ pub async fn start(
         Ok(json) => json,
         Err(_) => return storage(),
     };
-    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(transaction) => transaction,
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
         Err(_) => return storage(),
     };
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    if lease.begin_transaction("BEGIN IMMEDIATE").await.is_err() {
+        return storage();
+    }
     // The identity is re-read inside the transaction: another writer may have journaled this run
     // between the replay read above and this write.
     let journaled: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
@@ -201,7 +206,7 @@ pub async fn start(
     .bind(space_id)
     .bind(requester)
     .bind(run_id)
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut *lease)
     .await;
     let journaled = match journaled {
         Ok(journaled) => journaled,
@@ -209,14 +214,18 @@ pub async fn start(
     };
     if let Some(journaled) = journaled {
         if journaled != manifest_digest {
-            drop(transaction);
+            if lease.rollback_transaction().await.is_err() {
+                return storage();
+            }
             return SpokeResult::Ok(StartOutcome::Conflict);
         }
-        let run = match read_run(&mut transaction, space_id, requester, run_id).await {
+        let run = match read_run(&mut lease, space_id, requester, run_id).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        drop(transaction);
+        if lease.rollback_transaction().await.is_err() {
+            return storage();
+        }
         return match run {
             Some(run) => SpokeResult::Ok(StartOutcome::Existing(run)),
             // The digest was read from this very row inside the transaction.
@@ -237,7 +246,7 @@ pub async fn start(
     .bind(STATE_DECLARED)
     .bind(&now)
     .bind(&now)
-    .execute(&mut *transaction)
+    .execute(&mut *lease)
     .await;
     if written.is_err() {
         return storage();
@@ -269,11 +278,11 @@ pub async fn start(
                     .push_bind(&now);
             },
         );
-        if insert.build().execute(&mut *transaction).await.is_err() {
+        if insert.build().execute(&mut *lease).await.is_err() {
             return storage();
         }
     }
-    if transaction.commit().await.is_err() {
+    if lease.commit_transaction().await.is_err() {
         return storage();
     }
     SpokeResult::Ok(StartOutcome::Created(IngestRun {
@@ -291,16 +300,16 @@ pub async fn start(
 /// The lookup is keyed by the Mind and the requester, so another caller's run id answers exactly
 /// what a never-seen id answers.
 pub async fn status(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     space_id: &str,
     requester: &str,
     run_id: &str,
 ) -> SpokeResult<Option<IngestRun>> {
-    let mut connection = match pool.acquire().await {
-        Ok(connection) => connection,
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
         Err(_) => return storage(),
     };
-    read_run(&mut connection, space_id, requester, run_id).await
+    read_run(&mut lease, space_id, requester, run_id).await
 }
 
 /// The run columns `read_run` selects: manifest, digest, state and the optional report.
@@ -418,7 +427,11 @@ async fn read_run(
 
 /// Move a run out of `declared`: the caller has already passed every preflight check, so this is
 /// the first row the executor writes.
-pub async fn begin(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<()> {
+pub async fn begin(connection: &ConnectionHandle, key: RunKey<'_>) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
     let written = sqlx::query(
         "UPDATE ingest_runs SET state = ?, updated_at = ? \
@@ -429,7 +442,7 @@ pub async fn begin(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<()> {
     .bind(key.space_id)
     .bind(key.requester)
     .bind(key.run_id)
-    .execute(pool)
+    .execute(&mut *lease)
     .await;
     match written {
         Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
@@ -439,12 +452,16 @@ pub async fn begin(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<()> {
 
 /// Journal one chunk's validated extractor reply before its review starts.
 pub async fn checkpoint_extractor(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     key: RunKey<'_>,
     chunk_id: &str,
     output_json: &str,
     digest: &str,
 ) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
     let written = sqlx::query(
         "UPDATE ingest_chunks SET extractor_output_json = ?, extractor_digest = ?, \
@@ -459,7 +476,7 @@ pub async fn checkpoint_extractor(
     .bind(key.requester)
     .bind(key.run_id)
     .bind(chunk_id)
-    .execute(pool)
+    .execute(&mut *lease)
     .await;
     match written {
         Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
@@ -469,12 +486,16 @@ pub async fn checkpoint_extractor(
 
 /// Journal one chunk's validated reviewer reply before settlement starts.
 pub async fn checkpoint_reviewer(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     key: RunKey<'_>,
     chunk_id: &str,
     output_json: &str,
     digest: &str,
 ) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
     let written = sqlx::query(
         "UPDATE ingest_chunks SET reviewer_output_json = ?, reviewer_digest = ?, \
@@ -489,7 +510,7 @@ pub async fn checkpoint_reviewer(
     .bind(key.requester)
     .bind(key.run_id)
     .bind(chunk_id)
-    .execute(pool)
+    .execute(&mut *lease)
     .await;
     match written {
         Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
@@ -499,12 +520,16 @@ pub async fn checkpoint_reviewer(
 
 /// Record a chunk's terminal (or held) state and, when it has one, the error that ended its work.
 pub async fn set_chunk_state(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     key: RunKey<'_>,
     chunk_id: &str,
     state: &str,
     reason: Option<&str>,
 ) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
     let written = sqlx::query(
         "UPDATE ingest_chunks SET state = ?, reason = ?, updated_at = ? \
@@ -517,7 +542,7 @@ pub async fn set_chunk_state(
     .bind(key.requester)
     .bind(key.run_id)
     .bind(chunk_id)
-    .execute(pool)
+    .execute(&mut *lease)
     .await;
     match written {
         Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
@@ -529,7 +554,14 @@ pub async fn set_chunk_state(
 type CheckpointRow = (String, Option<String>, Option<String>);
 
 /// Both role replies of every chunk in the run, in ordinal order.
-pub async fn checkpoints(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<Vec<ChunkCheckpoint>> {
+pub async fn checkpoints(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+) -> SpokeResult<Vec<ChunkCheckpoint>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
     let rows: Result<Vec<CheckpointRow>, sqlx::Error> = sqlx::query_as(
         "SELECT chunk_id, extractor_output_json, reviewer_output_json FROM ingest_chunks \
          WHERE space_id = ? AND requester = ? AND run_id = ? ORDER BY ordinal",
@@ -537,7 +569,7 @@ pub async fn checkpoints(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<Vec<
     .bind(key.space_id)
     .bind(key.requester)
     .bind(key.run_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *lease)
     .await;
     match rows {
         Ok(rows) => SpokeResult::Ok(
@@ -558,10 +590,14 @@ pub async fn checkpoints(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<Vec<
 /// Write one proposal's outcome under its stable identity, replacing this pass's earlier reading
 /// of the same proposal and leaving ``created_at`` as first written.
 pub async fn record_proposal(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     key: RunKey<'_>,
     proposal: &ProposalRow,
 ) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
     let (anchor, record_ids, decision) = match (
         serde_json::to_string(&proposal.anchor),
         serde_json::to_string(&proposal.record_ids),
@@ -617,7 +653,7 @@ pub async fn record_proposal(
     .bind(decision.as_deref())
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *lease)
     .await;
     match written {
         Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
@@ -626,7 +662,14 @@ pub async fn record_proposal(
 }
 
 /// Every settled proposal of the run, in chunk ordinal then claim index order.
-pub async fn proposals(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<Vec<ProposalRow>> {
+pub async fn proposals(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+) -> SpokeResult<Vec<ProposalRow>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
     let rows: Result<Vec<ProposalColumns>, sqlx::Error> = sqlx::query_as(
         "SELECT p.proposal_id, p.chunk_id, p.claim_index, p.kind, p.text, p.anchor_json, \
                 p.extractor_digest, p.reviewer_digest, p.action, p.reviewer_reason, p.outcome, \
@@ -642,7 +685,7 @@ pub async fn proposals(pool: &SqlitePool, key: RunKey<'_>) -> SpokeResult<Vec<Pr
     .bind(key.space_id)
     .bind(key.requester)
     .bind(key.run_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *lease)
     .await;
     let rows = match rows {
         Ok(rows) => rows,
@@ -709,11 +752,15 @@ fn proposal_of(columns: ProposalColumns) -> Option<ProposalRow> {
 
 /// Persist the complete report in the same statement that marks the run terminal.
 pub async fn finish(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     key: RunKey<'_>,
     state: &str,
     report: &Value,
 ) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
     let Ok(report_json) = serde_json::to_string(report) else {
         return storage();
     };
@@ -728,7 +775,7 @@ pub async fn finish(
     .bind(key.space_id)
     .bind(key.requester)
     .bind(key.run_id)
-    .execute(pool)
+    .execute(&mut *lease)
     .await;
     match written {
         Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),

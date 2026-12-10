@@ -6,21 +6,23 @@
 //! the gate's own. There is no sequential fallback and no per-document retry that could turn one
 //! gate decision into several.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::task::{Poll, Waker};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::task::JoinSet;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState};
 use mindcore_spi::knowledge::DocumentRef;
-use mindcore_spi::{PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
+use mindcore_spi::{HostServices, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
 use mindcore_spoke::entry::batch::{
     self, BatchIdentity, BatchReceipt, BatchState, CommittedIdentity, CommittedItem, DocumentItem,
     Family, MemoryItem,
@@ -32,7 +34,7 @@ use mindcore_sqlite::ingest::{
     self, ChunkCheckpoint, IngestRun, ProposalRow, RunKey, StartOutcome, STATE_COMMITTED,
     STATE_COMPLETED, STATE_DECLARED, STATE_FAILED, STATE_PARTIAL, STATE_PENDING, STATE_REJECTED,
 };
-use mindcore_sqlite::{SqliteMemoryRepository, TenantDb};
+use mindcore_sqlite::{ConnectionHandle, SqliteMemoryRepository, TenantDb, TransactionGuard};
 use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::{KnowledgeEntry, MemoryCandidate, Scope};
@@ -488,7 +490,7 @@ impl Mind {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let outcome = ingest::start(
-            &authority.pool,
+            &authority.connection,
             &scope.scope_id,
             &requester,
             &request.run_id,
@@ -523,7 +525,7 @@ impl Mind {
         if let SpokeResult::Reject(reject) = validate_run_id(run_id) {
             return SpokeResult::Reject(reject);
         }
-        match ingest::status(&authority.pool, &scope.scope_id, &requester, run_id).await {
+        match ingest::status(&authority.connection, &scope.scope_id, &requester, run_id).await {
             SpokeResult::Ok(Some(run)) => status_of(run),
             SpokeResult::Ok(None) => run_not_found(run_id),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -547,7 +549,9 @@ impl Mind {
         if let SpokeResult::Reject(reject) = validate_run_id(run_id) {
             return SpokeResult::Reject(reject);
         }
-        let run = match ingest::status(&authority.pool, &scope.scope_id, &requester, run_id).await {
+        let run = match ingest::status(&authority.connection, &scope.scope_id, &requester, run_id)
+            .await
+        {
             SpokeResult::Ok(Some(run)) => run,
             SpokeResult::Ok(None) => return run_not_found(run_id),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -678,11 +682,11 @@ enum Role {
 
 /// The in-process execution guard: one run of one authority, Mind and requester executes at a time.
 ///
-/// A tenant's pool is one connection and the daemon holds a single-instance lock, so one process is
-/// the supported writer per authority. The key is the journal's own [`RunKey`], so two requesters
-/// with the same run id never block each other. A crashed process leaves no guard behind, and the
-/// next call resumes through the durable checkpoints. Cross-process executor leases are Durable
-/// Jobs scope.
+/// A tenant's authority owns one connection and the daemon holds a single-instance lock, so one
+/// process is the supported writer per authority. The key is the journal's own [`RunKey`], so
+/// two requesters with the same run id never block each other. A crashed process leaves no guard
+/// behind, and the next call resumes through the durable checkpoints. Cross-process executor
+/// leases are Durable Jobs scope.
 static IN_FLIGHT: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(|| Mutex::new(BTreeSet::new()));
 
 struct IngestGuard(Option<String>);
@@ -748,7 +752,7 @@ impl Mind {
             requester,
             run_id: run.run_id.as_str(),
         };
-        let proposals = match ingest::proposals(&authority.pool, key).await {
+        let proposals = match ingest::proposals(&authority.connection, key).await {
             SpokeResult::Ok(proposals) => proposals,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -780,8 +784,13 @@ impl Mind {
             {
                 return SpokeResult::Reject(reject);
             }
-            return match ingest::status(&authority.pool, space_id, requester, run.run_id.as_str())
-                .await
+            return match ingest::status(
+                &authority.connection,
+                space_id,
+                requester,
+                run.run_id.as_str(),
+            )
+            .await
             {
                 SpokeResult::Ok(Some(run)) => status_of(run),
                 _ => internal("the executed ingest run is no longer journaled"),
@@ -819,7 +828,14 @@ impl Mind {
         {
             return SpokeResult::Reject(reject);
         }
-        match ingest::status(&authority.pool, space_id, requester, run.run_id.as_str()).await {
+        match ingest::status(
+            &authority.connection,
+            space_id,
+            requester,
+            run.run_id.as_str(),
+        )
+        .await
+        {
             SpokeResult::Ok(Some(run)) => status_of(run),
             _ => internal("the executed ingest run is no longer journaled"),
         }
@@ -844,7 +860,7 @@ impl Mind {
             requester,
             run_id,
         };
-        let pool = &authority.pool;
+        let connection = &authority.connection;
         let concurrency = match NonZeroUsize::new(manifest.concurrency) {
             Some(concurrency) => concurrency,
             None => return invalid("the run's concurrency bound is not positive"),
@@ -865,18 +881,18 @@ impl Mind {
             }
             documents.insert(source.document_id.as_str(), Arc::new(pinned.bytes));
         }
-        if let SpokeResult::Reject(reject) = ingest::begin(pool, key).await {
+        if let SpokeResult::Reject(reject) = ingest::begin(connection, key).await {
             return SpokeResult::Reject(reject);
         }
         // Chunk selection needs the journaled proposal outcomes: a pending or failed chunk is
         // finished only when none of its proposals is retryable.
-        let proposals = match ingest::proposals(pool, key).await {
+        let proposals = match ingest::proposals(connection, key).await {
             SpokeResult::Ok(proposals) => proposals,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
 
         // Extract: every unfinished chunk without a durable extractor checkpoint.
-        let checkpoints = match ingest::checkpoints(pool, key).await {
+        let checkpoints = match ingest::checkpoints(connection, key).await {
             SpokeResult::Ok(checkpoints) => checkpoints,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -913,6 +929,7 @@ impl Mind {
             &documents,
             pending,
             Arc::clone(&providers.extractor.reasoner),
+            self.host_services().clone(),
         );
         while let Some(completed) = roles.next().await {
             let (ordinal, _, outcome) = match completed {
@@ -934,7 +951,7 @@ impl Mind {
                         },
                         SpokeResult::Reject(reject) => {
                             if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                                pool,
+                                connection,
                                 key,
                                 &chunk.chunk_id,
                                 STATE_FAILED,
@@ -952,7 +969,7 @@ impl Mind {
                     // A provider error is transient, so the chunk is left un-failed: the journal
                     // keeps the reason, and a resume re-runs the extractor for it.
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                        pool,
+                        connection,
                         key,
                         &chunk.chunk_id,
                         STATE_DECLARED,
@@ -969,20 +986,25 @@ impl Mind {
                 Ok(output_json) => output_json,
                 Err(_) => return internal("the extractor reply is not representable"),
             };
-            if let SpokeResult::Reject(reject) =
-                ingest::checkpoint_extractor(pool, key, &chunk.chunk_id, &output_json, &digest)
-                    .await
+            if let SpokeResult::Reject(reject) = ingest::checkpoint_extractor(
+                connection,
+                key,
+                &chunk.chunk_id,
+                &output_json,
+                &digest,
+            )
+            .await
             {
                 return SpokeResult::Reject(reject);
             }
         }
 
         // Review: every unfinished chunk whose extractor checkpoint is durable.
-        let run = match reload_run(pool, key).await {
+        let run = match reload_run(connection, key).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let checkpoints = match ingest::checkpoints(pool, key).await {
+        let checkpoints = match ingest::checkpoints(connection, key).await {
             SpokeResult::Ok(checkpoints) => checkpoints,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1018,7 +1040,7 @@ impl Mind {
                 SpokeResult::Ok(claims) => claims,
                 SpokeResult::Reject(reject) => {
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                        pool,
+                        connection,
                         key,
                         &chunk.chunk_id,
                         STATE_FAILED,
@@ -1035,7 +1057,7 @@ impl Mind {
                 // Nothing to review: the reviewer would have to answer zero decisions, so the
                 // chunk is settled on its own evidence.
                 if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                    pool,
+                    connection,
                     key,
                     &chunk.chunk_id,
                     STATE_REJECTED,
@@ -1057,6 +1079,7 @@ impl Mind {
             &documents,
             pending,
             Arc::clone(&providers.reviewer.reasoner),
+            self.host_services().clone(),
         );
         while let Some(completed) = roles.next().await {
             let (ordinal, claims, outcome) = match completed {
@@ -1080,7 +1103,7 @@ impl Mind {
                         // The extractor checkpoint is durable, so every claim it carries stays
                         // accounted for: an invalid review is a reported failure, not an omission.
                         if let SpokeResult::Reject(reject) = record_unreviewed(
-                            pool,
+                            connection,
                             key,
                             chunk,
                             claims,
@@ -1093,7 +1116,7 @@ impl Mind {
                             return SpokeResult::Reject(reject);
                         }
                         if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                            pool,
+                            connection,
                             key,
                             &chunk.chunk_id,
                             STATE_FAILED,
@@ -1108,14 +1131,21 @@ impl Mind {
                 },
                 Err(error) => {
                     let detail = format!("the reviewer failed: {error}");
-                    if let SpokeResult::Reject(reject) =
-                        record_unreviewed(pool, key, chunk, claims, extractor_digest, &detail, true)
-                            .await
+                    if let SpokeResult::Reject(reject) = record_unreviewed(
+                        connection,
+                        key,
+                        chunk,
+                        claims,
+                        extractor_digest,
+                        &detail,
+                        true,
+                    )
+                    .await
                     {
                         return SpokeResult::Reject(reject);
                     }
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                        pool,
+                        connection,
                         key,
                         &chunk.chunk_id,
                         STATE_FAILED,
@@ -1133,7 +1163,8 @@ impl Mind {
                 Err(_) => return internal("the reviewer reply is not representable"),
             };
             if let SpokeResult::Reject(reject) =
-                ingest::checkpoint_reviewer(pool, key, &chunk.chunk_id, &output_json, &digest).await
+                ingest::checkpoint_reviewer(connection, key, &chunk.chunk_id, &output_json, &digest)
+                    .await
             {
                 return SpokeResult::Reject(reject);
             }
@@ -1164,12 +1195,12 @@ impl Mind {
             requester,
             run_id,
         };
-        let pool = &authority.pool;
-        let run = match reload_run(pool, key).await {
+        let connection = &authority.connection;
+        let run = match reload_run(connection, key).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let checkpoints = match ingest::checkpoints(pool, key).await {
+        let checkpoints = match ingest::checkpoints(connection, key).await {
             SpokeResult::Ok(checkpoints) => checkpoints,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1177,7 +1208,7 @@ impl Mind {
             .iter()
             .map(|checkpoint| (checkpoint.chunk_id.as_str(), checkpoint))
             .collect();
-        let proposals = match ingest::proposals(pool, key).await {
+        let proposals = match ingest::proposals(connection, key).await {
             SpokeResult::Ok(proposals) => proposals,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1207,7 +1238,7 @@ impl Mind {
                 SpokeResult::Ok(claims) => claims,
                 SpokeResult::Reject(reject) => {
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                        pool,
+                        connection,
                         key,
                         &chunk.chunk_id,
                         STATE_FAILED,
@@ -1224,7 +1255,7 @@ impl Mind {
                 SpokeResult::Ok(reviewed) => reviewed,
                 SpokeResult::Reject(reject) => {
                     if let SpokeResult::Reject(reject) = ingest::set_chunk_state(
-                        pool,
+                        connection,
                         key,
                         &chunk.chunk_id,
                         STATE_FAILED,
@@ -1320,7 +1351,8 @@ impl Mind {
                 if row.decision.is_none() {
                     row.decision = prior.and_then(|existing| existing.decision.clone());
                 }
-                if let SpokeResult::Reject(reject) = ingest::record_proposal(pool, key, &row).await
+                if let SpokeResult::Reject(reject) =
+                    ingest::record_proposal(connection, key, &row).await
                 {
                     return SpokeResult::Reject(reject);
                 }
@@ -1337,7 +1369,8 @@ impl Mind {
                 None
             };
             if let SpokeResult::Reject(reject) =
-                ingest::set_chunk_state(pool, key, &chunk.chunk_id, state, reason.as_deref()).await
+                ingest::set_chunk_state(connection, key, &chunk.chunk_id, state, reason.as_deref())
+                    .await
             {
                 return SpokeResult::Reject(reject);
             }
@@ -1355,12 +1388,12 @@ impl Mind {
         key: RunKey<'_>,
         manifest: &IngestManifest,
     ) -> SpokeResult<()> {
-        let pool = &authority.pool;
-        let run = match reload_run(pool, key).await {
+        let connection = &authority.connection;
+        let run = match reload_run(connection, key).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let proposals = match ingest::proposals(pool, key).await {
+        let proposals = match ingest::proposals(connection, key).await {
             SpokeResult::Ok(proposals) => proposals,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1378,7 +1411,7 @@ impl Mind {
             Ok(report) => report,
             Err(_) => return internal("the ingest report is not representable"),
         };
-        ingest::finish(pool, key, state, &report_value).await
+        ingest::finish(connection, key, state, &report_value).await
     }
 
     /// Settle one accepted or revised claim: capture it under the run's stable batch identity,
@@ -1472,7 +1505,19 @@ impl Mind {
         };
         // The capture runs on its own immediate-write transaction; the batch's receipt, not this
         // journal, is what a later proposal resolves its staging from.
-        let mut transaction = match authority.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return SpokeResult::Ok(row(
+                    ProposalOutcome::Pending,
+                    Some(format!("the capture transaction could not begin: {error}")),
+                    true,
+                    None,
+                    Vec::new(),
+                ))
+            }
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return SpokeResult::Ok(row(
@@ -1498,7 +1543,7 @@ impl Mind {
         let receipt = match captured {
             SpokeResult::Ok(receipt) => receipt,
             SpokeResult::Reject(reject) => {
-                drop(transaction);
+                let _ = transaction.rollback().await;
                 return SpokeResult::Ok(row(
                     ProposalOutcome::Failed,
                     Some(format!("the capture refused: {}", reject.message)),
@@ -1517,6 +1562,9 @@ impl Mind {
                 Vec::new(),
             ));
         }
+        // Everything after this point decides from the receipt and the journal, and each of those
+        // reads takes the one connection again.
+        drop(lease);
         let candidate_id = match receipt.committed.first() {
             Some(CommittedItem {
                 identity: CommittedIdentity::Candidate { candidate_id },
@@ -1582,7 +1630,7 @@ impl Mind {
                     // `NotFound`; only a row that is gone reports the proposal as failed.
                     SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::NotFound => {
                         let recorded = match candidate_recorded(
-                            &authority.pool,
+                            &authority.connection,
                             space_id,
                             &candidate_id,
                         )
@@ -1760,7 +1808,7 @@ impl Mind {
         staged.capture_receipt_id = Some(capture_key.clone());
         staged.decision = Some(decision_value.clone());
         if let SpokeResult::Reject(reject) = ingest::record_proposal(
-            &authority.pool,
+            &authority.connection,
             RunKey {
                 space_id,
                 requester,
@@ -1844,7 +1892,13 @@ impl Mind {
         requester: &str,
         review_key: &str,
     ) -> SpokeResult<Option<RecordedReview>> {
-        let mut transaction = match authority.pool.begin().await {
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return internal(format!("the review receipt read could not begin: {error}"))
+            }
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return internal(format!("the review receipt read could not begin: {error}"))
@@ -1859,7 +1913,7 @@ impl Mind {
         let read = SqliteMemoryRepository
             .review_receipt(&mut transaction, &key)
             .await;
-        drop(transaction);
+        let _ = transaction.rollback().await;
         match read {
             Ok(None) => SpokeResult::Ok(None),
             Ok(Some(ReceiptRead::Retained(receipt))) => match &receipt.state {
@@ -1892,7 +1946,11 @@ impl Mind {
         space_id: &str,
         candidate_id: &str,
     ) -> SpokeResult<MemoryCandidate> {
-        let mut transaction = match authority.pool.begin().await {
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => return internal(format!("the candidate read could not begin: {error}")),
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("the candidate read could not begin: {error}")),
         };
@@ -1904,7 +1962,7 @@ impl Mind {
                 json!({ "space_id": space_id, "candidate_id": candidate_id }),
             )
             .await;
-        drop(transaction);
+        let _ = transaction.rollback().await;
         match stage {
             SpokeResult::Ok(MemoryStage::Ready(body)) => {
                 match serde_json::from_value(body.get("candidate").cloned().unwrap_or(Value::Null))
@@ -1931,7 +1989,11 @@ impl Mind {
         space_id: &str,
         subject_id: &str,
     ) -> SpokeResult<()> {
-        let mut transaction = match authority.pool.begin_with("BEGIN IMMEDIATE").await {
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => return internal(format!("the subject write could not begin: {error}")),
+        };
+        let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("the subject write could not begin: {error}")),
         };
@@ -1952,7 +2014,10 @@ impl Mind {
                     None,
                 ),
             },
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                let _ = transaction.rollback().await;
+                SpokeResult::Reject(reject)
+            }
         }
     }
 }
@@ -2170,8 +2235,8 @@ fn unavailable<T>(message: impl Into<String>) -> SpokeResult<T> {
 }
 
 /// One run row as this pass left it.
-async fn reload_run(pool: &sqlx::SqlitePool, key: RunKey<'_>) -> SpokeResult<IngestRun> {
-    match ingest::status(pool, key.space_id, key.requester, key.run_id).await {
+async fn reload_run(connection: &ConnectionHandle, key: RunKey<'_>) -> SpokeResult<IngestRun> {
+    match ingest::status(connection, key.space_id, key.requester, key.run_id).await {
         SpokeResult::Ok(Some(run)) => SpokeResult::Ok(run),
         SpokeResult::Ok(None) => internal("the journaled ingest run is no longer readable"),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -2350,16 +2415,20 @@ fn retryable_read(reject: &SpokeReject) -> bool {
 /// Whether the candidate row still exists. Only classification depends on it: the review receipt
 /// stays the write authority, and a row that is gone is the reclaimed candidate a resume reports.
 async fn candidate_recorded(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     space_id: &str,
     candidate_id: &str,
 ) -> SpokeResult<bool> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return internal("the candidate row could not be read"),
+    };
     let recorded: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "SELECT 1 FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
     )
     .bind(space_id)
     .bind(candidate_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     match recorded {
         Ok(recorded) => SpokeResult::Ok(recorded.is_some()),
@@ -2371,7 +2440,7 @@ async fn candidate_recorded(
 /// so the report accounts for every claim the extractor checkpointed. A provider error is
 /// transient and stays retryable; a refusal of the reply itself is deterministic and terminal.
 async fn record_unreviewed(
-    pool: &sqlx::SqlitePool,
+    connection: &ConnectionHandle,
     key: RunKey<'_>,
     chunk: &IngestChunk,
     claims: &[ValidatedClaim],
@@ -2417,7 +2486,7 @@ async fn record_unreviewed(
             record_ids: Vec::new(),
             decision: None,
         };
-        if let SpokeResult::Reject(reject) = ingest::record_proposal(pool, key, &row).await {
+        if let SpokeResult::Reject(reject) = ingest::record_proposal(connection, key, &row).await {
             return SpokeResult::Reject(reject);
         }
     }
@@ -2505,12 +2574,189 @@ enum RoleCall<'a> {
 /// One completed role call: its chunk ordinal, the claims a reviewer decided, and the reply.
 type RoleReply = (u32, Vec<ValidatedClaim>, Result<Value, SpiError>);
 
+/// One completed role call as its thread hands it back: `Err(())` is a panic the seam mapped to
+/// the phase's join failure.
+type RoleOutcome = Result<RoleReply, ()>;
+
+/// The answers one phase has not taken yet, with the phase's waiter parked on them.
+#[derive(Default)]
+struct RoleReplies {
+    state: Mutex<RoleReplyState>,
+}
+
+#[derive(Default)]
+struct RoleReplyState {
+    done: VecDeque<RoleOutcome>,
+    waiters: Vec<Waker>,
+}
+
+impl RoleReplies {
+    /// Hand one answer back and wake the phase waiting for it.
+    fn push(&self, outcome: RoleOutcome) {
+        let wakers = {
+            let mut state = self.state.lock().expect("the role replies");
+            state.done.push_back(outcome);
+            std::mem::take(&mut state.waiters)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// The next answer, in completion order.
+    async fn pop(&self) -> Option<RoleOutcome> {
+        poll_fn(|cx| {
+            let mut state = self.state.lock().expect("the role replies");
+            if let Some(outcome) = state.done.pop_front() {
+                return Poll::Ready(Some(outcome));
+            }
+            if !state
+                .waiters
+                .iter()
+                .any(|waker| waker.will_wake(cx.waker()))
+            {
+                state.waiters.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// The mark a phase's in-flight calls observe when the phase is dropped.
+#[derive(Default)]
+struct RoleCancellation {
+    state: Mutex<RoleCancelState>,
+    /// Signalled when an admitted provider poll leaves, so a cancellation can wait it out.
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct RoleCancelState {
+    cancelled: bool,
+    /// The next registration id, so a call can replace its own parked waker.
+    next_id: u64,
+    /// Provider polls admitted by the cancellation protocol and not yet returned.
+    in_poll: usize,
+    /// One waker per parked call, keyed by its registration id.
+    parked: HashMap<u64, Waker>,
+}
+
+/// One call's handle on the phase mark: its registration id and whether it owns an admitted poll.
+#[derive(Default)]
+struct CallRegistration {
+    id: Option<u64>,
+    in_poll: bool,
+}
+
+impl RoleCancellation {
+    /// Raise the mark and wake every call parked on its own provider.
+    ///
+    /// A provider poll already admitted is not preempted: the wait ends only once that poll
+    /// returned, so no new poll can start after this returns.
+    fn cancel(&self) {
+        let wakers = {
+            let mut state = self.state.lock().expect("the role cancellation");
+            state.cancelled = true;
+            while state.in_poll > 0 {
+                state = self.idle.wait(state).expect("the role cancellation");
+            }
+            let mut wakers = Vec::with_capacity(state.parked.len());
+            for (_, waker) in state.parked.drain() {
+                wakers.push(waker);
+            }
+            wakers
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.state.lock().expect("the role cancellation").cancelled
+    }
+
+    /// Admit one provider poll, answering `true` when the phase is already cancelled.
+    fn begin_poll(&self, call: &mut CallRegistration) -> bool {
+        let mut state = self.state.lock().expect("the role cancellation");
+        if state.cancelled {
+            return true;
+        }
+        state.in_poll += 1;
+        call.in_poll = true;
+        false
+    }
+
+    /// Leave the admitted poll and release a cancellation waiting for it.
+    fn end_poll(&self, call: &mut CallRegistration) {
+        if !call.in_poll {
+            return;
+        }
+        let mut state = self.state.lock().expect("the role cancellation");
+        call.in_poll = false;
+        state.in_poll -= 1;
+        if state.in_poll == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Park this call for a cancellation wake, replacing what it already registered.
+    ///
+    /// The cancelled check and the registration are one critical section, so a cancellation can
+    /// never land between them unheard.
+    fn park(&self, call: &mut CallRegistration, waker: Waker) -> bool {
+        let mut state = self.state.lock().expect("the role cancellation");
+        if state.cancelled {
+            return true;
+        }
+        let id = match call.id {
+            Some(id) => id,
+            None => {
+                let id = state.next_id;
+                state.next_id += 1;
+                call.id = Some(id);
+                id
+            }
+        };
+        state.parked.insert(id, waker);
+        false
+    }
+
+    /// Remove this call's registration once its provider answered.
+    fn unpark(&self, call: &CallRegistration) {
+        let Some(id) = call.id else {
+            return;
+        };
+        let mut state = self.state.lock().expect("the role cancellation");
+        state.parked.remove(&id);
+    }
+
+    /// How many calls are parked on the mark, for the registration regressions.
+    #[cfg(test)]
+    fn parked(&self) -> usize {
+        self.state
+            .lock()
+            .expect("the role cancellation")
+            .parked
+            .len()
+    }
+}
+
 /// The role calls of one phase, keeping at most `bound` of them in flight.
 ///
 /// A payload exists only while its call is in flight and a reply is handed to the caller as soon as
 /// it joins, so the caller checkpoints it before the phase ends; a slow later call never withholds
 /// an earlier completed one, and neither the payloads nor the finished replies outgrow the bounded
 /// working set.
+///
+/// Each call runs on its own plain thread, so a phase parked on a checkpoint or journal write never
+/// stops the other calls already in flight. The thread never looks a runtime up: a host that
+/// installed its executor gets the call on that executor through its own [`Completion`], so a
+/// provider that needs the host's ambient runtime keeps it; a default or inline composition has no
+/// host async facility, so the call is polled on the thread with the runtime-neutral driver. A
+/// panic is caught at that boundary and answered as the phase's join failure. Dropping the phase
+/// raises its cancellation mark, and each call drops its future at its next poll instead of handing
+/// back a reply nobody reads.
 struct RoleCalls<'a> {
     bound: usize,
     role: Role,
@@ -2519,10 +2765,20 @@ struct RoleCalls<'a> {
     documents: &'a BTreeMap<&'a str, Arc<String>>,
     pending: std::vec::IntoIter<RoleCall<'a>>,
     reasoner: Arc<dyn Reasoner>,
-    set: JoinSet<RoleReply>,
+    services: HostServices,
+    replies: Arc<RoleReplies>,
+    cancellation: Arc<RoleCancellation>,
+    in_flight: usize,
+}
+
+impl Drop for RoleCalls<'_> {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
 }
 
 impl<'a> RoleCalls<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         bound: NonZeroUsize,
         role: Role,
@@ -2531,6 +2787,7 @@ impl<'a> RoleCalls<'a> {
         documents: &'a BTreeMap<&'a str, Arc<String>>,
         pending: Vec<RoleCall<'a>>,
         reasoner: Arc<dyn Reasoner>,
+        services: HostServices,
     ) -> Self {
         Self {
             bound: bound.get(),
@@ -2540,13 +2797,16 @@ impl<'a> RoleCalls<'a> {
             documents,
             pending: pending.into_iter(),
             reasoner,
-            set: JoinSet::new(),
+            services,
+            replies: Arc::new(RoleReplies::default()),
+            cancellation: Arc::new(RoleCancellation::default()),
+            in_flight: 0,
         }
     }
 
     /// The next completed reply, after filling the free slots of the bounded set.
     async fn next(&mut self) -> Option<SpokeResult<RoleReply>> {
-        while self.set.len() < self.bound {
+        while self.in_flight < self.bound {
             let Some(call) = self.pending.next() else {
                 break;
             };
@@ -2573,21 +2833,185 @@ impl<'a> RoleCalls<'a> {
             let ordinal = chunk.ordinal;
             let role = self.role;
             let reasoner = Arc::clone(&self.reasoner);
-            self.set.spawn(async move {
-                let request = match role {
-                    Role::Extractor => methodology::extract_request(&payload),
-                    Role::Reviewer => methodology::review_request(&payload),
-                };
-                let reply = reasoner.reason_structured(request).await;
-                (ordinal, claims, reply)
+            let services = self.services.clone();
+            let replies = Arc::clone(&self.replies);
+            let cancellation = Arc::clone(&self.cancellation);
+            self.in_flight += 1;
+            // One thread per in-flight call: the phase's checkpoint and journal awaits never park
+            // the provider calls already running, and the panic boundary is this thread's own.
+            std::thread::spawn(move || {
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drive_role_call(
+                        &services,
+                        role,
+                        &reasoner,
+                        payload,
+                        ordinal,
+                        claims,
+                        &cancellation,
+                    )
+                }));
+                match answer {
+                    Ok(Ok(Some(reply))) => replies.push(Ok(reply)),
+                    // A cancelled phase reads nothing back, so the dropped future is the cleanup.
+                    Ok(Ok(None)) => {}
+                    Ok(Err(())) | Err(_) => replies.push(Err(())),
+                }
             });
         }
-        match self.set.join_next().await {
-            Some(Ok(reply)) => Some(SpokeResult::Ok(reply)),
-            Some(Err(error)) => Some(internal(format!("a role call failed to join: {error}"))),
-            None => None,
+        if self.in_flight == 0 {
+            return None;
+        }
+        let outcome = self.replies.pop().await?;
+        self.in_flight -= 1;
+        Some(match outcome {
+            Ok(reply) => SpokeResult::Ok(reply),
+            Err(()) => internal("a role call failed to join: the role call panicked"),
+        })
+    }
+}
+
+/// Run one role call where the host says async work belongs.
+///
+/// A host that installed an executor receives the call through its own [`Completion`], so a
+/// provider that needs the host's ambient runtime keeps it and the thread waits for that executor.
+/// A default or inline composition has no host async facility, so the call is polled here with the
+/// runtime-neutral driver. `Ok(None)` is a call the dropped phase no longer reads; `Err(())` is a
+/// panic or a host join failure.
+fn drive_role_call(
+    services: &HostServices,
+    role: Role,
+    reasoner: &Arc<dyn Reasoner>,
+    payload: String,
+    ordinal: u32,
+    claims: Vec<ValidatedClaim>,
+    cancellation: &Arc<RoleCancellation>,
+) -> Result<Option<RoleReply>, ()> {
+    // The phase may have been dropped before this call started: never submit work nobody reads.
+    if cancellation.cancelled() {
+        return Ok(None);
+    }
+    let reasoner = Arc::clone(reasoner);
+    let work = async move {
+        let request = match role {
+            Role::Extractor => methodology::extract_request(&payload),
+            Role::Reviewer => methodology::review_request(&payload),
+        };
+        let reply = reasoner.reason_structured(request).await;
+        (ordinal, claims, reply)
+    };
+    if services.completion_is_inline() {
+        return Ok(futures_executor::block_on(poll_cancellable(
+            work,
+            Arc::clone(cancellation),
+        )));
+    }
+    // The phase's mark travels into the host-submitted future: the host executor polls the call
+    // with the same cancellation protocol, and answers a cancelled outcome through the erased
+    // completion instead of a reply nobody reads.
+    let cancellation = Arc::clone(cancellation);
+    let task = Box::pin(async move {
+        Box::new(poll_cancellable(work, cancellation).await) as Box<dyn Any + Send>
+    });
+    let answer = services
+        .completion()
+        .complete_erased(task)
+        .map_err(|_| ())?;
+    answer
+        .downcast::<Option<RoleReply>>()
+        .map(|outcome| *outcome)
+        .map_err(|_| ())
+}
+
+/// Test-only: a pause between a poll's admission and the provider poll, armed per call thread, so a
+/// regression can force a cancellation into exactly that window.
+#[cfg(test)]
+mod admission_probe {
+    use std::cell::RefCell;
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    /// The "admitted" signal and the release switch one armed pause waits on.
+    pub(crate) type Probe = (Sender<()>, Arc<(Mutex<bool>, Condvar)>);
+
+    thread_local! {
+        static ARMED: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    /// Arm the pause on this thread: its next admitted provider poll parks here once.
+    pub(crate) fn arm(probe: Probe) {
+        ARMED.with(|armed| *armed.borrow_mut() = Some(probe));
+    }
+
+    /// Park after the poll admission, before the provider is polled.
+    pub(crate) fn pause() {
+        let probe = ARMED.with(|armed| armed.borrow_mut().take());
+        let Some((entered, release)) = probe else {
+            return;
+        };
+        let _ = entered.send(());
+        let (lock, wake) = &*release;
+        let mut released = lock.lock().expect("the admission probe");
+        while !*released {
+            released = wake.wait(released).expect("the admission probe");
         }
     }
+}
+
+/// One admitted provider poll: leaving it (including by unwind) releases the cancellation wait.
+struct PollAdmission<'a> {
+    cancellation: &'a RoleCancellation,
+    call: &'a mut CallRegistration,
+}
+
+impl Drop for PollAdmission<'_> {
+    fn drop(&mut self) {
+        self.cancellation.end_poll(self.call);
+    }
+}
+
+/// Poll one role call under its phase's cancellation mark.
+///
+/// The mark is checked before the provider is polled; when the provider is pending the wake
+/// registration and the cancelled check are one critical section, and the registration is removed
+/// when the call answers. `None` is the cancelled outcome both drivers hand back.
+fn poll_cancellable<F: Future<Output = RoleReply>>(
+    work: F,
+    cancellation: Arc<RoleCancellation>,
+) -> impl Future<Output = Option<RoleReply>> {
+    let mut work = Box::pin(work);
+    let mut call = CallRegistration::default();
+    poll_fn(move |cx| {
+        // Admission and cancellation are serialized on the mark's one lock: no new provider poll
+        // starts once a cancellation returned, and an admitted poll is never preempted.
+        if cancellation.begin_poll(&mut call) {
+            return Poll::Ready(None);
+        }
+        // The admission exits on unwind too: a panicking provider must not leave the mark waiting
+        // for a poll that will never return.
+        let ready = {
+            let _admission = PollAdmission {
+                cancellation: &cancellation,
+                call: &mut call,
+            };
+            #[cfg(test)]
+            admission_probe::pause();
+            work.as_mut().poll(cx)
+        };
+        match ready {
+            Poll::Ready(reply) => {
+                cancellation.unpark(&call);
+                Poll::Ready(Some(reply))
+            }
+            Poll::Pending => {
+                if cancellation.park(&mut call, cx.waker().clone()) {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    })
 }
 
 /// The complete report of one run, read only from what the journal holds.
@@ -3623,7 +4047,7 @@ mod legacy_replay_tests {
             SpokeResult::Reject(reject) => panic!("the tenant did not open: {reject:?}"),
         };
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
-        match mindcore_spoke::entry::activation::activate(&authority.pool).await {
+        match mindcore_spoke::entry::activation::activate(&authority.connection).await {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the tenant did not activate: {reject:?}"),
         }
@@ -3811,5 +4235,757 @@ mod read_failure_tests {
             "a body that is not a candidate never changes: {body:?}"
         );
         assert_eq!(body.code, SpokeRejectCode::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod role_call_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Condvar;
+    use std::task::{Context, Wake, Waker};
+    use std::time::{Duration, Instant};
+
+    use mindcore_spi::{BlockingJoin, Completion, StructuredReasonRequest};
+
+    thread_local! {
+        /// Set by the test host executor's thread: the model of a host's ambient runtime context.
+        static HOST_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A provider future that answers on its second poll.
+    struct SecondPoll {
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl Future for SecondPoll {
+        type Output = RoleReply;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<RoleReply> {
+            let seen = self.polls.fetch_add(1, Ordering::SeqCst);
+            if seen == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready((7, Vec::new(), Ok(serde_json::json!({}))))
+        }
+    }
+
+    /// A call whose provider answers on its second poll is delivered, and its registration is
+    /// removed once the reply exists.
+    #[test]
+    fn a_role_call_answers_on_its_second_poll() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let cancellation = Arc::new(RoleCancellation::default());
+        let reply = futures_executor::block_on(poll_cancellable(
+            SecondPoll {
+                polls: Arc::clone(&polls),
+            },
+            Arc::clone(&cancellation),
+        ))
+        .expect("the second poll answered");
+        assert_eq!(reply.0, 7);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            cancellation.parked(),
+            0,
+            "completion removed the registration"
+        );
+    }
+
+    /// The phase's mark is what a parked provider waits on: once raised, the call is released
+    /// without another provider poll and its registration is gone.
+    #[test]
+    fn a_cancelled_call_stops_before_the_next_provider_poll() {
+        struct Parked {
+            polls: Arc<AtomicUsize>,
+            started: std::sync::mpsc::Sender<()>,
+        }
+
+        impl Future for Parked {
+            type Output = RoleReply;
+
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                let _ = self.started.send(());
+                Poll::Pending
+            }
+        }
+
+        let cancellation = Arc::new(RoleCancellation::default());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let thread = {
+            let cancellation = Arc::clone(&cancellation);
+            let polls = Arc::clone(&polls);
+            std::thread::spawn(move || {
+                futures_executor::block_on(poll_cancellable(
+                    Parked { polls, started },
+                    cancellation,
+                ))
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the provider was polled");
+        cancellation.cancel();
+        let answer = thread.join().expect("the call thread");
+        assert!(answer.is_none(), "a cancelled phase reads nothing back");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "the provider is not polled again"
+        );
+        assert_eq!(
+            cancellation.parked(),
+            0,
+            "the mark drained the registration"
+        );
+    }
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting() -> (Arc<CountingWaker>, Waker) {
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        (counter, waker)
+    }
+
+    /// A provider future that is pending until its third poll.
+    struct ThirdPoll {
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl Future for ThirdPoll {
+        type Output = RoleReply;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+            let seen = self.polls.fetch_add(1, Ordering::SeqCst);
+            if seen < 2 {
+                return Poll::Pending;
+            }
+            Poll::Ready((9, Vec::new(), Ok(serde_json::json!({}))))
+        }
+    }
+
+    /// A call that replaces its waker (A, then B) and is then cancelled wakes only the latest one
+    /// and leaves no registration; the cancelled call never polls the provider again.
+    #[test]
+    fn a_replaced_waker_wakes_only_the_latest_on_cancellation() {
+        let cancellation = Arc::new(RoleCancellation::default());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut wait = Box::pin(poll_cancellable(
+            ThirdPoll {
+                polls: Arc::clone(&polls),
+            },
+            Arc::clone(&cancellation),
+        ));
+        let (first, first_waker) = counting();
+        let (second, second_waker) = counting();
+
+        assert!(wait
+            .as_mut()
+            .poll(&mut Context::from_waker(&first_waker))
+            .is_pending());
+        assert_eq!(cancellation.parked(), 1);
+        assert!(wait
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_pending());
+        assert_eq!(
+            cancellation.parked(),
+            1,
+            "a second poll replaces the same call's registration"
+        );
+
+        cancellation.cancel();
+        assert_eq!(
+            second.0.load(Ordering::SeqCst),
+            1,
+            "the latest waker is woken"
+        );
+        assert_eq!(
+            first.0.load(Ordering::SeqCst),
+            0,
+            "the replaced waker is not woken"
+        );
+        assert_eq!(
+            cancellation.parked(),
+            0,
+            "the cancellation removed the registration"
+        );
+
+        let answer = wait.as_mut().poll(&mut Context::from_waker(&second_waker));
+        assert!(
+            matches!(answer, Poll::Ready(None)),
+            "the cancelled call answers nothing"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "the cancelled call never polls the provider again"
+        );
+    }
+
+    /// Releases a held admission window on every path, including a failing assertion.
+    struct ReleaseProbe(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for ReleaseProbe {
+        fn drop(&mut self) {
+            let (lock, wake) = &*self.0;
+            *lock.lock().expect("the admission probe") = true;
+            wake.notify_all();
+        }
+    }
+
+    /// A cancellation must start while the poll is admitted and the provider is not yet polled —
+    /// the test-only pause holds exactly that window — and must then wait for the admitted poll to
+    /// exit before returning. No new poll starts after it returns.
+    #[test]
+    fn a_cancellation_waits_for_an_admitted_provider_poll() {
+        struct CountingPending {
+            polls: Arc<AtomicUsize>,
+        }
+
+        impl Future for CountingPending {
+            type Output = RoleReply;
+
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                Poll::Pending
+            }
+        }
+
+        let cancellation = Arc::new(RoleCancellation::default());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        // Releases the pause on a failing assertion too, so the call and cancel threads end.
+        let _release_on_failure = ReleaseProbe(Arc::clone(&release));
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (done, done_rx) = std::sync::mpsc::channel();
+        let call = {
+            let cancellation = Arc::clone(&cancellation);
+            let polls = Arc::clone(&polls);
+            let release = Arc::clone(&release);
+            std::thread::spawn(move || {
+                admission_probe::arm((entered, Arc::clone(&release)));
+                let answer = futures_executor::block_on(poll_cancellable(
+                    CountingPending { polls },
+                    cancellation,
+                ));
+                let _ = done.send(answer);
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the poll was admitted");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "the provider is not polled yet when the cancellation starts"
+        );
+
+        let (cancelled, cancelled_rx) = std::sync::mpsc::channel();
+        let cancel = {
+            let cancellation = Arc::clone(&cancellation);
+            std::thread::spawn(move || {
+                cancellation.cancel();
+                let _ = cancelled.send(());
+            })
+        };
+        // Bounded wait on the mark itself: the cancellation has started, its flag is raised, and
+        // it is waiting for the paused admitted poll. `try_lock` keeps the outer deadline in
+        // charge: a blocked lock would let the cancellation hold this check indefinitely.
+        let cancelled = |cancellation: &RoleCancellation| -> bool {
+            cancellation
+                .state
+                .try_lock()
+                .map(|state| state.cancelled)
+                .unwrap_or(false)
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancelled(&cancellation) {
+            assert!(
+                Instant::now() < deadline,
+                "the cancellation mark was never raised"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "the provider is not polled while the cancellation waits"
+        );
+        assert!(
+            cancelled_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "the cancellation returned while the admitted poll was still paused"
+        );
+
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().expect("the admission probe") = true;
+            wake.notify_all();
+        }
+        cancelled_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the cancellation returned once the admitted poll exited");
+        cancel.join().expect("the cancellation thread");
+
+        let answer = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the call thread reported its answer");
+        assert!(answer.is_none(), "the cancelled phase reads nothing back");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "the admitted poll ran once; no poll starts after the cancellation returned"
+        );
+        call.join().expect("the call thread");
+    }
+
+    /// A host executor for the test: one plain thread per task, with the host context set on it.
+    struct HostCompletion;
+
+    impl Completion for HostCompletion {
+        fn complete(
+            &self,
+            task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            self.complete_erased(Box::pin(async move {
+                task.await;
+                Box::new(()) as Box<dyn Any + Send>
+            }))
+            .map(|_| ())
+        }
+
+        fn complete_erased(
+            &self,
+            task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            let (send, recv) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                HOST_CONTEXT.with(|context| context.set(true));
+                let _ = send.send(futures_executor::block_on(task));
+            });
+            recv.recv().map_err(|_| BlockingJoin::new(Box::new(())))
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            cleanup();
+        }
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        started: bool,
+        done: bool,
+        timed_out: bool,
+    }
+
+    /// A provider that records the host context it ran in and, when `waits`, gates on the other.
+    struct Provider {
+        waits: bool,
+        gate: Arc<(Mutex<GateState>, Condvar)>,
+        seen: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Reasoner for Provider {
+        async fn reason_structured(
+            &self,
+            _request: StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            if HOST_CONTEXT.with(|context| context.get()) {
+                self.seen.fetch_add(1, Ordering::SeqCst);
+            }
+            let (lock, wake) = &*self.gate;
+            if self.waits {
+                let mut state = lock.lock().expect("the provider gate");
+                state.started = true;
+                wake.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !state.done && !state.timed_out {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        state.timed_out = true;
+                        break;
+                    }
+                    let (next, timeout) =
+                        wake.wait_timeout(state, left).expect("the provider gate");
+                    state = next;
+                    if timeout.timed_out() && !state.done {
+                        state.timed_out = true;
+                    }
+                }
+            } else {
+                let mut state = lock.lock().expect("the provider gate");
+                state.done = true;
+                wake.notify_all();
+            }
+            Ok(serde_json::json!({ "claims": [] }))
+        }
+    }
+
+    /// A host completion carries the host's own context into the role call, and one gated call does
+    /// not hold back another call submitted through the same host facility.
+    #[test]
+    fn a_host_completion_keeps_its_context_and_independent_progress() {
+        let services = HostServices::single_threaded().with_completion(Arc::new(HostCompletion));
+        assert!(
+            !services.completion_is_inline(),
+            "the fixture installed an executor"
+        );
+        let gate: Arc<(Mutex<GateState>, Condvar)> =
+            Arc::new((Mutex::new(GateState::default()), Condvar::new()));
+        let seen = Arc::new(AtomicUsize::new(0));
+
+        let gated: Arc<dyn Reasoner> = Arc::new(Provider {
+            waits: true,
+            gate: Arc::clone(&gate),
+            seen: Arc::clone(&seen),
+        });
+        let free: Arc<dyn Reasoner> = Arc::new(Provider {
+            waits: false,
+            gate: Arc::clone(&gate),
+            seen: Arc::clone(&seen),
+        });
+
+        let thread = {
+            let services = services.clone();
+            let reasoner = Arc::clone(&gated);
+            std::thread::spawn(move || {
+                let cancellation = Arc::new(RoleCancellation::default());
+                drive_role_call(
+                    &services,
+                    Role::Extractor,
+                    &reasoner,
+                    "{}".to_owned(),
+                    1,
+                    Vec::new(),
+                    &cancellation,
+                )
+            })
+        };
+        {
+            let (lock, wake) = &*gate;
+            let mut state = lock.lock().expect("the provider gate");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !state.started {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "the gated provider never started");
+                let (next, _) = wake.wait_timeout(state, left).expect("the provider gate");
+                state = next;
+            }
+        }
+
+        let cancellation = Arc::new(RoleCancellation::default());
+        let free_reply = drive_role_call(
+            &services,
+            Role::Extractor,
+            &free,
+            "{}".to_owned(),
+            2,
+            Vec::new(),
+            &cancellation,
+        )
+        .expect("the second host call answered")
+        .expect("the second reply is delivered");
+        assert_eq!(free_reply.0, 2);
+
+        let gated_reply = thread
+            .join()
+            .expect("the gated call thread")
+            .expect("the gated host call answered")
+            .expect("the gated reply is delivered");
+        assert_eq!(gated_reply.0, 1);
+        assert!(
+            !gate.0.lock().expect("the provider gate").timed_out,
+            "the gated call never held back the other"
+        );
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            2,
+            "both providers ran in the host executor's context"
+        );
+    }
+
+    /// A host executor that holds the submitted task until the test releases it.
+    struct GatedCompletion {
+        state: Arc<(Mutex<GatedState>, Condvar)>,
+    }
+
+    #[derive(Default)]
+    struct GatedState {
+        waiting: bool,
+        released: bool,
+    }
+
+    impl Completion for GatedCompletion {
+        fn complete(
+            &self,
+            task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            self.complete_erased(Box::pin(async move {
+                task.await;
+                Box::new(()) as Box<dyn Any + Send>
+            }))
+            .map(|_| ())
+        }
+
+        fn complete_erased(
+            &self,
+            task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            let (send, recv) = std::sync::mpsc::channel();
+            let state = Arc::clone(&self.state);
+            std::thread::spawn(move || {
+                HOST_CONTEXT.with(|context| context.set(true));
+                {
+                    let (lock, wake) = &*state;
+                    let mut gated = lock.lock().expect("the gated host");
+                    gated.waiting = true;
+                    wake.notify_all();
+                    while !gated.released {
+                        gated = wake.wait(gated).expect("the gated host");
+                    }
+                }
+                let _ = send.send(futures_executor::block_on(task));
+            });
+            recv.recv().map_err(|_| BlockingJoin::new(Box::new(())))
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            cleanup();
+        }
+    }
+
+    /// A provider that counts its polls and answers immediately.
+    struct CountingProvider {
+        polls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Reasoner for CountingProvider {
+        async fn reason_structured(
+            &self,
+            _request: StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({ "claims": [] }))
+        }
+    }
+
+    /// A provider whose poll never answers on its own: only its phase can end the call.
+    struct ForeverPending {
+        polls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Reasoner for ForeverPending {
+        async fn reason_structured(
+            &self,
+            _request: StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            struct Parked {
+                polls: Arc<AtomicUsize>,
+            }
+
+            impl Future for Parked {
+                type Output = ();
+
+                fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                    self.polls.fetch_add(1, Ordering::SeqCst);
+                    Poll::Pending
+                }
+            }
+
+            Parked {
+                polls: Arc::clone(&self.polls),
+            }
+            .await;
+            Ok(serde_json::json!({ "claims": [] }))
+        }
+    }
+
+    /// A phase cancelled after the host accepted the task but before its first poll: the submitted
+    /// future observes the mark first, so the provider is never polled, and the task is released.
+    #[test]
+    fn a_host_call_cancelled_before_its_first_poll_never_polls_the_provider() {
+        let gated = Arc::new((Mutex::new(GatedState::default()), Condvar::new()));
+        let services = HostServices::single_threaded().with_completion(Arc::new(GatedCompletion {
+            state: Arc::clone(&gated),
+        }));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn Reasoner> = Arc::new(CountingProvider {
+            polls: Arc::clone(&polls),
+        });
+        let cancellation = Arc::new(RoleCancellation::default());
+
+        let thread = {
+            let services = services.clone();
+            let provider = Arc::clone(&provider);
+            let cancellation = Arc::clone(&cancellation);
+            std::thread::spawn(move || {
+                drive_role_call(
+                    &services,
+                    Role::Extractor,
+                    &provider,
+                    "{}".to_owned(),
+                    1,
+                    Vec::new(),
+                    &cancellation,
+                )
+            })
+        };
+        {
+            let (lock, wake) = &*gated;
+            let mut state = lock.lock().expect("the gated host");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !state.waiting {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "the host never accepted the task");
+                let (next, _) = wake.wait_timeout(state, left).expect("the gated host");
+                state = next;
+            }
+        }
+        cancellation.cancel();
+        {
+            let (lock, wake) = &*gated;
+            let mut state = lock.lock().expect("the gated host");
+            state.released = true;
+            wake.notify_all();
+        }
+
+        let outcome = thread
+            .join()
+            .expect("the host task was released")
+            .expect("the host call answered");
+        assert!(outcome.is_none(), "the cancelled phase reads nothing back");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "the provider was never polled"
+        );
+    }
+
+    /// A host executor that reports the moment the submitted future first returns `Pending`, which
+    /// is after the call's registration is in place.
+    struct SignallingCompletion {
+        pending: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    }
+
+    impl Completion for SignallingCompletion {
+        fn complete(
+            &self,
+            task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> Result<(), BlockingJoin> {
+            self.complete_erased(Box::pin(async move {
+                task.await;
+                Box::new(()) as Box<dyn Any + Send>
+            }))
+            .map(|_| ())
+        }
+
+        fn complete_erased(
+            &self,
+            task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+        ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+            let (send, recv) = std::sync::mpsc::channel();
+            let pending = Arc::clone(&self.pending);
+            std::thread::spawn(move || {
+                HOST_CONTEXT.with(|context| context.set(true));
+                let mut task = task;
+                let mut signalled = false;
+                let instrumented = std::future::poll_fn(move |cx| match task.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        if !signalled {
+                            signalled = true;
+                            if let Some(pending) = pending.lock().expect("the pending hook").take()
+                            {
+                                let _ = pending.send(());
+                            }
+                        }
+                        Poll::Pending
+                    }
+                    ready => ready,
+                });
+                let _ = send.send(futures_executor::block_on(instrumented));
+            });
+            recv.recv().map_err(|_| BlockingJoin::new(Box::new(())))
+        }
+
+        fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+            cleanup();
+        }
+    }
+
+    /// A phase cancelled only after the host-submitted future truly returned `Pending` (its
+    /// registration complete): the call is woken, observes the mark, and stops at that one poll.
+    #[test]
+    fn a_host_call_cancelled_after_pending_stops_after_one_poll() {
+        let pending = Arc::new(Mutex::new(None));
+        let (signalled, signalled_rx) = std::sync::mpsc::channel();
+        *pending.lock().expect("the pending hook") = Some(signalled);
+        let services =
+            HostServices::single_threaded().with_completion(Arc::new(SignallingCompletion {
+                pending: Arc::clone(&pending),
+            }));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn Reasoner> = Arc::new(ForeverPending {
+            polls: Arc::clone(&polls),
+        });
+        let cancellation = Arc::new(RoleCancellation::default());
+        let (done, done_rx) = std::sync::mpsc::channel();
+
+        let thread = {
+            let services = services.clone();
+            let provider = Arc::clone(&provider);
+            let cancellation = Arc::clone(&cancellation);
+            std::thread::spawn(move || {
+                let outcome = drive_role_call(
+                    &services,
+                    Role::Extractor,
+                    &provider,
+                    "{}".to_owned(),
+                    2,
+                    Vec::new(),
+                    &cancellation,
+                );
+                let _ = done.send(outcome);
+            })
+        };
+        signalled_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the submitted future returned Pending and registered");
+        cancellation.cancel();
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the host task was released")
+            .expect("the host call answered");
+        thread.join().expect("the call thread");
+        assert!(outcome.is_none(), "the cancelled phase reads nothing back");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "the provider is not polled after the cancellation"
+        );
+        assert_eq!(
+            cancellation.parked(),
+            0,
+            "the mark drained the registration"
+        );
     }
 }

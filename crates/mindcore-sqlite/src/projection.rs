@@ -11,12 +11,14 @@
 //! fence that did not hold, and a lost fence commits nothing.
 //!
 //! The tables carry no tenant column — the database file is the tenant — so each function takes the
-//! tenant's pool and nothing else selects rows. No store read happens here: the caller supplies the
+//! tenant's one connection and nothing else selects rows. No store read happens here: the caller supplies the
 //! compiled rows, so a file-store call is never issued while a transaction is open.
 
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::sqlite::{Sqlite, SqliteConnection};
-use sqlx::{AssertSqlSafe, Connection, Row, SqlitePool};
+use sqlx::sqlite::SqliteConnection;
+use sqlx::{AssertSqlSafe, Row};
+
+use crate::connection::{ConnectionHandle, ConnectionLease};
 
 /// The seam a unit test uses to hold one projection read between its document row and its
 /// sections, so a replacement committed in that window proves the read is one snapshot.
@@ -216,33 +218,30 @@ pub struct StoredProjection {
 /// replacement committed by another process between them is never half-visible: the caller sees
 /// every row of one version or the state that preceded it, never old documents beside new sections.
 ///
-/// **Never call this from inside a transaction on the same single-connection pool.** It takes its
-/// own connection for the read's duration, and a tenant pool holds one (`tenants.rs`), so a caller
-/// already inside a transaction deadlocks against itself — a failure it cannot see from outside.
+/// **Never call this from inside a transaction on the same single connection.** It takes its own
+/// lease for the read's duration, and a tenant handle owns one connection (`tenants.rs`), so a
+/// caller already inside a transaction deadlocks against itself — a failure it cannot see from
+/// outside.
 /// A caller holding a transaction calls [`read_document_in`] instead.
 ///
 /// `None` when the document has no projected row.
 pub async fn read_document(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<Option<StoredProjection>> {
-    let mut conn = match pool.acquire().await {
-        Ok(conn) => conn,
-        Err(error) => return storage("a connection could not be taken from the pool", &error),
-    };
-    let mut tx = match conn.begin_with("BEGIN DEFERRED").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the projection read could not be started", &error),
-    };
-    let stored = match read_document_in(&mut tx, collection, entry_id).await {
+    let mut lease = ok!(acquire(connection).await);
+    if let Err(error) = lease.begin_transaction("BEGIN DEFERRED").await {
+        return storage("the projection read could not be started", &error);
+    }
+    let stored = match read_document_in(&mut lease, collection, entry_id).await {
         SpokeResult::Ok(stored) => stored,
         SpokeResult::Reject(reject) => {
-            let _ = tx.rollback().await;
+            let _ = lease.rollback_transaction().await;
             return SpokeResult::Reject(reject);
         }
     };
-    if let Err(error) = tx.rollback().await {
+    if let Err(error) = lease.rollback_transaction().await {
         return storage("the projection read could not be ended", &error);
     }
     SpokeResult::Ok(stored)
@@ -419,17 +418,18 @@ pub async fn read_document_in(
 /// derived rows were dropped — the state a rebuild starts from — still answers here, and the
 /// classification it feeds must see it.
 pub async fn read_cursor(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<Option<Cursor>> {
+    let mut lease = ok!(acquire(connection).await);
     let row = sqlx::query(
         "SELECT projected_version, projected_commit, compiler_version, index_ready \
          FROM projection_cursors WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *lease)
     .await;
     match row {
         Ok(Some(row)) => SpokeResult::Ok(Some(Cursor {
@@ -560,12 +560,15 @@ pub async fn record_refresh(
 }
 
 /// Every target whose derived refresh is still owed, in key order.
-pub async fn read_pending_refreshes(pool: &SqlitePool) -> SpokeResult<Vec<(String, String, u64)>> {
+pub async fn read_pending_refreshes(
+    connection: &ConnectionHandle,
+) -> SpokeResult<Vec<(String, String, u64)>> {
+    let mut lease = ok!(acquire(connection).await);
     let rows = sqlx::query(
         "SELECT collection, entry_id, version FROM projection_refresh_pending \
          ORDER BY collection, entry_id",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *lease)
     .await;
     let rows = match rows {
         Ok(rows) => rows,
@@ -585,21 +588,21 @@ pub async fn read_pending_refreshes(pool: &SqlitePool) -> SpokeResult<Vec<(Strin
 /// this call names a different version, so its obligation survives — deleting by target alone
 /// would discard work no refresh has done.
 pub async fn clear_refreshes(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     discharged: &[(String, String, u64)],
 ) -> SpokeResult<()> {
     if discharged.is_empty() {
         return SpokeResult::Ok(());
     }
-    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the refresh transaction could not be started", &error),
-    };
+    let mut lease = ok!(acquire(connection).await);
+    if let Err(error) = lease.begin_transaction("BEGIN IMMEDIATE").await {
+        return storage("the refresh transaction could not be started", &error);
+    }
     for (collection, entry_id, version) in discharged {
         let stored = match stored_integer(*version, "version") {
             SpokeResult::Ok(stored) => stored,
             SpokeResult::Reject(reject) => {
-                let _ = tx.rollback().await;
+                let _ = lease.rollback_transaction().await;
                 return SpokeResult::Reject(reject);
             }
         };
@@ -610,14 +613,14 @@ pub async fn clear_refreshes(
         .bind(collection)
         .bind(entry_id)
         .bind(stored)
-        .execute(&mut *tx)
+        .execute(&mut *lease)
         .await
         {
-            let _ = tx.rollback().await;
+            let _ = lease.rollback_transaction().await;
             return storage("a discharged refresh could not be cleared", &error);
         }
     }
-    match tx.commit().await {
+    match lease.commit_transaction().await {
         Ok(()) => SpokeResult::Ok(()),
         Err(error) => storage("the refresh transaction could not be committed", &error),
     }
@@ -634,13 +637,14 @@ pub async fn clear_refreshes(
 /// names a rebuild that rolled back and no reader sees rows at one compiler beside a stamp for
 /// another.
 ///
-/// No file-store call is issued here — the caller supplies the compiled rows — so the pool's single
+/// No file-store call is issued here — the caller supplies the compiled rows — so the tenant's one
 /// connection is never held across store I/O.
 pub async fn replace_document(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     predecessor: Option<&CursorFence>,
     rows: &ProjectionRows,
 ) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
     let document = &rows.document;
     let next = Cursor {
         version: document.version,
@@ -648,13 +652,12 @@ pub async fn replace_document(
         compiler: document.compiler.clone(),
         index_ready: index_ready(rows),
     };
-    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the projection transaction could not be started", &error),
-    };
+    if let Err(error) = lease.begin_transaction("BEGIN IMMEDIATE").await {
+        return storage("the projection transaction could not be started", &error);
+    }
 
     let held = match advance_cursor(
-        &mut tx,
+        &mut lease,
         (&document.collection, &document.entry_id),
         predecessor,
         &next,
@@ -662,13 +665,13 @@ pub async fn replace_document(
     .await
     {
         SpokeResult::Ok(held) => held,
-        SpokeResult::Reject(reject) => return rollback(tx, Some(reject)).await,
+        SpokeResult::Reject(reject) => return rollback(&mut lease, Some(reject)).await,
     };
     if !held {
-        return rollback(tx, None).await;
+        return rollback(&mut lease, None).await;
     }
-    if let SpokeResult::Reject(reject) = write_rows(&mut tx, rows).await {
-        return rollback(tx, Some(reject)).await;
+    if let SpokeResult::Reject(reject) = write_rows(&mut lease, rows).await {
+        return rollback(&mut lease, Some(reject)).await;
     }
     // The advance and the refresh it owes commit together: a walk that dies after this point
     // leaves an obligation some later access discharges, never an advance nobody knows about.
@@ -679,21 +682,21 @@ pub async fn replace_document(
     let advanced = predecessor.is_none_or(|fence| fence.version != document.version);
     if advanced {
         if let SpokeResult::Reject(reject) = record_refresh(
-            &mut tx,
+            &mut lease,
             (&document.collection, &document.entry_id),
             document.version,
         )
         .await
         {
-            return rollback(tx, Some(reject)).await;
+            return rollback(&mut lease, Some(reject)).await;
         }
     }
     if predecessor.is_some_and(|fence| fence.compiler != next.compiler) {
-        if let SpokeResult::Reject(reject) = stamp_compiler(&mut tx, &next.compiler).await {
-            return rollback(tx, Some(reject)).await;
+        if let SpokeResult::Reject(reject) = stamp_compiler(&mut lease, &next.compiler).await {
+            return rollback(&mut lease, Some(reject)).await;
         }
     }
-    match tx.commit().await {
+    match lease.commit_transaction().await {
         Ok(()) => SpokeResult::Ok(true),
         Err(error) => storage("the projection transaction could not be committed", &error),
     }
@@ -889,10 +892,11 @@ async fn write_index(conn: &mut SqliteConnection, rows: &ProjectionRows) -> Spok
 /// the fence still runs first, so an apply that landed in the meantime wins and this commits
 /// nothing.
 pub async fn replace_index(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     predecessor: Option<&CursorFence>,
     rows: &ProjectionRows,
 ) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
     let document = &rows.document;
     let next = Cursor {
         version: document.version,
@@ -900,13 +904,12 @@ pub async fn replace_index(
         compiler: document.compiler.clone(),
         index_ready: index_ready(rows),
     };
-    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the reindex transaction could not be started", &error),
-    };
+    if let Err(error) = lease.begin_transaction("BEGIN IMMEDIATE").await {
+        return storage("the reindex transaction could not be started", &error);
+    }
 
     let held = match advance_cursor(
-        &mut tx,
+        &mut lease,
         (&document.collection, &document.entry_id),
         predecessor,
         &next,
@@ -914,10 +917,10 @@ pub async fn replace_index(
     .await
     {
         SpokeResult::Ok(held) => held,
-        SpokeResult::Reject(reject) => return rollback(tx, Some(reject)).await,
+        SpokeResult::Reject(reject) => return rollback(&mut lease, Some(reject)).await,
     };
     if !held {
-        return rollback(tx, None).await;
+        return rollback(&mut lease, None).await;
     }
     for statement in [
         "DELETE FROM document_index WHERE collection = ?1 AND entry_id = ?2",
@@ -926,11 +929,11 @@ pub async fn replace_index(
         if let Err(error) = sqlx::query(statement)
             .bind(&document.collection)
             .bind(&document.entry_id)
-            .execute(&mut *tx)
+            .execute(&mut *lease)
             .await
         {
             return rollback(
-                tx,
+                &mut lease,
                 Some(SpokeReject {
                     code: SpokeRejectCode::InternalError,
                     message: format!(
@@ -942,13 +945,13 @@ pub async fn replace_index(
             .await;
         }
     }
-    if let SpokeResult::Reject(reject) = write_index(&mut tx, rows).await {
-        return rollback(tx, Some(reject)).await;
+    if let SpokeResult::Reject(reject) = write_index(&mut lease, rows).await {
+        return rollback(&mut lease, Some(reject)).await;
     }
     // A reindex rewrites one version's index rows and advances nothing (§3.4), so it owes no
     // refresh: no successor moved. A row already standing for this target is untouched — its own
     // obligation is discharged by the refresh that reads it, at the version it names.
-    match tx.commit().await {
+    match lease.commit_transaction().await {
         Ok(()) => SpokeResult::Ok(true),
         Err(error) => storage("the reindex transaction could not be committed", &error),
     }
@@ -959,11 +962,13 @@ pub async fn replace_index(
 /// The names are `DERIVED_SET ∩ sqlite_master`: a name listed before its migration landed is
 /// skipped rather than refused, so a rebuild is safe on a tenant that has `0005` without `0006`
 /// (compass D17). Authoritative tables are not in the constant, so no drop here can reach one.
-pub async fn drop_derived(pool: &SqlitePool) -> SpokeResult<Vec<String>> {
-    let present: Result<Vec<String>, sqlx::Error> =
+pub async fn drop_derived(connection: &ConnectionHandle) -> SpokeResult<Vec<String>> {
+    let present: Result<Vec<String>, sqlx::Error> = {
+        let mut lease = ok!(acquire(connection).await);
         sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .fetch_all(pool)
-            .await;
+            .fetch_all(&mut *lease)
+            .await
+    };
     let present = match present {
         Ok(names) => names,
         Err(error) => return storage("the database's table names could not be listed", &error),
@@ -973,7 +978,7 @@ pub async fn drop_derived(pool: &SqlitePool) -> SpokeResult<Vec<String>> {
         .copied()
         .filter(|name| present.iter().any(|present| present == name))
         .collect();
-    drop_tables(pool, &held).await
+    drop_tables(connection, &held).await
 }
 
 /// Delete every named table's rows in one transaction, so a drop is all-or-nothing.
@@ -981,29 +986,29 @@ pub async fn drop_derived(pool: &SqlitePool) -> SpokeResult<Vec<String>> {
 /// A drop that commits table by table leaves an interrupted rebuild with documents but no
 /// sections — a state `read_document` would answer as projected. One transaction means a failure
 /// anywhere leaves every derived row exactly as it was.
-async fn drop_tables(pool: &SqlitePool, names: &[&str]) -> SpokeResult<Vec<String>> {
+async fn drop_tables(connection: &ConnectionHandle, names: &[&str]) -> SpokeResult<Vec<String>> {
     if names.is_empty() {
         return SpokeResult::Ok(Vec::new());
     }
-    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the rebuild transaction could not be started", &error),
-    };
+    let mut lease = ok!(acquire(connection).await);
+    if let Err(error) = lease.begin_transaction("BEGIN IMMEDIATE").await {
+        return storage("the rebuild transaction could not be started", &error);
+    }
     for name in names {
         // The names are this module's constant, never a caller's input.
         let statement = format!("DELETE FROM \"{name}\"");
         if let Err(error) = sqlx::query(AssertSqlSafe(statement))
-            .execute(&mut *tx)
+            .execute(&mut *lease)
             .await
         {
-            let _ = tx.rollback().await;
+            let _ = lease.rollback_transaction().await;
             return storage(
                 &format!("the derived table {name} could not be dropped"),
                 &error,
             );
         }
     }
-    match tx.commit().await {
+    match lease.commit_transaction().await {
         Ok(()) => SpokeResult::Ok(names.iter().map(|name| (*name).to_string()).collect()),
         Err(error) => storage("the rebuild transaction could not be committed", &error),
     }
@@ -1011,10 +1016,10 @@ async fn drop_tables(pool: &SqlitePool, names: &[&str]) -> SpokeResult<Vec<Strin
 
 /// End the transaction without committing, answering `held = false` when nothing was refused.
 async fn rollback(
-    tx: sqlx::Transaction<'_, Sqlite>,
+    lease: &mut ConnectionLease,
     rejection: Option<SpokeReject>,
 ) -> SpokeResult<bool> {
-    match (tx.rollback().await, rejection) {
+    match (lease.rollback_transaction().await, rejection) {
         (Err(error), None) => storage("the projection transaction could not be ended", &error),
         (_, Some(reject)) => SpokeResult::Reject(reject),
         (Ok(()), None) => SpokeResult::Ok(false),
@@ -1067,6 +1072,18 @@ fn corrupt<T>(column: &str, value: &str) -> SpokeResult<T> {
         format!("stored {column} {value:?} is not a value this layer writes"),
         None,
     )
+}
+
+/// Takes the store's one connection, or answers the shared refusal for a contended store.
+async fn acquire(connection: &ConnectionHandle) -> SpokeResult<ConnectionLease> {
+    match connection.acquire().await {
+        Ok(lease) => SpokeResult::Ok(lease),
+        Err(error) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the store connection could not be acquired: {error}"),
+            None,
+        ),
+    }
 }
 
 fn storage<T>(context: &str, error: &sqlx::Error) -> SpokeResult<T> {
@@ -1135,11 +1152,21 @@ mod tests {
         }
     }
 
-    async fn pool_on(path: &Path) -> SqlitePool {
+    /// The store's owned connection on a migrated file, for the fixture statements.
+    async fn connection_on(path: &Path) -> ConnectionHandle {
         crate::store::MindStore::open(path)
             .await
             .expect("a migrated store")
-            .pool()
+            .connection()
+    }
+
+    /// Runs one fixture statement on the fixture's own connection.
+    async fn execute(connection: &ConnectionHandle, sql: &str) {
+        let mut lease = connection.acquire().await.expect("a lease");
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut *lease)
+            .await
+            .expect("the fixture statement");
     }
 
     /// Readiness is coverage: a set is ready only when the index rows name exactly the sections the
@@ -1192,13 +1219,13 @@ mod tests {
     #[tokio::test]
     async fn a_partially_covered_step_records_an_unready_cursor() {
         let temp = tempfile::TempDir::with_prefix("projection-ready").expect("a temporary root");
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
 
         let mut partial = rows(1, COMMIT_1);
         partial.section_index.pop();
-        expect_ok(replace_document(&pool, None, &partial).await, "apply");
+        expect_ok(replace_document(&connection, None, &partial).await, "apply");
         assert!(
-            !expect_ok(read_cursor(&pool, "c1", "spec.a").await, "cursor")
+            !expect_ok(read_cursor(&connection, "c1", "spec.a").await, "cursor")
                 .expect("a cursor")
                 .index_ready,
             "a partially covered step is not index-ready"
@@ -1210,12 +1237,12 @@ mod tests {
     #[tokio::test]
     async fn a_reindex_rewrites_the_index_rows_and_no_content_row() {
         let temp = tempfile::TempDir::with_prefix("projection-reindex").expect("a temporary root");
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
 
         let mut partial = rows(1, COMMIT_1);
         partial.document_index = None;
         partial.section_index.clear();
-        expect_ok(replace_document(&pool, None, &partial).await, "apply");
+        expect_ok(replace_document(&connection, None, &partial).await, "apply");
 
         // Every content table, every event: a same-value UPDATE is a write, and only a trigger
         // can see one.
@@ -1230,12 +1257,13 @@ mod tests {
             ("vectors_guard_insert", "BEFORE INSERT ON", "vectors"),
             ("vectors_guard_update", "BEFORE UPDATE ON", "vectors"),
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "CREATE TRIGGER {name} {event} {table} BEGIN SELECT RAISE(ABORT, 'a reindex wrote {table}'); END;"
-            )))
-            .execute(&pool)
-            .await
-            .expect("the content-row guard armed");
+            execute(
+                &connection,
+                &format!(
+                    "CREATE TRIGGER {name} {event} {table} BEGIN SELECT RAISE(ABORT, 'a reindex wrote {table}'); END;"
+                ),
+            )
+            .await;
         }
 
         // The reindex carries the stored content set through and repairs the index half only, so
@@ -1246,7 +1274,7 @@ mod tests {
         assert!(
             expect_ok(
                 replace_index(
-                    &pool,
+                    &connection,
                     Some(&CursorFence {
                         version: 1,
                         commit: COMMIT_1.to_string(),
@@ -1260,7 +1288,7 @@ mod tests {
             "the fence holds for the cursor's own triple"
         );
 
-        let after = expect_ok(read_document(&pool, "c1", "spec.a").await, "after")
+        let after = expect_ok(read_document(&connection, "c1", "spec.a").await, "after")
             .expect("the document is projected");
         assert_eq!(after.document, partial.document);
         assert_eq!(after.sections, partial.sections);
@@ -1275,13 +1303,13 @@ mod tests {
     async fn a_reindex_under_a_lost_fence_writes_nothing() {
         let temp =
             tempfile::TempDir::with_prefix("projection-reindex-lost").expect("a temporary root");
-        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let connection = connection_on(&temp.path().join("authority.sqlite3")).await;
 
         let mut partial = rows(1, COMMIT_1);
         partial.document_index = None;
         partial.section_index.clear();
-        expect_ok(replace_document(&pool, None, &partial).await, "apply");
-        let before = expect_ok(read_document(&pool, "c1", "spec.a").await, "before")
+        expect_ok(replace_document(&connection, None, &partial).await, "apply");
+        let before = expect_ok(read_document(&connection, "c1", "spec.a").await, "before")
             .expect("the document is projected");
 
         let stale = CursorFence {
@@ -1291,14 +1319,14 @@ mod tests {
         };
         assert!(
             !expect_ok(
-                replace_index(&pool, Some(&stale), &rows(1, COMMIT_1)).await,
+                replace_index(&connection, Some(&stale), &rows(1, COMMIT_1)).await,
                 "lost fence"
             ),
             "the fence refuses a predecessor that is not the cursor"
         );
         assert_eq!(
             Some(before),
-            expect_ok(read_document(&pool, "c1", "spec.a").await, "after"),
+            expect_ok(read_document(&connection, "c1", "spec.a").await, "after"),
             "a lost fence writes nothing"
         );
     }
@@ -1310,14 +1338,14 @@ mod tests {
     /// removing the wrapper lets the second half of the read see the replacement and the answer
     /// becomes half-old, half-new.
     #[tokio::test]
-    async fn a_pool_read_answers_one_version_when_a_replacement_lands_between_its_statements() {
+    async fn a_connection_read_answers_one_version_when_a_replacement_lands_between_its_statements()
+    {
         let temp = tempfile::TempDir::with_prefix("projection-snapshot").expect("a temporary root");
         let path = temp.path().join("authority.sqlite3");
-        // Two stores on one file are two pools, hence two connections: the writer's commit is a
-        // second connection's commit, the shape the single-connection tenant pool admits only from
-        // a second process.
-        let reader = pool_on(&path).await;
-        let writer = pool_on(&path).await;
+        // Two stores on one file are two owned connections: the writer's commit is a second
+        // connection's commit, the shape a single tenant database admits only from a second process.
+        let reader = connection_on(&path).await;
+        let writer = connection_on(&path).await;
 
         expect_ok(
             replace_document(&writer, None, &rows(1, COMMIT_1)).await,

@@ -38,9 +38,10 @@ use mindcore_sqlite::derived_views::{
     Inbound, Owner, ReviewItem, Supersedes,
 };
 use mindcore_sqlite::projection::{self, clear_refreshes, read_pending_refreshes};
+use mindcore_sqlite::{ConnectionHandle, ConnectionLease};
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{Row, SqliteConnection};
 
 macro_rules! ok {
     ($result:expr) => {
@@ -181,7 +182,7 @@ impl Retained {
 /// and every unpublished target is a member of one `lineage_target_unpublished` row, because the
 /// finding kind and its section are the same for all of them and the join key admits one such row.
 pub async fn evidence_for(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     document: &DocumentRef,
     lineage: &[Retained],
@@ -193,7 +194,7 @@ pub async fn evidence_for(
         return SpokeResult::Ok(Computed::default());
     }
     let anchors = {
-        let mut connection = ok!(acquire(pool).await);
+        let mut connection = ok!(acquire(connection).await);
         ok!(anchors_on(&mut connection, document).await)
     };
     computed_of(store, document, head.version, &anchors, lineage).await
@@ -352,14 +353,14 @@ pub enum Gap {
 /// (`projection::drop_derived`) and calls this for each document, so no authority is left with an
 /// empty derived set and no evidence to refill it.
 pub async fn rebuild(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     document: &DocumentRef,
     lineage: &[Retained],
 ) -> SpokeResult<Rebuild> {
-    let computed = ok!(evidence_for(pool, store, document, lineage).await);
+    let computed = ok!(evidence_for(connection, store, document, lineage).await);
     ok!(replace_evidence(
-        pool,
+        connection,
         &document.collection,
         &document.entry_id,
         &computed.rows,
@@ -369,13 +370,13 @@ pub async fn rebuild(
     // rows above: a no-drift pass deletes rows and keeps the shapes — one per anchor it could
     // classify, whether or not any finding survived.
     ok!(write_cited_shapes(
-        pool,
+        connection,
         &document.collection,
         &document.entry_id,
         &computed.cited,
     )
     .await);
-    let mut rebuild = ok!(join_decisions(pool, document).await);
+    let mut rebuild = ok!(join_decisions(connection, document).await);
     rebuild.unclassifiable = computed.unclassifiable;
     SpokeResult::Ok(rebuild)
 }
@@ -478,14 +479,14 @@ fn binding_id(retained: &Retained, binding: &mindcore_spi::knowledge::LineageBin
 /// would answer "no targets" after a rebuild and leave a stale successor. Upgrade to a cursor on the
 /// listing when record counts make the listing measurable (S12).
 async fn write_index(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     records: &[Retained],
 ) -> SpokeResult<Vec<Inbound>> {
     let settled = ok!(settled_records(store, records).await);
     let rows = index_of(&settled);
-    ok!(replace_inbound(pool, &rows).await);
-    ok!(replace_supersedes(pool, &supersedes_of(&settled)).await);
+    ok!(replace_inbound(connection, &rows).await);
+    ok!(replace_supersedes(connection, &supersedes_of(&settled)).await);
     SpokeResult::Ok(rows)
 }
 
@@ -500,11 +501,11 @@ async fn write_index(
 /// derives; a caller that also needs the rows should pass them rather than rebuilding twice
 /// (`write_index` writes the table as a side effect, which a rebuild has just emptied).
 pub async fn inbound_index(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     records: &[Retained],
 ) -> SpokeResult<Vec<Inbound>> {
-    write_index(pool, store, records).await
+    write_index(connection, store, records).await
 }
 
 /// Refreshes the source findings of every document whose projection advanced (§5.2).
@@ -531,7 +532,7 @@ pub async fn inbound_index(
 /// finding keeps its key, which names the source's version and never the target's, so a joined
 /// review decision follows it.
 pub async fn refresh<F, Fut>(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     advanced: &[(DocumentRef, u64)],
     shape_of: F,
@@ -540,7 +541,7 @@ where
     F: Fn(&DocumentRef, u64) -> Fut,
     Fut: Future<Output = SpokeResult<ProjectedShape>>,
 {
-    let pending = ok!(read_pending_refreshes(pool).await);
+    let pending = ok!(read_pending_refreshes(connection).await);
     // Kept as the exact triples this pass observed, not just as documents: the clear below is
     // conditional on the version too, so an advance that rewrote a row while this pass ran keeps
     // its own obligation.
@@ -563,7 +564,7 @@ where
         return SpokeResult::Ok(Vec::new());
     }
     let records = ok!(retained(store).await);
-    let index = ok!(write_index(pool, store, &records).await);
+    let index = ok!(write_index(connection, store, &records).await);
     let moved: BTreeSet<&DocumentRef> = owed.keys().collect();
     let mut sources: BTreeSet<DocumentRef> = BTreeSet::new();
     for row in &index {
@@ -581,7 +582,7 @@ where
     let mut rebuilt = Vec::with_capacity(sources.len());
     for source in &sources {
         rebuilt.push(ok!(refresh_source(
-            pool, store, source, &records, &shape_of
+            connection, store, source, &records, &shape_of
         )
         .await));
     }
@@ -597,7 +598,7 @@ where
             .into_iter()
             .map(|(document, version)| (document.collection, document.entry_id, version))
             .collect();
-        ok!(clear_refreshes(pool, &discharged).await);
+        ok!(clear_refreshes(connection, &discharged).await);
     }
     SpokeResult::Ok(rebuilt)
 }
@@ -624,7 +625,7 @@ pub struct Ensure {
 /// those targets — §5.2's first path, off the advance this read itself caused. A refusal ends the
 /// walk and is returned with the records (see [`Ensure`]).
 pub async fn ensure_targets<F, Fut>(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     source: &DocumentRef,
     ensure: F,
@@ -634,7 +635,7 @@ where
     Fut: Future<Output = SpokeResult<()>>,
 {
     let records = ok!(retained(store).await);
-    let index = ok!(write_index(pool, store, &records).await);
+    let index = ok!(write_index(connection, store, &records).await);
     let mut targets: BTreeSet<DocumentRef> = BTreeSet::new();
     for row in &index {
         if row.source_collection == source.collection && row.source_entry_id == source.entry_id {
@@ -666,7 +667,7 @@ where
 /// face, which also owes every *other* bound source a refresh, collects the same advances itself
 /// through its own closure and runs the union refresh before it refuses.
 pub async fn read_findings<F, Fut, G, Sh>(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     source: &DocumentRef,
     ensure: F,
@@ -678,8 +679,8 @@ where
     G: Fn(&DocumentRef, u64) -> Sh,
     Sh: Future<Output = SpokeResult<ProjectedShape>>,
 {
-    let ensured = ok!(ensure_targets(pool, store, source, ensure).await);
-    match refresh_source(pool, store, source, &ensured.records, &shape_of).await {
+    let ensured = ok!(ensure_targets(connection, store, source, ensure).await);
+    match refresh_source(connection, store, source, &ensured.records, &shape_of).await {
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         SpokeResult::Ok(rebuilt) => match ensured.refused {
             Some(refused) => SpokeResult::Reject(refused),
@@ -703,7 +704,7 @@ where
 /// The key is updated in place — one kind member may move — so a joined decision follows it. A
 /// source the projection holds no rows for has nothing to patch, and a tombstoned head clears them.
 async fn refresh_source<F, Fut>(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     store: &GitDocumentStore,
     source: &DocumentRef,
     records: &[Retained],
@@ -717,8 +718,8 @@ where
     // A head that is gone or tombstoned has no shape to classify against, so every finding of it is
     // cleared: the document they described no longer exists.
     let Some(head) = head.filter(|head| !head.deleted) else {
-        ok!(replace_evidence(pool, &source.collection, &source.entry_id, &[]).await);
-        return join_decisions(pool, source).await;
+        ok!(replace_evidence(connection, &source.collection, &source.entry_id, &[]).await);
+        return join_decisions(connection, source).await;
     };
     // The shapes: the source's head from its projection, which is what makes this a recompute and
     // not a recompile. A target equal to the source is answered from the same projected shape.
@@ -726,12 +727,12 @@ where
     let mut shapes = Shapes::refresh(store, source).projected(head.version, projected);
     // Every cited version comes from the rows already classified against it. Nothing is read for
     // one: an anchor whose version has no stored shape is reported, not compiled (§5.2).
-    let cited = ok!(cited_shapes(pool, source).await);
+    let cited = ok!(cited_shapes(connection, source).await);
     for (version, shape) in cited {
         shapes.cited(version, shape);
     }
     let anchors = {
-        let mut connection = ok!(acquire(pool).await);
+        let mut connection = ok!(acquire(connection).await);
         ok!(anchors_on(&mut connection, source).await)
     };
     let at_head = shapes
@@ -748,12 +749,12 @@ where
         &at_head,
         &declared,
     );
-    ok!(replace_evidence(pool, &source.collection, &source.entry_id, &rows).await);
+    ok!(replace_evidence(connection, &source.collection, &source.entry_id, &rows).await);
     // The shapes this pass classified against outlive the rows it wrote — one per anchor it
     // could classify — so a later pass reads them from the shape table, whether or not any
     // finding survived this one.
-    ok!(write_cited_shapes(pool, &source.collection, &source.entry_id, &cited).await);
-    let mut rebuild = ok!(join_decisions(pool, source).await);
+    ok!(write_cited_shapes(connection, &source.collection, &source.entry_id, &cited).await);
+    let mut rebuild = ok!(join_decisions(connection, source).await);
     rebuild.unclassifiable = unclassifiable;
     SpokeResult::Ok(rebuild)
 }
@@ -850,9 +851,12 @@ fn findings_of(
 
 /// One document's stored findings with their decisions joined, plus the decisions no finding
 /// carries, compared by the key struct rather than a second spelling of its members.
-async fn join_decisions(pool: &SqlitePool, document: &DocumentRef) -> SpokeResult<Rebuild> {
-    let items = ok!(read_review_items(pool, &document.collection, &document.entry_id).await);
-    let decisions = ok!(read_decisions(pool, &document.collection, &document.entry_id).await);
+async fn join_decisions(
+    connection: &ConnectionHandle,
+    document: &DocumentRef,
+) -> SpokeResult<Rebuild> {
+    let items = ok!(read_review_items(connection, &document.collection, &document.entry_id).await);
+    let decisions = ok!(read_decisions(connection, &document.collection, &document.entry_id).await);
     let joined: Vec<&FindingKey> = items.iter().map(|item| &item.evidence.key).collect();
     let orphaned = decisions
         .into_iter()
@@ -954,12 +958,12 @@ pub struct ProjectedShape {
 /// document up before it recomputes, so a stale request names a version the walk never wrote and
 /// is refused rather than silently classified at the wrong shape.
 pub async fn projected_shape(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     document: &DocumentRef,
     version: u64,
 ) -> SpokeResult<ProjectedShape> {
     let stored =
-        ok!(projection::read_document(pool, &document.collection, &document.entry_id).await);
+        ok!(projection::read_document(connection, &document.collection, &document.entry_id).await);
     let Some(stored) = stored.filter(|stored| stored.document.version == version) else {
         return spoke_reject(
             SpokeRejectCode::InternalError,
@@ -1215,10 +1219,10 @@ impl<'a> Shapes<'a> {
 /// input does not depend on what the previous pass wrote: a no-drift pass deletes the finding
 /// rows, and a shape stored only on a row would die with it.
 async fn cited_shapes(
-    pool: &SqlitePool,
+    connection: &ConnectionHandle,
     document: &DocumentRef,
 ) -> SpokeResult<BTreeMap<u64, Compiled>> {
-    let rows = ok!(read_cited_shapes(pool, &document.collection, &document.entry_id).await);
+    let rows = ok!(read_cited_shapes(connection, &document.collection, &document.entry_id).await);
     let mut found: BTreeMap<u64, Compiled> = BTreeMap::new();
     for shape in rows {
         let entry = found
@@ -1739,11 +1743,15 @@ fn is_missing_version(reject: &spoke_operations::SpokeReject) -> bool {
         == Some("cited_version_missing")
 }
 
-/// One pooled connection for a read the recompute issues beside its caller's transaction.
-async fn acquire(pool: &SqlitePool) -> SpokeResult<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
-    match pool.acquire().await {
-        Ok(connection) => SpokeResult::Ok(connection),
-        Err(error) => storage("a connection could not be taken", &error),
+/// One lease for a read the recompute issues beside its caller's statement.
+async fn acquire(connection: &ConnectionHandle) -> SpokeResult<ConnectionLease> {
+    match connection.acquire().await {
+        Ok(lease) => SpokeResult::Ok(lease),
+        Err(error) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the store connection could not be acquired: {error}"),
+            None,
+        ),
     }
 }
 

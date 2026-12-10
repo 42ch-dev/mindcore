@@ -2,6 +2,9 @@
 //!
 //! The consumer implements the six public host types and a mock workflow binding using only
 //! `mindcore-runtime` re-exports, then drives a pending reasoner until the 25 ms deadline.
+//!
+//! The store journey in the same file opens, writes, reads, closes and reopens a default-feature
+//! `MindStore` on the same bare loop: a host needs no ambient runtime to own its connection.
 
 use std::any::Any;
 use std::future::Future;
@@ -14,9 +17,10 @@ use async_trait::async_trait;
 use mindcore_runtime::{
     workflow_reject, AbsorbSnapshot, Blocking, BlockingJoin, BlockingOutcome, CaptureOutcome,
     CitedRecord, DeadlineTimer, DeliberateRequest, DeliberateSnapshot, Evidence, HostServices,
-    MindCapabilities, PageFact, PageVectors, PolicyDecision, PolicyHook, Principal, Reasoner,
-    RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SettlementDraft, SpiError,
-    SpiMindWorkflows, SpokeRejectCode, StructuredReasonRequest, Timer, WorkflowBinding,
+    KnowledgeEntry, KnowledgeScope, MindCapabilities, MindStore, PageFact, PageVectors,
+    PolicyDecision, PolicyHook, Principal, Reasoner, RecallSnapshot, RecordFill, SettledRecord,
+    SettledRevision, SettlementDraft, SpiError, SpiMindWorkflows, SpokeRejectCode, SpokeResult,
+    StructuredReasonRequest, Timer, WorkflowBinding,
 };
 use serde_json::{json, Value};
 
@@ -299,4 +303,73 @@ fn runtime_only_bare_deadline_refusal() {
         details.get("retry_class").and_then(|value| value.as_str()),
         Some("retryable")
     );
+}
+
+fn ok<T>(result: SpokeResult<T>) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("{}: {}", reject.code, reject.message),
+    }
+}
+
+/// One knowledge row, in the payload shape every consumer fixture writes.
+fn bare_row(entry_id: &str) -> KnowledgeEntry {
+    serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "character",
+        "canonical_name": format!("row {entry_id}"),
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "revision": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{entry_id}"),
+            "extensions": {"mindcore": {}},
+        },
+    }))
+    .expect("a valid knowledge row")
+}
+
+/// The default-feature store journey: open, write, read, close, and read the same row back from a
+/// cold reopen. Every future is driven by the caller's bare loop, so no runtime is entered.
+#[test]
+fn runtime_only_bare_store_journey() {
+    let dir = tempfile::TempDir::new().expect("a temporary root");
+    let path = dir.path().join("authority.sqlite3");
+
+    let store = drive(MindStore::open(&path)).expect("the store opens with no ambient runtime");
+    let written = ok(drive(
+        store
+            .knowledge(KnowledgeScope::new("bare"))
+            .write_carrier_entry(bare_row("ke_bare"), None),
+    ));
+    assert_eq!(written.entry_id, "ke_bare");
+    let listed = ok(drive(
+        store.knowledge(KnowledgeScope::new("bare")).list_entries(),
+    ));
+    assert_eq!(
+        listed
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ke_bare"]
+    );
+    drive(store.close());
+
+    let reopened = drive(MindStore::open(&path)).expect("the closed store reopens");
+    let listed = ok(drive(
+        reopened
+            .knowledge(KnowledgeScope::new("bare"))
+            .list_entries(),
+    ));
+    assert_eq!(
+        listed
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ke_bare"]
+    );
+    drive(reopened.close());
 }

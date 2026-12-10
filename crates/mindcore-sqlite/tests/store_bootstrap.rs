@@ -7,11 +7,11 @@ use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::MemoryRepository;
 use mindcore_spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::minds::CreateMind;
-use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
+use mindcore_sqlite::{ConnectionHandle, MindStore, SqliteMemoryRepository};
 use serde_json::{json, Value};
 use spoke_operations::SpokeResult;
 use spoke_schemas::Principal;
-use sqlx::SqlitePool;
+use sqlx::Connection as _;
 
 const SPACE: &str = "wren";
 const SUBJECT: &str = "wren";
@@ -31,8 +31,13 @@ fn ready(stage: SpokeResult<MemoryStage>, context: &str) -> Value {
     }
 }
 
-async fn recall(pool: &SqlitePool, adapter: &MemoryAdapter, caller: &Principal) -> Vec<Value> {
-    let mut tx = pool.begin().await.expect("begin the recall");
+async fn recall(
+    connection: &ConnectionHandle,
+    adapter: &MemoryAdapter,
+    caller: &Principal,
+) -> Vec<Value> {
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the recall");
     let body = ready(
         adapter
             .recall(
@@ -57,7 +62,7 @@ async fn production_open_serves_recall_after_bootstrap() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let store = MindStore::open(&path).await.expect("open store");
-    let pool = store.pool();
+    let connection = store.connection();
     let caller = principal("caller_wren");
     let adapter = MemoryAdapter::new(false);
 
@@ -73,7 +78,8 @@ async fn production_open_serves_recall_after_bootstrap() {
         SpokeResult::Reject(reject) => panic!("create unexpectedly rejected with {reject:?}"),
     }
 
-    let mut tx = pool.begin().await.expect("begin the subject");
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the subject");
     ready(
         adapter
             .ensure_subject(
@@ -85,8 +91,10 @@ async fn production_open_serves_recall_after_bootstrap() {
         "ensure the subject",
     );
     tx.commit().await.expect("commit the subject");
+    drop(lease);
 
-    let mut tx = pool.begin().await.expect("begin the capture");
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the capture");
     let captured = ready(
         adapter
             .capture(
@@ -110,13 +118,15 @@ async fn production_open_serves_recall_after_bootstrap() {
         .expect("candidate id")
         .to_string();
     tx.commit().await.expect("commit the capture");
+    drop(lease);
 
     assert!(
-        recall(&pool, &adapter, &caller).await.is_empty(),
+        recall(&connection, &adapter, &caller).await.is_empty(),
         "a captured candidate must not be recallable before review"
     );
 
-    let mut tx = pool.begin().await.expect("begin the review");
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the review");
     let (space, receipt_id) = match adapter
         .review_candidate(
             &mut tx,
@@ -136,14 +146,17 @@ async fn production_open_serves_recall_after_bootstrap() {
         SpokeResult::Reject(reject) => panic!("review unexpectedly rejected with {reject:?}"),
     };
     tx.commit().await.expect("commit the review");
+    drop(lease);
 
-    let mut tx = pool.begin().await.expect("begin the journal read");
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the journal read");
     let intent = SqliteMemoryRepository
         .journal_intent(&mut tx, &SpaceId::new(SPACE), &receipt_id)
         .await
         .expect("journal intent")
         .expect("the staged receipt holds a journal intent");
     tx.rollback().await.expect("rollback the journal read");
+    drop(lease);
     let targets = intent.targets;
     assert!(!targets.is_empty(), "the staged intent owes file targets");
     for target in &targets {
@@ -161,28 +174,30 @@ async fn production_open_serves_recall_after_bootstrap() {
         );
     }
 
-    let mut tx = pool.begin().await.expect("begin the settlement");
+    let mut lease = connection.acquire().await.expect("the store's connection");
+    let mut tx = lease.begin().await.expect("begin the settlement");
     let receipt = match adapter.settle_journal(&mut tx, &space, &receipt_id).await {
         SpokeResult::Ok(receipt) => receipt,
         SpokeResult::Reject(reject) => panic!("settlement unexpectedly rejected with {reject:?}"),
     };
     tx.commit().await.expect("commit the settlement");
+    drop(lease);
     assert_eq!(receipt["status"], json!("committed"));
     let record_id = receipt["result"]["record_ids"][0]
         .as_str()
         .expect("retained record id")
         .to_string();
 
-    let records = recall(&pool, &adapter, &caller).await;
+    let records = recall(&connection, &adapter, &caller).await;
     assert_eq!(records.len(), 1, "the settled record is recallable");
     assert_eq!(records[0]["record_id"], json!(record_id));
     assert_eq!(records[0]["content"]["text"], json!(BODY));
 
     store.close().await;
     let store = MindStore::open(&path).await.expect("reopen the store");
-    let pool = store.pool();
+    let connection = store.connection();
     let adapter = MemoryAdapter::new(false);
-    let reopened = recall(&pool, &adapter, &caller).await;
+    let reopened = recall(&connection, &adapter, &caller).await;
     assert_eq!(reopened.len(), 1, "the retained record survives reopen");
     assert_eq!(reopened[0]["record_id"], json!(record_id));
     assert_eq!(reopened[0]["content"]["text"], json!(BODY));

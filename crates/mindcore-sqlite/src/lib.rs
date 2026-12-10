@@ -1,5 +1,7 @@
 //! SQLite (SQLx) backend implementing the mindcore-base storage traits over one local database file.
 
+mod connection;
+mod executor;
 mod knowledge;
 mod open_lock;
 mod repository;
@@ -10,7 +12,6 @@ pub mod batch;
 pub mod cognition;
 pub mod derived_views;
 pub mod entry;
-pub mod fence;
 pub mod ingest;
 pub mod minds;
 pub mod projection;
@@ -18,7 +19,11 @@ pub mod retrieval;
 pub mod tenants;
 pub mod vectors;
 
-pub use fence::Fence;
+pub use connection::{
+    ConnectionHandle, ConnectionLease, FenceTerminal, StoreError, TransactionGuard,
+};
+#[doc(hidden)]
+pub use executor::{LocalExecutor, LOCAL_EXECUTOR_POLL_QUANTUM};
 pub use tenants::{
     directory_leaf, is_tenant_token, regular_file_leaf, storage_identity, storage_leaf, LeafClaim,
     OwnedLeafClaim, StorageIdentity, TenantAuthorities, TenantDb,
@@ -40,5 +45,5 @@ pub use repository::{
     decodable_grants, MemoryExportRow, MemoryImportRow, MemoryReceiptSummary,
     SqliteMemoryRepository, SqliteRepositoryError,
 };
-pub use schema::{SchemaRefusal, SchemaRefusalKind, StoreError};
+pub use schema::{SchemaRefusal, SchemaRefusalKind};
 pub use store::MindStore;

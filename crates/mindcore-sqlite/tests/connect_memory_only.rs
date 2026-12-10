@@ -20,13 +20,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Number, Value};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Connection as _, Sqlite, Transaction};
 use tempfile::TempDir;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
 use mindcore_spoke::{MemoryAdapter, MemoryStage};
-use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
+use mindcore_sqlite::{ConnectionHandle, MindStore, SqliteMemoryRepository};
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{
     connect_remote_adapter, connect_responder, loopback_transport_pair, ConnectResponder,
@@ -47,18 +47,19 @@ const NOW: &str = "2026-11-20T09:20:01.123Z";
 /// two retained records the responder's admitted recall reads.
 struct Fixture {
     _dir: TempDir,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
 }
 
 impl Fixture {
     async fn open() -> Self {
         let dir = TempDir::new().expect("temporary directory");
-        let pool = MindStore::open(&dir.path().join("mem_connect.db"))
+        let connection = MindStore::open(&dir.path().join("mem_connect.db"))
             .await
             .expect("open store")
-            .pool();
+            .connection();
 
-        let mut tx = pool.begin().await.expect("begin");
+        let mut lease = connection.acquire().await.expect("the fixture connection");
+        let mut tx = lease.begin().await.expect("begin");
         let space = MemorySpaceRow {
             space_id: SpaceId::new(SPACE),
             display_name: Some("connect space".to_string()),
@@ -83,7 +84,7 @@ impl Fixture {
         .bind(SPACE)
         .bind(SUBJECT)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *lease)
         .await
         .expect("seed subject");
         sqlx::query(
@@ -95,17 +96,33 @@ impl Fixture {
         .bind(SPACE)
         .bind(PRINCIPAL)
         .bind(NOW)
-        .execute(&pool)
+        .execute(&mut *lease)
         .await
         .expect("seed grant");
-        seed_record(&pool, "rec_a", "alpha memory", "2026-11-20T09:00:02.000Z").await;
-        seed_record(&pool, "rec_b", "beta memory", "2026-11-20T09:00:01.000Z").await;
+        drop(lease);
+        seed_record(
+            &connection,
+            "rec_a",
+            "alpha memory",
+            "2026-11-20T09:00:02.000Z",
+        )
+        .await;
+        seed_record(
+            &connection,
+            "rec_b",
+            "beta memory",
+            "2026-11-20T09:00:01.000Z",
+        )
+        .await;
 
-        Self { _dir: dir, pool }
+        Self {
+            _dir: dir,
+            connection,
+        }
     }
 }
 
-async fn seed_record(pool: &SqlitePool, record_id: &str, text: &str, created_at: &str) {
+async fn seed_record(connection: &ConnectionHandle, record_id: &str, text: &str, created_at: &str) {
     let provenance = json!({
         "source_context_ids": [],
         "anchors": [],
@@ -126,7 +143,7 @@ async fn seed_record(pool: &SqlitePool, record_id: &str, text: &str, created_at:
     .bind(provenance.to_string())
     .bind(created_at)
     .bind(created_at)
-    .execute(pool)
+    .execute(&mut *connection.acquire().await.expect("the fixture connection"))
     .await
     .expect("seed record");
 }
@@ -171,7 +188,7 @@ fn fixture_admission(adapter_peer_id: &str) -> MemoryAdmission {
 /// caller-owned transaction the adapter requires; recall is read-only, so the
 /// service commits only a ready body and leaves a rejection for rollback.
 struct FixtureMemoryService {
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     adapter: MemoryAdapter,
     admission: MemoryAdmission,
 }
@@ -190,7 +207,17 @@ impl RemoteMemoryService for FixtureMemoryService {
                 None,
             );
         }
-        let mut tx: Transaction<'_, Sqlite> = match self.pool.begin().await {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!("memory.recall acquisition failed: {error}"),
+                    None,
+                );
+            }
+        };
+        let mut tx: Transaction<'_, Sqlite> = match lease.begin().await {
             Ok(tx) => tx,
             Err(error) => {
                 return spoke_reject(
@@ -260,7 +287,7 @@ async fn connect_memory_only_session(fixture: &Fixture) -> MemoryOnlySession {
     let responder_peer_id = derive_peer_id_from_ed25519_pubkey(&responder_pubkey);
 
     let service = Arc::new(FixtureMemoryService {
-        pool: fixture.pool.clone(),
+        connection: fixture.connection.clone(),
         adapter: MemoryAdapter::new(true),
         admission: fixture_admission(&adapter_peer_id),
     });

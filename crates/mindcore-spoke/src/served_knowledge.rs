@@ -16,7 +16,9 @@
 use async_trait::async_trait;
 use chrono::{Duration, SecondsFormat, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+#[cfg(test)]
+use sqlx::Connection as _;
+use sqlx::{Sqlite, Transaction};
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -39,7 +41,7 @@ use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::{
     admitted_collections_in, bound_caller, bound_tenant, candidate_versions_in,
     candidate_versions_in_container, disclosed_head_in, validate_admission_scope,
-    ScopedKnowledgePortInTx, ScopedPutGuard, TenantAuthorities, TenantDb,
+    ScopedKnowledgePortInTx, ScopedPutGuard, TenantAuthorities, TenantDb, TransactionGuard,
 };
 use spoke_operations::{
     filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, KnowledgeHydrationPort,
@@ -380,22 +382,28 @@ impl MindKnowledgePort {
         }
     }
 
-    /// The caller's own live grant covering every named capability, on the tenant's pool.
+    /// The caller's own live grant covering every named capability, on the tenant's connection.
     async fn granted(admitted: &Admitted, scope: &Scope, capabilities: &[&str]) -> SpokeResult<()> {
         let selected = &admitted.authority;
         let space = SpaceId::new(scope.scope_id.as_str());
-        let mut tx = match selected.pool.begin().await {
+        let mut lease = match selected.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return storage_unavailable(),
+        };
+        let mut tx = match TransactionGuard::begin(&mut lease, "BEGIN").await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
-        if let SpokeResult::Reject(reject) =
-            authorize_knowledge(&mut tx, &admitted.principal, &space, capabilities).await
-        {
-            return SpokeResult::Reject(reject);
-        }
-        match tx.commit().await {
-            Ok(()) => SpokeResult::Ok(()),
-            Err(_) => storage_unavailable(),
+        let granted = authorize_knowledge(&mut tx, &admitted.principal, &space, capabilities).await;
+        match granted {
+            SpokeResult::Ok(()) => match tx.commit().await {
+                Ok(()) => SpokeResult::Ok(()),
+                Err(_) => storage_unavailable(),
+            },
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                SpokeResult::Reject(reject)
+            }
         }
     }
 
@@ -418,7 +426,7 @@ impl MindKnowledgePort {
             SpokeResult::Ok(collection) => collection,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let claim = read_claim(&admitted.authority.pool, &collection, entry_id).await;
+        let claim = read_claim(&admitted.authority.connection, &collection, entry_id).await;
         if let SpokeResult::Reject(reject) =
             Self::granted(&admitted, scope, &[KNOWLEDGE_READ]).await
         {
@@ -521,8 +529,10 @@ impl MindKnowledgePort {
         if reference.collection == primary {
             return self.read(scope, &reference.entry_id).await;
         }
-        let admission =
-            SqliteReadAdmission::new(admitted.authority.pool.clone(), admitted.principal.clone());
+        let admission = SqliteReadAdmission::new(
+            admitted.authority.connection.clone(),
+            admitted.principal.clone(),
+        );
         let routing = ReadScope {
             mind: scope.scope_id.clone(),
             collection: reference.collection.clone(),
@@ -652,7 +662,7 @@ impl MindKnowledgePort {
         };
         let document = document(collection, entry_id);
         match catchup::catch_up(
-            &admitted.authority.pool,
+            &admitted.authority.connection,
             store.as_ref(),
             store.services(),
             &document,
@@ -702,15 +712,17 @@ impl MindKnowledgePort {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let source = document(collection, entry_id);
-        let pool = admitted.authority.pool.clone();
+        let connection = admitted.authority.connection.clone();
         let advanced_tally = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ensure = |target: &DocumentRef| {
             let store = Arc::clone(&store);
-            let pool = pool.clone();
+            let connection = connection.clone();
             let target = target.clone();
             let advanced = Arc::clone(&advanced_tally);
             async move {
-                match catchup::catch_up(&pool, store.as_ref(), store.services(), &target).await {
+                match catchup::catch_up(&connection, store.as_ref(), store.services(), &target)
+                    .await
+                {
                     SpokeResult::Ok(CatchUpOutcome::Applied { advanced: moved }) => {
                         advanced
                             .lock()
@@ -733,14 +745,15 @@ impl MindKnowledgePort {
             }
         };
         let shape_of = |document: &DocumentRef, version: u64| {
-            let pool = pool.clone();
+            let connection = connection.clone();
             let document = document.clone();
-            async move { evidence::projected_shape(&pool, &document, version).await }
+            async move { evidence::projected_shape(&connection, &document, version).await }
         };
-        let ensured = match evidence::ensure_targets(&pool, store.as_ref(), &source, ensure).await {
-            SpokeResult::Ok(ensured) => ensured,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
+        let ensured =
+            match evidence::ensure_targets(&connection, store.as_ref(), &source, ensure).await {
+                SpokeResult::Ok(ensured) => ensured,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
         // The tally is taken whatever happened to the walk: every advance in it is committed, and
         // the refresh below is the only thing that pays for them.
         let mut ensured_advances = advanced;
@@ -750,12 +763,13 @@ impl MindKnowledgePort {
         // The rebuild first — its stored shapes are what the refresh reads — then the union
         // refresh, on every exit path past this point: an ensured advance is committed whatever
         // this read answers, and only the refresh can repair the sources bound to it.
-        let rebuilt = evidence::rebuild(&pool, store.as_ref(), &source, &ensured.records).await;
+        let rebuilt =
+            evidence::rebuild(&connection, store.as_ref(), &source, &ensured.records).await;
         let rebuild_refusal = match rebuilt {
             SpokeResult::Ok(rebuild) => unclassifiable(rebuild.unclassifiable.iter()),
             SpokeResult::Reject(reject) => Some(reject),
         };
-        match refresh_union(&pool, store.as_ref(), &ensured_advances, shape_of).await {
+        match refresh_union(&connection, store.as_ref(), &ensured_advances, shape_of).await {
             // The refresh's own failure is reported, never masked by the refusal it was paying
             // for: its named anchors are the state an operator repairs, and the ensure's refusal
             // replays on the next read of this source.
@@ -782,16 +796,16 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        Self::ensure_collection(&admitted.authority.pool, store.as_ref(), collection).await
+        Self::ensure_collection(&admitted.authority.connection, store.as_ref(), collection).await
     }
 
     /// Bring a tenant collection's projection and derived lineage up to its published heads.
     pub async fn ensure_collection(
-        pool: &sqlx::SqlitePool,
+        connection: &mindcore_sqlite::ConnectionHandle,
         store: &mindcore_knowledge::store::GitDocumentStore,
         collection: &str,
     ) -> SpokeResult<()> {
-        let outcome = match catchup::catch_up_collection(pool, store, collection).await {
+        let outcome = match catchup::catch_up_collection(connection, store, collection).await {
             SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -819,10 +833,10 @@ impl MindKnowledgePort {
         // obligation. A pass that failed after committing an advance left a row in
         // `projection_refresh_pending`, and only a refresh that reads the table discharges it —
         // this walk finding every head `Current` means no *new* advance, never no debt.
-        match evidence::refresh(pool, store, &advanced, |document, version| {
-            let pool = pool.clone();
+        match evidence::refresh(connection, store, &advanced, |document, version| {
+            let connection = connection.clone();
             let document = document.clone();
-            async move { evidence::projected_shape(&pool, &document, version).await }
+            async move { evidence::projected_shape(&connection, &document, version).await }
         })
         .await
         {
@@ -857,7 +871,7 @@ impl MindKnowledgePort {
             entry_id,
         };
         let _ = mindcore_sqlite::entry::publish_claim(
-            &admitted.authority.pool,
+            &admitted.authority.connection,
             principal,
             request,
             &target,
@@ -875,7 +889,7 @@ impl MindKnowledgePort {
 /// `NotFound`, exactly like an absent document, so hidden existence does not leak. The port holds
 /// the caller the face admitted; `ReadScope` itself is routing data, never proof of authority.
 pub struct SqliteReadAdmission {
-    pool: SqlitePool,
+    connection: mindcore_sqlite::ConnectionHandle,
     principal: String,
     /// The trusted host clock a frame bound; `None` evaluates each grant at the wall clock.
     clock: Option<Arc<dyn mindcore_spi::frame::FrameClock>>,
@@ -883,9 +897,12 @@ pub struct SqliteReadAdmission {
 
 impl SqliteReadAdmission {
     /// The admission port for one admitted caller, over the tenant's authority pool.
-    pub fn new(pool: SqlitePool, principal: impl Into<String>) -> Self {
+    pub fn new(
+        connection: mindcore_sqlite::ConnectionHandle,
+        principal: impl Into<String>,
+    ) -> Self {
         Self {
-            pool,
+            connection,
             principal: principal.into(),
             clock: None,
         }
@@ -915,7 +932,14 @@ impl SqliteReadAdmission {
     /// version ahead of the head, a tombstoned head — answers `NotFound`, exactly like an absent
     /// document.
     async fn verify(&self, mind: &str, versions: &[DocumentVersion]) -> Result<(), KnowledgeError> {
-        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| read_unavailable())?;
         if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
@@ -977,7 +1001,14 @@ impl SqliteReadAdmission {
         collection: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), KnowledgeError> {
-        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| read_unavailable())?;
         if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
@@ -1037,7 +1068,14 @@ impl SqliteReadAdmission {
         scope: &ReadScope,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<DocumentVersion>, KnowledgeError> {
-        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| read_unavailable())?;
         if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
@@ -1188,15 +1226,18 @@ struct SectionFact {
 /// host.
 pub struct ProjectionReadBinding {
     memory: MemoryReadBinding,
-    pool: SqlitePool,
+    connection: mindcore_sqlite::ConnectionHandle,
 }
 
 impl ProjectionReadBinding {
     /// The binding over one tenant's Git store and its authority pool.
-    pub fn new(pool: SqlitePool, documents: Arc<dyn DocumentStore>) -> Self {
+    pub fn new(
+        connection: mindcore_sqlite::ConnectionHandle,
+        documents: Arc<dyn DocumentStore>,
+    ) -> Self {
         Self {
             memory: MemoryReadBinding::new(documents, Arc::new(CanonicalCompiler)),
-            pool,
+            connection,
         }
     }
 
@@ -1224,10 +1265,15 @@ impl ProjectionReadBinding {
         }
         let pairs = serde_json::to_string(pinned)
             .map_err(|_| KnowledgeError::ProviderFailed("the pinned set".into()))?;
+        let mut lease = self
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
         let rows = sqlx::query(ADMITTED_SECTIONS)
             .bind(collection)
             .bind(&pairs)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *lease)
             .await
             .map_err(|_| read_unavailable())?;
         let mut canonical = String::new();
@@ -1309,7 +1355,7 @@ impl ProjectionReadBinding {
             pauses[0].notified().await;
         }
 
-        let retrieval = SqliteRetrieval::new(self.pool.clone());
+        let retrieval = SqliteRetrieval::new(self.connection.clone());
         let mut ranked: Vec<(f64, String, String, String)> = Vec::new();
         for (collection, sections) in &sets {
             let input = RetrievalInput {
@@ -1843,7 +1889,11 @@ impl ServedLayeredRead {
     /// The Mind's registered knowledge collection: the one collection a layer view addresses.
     /// A Mind the registry no longer names answers not-found, never an empty view.
     pub async fn registered_collection(&self) -> Result<String, KnowledgeError> {
-        match mindcore_sqlite::minds::registered_collection(&self.binding.pool, &self.mind).await {
+        let mut lease = match self.binding.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return Err(read_unavailable()),
+        };
+        match mindcore_sqlite::minds::registered_collection(&mut *lease, &self.mind).await {
             SpokeResult::Ok(Some(collection)) => Ok(collection),
             SpokeResult::Ok(None) => Err(KnowledgeError::NotFound(self.mind.clone())),
             SpokeResult::Reject(_) => Err(read_unavailable()),
@@ -1893,10 +1943,16 @@ impl ServedLayeredRead {
         if pairs.is_empty() {
             return Ok(());
         }
+        let mut lease = self
+            .binding
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
         let unready: i64 = sqlx::query_scalar(PROJECTION_READY)
             .bind(collection)
             .bind(pinned_json(pairs)?)
-            .fetch_one(&self.binding.pool)
+            .fetch_one(&mut *lease)
             .await
             .map_err(|_| read_unavailable())?;
         if unready > 0 {
@@ -1944,10 +2000,16 @@ impl ServedLayeredRead {
             return Ok(Vec::new());
         }
         self.require_ready_projection(collection, &pairs).await?;
+        let mut lease = self
+            .binding
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
         let rows = sqlx::query(L0_CARDS)
             .bind(collection)
             .bind(pinned_json(&pairs)?)
-            .fetch_all(&self.binding.pool)
+            .fetch_all(&mut *lease)
             .await
             .map_err(|_| read_unavailable())?;
         let terms = layer_terms(query);
@@ -1981,10 +2043,16 @@ impl ServedLayeredRead {
             return Ok(None);
         }
         self.require_ready_projection(collection, &pairs).await?;
+        let mut lease = self
+            .binding
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| read_unavailable())?;
         let rows = sqlx::query(L0_CARDS)
             .bind(collection)
             .bind(pinned_json(&pairs)?)
-            .fetch_all(&self.binding.pool)
+            .fetch_all(&mut *lease)
             .await
             .map_err(|_| read_unavailable())?;
         Ok(rows.first().map(|row| l0_card(collection, row)))
@@ -2009,178 +2077,192 @@ impl ServedLayeredRead {
         // One transaction: the target-container candidates, the readiness check, the aggregates and
         // every page window are one snapshot, so the card, rows, omitted count and cursor cannot
         // describe two different projections.
-        let mut tx = self
+        let mut lease = self
             .binding
-            .pool
-            .begin()
+            .connection
+            .acquire()
             .await
             .map_err(|_| read_unavailable())?;
-        let candidates = self
-            .admission
-            .candidates_under_in(&mut tx, &scope, path, None, None)
-            .await?;
-        let pairs: Vec<(String, u64)> = candidates
-            .iter()
-            .map(|candidate| (candidate.document.entry_id.clone(), candidate.version))
-            .collect();
-        self.require_ready_projection_in(&mut tx, collection, &pairs)
-            .await?;
-        let total = pairs.len();
-        let remaining = match after {
-            Some(after) => self
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| read_unavailable())?;
+        let built = async {
+            let candidates = self
                 .admission
-                .candidates_under_in(
-                    &mut tx,
-                    &scope,
-                    path,
-                    Some((&after.canonical_path, &after.entry_id)),
-                    None,
-                )
-                .await?
-                .len(),
-            None => total,
-        };
-        let kind = if pairs.is_empty() {
-            None
-        } else {
-            let pins = pinned_json(&pairs)?;
-            let kinds = sqlx::query(CONTAINER_KINDS)
-                .bind(collection)
-                .bind(&pins)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|_| read_unavailable())?;
-            match kinds.as_slice() {
-                [row] => Some(row.get::<String, _>("kind")),
-                _ => None,
-            }
-        };
-        let card = ContainerCard {
-            node_kind: NodeKind::Collection,
-            canonical_path: path.to_owned(),
-            parent: path.rsplit_once('/').map(|(parent, _)| parent.to_owned()),
-            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-            depth: path.split('/').count(),
-            summary: format!("{path}: {total} document(s)"),
-            kind,
-            children: total as u64,
-        };
-        let envelope = |page: &[ContainerChild], take: usize| ContainerView {
-            card: card.clone(),
-            children: Vec::new(),
-            truncated: take < remaining,
-            omitted: remaining - take,
-            continuation: (take < remaining && take > 0).then(|| {
-                let last = &page[take - 1];
-                ContainerCursor {
-                    canonical_path: last.canonical_path.clone(),
-                    entry_id: last.entry_id.clone(),
-                }
-            }),
-        };
-        if remaining == 0 {
-            let empty = ContainerView {
-                card,
-                children: Vec::new(),
-                truncated: false,
-                omitted: 0,
-                continuation: None,
-            };
-            if encoded_len(&empty)? > budget {
-                return Err(budget_too_small());
-            }
-            tx.commit().await.map_err(|_| read_unavailable())?;
-            return Ok(empty);
-        }
-
-        let mut page: Vec<ContainerChild> = Vec::new();
-        let mut cursor = after
-            .map(|after| (after.canonical_path.clone(), after.entry_id.clone()))
-            .unwrap_or_default();
-        let mut previous: Option<(String, String)> = None;
-        let mut decided: Option<usize> = None;
-        while decided.is_none() {
-            if previous.as_ref() == Some(&cursor) {
-                return Err(KnowledgeError::ProviderFailed(
-                    "the container page did not advance its cursor".into(),
-                ));
-            }
-            let window = self
-                .admission
-                .candidates_under_in(
-                    &mut tx,
-                    &scope,
-                    path,
-                    Some((&cursor.0, &cursor.1)),
-                    Some(CONTAINER_WINDOW as i64),
-                )
+                .candidates_under_in(&mut tx, &scope, path, None, None)
                 .await?;
-            if window.is_empty() {
-                break;
-            }
-            let window: Vec<(String, u64)> = window
+            let pairs: Vec<(String, u64)> = candidates
                 .iter()
                 .map(|candidate| (candidate.document.entry_id.clone(), candidate.version))
                 .collect();
-            let pins = pinned_json(&window)?;
-            let rows = sqlx::query(CONTAINER_PAGE)
-                .bind(collection)
-                .bind(&pins)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|_| read_unavailable())?;
-            if rows.is_empty() {
-                // The candidate window named pins the projection no longer holds: the page would
-                // mix two snapshots, so it refuses as stale.
-                return Err(KnowledgeError::ViewStale);
+            self.require_ready_projection_in(&mut tx, collection, &pairs)
+                .await?;
+            let total = pairs.len();
+            let remaining = match after {
+                Some(after) => self
+                    .admission
+                    .candidates_under_in(
+                        &mut tx,
+                        &scope,
+                        path,
+                        Some((&after.canonical_path, &after.entry_id)),
+                        None,
+                    )
+                    .await?
+                    .len(),
+                None => total,
+            };
+            let kind = if pairs.is_empty() {
+                None
+            } else {
+                let pins = pinned_json(&pairs)?;
+                let kinds = sqlx::query(CONTAINER_KINDS)
+                    .bind(collection)
+                    .bind(&pins)
+                    .fetch_all(&mut **tx)
+                    .await
+                    .map_err(|_| read_unavailable())?;
+                match kinds.as_slice() {
+                    [row] => Some(row.get::<String, _>("kind")),
+                    _ => None,
+                }
+            };
+            let card = ContainerCard {
+                node_kind: NodeKind::Collection,
+                canonical_path: path.to_owned(),
+                parent: path.rsplit_once('/').map(|(parent, _)| parent.to_owned()),
+                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+                depth: path.split('/').count(),
+                summary: format!("{path}: {total} document(s)"),
+                kind,
+                children: total as u64,
+            };
+            let envelope = |page: &[ContainerChild], take: usize| ContainerView {
+                card: card.clone(),
+                children: Vec::new(),
+                truncated: take < remaining,
+                omitted: remaining - take,
+                continuation: (take < remaining && take > 0).then(|| {
+                    let last = &page[take - 1];
+                    ContainerCursor {
+                        canonical_path: last.canonical_path.clone(),
+                        entry_id: last.entry_id.clone(),
+                    }
+                }),
+            };
+            if remaining == 0 {
+                let empty = ContainerView {
+                    card,
+                    children: Vec::new(),
+                    truncated: false,
+                    omitted: 0,
+                    continuation: None,
+                };
+                if encoded_len(&empty)? > budget {
+                    return Err(budget_too_small());
+                }
+                return Ok(empty);
             }
-            let window_len = rows.len();
-            for row in &rows {
-                page.push(ContainerChild {
-                    node_kind: NodeKind::Document,
-                    entry_id: row.get("entry_id"),
-                    canonical_path: row.get("path"),
-                    kind: row.get("kind"),
-                    version: row.get::<i64, _>("version").max(0) as u64,
-                });
-            }
-            decided = page_step(
-                page.len(),
-                remaining,
-                window_len,
-                budget,
-                |take| envelope(&page, take),
-                |index| encoded_len(&page[index]),
-            )?;
-            if decided.is_some() {
-                break;
-            }
-            let last = page.last().expect("a fetched window");
-            previous = Some(cursor);
-            cursor = (last.canonical_path.clone(), last.entry_id.clone());
-        }
-        let take = match decided {
-            Some(take) => take,
-            None => {
-                if page.is_empty() {
+
+            let mut page: Vec<ContainerChild> = Vec::new();
+            let mut cursor = after
+                .map(|after| (after.canonical_path.clone(), after.entry_id.clone()))
+                .unwrap_or_default();
+            let mut previous: Option<(String, String)> = None;
+            let mut decided: Option<usize> = None;
+            while decided.is_none() {
+                if previous.as_ref() == Some(&cursor) {
+                    return Err(KnowledgeError::ProviderFailed(
+                        "the container page did not advance its cursor".into(),
+                    ));
+                }
+                let window = self
+                    .admission
+                    .candidates_under_in(
+                        &mut tx,
+                        &scope,
+                        path,
+                        Some((&cursor.0, &cursor.1)),
+                        Some(CONTAINER_WINDOW as i64),
+                    )
+                    .await?;
+                if window.is_empty() {
+                    break;
+                }
+                let window: Vec<(String, u64)> = window
+                    .iter()
+                    .map(|candidate| (candidate.document.entry_id.clone(), candidate.version))
+                    .collect();
+                let pins = pinned_json(&window)?;
+                let rows = sqlx::query(CONTAINER_PAGE)
+                    .bind(collection)
+                    .bind(&pins)
+                    .fetch_all(&mut **tx)
+                    .await
+                    .map_err(|_| read_unavailable())?;
+                if rows.is_empty() {
+                    // The candidate window named pins the projection no longer holds: the page would
+                    // mix two snapshots, so it refuses as stale.
                     return Err(KnowledgeError::ViewStale);
                 }
-                fit_prefix(
+                let window_len = rows.len();
+                for row in &rows {
+                    page.push(ContainerChild {
+                        node_kind: NodeKind::Document,
+                        entry_id: row.get("entry_id"),
+                        canonical_path: row.get("path"),
+                        kind: row.get("kind"),
+                        version: row.get::<i64, _>("version").max(0) as u64,
+                    });
+                }
+                decided = page_step(
                     page.len(),
+                    remaining,
+                    window_len,
                     budget,
                     |take| envelope(&page, take),
                     |index| encoded_len(&page[index]),
-                )?
+                )?;
+                if decided.is_some() {
+                    break;
+                }
+                let last = page.last().expect("a fetched window");
+                previous = Some(cursor);
+                cursor = (last.canonical_path.clone(), last.entry_id.clone());
             }
-        };
-        if take == 0 {
-            return Err(budget_too_small());
+            let take = match decided {
+                Some(take) => take,
+                None => {
+                    if page.is_empty() {
+                        return Err(KnowledgeError::ViewStale);
+                    }
+                    fit_prefix(
+                        page.len(),
+                        budget,
+                        |take| envelope(&page, take),
+                        |index| encoded_len(&page[index]),
+                    )?
+                }
+            };
+            if take == 0 {
+                return Err(budget_too_small());
+            }
+            Ok::<_, KnowledgeError>(ContainerView {
+                children: page[..take].to_vec(),
+                ..envelope(&page, take)
+            })
         }
-        tx.commit().await.map_err(|_| read_unavailable())?;
-        Ok(ContainerView {
-            children: page[..take].to_vec(),
-            ..envelope(&page, take)
-        })
+        .await;
+        match built {
+            Ok(view) => {
+                tx.commit().await.map_err(|_| read_unavailable())?;
+                Ok(view)
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
     }
 
     /// Document L1: the section outline of one admitted, pinned version, in position order. Every
@@ -2214,38 +2296,54 @@ impl ServedLayeredRead {
             .await?;
         // One read transaction: the version decision and the section read see one snapshot, so a
         // concurrent reprojection cannot answer a newer version's rows under the pin.
-        let mut tx = self
+        let mut lease = self
             .binding
-            .pool
-            .begin()
+            .connection
+            .acquire()
             .await
             .map_err(|_| read_unavailable())?;
-        let projected: Option<i64> = sqlx::query_scalar(
-            "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
-        )
-        .bind(collection)
-        .bind(entry_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| read_unavailable())?;
-        // Test-only: a unit test reprojects the document here, between the version decision and
-        // the section read.
-        #[cfg(test)]
-        if let Some((arrived, release)) = outline_probe() {
-            let _ = arrived.send(());
-            release.notified().await;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| read_unavailable())?;
+        let read = async {
+            let projected: Option<i64> = sqlx::query_scalar(
+                "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
+            )
+            .bind(collection)
+            .bind(entry_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| read_unavailable())?;
+            // Test-only: a unit test reprojects the document here, between the version decision and
+            // the section read.
+            #[cfg(test)]
+            if let Some((arrived, release)) = outline_probe() {
+                let _ = arrived.send(());
+                release.notified().await;
+            }
+            let rows = if projected == Some(version as i64) {
+                sqlx::query(OUTLINE_SECTIONS)
+                    .bind(collection)
+                    .bind(entry_id)
+                    .fetch_all(&mut **tx)
+                    .await
+                    .map_err(|_| read_unavailable())?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, KnowledgeError>(rows)
         }
-        let rows = if projected == Some(version as i64) {
-            sqlx::query(OUTLINE_SECTIONS)
-                .bind(collection)
-                .bind(entry_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|_| read_unavailable())?
-        } else {
-            Vec::new()
+        .await;
+        let rows = match read {
+            Ok(rows) => {
+                tx.commit().await.map_err(|_| read_unavailable())?;
+                rows
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
         };
-        tx.commit().await.map_err(|_| read_unavailable())?;
         let (sections, document): (Vec<PinnedSection>, Option<OutlineDocument>) = if rows.is_empty()
         {
             // The projection does not hold the pinned version (an older pin, or a reprojection
@@ -2600,11 +2698,11 @@ impl MindKnowledgePort {
         };
         SpokeResult::Ok(ServedLayeredRead {
             binding: ProjectionReadBinding::new(
-                admitted.authority.pool.clone(),
+                admitted.authority.connection.clone(),
                 store.clone() as Arc<dyn DocumentStore>,
             ),
             admission: SqliteReadAdmission::new(
-                admitted.authority.pool.clone(),
+                admitted.authority.connection.clone(),
                 admitted.principal.clone(),
             ),
             mind: scope.scope_id.clone(),
@@ -2643,7 +2741,7 @@ impl MindKnowledgePort {
         // The lookup is Mind-scoped: a request recorded under another Mind is invisible and answers
         // exactly what a never-seen id answers, before any digest is judged.
         let intent = match read_intent_in(
-            &admitted.authority.pool,
+            &admitted.authority.connection,
             &registered,
             &admitted.principal,
             request_id,
@@ -2666,7 +2764,9 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        match crate::entry::receipt::receipt_of(&admitted.authority.pool, &store, &intent).await {
+        match crate::entry::receipt::receipt_of(&admitted.authority.connection, &store, &intent)
+            .await
+        {
             SpokeResult::Ok((receipt, written)) => {
                 SpokeResult::Ok(ServedWriteReceipt { receipt, written })
             }
@@ -2788,8 +2888,13 @@ impl MindKnowledgePort {
             dependencies: None,
             lease_expires_at: &lease,
         };
-        match crate::entry::gate::write(&admitted.authority.pool, &store, &request, &self.services)
-            .await
+        match crate::entry::gate::write(
+            &admitted.authority.connection,
+            &store,
+            &request,
+            &self.services,
+        )
+        .await
         {
             SpokeResult::Ok(receipt) => deleted_from(&store, receipt, document).await,
             SpokeResult::Reject(reject) if delete_target_race(&reject) => {
@@ -2842,7 +2947,7 @@ impl MindKnowledgePort {
         digest: &str,
     ) -> SpokeResult<Option<DeletedDocument>> {
         let intent = match read_intent_in(
-            &admitted.authority.pool,
+            &admitted.authority.connection,
             registered,
             &admitted.principal,
             request_id,
@@ -2857,7 +2962,8 @@ impl MindKnowledgePort {
             return SpokeResult::Reject(request_digest_mismatch());
         }
         let (receipt, _) =
-            match crate::entry::receipt::receipt_of(&admitted.authority.pool, store, &intent).await
+            match crate::entry::receipt::receipt_of(&admitted.authority.connection, store, &intent)
+                .await
             {
                 SpokeResult::Ok(answer) => answer,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -3118,7 +3224,11 @@ struct Admitted {
 
 /// The Mind's registered knowledge collection, on the tenant's authority.
 async fn registered_collection(authority: &TenantDb, mind: &str) -> SpokeResult<String> {
-    match mindcore_sqlite::minds::registered_collection(&authority.pool, mind).await {
+    let mut lease = match authority.connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage_unavailable(),
+    };
+    match mindcore_sqlite::minds::registered_collection(&mut *lease, mind).await {
         SpokeResult::Ok(Some(collection)) => SpokeResult::Ok(collection),
         SpokeResult::Ok(None) => refuse(),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -3325,7 +3435,7 @@ where
 /// One refresh over the union of everything a read advanced — the walk and the ensures alike —
 /// with the anchors it could not classify reported (D25). An empty list is no refresh at all.
 async fn refresh_union<G, Sh>(
-    pool: &sqlx::SqlitePool,
+    connection: &mindcore_sqlite::ConnectionHandle,
     store: &mindcore_knowledge::store::GitDocumentStore,
     advanced: &[(DocumentRef, u64)],
     shape_of: G,
@@ -3338,7 +3448,7 @@ where
     // A previous pass may have left a row in `projection_refresh_pending`, and it is only ever
     // discharged by a refresh that reads the table — an empty list here means "nothing new by this
     // read", never "nothing owed".
-    match evidence::refresh(pool, store, advanced, shape_of).await {
+    match evidence::refresh(connection, store, advanced, shape_of).await {
         SpokeResult::Ok(rebuilt) => {
             match unclassifiable(
                 rebuilt
@@ -4367,7 +4477,7 @@ mod tests {
         tempfile::TempDir,
         Arc<mindcore_knowledge::store::GitDocumentStore>,
         ProjectionReadBinding,
-        SqlitePool,
+        mindcore_sqlite::ConnectionHandle,
         DocumentRef,
     ) {
         use mindcore_spi::knowledge::StageRequest;
@@ -4386,7 +4496,7 @@ mod tests {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => panic!("the tenant store: {reject:?}"),
         };
-        let pool = authority.pool.clone();
+        let connection = authority.connection.clone();
         let document = DocumentRef {
             collection: "mind:spc_wren".to_owned(),
             entry_id: "spec.rules".to_owned(),
@@ -4407,7 +4517,7 @@ mod tests {
             .await
             .expect("the first head");
         match crate::entry::catchup::catch_up_collection(
-            &pool,
+            &connection,
             store.as_ref(),
             &document.collection,
         )
@@ -4417,10 +4527,10 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
         }
         let binding = ProjectionReadBinding::new(
-            pool.clone(),
+            connection.clone(),
             store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
         );
-        (dir, store, binding, pool, document)
+        (dir, store, binding, connection, document)
     }
 
     /// What the probe observed about one paused search. A scenario may only judge the refusal
@@ -4564,7 +4674,7 @@ mod tests {
         std::path::PathBuf,
         Arc<mindcore_knowledge::store::GitDocumentStore>,
         ProjectionReadBinding,
-        SqlitePool,
+        mindcore_sqlite::ConnectionHandle,
         String,
     ) {
         use mindcore_base::boundary::CallerId;
@@ -4581,10 +4691,14 @@ mod tests {
             SpokeResult::Ok(authority) => authority,
             SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
         };
-        let pool = authority.pool.clone();
+        let connection = authority.connection.clone();
         let collection = "mind:spc_wren".to_owned();
         // The registry row comes first: its collection must not already be occupied.
-        let mut tx = pool.begin().await.expect("begin the Mind");
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the Mind");
         match mindcore_sqlite::minds::create(
             &mut tx,
             &mindcore_sqlite::minds::CreateMind {
@@ -4599,6 +4713,7 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the Mind: {reject:?}"),
         }
         tx.commit().await.expect("commit the Mind");
+        drop(lease);
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let store = match repos.for_tenant("acme").await {
             SpokeResult::Ok(store) => store,
@@ -4628,7 +4743,11 @@ mod tests {
                 .publish(&attempt, &staged)
                 .await
                 .expect("a published head");
-            let mut tx = pool.begin().await.expect("begin the disclosure row");
+            let mut lease = connection.acquire().await.expect("the tenant's connection");
+            let mut tx = lease
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .expect("begin the disclosure row");
             match mindcore_sqlite::write_entry(
                 &mut tx,
                 &collection,
@@ -4658,17 +4777,20 @@ mod tests {
                 SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
             }
             tx.commit().await.expect("commit the disclosure row");
+            drop(lease);
         }
-        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+        match crate::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
+            .await
+        {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
         }
         let binding = ProjectionReadBinding::new(
-            pool.clone(),
+            connection.clone(),
             store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
         );
         let database = authority.directory.join("authority.sqlite3");
-        (dir, database, store, binding, pool, collection)
+        (dir, database, store, binding, connection, collection)
     }
 
     /// A concurrent reprojection cannot mix versions into an outline: the statement answers only
@@ -4677,7 +4799,8 @@ mod tests {
     async fn an_outline_is_one_pinned_snapshot_under_a_concurrent_reprojection() {
         use mindcore_spi::knowledge::StageRequest;
 
-        let (_dir, database, store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let (_dir, database, store, binding, connection, collection) =
+            admitted_ranking_fixture().await;
         let document = DocumentRef {
             collection: collection.clone(),
             entry_id: "spec.first".to_owned(),
@@ -4705,11 +4828,13 @@ mod tests {
             .publish(&attempt, &second)
             .await
             .expect("the second head");
-        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+        match crate::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
+            .await
+        {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
         }
-        let admission = SqliteReadAdmission::new(pool.clone(), "p_reader");
+        let admission = SqliteReadAdmission::new(connection.clone(), "p_reader");
         let served = ServedLayeredRead {
             binding,
             admission,
@@ -4718,7 +4843,7 @@ mod tests {
             services: HostServices::single_threaded(),
         };
 
-        // The outline holds the fixture pool's only connection inside its read transaction, so the
+        // The outline holds the fixture connection inside its read transaction, so the
         // reprojection lands on a second connection to the same database.
         let second = mindcore_sqlite::MindStore::open(&database)
             .await
@@ -4746,7 +4871,7 @@ mod tests {
                 .await
                 .expect("the third head");
             match crate::entry::catchup::catch_up_collection(
-                &second.pool(),
+                &second.connection(),
                 store.as_ref(),
                 &collection,
             )
@@ -4781,14 +4906,18 @@ mod tests {
     }
 
     /// Retire one document's disclosure record: the authority that admitted it is gone.
-    async fn revoke_disclosure(pool: &SqlitePool, collection: &str, entry_id: &str) {
+    async fn revoke_disclosure(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        collection: &str,
+        entry_id: &str,
+    ) {
         sqlx::query(
             "UPDATE knowledge_entries SET revoked_at = '2020-01-01T00:00:00Z' \
              WHERE collection = ? AND entry_id = ?",
         )
         .bind(collection)
         .bind(entry_id)
-        .execute(pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the revocation");
     }
@@ -4800,21 +4929,27 @@ mod tests {
     /// answering a page that candidate decided.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_candidate_deauthorized_under_the_ranking_read_refuses() {
-        let (_dir, _database, _store, binding, pool, collection) = admitted_ranking_fixture().await;
-        let admission = SqliteReadAdmission::new(pool.clone(), "p_reader");
-        let first_pool = pool.clone();
+        let (_dir, _database, _store, binding, connection, collection) =
+            admitted_ranking_fixture().await;
+        let admission = SqliteReadAdmission::new(connection.clone(), "p_reader");
+        let first_connection = connection.clone();
         let first_collection = collection.clone();
-        let second_pool = pool.clone();
+        let second_connection = connection.clone();
         let second_collection = collection.clone();
-        let (answer, report) = admitted_search_paused(
-            &binding,
-            &admission,
-            &collection,
-            1,
-            async move { revoke_disclosure(&first_pool, &first_collection, "spec.first").await },
-            async move { revoke_disclosure(&second_pool, &second_collection, "spec.second").await },
-        )
-        .await;
+        let (answer, report) =
+            admitted_search_paused(
+                &binding,
+                &admission,
+                &collection,
+                1,
+                async move {
+                    revoke_disclosure(&first_connection, &first_collection, "spec.first").await
+                },
+                async move {
+                    revoke_disclosure(&second_connection, &second_collection, "spec.second").await
+                },
+            )
+            .await;
         expect_full_interleaving(&report);
         match answer {
             Err(KnowledgeError::ViewStale) => {}
@@ -4840,7 +4975,7 @@ mod tests {
     async fn reprojection_under_ranking_refuses() {
         use mindcore_spi::knowledge::StageRequest;
 
-        let (_dir, store, binding, pool, document) = ranking_fixture().await;
+        let (_dir, store, binding, connection, document) = ranking_fixture().await;
         let attempt = store.begin_attempt().await.expect("an attempt");
         let (answer, report) = search_paused(
             binding,
@@ -4861,7 +4996,7 @@ mod tests {
                     .await
                     .expect("the second head");
                 match crate::entry::catchup::catch_up_collection(
-                    &pool,
+                    &connection,
                     store.as_ref(),
                     &document.collection,
                 )
@@ -4888,17 +5023,22 @@ mod tests {
     async fn kind_rebuild_under_ranking_refuses() {
         use mindcore_sqlite::projection::{read_document, replace_document, ProjectionRows};
 
-        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
+        let (_dir, _store, binding, connection, document) = ranking_fixture().await;
         let (answer, report) = search_paused(
             binding,
             &document,
             async {
-                let stored =
-                    match read_document(&pool, &document.collection, &document.entry_id).await {
-                        SpokeResult::Ok(Some(stored)) => stored,
-                        SpokeResult::Ok(None) => panic!("the fixture's projection"),
-                        SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
-                    };
+                let stored = match read_document(
+                    &connection,
+                    &document.collection,
+                    &document.entry_id,
+                )
+                .await
+                {
+                    SpokeResult::Ok(Some(stored)) => stored,
+                    SpokeResult::Ok(None) => panic!("the fixture's projection"),
+                    SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+                };
                 let cursor = stored.cursor.expect("the fixture's cursor");
                 let mut rows = ProjectionRows {
                     document: stored.document,
@@ -4910,7 +5050,7 @@ mod tests {
                 for section in &mut rows.sections {
                     section.kind = "rule".to_owned();
                 }
-                match replace_document(&pool, Some(&cursor.fence()), &rows).await {
+                match replace_document(&connection, Some(&cursor.fence()), &rows).await {
                     SpokeResult::Ok(true) => {}
                     SpokeResult::Ok(false) => panic!("the kind rebuild was fenced out"),
                     SpokeResult::Reject(reject) => panic!("the kind rebuild: {reject:?}"),
@@ -4934,12 +5074,13 @@ mod tests {
     async fn aba_restore_under_ranking_refuses() {
         use mindcore_sqlite::projection::{read_document, replace_document, ProjectionRows};
 
-        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
-        let stored = match read_document(&pool, &document.collection, &document.entry_id).await {
-            SpokeResult::Ok(Some(stored)) => stored,
-            SpokeResult::Ok(None) => panic!("the fixture's projection"),
-            SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
-        };
+        let (_dir, _store, binding, connection, document) = ranking_fixture().await;
+        let stored =
+            match read_document(&connection, &document.collection, &document.entry_id).await {
+                SpokeResult::Ok(Some(stored)) => stored,
+                SpokeResult::Ok(None) => panic!("the fixture's projection"),
+                SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+            };
         let fence = stored.cursor.expect("the fixture's cursor").fence();
         let mut excluded = ProjectionRows {
             document: stored.document.clone(),
@@ -4962,13 +5103,13 @@ mod tests {
             binding,
             &document,
             async {
-                match replace_document(&pool, Some(&fence), &excluded).await {
+                match replace_document(&connection, Some(&fence), &excluded).await {
                     SpokeResult::Ok(true) => {}
                     other => panic!("the flip to the excluded kind: {other:?}"),
                 }
             },
             async {
-                match replace_document(&pool, Some(&fence), &admitted).await {
+                match replace_document(&connection, Some(&fence), &admitted).await {
                     SpokeResult::Ok(true) => {}
                     other => panic!("the restore to the admitted kind: {other:?}"),
                 }
@@ -4993,12 +5134,13 @@ mod tests {
             drop_derived, read_document, replace_document, ProjectionRows,
         };
 
-        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
-        let stored = match read_document(&pool, &document.collection, &document.entry_id).await {
-            SpokeResult::Ok(Some(stored)) => stored,
-            SpokeResult::Ok(None) => panic!("the fixture's projection"),
-            SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
-        };
+        let (_dir, _store, binding, connection, document) = ranking_fixture().await;
+        let stored =
+            match read_document(&connection, &document.collection, &document.entry_id).await {
+                SpokeResult::Ok(Some(stored)) => stored,
+                SpokeResult::Ok(None) => panic!("the fixture's projection"),
+                SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+            };
         let rows = ProjectionRows {
             document: stored.document,
             sections: stored.sections,
@@ -5010,7 +5152,7 @@ mod tests {
             binding,
             &document,
             async {
-                match drop_derived(&pool).await {
+                match drop_derived(&connection).await {
                     SpokeResult::Ok(dropped) => {
                         assert!(
                             dropped.contains(&"projection_cursors".to_owned()),
@@ -5021,7 +5163,7 @@ mod tests {
                 }
             },
             async {
-                match replace_document(&pool, None, &rows).await {
+                match replace_document(&connection, None, &rows).await {
                     SpokeResult::Ok(true) => {}
                     other => panic!("the replay: {other:?}"),
                 }
@@ -5071,8 +5213,12 @@ mod tests {
         let mind_store = MindStore::open(&authority.directory.join("authority.sqlite3"))
             .await
             .expect("a migrated store");
-        let pool = mind_store.pool();
-        let mut tx = pool.begin().await.expect("begin the Mind");
+        let connection = mind_store.connection();
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the Mind");
         match mindcore_sqlite::minds::create(
             &mut tx,
             &CreateMind {
@@ -5087,7 +5233,8 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the Mind: {reject:?}"),
         }
         tx.commit().await.expect("commit the Mind");
-        match crate::entry::activation::activate(&pool).await {
+        drop(lease);
+        match crate::entry::activation::activate(&connection).await {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("activation: {reject:?}"),
         }
@@ -5105,7 +5252,7 @@ mod tests {
                 .expect("capabilities"),
         )
         .bind("2026-12-03T00:00:00.000Z")
-        .execute(&pool)
+        .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
         .await
         .expect("the grant");
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
@@ -5301,7 +5448,8 @@ mod tests {
             }
         }
 
-        let (_dir, _database, store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let (_dir, _database, store, binding, connection, collection) =
+            admitted_ranking_fixture().await;
         let entry_id = "spec.many";
         let body = "---\ncanonical_path: docs/spec.many.md\nsummary: the many revision\n---\n\n\
                     # spec.many\n\n## alpha {#alpha kind=policy}\n\nalpha text\n\n\
@@ -5326,7 +5474,11 @@ mod tests {
             .publish(&attempt, &staged)
             .await
             .expect("a published head");
-        let mut tx = pool.begin().await.expect("begin the disclosure row");
+        let mut lease = connection.acquire().await.expect("the tenant's connection");
+        let mut tx = lease
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the disclosure row");
         match mindcore_sqlite::write_entry(
             &mut tx,
             &collection,
@@ -5356,7 +5508,10 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
         }
         tx.commit().await.expect("commit the disclosure row");
-        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+        drop(lease);
+        match crate::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
+            .await
+        {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
         }
@@ -5367,7 +5522,7 @@ mod tests {
         });
         let served = ServedLayeredRead {
             binding,
-            admission: SqliteReadAdmission::new(pool, "p_reader"),
+            admission: SqliteReadAdmission::new(connection, "p_reader"),
             mind: "spc_wren".to_owned(),
             documents: counting.clone() as Arc<dyn DocumentStore>,
             services: HostServices::single_threaded(),

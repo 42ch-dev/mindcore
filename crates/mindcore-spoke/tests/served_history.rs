@@ -8,15 +8,15 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use mindcore_sqlite::ConnectionHandle;
 use serde_json::json;
-use sqlx::SqlitePool;
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_spoke::MindHistoryPort;
 use mindcore_sqlite::minds::CreateMind;
-use mindcore_sqlite::{MindStore, TenantAuthorities};
+use mindcore_sqlite::{MindStore, TenantAuthorities, TransactionGuard};
 use spoke_operations::{
     spoke_reject, HistoryPort, HistoryPruneResult, HistoryRevisionDiff, HistoryRevisionList,
     SpokeReject, SpokeRejectCode, SpokeResult,
@@ -42,7 +42,7 @@ const REACHED: &str = "recorded port reached";
 /// grant are exactly what a served face would find.
 struct Harness {
     _dir: TempDir,
-    pool: SqlitePool,
+    connection: ConnectionHandle,
     port: MindHistoryPort,
     reached: Arc<Mutex<Vec<&'static str>>>,
 }
@@ -63,7 +63,10 @@ impl Harness {
             SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
         };
         let store = MindStore::open(&database).await.expect("open store");
-        let mut tx = store.pool().begin().await.expect("begin");
+        let mut lease = store.connection().acquire().await.expect("a connection");
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+            .await
+            .expect("begin");
         let created = mindcore_sqlite::minds::create(
             &mut tx,
             &CreateMind {
@@ -78,6 +81,7 @@ impl Harness {
             SpokeResult::Reject(reject) => panic!("seed the mind: {reject:?}"),
         }
         tx.commit().await.expect("commit mind");
+        drop(lease);
 
         let reached = Arc::new(Mutex::new(Vec::new()));
         let port = MindHistoryPort::new(
@@ -88,7 +92,7 @@ impl Harness {
         );
         Self {
             _dir: dir,
-            pool: store.pool(),
+            connection: store.connection(),
             port,
             reached,
         }
@@ -111,7 +115,13 @@ impl Harness {
         .bind(principal)
         .bind(serde_json::to_string(capabilities).expect("capabilities"))
         .bind(NOW)
-        .execute(&self.pool)
+        .execute(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("seed grant");
     }
@@ -124,7 +134,13 @@ impl Harness {
         )
         .bind(MIND)
         .bind(principal)
-        .fetch_one(&self.pool)
+        .fetch_one(
+            &mut *self
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
         .await
         .expect("count the principal's grants")
     }
