@@ -2372,9 +2372,13 @@ async fn publication_blocks_no_executor_progress_and_commits_after_it_confirms()
         .with_journal_publisher(journal_dir(&journal_root));
     let candidate_id = capture_candidate(&handle, "cap-offworker", "a parked publication").await;
 
-    let observer = MindStore::open(&dir.path().join("minds.db"))
-        .await
-        .expect("open the observer store");
+    // The fixture already owns this file, so the observer is a raw second connection beside it:
+    // it reads committed rows without contending for the publisher's handle.
+    let mut observer = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("minds.db")),
+    )
+    .await
+    .expect("open the observer connection");
 
     let (entered, is_entered) = mpsc::channel::<()>();
     let (release, is_released) = tokio::sync::oneshot::channel::<()>();
@@ -2415,7 +2419,10 @@ async fn publication_blocks_no_executor_progress_and_commits_after_it_confirms()
     }
     probe.await.expect("the probe joins");
     assert_eq!(
-        count_records(&observer.connection()).await,
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_records")
+            .fetch_one(&mut observer)
+            .await
+            .expect("count record rows"),
         0,
         "nothing commits before the publication confirms"
     );

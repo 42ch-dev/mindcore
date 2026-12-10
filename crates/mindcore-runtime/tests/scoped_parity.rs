@@ -1126,7 +1126,7 @@ async fn apply_parity_prelude(root: PathBuf, vector_id: &str) -> Result<Value, S
         .map_err(|error| format!("the seeded tenant store: {error}"))?;
     let connection = store.connection();
     let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-    advance_document(
+    let advanced = advance_document(
         &connection,
         &repos,
         &spec,
@@ -1135,7 +1135,11 @@ async fn apply_parity_prelude(root: PathBuf, vector_id: &str) -> Result<Value, S
         &prelude.path,
         &prelude.body,
     )
-    .await?;
+    .await;
+    // The caller opens the advanced file itself, so this prelude's one owner closes here: the
+    // native close and the owner token's release both happen before the caller reopens.
+    store.close().await;
+    advanced?;
 
     let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
     let head = document_store
@@ -2883,6 +2887,12 @@ async fn apply_parity_prelude_to_the_seeded_fixture() {
             write_seed_report(&fixture)
                 .await
                 .expect("the seed report is written");
+            // The prelude reopens the seeded file, so the seed's one owner closes first.
+            fixture
+                .connection
+                .close()
+                .await
+                .expect("the seed store closes");
             (Some(dir), root)
         }
     };
@@ -2915,7 +2925,12 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
     let before: Value =
         serde_json::from_slice(&std::fs::read(root.join("parity-seed.json")).expect("the report"))
             .expect("the seed report decodes");
-    drop(fixture);
+    // The prelude reopens the seeded file, so this fixture's one owner closes first.
+    fixture
+        .connection
+        .close()
+        .await
+        .expect("the seed store closes");
 
     let after_report = apply_parity_prelude(root.clone(), "P3")
         .await
@@ -3014,6 +3029,7 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
     assert_eq!(head_before.head.version, head_after.head.version);
     assert_eq!(document_before, document_after);
     assert_eq!(cursor_before, cursor_after);
+    store.close().await;
 }
 
 async fn run_parity(id: &str) {
@@ -3083,7 +3099,6 @@ async fn p14_delete_and_replay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_bytes_do_not_depend_on_the_reflections_setting() {
     let mut harness = Harness::open(false, false).await;
-    let true_session = extra_session(&harness.fixture, true).await;
     harness.run("P1").await;
     let args = harness.runs[&Form::Facade]["P1"].args[0].clone();
     let fixture = &harness.fixture;
@@ -3110,6 +3125,23 @@ async fn frame_bytes_do_not_depend_on_the_reflections_setting() {
         )
         .await,
     ));
+    // The enabled and disabled reflection evidence reads the primary store, so it runs before the
+    // cold reopen below closes it.
+    assert_reflection_state_visible(
+        &fixture.connection,
+        &fixture.spec,
+        &fixture.reflection.reflection_id,
+    )
+    .await;
+    assert_reflections_refused(&fixture.connection, &fixture.spec).await;
+    // One process serves this database once: the primary store closes first, and the
+    // reflections-enabled session below is a cold reopen of the same seeded file.
+    fixture
+        .connection
+        .close()
+        .await
+        .expect("the primary store closes");
+    let true_session = extra_session(&harness.fixture, true).await;
     let served_true = canonical_answer(Answer::from(
         true_session
             .adapter
@@ -3155,14 +3187,6 @@ async fn frame_bytes_do_not_depend_on_the_reflections_setting() {
             .contains(&json!(reflection.record_id)),
         "the frame reports the reflection record as unanchored"
     );
-
-    assert_reflection_state_visible(
-        &fixture.connection,
-        &fixture.spec,
-        &reflection.reflection_id,
-    )
-    .await;
-    assert_reflections_refused(&fixture.connection, &fixture.spec).await;
 }
 
 /// Frame parity over the reflection-bearing state, one freshly seeded fixture per vector:

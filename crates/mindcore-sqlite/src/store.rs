@@ -551,7 +551,9 @@ pub(crate) async fn initialize(
     let owner = OwnerToken::claim(path)?;
     let lock = OpenLock::acquire(path).map_err(|error| StoreError::Sqlx(sqlx::Error::Io(error)))?;
     let (connection, lock) = initialize_locked(path, lock).await?;
-    Ok((connection, lock, owner))
+    // The file exists now, so the claim also holds its physical identity: a hard link or a case
+    // variant of it meets the same owner.
+    Ok((connection, lock, owner.with_identity(path)))
 }
 
 /// [`initialize`] for a caller that already holds the root's lock, so it can serialize the steps

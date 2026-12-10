@@ -161,15 +161,14 @@ fn corrupt_document_tree_at(repo_path: &std::path::Path, entry_id: &str) {
 /// One tenant authority, one Mind and its published source document.
 struct Fixture {
     _dir: TempDir,
-    store: MindStore,
+    /// The one store over this fixture's database. A serving side takes it for good: the file is
+    /// never opened twice in this process, and a case that needs the facade opens it first.
+    store: Option<MindStore>,
     repos: Arc<mindcore_spoke::entry::TenantRepos>,
     collection: String,
     connection: ConnectionHandle,
     /// The tenant's bare document repository, for storage-fault induction.
     repo_path: std::path::PathBuf,
-    /// The tenant authority database path, so a test can open a serving side over it.
-    #[cfg(feature = "serving")]
-    host_db: std::path::PathBuf,
 }
 
 impl Fixture {
@@ -224,17 +223,13 @@ impl Fixture {
         disclose(&store.connection(), &collection, SOURCE).await;
         let connection = store.connection();
         let repo_path = authority.repo_path.clone();
-        #[cfg(feature = "serving")]
-        let host_db = authority.directory.join("authority.sqlite3");
         Self {
             _dir: dir,
-            store,
+            store: Some(store),
             repos,
             collection,
             connection,
             repo_path,
-            #[cfg(feature = "serving")]
-            host_db,
         }
     }
 
@@ -397,14 +392,21 @@ impl Fixture {
         }
     }
 
-    /// The serving side over this fixture's tenant authority and repositories.
+    /// The fixture's one store.
+    fn store(&self) -> &MindStore {
+        self.store
+            .as_ref()
+            .expect("a serving side holds the fixture store")
+    }
+
+    /// The serving side over this fixture's tenant authority and repositories. It takes the
+    /// fixture's store for good: one process serves this file once.
     #[cfg(feature = "serving")]
-    async fn serve(&self) -> mindcore_runtime::MindcoreServe {
-        let store = MindStore::open(&self.host_db)
-            .await
-            .expect("the fixture's store reopens");
+    async fn serve(&mut self) -> mindcore_runtime::MindcoreServe {
         ok(mindcore_runtime::MindcoreServe::new(
-            store,
+            self.store
+                .take()
+                .expect("the serving side already took the fixture store"),
             self.repos.authorities().clone(),
             self.repos.clone(),
             false,
@@ -415,7 +417,7 @@ impl Fixture {
     /// The production facade handle over this fixture: the same composition both entry paths read.
     async fn handle(&self, now: DateTime<Utc>, providers: Arc<ProviderCounter>) -> Mind {
         ok(Mind::open_authenticated_with_clock(
-            &self.store,
+            self.store(),
             principal(),
             MIND,
             &self.repos,
@@ -494,6 +496,20 @@ impl Fixture {
     ) -> (Result<mindcore_spi::MindFrame, SpokeReject>, usize) {
         let providers = Arc::new(ProviderCounter::default());
         let handle = self.handle(now, providers.clone()).await;
+        (
+            self.assemble_over(&handle, now, budget).await,
+            providers.count(),
+        )
+    }
+
+    /// The same assembly over a handle the caller already opened: a serving side holds the
+    /// fixture's store, so this path cannot open another one.
+    async fn assemble_over(
+        &self,
+        handle: &Mind,
+        now: DateTime<Utc>,
+        budget: usize,
+    ) -> Result<mindcore_spi::MindFrame, SpokeReject> {
         let admission = FrameAdmission::default();
         let documents = MemoryDocumentStore::default();
         let deps = FrameDeps {
@@ -503,14 +519,13 @@ impl Fixture {
             freshness: &Unreachable,
             documents: &documents,
         };
-        let result = match handle
+        match handle
             .assemble_mind_frame(&self.request_for(budget), &deps, now, None)
             .await
         {
             SpokeResult::Ok(frame) => Ok(frame),
             SpokeResult::Reject(reject) => Err(reject),
-        };
-        (result, providers.count())
+        }
     }
 }
 
@@ -1131,7 +1146,7 @@ impl mindcore_spi::frame::FrameSession for BumpingSession {
 #[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_memory_anchor_cache_miss_stays_excluded_and_listed() {
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let body = fixture.note_body();
     fixture
         .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
@@ -1519,7 +1534,7 @@ impl mindcore_spi::frame::FrameSession for FaultingRelease {
 #[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_fault_at_release_refuses_the_frame() {
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let body = String::from_utf8(DOCUMENT.to_vec()).expect("the document is UTF-8");
     fixture
         .put_memory_record("rec_whole", &body, fixture.memory_whole_anchor())
@@ -1659,7 +1674,7 @@ impl mindcore_spi::frame::FrameSession for UnprovingRelease {
 #[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fact_proof_lost_at_release_refuses_the_frame() {
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let (start, end, digest) = fixture.note_handle();
     fixture
         .put_fact("spec.fact", fixture.anchor("note", start, end, &digest))
@@ -1706,7 +1721,7 @@ async fn a_fact_proof_lost_at_release_refuses_the_frame() {
 #[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fact_source_fault_at_release_stays_a_storage_error() {
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let whole = blake3::hash(DOCUMENT).to_hex()[..32].to_owned();
     fixture
         .put_fact(
@@ -1763,7 +1778,7 @@ async fn a_fact_source_fault_at_release_stays_a_storage_error() {
 #[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_proof_lost_between_assembly_and_release_refuses_the_frame() {
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let body = fixture.note_body();
     fixture
         .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
@@ -1844,7 +1859,7 @@ async fn a_proof_lost_between_assembly_and_release_refuses_the_frame() {
 #[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_same_revision_body_replacement_refuses_the_emitted_proof() {
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let body = fixture.note_body();
     fixture
         .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
@@ -1957,7 +1972,7 @@ impl mindcore_spi::frame::RetrievalMod for DropMemory {
 #[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_modifier_removed_record_never_blocks_the_release() {
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let body = fixture.note_body();
     fixture
         .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
@@ -2020,7 +2035,7 @@ async fn a_modifier_removed_record_never_blocks_the_release() {
 #[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_budget_truncated_record_never_blocks_the_release() {
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let body = fixture.note_body();
     fixture
         .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
@@ -2436,7 +2451,7 @@ impl MovingSourceSnapshot<'_> {
 #[cfg(feature = "serving")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_movement_between_admission_and_release_still_refuses() {
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let (start, end, digest) = fixture.note_handle();
     fixture
         .put_fact("spec.fact", fixture.anchor("note", start, end, &digest))
@@ -2445,6 +2460,11 @@ async fn source_movement_between_admission_and_release_still_refuses() {
     fixture
         .put_memory_record("rec_note", &body, fixture.memory_section_anchor())
         .await;
+
+    // The serving side takes the fixture's store, so the facade handle the post-movement check
+    // reads is opened first and reused.
+    let providers = Arc::new(ProviderCounter::default());
+    let handle = fixture.handle(Utc::now(), providers.clone()).await;
 
     let session = ok(fixture
         .serve()
@@ -2492,7 +2512,7 @@ async fn source_movement_between_admission_and_release_still_refuses() {
         ),
     }
     // The moved version really is the live head: the next assembly resolves anchors against it.
-    let (after, providers) = fixture.assemble_observed(Utc::now()).await;
+    let after = fixture.assemble_over(&handle, Utc::now(), 4000).await;
     match after {
         Err(refusal) => {
             assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
@@ -2501,7 +2521,11 @@ async fn source_movement_between_admission_and_release_still_refuses() {
                 "the anchor now names the previous version: {}",
                 refusal.message
             );
-            assert_eq!(providers, 0, "the post-movement refusal calls no provider");
+            assert_eq!(
+                providers.count(),
+                0,
+                "the post-movement refusal calls no provider"
+            );
         }
         Ok(frame) => panic!(
             "a moved source must not verify the version-1 anchor; rules={}",
@@ -2520,7 +2544,7 @@ async fn source_movement_between_admission_and_release_still_refuses() {
 async fn a_finite_grant_live_at_host_time_verifies_both_anchor_forms() {
     use chrono::Duration;
 
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let (start, end, digest) = fixture.note_handle();
     let whole_digest = blake3::hash(DOCUMENT).to_hex()[..32].to_owned();
     fixture
@@ -2617,7 +2641,7 @@ async fn an_authenticated_open_refuses_two_host_compositions() {
     let mixed = Arc::new(
         mindcore_spoke::entry::TenantRepos::new(authorities).with_host_services(custom_services()),
     );
-    let refused = Mind::open_authenticated(&fixture.store, principal(), MIND, &mixed).await;
+    let refused = Mind::open_authenticated(fixture.store(), principal(), MIND, &mixed).await;
     match refused {
         SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InternalError,
