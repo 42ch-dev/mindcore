@@ -2838,10 +2838,11 @@ mod tests {
 
     /// Q01-AC38: a competing writer waits for the SQL unwind, not for the fence rollback.
     ///
-    /// The publication worker is parked inside its cleanup with the fence already completed. It
-    /// still owns the tenant's one connection and the writer exclusion for that cleanup's last
-    /// statement, and the exclusion is what this regression pins: a writer that entered on the
-    /// rollback alone would run beside the unwind.
+    /// The publication worker is parked inside its cleanup with the fence already completed and
+    /// keeps the writer exclusion to that cleanup's last statement. The competing writer holds a
+    /// connection of its own, so the parked lease cannot be what holds it: only the exclusion can,
+    /// which is what this regression pins — a writer that entered on the rollback alone would run
+    /// beside the unwind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn competing_waits_for_sql_unwind_not_just_rollback() {
         let (services, _ran_on) = crate::entry::host_fixture::threaded();
@@ -2895,7 +2896,9 @@ mod tests {
         .await
         .expect("the cleanup park waiter");
 
-        let connection = fixture.db.connection.clone();
+        // A connection of its own: sharing the tenant's handle would make the wait below prove
+        // that the parked cleanup holds the connection, not that it holds the exclusion.
+        let connection = observer(&fixture).await;
         let second_store = fixture.store.clone();
         let second_services = services.clone();
         let mut second = tokio::spawn(async move {
@@ -2917,6 +2920,17 @@ mod tests {
             )
             .await
         });
+        // The gate the competing writer has to pass is held for the whole park: a probe that
+        // acquires it cannot, and a probe that could would release it again on drop.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                fixture.store.acquire_writer_exclusion()
+            )
+            .await
+            .is_err(),
+            "the parked cleanup released the tenant's writer exclusion"
+        );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(150), &mut second)
                 .await
