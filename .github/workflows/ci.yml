@@ -133,6 +133,14 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only main writes: a pull request's cache lands under refs/pull/<N>/merge,
+          # which no other pull request can read, and every write evicts main's
+          # 1.78 GB entry from the repository's 10 GB budget.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # A red main run still holds the artefacts it compiled before the failure;
+          # without this the entry freezes at an old Cargo.lock and every run recompiles.
+          cache-on-failure: true
       - run: cargo fmt --all -- --check
       - name: sqlx offline cache freshness
         run: |
