@@ -1,0 +1,19 @@
+# Process-per-test runner for the pull-request `tests` lane.
+# Main keeps the native `cargo test --workspace` run; this profile is selected
+# explicitly with `--profile ci` and must not change what is selected.
+nextest-version = { required = "0.9.150", recommended = "0.9.152" }
+
+[profile.ci]
+# cargo test runs every remaining binary after a failure; nextest stops at the
+# first one. Keep the lane's diagnosis complete.
+fail-fast = false
+# Keep flakes visible. A genuinely timing-sensitive test gets a per-test
+# override, never a global retry.
+retries = 0
+# Hard per-test bound 2 x 180s = 360s, below the supervisor's 600s deadline, so
+# a hung test fails by name while the rest of the run finishes.
+slow-timeout = { period = "180s", terminate-after = 2, grace-period = "10s" }
+
+[profile.ci.junit]
+# nextest writes target/nextest/ci/junit.xml; the lane uploads it on every run.
+path = "junit.xml"

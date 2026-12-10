@@ -11,6 +11,11 @@ on:
   pull_request:
   merge_group:
     types: [checks_requested]
+  # Nightly anchor: the full native run main gets, on a quiet main, so the
+  # workspace is still proven against a fresh cache. Affected selection only
+  # ever applies to a pull request or merge-queue entry.
+  schedule:
+    - cron: '17 3 * * *'
 
 permissions:
   contents: read
@@ -235,6 +240,8 @@ jobs:
         run: node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/release/reconcile-intents.test.mjs tooling/eval/manifest.test.mjs tooling/eval/build-corpus.test.mjs tooling/eval/validate-questions.test.mjs tooling/eval/pilot-40.test.mjs
       - name: Test the docs-only classifier
         run: node --test tooling/ci/docs-only.test.mjs
+      - name: Test the affected-package selector
+        run: node --test tooling/ci/affected.test.mjs
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
       - name: Upload supervisor fixture diagnostics
@@ -258,6 +265,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The affected-package classifier needs the merge base of the head
+          # and the base, and the base commit itself must carry its own copy of
+          # tooling/ci/affected.mjs. Main and schedule pay for the deeper clone
+          # to keep one checkout shape.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -279,15 +291,83 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq gdb
       # Cold compilation consumed 6m20s of the old shared 600s budget. Build
-      # first, then give the unchanged workspace its own bounded test run.
+      # native targets first, then give the unchanged workspace its own run.
       - name: Build workspace tests
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         env:
           SQLX_OFFLINE: "true"
         run: bash tooling/ci/test-supervisor.sh cargo test --locked --workspace --no-run
-      # Cargo compiles doctests during this run, so this budget includes their
-      # rustdoc work. The observed cold run reached 600s with only the final
-      # few binaries left; 300s leaves headroom without restoring the coupling.
+      # Installed after the cache restore so nothing it adds can influence a
+      # cache key, and only where the nextest commands run: main's native lane
+      # must not depend on this install succeeding. The pin has to satisfy
+      # .config/nextest.toml's required version, which the runner enforces.
+      - name: Install nextest
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
+        with:
+          tool: nextest@0.9.152
+      # The classifier is read from the BASE commit, which is still main's copy
+      # while this gate is being rolled out, and only ever narrows a pull
+      # request or merge-queue run. HEAD_SHA is the synthetic merge commit the
+      # checkout tests, not the raw pull-request head, so the diff describes the
+      # tree that actually runs; a missing merge commit makes merge-base fail
+      # and fall back to --workspace.
+      - name: Select affected packages
+        id: affected
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -uo pipefail
+          selection=--workspace
+          work=$(mktemp -d) || exit 1
+          trap 'rm -rf "$work"' EXIT
+          if git show "${BASE_SHA}:tooling/ci/affected.mjs" >"$work/affected.mjs" 2>/dev/null; then
+            if output=$(node "$work/affected.mjs" "$BASE_SHA" "$HEAD_SHA"); then
+              if [[ "$output" =~ ^--workspace$ ]] ||
+                [[ "$output" =~ ^-p\ [A-Za-z0-9_-]{1,64}(\ -p\ [A-Za-z0-9_-]{1,64})*$ ]]; then
+                selection=$output
+              fi
+            fi
+          else
+            echo "affected: the base commit carries no tooling/ci/affected.mjs; running the full workspace"
+          fi
+          printf 'args=%s\n' "$selection" >> "$GITHUB_OUTPUT"
+      # Process-per-test: a hung test is killed by the ci profile's 360s bound
+      # instead of the supervisor ending the whole lane. Nextest also stops
+      # after a failure by default, which is why the profile disables fail-fast.
+      - name: PR workspace tests
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
+          SQLX_OFFLINE: "true"
+        run: |
+          set -euo pipefail
+          # Step output is data, never interpolated into this script.
+          args=--workspace
+          if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
+          read -r -a cargo_args <<< "$args"
+          bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" --profile ci --no-fail-fast --no-tests=fail
+      # nextest cannot run doctests; this keeps the selected packages' doctests,
+      # including the compile_fail blocks in mindcore-spi, in the lane. It runs
+      # after a nextest failure (a red test must still show doctest results) but
+      # not when setup or selection failed, because then there is no selection.
+      - name: PR doctests
+        if: always() && !cancelled() && steps.affected.outcome == 'success' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        env:
+          AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
+          SQLX_OFFLINE: "true"
+        run: |
+          set -euo pipefail
+          args=--workspace
+          if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
+          read -r -a cargo_args <<< "$args"
+          cargo test --locked --doc "${cargo_args[@]}"
+      # Native execution includes doctest rustdoc work, so it has a separate
+      # budget from the --no-run build above.
       - name: workspace tests
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         env:
           SQLX_OFFLINE: "true"
           CI_TEST_TIMEOUT_SECONDS: "300"
@@ -302,6 +382,16 @@ jobs:
           # Artifacts are immutable per run, so a re-run needs its own name.
           name: test-diagnostics-${{ github.run_attempt }}
           path: ${{ runner.temp }}/mindcore-test-diagnostics
+          retention-days: 7
+      # Per-test timings, also from a red run. On main and schedule no nextest
+      # run happened, so the missing file is only a warning.
+      - name: Upload nextest report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: nextest-junit-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
           retention-days: 7
 
   # The required check keeps its name while the work moved into the lanes above.

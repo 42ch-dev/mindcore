@@ -154,6 +154,9 @@ CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
     echo '     Running tests/fake.rs (target/debug/deps/fake-abc)'
     echo 'test slow_case ... ok'
     echo 'test waiting_on_worker ... '
+    echo '    Starting 1 test across 1 binary'
+    echo '        PASS [   0.123s] fake::fast_case'
+    echo 'tail-only-marker-4891'
     echo 'url https://ci-user:s3cr3t-diag-pass@db.example.test/x'
     echo 'raw https://s3cr3t-diag-bare@host.example.test/path'
     printf '%s\n' '{\"token\": \"s3cr3t-diag-json\"}'
@@ -177,8 +180,16 @@ check "timeout: diagnostics artifact retained" test -s "$timeout_dir/diagnostics
 check "timeout: diagnostic names the deadline" contains "$timeout_dir/diagnostics.txt" 'deadline 2s reached'
 check "timeout: process tree lists the hung child with its group" \
   bash -c 'grep -Eq "^ *$1 +[0-9]+ +$1 +" "$2"' _ "${fixture:-0}" "$timeout_dir/diagnostics.txt"
-check "timeout: candidate tests extracted from libtest lines" \
-  bash -c 'grep -q "test waiting_on_worker" "$1" && grep -q "Running tests/fake.rs" "$1"' _ "$timeout_dir/diagnostics.txt"
+check "timeout: candidate section lists the libtest test and binary" \
+  bash -c 'awk "/## candidate tests/{found=1} found" "$1" | grep -q "test waiting_on_worker" && awk "/## candidate tests/{found=1} found" "$1" | grep -q "Running tests/fake.rs"' _ "$timeout_dir/diagnostics.txt"
+check "timeout: candidate section lists the nextest summary" \
+  bash -c 'awk "/## candidate tests/{found=1} found" "$1" | grep -q "Starting 1 test across 1 binary"' _ "$timeout_dir/diagnostics.txt"
+check "timeout: candidate section lists the nextest result line" \
+  bash -c 'awk "/## candidate tests/{found=1} found" "$1" | grep -q "PASS \[   0.123s\] fake::fast_case"' _ "$timeout_dir/diagnostics.txt"
+check "timeout: tail section holds the last output" \
+  bash -c 'sed -n "/## last .* lines of/,/## candidate tests/p" "$1" | grep -q tail-only-marker-4891' _ "$timeout_dir/diagnostics.txt"
+check "timeout: candidate section excludes the tail" \
+  bash -c '! awk "/## candidate tests/{found=1} found" "$1" | grep -q tail-only-marker-4891' _ "$timeout_dir/diagnostics.txt"
 check "timeout: diagnostics hide secrets too" lacks "$timeout_dir/diagnostics.txt" s3cr3t-diag-pass
 check "timeout: diagnostics hide a bare-token URL userinfo" lacks "$timeout_dir/diagnostics.txt" s3cr3t-diag-bare
 check "timeout: diagnostics hide a quoted JSON token value" lacks "$timeout_dir/diagnostics.txt" s3cr3t-diag-json

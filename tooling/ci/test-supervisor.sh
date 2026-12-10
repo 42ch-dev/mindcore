@@ -419,9 +419,11 @@ capture_output() {
     echo "## last ${TAIL_LINES} lines of ${LOG}"
     tail -n "$TAIL_LINES" "$LOG" 2>/dev/null
     echo
-    echo "## candidate tests: recent libtest lines (candidates only, NOT proof of the blocked thread)"
+    echo "## candidate tests: recent libtest or nextest lines (candidates only, NOT proof of the blocked thread)"
     grep -a -E '^ *Running ' "$LOG" 2>/dev/null | tail -n 1
     grep -a -E '^test .* \.\.\.' "$LOG" 2>/dev/null | tail -n 10
+    grep -a -E '^ *Starting .* tests? across' "$LOG" 2>/dev/null | tail -n 1
+    grep -a -E '^ *(PASS|FAIL|SLOW|TIMEOUT|TERMINATING) \[' "$LOG" 2>/dev/null | tail -n 10
   } | scrub_out "$DIAG"
 }
 
