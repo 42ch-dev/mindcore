@@ -1,0 +1,379 @@
+// The selector is exercised through its pure entry point with `cargo metadata`
+// shapes from a synthetic workspace and a stand-in for `cargo tree`; the real
+// Cargo resolver, Git and the workflow are asserted from the checked-in files.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { classify, isGlobalTrigger, validateSelection } from './affected.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = join(HERE, '..', '..');
+const ROOT_DIR = '/workspace';
+
+// Build a `cargo metadata` document whose members live at crates/<name>. A dep
+// with `active: false` is declared with a path but absent from the resolve
+// graph, like an inactive optional dependency.
+function workspace(specs, rootDir = ROOT_DIR) {
+  const directory = (name) => `${rootDir}/crates/${name}`;
+  const packages = specs.map((spec) => ({
+    id: `path+file://${directory(spec.name)}#0.1.0`,
+    name: spec.name,
+    manifest_path: `${directory(spec.name)}/Cargo.toml`,
+    dependencies: (spec.deps ?? []).map((dep) => ({
+      name: dep.name,
+      kind: dep.kind ?? null,
+      optional: dep.optional ?? false,
+      features: dep.features ?? [],
+      path: directory(dep.name),
+      target: null,
+    })),
+    targets: spec.targets ?? [{ kind: ['lib'], 'required-features': [] }],
+  }));
+  const packagesByName = new Map(packages.map((pkg) => [pkg.name, pkg]));
+  const nodes = specs.map((spec) => ({
+    id: packagesByName.get(spec.name).id,
+    deps: (spec.deps ?? [])
+      .filter((dep) => dep.active !== false)
+      .map((dep) => ({
+        pkg: packagesByName.get(dep.name).id,
+        dep_kinds: [{ kind: dep.kind ?? null, target: null }],
+      })),
+  }));
+  return { packages, resolve: { nodes }, workspace_members: packages.map((pkg) => pkg.id) };
+}
+
+// `cargo tree -f "{p}|{f}"` output for exactly the named members.
+function treeFrom(featuresByName) {
+  return (names) => {
+    const chosen = names === null ? null : new Set(names);
+    return [...featuresByName]
+      .filter(([name]) => chosen === null || chosen.has(name))
+      .map(([name, features]) => `${name}|${features.join(' ')}`)
+      .join('\n');
+  };
+}
+
+function select(specs, paths, { event = 'pull_request', tree } = {}) {
+  const metadata = workspace(specs);
+  const features = new Map(specs.map((spec) => [spec.name, []]));
+  return classify({
+    event,
+    paths,
+    metadata,
+    rootDir: ROOT_DIR,
+    tree: tree ?? treeFrom(features),
+  }).args;
+}
+
+// A job's steps start at a six-space `- name:` or `- uses:`; splitting there
+// keeps each step's keys and body together without parsing the YAML.
+const STEP_START = /(?=^ {6}- (?:name|uses):)/m;
+
+// The nextest install is needed only by the nextest commands, so its own step
+// must be gated to the events that run them.
+function nextestInstallIsGated(job) {
+  const step = job.split(STEP_START).find((block) => block.includes('nextest@0.9.152'));
+  const guard = step?.match(/^ {8}if: .*$/m);
+  return Boolean(guard && guard[0].includes('pull_request') && guard[0].includes('merge_group'));
+}
+
+const leafAndOther = [{ name: 'leaf' }, { name: 'other' }];
+
+test('a leaf-crate change selects only that crate', () => {
+  assert.equal(select(leafAndOther, ['crates/leaf/src/lib.rs']), '-p leaf');
+});
+
+test('a member manifest change selects that member', () => {
+  assert.equal(select(leafAndOther, ['crates/leaf/Cargo.toml']), '-p leaf');
+});
+
+test('a change to a shared base selects the whole workspace', () => {
+  const specs = [
+    { name: 'base' },
+    { name: 'mid', deps: [{ name: 'base' }] },
+    { name: 'top', deps: [{ name: 'mid' }] },
+  ];
+  assert.equal(select(specs, ['crates/base/src/lib.rs']), '--workspace');
+});
+
+test('a dev-dependency consumer is selected', () => {
+  const specs = [
+    { name: 'dep' },
+    { name: 'dever', deps: [{ name: 'dep', kind: 'dev' }] },
+    { name: 'other' },
+  ];
+  assert.equal(select(specs, ['crates/dep/src/lib.rs']), '-p dep -p dever');
+});
+
+test('a selected package pulls its workspace dev-dependency closure in', () => {
+  // mindcore-consumer-tests dev-depends on mindcore-runtime: narrowing must
+  // include runtime and runtime's own consumers, not the consumer alone.
+  const specs = [
+    { name: 'runtime' },
+    { name: 'consumer-tests', deps: [{ name: 'runtime', kind: 'dev' }] },
+    { name: 'other' },
+  ];
+  assert.equal(
+    select(specs, ['crates/consumer-tests/tests/consumer_mvp.rs']),
+    '-p consumer-tests -p runtime',
+  );
+});
+
+test('dev-dependencies of a selected package are included recursively', () => {
+  // daemon dev-depends on knowledge and spi; knowledge normally depends on spi.
+  const specs = [
+    { name: 'spi' },
+    { name: 'knowledge', deps: [{ name: 'spi' }] },
+    {
+      name: 'daemon',
+      deps: [
+        { name: 'knowledge', kind: 'dev' },
+        { name: 'spi', kind: 'dev' },
+      ],
+    },
+    { name: 'other' },
+  ];
+  assert.equal(
+    select(specs, ['crates/daemon/src/lib.rs']),
+    '-p daemon -p knowledge -p spi',
+  );
+});
+
+test('a build-dependency consumer is selected', () => {
+  const specs = [
+    { name: 'tool' },
+    { name: 'consumer', deps: [{ name: 'tool', kind: 'build' }] },
+    { name: 'other' },
+  ];
+  assert.equal(select(specs, ['crates/tool/src/lib.rs']), '-p consumer -p tool');
+});
+
+test('an inactive optional path dependency still selects its consumer', () => {
+  const specs = [
+    { name: 'dep' },
+    { name: 'consumer', deps: [{ name: 'dep', optional: true, active: false }] },
+    { name: 'other' },
+  ];
+  assert.equal(select(specs, ['crates/dep/src/lib.rs']), '-p consumer -p dep');
+});
+
+test('a cross-package rename selects both owners', () => {
+  const specs = [{ name: 'a' }, { name: 'b' }, { name: 'c' }];
+  assert.equal(select(specs, ['crates/a/src/lib.rs', 'crates/b/src/lib.rs']), '-p a -p b');
+});
+
+test('a member root is a path prefix, not a string prefix', () => {
+  const specs = [{ name: 'foo' }, { name: 'foo-bar' }];
+  assert.equal(select(specs, ['crates/foo-bar/src/lib.rs']), '-p foo-bar');
+});
+
+test('global paths always select the whole workspace', () => {
+  const global = [
+    'Cargo.toml',
+    'Cargo.lock',
+    '.cargo/config.toml',
+    '.sqlx/query-abc.json',
+    '.config/nextest.toml',
+    '.github/workflows/ci.yml',
+    'tooling/ci/affected.mjs',
+    'bindings/node/index.js',
+    'docs/guide.md',
+    '.agents/specs/thing.md',
+    'rust-toolchain.toml',
+    'clippy.toml',
+  ];
+  for (const path of global) {
+    assert.equal(select(leafAndOther, ['crates/leaf/src/lib.rs', path]), '--workspace', path);
+  }
+  // A crate's own manifest is inside its member root, so it is not global.
+  assert.equal(isGlobalTrigger('crates/leaf/Cargo.toml'), false);
+});
+
+test('an empty, unreadable or unowned change selects the whole workspace', () => {
+  assert.equal(select(leafAndOther, []), '--workspace');
+  assert.equal(select(leafAndOther, ['README.md']), '--workspace');
+  assert.equal(select(leafAndOther, ['crates/unknown/src/lib.rs']), '--workspace');
+  const metadata = workspace(leafAndOther);
+  assert.equal(
+    classify({ event: 'pull_request', paths: ['crates/leaf/src/lib.rs'], metadata: {}, tree: () => '' })
+      .args,
+    '--workspace',
+  );
+});
+
+test('only a pull request or merge queue may narrow the run', () => {
+  const metadata = workspace(leafAndOther);
+  const tree = treeFrom(new Map(leafAndOther.map((spec) => [spec.name, []])));
+  for (const event of ['push', 'schedule', 'workflow_dispatch', undefined, '']) {
+    const { args } = classify({
+      event,
+      paths: ['crates/leaf/src/lib.rs'],
+      metadata,
+      rootDir: ROOT_DIR,
+      tree,
+    });
+    assert.equal(args, '--workspace', String(event));
+  }
+  const { args } = classify({
+    event: 'merge_group',
+    paths: ['crates/leaf/src/lib.rs'],
+    metadata,
+    rootDir: ROOT_DIR,
+    tree,
+  });
+  assert.equal(args, '-p leaf');
+});
+
+test('the selection is deterministic and valid', () => {
+  const specs = [{ name: 'a' }, { name: 'b' }, { name: 'c' }];
+  const forward = select(specs, ['crates/a/src/lib.rs', 'crates/c/src/lib.rs']);
+  const backward = select(specs, ['crates/c/src/lib.rs', 'crates/a/src/lib.rs']);
+  assert.equal(forward, backward);
+  assert.equal(forward, '-p a -p c');
+  for (const token of forward.split(' ').filter((token) => !token.startsWith('-p'))) {
+    assert.match(token, /^[A-Za-z0-9_-]{1,64}$/);
+  }
+  assert.equal(validateSelection('--workspace'), true);
+  assert.equal(validateSelection('-p mindcore-spi -p mindcore-sqlite'), true);
+  assert.equal(validateSelection('--workspace -p a'), false);
+  assert.equal(validateSelection('-p  a'), false);
+  assert.equal(validateSelection('junk'), false);
+});
+
+test('a feature activated by another workspace member pulls that member in', () => {
+  const specs = [
+    { name: 'lib' },
+    { name: 'tool', deps: [{ name: 'lib' }] },
+    { name: 'activator', deps: [{ name: 'lib', features: ['gated'] }] },
+  ];
+  const tree = (names) => {
+    const chosen = new Set(names ?? ['lib', 'tool', 'activator']);
+    if (chosen.has('tool') || chosen.has('activator')) chosen.add('lib');
+    const gated = chosen.has('activator');
+    // `implied` has no declarer and comes back with `gated`, like a feature
+    // implication: the closure must retry after adding the activator.
+    return [...chosen]
+      .sort()
+      .map((name) => `${name}|${name === 'lib' && gated ? 'gated implied' : ''}`)
+      .join('\n');
+  };
+  assert.equal(
+    select(specs, ['crates/tool/src/lib.rs'], { tree }),
+    '-p activator -p tool',
+  );
+});
+
+test('a feature mismatch without a workspace activator selects the whole workspace', () => {
+  const specs = [
+    { name: 'lib' },
+    { name: 'tool', deps: [{ name: 'lib' }] },
+    { name: 'activator', deps: [{ name: 'lib' }] },
+  ];
+  const tree = (names) => {
+    const chosen = new Set(names ?? ['lib', 'tool', 'activator']);
+    if (chosen.has('tool')) chosen.add('lib');
+    const full = names === null;
+    return [...chosen]
+      .sort()
+      .map((name) => `${name}|${name === 'lib' && full ? 'gated' : ''}`)
+      .join('\n');
+  };
+  assert.equal(select(specs, ['crates/tool/src/lib.rs'], { tree }), '--workspace');
+});
+
+test('an unmet required-features target selects the whole workspace', () => {
+  const specs = [
+    { name: 'lib', targets: [{ kind: ['test'], 'required-features': ['gated'] }] },
+    { name: 'tool', deps: [{ name: 'lib' }] },
+  ];
+  assert.equal(select(specs, ['crates/lib/src/lib.rs']), '--workspace');
+});
+
+test('a feature-tree failure selects the whole workspace', () => {
+  const tree = () => {
+    throw new Error('cargo tree failed');
+  };
+  assert.equal(select(leafAndOther, ['crates/leaf/src/lib.rs'], { tree }), '--workspace');
+});
+
+test('the nextest ci profile keeps native semantics and bounds a hung test', () => {
+  const config = readFileSync(join(ROOT, '.config/nextest.toml'), 'utf8');
+  assert.match(
+    config,
+    /nextest-version\s*=\s*\{\s*required\s*=\s*"0\.9\.150",\s*recommended\s*=\s*"0\.9\.152"\s*\}/,
+  );
+  assert.match(config, /\[profile\.ci\]/);
+  assert.match(config, /fail-fast\s*=\s*false/);
+  assert.match(config, /retries\s*=\s*0/);
+  assert.match(
+    config,
+    /slow-timeout\s*=\s*\{\s*period\s*=\s*"180s",\s*terminate-after\s*=\s*2,\s*grace-period\s*=\s*"10s"\s*\}/,
+  );
+  assert.match(config, /\[profile\.ci\.junit\]/);
+  assert.match(config, /path\s*=\s*"junit\.xml"/);
+  // A default-filter would change which tests run independently of selection.
+  assert.doesNotMatch(config, /default-filter/);
+});
+
+test('the tests lane selects from the base copy and keeps main native', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const start = workflow.indexOf('\n  tests:');
+  const end = workflow.indexOf('\n  rust:');
+  assert.ok(start > 0 && end > start, 'tests job found');
+  const job = workflow.slice(start, end);
+
+  // The clone must carry the merge base and the base's own classifier.
+  assert.match(job, /fetch-depth: 0/);
+  // nextest is installed at the profile's required version and only where the
+  // nextest commands run; main's native lane must not depend on that install.
+  // The event guard must belong to the install step itself, not to another
+  // step, so the label, comments, key order and pinned SHA stay ignored.
+  assert.ok(nextestInstallIsGated(job), 'the nextest install step is gated');
+  const ungated = job
+    .split(STEP_START)
+    .map((block) => (block.includes('nextest@0.9.152') ? block.replace(/^ {8}if: .*\n/m, '') : block))
+    .join('');
+  assert.equal(nextestInstallIsGated(ungated), false);
+
+  // Trusted classifier: base-commit copy, validated output, no eval, and a
+  // --workspace fallback for every failure.
+  assert.ok(job.includes('git show "${BASE_SHA}:tooling/ci/affected.mjs"'));
+  assert.ok(job.includes('selection=--workspace'));
+  assert.ok(job.includes('^-p\\ [A-Za-z0-9_-]{1,64}'));
+  assert.doesNotMatch(job, /\beval\b/);
+  assert.match(
+    job,
+    /- name: Select affected packages\n\s+id: affected\n\s+if: github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'/,
+  );
+  // It classifies the synthetic merge commit the checkout tests, not the raw
+  // pull-request head; a missing merge commit falls back to --workspace.
+  assert.ok(job.includes('github.event.pull_request.merge_commit_sha'));
+  assert.ok(!job.includes('github.event.pull_request.head.sha'));
+
+  // Pull requests and merge queues run nextest (process-per-test) plus the
+  // selected packages' doctests, which nextest cannot run.
+  assert.match(
+    job,
+    /cargo nextest run --locked "\$\{cargo_args\[@\]\}" --profile ci --no-fail-fast --no-tests=fail/,
+  );
+  assert.match(job, /cargo test --locked --doc "\$\{cargo_args\[@\]\}"/);
+  // A failed nextest run must still report doctests; a failed setup or
+  // selection has no selection to report and must not run them.
+  assert.match(
+    job,
+    /- name: PR doctests\n\s+if: always\(\) && !cancelled\(\) && steps\.affected\.outcome == 'success' && \(github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'\)/,
+  );
+
+  // Main and every event that is not a pull request or merge group keep the
+  // native full workspace run.
+  assert.match(job, /test-supervisor\.sh cargo test --locked --workspace/);
+  assert.ok(
+    job.includes("github.event_name != 'pull_request' && github.event_name != 'merge_group'"),
+  );
+
+  // JUnit timings are uploaded on every outcome with an attempt-specific name.
+  assert.ok(job.includes('target/nextest/ci/junit.xml'));
+  assert.ok(job.includes('name: nextest-junit-${{ github.run_attempt }}'));
+});

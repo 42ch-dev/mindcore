@@ -22,8 +22,8 @@ updated `Cargo.lock` in the same commit; never let a build rewrite the lockfile 
 
 `.github/workflows/ci.yml` runs three independent lanes on every pull request, merge-queue entry
 and push to `main` — `lint` (fmt, SQLx offline-cache freshness, the SemVer and migration checkers,
-clippy), `tooling` (the Node/tooling, docs-only classifier and test-supervisor tests) and `tests`
-(the `cargo test --locked --workspace` suite under the supervisor) — together with the `corpus` job
+clippy), `tooling` (the Node/tooling, docs-only classifier, affected-package selector and
+test-supervisor tests) and `tests` — together with the `corpus` job
 (specs/ADR lint and the release tooling) and the `rust` aggregate, which fails unless every lane
 succeeded or every lane was skipped behind a proven documentation-only verdict.
 `.github/workflows/codeql.yml` runs the advanced CodeQL analyses on a push to `main`, on a
@@ -56,6 +56,25 @@ Workspace tests run under `tooling/ci/test-supervisor.sh`. It preserves the comm
 exit status, applies the documented credential masking, and on its deadline retains process/thread
 diagnostics before terminating the supervised tree. A hang must be fixed at its owning test or
 synchronization boundary; a longer timeout or a manual waiver is not a root-cause fix.
+
+A pull request or merge-queue entry runs `cargo nextest run` under the supervisor with the `ci`
+profile in `.config/nextest.toml`: one process per test, no retries, no fail-fast, a 360-second
+per-test bound and a JUnit report of per-test timings. Nextest cannot run doctests, so
+`cargo test --locked --doc` follows under the same supervisor for the same packages. A push to
+`main`, the nightly schedule and every other event run the native `cargo test --locked --workspace`
+instead; main is never narrowed and remains the full correctness and cache anchor.
+
+A pull request or merge-queue entry only builds and runs the packages its change can affect.
+`tooling/ci/affected.mjs` computes the reverse dependency closure (normal, dev and build edges,
+including inactive optional path dependencies), adds the members whose feature declarations a
+subset would otherwise lose, and checks every `required-features` target of the selected packages.
+It runs from the copy the *base* commit carries, never the head's own, and fails closed to
+`--workspace`: an empty change, a path outside the member roots, a global path (`Cargo.toml`,
+`Cargo.lock`, `.cargo/`, `.sqlx/`, `.config/`, `tooling/`, `.github/`, `bindings/`, `docs/`,
+`.agents/`, toolchain and linter configs), unavailable metadata, or a feature mismatch no workspace
+member can explain. Main, the nightly schedule and every other event always run the full workspace.
+`lint` still type-checks every target of every package, so a compile error cannot hide behind a
+narrow selection.
 
 ## Decisions
 
