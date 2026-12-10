@@ -32,8 +32,9 @@ cleanup() {
   for pid in "$TMP"/*/*.pid; do
     [ -f "$pid" ] && kill -KILL "$(cat "$pid")" 2>/dev/null
   done
-  rm -rf "$TMP"
+  if [ "$FAILED" -eq 0 ]; then rm -rf "$TMP"; fi
 }
+# Keep the failed run's fixtures for the CI artifact; successful runs clean up.
 trap cleanup EXIT
 
 # Run the supervisor for one fixture; $1 = diagnostics dir.

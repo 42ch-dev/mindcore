@@ -237,6 +237,14 @@ jobs:
         run: node --test tooling/ci/docs-only.test.mjs
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
+      - name: Upload supervisor fixture diagnostics
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: supervisor-fixtures-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/test-supervisor.*/**
+          if-no-files-found: ignore
+          retention-days: 7
 
   tests:
     needs: docs-only
