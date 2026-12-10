@@ -1416,7 +1416,6 @@ async fn within<T>(
 /// completed on the worker. A guard dropped mid-transaction would quarantine the host's shared
 /// store and every later workflow tool on the same route would refuse.
 async fn admitted_carrier_on_host(
-    services: &HostServices,
     connection: &ConnectionHandle,
     principal_id: &str,
     space_id: &str,
@@ -1424,24 +1423,11 @@ async fn admitted_carrier_on_host(
     let connection = connection.clone();
     let principal_id = principal_id.to_owned();
     let space_id = space_id.to_owned();
-    if !services.completion_is_inline() {
-        return match mindcore_spi::off_caller(services, move || {
-            LocalExecutor::run(mindcore_spoke::admitted_carrier_entry(
-                &connection,
-                &principal_id,
-                &space_id,
-            ))
-        })
-        .await
-        {
-            Ok(answer) => answer,
-            Err(error) => Err(workflow_reject(error)),
-        };
-    }
-    // An inline host would run the whole admission on this thread during `off_caller`'s first
-    // poll, so a held store would hold the caller past its deadline. One plain thread owns the
-    // admission and the caller only waits on its answer: a timeout drops that wait, never the
-    // transaction the worker is completing.
+    // A deadline-bound serving admission is a short SQL read and rollback, never provider work
+    // that needs the host's ambient runtime. One plain thread owns it for every composition — a
+    // bare host, an inline worker with a host executor, or a mixed one — so a held store can never
+    // hold the caller past its deadline: a timeout drops that wait, never the transaction the
+    // worker is completing itself.
     let answer = Arc::new(AdmissionAnswer::default());
     let worker = Arc::clone(&answer);
     std::thread::spawn(move || {
@@ -1517,12 +1503,7 @@ async fn deliberate(
     let carrier_entry_id = match within(
         services.timer(),
         budget,
-        admitted_carrier_on_host(
-            services,
-            connection,
-            &principal.principal_id,
-            &arguments.space_id,
-        ),
+        admitted_carrier_on_host(connection, &principal.principal_id, &arguments.space_id),
     )
     .await
     {
