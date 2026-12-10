@@ -710,6 +710,165 @@ async fn a_panicking_extractor_is_the_join_failure_refusal() {
     );
 }
 
+/// A gated extractor: the first call reports it entered, then blocks until the test releases it.
+fn gated_extractor(
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+) -> (Arc<dyn Reasoner>, Arc<AtomicUsize>) {
+    scripted(move |_: &StructuredReasonRequest<'_>| {
+        entered.notify_one();
+        let (lock, wake) = &*release;
+        let mut released = lock.lock().expect("the release gate");
+        while !*released {
+            released = wake.wait(released).expect("the release gate");
+        }
+        Ok(json!({ "claims": [] }))
+    })
+}
+
+fn release_gate(release: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+    let (lock, wake) = release;
+    *lock.lock().expect("the release gate") = true;
+    wake.notify_all();
+}
+
+/// Q03: a second call on the same handle is refused by that handle's own in-flight run, with the
+/// exact code, message and details the process-global guard answered, and the refused call never
+/// reaches a provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_executing_on_a_handle_refuses_that_handles_second_call_exactly() {
+    use std::sync::{Condvar, Mutex as StdMutex};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let (extractor, calls) = gated_extractor(Arc::clone(&entered), Arc::clone(&release));
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let fixture = fixture_with(bindings(
+        Arc::clone(&extractor),
+        Arc::clone(&reviewer),
+        Arc::new(AutoPolicy),
+    ))
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.shared", "shared line\n"))
+        .await);
+    let handle = Arc::new(
+        reopen_with(
+            &fixture,
+            bindings(extractor, reviewer, Arc::new(AutoPolicy)),
+        )
+        .await,
+    );
+
+    let running = {
+        let handle = Arc::clone(&handle);
+        let request = run_request("run-shared", imported.clone(), "Record it.");
+        tokio::spawn(async move { handle.start_ingest(&request).await })
+    };
+    entered.notified().await;
+    let refused = rejected(
+        handle
+            .start_ingest(&run_request("run-shared", imported, "Record it."))
+            .await,
+    );
+    assert_eq!(
+        refused,
+        SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message: "ingest run run-shared is already executing in this process".to_owned(),
+            details: json!({ "retry_class": "retryable" }).as_object().cloned(),
+        },
+        "the refusal keeps its exact code, message and details"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the refused call never reached the provider"
+    );
+
+    release_gate(&release);
+    let completed = ok(running.await.expect("the executing call joined"));
+    assert_eq!(completed.state, "completed", "{completed:?}");
+}
+
+/// Q03: a second, independently opened handle of the same Mind keeps its own execution state, so
+/// it runs its own provider instead of being refused by the first handle's in-flight run; closing
+/// it leaves the journal readable by the surviving handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independently_opened_minds_of_one_id_do_not_share_in_flight_runs() {
+    use std::sync::{Condvar, Mutex as StdMutex};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let (gated, gated_calls) = gated_extractor(Arc::clone(&entered), Arc::clone(&release));
+    let (panicking, panicking_calls) =
+        scripted(|_| -> Result<Value, SpiError> { panic!("the independent extractor panicked") });
+    let (reviewer, _) = scripted(|_| Ok(json!({ "decisions": [] })));
+    let fixture = fixture_with(bindings(
+        Arc::clone(&gated),
+        Arc::clone(&reviewer),
+        Arc::new(AutoPolicy),
+    ))
+    .await;
+    let imported = ok(fixture
+        .handle
+        .import_documents(&one_document("spec.isolated", "isolated line\n"))
+        .await);
+    let first = Arc::new(
+        reopen_with(
+            &fixture,
+            bindings(gated, Arc::clone(&reviewer), Arc::new(AutoPolicy)),
+        )
+        .await,
+    );
+    let second = reopen_with(
+        &fixture,
+        bindings(panicking, reviewer, Arc::new(AutoPolicy)),
+    )
+    .await;
+
+    let running = {
+        let first = Arc::clone(&first);
+        let request = run_request("run-isolated", imported.clone(), "Record it.");
+        tokio::spawn(async move { first.start_ingest(&request).await })
+    };
+    entered.notified().await;
+    let refused = rejected(
+        second
+            .start_ingest(&run_request("run-isolated", imported, "Record it."))
+            .await,
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "the independent handle ran its own provider instead of refusing the first handle's run: \
+         {refused:?}"
+    );
+    assert_eq!(
+        refused.message,
+        "a role call failed to join: the role call panicked"
+    );
+    assert_eq!(
+        panicking_calls.load(Ordering::SeqCst),
+        1,
+        "the independent handle reached its own extractor"
+    );
+    drop(second);
+
+    release_gate(&release);
+    let completed = ok(running.await.expect("the executing call joined"));
+    assert_eq!(completed.state, "completed", "{completed:?}");
+    assert_eq!(gated_calls.load(Ordering::SeqCst), 1);
+
+    let surviving = reopen_with(&fixture, default_providers()).await;
+    assert_eq!(
+        ok(surviving.ingest_status("run-isolated").await),
+        completed,
+        "closing one independently opened handle leaves the run readable by another"
+    );
+}
+
 /// Q02: role calls run on their own threads, so a gated call does not stop the other provider from
 /// completing while the gated one is still in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

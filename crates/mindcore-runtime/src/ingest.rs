@@ -10,7 +10,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Poll, Waker};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -680,19 +680,36 @@ enum Role {
     Reviewer,
 }
 
-/// The in-process execution guard: one run of one authority, Mind and requester executes at a time.
+/// One Mind's in-process execution state: the runs that handle is executing right now.
 ///
 /// A tenant's authority owns one connection and the daemon holds a single-instance lock, so one
 /// process is the supported writer per authority. The key is the journal's own [`RunKey`], so
-/// two requesters with the same run id never block each other. A crashed process leaves no guard
-/// behind, and the next call resumes through the durable checkpoints. Cross-process executor
-/// leases are Durable Jobs scope.
-static IN_FLIGHT: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(|| Mutex::new(BTreeSet::new()));
+/// two requesters with the same run id never block each other. The state belongs to one opened
+/// [`Mind`]: independent opens never share it, while clones of one handle share the same `Arc` and
+/// so refuse the same in-flight run. A crashed process leaves no guard behind, and the next call
+/// resumes through the durable checkpoints. Cross-process executor leases are Durable Jobs scope.
+#[derive(Clone, Default)]
+pub(crate) struct IngestState {
+    in_flight: Arc<Mutex<BTreeSet<String>>>,
+}
 
-struct IngestGuard(Option<String>);
+impl IngestState {
+    /// Whether two handles are backed by one state, the property a clone keeps and two opens do
+    /// not: only the construction tests need to observe it.
+    #[cfg(test)]
+    pub(crate) fn shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.in_flight, &other.in_flight)
+    }
+}
+
+pub(crate) struct IngestGuard {
+    state: IngestState,
+    key: Option<String>,
+}
 
 impl IngestGuard {
-    fn take(
+    pub(crate) fn take(
+        state: &IngestState,
         authority: &TenantDb,
         space_id: &str,
         requester: &str,
@@ -702,7 +719,8 @@ impl IngestGuard {
             "{}\u{0}{space_id}\u{0}{requester}\u{0}{run_id}",
             authority.directory.display()
         );
-        let mut in_flight = IN_FLIGHT
+        let mut in_flight = state
+            .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !in_flight.insert(key.clone()) {
@@ -715,16 +733,21 @@ impl IngestGuard {
                 )])),
             );
         }
-        SpokeResult::Ok(Self(Some(key)))
+        SpokeResult::Ok(Self {
+            state: state.clone(),
+            key: Some(key),
+        })
     }
 }
 
 impl Drop for IngestGuard {
     fn drop(&mut self) {
-        let Some(key) = self.0.take() else {
+        let Some(key) = self.key.take() else {
             return;
         };
-        let mut in_flight = IN_FLIGHT
+        let mut in_flight = self
+            .state
+            .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         in_flight.remove(&key);
@@ -812,7 +835,13 @@ impl Mind {
                 run.run_id
             ));
         }
-        let _guard = match IngestGuard::take(authority, space_id, requester, run.run_id.as_str()) {
+        let _guard = match IngestGuard::take(
+            &self.ingest_state,
+            authority,
+            space_id,
+            requester,
+            run.run_id.as_str(),
+        ) {
             SpokeResult::Ok(guard) => guard,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -3717,13 +3746,11 @@ fn invalid<T>(message: impl Into<String>) -> SpokeResult<T> {
 
 #[cfg(test)]
 mod guard_tests {
-    use super::{IngestGuard, SpokeRejectCode, SpokeResult};
+    use super::{IngestGuard, IngestState, SpokeReject, SpokeRejectCode, SpokeResult};
     use crate::TenantAuthorities;
+    use serde_json::json;
 
-    /// The guard is keyed by the journal's own identity: the same run id under two requesters is
-    /// two different runs, and only a repeated call of one requester's run is refused.
-    #[tokio::test]
-    async fn the_execution_guard_keeps_one_run_per_requester() {
+    async fn tenant() -> (tempfile::TempDir, std::sync::Arc<mindcore_sqlite::TenantDb>) {
         let dir = tempfile::tempdir().expect("a temporary authority root");
         let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
             SpokeResult::Ok(authorities) => authorities,
@@ -3733,30 +3760,216 @@ mod guard_tests {
             SpokeResult::Ok(tenant) => tenant,
             SpokeResult::Reject(reject) => panic!("the tenant did not open: {reject:?}"),
         };
+        (dir, tenant)
+    }
 
-        let alice = match IngestGuard::take(&tenant, "space-1", "alice", "run-1") {
-            SpokeResult::Ok(guard) => guard,
-            SpokeResult::Reject(reject) => panic!("alice's first run was refused: {reject:?}"),
-        };
-        let bob = match IngestGuard::take(&tenant, "space-1", "bob", "run-1") {
-            SpokeResult::Ok(guard) => guard,
-            SpokeResult::Reject(reject) => {
-                panic!("bob's run id is not alice's run: {reject:?}")
-            }
-        };
-        match IngestGuard::take(&tenant, "space-1", "alice", "run-1") {
-            SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
-            SpokeResult::Ok(_) => panic!("the same run of the same requester executed twice"),
+    fn ok<T>(result: SpokeResult<T>) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("the guard was refused: {reject:?}"),
         }
+    }
+
+    fn rejected<T>(result: SpokeResult<T>) -> SpokeReject {
+        match result {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("the guard was taken twice"),
+        }
+    }
+
+    /// The guard is keyed by the journal's own identity: the same run id under two requesters is
+    /// two different runs, and only a repeated call of one requester's run is refused — with the
+    /// exact code, message and details the process-global guard answered.
+    #[tokio::test]
+    async fn the_execution_guard_keeps_one_run_per_requester() {
+        let (_dir, tenant) = tenant().await;
+        let state = IngestState::default();
+
+        let alice = ok(IngestGuard::take(
+            &state, &tenant, "space-1", "alice", "run-1",
+        ));
+        let bob = ok(IngestGuard::take(
+            &state, &tenant, "space-1", "bob", "run-1",
+        ));
+        assert_eq!(
+            rejected(IngestGuard::take(
+                &state, &tenant, "space-1", "alice", "run-1"
+            )),
+            SpokeReject {
+                code: SpokeRejectCode::InvalidInput,
+                message: "ingest run run-1 is already executing in this process".to_owned(),
+                details: json!({ "retry_class": "retryable" }).as_object().cloned(),
+            },
+            "the refusal keeps its exact code, message and details"
+        );
         drop(alice);
         assert!(
             matches!(
-                IngestGuard::take(&tenant, "space-1", "alice", "run-1"),
+                IngestGuard::take(&state, &tenant, "space-1", "alice", "run-1"),
                 SpokeResult::Ok(_)
             ),
             "a finished run is no longer in flight"
         );
         drop(bob);
+    }
+
+    /// Two handles each start from their own state, so one handle executing a run never hides it
+    /// from another handle's same-authority, same-space, same-requester, same-run call.
+    #[tokio::test]
+    async fn independent_states_never_block_each_other() {
+        let (_dir, tenant) = tenant().await;
+        let first = IngestState::default();
+        let second = IngestState::default();
+
+        let _first = ok(IngestGuard::take(
+            &first, &tenant, "space-1", "alice", "run-1",
+        ));
+        let _second = ok(IngestGuard::take(
+            &second, &tenant, "space-1", "alice", "run-1",
+        ));
+    }
+
+    /// A clone is a second handle on the same state: the run one clone is executing is in flight
+    /// for the other too, and dropping the guard releases it for both.
+    #[tokio::test]
+    async fn cloned_states_share_the_run_they_are_executing() {
+        let (_dir, tenant) = tenant().await;
+        let original = IngestState::default();
+        let clone = original.clone();
+
+        let guard = ok(IngestGuard::take(
+            &original, &tenant, "space-1", "alice", "run-1",
+        ));
+        assert_eq!(
+            rejected(IngestGuard::take(
+                &clone, &tenant, "space-1", "alice", "run-1"
+            ))
+            .code,
+            SpokeRejectCode::InvalidInput,
+            "a clone sees the original's in-flight run"
+        );
+        drop(guard);
+        let _taken = ok(IngestGuard::take(
+            &clone, &tenant, "space-1", "alice", "run-1",
+        ));
+    }
+
+    /// Dropping one state's guard clears only that state's key: another state's identical key
+    /// stays held, so closing one Mind never releases another Mind's run.
+    #[tokio::test]
+    async fn dropping_one_state_releases_only_its_own_key() {
+        let (_dir, tenant) = tenant().await;
+        let first = IngestState::default();
+        let second = IngestState::default();
+
+        let first_guard = ok(IngestGuard::take(
+            &first, &tenant, "space-1", "alice", "run-1",
+        ));
+        let second_guard = ok(IngestGuard::take(
+            &second, &tenant, "space-1", "alice", "run-1",
+        ));
+        drop(first_guard);
+        assert_eq!(
+            rejected(IngestGuard::take(
+                &second, &tenant, "space-1", "alice", "run-1"
+            ))
+            .code,
+            SpokeRejectCode::InvalidInput,
+            "the other state's key is still held"
+        );
+        assert!(
+            matches!(
+                IngestGuard::take(&first, &tenant, "space-1", "alice", "run-1"),
+                SpokeResult::Ok(_)
+            ),
+            "only the dropped state's key was released"
+        );
+        drop(second_guard);
+    }
+
+    /// A call that unwinds still releases its key, so the panic is never left holding the run.
+    #[tokio::test]
+    async fn an_unwinding_call_releases_its_key() {
+        let (_dir, tenant) = tenant().await;
+        let state = IngestState::default();
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ok(IngestGuard::take(
+                &state, &tenant, "space-1", "alice", "run-1",
+            ));
+            panic!("the executing call unwound");
+        }));
+        assert!(unwound.is_err(), "the test's own panic unwound");
+        assert!(
+            matches!(
+                IngestGuard::take(&state, &tenant, "space-1", "alice", "run-1"),
+                SpokeResult::Ok(_)
+            ),
+            "an unwound call releases its key"
+        );
+    }
+
+    /// A call cancelled at an await point drops its guard with the future, so the run is not left
+    /// in flight.
+    #[tokio::test]
+    async fn a_cancelled_call_releases_its_key() {
+        let (_dir, tenant) = tenant().await;
+        let state = IngestState::default();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let holder = state.clone();
+        let held_tenant = std::sync::Arc::clone(&tenant);
+        let task = tokio::spawn(async move {
+            let _guard =
+                match IngestGuard::take(&holder, held_tenant.as_ref(), "space-1", "alice", "run-1")
+                {
+                    SpokeResult::Ok(guard) => guard,
+                    SpokeResult::Reject(reject) => panic!("the guard was refused: {reject:?}"),
+                };
+            let _ = entered_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        entered_rx.await.expect("the call entered the guard");
+        task.abort();
+        task.await.expect_err("the call was cancelled");
+        assert!(
+            matches!(
+                IngestGuard::take(&state, tenant.as_ref(), "space-1", "alice", "run-1"),
+                SpokeResult::Ok(_)
+            ),
+            "a cancelled call releases its key"
+        );
+    }
+
+    /// A panic that poisoned the state's mutex is recovered: taking and dropping never turn the
+    /// poison into a panic of their own.
+    #[tokio::test]
+    async fn a_poisoned_state_mutex_is_recovered() {
+        let (_dir, tenant) = tenant().await;
+        let state = IngestState::default();
+        let poisoned = state.clone();
+
+        let _ = std::thread::spawn(move || {
+            let _lock = poisoned.in_flight.lock().expect("the state lock");
+            panic!("the state lock is poisoned");
+        })
+        .join();
+        assert!(
+            state.in_flight.is_poisoned(),
+            "the state mutex was poisoned"
+        );
+
+        let guard = ok(IngestGuard::take(
+            &state, &tenant, "space-1", "alice", "run-1",
+        ));
+        drop(guard);
+        assert!(
+            matches!(
+                IngestGuard::take(&state, &tenant, "space-1", "alice", "run-1"),
+                SpokeResult::Ok(_)
+            ),
+            "a poisoned state is recovered on take and drop"
+        );
     }
 }
 

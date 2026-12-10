@@ -101,6 +101,9 @@ pub struct Mind {
     /// One run's extractor, reviewer and settlement policy. The handle never invents them; a run
     /// that still has work refuses before its first model call without them.
     ingest: Option<crate::ingest::IngestProviders>,
+    /// This handle's in-process ingest execution state: fresh at every open, so independent opens
+    /// of one Mind never coordinate, and every clone of this handle shares it.
+    pub(crate) ingest_state: crate::ingest::IngestState,
     /// The host-configured shared adoption source. `None` refuses every adoption before a read:
     /// the handle never invents a source, and no request value selects one.
     adoption: Option<crate::AdoptionRoute>,
@@ -471,6 +474,7 @@ impl Mind {
                 scoped: None,
                 port: None,
                 ingest: None,
+                ingest_state: crate::ingest::IngestState::default(),
                 adoption: None,
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -2705,5 +2709,55 @@ impl Mind {
             Ok(outcome) => SpokeResult::Ok(outcome),
             Err(error) => SpokeResult::Reject(workflow_reject(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod ingest_state_tests {
+    use super::*;
+    use crate::minds::{self, CreateMind};
+    use mindcore_sqlite::MindStore;
+
+    fn ok<T>(result: SpokeResult<T>) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
+        }
+    }
+
+    /// Two independent opens of the same Mind get distinct execution states, the same-id case
+    /// included, and a builder hands the handle's own state on instead of replacing it.
+    #[tokio::test]
+    async fn every_open_owns_a_fresh_ingest_state_that_builders_preserve() {
+        let dir = tempfile::tempdir().expect("a temporary store root");
+        let store = MindStore::open(&dir.path().join("minds.db"))
+            .await
+            .expect("the store opens");
+        let owner = CallerId::new("caller_wren");
+        let created = ok(minds::create(
+            &store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("Wren".to_owned()),
+                owner: owner.clone(),
+            },
+        )
+        .await);
+
+        let first = ok(Mind::open(&store, &owner, &created.id).await);
+        let second = ok(Mind::open(&store, &owner, &created.id).await);
+        assert!(
+            !first.ingest_state.shared_with(&second.ingest_state),
+            "two opens of the same Mind never share execution state"
+        );
+
+        let state = first.ingest_state.clone();
+        let built = first
+            .with_journal_publisher(|_| Ok(()))
+            .with_providers(crate::MindProviders::default());
+        assert!(
+            built.ingest_state.shared_with(&state),
+            "every builder keeps the handle's own state"
+        );
     }
 }
