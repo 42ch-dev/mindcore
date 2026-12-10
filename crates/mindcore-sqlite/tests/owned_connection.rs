@@ -61,6 +61,28 @@ fn open(path: &std::path::Path) -> MindStore {
     LocalExecutor::run(MindStore::open(path)).expect("open the store")
 }
 
+/// Reopens a file whose last handle was dropped.
+///
+/// The drop only asks the worker to exit: the claim on the file is carried by that worker and is
+/// free once it has actually finished, so the reopen polls, bounded, instead of assuming the
+/// teardown ran on the dropping thread. Any error other than the claim still standing fails at
+/// once, and a claim that never clears fails with the path the test waited on.
+fn open_until_released(path: &std::path::Path) -> MindStore {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match LocalExecutor::run(MindStore::open(path)) {
+            Ok(store) => return store,
+            Err(StoreError::AlreadyOpen(_)) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!(
+                "the dropped store never released {}: {error:?}",
+                path.display()
+            ),
+        }
+    }
+}
+
 /// Runs one statement on a fresh lease, then returns the connection.
 fn execute(handle: &ConnectionHandle, statement: &'static str) {
     futures_executor::block_on(async {
@@ -579,7 +601,9 @@ fn closing_one_store_leaves_another_operable() {
     assert_eq!(left_value, 11, "the closed store's row persisted");
     LocalExecutor::run(reopened.close());
 
-    // A handle dropped without close still releases its connection: the file reopens at once.
+    // A handle dropped without close still releases its connection, but the drop only schedules the
+    // worker's exit: the file reopens once the worker has released its claim, which the reopen
+    // waits for.
     let dropped = open(&left_path);
     let dropped_handle = dropped.connection();
     execute(
@@ -595,7 +619,7 @@ fn closing_one_store_leaves_another_operable() {
     });
     drop(dropped);
     drop(dropped_handle);
-    let reopened = open(&left_path);
+    let reopened = open_until_released(&left_path);
     let dropped_value: i64 = query_i64(&reopened.connection(), "SELECT v FROM dropped_probe");
     assert_eq!(
         dropped_value, 33,
