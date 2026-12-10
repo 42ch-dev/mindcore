@@ -37,9 +37,9 @@ workflows check out `github.event.pull_request.base.sha` with full history, and 
 computes the merge base against the pull request head. A base commit older than this gate has no gate
 to run, so the workflow definition applies the same allowlist itself; no pull-request file is ever
 executed. The gate fails closed — an empty change, an unreadable base, an unobtainable head commit or
-a detector failure runs every job. Only a documentation-only pull request skips `rust`, `corpus` and
-CodeQL; skipping `corpus` is deliberate, and the next push re-lints the merged documentation. A push
-always runs all of them.
+a detector failure runs every job. Only a documentation-only pull request skips the heavy `rust` job
+and CodeQL analyses; `corpus` runs on every pull request and every push, pure documentation included,
+so a malformed spec or ADR fails before merge. A push always runs all of them.
 
 Workspace tests run under `tooling/ci/test-supervisor.sh`. It preserves the command's output and
 exit status, applies the documented credential masking, and on its deadline retains process/thread
