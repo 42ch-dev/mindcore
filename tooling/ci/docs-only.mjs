@@ -4,19 +4,22 @@
 //
 //   node tooling/ci/docs-only.mjs BASE_SHA HEAD_SHA
 //
-// Prints exactly `true` or `false` on stdout after a successful classification.
-// Every failure — usage, Git, an empty change — exits nonzero and prints nothing
-// on stdout, so a caller can never read a broken detector as "pure docs".
+// Prints exactly `true` or `false` on stdout and exits 0 after a successful
+// classification; an empty change classifies as `false`. Only usage and Git
+// failures exit nonzero, and they print nothing on stdout, so a caller can never
+// read a broken detector as "pure docs".
 import { spawnSync } from 'node:child_process';
 
-// Documentation is Markdown anywhere, plus files that are documentation by
-// location. Anything else — including .yml, .mjs or .rs below docs/ — is code.
+// Documentation is Markdown only where Markdown is documentation — the root
+// README files and the docs/ and .agents/ trees — plus the files that are
+// documentation by exact name or location. Markdown elsewhere is source or test
+// input (crates/**/fixtures/*.md), so it runs every job.
 const DOCUMENTATION_FILES = new Set([
   'LICENSE',
   'docs/assets/architecture.archify.json',
   'docs/assets/architecture.svg',
 ]);
-const KEEP_DIRS = ['docs/', '.agents/'];
+const DOCUMENTATION_ROOTS = ['docs/', '.agents/'];
 // Path lists are small, but a pathological PR must not turn into a spawn error.
 const MAX_OUTPUT = 64 * 1024 * 1024;
 
@@ -31,11 +34,15 @@ function git(args) {
   return result.stdout;
 }
 
+const isUnderDocumentationRoot = (path) =>
+  DOCUMENTATION_ROOTS.some((root) => path.startsWith(root));
+
 const isDocumentation = (path) =>
-  path.endsWith('.md') ||
   DOCUMENTATION_FILES.has(path) ||
-  // A committed .gitkeep only keeps a documentation directory in the tree.
-  (path.endsWith('/.gitkeep') && KEEP_DIRS.some((root) => path.startsWith(root)));
+  (isUnderDocumentationRoot(path) && (path.endsWith('.md') || path.endsWith('/.gitkeep'))) ||
+  // Only the repository's own README files are documentation at the root:
+  // CONTRIBUTING.md, CHANGELOG.md and test fixtures are not.
+  (!path.includes('/') && path.startsWith('README') && path.endsWith('.md'));
 
 function classify(argv) {
   const [base, head, ...extra] = argv;

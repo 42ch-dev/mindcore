@@ -25,10 +25,12 @@ freshness, the tooling tests and the Node binding tests) and the `corpus` job (s
 the release tooling) on every push and pull request; `.github/workflows/codeql.yml` holds the
 advanced CodeQL analyses.
 
-A pull request is documentation-only when every file between its merge base and its head is
-Markdown, the root `LICENSE`, `docs/assets/architecture.archify.json`,
-`docs/assets/architecture.svg`, or a `.gitkeep` under `docs/` or `.agents/`. Markdown is the only
-suffix that counts: an executable, workflow, script or config file is code even below those trees.
+A pull request is documentation-only when every file between its merge base and its head is one of:
+`README*.md` at the repository root, Markdown under `docs/` or `.agents/`, the root `LICENSE`,
+`docs/assets/architecture.archify.json`, `docs/assets/architecture.svg`, or a `.gitkeep` under
+`docs/` or `.agents/`. Markdown anywhere else — `crates/**` test fixtures, `tooling/**`,
+`.github/**`, other root files — is source or test input, and so is any executable, workflow,
+script or config file below the documentation trees.
 `tooling/ci/docs-only-gate.sh` makes that call with the classifier the *base* commit carries, never
 the pull request's own copy, and `node --test tooling/ci/docs-only.test.mjs` tests both. While that
 gate is being rolled out — the base commit does not have it yet — the workflow definition applies the

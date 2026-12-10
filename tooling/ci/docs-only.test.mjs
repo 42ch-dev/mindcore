@@ -74,6 +74,7 @@ function withCode(t) {
 test('a change confined to documentation is true', (t) => {
   const s = withCode(t);
   s.write('README.md');
+  s.write('README.zh-CN.md');
   s.write('docs/guide.md');
   s.write('.agents/specs/thing.md');
   s.write('LICENSE', 'license\n');
@@ -108,6 +109,12 @@ for (const path of [
   '.agents/specs/x.rs',
   'docs/data.json',
   '.gitkeep',
+  // Markdown is documentation only under the documentation trees; a fixture,
+  // tooling or workflow path is source or test input.
+  'crates/mindcore-knowledge/tests/fixtures/answer.md',
+  'tooling/guide.md',
+  '.github/x.md',
+  'CONTRIBUTING.md',
 ]) {
   test(`a non-documentation file keeps the change non-doc: ${path}`, (t) => {
     const s = withCode(t);
@@ -393,6 +400,18 @@ for (const workflow of WORKFLOWS) {
     result = runFallback(scenario({ 'docs/.gitkeep': '' }));
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'true\n');
+
+    // Markdown outside the documentation trees is not documentation, so a head
+    // that only edits a fixture, tooling or workflow Markdown file runs the jobs.
+    for (const path of [
+      'crates/mindcore-knowledge/tests/fixtures/answer.md',
+      'tooling/guide.md',
+      '.github/x.md',
+    ]) {
+      result = runFallback(scenario({ [path]: undefined }));
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, 'false\n');
+    }
 
     // A Git failure must not produce a verdict at all.
     result = runFallback('0'.repeat(40));

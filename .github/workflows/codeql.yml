@@ -17,10 +17,12 @@ permissions:
   contents: read
 
 jobs:
-  # Same fail-closed gate as ci.yml, and the same narrow allowlist: every `*.md`,
-  # exactly the root `LICENSE`, exactly docs/assets/architecture.archify.json and
-  # docs/assets/architecture.svg, and `.gitkeep` under docs/ or .agents/. The
-  # classifier is the one the BASE commit carries, run through
+  # Same fail-closed gate as ci.yml, and the same narrow allowlist: `README*.md`
+  # at the root, Markdown under docs/ or .agents/, exactly the root `LICENSE`,
+  # exactly docs/assets/architecture.archify.json and
+  # docs/assets/architecture.svg, and `.gitkeep` under docs/ or .agents/.
+  # Markdown anywhere else (crates/ test fixtures, tooling/, .github/) is source
+  # or test input. The classifier is the one the BASE commit carries, run through
   # tooling/ci/docs-only-gate.sh, never the pull request's copy. While the gate is
   # being rolled out the base does not carry it yet, and the job applies the same
   # allowlist from this workflow definition, never from a pull request file. Only
@@ -74,7 +76,8 @@ jobs:
               while IFS= read -r -d '' path; do
                 count=$((count + 1))
                 case "$path" in
-                  *.md | LICENSE | docs/assets/architecture.archify.json | docs/assets/architecture.svg) ;;
+                  README*.md | docs/*.md | .agents/*.md) ;;
+                  LICENSE | docs/assets/architecture.archify.json | docs/assets/architecture.svg) ;;
                   */.gitkeep)
                     case "$path" in
                       docs/* | .agents/*) ;;
