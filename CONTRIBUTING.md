@@ -64,10 +64,11 @@ per-test bound and a JUnit report of per-test timings. Nextest cannot run doctes
 `main`, the nightly schedule and every other event run the native `cargo test --locked --workspace`
 instead; main is never narrowed and remains the full correctness and cache anchor.
 
-A pull request or merge-queue entry only builds and runs the packages its change can affect.
-`tooling/ci/affected.mjs` computes the reverse dependency closure (normal, dev and build edges,
-including inactive optional path dependencies), adds the members whose feature declarations a
-subset would otherwise lose, and checks every `required-features` target of the selected packages.
+A pull request or merge-queue entry builds and runs only the packages its change can affect when
+the selector's dependency and feature checks permit narrowing. `tooling/ci/affected.mjs` computes
+the reverse dependency closure (normal, dev and build edges, including inactive optional path
+dependencies), adds the members whose feature declarations a subset would otherwise lose, and
+checks every `required-features` target of the selected packages.
 It runs from the copy the *base* commit carries, never the head's own, and fails closed to
 `--workspace`: CI first creates a local two-parent synthetic merge commit with `git merge-tree`
 and `git commit-tree`, then checks out and classifies that same commit. An empty change, a path
