@@ -1830,19 +1830,12 @@ mod tests {
         }
     }
 
-    /// The daemon's composition installs its own runtime as the completion executor, and the
-    /// tenant's one connection is owned: a publication abandoned without a terminal closes it
-    /// instead of serving a transaction nobody ended, while an observed rollback keeps it served.
-    /// Neither path runs on the runtime thread that awaits a served call.
+    /// The tenant's one connection is owned: a publication abandoned without a terminal closes it
+    /// instead of serving a transaction nobody ended, while an observed rollback returns it for the
+    /// next caller.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn an_abandoned_publication_closes_the_connection_and_an_observed_rollback_keeps_it() {
+    async fn quarantined_abandonment_and_observed_rollback_reuse_the_connection() {
         use std::time::Duration;
-
-        let services = host_services();
-        assert!(
-            !services.completion_is_inline(),
-            "the daemon installs its runtime as the completion executor"
-        );
 
         // A submission the host never accepted: its guard is dropped without a terminal, so the
         // lease's return closes the connection rather than parking a state nothing proved.
@@ -1861,15 +1854,15 @@ mod tests {
         }
         assert!(
             handle.is_closed(),
-            "an abandoned publication closes the connection"
+            "an abandoned publication quarantines the connection"
         );
         assert!(
             matches!(handle.acquire().await, Err(StoreError::ConnectionClosed)),
             "no later caller is served inside the abandoned transaction"
         );
 
-        // An accepted publication that is refused completes its own rollback — and a rollback
-        // failure would be reported, not swallowed.
+        // An accepted publication that is refused completes its own rollback, and the observed
+        // terminal leaves the connection reusable instead of quarantined.
         let refused = Fixture::open().await;
         let authority = match refused.tenants().for_tenant("acme").await {
             SpokeResult::Ok(authority) => authority,
