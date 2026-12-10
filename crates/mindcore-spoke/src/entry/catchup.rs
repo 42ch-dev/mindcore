@@ -811,7 +811,7 @@ mod tests {
     use super::*;
     use mindcore_knowledge::store::GitDocumentStore;
     use mindcore_spi::knowledge::StageRequest;
-    use mindcore_sqlite::MindStore;
+    use mindcore_sqlite::{MindStore, TenantAuthorities};
     use sqlx::Connection as _;
 
     use tempfile::TempDir;
@@ -847,6 +847,28 @@ mod tests {
             .await
             .expect("a migrated store")
             .connection()
+    }
+
+    /// The pair's one authority file, inside a tenant root the second participant can open too.
+    fn shared_authority(temp: &TempDir) -> std::path::PathBuf {
+        let path = temp.path().join("authority/tenants/acme/authority.sqlite3");
+        std::fs::create_dir_all(path.parent().expect("the tenant directory"))
+            .expect("create the tenant directory");
+        path
+    }
+
+    /// A second physical connection on the pair's file, outside the process ownership claim: the
+    /// tenant cache's adopted handle beside the store's registered owner. The store owns the file
+    /// once, so the competitor cannot be a second store.
+    async fn unowned_connection_on(temp: &TempDir) -> ConnectionHandle {
+        let authorities = match TenantAuthorities::open(temp.path().join("authority")).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => panic!("the authority root: {reject:?}"),
+        };
+        match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db.connection.clone(),
+            SpokeResult::Reject(reject) => panic!("the tenant: {reject:?}"),
+        }
     }
 
     /// One acquisition for a fixture statement: the durable state a walk leaves is written
@@ -968,13 +990,9 @@ mod tests {
         let document = document();
 
         publish(&store, &document, 1, 1).await;
+        let first = connection_on(&temp.path().join("lag.sqlite3")).await;
         let outcome = expect_ok(
-            catch_up_bare(
-                &connection_on(&temp.path().join("lag.sqlite3")).await,
-                store.as_ref(),
-                &document,
-            )
-            .await,
+            catch_up_bare(&first, store.as_ref(), &document).await,
             "first catch-up",
         );
         assert_eq!(
@@ -985,6 +1003,7 @@ mod tests {
         );
 
         publish(&store, &document, 2, 3).await;
+        first.close().await.expect("close the first lag store");
         let lagged = connection_on(&temp.path().join("lag.sqlite3")).await;
         let outcome = expect_ok(
             catch_up_bare(&lagged, store.as_ref(), &document).await,
@@ -1210,9 +1229,9 @@ mod tests {
         let store = store_on(&temp.path().join("knowledge.git")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
-        let shared = temp.path().join("authority.sqlite3");
+        let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = connection_on(&shared).await;
+        let loser = unowned_connection_on(&temp).await;
         expect_ok(
             catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
@@ -1251,9 +1270,9 @@ mod tests {
         let store = store_on(&temp.path().join("knowledge.git")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
-        let shared = temp.path().join("authority.sqlite3");
+        let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = connection_on(&shared).await;
+        let loser = unowned_connection_on(&temp).await;
         expect_ok(
             catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
@@ -1709,9 +1728,9 @@ mod tests {
         let store = store_on(&temp.path().join("knowledge.git")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
-        let shared = temp.path().join("authority.sqlite3");
+        let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = connection_on(&shared).await;
+        let loser = unowned_connection_on(&temp).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -1783,9 +1802,9 @@ mod tests {
         let store = store_on(&temp.path().join("knowledge.git")).await;
         let document = document();
         publish(&store, &document, 1, 2).await;
-        let shared = temp.path().join("authority.sqlite3");
+        let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = connection_on(&shared).await;
+        let loser = unowned_connection_on(&temp).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -1839,9 +1858,9 @@ mod tests {
         let store = store_on(&temp.path().join("knowledge.git")).await;
         let document = document();
         publish(&store, &document, 1, 3).await;
-        let shared = temp.path().join("authority.sqlite3");
+        let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = connection_on(&shared).await;
+        let loser = unowned_connection_on(&temp).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -1903,9 +1922,9 @@ mod tests {
         let store = store_on(&temp.path().join("knowledge.git")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
-        let shared = temp.path().join("authority.sqlite3");
+        let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = connection_on(&shared).await;
+        let loser = unowned_connection_on(&temp).await;
         expect_ok(
             catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
@@ -1956,9 +1975,9 @@ mod tests {
         let store = store_on(&temp.path().join("knowledge.git")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
-        let shared = temp.path().join("authority.sqlite3");
+        let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = connection_on(&shared).await;
+        let loser = unowned_connection_on(&temp).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -2033,9 +2052,9 @@ mod tests {
         let store = store_on(&temp.path().join("knowledge.git")).await;
         let document = document();
         publish(&store, &document, 1, 3).await;
-        let shared = temp.path().join("authority.sqlite3");
+        let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = connection_on(&shared).await;
+        let loser = unowned_connection_on(&temp).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -2081,9 +2100,9 @@ mod tests {
         let store = store_on(&temp.path().join("knowledge.git")).await;
         let document = document();
         publish(&store, &document, 1, 1).await;
-        let shared = temp.path().join("authority.sqlite3");
+        let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = connection_on(&shared).await;
+        let loser = unowned_connection_on(&temp).await;
         // v1 is projected at the active compiler and the head is two versions on, so the loser's
         // first pass is a plain walk — the pass that will lose its fence.
         expect_ok(
