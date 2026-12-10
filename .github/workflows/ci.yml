@@ -278,12 +278,19 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq gdb
-      # The supervisor keeps this exact Cargo selection and libtest parallelism,
-      # adds a hard deadline below the job timeout, and leaves the hang
-      # diagnostics the artifact step below uploads.
+      # Cold compilation consumed 6m20s of the old shared 600s budget, leaving
+      # too little for a workspace whose tests otherwise finish in about 90s.
+      # Build first under the compile budget, then give execution its own bound.
+      - name: Build workspace tests
+        env:
+          SQLX_OFFLINE: "true"
+        run: bash tooling/ci/test-supervisor.sh cargo test --locked --workspace --no-run
+      # Keep the exact Cargo selection and libtest parallelism, while bounding
+      # execution independently of the compilation that preceded it.
       - name: workspace tests
         env:
           SQLX_OFFLINE: "true"
+          CI_TEST_TIMEOUT_SECONDS: "180"
         run: bash tooling/ci/test-supervisor.sh cargo test --locked --workspace
       # Runs after a failure or cancellation, when the supervisor's diagnostics
       # directory holds the useful evidence. `runner.temp` is RUNNER_TEMP, the
