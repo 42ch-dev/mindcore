@@ -1,6 +1,6 @@
 //! Optional host-side conventions over the frame and pack contracts.
 //!
-//! CI affected-package selection probe: documentation-only crate change.
+//! All rendering entry points are side-effect free.
 //!
 //! Rendering belongs to the host: [`render`] and [`render_pack`] are a pure
 //! reference a host may call or replace. They read only the structures they are

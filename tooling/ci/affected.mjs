@@ -102,7 +102,6 @@ function readFeatureTree(names) {
     'normal,build,dev',
     '--prefix',
     'none',
-    '--no-dedupe',
     '-f',
     '{p}|{f}',
     ...selection,
@@ -244,7 +243,9 @@ function parseFeatureTree(text) {
     const name = line.slice(0, separator).trim().split(/\s+/)[0];
     const set = features.get(name) ?? new Set();
     // `{f}` has been printed both comma- and space-separated across versions.
-    for (const feature of line.slice(separator + 1).trim().split(/[\s,]+/)) {
+    // A deduplicated dependency prints `(*)`, which is not a feature.
+    const printed = line.slice(separator + 1).trim().replace(/\(\*\)/g, '');
+    for (const feature of printed.split(/[\s,]+/)) {
       if (feature !== '') set.add(feature);
     }
     features.set(name, set);

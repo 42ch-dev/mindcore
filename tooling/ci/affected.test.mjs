@@ -330,6 +330,15 @@ test('a feature mismatch without a workspace activator selects the whole workspa
   assert.equal(select(specs, ['crates/tool/src/lib.rs'], { tree }), '--workspace');
 });
 
+test('a deduplicated tree marker is not a feature', () => {
+  const specs = [{ name: 'lib' }, { name: 'tool', deps: [{ name: 'lib' }] }, { name: 'other' }];
+  const tree = (names) => {
+    const chosen = new Set(names ?? ['lib', 'tool', 'other']);
+    return [...chosen].sort().map((name) => `${name}|${name === 'lib' ? '(*) gated' : ''}`).join('\n');
+  };
+  assert.equal(select(specs, ['crates/lib/src/lib.rs'], { tree }), '-p lib -p tool');
+});
+
 test('an unmet required-features target selects the whole workspace', () => {
   const specs = [
     { name: 'lib', targets: [{ kind: ['test'], 'required-features': ['gated'] }] },
