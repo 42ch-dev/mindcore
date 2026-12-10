@@ -511,18 +511,36 @@ struct BareTimer;
 impl Timer for BareTimer {
     fn sleep(&self, duration: Duration) -> DeadlineTimer {
         DeadlineTimer::new(Box::pin(Sleeper {
-            state: Arc::new((
-                Mutex::new(SleepState {
-                    deadline: Instant::now() + duration,
-                    expired: false,
-                    stopped: false,
-                    armed: false,
-                    waker: None,
-                }),
-                Condvar::new(),
-            )),
+            state: sleep_state(duration),
+            #[cfg(test)]
+            track: Arc::new(SleeperTrack::default()),
         }))
     }
+}
+
+impl BareTimer {
+    /// A deadline whose test-only instance markers the caller can observe.
+    #[cfg(test)]
+    fn deadline_tracked(&self, duration: Duration, track: Arc<SleeperTrack>) -> DeadlineTimer {
+        DeadlineTimer::new(Box::pin(Sleeper {
+            state: sleep_state(duration),
+            track,
+        }))
+    }
+}
+
+/// The shared state one deadline's polls and sleeper thread exchange under one lock.
+fn sleep_state(duration: Duration) -> Arc<(Mutex<SleepState>, Condvar)> {
+    Arc::new((
+        Mutex::new(SleepState {
+            deadline: Instant::now() + duration,
+            expired: false,
+            stopped: false,
+            armed: false,
+            waker: None,
+        }),
+        Condvar::new(),
+    ))
 }
 
 /// The deadline one sleeper waits on: the expiry, the drop stop, whether the sleeper is armed, and
@@ -538,10 +556,21 @@ struct SleepState {
     waker: Option<Waker>,
 }
 
+/// Test-only per-instance markers, so a regression proves this deadline's own sleeper started and
+/// exited instead of inferring it from a global count.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct SleeperTrack {
+    pub(crate) started: AtomicBool,
+    pub(crate) exited: AtomicBool,
+}
+
 /// One default-host deadline: polls read the clock and keep the latest waiter, the sleeper ends it,
 /// and dropping the wait stops the sleeper immediately instead of leaving it parked to the deadline.
 struct Sleeper {
     state: Arc<(Mutex<SleepState>, Condvar)>,
+    #[cfg(test)]
+    track: Arc<SleeperTrack>,
 }
 
 impl Future for Sleeper {
@@ -559,11 +588,18 @@ impl Future for Sleeper {
         if !state.armed {
             state.armed = true;
             let shared = Arc::clone(&self.state);
+            #[cfg(test)]
+            let track = Arc::clone(&self.track);
             std::thread::Builder::new()
                 .name("mindcore-deadline".to_owned())
                 .spawn(move || {
                     #[cfg(test)]
                     let _active = crate::host::tests::sleepers::active();
+                    #[cfg(test)]
+                    {
+                        track.started.store(true, Ordering::SeqCst);
+                        let _exited = crate::host::tests::sleepers::Exited(Arc::clone(&track));
+                    }
                     let (lock, wake) = &*shared;
                     let mut state = lock.lock().expect("the default host's deadline");
                     loop {
@@ -642,6 +678,17 @@ pub(crate) mod tests {
 
         /// One running sleeper; its drop records the exit.
         pub(crate) struct Active;
+
+        /// Marks this deadline's own sleeper as exited when the thread ends.
+        pub(crate) struct Exited(pub(crate) std::sync::Arc<super::super::SleeperTrack>);
+
+        impl Drop for Exited {
+            fn drop(&mut self) {
+                self.0
+                    .exited
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
 
         /// Record one running sleeper.
         pub(crate) fn active() -> Active {
@@ -759,22 +806,44 @@ pub(crate) mod tests {
         assert!(delay.poll(&mut Context::from_waker(&waker)).is_ready());
     }
 
-    /// Dropping a not-yet-expired deadline stops its sleeper immediately: no thread sleeps to the
-    /// deadline and the dropped wait is never woken.
+    /// Wait (bounded) for one flag another thread publishes.
+    fn wait_flag(flag: &AtomicBool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !flag.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
+    /// Dropping a not-yet-expired deadline stops its own sleeper immediately: this instance's
+    /// thread started and then exited, no thread sleeps to the deadline, and the dropped wait is
+    /// never woken.
     #[test]
     fn a_dropped_deadline_stops_its_sleeper() {
-        let mut delay = BareTimer.sleep(Duration::from_secs(60));
+        let track = Arc::new(SleeperTrack::default());
+        let mut delay = BareTimer.deadline_tracked(Duration::from_secs(60), Arc::clone(&track));
         let (counter, waker) = counting();
         assert!(delay.poll(&mut Context::from_waker(&waker)).is_pending());
         assert!(
+            wait_flag(&track.started, Duration::from_secs(5)),
+            "this deadline's sleeper started"
+        );
+        assert!(
             sleepers::wait_for(1, Duration::from_secs(5)),
-            "the pending poll armed a sleeper"
+            "the global count agrees a sleeper runs"
         );
 
         drop(delay);
         assert!(
+            wait_flag(&track.exited, Duration::from_secs(5)),
+            "this deadline's sleeper exited when the timer dropped"
+        );
+        assert!(
             sleepers::wait_drained(Duration::from_secs(5)),
-            "a dropped deadline left its sleeper running to the deadline"
+            "no sleeper remains after the drop"
         );
         assert_eq!(
             counter.0.load(Ordering::SeqCst),
