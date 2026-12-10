@@ -22,10 +22,11 @@ include = [
 default = []
 # The Connect integration tests opt in; the storage modules themselves stay neutral.
 serving = ["dep:spoke-connect", "spoke-connect/remote-adapter"]
-# A dependent crate's test pauses one guard `BEGIN` through `ConnectionHandle::hold_next_begin`,
-# so a cancelled caller can be proven to leave its begin in flight. Only a dev-dependency enables
-# it, so no production build carries the gate.
-test-begin-gate = []
+# A test pauses one guard `BEGIN` through `ConnectionHandle::hold_next_begin` and one guard
+# terminal where `TransactionGuard::finish` would dispatch it through
+# `ConnectionHandle::hold_next_finish`, so a cancelled caller can be proven to leave that step in
+# flight. Only a dev-dependency enables these seams, so no production build carries a gate.
+test-gates = []
 
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
@@ -53,6 +54,9 @@ libc = "0.2"
 spoke-connect = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The owned-connection regressions drive the test gates from `tests/`, which are compiled into the
+# library only under this feature; a dev-dependency on this package is the way to enable them.
+mindcore-sqlite = { path = ".", features = ["test-gates"] }
 ed25519-dalek = "3"
 tempfile = "3.27.0"
 # settle-parity Task 1: the embed_parity harness drives `MemoryAdapter` +
