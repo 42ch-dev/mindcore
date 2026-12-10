@@ -265,6 +265,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The merge event carries a tested merge SHA; pull_request can expose
+          # an older synthetic SHA, so resolve the event's merge tree explicitly.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
           # The affected-package classifier needs the merge base of the head
           # and the base, and the base commit itself must carry its own copy of
           # tooling/ci/affected.mjs. Main and schedule pay for the deeper clone
