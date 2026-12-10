@@ -40,7 +40,7 @@
 //! is bound to it. A rule in a shared collection is not the primary collection's and is not read
 //! before the admitted read set exists (S6).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mindcore_spi::frame::{
     FrameAdmission, ProcedureSection, RuleConflict, RuleFact, RuleSection, RuleSet,
@@ -54,7 +54,7 @@ use serde_json::Value;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::Row;
 
-use mindcore_sqlite::ConnectionHandle;
+use mindcore_sqlite::{ConnectionHandle, TransactionGuard};
 
 /// Reads the published version and commit from one document history snapshot.
 pub struct StoreRuleVersionFence<'a> {
@@ -140,8 +140,38 @@ struct RuleSnapshot {
     procedures: Vec<SectionRow>,
 }
 
+impl RuleSnapshot {
+    /// The part of a snapshot a rule set is answered from: the applicable rule sections and the
+    /// admitted Facts.
+    ///
+    /// A suppressed or unadmitted section and every procedure are soft or hidden, so their
+    /// movement while the load waits on the store is not a reason to refuse it. A hard rule's or
+    /// an admitted Fact's movement still is, because the answer would mix two states.
+    fn answered(
+        &self,
+        applicable: &BTreeSet<(String, String)>,
+        admitted: impl Fn(&str) -> bool,
+    ) -> RuleSnapshot {
+        RuleSnapshot {
+            rules: self
+                .rules
+                .iter()
+                .filter(|row| applicable.contains(&(row.entry_id.clone(), row.section_id.clone())))
+                .cloned()
+                .collect(),
+            facts: self
+                .facts
+                .iter()
+                .filter(|row| admitted(&row.entry_id))
+                .cloned()
+                .collect(),
+            procedures: Vec::new(),
+        }
+    }
+}
+
 /// One rule or procedure section row with every column the load decides from.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SectionRow {
     collection: String,
     entry_id: String,
@@ -195,7 +225,7 @@ impl SectionRow {
 }
 
 /// One candidate hard-rule Fact row, owned so the snapshot comparison covers it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct FactRow {
     collection: String,
     entry_id: String,
@@ -205,9 +235,11 @@ struct FactRow {
 
 /// Read one consistent snapshot of `collection`'s rule state.
 ///
-/// The lease is released before this returns, so every admission, published-head and blob read the
-/// load makes afterwards runs with the tenant's one connection free. `load_hard_rules` reads the
-/// snapshot again after those reads to prove the state it answers with is still the store's.
+/// The three statements run in one explicit transaction, so they name one commit even if another
+/// connection ever serves the same database. The lease is released before this returns, so every
+/// admission, published-head and blob read the load makes afterwards runs with the tenant's one
+/// connection free. `load_hard_rules` reads the snapshot again after those reads to prove the
+/// state it answers with is still the store's.
 async fn read_snapshot(
     connection: &ConnectionHandle,
     collection: &str,
@@ -222,31 +254,47 @@ async fn read_snapshot(
             )
         }
     };
+    let mut transaction = match TransactionGuard::begin(&mut lease, "BEGIN").await {
+        Ok(transaction) => transaction,
+        Err(error) => return storage("the rule sections could not be read", &error),
+    };
     let rules: Vec<SectionRow> = match sqlx::query(RULE_SECTIONS)
         .bind(collection)
-        .fetch_all(&mut *lease)
+        .fetch_all(&mut **transaction)
         .await
     {
         Ok(rows) => rows.iter().map(section_row).collect(),
-        Err(error) => return storage("the rule sections could not be read", &error),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            return storage("the rule sections could not be read", &error);
+        }
     };
     let facts: Vec<FactRow> = match sqlx::query(RULE_FACTS)
         .bind(collection)
         .bind(HARD_RULE_ENTRY_TYPE)
-        .fetch_all(&mut *lease)
+        .fetch_all(&mut **transaction)
         .await
     {
         Ok(rows) => rows.iter().map(fact_row).collect(),
-        Err(error) => return storage("the rule facts could not be read", &error),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            return storage("the rule facts could not be read", &error);
+        }
     };
     let procedures: Vec<SectionRow> = match sqlx::query(PROCEDURE_SECTIONS)
         .bind(collection)
-        .fetch_all(&mut *lease)
+        .fetch_all(&mut **transaction)
         .await
     {
         Ok(rows) => rows.iter().map(section_row).collect(),
-        Err(error) => return storage("the procedure sections could not be read", &error),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            return storage("the procedure sections could not be read", &error);
+        }
     };
+    if let Err(error) = transaction.commit().await {
+        return storage("the rule sections could not be read", &error);
+    }
     SpokeResult::Ok(RuleSnapshot {
         rules,
         facts,
@@ -304,6 +352,10 @@ pub async fn load_hard_rules(
     let mut blobs: BTreeMap<(String, u64), Vec<u8>> = BTreeMap::new();
     let mut sections = Vec::new();
     let mut conflicts = Vec::new();
+    // The admitted section identities and the head each was checked against: the two states this
+    // answer is revalidated on once the external reads are done.
+    let mut applicable = BTreeSet::new();
+    let mut heads: BTreeMap<String, mindcore_spi::RuleHead> = BTreeMap::new();
     for row in &snapshot.rules {
         let kind = row.kind.clone();
         debug_assert!(
@@ -329,6 +381,7 @@ pub async fn load_hard_rules(
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
+        applicable.insert((entry_id.clone(), section_id.clone()));
 
         // An applicable rule is only loadable from a projection that still names the document row
         // it was compiled from; anything else is a refusal, never a silently incomplete rule set.
@@ -378,6 +431,7 @@ pub async fn load_hard_rules(
                 None,
             );
         }
+        heads.insert(entry_id.clone(), head);
 
         let byte_start = match usize::try_from(row.byte_start) {
             Ok(offset) => offset,
@@ -602,14 +656,45 @@ pub async fn load_hard_rules(
     }
 
     // The external reads above ran with the tenant's connection free, so another operation could
-    // have compiled, published or revoked between them. The state read first must still be the
-    // store's state: a store that moved refuses, rather than answering rules no single commit
-    // holds.
+    // have published, compiled or revoked between them. A store-only publication moves the head
+    // without touching a row, so each applicable rule document's head is read again after its
+    // bytes: a moved one refuses, because the answer would be stale.
+    for (entry_id, verified) in &heads {
+        let head = match fence.head(collection, entry_id).await {
+            SpokeResult::Ok(Some(head)) => head,
+            SpokeResult::Ok(None) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!(
+                        "rule section {collection}/{entry_id} has no live published head any \
+                         more, so the rule set would be incomplete"
+                    ),
+                    None,
+                );
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if head.version != verified.version || head.commit != verified.commit {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!(
+                    "rule document {collection}/{entry_id} published version {} at commit {} \
+                     while the rule set was loaded, so the rule set would be stale",
+                    head.version, head.commit
+                ),
+                None,
+            );
+        }
+    }
+
+    // The rows the answer is built from must still be the store's rows: a hidden section or a
+    // procedure may move beside the load, an applicable rule or an admitted Fact may not.
     let current = match read_snapshot(connection, collection).await {
         SpokeResult::Ok(current) => current,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    if current != snapshot {
+    let admitted = |entry: &str| admission.fact_admitted(collection, entry);
+    if current.answered(&applicable, admitted) != snapshot.answered(&applicable, admitted) {
         return spoke_reject(
             SpokeRejectCode::InternalError,
             format!(

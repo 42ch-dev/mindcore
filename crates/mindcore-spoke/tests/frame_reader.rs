@@ -6,7 +6,8 @@
 //! and a real pinned-version read with no file system and no provider.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -27,7 +28,8 @@ use mindcore_spi::retrieval::{
 };
 use mindcore_spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
 use mindcore_sqlite::projection::{
-    replace_document, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow,
+    replace_document, CursorFence, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow,
+    SectionRow,
 };
 use mindcore_sqlite::{ConnectionHandle, MindStore};
 use spoke_operations::SpokeResult;
@@ -52,6 +54,11 @@ const PROCEDURE_ONLY_BYTES: &[u8] =
 # Procedures\n\n\
 ## First {#first kind=procedure}\n\nDo the first thing.\n\n\
 ## Second {#second kind=procedure}\n\nDo the second thing.\n";
+
+/// One hard rule and nothing else, so exactly one head read precedes its one blob read.
+const ONE_RULE_BYTES: &[u8] = b"---\ncanonical_path: docs/spec.one\nsummary: One rule\n---\n\n\
+# One\n\n\
+## Keep {#keep kind=rule}\n\nKeep thirty days.\n";
 
 /// The caller's section suppression decision, keyed by `(entry_id, section_id)`; anything absent
 /// is applicable. The real implementation is the T-W-backed index the frame assembly supplies.
@@ -316,6 +323,15 @@ async fn seed(connection: &ConnectionHandle, rows: &ProjectionRows) {
     match replace_document(connection, None, rows).await {
         SpokeResult::Ok(true) => {}
         SpokeResult::Ok(false) => panic!("the fixture write was fenced"),
+        SpokeResult::Reject(reject) => panic!("the fixture rows were refused: {reject:?}"),
+    }
+}
+
+/// Recompile an already projected document at a later version, against the cursor it left.
+async fn reseed(connection: &ConnectionHandle, predecessor: &CursorFence, rows: &ProjectionRows) {
+    match replace_document(connection, Some(predecessor), rows).await {
+        SpokeResult::Ok(true) => {}
+        SpokeResult::Ok(false) => panic!("the fixture reseed was fenced"),
         SpokeResult::Reject(reject) => panic!("the fixture rows were refused: {reject:?}"),
     }
 }
@@ -1330,12 +1346,14 @@ async fn the_reader_names_one_collection_and_reads_nothing_outside_it() {
     assert!(!rules.rules.is_empty() && !rules.facts.is_empty());
 }
 
-/// A document store whose blob read parks until the test releases it, so an acquisition made while
-/// the read is in flight measures whether the load still holds the tenant's one connection.
+/// A document store whose first blob read parks until the test releases it, so an acquisition made
+/// while the read is in flight measures whether the load still holds the tenant's one connection.
+/// Later reads pass through: the case is the wait, not the number of reads.
 struct ParkedBlob {
     inner: MemoryDocumentStore,
     entered: Notify,
     release: Notify,
+    parked: AtomicBool,
 }
 
 impl ParkedBlob {
@@ -1344,6 +1362,7 @@ impl ParkedBlob {
             inner: MemoryDocumentStore::new(),
             entered: Notify::new(),
             release: Notify::new(),
+            parked: AtomicBool::new(false),
         }
     }
 }
@@ -1363,8 +1382,10 @@ impl DocumentStore for ParkedBlob {
     }
 
     async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
-        self.entered.notify_one();
-        self.release.notified().await;
+        if !self.parked.swap(true, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
         self.inner.blob(version).await
     }
 
@@ -1482,5 +1503,259 @@ async fn a_parked_blob_read_leaves_the_tenant_connection_free() {
             assert_eq!(section.version, version);
         }
         SpokeResult::Reject(reject) => panic!("the rules were refused: {reject:?}"),
+    }
+}
+
+/// A published-head source the case moves while the load is parked on the document store: the
+/// move touches no row, so only a second head read can see it.
+struct MovingFence(Mutex<Option<RuleHead>>);
+
+impl MovingFence {
+    fn new(head: RuleHead) -> Self {
+        Self(Mutex::new(Some(head)))
+    }
+
+    fn publish(&self, head: RuleHead) {
+        *self.0.lock().expect("the head lock") = Some(head);
+    }
+}
+
+#[async_trait]
+impl RuleVersionFence for MovingFence {
+    async fn head(&self, _collection: &str, _entry_id: &str) -> SpokeResult<Option<RuleHead>> {
+        SpokeResult::Ok(self.0.lock().expect("the head lock").clone())
+    }
+}
+
+/// A store-only publication that moves the published head while the load waits on the store is
+/// refused: a rule set is only as fresh as the head that named it.
+#[tokio::test]
+async fn a_head_that_moves_while_the_blob_is_parked_refuses_the_load() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let connection = store.connection();
+    let documents = Arc::new(ParkedBlob::new());
+    let version = publish_bytes(&documents.inner, "mind_a", "spec.one", ONE_RULE_BYTES).await;
+    seed(
+        &connection,
+        &rows(
+            "mind_a",
+            "spec.one",
+            version,
+            ONE_RULE_BYTES,
+            &compile_of(ONE_RULE_BYTES),
+        ),
+    )
+    .await;
+    let admission = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
+    let fence = Arc::new(MovingFence::new(RuleHead {
+        version,
+        commit: COMMIT.to_string(),
+    }));
+
+    let loading = {
+        let documents = Arc::clone(&documents);
+        let connection = connection.clone();
+        let fence = Arc::clone(&fence);
+        tokio::spawn(async move {
+            load_hard_rules(
+                &connection,
+                documents.as_ref(),
+                "mind_a",
+                &admission,
+                fence.as_ref(),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), documents.entered.notified())
+        .await
+        .expect("the load reaches the document store's blob read");
+    // The store publishes over the head the load already checked, touching no row.
+    fence.publish(RuleHead {
+        version: version + 1,
+        commit: "b".repeat(40),
+    });
+    documents.release.notify_one();
+
+    match loading.await.expect("the load task") {
+        SpokeResult::Reject(reject) => assert!(
+            reject.message.contains("would be stale"),
+            "the moved head refused with {}",
+            reject.message
+        ),
+        SpokeResult::Ok(rules) => {
+            panic!("a moved head answered {} rule sections", rules.rules.len())
+        }
+    }
+}
+
+/// A hidden document and a procedure-only document that move while the load waits do not refuse
+/// it: the answer is built from the applicable rules and the admitted Facts only.
+#[tokio::test]
+async fn a_hidden_or_procedure_only_change_while_the_blob_is_parked_keeps_the_load() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let connection = store.connection();
+    let documents = Arc::new(ParkedBlob::new());
+    let compiled = compile();
+    let hidden = publish(&documents.inner, "mind_a", "spec.hidden").await;
+    seed(
+        &connection,
+        &rows("mind_a", "spec.hidden", hidden, BYTES, &compiled),
+    )
+    .await;
+    let procedure = publish_bytes(
+        &documents.inner,
+        "mind_a",
+        "spec.proc",
+        PROCEDURE_ONLY_BYTES,
+    )
+    .await;
+    seed(
+        &connection,
+        &rows(
+            "mind_a",
+            "spec.proc",
+            procedure,
+            PROCEDURE_ONLY_BYTES,
+            &compile_of(PROCEDURE_ONLY_BYTES),
+        ),
+    )
+    .await;
+    let version = publish(&documents.inner, "mind_a", "spec.rules").await;
+    seed(
+        &connection,
+        &rows("mind_a", "spec.rules", version, BYTES, &compiled),
+    )
+    .await;
+    let suppression = SyntheticSuppression::new()
+        .with("spec.hidden", "keep", Suppression::Suppressed)
+        .with("spec.hidden", "optional", Suppression::Suppressed);
+    let admission = admission(&connection, "mind_a", &suppression).await;
+
+    let loading = {
+        let documents = Arc::clone(&documents);
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            let fence = SyntheticFence::new();
+            load_hard_rules(
+                &connection,
+                documents.as_ref(),
+                "mind_a",
+                &admission,
+                &fence,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), documents.entered.notified())
+        .await
+        .expect("the load reaches the document store's blob read");
+    // Two documents the answer is not built from are recompiled while the load is parked.
+    reseed(
+        &connection,
+        &CursorFence {
+            version: hidden,
+            commit: COMMIT.to_string(),
+            compiler: VERSION.to_string(),
+        },
+        &rows("mind_a", "spec.hidden", hidden + 1, BYTES, &compiled),
+    )
+    .await;
+    reseed(
+        &connection,
+        &CursorFence {
+            version: procedure,
+            commit: COMMIT.to_string(),
+            compiler: VERSION.to_string(),
+        },
+        &rows(
+            "mind_a",
+            "spec.proc",
+            procedure + 1,
+            PROCEDURE_ONLY_BYTES,
+            &compile_of(PROCEDURE_ONLY_BYTES),
+        ),
+    )
+    .await;
+    documents.release.notify_one();
+
+    match loading.await.expect("the load task") {
+        SpokeResult::Ok(rules) => {
+            assert!(
+                rules
+                    .rules
+                    .iter()
+                    .all(|section| section.entry_id == "spec.rules"),
+                "only the applicable rule document is answered: {:?}",
+                rules.rules
+            );
+            assert!(!rules.procedures.is_empty());
+            assert!(rules.conflicts.is_empty());
+        }
+        SpokeResult::Reject(reject) => panic!(
+            "a hidden or procedure-only change refused the load: {}",
+            reject.message
+        ),
+    }
+}
+
+/// An applicable rule document that is recompiled while the load waits still refuses it: the
+/// rule set would mix the state it was decided from with a state it never checked.
+#[tokio::test]
+async fn an_applicable_rule_that_moves_while_the_blob_is_parked_refuses_the_load() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let connection = store.connection();
+    let documents = Arc::new(ParkedBlob::new());
+    let version = publish(&documents.inner, "mind_a", "spec.rules").await;
+    seed(
+        &connection,
+        &rows("mind_a", "spec.rules", version, BYTES, &compile()),
+    )
+    .await;
+    let admission = admission(&connection, "mind_a", &SyntheticSuppression::new()).await;
+
+    let loading = {
+        let documents = Arc::clone(&documents);
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            let fence = SyntheticFence::new();
+            load_hard_rules(
+                &connection,
+                documents.as_ref(),
+                "mind_a",
+                &admission,
+                &fence,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), documents.entered.notified())
+        .await
+        .expect("the load reaches the document store's blob read");
+    reseed(
+        &connection,
+        &CursorFence {
+            version,
+            commit: COMMIT.to_string(),
+            compiler: VERSION.to_string(),
+        },
+        &rows("mind_a", "spec.rules", version + 1, BYTES, &compile()),
+    )
+    .await;
+    documents.release.notify_one();
+
+    match loading.await.expect("the load task") {
+        SpokeResult::Reject(reject) => assert!(
+            reject.message.contains("changed while it was loaded"),
+            "the moved rule refused with {}",
+            reject.message
+        ),
+        SpokeResult::Ok(rules) => panic!(
+            "a moved rule document answered {} rule sections",
+            rules.rules.len()
+        ),
     }
 }
