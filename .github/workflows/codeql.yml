@@ -17,9 +17,14 @@ permissions:
   contents: read
 
 jobs:
-  # Same fail-closed gate as ci.yml: only a successful `true` judgement on a pull
-  # request skips the analyses. A failed, cancelled or skipped detector, a missing
-  # output, an empty change or any non-documentation file runs them.
+  # Same fail-closed gate as ci.yml, and the same narrow allowlist: every `*.md`,
+  # exactly the root `LICENSE`, exactly docs/assets/architecture.archify.json and
+  # docs/assets/architecture.svg, and `.gitkeep` under docs/ or .agents/. The
+  # classifier is the one the BASE commit carries, run through
+  # tooling/ci/docs-only-gate.sh, never the pull request's copy. Only a
+  # successful `true` judgement on a pull request skips the analyses; a failed,
+  # cancelled or skipped detector, a missing output, an empty change or any
+  # other path runs them.
   docs-only:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -29,8 +34,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The base tree carries the trusted gate and classifier.
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-          # The merge base can sit arbitrarily far behind either end.
+          # The merge base can sit arbitrarily far behind either end, and the
+          # clone also needs the pull request's head commit.
           fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -41,7 +49,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          result="$(node tooling/ci/docs-only.mjs "$BASE_SHA" "$HEAD_SHA")"
+          result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
 
   analyze:

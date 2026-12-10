@@ -2,7 +2,7 @@
 // repositories: real commits, real merge bases, real renames.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,9 @@ import test from 'node:test';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, 'docs-only.mjs');
+const GATE = join(HERE, 'docs-only-gate.sh');
+// The trusted classifier a fixture repository commits at its base.
+const CLASSIFIER = readFileSync(SCRIPT, 'utf8');
 
 // No dependence on the developer's global or system Git config.
 const GIT_ENV = {
@@ -49,7 +52,13 @@ function sandbox() {
       encoding: 'utf8',
       env: { ...env, ...extraEnv },
     });
-  return { root, git, write, commit, run };
+  const runGate = (args, extraEnv = {}) =>
+    spawnSync('bash', [GATE, ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...env, ...extraEnv },
+    });
+  return { root, git, write, commit, run, runGate };
 }
 
 // Every case starts from a commit holding code, so only the reviewed change is
@@ -236,4 +245,83 @@ test('no arguments is a usage error, not a classification', (t) => {
   assert.notEqual(result.status, 0);
   assert.equal(result.stdout, '');
   assert.match(result.stderr, /usage/);
+});
+
+// The gate is the trusted side of the judgement: it must run the classifier the
+// base commit carries, because a pull request may rewrite the classifier.
+
+function withTrustedBase(t) {
+  const s = withCode(t);
+  s.write('tooling/ci/docs-only.mjs', CLASSIFIER);
+  return { ...s, base: s.commit('base carries the classifier') };
+}
+
+test('the gate reports a pure-documentation change as true', (t) => {
+  const s = withTrustedBase(t);
+  s.write('README.md');
+  s.write('docs/assets/architecture.svg', '<svg/>\n');
+  const head = s.commit('docs');
+
+  const result = s.runGate([s.base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
+});
+
+test('the gate runs the base classifier even when the head rewrites it', (t) => {
+  const s = withTrustedBase(t);
+  // A head classifier that always claims "pure docs", plus a real code change:
+  // executing the head's copy would print true.
+  s.write('tooling/ci/docs-only.mjs', '#!/usr/bin/env node\nconsole.log("true");\n');
+  s.write('crates/lib.rs', 'pub fn b() {}\n');
+  const head = s.commit('head rewrites the classifier and adds code');
+
+  const result = s.runGate([s.base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'false\n');
+});
+
+test('a base without the classifier fails closed', (t) => {
+  const s = withCode(t);
+  s.write('README.md');
+  const head = s.commit('docs');
+
+  const result = s.runGate([s.base, head]);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /has no tooling\/ci\/docs-only\.mjs/);
+});
+
+test('a failing base classifier never yields true', (t) => {
+  const s = withCode(t);
+  s.write('tooling/ci/docs-only.mjs', '#!/usr/bin/env node\nprocess.exit(1);\n');
+  const base = s.commit('base classifier fails');
+  s.write('README.md');
+  const head = s.commit('docs');
+
+  const result = s.runGate([base, head]);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /exited 1/);
+});
+
+test('a base classifier printing anything but true or false fails closed', (t) => {
+  const s = withCode(t);
+  s.write('tooling/ci/docs-only.mjs', '#!/usr/bin/env node\nconsole.log("maybe");\n');
+  const base = s.commit('base classifier is not a classifier');
+  s.write('README.md');
+  const head = s.commit('docs');
+
+  const result = s.runGate([base, head]);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /unexpected result/);
+});
+
+test('a head commit the clone does not have fails closed', (t) => {
+  const s = withTrustedBase(t);
+
+  const result = s.runGate([s.base, '0'.repeat(40)]);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /head commit .* is not in this clone/);
 });

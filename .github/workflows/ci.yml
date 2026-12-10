@@ -10,12 +10,22 @@ permissions:
 jobs:
 # A pull request whose changed files (against the merge base of its head and its
 # base) are all documentation cannot change the result of `rust` or `corpus`:
-# neither job reads Markdown or the architecture assets. `tooling/ci/docs-only.mjs`
-# decides that, fail-closed — an empty change, an invalid SHA, a git failure or any
-# non-documentation file is not pure documentation. The heavy jobs skip only when
-# the detector's job succeeded and its output is exactly `true`; a failed,
-# cancelled or skipped detector, or a missing output, runs them. This job runs on
-# pull requests only: a push always runs the heavy jobs.
+# neither job reads Markdown or the architecture assets. "Documentation" is the
+# narrow allowlist in tooling/ci/docs-only.mjs — every `*.md`, exactly the root
+# `LICENSE`, exactly docs/assets/architecture.archify.json and
+# docs/assets/architecture.svg, and `.gitkeep` under docs/ or .agents/. An
+# executable, workflow, script or config file is code even below those trees.
+#
+# The judgement comes from tooling/ci/docs-only-gate.sh running the classifier
+# the BASE commit carries, never the pull request's copy, and it fails closed: an
+# empty change, an invalid SHA, a git failure, a missing or failing base
+# classifier, or any other path is not pure documentation. The heavy jobs skip
+# only when the detector's job succeeded and its output is exactly `true`; a
+# failed, cancelled or skipped detector, or a missing output, runs them.
+#
+# This job runs on pull requests only. A pure-documentation pull request skips
+# `corpus` with `rust` by design; the next push runs both, so a malformed
+# spec/ADR Markdown file is caught after merge rather than before.
   docs-only:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -25,9 +35,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The base tree carries the trusted gate and classifier; the pull
+          # request's head is only input data to them.
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-          # The merge base can sit arbitrarily far behind either end, so the
-          # clone needs full history, not a single commit.
+          # The merge base can sit arbitrarily far behind either end, and the
+          # clone also needs the pull request's head commit: both need history,
+          # not a single commit.
           fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -37,11 +51,11 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        # A failed classifier prints nothing and fails this step, so the output
-        # is never written and the heavy jobs, which also require this job's
+        # The gate prints nothing and fails when it cannot classify, so this step
+        # writes no output and the heavy jobs, which also require this job's
         # `result` to be `success`, run instead of skipping.
         run: |
-          result="$(node tooling/ci/docs-only.mjs "$BASE_SHA" "$HEAD_SHA")"
+          result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
   rust:
     needs: docs-only
@@ -140,8 +154,9 @@ jobs:
 
   corpus:
     needs: docs-only
-    # Same gate as `rust`: a pure-documentation pull request skips the corpus
-    # lint too, and every other event or detector outcome runs it.
+    # Same gate as `rust`. A pure-documentation pull request deliberately skips
+    # the corpus lint; every other event or detector outcome runs it, and the
+    # next push re-lints the merged documentation.
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 20
