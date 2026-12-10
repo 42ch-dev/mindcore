@@ -148,9 +148,10 @@ impl Timer for NeverTimer {
 /// What the worker does around the job it is handed.
 #[derive(Clone)]
 enum Around {
-    /// Hold SQLite's write fence for the whole job, as an independent writer would.
+    /// Hold SQLite's write fence for the whole publication job, as an independent writer would.
     Contend {
         connection: Arc<Mutex<Option<SqliteConnection>>>,
+        request_id: String,
     },
     /// Read this request's intent row the instant the job returns, before the caller resumes.
     Probe {
@@ -209,9 +210,17 @@ impl Blocking for Surrounding {
         let path = self.path.clone();
         let around = self.around.clone();
         let publication = self.publication_in_flight();
+        // The staging job also runs while the caller holds a lease, so the publication is the job
+        // whose staged witness already exists: the fence is held only for that one.
         let hostile = publication
             && self.armed.load(Ordering::SeqCst)
-            && matches!(around, Around::Contend { .. });
+            && match &around {
+                Around::Contend {
+                    connection,
+                    request_id,
+                } => staged(&self.path, connection, request_id),
+                _ => false,
+            };
         // The gate's post-staging, pre-fence Git work: its staging witness exists and the caller
         // holds no lease. The gate submits the step-5 dependency check, the three step-6 decision
         // reads and then the dependency observation, so the fifth such job is the observation.
@@ -283,7 +292,7 @@ fn with_connection<T>(
 }
 
 fn hold_write_fence(around: &Around, path: &Path) {
-    let Around::Contend { connection } = around else {
+    let Around::Contend { connection, .. } = around else {
         return;
     };
     with_connection(connection, path, |connection| {
@@ -293,7 +302,7 @@ fn hold_write_fence(around: &Around, path: &Path) {
 }
 
 fn release_write_fence(around: &Around) {
-    let Around::Contend { connection } = around else {
+    let Around::Contend { connection, .. } = around else {
         return;
     };
     let mut slot = connection.lock().expect("the independent connection");
@@ -391,6 +400,7 @@ async fn a_publication_fence_the_deadline_stops_answers_a_refusal() {
     let fixture = fixture(Some((
         Around::Contend {
             connection: Arc::new(Mutex::new(None)),
+            request_id: "req-contended".to_owned(),
         },
         Arc::clone(&armed),
     )))

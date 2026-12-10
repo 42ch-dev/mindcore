@@ -54,6 +54,15 @@ pub struct ConnectionHandle {
     inner: Arc<ConnectionInner>,
 }
 
+/// Which terminal statement a fence actually observed, as opposed to the decision it was handed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceTerminal {
+    /// `COMMIT` answered successfully.
+    Committed,
+    /// `ROLLBACK` answered successfully: the work did not stand.
+    RolledBack,
+}
+
 /// The sole way to reach the handle's connection.
 ///
 /// While the lease lives, the connection is its own: no other acquisition can be served. Dropping
@@ -248,6 +257,22 @@ impl ConnectionLease {
         work: impl FnOnce(&mut Transaction<'_, Sqlite>) -> T,
         commit: impl FnOnce(&T) -> bool,
     ) -> Result<T, StoreError> {
+        self.fenced_until_observed(deadline, work, commit)
+            .map(|(value, _terminal)| value)
+    }
+
+    /// [`Self::fenced_until`] with the terminal statement it actually observed.
+    ///
+    /// The `commit` closure only decides; the answer a worker acts on is which statement the
+    /// database proved. A worker that owns post-commit work must key it on [`FenceTerminal::Committed`],
+    /// so a rollback it decided — or a rollback the deadline forced — is never read as a commit.
+    #[doc(hidden)]
+    pub fn fenced_until_observed<T>(
+        &mut self,
+        deadline: Instant,
+        work: impl FnOnce(&mut Transaction<'_, Sqlite>) -> T,
+        commit: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, FenceTerminal), StoreError> {
         self.refuse_unprovable_begin()?;
         // SQLx sends one command to build the transaction below, and its destructor sends another on
         // a failure; an observed statement leaves the exclusive lease's command channel empty, so
@@ -386,23 +411,29 @@ impl ConnectionLease {
                 resume_unwind(panic);
             }
         };
-        let terminal = if commit {
-            catch_unwind(AssertUnwindSafe(|| {
-                let answer = LocalExecutor::run(transaction.commit());
-                #[cfg(test)]
-                observed.fetch_add(1, Ordering::SeqCst);
-                answer
-            }))
+        let (terminal, observed_terminal) = if commit {
+            (
+                catch_unwind(AssertUnwindSafe(|| {
+                    let answer = LocalExecutor::run(transaction.commit());
+                    #[cfg(test)]
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    answer
+                })),
+                FenceTerminal::Committed,
+            )
         } else {
-            catch_unwind(AssertUnwindSafe(|| {
-                let answer = LocalExecutor::run(transaction.rollback());
-                #[cfg(test)]
-                observed.fetch_add(1, Ordering::SeqCst);
-                answer
-            }))
+            (
+                catch_unwind(AssertUnwindSafe(|| {
+                    let answer = LocalExecutor::run(transaction.rollback());
+                    #[cfg(test)]
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    answer
+                })),
+                FenceTerminal::RolledBack,
+            )
         };
         match terminal {
-            Ok(Ok(())) => Ok(value),
+            Ok(Ok(())) => Ok((value, observed_terminal)),
             Ok(Err(error)) => {
                 // A failed commit or rollback can leave an open transaction, and closing is the
                 // only terminal state that is provable without another statement on this handle.
