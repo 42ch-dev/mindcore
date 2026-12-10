@@ -86,8 +86,22 @@ check "masking: console hides a URL userinfo without a password" lacks "$mask_di
 check "masking: console hides a quoted JSON token value" lacks "$mask_dir/console" s3cr3t-json-value
 check "masking: log hides the same secrets" bash -c '! grep -q s3cr3t "$1"' _ "$mask_dir/command.log"
 check "masking: log keeps the quoted key and masks only its value" contains "$mask_dir/command.log" '"token": "<redacted>"'
-check "masking: log masks a bare-token URL userinfo" contains "$mask_dir/command.log" 'https://<redacted>@host.example.test/path'$
+check "masking: log masks a bare-token URL userinfo" contains "$mask_dir/command.log" 'https://<redacted>@host.example.test/path'
 check "masking: log keeps the redaction marker and the non-secret part" bash -c 'grep -q "<redacted>" "$1" && grep -q db.example.test "$1"' _ "$mask_dir/command.log"
+
+# --- the last line of a short command survives consecutive runs ------------
+# The drain must end on the reader's own end-of-stream marker, never on a
+# process-liveness probe, or a trailing line can be lost.
+lastline_fail=0
+run=0
+while [ "$run" -lt 20 ]; do
+  dir=$TMP/lastline-$run
+  run_sup "$dir" /bin/sh -c "echo first; echo LAST-LINE-$run" >"$TMP/lastline-$run.console" 2>&1
+  grep -qF -- "LAST-LINE-$run" "$dir/command.log" || lastline_fail=$(( lastline_fail + 1 ))
+  grep -qF -- "LAST-LINE-$run" "$TMP/lastline-$run.console" || lastline_fail=$(( lastline_fail + 1 ))
+  run=$(( run + 1 ))
+done
+check "drain: last line kept in log and console across 20 consecutive runs" test "$lastline_fail" -eq 0
 
 # --- deadline: diagnostics, candidate tests, terminated tree ---------------
 timeout_dir=$TMP/timeout

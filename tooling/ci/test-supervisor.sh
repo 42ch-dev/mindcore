@@ -62,6 +62,9 @@ fi
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/test-supervisor.XXXXXX") || exit 2
 FIFO=$TMP_ROOT/stream
 GDB_RAW=$TMP_ROOT/gdb.out
+# Written by the reader at its own EOF: the only proof that the last line was
+# copied. Never derived from kill -0 or from the supervisor's own timing.
+DRAINED=$TMP_ROOT/reader.done
 mkfifo "$FIFO" || exit 2
 
 # One masking boundary for every console line and artifact line. Each rule
@@ -91,6 +94,7 @@ function scrub(s,   t, i, end, n) {
   return s
 }
 { l = scrub($0); print l >> out; print l; fflush(out); fflush() }
+END { if (done != "") { print "" >> done; close(done) } }
 '
 
 # Copy stdin to the console and to $1, masked. One program, every writer.
@@ -297,21 +301,24 @@ capture_output() {
   } | scrub_out "$DIAG"
 }
 
-# Wait for the reader to reach EOF, i.e. until every writer closed the pipe, so
-# the last command line is copied before the reader stops. Bounded: a leaked
-# descendant that still holds the pipe open may keep it from ending.
+# Wait for the reader's own end-of-stream marker, written only after it consumed
+# EOF and flushed every line. kill -0 cannot serve here: it reports "gone" for
+# pids this platform cannot resolve, which ends the drain before the last line
+# reached the log. Bounded in case a leaked descendant keeps the pipe open.
 drain_stream() {
   local end
   [ -n "$READER" ] || return 0
   end=$(( $(date +%s) + DRAIN ))
-  while kill -0 "$READER" 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; do
+  while [ ! -f "$DRAINED" ] && [ "$(date +%s)" -lt "$end" ]; do
     sleep 0.1
   done
-  if kill -0 "$READER" 2>/dev/null; then
-    report "supervisor: output drain still open after ${DRAIN}s; a descendant holds the pipe, stopping the reader"
+  if [ -f "$DRAINED" ]; then
+    wait "$READER" 2>/dev/null
+  else
+    report "supervisor: the reader did not reach end of stream within ${DRAIN}s; last lines may be missing"
     kill "$READER" 2>/dev/null
+    wait "$READER" 2>/dev/null
   fi
-  wait "$READER" 2>/dev/null
   READER=''
 }
 
@@ -342,7 +349,7 @@ report "supervisor: command: $*"
 
 # The command writes into the pipe; the reader masks every line once, for the
 # console and the artifact, and ends at EOF when the last writer closes.
-LC_ALL=C awk -v out="$LOG" "$SCRUB" <"$FIFO" &
+LC_ALL=C awk -v out="$LOG" -v done="$DRAINED" "$SCRUB" <"$FIFO" &
 READER=$!
 
 set -m
