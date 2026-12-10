@@ -563,7 +563,7 @@ impl Future for Sleeper {
                 .name("mindcore-deadline".to_owned())
                 .spawn(move || {
                     #[cfg(test)]
-                    let _active = crate::host::tests::sleepers::Active::default();
+                    let _active = crate::host::tests::sleepers::active();
                     let (lock, wake) = &*shared;
                     let mut state = lock.lock().expect("the default host's deadline");
                     loop {
@@ -643,12 +643,11 @@ pub(crate) mod tests {
         /// One running sleeper; its drop records the exit.
         pub(crate) struct Active;
 
-        impl Default for Active {
-            fn default() -> Self {
-                *LIVE.lock().expect("the sleeper count") += 1;
-                IDLE.notify_all();
-                Self
-            }
+        /// Record one running sleeper.
+        pub(crate) fn active() -> Active {
+            *LIVE.lock().expect("the sleeper count") += 1;
+            IDLE.notify_all();
+            Active
         }
 
         impl Drop for Active {

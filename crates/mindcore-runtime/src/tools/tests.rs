@@ -363,11 +363,24 @@ async fn tools(fake: Arc<Fake>) -> WorkflowTools {
 }
 
 async fn tools_over(fake: Arc<Fake>, connection: ConnectionHandle) -> WorkflowTools {
+    tools_over_services(
+        fake,
+        connection,
+        mindcore_spi::HostServices::single_threaded(),
+    )
+    .await
+}
+
+async fn tools_over_services(
+    fake: Arc<Fake>,
+    connection: ConnectionHandle,
+    services: HostServices,
+) -> WorkflowTools {
     WorkflowTools::new(
         fake,
         admission(),
         MindProviders::default(),
-        mindcore_spi::HostServices::single_threaded(),
+        services,
         connection,
     )
 }
@@ -1002,6 +1015,93 @@ async fn deliberate_admits_before_the_workflow_and_its_coverage() {
         1,
         "neither refusal above reaches the workflow"
     );
+}
+
+/// A caller timeout on the admission stops only the wait: the admission's transaction finishes on
+/// the host worker, so the same route still serves the next deliberate instead of refusing it with
+/// the quarantined connection.
+#[tokio::test]
+async fn an_admission_timeout_leaves_the_route_serving() {
+    use std::any::Any;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, Timer};
+
+    /// The timer whose first deadline is already spent, so the first admission wait ends at once.
+    #[derive(Default)]
+    struct FirstDeadlineExpired {
+        slept: AtomicBool,
+    }
+
+    impl Timer for FirstDeadlineExpired {
+        fn sleep(&self, _duration: Duration) -> DeadlineTimer {
+            if self.slept.swap(true, Ordering::SeqCst) {
+                DeadlineTimer::new(Box::pin(std::future::pending()))
+            } else {
+                DeadlineTimer::new(Box::pin(std::future::ready(())))
+            }
+        }
+    }
+
+    /// One plain thread per job: the admission really is in flight when the caller times out.
+    struct ThreadWorker;
+
+    impl Blocking for ThreadWorker {
+        fn call(
+            &self,
+            job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            let (send, recv) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .map_err(BlockingJoin::new);
+                let _ = send.send(outcome);
+            });
+            BlockingOutcome::new(Box::pin(async move {
+                match recv.await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(BlockingJoin::new(Box::new(()))),
+                }
+            }))
+        }
+    }
+
+    let fake = Arc::new(Fake::default());
+    fake.reply_deliberate(Ok(DeliberateOutcome::NoChange {
+        verdict: json!({}),
+        judgment: judgment(),
+    }));
+    let services = HostServices::new(
+        Arc::new(FirstDeadlineExpired::default()),
+        Arc::new(ThreadWorker),
+    );
+    let tool = tools_over_services(Arc::clone(&fake), registry_connection().await, services).await;
+
+    let refused = expect_reject(
+        tool.call(DELIBERATE, "peer-driver", deliberate_arguments())
+            .await,
+        "the admission times out",
+    );
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("kind"))
+            .and_then(Value::as_str),
+        Some("deadline_exceeded"),
+    );
+    assert!(
+        fake.seen().is_empty(),
+        "a timed-out admission never reaches the workflow"
+    );
+
+    let served = expect_ok(
+        tool.call(DELIBERATE, "peer-driver", deliberate_arguments())
+            .await,
+        "the same route still serves after the admission timeout",
+    );
+    assert_eq!(served["status"], "no_change");
+    assert_eq!(fake.seen().len(), 1, "the second call reached the workflow");
 }
 
 /// The pre-check is charged against the request's budget: the workflow gets the remainder, and a

@@ -29,7 +29,7 @@ use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MindKnowledgePort};
-use mindcore_sqlite::{bind_caller, ConnectionHandle, TransactionGuard};
+use mindcore_sqlite::{bind_caller, ConnectionHandle, LocalExecutor, TransactionGuard};
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -1408,6 +1408,36 @@ async fn within<T>(
     .await
 }
 
+/// The admitted carrier a deliberate write binds to, read on the host's worker rather than on the
+/// awaiting caller.
+///
+/// Submitting the whole admission — its lease and its transaction — to the host's blocking seam
+/// keeps it outliving a caller timeout: the timeout stops only this wait, while the guard is
+/// completed on the worker. A guard dropped mid-transaction would quarantine the host's shared
+/// store and every later workflow tool on the same route would refuse.
+async fn admitted_carrier_on_host(
+    services: &HostServices,
+    connection: &ConnectionHandle,
+    principal_id: &str,
+    space_id: &str,
+) -> Result<String, SpokeReject> {
+    let connection = connection.clone();
+    let principal_id = principal_id.to_owned();
+    let space_id = space_id.to_owned();
+    match mindcore_spi::off_caller(services, move || {
+        LocalExecutor::run(mindcore_spoke::admitted_carrier_entry(
+            &connection,
+            &principal_id,
+            &space_id,
+        ))
+    })
+    .await
+    {
+        Ok(answer) => answer,
+        Err(error) => Err(workflow_reject(error)),
+    }
+}
+
 async fn deliberate(
     workflows: &dyn MindWorkflows,
     principal: &Principal,
@@ -1425,7 +1455,8 @@ async fn deliberate(
     let carrier_entry_id = match within(
         services.timer(),
         budget,
-        mindcore_spoke::admitted_carrier_entry(
+        admitted_carrier_on_host(
+            services,
             connection,
             &principal.principal_id,
             &arguments.space_id,
