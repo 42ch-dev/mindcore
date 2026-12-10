@@ -336,7 +336,7 @@ impl ConnectionLease {
         #[cfg(any(test, feature = "test-gates"))]
         let begin = {
             let mut begin = std::pin::pin!(connection.begin_with("BEGIN IMMEDIATE"));
-            let first = LocalExecutor::run(first_begin_poll(
+            let first = LocalExecutor::run(first_suspended_poll(
                 begin.as_mut(),
                 &gate.inner.begin_suspensions,
             ));
@@ -608,7 +608,7 @@ impl<'a> TransactionGuard<'a> {
         let begun = {
             let hold = inner.armed_begin_hold();
             let mut begin = std::pin::pin!(connection.begin_with(sqlx::AssertSqlSafe(mode)));
-            let first = first_begin_poll(begin.as_mut(), &inner.begin_suspensions).await;
+            let first = first_suspended_poll(begin.as_mut(), &inner.begin_suspensions).await;
             if let Some(hold) = hold {
                 hold.reach();
                 hold.held().await;
@@ -671,22 +671,25 @@ impl<'a> TransactionGuard<'a> {
         // Marked before the terminal, so an error or a cancellation inside SQLx cannot leave this
         // connection looking reusable.
         self.terminal.quarantine_owed_transaction();
-        // Test seam: the terminal is decided and still undispatched here, so a caller cancelled at
-        // the hold proves the quarantine of an operation that had already begun.
-        #[cfg(any(test, feature = "test-gates"))]
-        if let Some(hold) = self.inner.armed_finish_hold() {
-            hold.hold().await;
-        }
         let transaction = self
             .transaction
             .take()
             .expect("a live guard holds its transaction");
         // The wrapper only records the statement's first suspension, so a regression can cancel it
         // while it is in flight instead of racing a fast worker.
+        #[cfg(not(any(test, feature = "test-gates")))]
         let answer = if commit {
             observe_first_suspension(transaction.commit(), &self.inner.terminal_suspensions).await
         } else {
             observe_first_suspension(transaction.rollback(), &self.inner.terminal_suspensions).await
+        };
+        // Test seam: the same recording, plus a pause past the dispatched terminal's first
+        // suspension, so a caller cancelled at the hold abandons a statement SQLx already sent.
+        #[cfg(any(test, feature = "test-gates"))]
+        let answer = if commit {
+            gated_terminal(transaction.commit(), &self.inner).await
+        } else {
+            gated_terminal(transaction.rollback(), &self.inner).await
         };
         if answer.is_ok() {
             // The observed terminal ended the transaction and cleared SQLx's depth, so the lease is
@@ -759,15 +762,18 @@ async fn observe_first_suspension<F: Future>(future: F, suspensions: &AtomicUsiz
     .await
 }
 
-/// Polls one `BEGIN` future once, counting a first suspension exactly as
+/// Polls one statement future once, counting a first suspension exactly as
 /// [`observe_first_suspension`] does, and reports an answer the first poll already had.
+///
+/// The future is polled in the caller's task, so it stays registered with that task's waker
+/// between this poll and whoever awaits it next; the caller owns it across the gap.
 #[cfg(any(test, feature = "test-gates"))]
-async fn first_begin_poll<F: Future>(
-    mut begin: Pin<&mut F>,
+async fn first_suspended_poll<F: Future>(
+    mut statement: Pin<&mut F>,
     suspensions: &AtomicUsize,
 ) -> Option<F::Output> {
     std::future::poll_fn(move |context: &mut Context<'_>| {
-        Poll::Ready(match begin.as_mut().poll(context) {
+        Poll::Ready(match statement.as_mut().poll(context) {
             Poll::Pending => {
                 suspensions.fetch_add(1, Ordering::SeqCst);
                 None
@@ -776,6 +782,27 @@ async fn first_begin_poll<F: Future>(
         })
     })
     .await
+}
+
+/// Drives one real terminal future and pauses it once it first suspends, while a test holds it.
+///
+/// The pause sits past the terminal's dispatch, so the statement is in flight and its answer owed
+/// when the caller is cancelled: that is the window the regressions drive. Without an arm it only
+/// records the first suspension, exactly as [`observe_first_suspension`] does.
+#[cfg(any(test, feature = "test-gates"))]
+async fn gated_terminal<F: Future>(terminal: F, inner: &Arc<ConnectionInner>) -> F::Output {
+    let mut terminal = std::pin::pin!(terminal);
+    let first = first_suspended_poll(terminal.as_mut(), &inner.terminal_suspensions).await;
+    if first.is_none() {
+        if let Some(hold) = inner.armed_finish_hold() {
+            hold.reach();
+            hold.held().await;
+        }
+    }
+    match first {
+        Some(answer) => answer,
+        None => terminal.await,
+    }
 }
 
 /// The armed hold and the handle it belongs to, read before a statement borrows the connection.
@@ -878,22 +905,25 @@ struct FinishGate {
 
 #[cfg(any(test, feature = "test-gates"))]
 impl FinishGate {
-    /// Signals the pause, then waits for the test's release.
-    ///
-    /// The wait polls the arm's release channel: the test's release completes it, and so does a
-    /// dropped hold, so a test that goes away never strands `finish` on its terminal.
-    async fn hold(&self) {
+    /// Signals the pause, called once the real terminal suspended: the statement is dispatched and
+    /// its answer owed.
+    fn reach(&self) {
         let entered = self
             .inner
             .lock()
             .finish_hold
             .as_ref()
             .map(|arm| arm.entered.clone());
-        let Some(entered) = entered else {
-            // Released before the terminal was dispatched: nothing to pause.
-            return;
-        };
-        let _ = entered.send(());
+        if let Some(entered) = entered {
+            let _ = entered.send(());
+        }
+    }
+
+    /// Waits for the test's release, so the paused terminal keeps its answer withheld.
+    ///
+    /// The wait polls the arm's release channel: the test's release completes it, and so does a
+    /// dropped hold, so a test that goes away never strands `finish` on its terminal.
+    async fn held(&self) {
         let mut registration = Registration {
             inner: Arc::clone(&self.inner),
             id: None,
@@ -921,18 +951,17 @@ impl FinishGate {
 /// One armed terminal hold: the test's entry signal and the release it drives.
 #[cfg(any(test, feature = "test-gates"))]
 struct HeldFinish {
-    /// Signals the test that `finish` reached the hold.
+    /// Signals the test that the real terminal suspended, so its answer is withheld.
     entered: mpsc::Sender<()>,
     /// The test's release; its sender dropping also lets the terminal run.
     release: mpsc::Receiver<()>,
 }
 
-/// Test seam: the handle's next terminal, paused where [`TransactionGuard::finish`] would dispatch
-/// it.
+/// Test seam: the handle's next terminal, paused after it was dispatched and first suspended.
 ///
 /// A regression that proves cancelling a caller *after* `finish` began quarantines the connection
-/// needs a pause it controls: the hold sits past the guard's cheap statement and its quarantine
-/// decision, so a cancelled caller leaves the terminal undispatched while the transaction is still
+/// needs a pause it controls: the hold sits past the guard's quarantine decision and past the real
+/// terminal's first suspension, so a cancelled caller abandons a statement whose answer is still
 /// owed. Only a test build can arm it.
 #[cfg(any(test, feature = "test-gates"))]
 #[doc(hidden)]
@@ -944,7 +973,7 @@ pub struct FinishHold {
 
 #[cfg(any(test, feature = "test-gates"))]
 impl FinishHold {
-    /// Whether the held terminal reached its pause.
+    /// Whether the held terminal suspended and reached its pause.
     #[doc(hidden)]
     pub fn entered(&self) -> bool {
         self.entered.try_recv().is_ok()
@@ -1274,8 +1303,8 @@ impl ConnectionHandle {
         }
     }
 
-    /// Test seam: pauses this handle's next terminal where [`TransactionGuard::finish`] would
-    /// dispatch it, after the quarantine is decided. Only a test build can arm it.
+    /// Test seam: pauses this handle's next terminal after it was dispatched and first suspended,
+    /// past the quarantine decision. Only a test build can arm it.
     #[cfg(any(test, feature = "test-gates"))]
     #[doc(hidden)]
     pub fn hold_next_finish(&self) -> FinishHold {
@@ -1356,7 +1385,7 @@ struct State {
     /// Test seam: the next `BEGIN` this handle was asked to hold after its first poll.
     #[cfg(any(test, feature = "test-gates"))]
     begin_hold: Option<HeldBegin>,
-    /// Test seam: the arm that pauses the next terminal where `finish` would dispatch it.
+    /// Test seam: the arm that pauses the next terminal once it first suspends.
     #[cfg(any(test, feature = "test-gates"))]
     finish_hold: Option<HeldFinish>,
     closed: bool,
@@ -1381,7 +1410,8 @@ impl ConnectionInner {
         })
     }
 
-    /// Test seam: the hold armed for this handle's next terminal, if any.
+    /// Test seam: the hold armed for this handle's next terminal, if any. Read after that
+    /// terminal first suspended, so the pause withholds its answer rather than its dispatch.
     #[cfg(any(test, feature = "test-gates"))]
     fn armed_finish_hold(self: &Arc<Self>) -> Option<FinishGate> {
         self.lock().finish_hold.as_ref()?;
