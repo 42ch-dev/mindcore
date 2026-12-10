@@ -784,20 +784,21 @@ async fn first_suspended_poll<F: Future>(
     .await
 }
 
-/// Drives one real terminal future and pauses it once it first suspends, while a test holds it.
+/// Drives one real terminal future and pauses it past its dispatch, while a test holds it.
 ///
-/// The pause sits past the terminal's dispatch, so the statement is in flight and its answer owed
-/// when the caller is cancelled: that is the window the regressions drive. Without an arm it only
-/// records the first suspension, exactly as [`observe_first_suspension`] does.
+/// The pause sits past the terminal's first poll, so the statement was dispatched when the caller is
+/// cancelled: that is the window the regressions drive. A terminal that takes no SQLite lock — a
+/// rollback — can be answered inside that poll, and the hold then withholds an answer the worker
+/// already sent instead of one still owed; the recorded first suspension tells the two apart, so a
+/// test that must cancel an owed answer polls without an arm. Without an arm it only records the
+/// first suspension, exactly as [`observe_first_suspension`] does.
 #[cfg(any(test, feature = "test-gates"))]
 async fn gated_terminal<F: Future>(terminal: F, inner: &Arc<ConnectionInner>) -> F::Output {
     let mut terminal = std::pin::pin!(terminal);
     let first = first_suspended_poll(terminal.as_mut(), &inner.terminal_suspensions).await;
-    if first.is_none() {
-        if let Some(hold) = inner.armed_finish_hold() {
-            hold.reach();
-            hold.held().await;
-        }
+    if let Some(hold) = inner.armed_finish_hold() {
+        hold.reach();
+        hold.held().await;
     }
     match first {
         Some(answer) => answer,
@@ -905,8 +906,7 @@ struct FinishGate {
 
 #[cfg(any(test, feature = "test-gates"))]
 impl FinishGate {
-    /// Signals the pause, called once the real terminal suspended: the statement is dispatched and
-    /// its answer owed.
+    /// Signals the pause, called once the real terminal was polled: the statement is dispatched.
     fn reach(&self) {
         let entered = self
             .inner
@@ -951,18 +951,18 @@ impl FinishGate {
 /// One armed terminal hold: the test's entry signal and the release it drives.
 #[cfg(any(test, feature = "test-gates"))]
 struct HeldFinish {
-    /// Signals the test that the real terminal suspended, so its answer is withheld.
+    /// Signals the test that the real terminal was dispatched, so its answer is withheld.
     entered: mpsc::Sender<()>,
     /// The test's release; its sender dropping also lets the terminal run.
     release: mpsc::Receiver<()>,
 }
 
-/// Test seam: the handle's next terminal, paused after it was dispatched and first suspended.
+/// Test seam: the handle's next terminal, paused after it was dispatched.
 ///
 /// A regression that proves cancelling a caller *after* `finish` began quarantines the connection
 /// needs a pause it controls: the hold sits past the guard's quarantine decision and past the real
-/// terminal's first suspension, so a cancelled caller abandons a statement whose answer is still
-/// owed. Only a test build can arm it.
+/// terminal's first poll, so a cancelled caller abandons a statement SQLx already sent. Only a test
+/// build can arm it.
 #[cfg(any(test, feature = "test-gates"))]
 #[doc(hidden)]
 pub struct FinishHold {
@@ -1303,8 +1303,8 @@ impl ConnectionHandle {
         }
     }
 
-    /// Test seam: pauses this handle's next terminal after it was dispatched and first suspended,
-    /// past the quarantine decision. Only a test build can arm it.
+    /// Test seam: pauses this handle's next terminal after it was dispatched, past the quarantine
+    /// decision. Only a test build can arm it.
     #[cfg(any(test, feature = "test-gates"))]
     #[doc(hidden)]
     pub fn hold_next_finish(&self) -> FinishHold {
@@ -1411,7 +1411,7 @@ impl ConnectionInner {
     }
 
     /// Test seam: the hold armed for this handle's next terminal, if any. Read after that
-    /// terminal first suspended, so the pause withholds its answer rather than its dispatch.
+    /// terminal's first poll, so the pause withholds its answer rather than its dispatch.
     #[cfg(any(test, feature = "test-gates"))]
     fn armed_finish_hold(self: &Arc<Self>) -> Option<FinishGate> {
         self.lock().finish_hold.as_ref()?;
