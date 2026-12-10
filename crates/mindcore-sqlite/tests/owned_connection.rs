@@ -2180,12 +2180,13 @@ fn release_read_lock(mut reader: SqliteConnection) {
 }
 
 /// A terminal cancelled across its own await quarantines the lease: after `finish` began, with the
-/// real terminal dispatched and its answer still owed.
+/// real terminal dispatched and the guard cancelled before it observed an answer.
 ///
-/// A commit takes the exclusive lock, so an independent reader's shared one keeps its answer owed. A
-/// rollback takes no lock at all — it discards the journal and releases what the transaction held —
-/// so no holder can keep it owed: the handle's own terminal hold pauses it after the real SQLx
-/// rollback future first suspended.
+/// A commit takes the exclusive lock, so an independent reader's shared one keeps its answer owed
+/// until the test releases it. A rollback takes no lock at all — it discards the journal and
+/// releases what the transaction held — so no holder can keep it owed, and SQLite can answer it
+/// inside the terminal's first poll: the handle's own terminal hold pauses the guard past that
+/// poll, so the cancel lands on a dispatched rollback either way.
 fn assert_a_pending_terminal_quarantines(rollback: bool) {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
@@ -2235,18 +2236,16 @@ fn assert_a_pending_terminal_quarantines(rollback: bool) {
         Box::pin(guard.commit())
     };
     if let Some(hold) = hold.as_ref() {
-        // The hold sits past the real rollback future's first suspension, so the cancel below
-        // abandons a rollback SQLx had already dispatched and whose answer was still owed.
+        // The hold sits past the real rollback future's first poll, so the cancel below abandons a
+        // rollback SQLx had already sent. The worker can answer a lock-free rollback inside that
+        // poll — then the suspension counter stays at zero and the hold withholds a sent answer —
+        // so the loop waits for the pause instead of assuming which of the two it got.
         while !hold.entered() {
             assert!(
                 poll_once(&mut terminal, &waker).is_pending(),
                 "the terminal stays pending until it reaches the hold"
             );
         }
-        assert!(
-            handle.terminal_suspensions() > 0,
-            "the cancelled terminal was polled to a suspension before the hold"
-        );
     } else {
         // The terminal drains the command channel first, so it only reaches the worker on a later
         // poll; the reader keeps its answer owed from there. The recorded suspension proves the

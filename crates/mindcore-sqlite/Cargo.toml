@@ -23,10 +23,9 @@ default = []
 # The Connect integration tests opt in; the storage modules themselves stay neutral.
 serving = ["dep:spoke-connect", "spoke-connect/remote-adapter"]
 # A test pauses one guard `BEGIN` through `ConnectionHandle::hold_next_begin` and one guard
-# terminal after it was dispatched and first suspended through
-# `ConnectionHandle::hold_next_finish`, so a cancelled caller can be proven to abandon that
-# step's statement in flight. Only a dev-dependency enables these seams, so no production build
-# carries a gate.
+# terminal after it was dispatched through `ConnectionHandle::hold_next_finish`, so a cancelled
+# caller can be proven to abandon that step's statement in flight. Only a dev-dependency enables
+# these seams, so no production build carries a gate.
 test-gates = []
 
 [dependencies]
