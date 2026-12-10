@@ -1676,6 +1676,15 @@ fn settle_publication_i2(
     moves: &[DependencyMove],
 ) -> SpokeResult<()> {
     let state = receipt::terminal_state(outcomes);
+    // The same one-shot fault the batch I2 honours: a single-document publication is the other
+    // producer of this row, so a test that arms it must see the failure here too.
+    #[cfg(test)]
+    if faults::fires(&format!(
+        "gate-i2:{}/{}",
+        intent.principal_id, intent.request_id
+    )) {
+        return internal("the receipt transaction failed");
+    }
     match mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_on(
         lease, intent, state, outcomes, moves,
     )) {
@@ -2829,9 +2838,10 @@ mod tests {
 
     /// Q01-AC38: a competing writer waits for the SQL unwind, not for the fence rollback.
     ///
-    /// The publication worker is parked inside its cleanup with the fence already completed, so
-    /// the tenant's connection is free: only the tenant's writer exclusion still keeps the next
-    /// writer out, and it is what this regression pins.
+    /// The publication worker is parked inside its cleanup with the fence already completed. It
+    /// still owns the tenant's one connection and the writer exclusion for that cleanup's last
+    /// statement, and the exclusion is what this regression pins: a writer that entered on the
+    /// rollback alone would run beside the unwind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn competing_waits_for_sql_unwind_not_just_rollback() {
         let (services, _ran_on) = crate::entry::host_fixture::threaded();
@@ -2876,7 +2886,7 @@ mod tests {
         let _ = first.await;
         root_gate.release(worker_key);
 
-        // The worker rolls the fence back and enters its cleanup: the connection is free here.
+        // The worker rolls the fence back and enters its cleanup.
         let unwind = root.clone();
         let unwind_for_wait = unwind_key.clone();
         tokio::task::spawn_blocking(move || {
@@ -2884,11 +2894,6 @@ mod tests {
         })
         .await
         .expect("the cleanup park waiter");
-        let recovered = expect_ok(
-            crate::entry::acquire(&fixture.db.connection).await,
-            "the fence after the rollback",
-        );
-        drop(recovered);
 
         let connection = fixture.db.connection.clone();
         let second_store = fixture.store.clone();
@@ -3713,6 +3718,10 @@ mod tests {
         writing.abort();
         let _ = locked.rollback().await;
         let _ = writing.await;
+        // The second connection is free once its own lease is dropped: it is where a test reads a
+        // tenant whose handle the cancelled `BEGIN` closed.
+        drop(second_lease);
+        let observer = second.connection();
 
         let mut revoked = false;
         for _ in 0..500 {
@@ -3729,7 +3738,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(revoked, "the cancelled retry revoked its attempt");
-        let after = row(&fixture, "req-retry-cancel").await;
+        // The abort left the caller's `BEGIN` unobserved, so the tenant's own handle closed on
+        // the dropped lease; the row is read on the second connection.
+        let after = row_on(&observer, "req-retry-cancel").await;
         assert!(
             after.attempt.is_none(),
             "the aborted retry installed nothing: {:?}",
@@ -3795,10 +3806,12 @@ mod tests {
         })
         .await
         .expect("the park waiter");
-        // The Git stage has landed; the witness row has not been written yet.
+        // The Git stage has landed; the witness row has not been written yet. The stage job holds
+        // the tenant's single connection, so both observations read the second one.
+        let observer = observer(&fixture).await;
         let staged_before: Vec<_> = expect_ok(
             mindcore_sqlite::entry::read_staged_commits(
-                &fixture.db.connection,
+                &observer,
                 PRINCIPAL,
                 "req-witness",
                 COLLECTION,
@@ -3818,7 +3831,7 @@ mod tests {
         let mut recorded = Vec::new();
         for _ in 0..500 {
             if let SpokeResult::Ok(rows) = mindcore_sqlite::entry::read_staged_commits(
-                &fixture.db.connection,
+                &observer,
                 PRINCIPAL,
                 "req-witness",
                 COLLECTION,
@@ -3894,7 +3907,9 @@ mod tests {
         })
         .await
         .expect("the I2 seam waiter");
-        let before = row(&fixture, "req-batch").await;
+        // The settlement worker holds the tenant's single connection while it is parked here.
+        let observer = observer(&fixture).await;
+        let before = row_on(&observer, "req-batch").await;
         assert!(
             before.receipt.is_none(),
             "the I2 has not been written yet: {:?}",
@@ -3906,7 +3921,7 @@ mod tests {
 
         let mut receipt = None;
         for _ in 0..500 {
-            let row = row(&fixture, "req-batch").await;
+            let row = row_on(&observer, "req-batch").await;
             if row.receipt.is_some() {
                 receipt = Some(row.receipt);
                 break;
@@ -4417,16 +4432,42 @@ mod tests {
     }
 
     async fn row(fixture: &Fixture, request_id: &str) -> WriteIntent {
-        match read_intent(fixture, request_id).await {
+        row_on(&fixture.db.connection, request_id).await
+    }
+
+    /// A second handle on the fixture's authority database.
+    ///
+    /// The tenant owns one connection, and a surviving worker keeps it from the attempt it
+    /// installs to the cleanup's last statement — or closes it when a cancelled caller left a
+    /// `BEGIN` unproven. A test that must read a row in either window reads it here, on a
+    /// connection of its own, instead of waiting for the tenant's.
+    async fn observer(fixture: &Fixture) -> mindcore_sqlite::ConnectionHandle {
+        mindcore_sqlite::MindStore::open(&fixture.db.directory.join("authority.sqlite3"))
+            .await
+            .expect("a second connection")
+            .connection()
+    }
+
+    async fn row_on(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        request_id: &str,
+    ) -> WriteIntent {
+        match read_intent_on(connection, request_id).await {
             Some(row) => row,
             None => panic!("{request_id} has no intent row"),
         }
     }
 
     async fn read_intent(fixture: &Fixture, request_id: &str) -> Option<WriteIntent> {
+        read_intent_on(&fixture.db.connection, request_id).await
+    }
+
+    async fn read_intent_on(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        request_id: &str,
+    ) -> Option<WriteIntent> {
         expect_ok(
-            mindcore_sqlite::entry::read_intent(&fixture.db.connection, PRINCIPAL, request_id)
-                .await,
+            mindcore_sqlite::entry::read_intent(connection, PRINCIPAL, request_id).await,
             "the intent row",
         )
     }
@@ -6937,8 +6978,10 @@ mod tests {
         })
         .await
         .expect("the replay's I2 seam");
+        // The settlement worker holds the tenant's single connection while it is parked here.
+        let observer = observer(&fixture).await;
         assert!(
-            row(&fixture, "req-busy-replay").await.receipt.is_none(),
+            row_on(&observer, "req-busy-replay").await.receipt.is_none(),
             "the replay's I2 has not been written yet"
         );
         replay.abort();
@@ -6947,7 +6990,7 @@ mod tests {
 
         let mut receipt = None;
         for _ in 0..500 {
-            let observed = row(&fixture, "req-busy-replay").await;
+            let observed = row_on(&observer, "req-busy-replay").await;
             if observed.receipt.is_some() {
                 receipt = Some(observed.receipt);
                 break;
@@ -6959,7 +7002,7 @@ mod tests {
             "the settlement owner wrote the replay's I2 after the caller was cancelled"
         );
         assert_eq!(
-            row(&fixture, "req-busy-replay").await.state,
+            row_on(&observer, "req-busy-replay").await.state,
             IntentState::Settled,
             "the decided batch settled exactly once"
         );
