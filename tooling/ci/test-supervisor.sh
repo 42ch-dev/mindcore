@@ -304,9 +304,8 @@ backtraces() {
 # One bounded proc file read folded onto one line. A denied or absent file
 # yields an empty value: diagnostics must never fail on a permission error.
 proc_text() {
-  local path=$1 limit=${2:-256} out
-  out=$(head -c "$limit" -- "$path" 2>/dev/null) || out=''
-  printf '%s' "$out" | tr -d '\0' | tr '\n' ' ' | sed 's/ *$//'
+  local path=$1 limit=${2:-256}
+  head -c "$limit" -- "$path" 2>/dev/null | tr '\0' ' ' | tr '\n' ' ' | sed 's/ *$//'
 }
 
 # ps truncates args to terminal width and can cut a quoted credential before

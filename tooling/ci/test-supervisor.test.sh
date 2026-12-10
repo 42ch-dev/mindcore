@@ -159,6 +159,7 @@ CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
     printf '%s\n' '{\"password\": \"quoted secret phrase\"}'
     printf '%s\n' '{\"password\": \"alpha \\\" bravo-charlie\"}'
     printf 'token=\047single secret phrase\047\n'
+    printf 'token=\047octal-secret-value\047\n'
     echo "postgres://user:pa/ss@host/db"
     echo "https://token@part@host/path"
     echo "AWS_SECRET_ACCESS_KEY=aws-secret-value"
@@ -166,7 +167,7 @@ CI_TEST_TIMEOUT_SECONDS=2 CI_TEST_KILL_GRACE_SECONDS=1 \
     echo "DB_PASSWORD=db-password-value"
     echo "tokenizer_salt=not-a-secret-here"
     printf '%s\n' '{\"password\": \"alpha <SECRET-ANGLE> omega\"}'
-    sleep 300" >"$TMP/timeout.console" 2>&1
+    sleep 300 & wait" >"$TMP/timeout.console" 2>&1
 check "timeout: exit status 124" test "$?" -eq 124
 fixture=$(cat "$timeout_pid" 2>/dev/null)
 check "timeout: fixture recorded its pid" test -n "$fixture"
@@ -182,6 +183,7 @@ check "timeout: diagnostics hide a bare-token URL userinfo" lacks "$timeout_dir/
 check "timeout: diagnostics hide a quoted JSON token value" lacks "$timeout_dir/diagnostics.txt" s3cr3t-diag-json
 check "timeout: diagnostics hide a double-quoted multiword value" lacks "$timeout_dir/diagnostics.txt" 'quoted secret phrase'
 check "timeout: diagnostics hide a single-quoted multiword value" lacks "$timeout_dir/diagnostics.txt" 'single secret phrase'
+check "timeout: diagnostics hide an octal-quoted single-line value" lacks "$timeout_dir/diagnostics.txt" 'octal-secret-value'
 check "timeout: diagnostics hide an escaped quote inside a quoted value" lacks "$timeout_dir/diagnostics.txt" bravo-charlie
 check "timeout: diagnostics hide a slash inside a URL password" lacks "$timeout_dir/diagnostics.txt" 'pa/ss'
 check "timeout: diagnostics hide an extra @ inside URL userinfo" lacks "$timeout_dir/diagnostics.txt" 'token@part'
@@ -208,7 +210,7 @@ mkdir -p "$CI_TEST_PROC_ROOT/$me/task/$me" "$CI_TEST_PROC_ROOT/$me/task/999999"
 printf 'mindcore-worker\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/comm"
 printf '%s (fake) S 0 1 1 0 -1\n' "$me" >"$CI_TEST_PROC_ROOT/$me/task/$me/stat"
 printf 'futex_wait_queue_me\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/wchan"
-printf 'mindcore-worker --token=full-proc-secret\n' >"$CI_TEST_PROC_ROOT/$me/cmdline"
+printf 'mindcore-worker\0--token=full-proc-secret\0' >"$CI_TEST_PROC_ROOT/$me/cmdline"
 printf '202 0x1 0x2 0x3 0x4 0x5 0x6\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/syscall"
 printf '[<0>] __schedule+0x2d/0x120\n[<0>] futex_wait+0x11/0x80\n' >"$CI_TEST_PROC_ROOT/$me/task/$me/stack"
 printf 'denied-thread\n' >"$CI_TEST_PROC_ROOT/$me/task/999999/comm"
@@ -221,7 +223,7 @@ threads_diag=$proc_dir/diagnostics.txt
 check "threads: thread comm captured" contains "$threads_diag" 'comm=mindcore-worker'
 check "threads: thread state captured" contains "$threads_diag" 'state=S'
 check "threads: thread wchan captured" contains "$threads_diag" 'wchan=futex_wait_queue_me'
-check "threads: full proc cmdline retained and masked" bash -c 'grep -q "mindcore-worker --token=<redacted>" "$1" && ! grep -q full-proc-secret "$1"' _ "$threads_diag"
+check "threads: full proc cmdline retained and masked" bash -c 'grep -q "mindcore-worker --token=<redacted>" "$1" && ! grep -q full-proc-secret "$1" && ! grep -q "mindcore-worker--token" "$1"' _ "$threads_diag"
 check "threads: thread syscall captured" contains "$threads_diag" 'syscall=202'
 check "threads: thread kernel stack captured" contains "$threads_diag" '__schedule+0x2d'
 check "threads: a denied stack is disclosed, not fatal" contains "$threads_diag" 'stack: unavailable'
