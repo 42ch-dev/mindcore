@@ -96,8 +96,19 @@ fn canonical_root(database: &Path) -> io::Result<PathBuf> {
 
 /// The key two opens of one file must agree on: the canonical store root plus the file name, so a
 /// relative path or a linked directory names the same database as its canonical form.
+///
+/// A symbolic link at the leaf is refused rather than followed: its canonical form would name the
+/// target, so the target's owner and the link would be claimed as two databases over one file.
+/// An absent leaf is named by parent plus name; the open lock serializes the window that creates it.
 fn canonical_key(database: &Path) -> io::Result<PathBuf> {
-    Ok(canonical_root(database)?.join(database.file_name().unwrap_or_default()))
+    let key = canonical_root(database)?.join(database.file_name().unwrap_or_default());
+    match std::fs::symlink_metadata(&key) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a symbolic link", key.display()),
+        )),
+        _ => Ok(key),
+    }
 }
 
 /// Opens the lock artifact, creating it owner-only when absent and refusing anything but a

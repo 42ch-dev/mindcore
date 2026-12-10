@@ -564,6 +564,55 @@ async fn an_alias_of_the_same_database_is_refused_as_the_same_owner() {
         .await;
 }
 
+/// A symbolic link at the database leaf is refused rather than followed: following it would let
+/// the target's owner and the link be claimed as two databases over one file. The target is not
+/// rewritten and the owner keeps serving.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_database_leaf_is_refused_without_touching_its_target() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let root = temp.path().join("store");
+    std::fs::create_dir(&root).expect("the store root");
+    let path = root.join("mindcore.db");
+    let store = MindStore::open(&path).await.expect("open the store");
+    let before = file_bytes(&path);
+
+    let link = temp.path().join("mindcore.db");
+    std::os::unix::fs::symlink(&path, &link).expect("a link at a database leaf");
+    let error = MindStore::open(&link)
+        .await
+        .err()
+        .expect("a symlinked leaf is refused");
+    match error {
+        StoreError::Sqlx(sqlx::Error::Io(error)) => {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "the leaf's link is refused as invalid input"
+            );
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal names the link: {error}"
+            );
+        }
+        other => panic!("expected a storage refusal, got {other:?}"),
+    }
+    assert_eq!(file_bytes(&path), before, "the target is not rewritten");
+    assert_eq!(
+        applied_versions(&store).await,
+        embedded_versions(),
+        "the owner keeps serving through the refusal"
+    );
+    store.close().await;
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("the link survives")
+            .file_type()
+            .is_symlink(),
+        "nothing replaced or unlinked the link"
+    );
+}
+
 /// The linked store root naming the same database, when the platform has symlinks.
 fn linked_alias(temp: &Path, root: &Path) -> Vec<std::path::PathBuf> {
     #[cfg(unix)]
@@ -616,6 +665,20 @@ async fn a_surviving_connection_clone_keeps_the_database_claimed() {
         .close()
         .await
         .expect("close the last clone's connection");
+    open_until_released(&path).await.close().await;
+}
+
+/// The last clone dropped rather than closed still releases the key: the worker exits on the
+/// disconnect, and the next open is served.
+#[tokio::test]
+async fn the_last_dropped_clone_releases_the_database() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = MindStore::open(&path).await.expect("open the store");
+    let survivor = store.connection();
+    drop(store);
+    drop(survivor);
+
     open_until_released(&path).await.close().await;
 }
 
