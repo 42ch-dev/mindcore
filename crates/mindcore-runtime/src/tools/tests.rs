@@ -1234,6 +1234,129 @@ async fn an_admission_timeout_leaves_the_route_serving() {
     assert_eq!(fake.seen().len(), 1, "the second call reached the workflow");
 }
 
+/// A worker that unwinds answers its own invocation: without the failure channel the wait stays
+/// pending for the whole budget and the caller reads the retryable deadline while the store's
+/// connection is in fact quarantined.
+#[tokio::test]
+async fn a_panicked_admission_worker_answers_uncertain_instead_of_the_deadline() {
+    let fake = Arc::new(Fake::default());
+    let tool = tools(Arc::clone(&fake)).await;
+
+    let mut arguments = deliberate_arguments();
+    arguments["space_id"] = json!(PANICKING_SPACE);
+    arguments["timeout_ms"] = json!(MAX_DELIBERATE_BUDGET_MS);
+    let began = Instant::now();
+    let refused = expect_reject(
+        tool.call(DELIBERATE, "peer-driver", arguments).await,
+        "a panicked admission answers its own failure",
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "the failure answers at once, never at the budget's end: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(refused.code, SpokeRejectCode::OutcomeUncertain);
+    let details = refused.details.expect("the refusal carries typed details");
+    assert_eq!(
+        details.get("kind"),
+        Some(&json!("admission_worker_panicked"))
+    );
+    assert_eq!(details.get("retry_class"), Some(&json!("uncertain")));
+    assert!(
+        fake.seen().is_empty(),
+        "a panicked admission never reaches the workflow"
+    );
+}
+
+/// A worker the host refused a thread for is the terminal internal refusal, mapped through the
+/// branch itself: simulating an OS thread refusal would be flaky, so the mapping is asserted here.
+#[test]
+fn a_worker_the_host_cannot_start_answers_the_internal_refusal() {
+    let reject = admission_worker_refused(&std::io::Error::from(std::io::ErrorKind::WouldBlock));
+    assert_eq!(reject.code, SpokeRejectCode::InternalError);
+    let details = reject.details.expect("the refusal carries typed details");
+    assert_eq!(
+        details.get("kind"),
+        Some(&json!("admission_worker_unavailable"))
+    );
+    assert_eq!(
+        details.get("retry_class"),
+        None,
+        "a worker the host could not start is not handed back as retryable"
+    );
+}
+
+/// The handler waits one declared ceiling, not the caller's budget: the deadline it arms is
+/// [`MAX_DELIBERATE_BUDGET_MS`] for a value far above it, and that same number is the advertised
+/// `timeout_ms` maximum, so the wire contract and the handler agree.
+#[tokio::test]
+async fn the_deliberation_budget_is_clamped_at_the_advertised_ceiling() {
+    use std::any::Any;
+
+    use mindcore_spi::{Blocking, BlockingOutcome, DeadlineTimer, Timer};
+
+    /// Records the deadline the handler arms; it never fires, so the successful admission alone
+    /// ends the wait and the recording is the whole budget the handler asked for.
+    #[derive(Default)]
+    struct RecordingTimer {
+        asked: Mutex<Vec<Duration>>,
+    }
+
+    impl Timer for RecordingTimer {
+        fn sleep(&self, duration: Duration) -> DeadlineTimer {
+            self.asked.lock().expect("the recorded asks").push(duration);
+            DeadlineTimer::new(Box::pin(std::future::pending()))
+        }
+    }
+
+    /// The deliberate path submits nothing to the host's worker, so reaching it is a composition
+    /// this test does not mean to exercise.
+    struct UnusedWorker;
+
+    impl Blocking for UnusedWorker {
+        fn call(
+            &self,
+            _job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> BlockingOutcome<Box<dyn Any + Send>> {
+            panic!("the deliberate path submits no host job");
+        }
+    }
+
+    let fake = Arc::new(Fake::default());
+    fake.reply_deliberate(Ok(DeliberateOutcome::NoChange {
+        verdict: json!({}),
+        judgment: judgment(),
+    }));
+    let timer = Arc::new(RecordingTimer::default());
+    let host_timer: Arc<dyn Timer> = timer.clone();
+    let services = HostServices::new(host_timer, Arc::new(UnusedWorker));
+    let tool = tools_over_services(Arc::clone(&fake), registry_connection().await, services).await;
+
+    let mut arguments = deliberate_arguments();
+    arguments["timeout_ms"] = json!(MAX_DELIBERATE_BUDGET_MS * 60);
+    expect_ok(
+        tool.call(DELIBERATE, "peer-driver", arguments).await,
+        "the clamped budget still serves the call",
+    );
+    assert_eq!(
+        timer.asked.lock().expect("the recorded asks").as_slice(),
+        [Duration::from_millis(MAX_DELIBERATE_BUDGET_MS)],
+        "the handler waits one declared ceiling"
+    );
+
+    let advertised = tool
+        .descriptors()
+        .into_iter()
+        .find(|descriptor| descriptor.capability_id.as_str() == DELIBERATE)
+        .expect("deliberate is advertised");
+    let schema = Value::Object(advertised.input);
+    assert_eq!(
+        schema["properties"]["timeout_ms"]["maximum"],
+        json!(MAX_DELIBERATE_BUDGET_MS),
+        "the advertised maximum is the handler's ceiling"
+    );
+}
+
 /// The pre-check is charged against the request's budget: the workflow gets the remainder, and a
 /// budget the pre-check already spent starts nothing.
 #[test]
