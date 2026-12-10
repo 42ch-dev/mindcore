@@ -371,5 +371,6 @@ RUNNER_TEMP=$TMP/runner-temp run_sup '' /bin/sh -c 'echo default-dir' >/dev/null
 check "default directory: artifacts under \$RUNNER_TEMP" \
   test -f "$TMP/runner-temp/mindcore-test-diagnostics/command.log"
 
+printf 'supervisor fixtures retained at %s\n' "$TMP"
 printf '\n%s\n' "$([ "$FAILED" -eq 0 ] && echo 'all supervisor tests passed' || echo 'supervisor tests failed')"
 exit "$FAILED"
