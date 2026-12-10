@@ -13,6 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -25,6 +26,7 @@ use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection as _, Sqlite, Transaction};
 
 use crate::executor::LocalExecutor;
+use crate::open_lock::OwnerToken;
 use crate::schema::SchemaRefusal;
 
 /// Everything opening a store can fail with.
@@ -44,6 +46,9 @@ pub enum StoreError {
     ConnectionClosed,
     #[error("the store connection acquisition timeout must be nonzero")]
     InvalidAcquireTimeout,
+    /// Another independent open in this process already owns this database file.
+    #[error("the store {} is already open in this process", .0.display())]
+    AlreadyOpen(PathBuf),
 }
 
 /// A cloneable handle to one SQLite connection owned by this store.
@@ -1065,9 +1070,29 @@ impl ConnectionHandle {
     }
 
     /// Adopts an already initialized connection onto a worker of its own.
+    ///
+    /// An unregistered adoption: the connection carries no process ownership claim, so this is the
+    /// seam for test, in-memory and tenant handles.
     pub(crate) fn adopt(
         connection: SqliteConnection,
         acquire_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        Self::adopt_with_owner(connection, acquire_timeout, None)
+    }
+
+    /// [`Self::adopt`] carrying a claim the worker releases only when it exits.
+    pub(crate) fn adopt_owned(
+        connection: SqliteConnection,
+        acquire_timeout: Duration,
+        owner: OwnerToken,
+    ) -> Result<Self, StoreError> {
+        Self::adopt_with_owner(connection, acquire_timeout, Some(owner))
+    }
+
+    fn adopt_with_owner(
+        connection: SqliteConnection,
+        acquire_timeout: Duration,
+        owner: Option<OwnerToken>,
     ) -> Result<Self, StoreError> {
         if acquire_timeout.is_zero() {
             return Err(StoreError::InvalidAcquireTimeout);
@@ -1095,7 +1120,7 @@ impl ConnectionHandle {
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
             .name("mindcore-sqlite-connection".to_string())
-            .spawn(move || run_worker(receiver, weak))
+            .spawn(move || run_worker(receiver, weak, owner))
             .map_err(|error| {
                 // The connection was never served; it closes on this thread with its own worker.
                 StoreError::Sqlx(sqlx::Error::Configuration(
@@ -1466,8 +1491,15 @@ fn wake(wakers: impl IntoIterator<Item = Waker>) {
 /// executor that only re-polls on a wake still observes its timeout when the lease never returns.
 /// It exits when the last handle — a lease keeps one alive — is dropped, so a handle dropped
 /// without close still releases its connection on this thread.
-fn run_worker(commands: mpsc::Receiver<Command>, inner: std::sync::Weak<ConnectionInner>) {
+fn run_worker(
+    commands: mpsc::Receiver<Command>,
+    inner: std::sync::Weak<ConnectionInner>,
+    owner: Option<OwnerToken>,
+) {
     let _exit = ExitGuard(inner.clone());
+    // Declared after the exit guard so it drops first: the key is free again before the exit is
+    // acknowledged, and every clone keeps this worker — and so the claim — alive.
+    let _owner = owner;
     loop {
         let limit = match inner.upgrade() {
             Some(inner) => {

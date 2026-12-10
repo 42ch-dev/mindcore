@@ -787,6 +787,7 @@ fn open_failure<T>(path: &Path, error: StoreError) -> SpokeResult<T> {
         StoreError::AcquireTimeout
         | StoreError::FenceTimeout
         | StoreError::ConnectionClosed
+        | StoreError::AlreadyOpen(_)
         | StoreError::InvalidAcquireTimeout => unopenable(path, &error.to_string()),
     }
 }
