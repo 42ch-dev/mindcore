@@ -175,7 +175,7 @@ check "timeout: diagnostics hide a slash inside a URL password" lacks "$timeout_
 check "timeout: diagnostics hide an extra @ inside URL userinfo" lacks "$timeout_dir/diagnostics.txt" 'token@part'
 check "timeout: diagnostics hide an angle-bracket quoted value" lacks "$timeout_dir/diagnostics.txt" SECRET-ANGLE
 check "timeout: diagnostics hide prefixed credential values" bash -c '! grep -q "aws-secret-value" "$1" && ! grep -q "secret-key-base-value" "$1" && ! grep -q "db-password-value" "$1"' _ "$timeout_dir/diagnostics.txt"
-check "timeout: diagnostics keep a non-credential label" contains "$timeout_dir/diagnostics.txt" 'tokenizer_salt=not-a-secret-here' 
+check "timeout: diagnostics keep a non-credential label" contains "$timeout_dir/diagnostics.txt" 'tokenizer_salt=not-a-secret-here'
 check "timeout: backtrace availability recorded" contains "$timeout_dir/diagnostics.txt" gdb
 if [ "$PLATFORM" = Linux ]; then
   check "timeout: per-thread state read from /proc" \
