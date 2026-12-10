@@ -655,7 +655,7 @@ async fn a_case_variant_of_the_same_database_is_refused_as_the_same_owner() {
     std::fs::create_dir(&root).expect("the store root");
     let path = root.join("mindcore.db");
     let store = MindStore::open(&path).await.expect("open the store");
-    let variant = root.join("MINCORE.DB");
+    let variant = root.join("MINDCORE.DB");
 
     let same_file = match (std::fs::metadata(&path), std::fs::metadata(&variant)) {
         (Ok(original), Ok(alias)) => original.dev() == alias.dev() && original.ino() == alias.ino(),
