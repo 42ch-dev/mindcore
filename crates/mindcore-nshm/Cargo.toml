@@ -26,6 +26,9 @@ serde_json.workspace = true
 [dev-dependencies]
 # The declaration test reads the set's TypeScript; a build without it generates none.
 nsh-core = { version = "0.9", features = ["declarations"] }
+# The lifecycle journey drives the client on an executor like the engine's own.
+tokio.workspace = true
+tempfile = "3.27.0"
 
 [lints.cargo]
 unused_dependencies = "allow"

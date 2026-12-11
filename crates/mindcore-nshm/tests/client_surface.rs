@@ -1,0 +1,323 @@
+//! The authenticated client and its Mind handles, driven as a host drives them.
+//!
+//! Every journey here runs the real composition: one tenant authority root under a temporary
+//! directory, one owning client, and the handles it opens. Nothing is mocked, so a teardown that
+//! kept the file claimed would fail the reopen the same way it would for a host.
+
+use std::path::Path;
+
+use mindcore_nshm::{
+    CreateMindOptions, MindcoreClient, MindStatusKind, OpenClientOptions, RefusalProbe,
+    SpokeRejectCode,
+};
+use nsh_core::element::{Instance, JsError};
+use nsh_core::JsonValue;
+use tempfile::TempDir;
+
+fn options(root: &Path) -> OpenClientOptions {
+    OpenClientOptions {
+        authority_root: root.display().to_string(),
+        tenant: "tenant_one".to_owned(),
+        principal_id: "caller_one".to_owned(),
+        journal_dir: None,
+    }
+}
+
+async fn open(root: &Path) -> Instance<MindcoreClient> {
+    Instance::new(
+        MindcoreClient::open(options(root))
+            .await
+            .expect("the client opens"),
+    )
+}
+
+async fn create(client: &Instance<MindcoreClient>, mind_id: &str) -> String {
+    MindcoreClient::create_mind(
+        client.clone(),
+        Some(CreateMindOptions {
+            mind_id: Some(mind_id.to_owned()),
+            display_name: Some(format!("{mind_id} display")),
+        }),
+    )
+    .await
+    .expect("the Mind is created")
+    .id
+}
+
+/// The code, message and details of one structured refusal.
+fn refusal(error: JsError) -> (String, String, JsonValue) {
+    let JsError::Fields(fields) = error else {
+        panic!("expected a structured refusal, got {error:?}");
+    };
+    let mut code = None;
+    let mut details = JsonValue::Null;
+    for (name, value) in &fields.fields {
+        match *name {
+            "code" => code = value.as_str().map(str::to_owned),
+            "details" => details = value.clone(),
+            _ => {}
+        }
+    }
+    (code.expect("a refusal code"), fields.message, details)
+}
+
+#[tokio::test]
+async fn host_inputs_are_refused_before_the_filesystem_is_touched() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+
+    let mut empty_caller = options(&root);
+    empty_caller.principal_id = String::new();
+    let (code, _, details) = refusal(
+        MindcoreClient::open(empty_caller)
+            .await
+            .expect_err("an empty caller is refused"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "PRINCIPAL_ID_INVALID");
+
+    let mut control_caller = options(&root);
+    control_caller.principal_id = "caller\u{7}one".to_owned();
+    let (code, _, details) = refusal(
+        MindcoreClient::open(control_caller)
+            .await
+            .expect_err("a caller carrying a control character is refused"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "PRINCIPAL_ID_INVALID");
+
+    let mut escaped_tenant = options(&root);
+    escaped_tenant.tenant = "../escape".to_owned();
+    let (code, _, details) = refusal(
+        MindcoreClient::open(escaped_tenant)
+            .await
+            .expect_err("a tenant that is not a token is refused"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "TENANT_INVALID");
+
+    let mut empty_journal = options(&root);
+    empty_journal.journal_dir = Some(String::new());
+    let (code, _, details) = refusal(
+        MindcoreClient::open(empty_journal)
+            .await
+            .expect_err("an empty journal directory is refused"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "JOURNAL_DIR_INVALID");
+
+    assert!(
+        !root.exists(),
+        "a refused input must not create the authority root"
+    );
+}
+
+#[tokio::test]
+async fn created_minds_outlive_a_close_and_a_cold_reopen() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+
+    let created = MindcoreClient::create_mind(
+        client.clone(),
+        Some(CreateMindOptions {
+            mind_id: Some("mind_one".to_owned()),
+            display_name: Some("First".to_owned()),
+        }),
+    )
+    .await
+    .expect("the Mind is created");
+    assert_eq!(created.id, "mind_one");
+    assert_eq!(created.display_name.as_deref(), Some("First"));
+    assert_eq!(created.status, MindStatusKind::Active);
+    assert_eq!(created.knowledge_collection, "mind:mind_one");
+    assert!(!created.carrier_entry_id.is_empty());
+    assert!(!created.created_at.is_empty());
+
+    let listed = MindcoreClient::list_minds(client.clone())
+        .await
+        .expect("the Mind is listed");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "mind_one");
+
+    let fetched = MindcoreClient::get_mind(client.clone(), "mind_one".to_owned())
+        .await
+        .expect("the Mind reads back");
+    assert_eq!(fetched.knowledge_collection, created.knowledge_collection);
+
+    MindcoreClient::close(client.clone())
+        .await
+        .expect("the client closes");
+    assert!(client.with(|client| client.is_closed()));
+    MindcoreClient::close(client.clone())
+        .await
+        .expect("closing twice is a no-op");
+
+    // The same process reopens the same file: nothing kept it claimed.
+    let reopened = open(&root).await;
+    let listed = MindcoreClient::list_minds(reopened.clone())
+        .await
+        .expect("the Mind is listed after the reopen");
+    assert_eq!(
+        listed.iter().map(|mind| mind.id.as_str()).collect::<Vec<_>>(),
+        ["mind_one"]
+    );
+    MindcoreClient::close(reopened)
+        .await
+        .expect("the reopened client closes");
+}
+
+#[tokio::test]
+async fn one_handle_closing_leaves_its_sibling_and_the_client_usable() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+    create(&client, "mind_one").await;
+    create(&client, "mind_two").await;
+
+    let first = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_one".to_owned())
+            .await
+            .expect("the first handle opens"),
+    );
+    let second = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_two".to_owned())
+            .await
+            .expect("the second handle opens"),
+    );
+    assert_eq!(first.with(|handle| handle.mind_id()), "mind_one");
+    assert_eq!(
+        first.with(|handle| handle.principal_id()),
+        "caller_one",
+        "the handle keeps the client's principal"
+    );
+    assert_eq!(
+        second
+            .with(|handle| handle.info())
+            .expect("the second handle answers")
+            .id,
+        "mind_two"
+    );
+
+    first.with_mut(|handle| handle.close());
+    assert!(first.with(|handle| handle.is_closed()));
+    let (code, _, details) = refusal(
+        first
+            .with(|handle| handle.info())
+            .expect_err("a closed handle refuses its Mind"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "HANDLE_CLOSED");
+    assert!(!second.with(|handle| handle.is_closed()));
+    assert!(second.with(|handle| handle.info()).is_ok());
+    assert_eq!(
+        MindcoreClient::list_minds(client.clone())
+            .await
+            .expect("the client still answers")
+            .len(),
+        2
+    );
+
+    // Disposing a handle drops only that handle.
+    first.dispose();
+    assert!(first.is_disposed());
+    assert!(second.with(|handle| handle.info()).is_ok());
+
+    // Closing the client closes the handles it opened.
+    MindcoreClient::close(client)
+        .await
+        .expect("the client closes");
+    assert!(second.with(|handle| handle.is_closed()));
+    let (_, _, details) = refusal(
+        second
+            .with(|handle| handle.info())
+            .expect_err("the client's close reaches its handles"),
+    );
+    assert_eq!(details["reason"], "HANDLE_CLOSED");
+}
+
+#[tokio::test]
+async fn a_second_owner_of_the_same_database_is_refused_until_the_first_closes() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+
+    let (code, _, details) = refusal(
+        MindcoreClient::open(options(&root))
+            .await
+            .expect_err("a second owner is refused"),
+    );
+    assert_eq!(code, "INTERNAL_ERROR");
+    assert_eq!(details["reason"], "STORE_ALREADY_OPEN");
+    assert_eq!(details["retry_class"], "terminal");
+
+    MindcoreClient::close(client)
+        .await
+        .expect("the first client closes");
+    let reopened = open(&root).await;
+    assert!(!reopened.with(|client| client.is_closed()));
+    MindcoreClient::close(reopened)
+        .await
+        .expect("the reopened client closes");
+}
+
+#[tokio::test]
+async fn a_disposed_client_refuses_instead_of_panicking() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+    client.dispose();
+
+    let error = MindcoreClient::list_minds(client.clone())
+        .await
+        .expect_err("a disposed client refuses its methods");
+    assert!(
+        matches!(&error, JsError::Type(message) if message.contains("disposed")),
+        "expected a disposal TypeError, got {error:?}"
+    );
+    let error = MindcoreClient::close(client.clone())
+        .await
+        .expect_err("a disposed client cannot close");
+    assert!(matches!(error, JsError::Type(_)));
+}
+
+#[tokio::test]
+async fn authority_refusals_round_trip_through_the_probe() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+    let request = Some(CreateMindOptions {
+        mind_id: Some("mind_dup".to_owned()),
+        display_name: None,
+    });
+    MindcoreClient::create_mind(client.clone(), request.clone())
+        .await
+        .expect("the first write succeeds");
+
+    let (code, message, details) = refusal(
+        MindcoreClient::create_mind(client.clone(), request)
+            .await
+            .expect_err("the taken id is refused"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "MIND_ALREADY_EXISTS");
+
+    let probe = RefusalProbe(serde_json::json!({
+        "code": code,
+        "message": message.clone(),
+        "details": details.clone(),
+    }));
+    let parsed = MindcoreClient::parse_refusal(probe).expect("the refusal parses back");
+    assert_eq!(parsed.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(parsed.message, message);
+    assert_eq!(parsed.details, Some(details));
+
+    let unknown = RefusalProbe(serde_json::json!({"code": "NOT_A_REJECTION_CODE"}));
+    assert!(MindcoreClient::parse_refusal(unknown).is_none());
+    let unrelated = RefusalProbe(serde_json::json!("just a string"));
+    assert!(MindcoreClient::parse_refusal(unrelated).is_none());
+
+    MindcoreClient::close(client)
+        .await
+        .expect("the client closes");
+}

@@ -8,6 +8,7 @@
 use nsh_core::element::{native_module, Registry};
 
 mod error;
+mod services;
 mod types;
 
 pub use error::{MindcoreRefusal, RefusalProbe, SpokeRejectCode};

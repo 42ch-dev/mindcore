@@ -3341,6 +3341,8 @@ dependencies = [
  "mindcore-runtime",
  "nsh-core",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

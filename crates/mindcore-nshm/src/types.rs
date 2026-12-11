@@ -1,11 +1,22 @@
 //! The client, its Mind handles and the data they exchange with JS.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use mindcore_runtime::minds::{CreateMind, Mind as MindRecord, MindStatus};
+use mindcore_runtime::{
+    activation, authority_database, journal_dir, minds, CallerId, Mind, MindId, MindStore,
+    Principal, TenantAuthorities, TenantRepos,
+};
 use nsh_core::element::{class, Instance, JsError, JsObject, PropEnum};
+use nsh_core::JsonValue;
 
-use crate::error::{unwired, RefusalProbe};
+use crate::error::{
+    disposed, handle_closed, invalid_input, resolve, store_refusal, MindcoreRefusal, RefusalProbe,
+    SpokeRejectCode,
+};
+use crate::services::host_services;
 
 /// How the host opens an owning client: one authority root, one tenant and the
 /// caller identity every call of that client runs under.
@@ -58,6 +69,35 @@ pub struct MindInfo {
     pub created_at: String,
 }
 
+impl MindInfo {
+    /// The boundary shape of one registry row.
+    fn of(record: MindRecord) -> Self {
+        Self {
+            id: record.id.as_str().to_owned(),
+            display_name: record.display_name,
+            status: match record.status {
+                MindStatus::Active => MindStatusKind::Active,
+                MindStatus::Frozen => MindStatusKind::Frozen,
+            },
+            knowledge_collection: record.knowledge.collection,
+            carrier_entry_id: record.carrier_entry_id,
+            created_at: record.created_at,
+        }
+    }
+}
+
+/// What one open client owns: the authority database and the caches every handle shares.
+///
+/// `close` takes this value and drops it, so the SQLite worker, the tenant document store and the
+/// authority cache end together and a cold reopen of the same root has nothing left to wait for.
+struct ClientState {
+    store: MindStore,
+    repos: Arc<TenantRepos>,
+    principal: Principal,
+    caller: CallerId,
+    journal: Option<PathBuf>,
+}
+
 /// An owning client: one authority database, one tenant and one fixed
 /// authenticated principal, shared by every Mind handle it opens.
 #[class]
@@ -65,6 +105,26 @@ pub struct MindcoreClient {
     principal_id: String,
     tenant: String,
     closed: Arc<AtomicBool>,
+    /// Taken by `close`; `None` once this client released its authority.
+    state: Option<Arc<ClientState>>,
+}
+
+impl std::fmt::Debug for MindcoreClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MindcoreClient")
+            .field("tenant", &self.tenant)
+            .field("principal_id", &self.principal_id)
+            .field("closed", &self.closed.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for MindcoreClient {
+    fn drop(&mut self) {
+        // A disposed client closes its handles: they read this flag, never the client's value.
+        self.closed.store(true, Ordering::SeqCst);
+    }
 }
 
 #[class]
@@ -75,16 +135,75 @@ impl MindcoreClient {
     /// one physical authority database per process: a second open against the
     /// same database is refused.
     pub async fn open(options: OpenClientOptions) -> Result<MindcoreClient, JsError> {
-        let _ = options;
-        Err(unwired("open"))
+        let OpenClientOptions {
+            authority_root,
+            tenant,
+            principal_id,
+            journal_dir: journal,
+        } = options;
+        validate_text(&authority_root, "AUTHORITY_ROOT_INVALID", "the authority root")?;
+        validate_tenant(&tenant)?;
+        validate_text(
+            &principal_id,
+            "PRINCIPAL_ID_INVALID",
+            "the authenticated principal id",
+        )?;
+        let journal = match journal {
+            Some(directory) => {
+                validate_text(&directory, "JOURNAL_DIR_INVALID", "the journal directory")?;
+                Some(PathBuf::from(directory))
+            }
+            None => None,
+        };
+        let principal = host_principal(&principal_id, &tenant)?;
+        let caller = CallerId::new(principal_id.clone());
+
+        // One composition for the repository cache and the store: a handle opened over them must
+        // name the same authority or the runtime refuses it.
+        let services = host_services();
+        let authorities = resolve(TenantAuthorities::open(PathBuf::from(authority_root)).await)?;
+        let tenant_db = resolve(authorities.for_tenant(&tenant).await)?;
+        let repos = Arc::new(
+            TenantRepos::new(Arc::new(authorities)).with_host_services(services.clone()),
+        );
+        resolve(repos.for_tenant(&tenant).await)?;
+        resolve(activation::activate(&tenant_db.connection).await)?;
+        let database = authority_database(&tenant_db);
+        drop(tenant_db);
+        let store = MindStore::open_with_services(&database, services)
+            .await
+            .map_err(|error| store_refusal("STORE_OPEN_FAILED", error))?;
+
+        Ok(Self {
+            principal_id,
+            tenant,
+            closed: Arc::new(AtomicBool::new(false)),
+            state: Some(Arc::new(ClientState {
+                store,
+                repos,
+                principal,
+                caller,
+                journal,
+            })),
+        })
     }
 
     /// Reads a structured refusal out of a thrown value.
     ///
     /// Answers `null` for any throw that is not a Mindcore refusal.
-    pub fn parse_refusal(error: RefusalProbe) -> Option<crate::error::MindcoreRefusal> {
-        let _ = error;
-        None
+    pub fn parse_refusal(error: RefusalProbe) -> Option<MindcoreRefusal> {
+        let object = error.0.as_object()?;
+        let code = SpokeRejectCode::from_wire(object.get("code")?.as_str()?)?;
+        let message = object
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        Some(MindcoreRefusal {
+            code,
+            message,
+            details: object.get("details").cloned(),
+        })
     }
 
     /// The authenticated principal every call of this client runs under.
@@ -110,20 +229,41 @@ impl MindcoreClient {
         this: Instance<Self>,
         options: Option<CreateMindOptions>,
     ) -> Result<MindInfo, JsError> {
-        let _ = (this, options);
-        Err(unwired("createMind"))
+        let (state, _) = Self::live(&this)?;
+        let options = options.unwrap_or(CreateMindOptions {
+            mind_id: None,
+            display_name: None,
+        });
+        let mind_id = match options.mind_id {
+            Some(id) => {
+                validate_text(&id, "MIND_ID_INVALID", "the Mind id")?;
+                Some(MindId::new(id))
+            }
+            None => None,
+        };
+        let request = CreateMind {
+            mind_id,
+            display_name: options.display_name,
+            owner: state.caller.clone(),
+        };
+        let record = resolve(minds::create(&state.store, &request).await)?;
+        Ok(MindInfo::of(record))
     }
 
     /// Lists the Minds this client's principal may see.
     pub async fn list_minds(this: Instance<Self>) -> Result<Vec<MindInfo>, JsError> {
-        let _ = this;
-        Err(unwired("listMinds"))
+        let (state, _) = Self::live(&this)?;
+        let records = resolve(minds::list(&state.store, &state.caller).await)?;
+        Ok(records.into_iter().map(MindInfo::of).collect())
     }
 
     /// Reads one Mind's current info.
     pub async fn get_mind(this: Instance<Self>, mind_id: String) -> Result<MindInfo, JsError> {
-        let _ = (this, mind_id);
-        Err(unwired("getMind"))
+        let (state, _) = Self::live(&this)?;
+        validate_text(&mind_id, "MIND_ID_INVALID", "the Mind id")?;
+        let id = MindId::new(mind_id);
+        let record = resolve(minds::get(&state.store, &state.caller, &id).await)?;
+        Ok(MindInfo::of(record))
     }
 
     /// Opens an independent handle on `mind_id`.
@@ -131,8 +271,28 @@ impl MindcoreClient {
         this: Instance<Self>,
         mind_id: String,
     ) -> Result<MindHandle, JsError> {
-        let _ = (this, mind_id);
-        Err(unwired("openMind"))
+        let (state, closed) = Self::live(&this)?;
+        validate_text(&mind_id, "MIND_ID_INVALID", "the Mind id")?;
+        let id = MindId::new(mind_id.clone());
+        let record = resolve(minds::get(&state.store, &state.caller, &id).await)?;
+        let mut mind = resolve(
+            Mind::open_authenticated(
+                &state.store,
+                state.principal.clone(),
+                &mind_id,
+                &state.repos,
+            )
+            .await,
+        )?;
+        if let Some(journal) = &state.journal {
+            mind = mind.with_journal_publisher(journal_dir(journal.clone()));
+        }
+        Ok(MindHandle::of(
+            record,
+            mind,
+            state.caller.as_str().to_owned(),
+            closed,
+        ))
     }
 
     /// Closes this client and the handles it opened.
@@ -140,8 +300,39 @@ impl MindcoreClient {
     /// Idempotent: once closed, every later call refuses, and a cold reopen of
     /// the same authority database in this process succeeds.
     pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
-        let _ = this;
-        Err(unwired("close"))
+        if this.is_disposed() {
+            return Err(disposed("MindcoreClient"));
+        }
+        let taken = this.with_mut(|client| {
+            client.closed.store(true, Ordering::SeqCst);
+            client.state.take()
+        });
+        let Some(state) = taken else {
+            return Ok(());
+        };
+        // Closing the connection stops the worker and releases the process's claim on the file;
+        // dropping the taken state then ends the document store and the authority cache.
+        let outcome = state.store.connection().close().await;
+        drop(state);
+        outcome.map_err(|error| store_refusal("STORE_CLOSE_FAILED", error))
+    }
+
+    /// The live authority of `this`, refusing a disposed or closed client without borrowing one.
+    fn live(this: &Instance<Self>) -> Result<(Arc<ClientState>, Arc<AtomicBool>), JsError> {
+        if this.is_disposed() {
+            return Err(disposed("MindcoreClient"));
+        }
+        let (closed, state, flag) = this.with(|client| {
+            (
+                client.closed.load(Ordering::SeqCst),
+                client.state.clone(),
+                Arc::clone(&client.closed),
+            )
+        });
+        match state {
+            Some(state) if !closed => Ok((state, flag)),
+            _ => Err(handle_closed("the mindcore client")),
+        }
     }
 }
 
@@ -149,9 +340,13 @@ impl MindcoreClient {
 /// and independent of every sibling handle over the same client.
 #[class]
 pub struct MindHandle {
-    mind_id: String,
+    info: MindInfo,
     principal_id: String,
-    carrier_entry_id: String,
+    /// The live handle Q06's reads run on; `close` drops it while sibling handles keep theirs.
+    #[allow(dead_code)]
+    mind: Option<Arc<Mind>>,
+    /// The owning client's flag: closing the client closes every handle it opened.
+    client_closed: Arc<AtomicBool>,
     closed: bool,
 }
 
@@ -160,7 +355,7 @@ impl MindHandle {
     /// The Mind this handle is bound to.
     #[getter]
     pub fn mind_id(&self) -> String {
-        self.mind_id.clone()
+        self.info.id.clone()
     }
 
     /// The authenticated principal every call of this handle runs under.
@@ -172,22 +367,94 @@ impl MindHandle {
     /// The Knowledge entry that carries this Mind's cognition.
     #[getter]
     pub fn carrier_entry_id(&self) -> String {
-        self.carrier_entry_id.clone()
+        self.info.carrier_entry_id.clone()
     }
 
     /// Whether this handle was closed or its client was.
     #[getter]
     pub fn is_closed(&self) -> bool {
-        self.closed
+        self.closed || self.client_closed.load(Ordering::SeqCst)
     }
 
     /// This Mind's current info.
     pub fn info(&self) -> Result<MindInfo, JsError> {
-        Err(unwired("mind.info"))
+        self.check()?;
+        Ok(self.info.clone())
     }
 
     /// Closes only this handle: sibling handles and the client stay usable.
     pub fn close(&mut self) {
         self.closed = true;
+        self.mind = None;
+    }
+
+    /// The handle's own refusal once it, or its client, closed.
+    fn check(&self) -> Result<(), JsError> {
+        if self.is_closed() {
+            Err(handle_closed("the Mind handle"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The handle one `openMind` answers with.
+    fn of(
+        record: MindRecord,
+        mind: Mind,
+        principal_id: String,
+        client_closed: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            info: MindInfo::of(record),
+            principal_id,
+            mind: Some(Arc::new(mind)),
+            client_closed,
+            closed: false,
+        }
+    }
+}
+
+/// The caller side of one client's authority: a principal with the client's fixed tenant.
+fn host_principal(principal_id: &str, tenant: &str) -> Result<Principal, JsError> {
+    serde_json::from_value(serde_json::json!({
+        "principal_id": principal_id,
+        "extensions": {"mindcore": {"tenant": tenant}},
+    }))
+    .map_err(|error| {
+        invalid_input(
+            "PRINCIPAL_ID_INVALID",
+            format!("the caller principal does not decode: {error}"),
+        )
+    })
+}
+
+/// A host string an operation names a path, id or identity with.
+fn validate_text(value: &str, reason: &'static str, what: &str) -> Result<(), JsError> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(invalid_input(
+            reason,
+            format!("{what} must be non-empty and carry no control characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// A tenant token: the directory name the authority resolves minds under.
+fn validate_tenant(tenant: &str) -> Result<(), JsError> {
+    let bytes = tenant.as_bytes();
+    let valid = bytes.split_first().is_some_and(|(first, rest)| {
+        (first.is_ascii_lowercase() || first.is_ascii_digit())
+            && tenant.len() <= 63
+            && rest.iter().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
+            })
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid_input(
+            "TENANT_INVALID",
+            "the tenant must be a lowercase token of at most 63 characters",
+        ))
     }
 }
