@@ -416,11 +416,12 @@ workflow's SPI deadline, so their construction is counted in neither segment.
 
 `knowledge.adopt` is the only adoption surface. It is the single registered operation of the
 `spoke-knowledge-adoption` family, it requires the co-capability `spoke-knowledge`, and its request
-and response are the published 0.18.0 `KnowledgeAdoptRequest` / `KnowledgeAdoptResponse` — no
-product request or response type exists. The retired private product adoption tool is removed
-rather than kept as a second authority: assembly drops its reserved `tools.mindcore.*` id from every
-host registration in both adoption configurations (`crates/mindcore-runtime/src/lib.rs:165`), so no
-manifest carries it and no handler answers it even when a host registers the id.
+and response are the resolved `KnowledgeAdoptRequest` / `KnowledgeAdoptResponse` from
+`spoke-schemas` — no product request or response type exists. The retired private product adoption
+tool is removed rather than kept as a second authority: assembly drops its reserved
+`tools.mindcore.*` id from every host registration in both adoption configurations
+(`crates/mindcore-runtime/src/lib.rs:165`), so no manifest carries it and no handler answers it even
+when a host registers the id.
 
 The adoption face is composed when `ServeFaces.adoption` is `Some(route)`, and advertised as `spoke-knowledge-adoption` together with its required `spoke-knowledge` co-capability. It is one composition for every Mind: the route describes the **source side only** — the one collection every admitted Mind adopts from, plus the host-owned `scope_id` naming it on the wire and recorded in every copy's anchor — and nothing in it names a destination. The destination is resolved on every actual copy execution, inside that execution's transaction, from the registry row of the Mind the caller was admitted to, so no collection is fixed for a principal or for the surface and a Mind created after assembly adopts from its first call. A copy is therefore readable back through the admitting Mind's own knowledge face whenever the peer's admitted selection admits it.
 

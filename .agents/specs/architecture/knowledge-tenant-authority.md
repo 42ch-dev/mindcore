@@ -77,7 +77,7 @@ faces call the same function, so they inherit the selection with no second code 
 
 A caller-declared scope reaches the store as the admitted scope merged with the request's own
 extensions, and the merge is admitted-wins per namespace
-(`spoke-connect 0.20.0 src/remote/responder.rs:801-810`: the request's map is cloned, then every
+(`spoke-connect`'s resolved `responder::effective_scope`: the request's map is cloned, then every
 admitted namespace is inserted over it). Three properties together make the tenant unforgeable:
 
 1. **Same-namespace overwrite.** A request that declares `mindcore_caller` has that namespace
@@ -186,7 +186,7 @@ adoption compares the request destination, so a caller binding there would refus
 request. The view and hydration admissions are session-agnostic as well.
 
 The scoped-admission callback signature carries no session
-(`spoke-connect 0.20.0 src/remote/serve_ports.rs:115-116`, invoked at `:325-339`), and a
+(`spoke-connect`'s resolved `ScopedKnowledgeAdmission` and `PeerOrScopedAdmission::admit`), and a
 process-wide session would answer the wrong question on the knowledge path; a process-wide `ports`
 field would therefore be incorrect.
 
@@ -330,8 +330,8 @@ commit can satisfy it.
 
 Every refusal below is an existing `SpokeRejectCode` wire code; the specific case travels in
 `details.reason` where one code covers several, and no new code is introduced (the protocol's code
-set is closed, `spoke-operations 0.19.1 src/result.rs:8-91`). Each step's refusal, its observable
-result, and what survives:
+set is closed; the resolved `spoke-operations` `SpokeRejectCode` is the authoritative vocabulary).
+Each step's refusal, its observable result, and what survives:
 
 | step | failure | observable | durable state |
 |------|---------|-----------|---------------|
@@ -363,7 +363,7 @@ A refusal before step 6 publishes nothing, and a lost compare-and-swap after ste
 #### 3.1 There is no new wire operation
 
 The protocol carries three knowledge operations
-(`spoke-connect 0.20.0 src/remote/responder.rs:494-500`: `port.knowledge.get`,
+(`spoke-connect`'s resolved `is_knowledge_op`: `port.knowledge.get`,
 `port.knowledge.put`, `port.scope.list_knowledge_entries`) and their payloads are decoded by that
 crate, so this iteration adds no operation. Caller intent travels in the entry's own `extensions`
 bag — the channel the dual-store ADR already sanctions for `document_ref` — under the host namespace
@@ -485,7 +485,7 @@ caller-authorized by step 1 (the write grant is checked before the row is read),
 `mindcore` extension namespace being host-advertised, and never an existence oracle: another
 principal's id is a different primary key and answers by running its own write.
 
-**The wire reaches this branch only for a create.** The pinned responder (`spoke-connect` 0.19.1)
+**The wire reaches this branch only for a create.** The resolved responder dependency
 pre-reads every put through the same `get` the read path uses and refuses before the store runs:
 a base-less labelled create over an occupied id is answered `REVISION_CONFLICT`, and an exact
 update/delete retry whose base is now stale is answered `STORED_REVISION_STALE`. One pre-read answer

@@ -18,6 +18,15 @@ cargo test --locked --workspace
 Use `--locked` on every Cargo command that resolves dependencies. A dependency change carries its
 updated `Cargo.lock` in the same commit; never let a build rewrite the lockfile silently.
 
+### Version authority
+
+A version pin belongs in its machine-owned configuration: `Cargo.toml` declares dependency ranges,
+`Cargo.lock` records resolved versions, workflow files own CI tool versions, and the host crate's
+manifest owns its dependency and toolchain requirements. Documentation explains the contract and
+links to those files; it must not copy their version pins, line-number evidence or membership lists.
+When a fact is not yet represented in configuration, leave it symbolic rather than creating a prose
+authority. ADRs record the decision and its rationale, not a second dependency declaration.
+
 ## CI
 
 `.github/workflows/ci.yml` runs three independent lanes on every pull request, merge-queue entry

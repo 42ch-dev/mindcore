@@ -126,8 +126,9 @@ those names, `MemoryReviewResponse` aliases SPOKE's `MemoryCandidatesReviewRespo
 hydration, container, history, delete, receipt and frame types are mirrored in
 `index.d.ts`; every standard `entry_id` is one opaque `string`. The addon declares no
 second runtime decoder. `bindings/node/conformance.ts` proves type-level mutual
-assignability with the types-only `@42ch/spoke-schemas` 0.20.0 package for the generated
-view and hydration types. It separately asserts that the `MindView` request-layer
+assignability with the types-only `@42ch/spoke-schemas` package declared in
+`bindings/node/package.json` for the generated view and hydration types. It separately asserts that
+the `MindView` request-layer
 union is exactly `l0`/`l1`. The container, history, delete, receipt and frame mirrors
 have no generated-schema assertion; frame runtime decode/re-encode is owned by
 `mindcore-spi`, not `spoke-schemas`.
