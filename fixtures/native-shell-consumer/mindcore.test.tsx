@@ -33,6 +33,26 @@ test("an empty caller is refused before the authority root is touched", async ()
   expect(MindcoreClient.parseRefusal(new Error("plain"))).toBeNull();
 });
 
+test("a refusal the authority raised without details carries none", async () => {
+  const client = await MindcoreClient.open({
+    authorityRoot: freshRoot(),
+    tenant: "tenant_one",
+    principalId: "caller_one",
+  });
+  let thrown: unknown;
+  try {
+    await client.getMind("missing");
+  } catch (error) {
+    thrown = error;
+  }
+  // The authority raised this one without details: the refusal must not invent a `null` property.
+  const refusal = refusalOf(thrown);
+  expect(refusal.code).toBe("NOT_FOUND");
+  expect("details" in refusal).toBe(false);
+  expect(refusal.details).toBeUndefined();
+  await client.close();
+});
+
 test("two Minds live independently and the client reopens after close", async () => {
   const options = {
     authorityRoot: freshRoot(),

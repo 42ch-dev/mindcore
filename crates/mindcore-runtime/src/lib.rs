@@ -30,6 +30,7 @@ mod serving;
 #[cfg(feature = "serving")]
 pub mod tools;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use mindcore_base::cognition::LastCommitted;
@@ -57,7 +58,10 @@ pub use mindcore_base::knowledge::KnowledgeScope;
 pub use mindcore_spoke::entry::activation;
 pub use mindcore_spoke::entry::TenantRepos;
 pub use mindcore_spoke::Cognition;
+// The storage refusals the host maps itself: a refused open or close keeps the storage's own
+// classification instead of being recognized by its message text.
 pub use mindcore_sqlite::{KnowledgeEntryPage, MindStore, TenantAuthorities, TenantDb};
+pub use mindcore_sqlite::{SchemaRefusal, SchemaRefusalKind, StoreError};
 pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
 pub use spoke_schemas::Principal;
 // The Memory lifecycle DTOs the facade methods take and answer with: a host that links only this
@@ -129,11 +133,36 @@ pub use providers::{workflow_reject, MindProviders};
 #[cfg(feature = "serving")]
 pub use serving::{MindcoreServe, MindcoreSurface, ServeFaces, SessionPorts, ToolRegistration};
 
+/// The file name every tenant's authority database carries beside its repository.
+const AUTHORITY_DATABASE: &str = "authority.sqlite3";
+
 /// The tenant authority database file `MindStore::open` must open so that
 /// `Mind::open_authenticated` accepts the pair: `<tenant>/authority.sqlite3`, the layout the
 /// tenant cache already writes.
 pub fn authority_database(tenant: &TenantDb) -> std::path::PathBuf {
-    tenant.directory.join("authority.sqlite3")
+    tenant.directory.join(AUTHORITY_DATABASE)
+}
+
+/// The authority database a tenant resolves to under `root`, before the tenant cache opens it.
+///
+/// A host that must take the store's ownership claim before the tenant cache runs asks here: the
+/// directory is created and canonical, it is the same direct child of `<root>/tenants` the cache
+/// serves, and a link out of the root is refused rather than followed. An existing database leaf
+/// keeps its resolved path, so the store and the tenant's own connection still name one file.
+pub fn tenant_database(root: &Path, tenant: &str) -> std::io::Result<std::path::PathBuf> {
+    let tenants = root.join("tenants");
+    std::fs::create_dir_all(&tenants)?;
+    let tenants = std::fs::canonicalize(&tenants)?;
+    let directory = tenants.join(tenant);
+    std::fs::create_dir_all(&directory)?;
+    if std::fs::canonicalize(&directory)? != directory {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the tenant directory is a link or resolves outside the tenant root",
+        ));
+    }
+    let leaf = directory.join(AUTHORITY_DATABASE);
+    Ok(std::fs::canonicalize(&leaf).unwrap_or(leaf))
 }
 
 /// The host's current-view policy for a served `assemble`: the same `mindcore_append_order`
