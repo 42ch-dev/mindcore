@@ -33,7 +33,7 @@ The standing decision and implementation evidence for the delivered subset are i
 
 ## Acceptance criteria
 
-- The Phase 1A build contains only the four items listed under "complete contents" above — the five-invariant kernel, the narrow reader, the benchmark harness and the Stage 1 fixture producer — and a review against the grep-able exclusion list finds none of the excluded items: no product batch path, no Mod loader or `mod_state` store, no `DistillationMod` slot.
+- The Phase 1A build contains only the five-invariant kernel, the narrow reader, the benchmark harness and the Stage 1 fixture producer. A review against the exclusion list finds no product batch path, Mod loader, `mod_state` store or `DistillationMod` slot.
 - A review against the exclusion list finds none of the router programme in the Phase 1A build: no `ActiveRecallRouter`, no `route_recall`, no `Route` or `Delta` task kind, no dual-speed trigger, no short-ID codec or decision validator, no reverse edge or resolver, no trajectory sink and no renderer (grep-able); no model-backed router enters assembly.
 - No Mod is loaded by default; Arm 3 runs with exactly the one deterministic `RetrievalMod` the pre-registration names, through the seam and no other path.
 - Every frame item carries a domain label and its own version.

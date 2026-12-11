@@ -38,7 +38,7 @@ The standing decision and implementation evidence for the delivered subset are i
 - The synthetic second consumer is composed from the extension points alone, and the kernel diff between the build without it and the build with it is empty.
 - The synthetic consumer's run assembles a frame under its own `correlation_id`, writes each family singly and as a batch, supersedes and revokes, feeds an outcome back and reads it in a later `M_delta`, and disposes of a halt and a conflict without a core change.
 - The synthetic consumer's result is reported as composability; no tracked text claims transfer before Stage 2A and Stage 2B run.
-- These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner — at position pre-gate, except the router seam-signature row, which is post-gate.
+- The residual pre-gate criteria above appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner. The router seam-signature criterion is delivered and belongs to the same-name implemented record.
 
 ## Risks
 

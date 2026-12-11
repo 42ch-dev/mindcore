@@ -11,7 +11,7 @@ Mixing both carelessly creates a worse failure. If one index ranks globally and 
 
 Two product invariants raise the stakes. **Zero-lag retrieval-time revocation** requires that authentication, grant liveness and revocation checks run before any cache or index is consulted, so a revoked policy never re-enters context; a predicate evaluated after ranking cannot promise that. **Deterministic frame assembly** requires that the same input, snapshot and cursor set produce the same ranking with no model call on the fast path; fusion that depends on a reranker or on a per-deployment provider cannot promise that either.
 
-What exists today is the storage, not the search. S5 delivered the per-tenant projection rows — `documents`, `sections`, `document_index`, `section_index`, `vectors` and the cursors (`migrations/0005_projection.sql`, `2026-11-27-derived-knowledge-indexes.md`) — as token/JSON and BLOB rows. No FTS table, no ranked `search` and no fusion exist. The choice of strategy is therefore still free, and choosing a heavy index before measuring would spend the cost the refactor is meant to avoid.
+Before this decision, S5 had delivered the per-tenant projection rows — `documents`, `sections`, `document_index`, `section_index`, `vectors` and the cursors (`migrations/0005_projection.sql`, `2026-11-27-derived-knowledge-indexes.md`) — as token/JSON and BLOB rows, but no ranked `search` or fusion existed. This decision selected the retrieval strategy without prematurely adding a heavy accelerator index.
 
 ## Decision
 

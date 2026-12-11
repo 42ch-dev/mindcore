@@ -39,8 +39,8 @@ The standing decision and implementation evidence for the delivered subset are i
 - A retracted source shields its derived items on the next read, before any recompute (Phase 1B).
 - A memory record past its term, revoked or superseded is excluded by the candidate predicate through its storage-owned validity row; a payload cannot set or clear that row (Phase 1B).
 - Phase 1A contains no egress grant, no quarantine state, no composite cache, no document history face and no peer carrier for the frame (grep-able).
-- No stage writes backwards, trajectories included — the production record's no-boundary-writes-a-trajectory row and the trajectory record's no-read-back row own the greps; this record owns only the direction.
-- These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner.
+- No stage writes backwards, trajectories included: no production boundary writes a trajectory, no trajectory is read back for ranking or assembly, and no storage or projection stage writes backwards.
+- The unfinished lifecycle criteria above appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner; delivered criteria belong to the same-name implemented record.
 
 ## Risks
 

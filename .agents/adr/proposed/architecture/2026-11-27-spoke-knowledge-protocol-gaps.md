@@ -39,7 +39,7 @@ The standing decision and implementation evidence for the delivered subset are i
 
 - Raw metadata will be reachable only through the admin/debug read, which a normal read scope cannot call.
 - The later standardisation will exist as a written proposal with schema text, the assemble packet carrier, the scoped FFI path, conformance cases and SDK parity tests, tracked as planned work.
-- Every row of the matrix will name its extension-phase receiver, its later standard and the test that closes it; no row will be gated on a consumer count, and no delivered row will be listed as open work.
+- The remaining raw-metadata and later-standardisation criteria above each name their receiver or planned artifact and closing test; no remaining row is gated on a consumer count, and no delivered row is listed as open work.
 - No carrier in this record will be built before the Stage 1 gate; the gated lifecycle's S9 row is its only start condition.
 
 ## Risks
