@@ -77,7 +77,7 @@ faces call the same function, so they inherit the selection with no second code 
 
 A caller-declared scope reaches the store as the admitted scope merged with the request's own
 extensions, and the merge is admitted-wins per namespace
-(`spoke-connect 0.19.1 src/remote/responder.rs:659-669`: the request's map is cloned, then every
+(`spoke-connect 0.20.0 src/remote/responder.rs:801-810`: the request's map is cloned, then every
 admitted namespace is inserted over it). Three properties together make the tenant unforgeable:
 
 1. **Same-namespace overwrite.** A request that declares `mindcore_caller` has that namespace
@@ -363,7 +363,7 @@ A refusal before step 6 publishes nothing, and a lost compare-and-swap after ste
 #### 3.1 There is no new wire operation
 
 The protocol carries three knowledge operations
-(`spoke-connect 0.19.1 src/remote/responder.rs:340-345`: `port.knowledge.get`,
+(`spoke-connect 0.20.0 src/remote/responder.rs:494-500`: `port.knowledge.get`,
 `port.knowledge.put`, `port.scope.list_knowledge_entries`) and their payloads are decoded by that
 crate, so this iteration adds no operation. Caller intent travels in the entry's own `extensions`
 bag — the channel the dual-store ADR already sanctions for `document_ref` — under the host namespace
