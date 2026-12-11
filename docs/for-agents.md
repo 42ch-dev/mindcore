@@ -8,21 +8,21 @@ entry: layout, checks, and documentation conventions. User-facing usage lives in
 
 | Path | Contents |
 | --- | --- |
-|| `crates/mindcore-base` | Domain types, IR, cognition derivation; no I/O |
-|| `crates/mindcore-spi` | Workflow contracts and provider seams |
-|| `crates/mindcore-sqlite` | SQLite store, scoped ports, embedded migrations |
-|| `crates/mindcore-knowledge` | Git-backed document storage and validated write gate |
-|| `crates/mindcore-spoke` | SPOKE adapter and per-Mind served faces |
-|| `crates/mindcore-runtime` | Facade, workflow composition and Connect surface assembly |
-|| `crates/mindcore-daemon` | Unix-socket SPOKE host |
-|| `crates/mindcore-binding` | Retired-in-proposal Node N-API addon; source retained |
-|| `crates/mindcore-reference` | Host-side rendering reference and probe |
-|| `crates/mindcore-consumer-tests` | External consumer journeys |
-|| `.agents/specs/` | Normative architecture and data contracts |
-|| `.agents/adr/` | Decision records, one decision per file |
-|| `.agents/knowledge/` | Reusable implementation patterns |
-|| `fixtures/` | Versioned wire fixtures used by tests |
-|| `.mstar/` | Local harness state; gitignored |
+| `crates/mindcore-base` | Domain types, IR, cognition derivation; no I/O |
+| `crates/mindcore-spi` | Workflow contracts and provider seams |
+| `crates/mindcore-sqlite` | SQLite store, scoped ports, embedded migrations |
+| `crates/mindcore-knowledge` | Git-backed document storage and validated write gate |
+| `crates/mindcore-spoke` | SPOKE adapter and per-Mind served faces |
+| `crates/mindcore-runtime` | Facade, workflow composition and Connect surface assembly |
+| `crates/mindcore-daemon` | Unix-socket SPOKE host |
+| `crates/mindcore-binding` | Retired-in-proposal Node N-API addon; source retained |
+| `crates/mindcore-reference` | Host-side rendering reference and probe |
+| `crates/mindcore-consumer-tests` | External consumer journeys |
+| `.agents/specs/` | Normative architecture and data contracts |
+| `.agents/adr/` | Decision records, one decision per file |
+| `.agents/knowledge/` | Reusable implementation patterns |
+| `fixtures/` | Versioned wire fixtures used by tests |
+| `.mstar/` | Local harness state; gitignored |
 
 Process artifacts stay under `.mstar/`; results under `.agents/` are tracked and shared.
 
