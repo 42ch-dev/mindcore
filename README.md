@@ -73,7 +73,7 @@ release of the family exists, otherwise use one git revision,
 `{ git = "https://github.com/42ch-dev/mindcore" }`. Do not select registry and Git separately per
 crate, or a host can hold two copies of the same types.
 
-|| Crate | Visibility | Stability promise | Source authority |
+| Crate | Visibility | Stability promise | Source authority |
 | --- | --- | --- | --- |
 | `mindcore-base` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-spi` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |

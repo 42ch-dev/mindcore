@@ -110,9 +110,11 @@ version again. Take the target from the configuration, not from this page:
 
 ```bash
 set -e
-# Read the intended same-core prerelease from the release configuration and
-# the maintainer's chosen identifier, then validate it before dispatching.
-read -r -p "Prerelease version: " target_version
+# Read the core from the workspace configuration; the maintainer chooses only
+# the prerelease identifier. Validate the result before dispatching.
+core="$(node tooling/release/next-version.mjs --current)"
+read -r -p "Prerelease identifier: " identifier
+target_version="${core}-${identifier}"
 node tooling/release/next-version.mjs "$target_version" --prerelease
 gh workflow run new-release.yml --ref main -f version="$target_version" -f prerelease=true
 ```

@@ -47,29 +47,21 @@ construct; the rest of this page walks through every step.
 
 ## Add the dependency
 
-```toml
-[dependencies]
-# The facade has no supported implementation release yet, so the whole mindcore family comes
-# from this repository at one revision: a registry mindcore-base beside a git mindcore-runtime
-# would be a second copy of the same crate, and the facade would not accept its types.
-mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
-mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
-mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
+Let Cargo write the host manifest so dependency requirements stay machine-owned. Run this from
+the host crate, then use the same checkout's `crates/mindcore-runtime/Cargo.toml` and `Cargo.lock`
+to review what resolved:
+
+```sh
+cargo add mindcore-base mindcore-sqlite mindcore-runtime \
+  --git https://github.com/42ch-dev/mindcore
+cargo add spoke-operations spoke-schemas tokio serde_json
 ```
 
-The snippet above is the Mindcore dependency boundary. The complete walkthrough also imports
-these crates directly; declare them in the host manifest and take their requirements from the
-same checkout's `crates/mindcore-runtime/Cargo.toml`, never from a version copied into prose:
-
-- `spoke-operations`
-- `spoke-schemas`
-- `tokio`
-- `serde_json`
-
-A host does not need `mindcore-spi`, `mindcore-knowledge` or `mindcore-spoke` directly unless its
-own code imports them. The complete runnable example remains
-`crates/mindcore-runtime/examples/mind_facade.rs`; its manifest and `Cargo.lock` own the resolved
-requirements.
+The first command keeps the Mindcore family on one Git revision. The second declares every
+additional crate the walkthrough imports directly; Cargo selects their requirements, and this
+page does not copy a version or a second dependency list into prose. A host does not need
+`mindcore-spi`, `mindcore-knowledge` or `mindcore-spoke` directly unless its own code imports them.
+The complete runnable example remains `crates/mindcore-runtime/examples/mind_facade.rs`.
 
 `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` have published registry implementations.
 The facade and its remaining public dependencies do not yet have a supported stable cohort;
