@@ -54,7 +54,7 @@ with a principal and no tenant.
 Putting the tenant on the `Principal` rather than in a second mapping closure keeps one
 authenticated identity per peer: the peer row is the only place that names who a peer is, and the
 principal object is the one value that crosses every face's admission (`MemoryAdmission`,
-`crates/mindcore-runtime/src/lib.rs:435-453`).
+imported from `spoke_connect` by `crates/mindcore-runtime/src/serving.rs:47`).
 
 #### 1.3 Injection point
 
@@ -167,7 +167,8 @@ session does not survive a restart, which is what "session" means for attributio
 The responder composes its ports once per connection today
 (`serve.rs:708-716`, `ports: Some(Arc::clone(&host.surface.ports))`), and `MindcoreSurface.ports` is
 an `Arc<dyn RemoteServePorts + Send + Sync>`
-(`crates/mindcore-runtime/src/lib.rs:616-619`) that cannot be rebuilt from itself. The surface
+(`crates/mindcore-runtime/src/serving.rs:966`, `lib.rs:124` re-export) that cannot be rebuilt from
+itself. The surface
 therefore retains the knowledge face's ingredients — the routed store, the store handle, the
 principals closure and the tenant authorities — and exposes:
 
