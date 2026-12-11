@@ -130,8 +130,10 @@ identity and verdict: equal attempt content yields an equal id, and another bran
   `NOT_AUTHORIZED` with no details, so the refusal cannot report whether the Mind exists.
 - **Ports refuse, they do not filter.** No result mixes two Minds: a call reads and writes only the
   collection its admitted Mind's registry row names, and a refusal names nothing outside it.
-- **One store per file.** Each opened `MindStore` owns one pool. Two stores on one file are
-  unsupported, not refused.
+- **One owner per canonical file, within one process.** A second independent `MindStore` open in
+  the same process is refused with `StoreError::AlreadyOpen`; clones share that owner. The
+  process-local rule does not detect another process, and running two processes against one file
+  is unsupported. See [Storage compatibility](storage-compatibility.md#one-owner-per-process).
 - **A mutating operation takes the write reservation first.** `BEGIN IMMEDIATE` precedes any claim
   or revision read.
 

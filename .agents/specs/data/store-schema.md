@@ -7,7 +7,7 @@ The SQLite schema a host gets from `MindStore::open`. The page states the schema
 ## Current state
 
 `crates/mindcore-sqlite/migrations/` holds the appended files `0001_init.sql` through
-`0008_revocation_and_supersedes.sql`, applied in order. `0001_init.sql` and `0002_minds.sql`
+`0024_ingest_settlement_decision.sql`, applied in order. `0001_init.sql` and `0002_minds.sql`
 together create:
 
 - the fourteen protocol memory tables — `memory_spaces`, `memory_subjects`, `memory_grants`, `memory_candidates`, `memory_records`, `memory_receipts`, `memory_journal`, `memory_profiles`, `memory_reflections`, `memory_provider_meta`, `memory_exports`, `memory_export_chunks`, `memory_imports`, `memory_import_chunks` — with the column names, types, `CHECK` clauses, `WITHOUT ROWID` declarations and indexes that `SqliteMemoryRepository` and the transfer module decode;
@@ -37,6 +37,26 @@ source section a `Supersedes` binding overturns — `WITHOUT ROWID`, with a same
 file also adds `idx_minds_carrier` on `minds (knowledge_collection, carrier_entry_id)`: the
 carrier-registration guard consults it on every entry write, and the registry's primary key (the
 space) offers no prefix for that lookup.
+
+`0009_batch_items.sql` through `0024_ingest_settlement_decision.sql` add, in order: the product
+producer journal `batch_items`, one row per non-skipped item of a Facts or Cognition batch (`0009`);
+`batch_declarations`, the durable declaration of a document batch's identity and mechanism
+(`0010`); `shared_collection_access`, the authorization rows a Mind's admitted read set consults
+(`0011`); the per-document projection rebuild stamp `projection_cursors.rebuild_seq` (`0012`) and
+the `projection_rebuild_water` high-water mark that survives the projection's drop (`0013`); the
+document card's `kind`, `tags` and `byte_size` columns on `document_index`, with every cursor marked
+not ready so catch-up reindexes it (`0014`); the `reanchored` review status, widened by rebuilding
+`finding_review_decisions` with its rows copied verbatim (`0015`), and the re-anchor write record
+`finding_reanchor_operations` (`0016`); `write_intents` re-keyed by collection, so one caller request
+id is one operation per Mind, with `idx_write_intents_lease` for the sweeper (`0017`), and
+`batch_declarations` uniqueness moved to `(principal_id, scope_id, gate_request_id)` (`0018`); the
+`documents_container_path` index over `(collection, path, entry_id)` (`0019`); the widened
+`cognition_records.append_prior_shape` classification, rebuilt with foreign keys off and the
+revision-capture trigger restored verbatim (`0020`); the ingest journal `ingest_runs` and
+`ingest_chunks` (`0021`); the chunk role checkpoints and wider chunk vocabulary, again by rebuilding
+`ingest_chunks`, plus `ingest_proposals` (`0022`); the reviewer-absent shape of `ingest_proposals`,
+rebuilt so a failed review carries no reviewer decision (`0023`); and the staged
+`ingest_proposals.decision_json` a resumed pass replays (`0024`).
 
 `MindStore::open` applies the embedded set with `PRAGMA foreign_keys` on, so every foreign key is enforced from the first write. `minds` is created by the second file, so both of its foreign keys reference tables the first file created. The set's one forward reference, `knowledge_entries` naming `cognition_records`, resolves when that table is created, since no row can be written before the migration finishes. The protocol memory tables carry no fixture-only foreign keys: the Nexus writer guards, outbox/immutability triggers, `nexus_writer_*` UDFs and the three `core_*` tables remain caller-owned and are not installed here.
 
@@ -84,14 +104,14 @@ The published set is `tooling/migrations/migrations.lock.json` at the latest rel
 ## Where it lives
 
 - The whole embedded set: `crates/mindcore-sqlite/migrations/0001_init.sql` through
-  `0008_revocation_and_supersedes.sql`, applied in order by `MindStore::open` in
+  `0024_ingest_settlement_decision.sql`, applied in order by `MindStore::open` in
   `crates/mindcore-sqlite/src/store.rs`.
 - The revocation marker, the store-level counter and the `Supersedes` index writer:
   `crates/mindcore-sqlite/src/knowledge.rs` (`revoke_entry`, the live reads) and
   `crates/mindcore-sqlite/src/derived_views.rs`; the adoption seam is
   `crates/mindcore-base/src/knowledge.rs` (`AdoptionWritePort`) with the SQLite implementation in
   `crates/mindcore-sqlite/src/knowledge.rs`.
-- Readers of the tables it creates: `crates/mindcore-sqlite/src/repository.rs` (`SqliteMemoryRepository`, the ten older `memory_*` tables), `crates/mindcore-spoke/src/transfer/` (the four transfer-plane tables, plus the subject and content-free receipt scans the bundle builder performs), `crates/mindcore-sqlite/src/knowledge.rs` and `crates/mindcore-sqlite/src/cognition.rs` (`knowledge_entries`, `cognition_records`), `crates/mindcore-runtime/src/history_dedup.rs` (`history_dedup`, through the pool `MindStore::pool` hands it, with its namespace resolved per call by `registered_collection`), `crates/mindcore-sqlite/src/vectors.rs` (`memory_embedding_vectors`), `crates/mindcore-sqlite/src/minds.rs` (`minds`).
+- Readers of the tables it creates: `crates/mindcore-sqlite/src/repository.rs` (`SqliteMemoryRepository`, the ten older `memory_*` tables), `crates/mindcore-spoke/src/transfer/` (the four transfer-plane tables, plus the subject and content-free receipt scans the bundle builder performs), `crates/mindcore-sqlite/src/knowledge.rs` and `crates/mindcore-sqlite/src/cognition.rs` (`knowledge_entries`, `cognition_records`), `crates/mindcore-runtime/src/history_dedup.rs` (`history_dedup`, through the tenant's `ConnectionHandle` (`TenantDb.connection`) it selects from the key's principal and acquires per call, with its namespace resolved per call by `registered_collection` on that same lease), `crates/mindcore-sqlite/src/vectors.rs` (`memory_embedding_vectors`), `crates/mindcore-sqlite/src/minds.rs` (`minds`).
 - Open-path tests that seed rows through `MindStore::open`: `crates/mindcore-sqlite/tests/store_bootstrap.rs` and the seed helpers beside them.
 - `crates/mindcore-sqlite/tests/minds.rs`, and `crates/mindcore-sqlite/tests/store_migrations.rs`, the latter proving that the appended file applies to a database written by the previous published set.
 - Decision records: `.agents/adr/implemented/architecture/2026-11-21-single-migration-store-bootstrap.md`, and `.agents/adr/implemented/architecture/2026-11-25-mind-is-one-memory-space.md`, the decision record of the registry and the appended file.

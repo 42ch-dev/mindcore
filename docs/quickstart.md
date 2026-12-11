@@ -23,8 +23,9 @@ It is a guided path, not a complete API reference. The record model is in
 ## Prerequisites
 
 - A stable Rust toolchain with edition 2021 support.
-- A system SQLite library the linker can find. The workspace does not enable `sqlx`'s `bundled`
-  feature, so `libsqlite3-sys` links against the system library.
+- A C toolchain (`cc`) the build can run. The workspace takes `sqlx`'s `sqlite` feature, which in
+  sqlx 0.9 turns on `sqlite-bundled`: SQLite is compiled from the source `libsqlite3-sys` vendors,
+  so no system SQLite library is linked and none needs to be installed.
 - `sqlite3` CLI and `sqlx-cli` only if you also run the repository checks.
 
 ## Run the example first
@@ -62,13 +63,14 @@ serde_json = "1"
 ```
 
 `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`; this workspace
-declares `0.2.0`, which is not released yet, so a `"0.1"` requirement matches the published version.
-A host that needs only the record model and the store can take them from the registry. Embedding the
-facade also needs `mindcore-knowledge` and `mindcore-spoke`: they are public, but their names are
-claimed only by `0.0.0` placeholder packages — name reservations, not supported implementations — and
-the first supported cohort is `0.2.0`. Until then Git is the recommended source, so the family comes
-from one source — the git entries above, whose revision `Cargo.lock` records. A registry
-`mindcore-base` beside a git `mindcore-runtime` would load two copies of the same types.
+declares `0.2.0-alpha.1`, a prerelease available only from Git, so a `"0.1"` requirement matches the
+published version. A host that needs only the record model and the store can take them from the
+registry. Embedding the facade also needs `mindcore-knowledge` and `mindcore-spoke`: they are
+public, but their names are claimed only by `0.0.0` placeholder packages — name reservations, not
+supported implementations — and the first stable cohort is `0.2.0`. Until that is
+published, Git is the only source, so the family comes from one source — the git entries above,
+whose revision `Cargo.lock` records. A registry `mindcore-base` beside a git `mindcore-runtime`
+would load two copies of the same types.
 
 ## 1. Create a Mind
 
@@ -96,7 +98,7 @@ let authorities = Arc::new(ok(TenantAuthorities::open("root".into()).await, "aut
 let tenant = ok(authorities.for_tenant("acme").await, "tenant");
 let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
 ok(repos.for_tenant("acme").await, "repositories");
-ok(activation::activate(&tenant.pool).await, "activation");
+ok(activation::activate(&tenant.connection).await, "activation");
 let store = MindStore::open(&authority_database(&tenant))
     .await
     .expect("open the tenant authority store");

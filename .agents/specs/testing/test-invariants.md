@@ -39,10 +39,10 @@ test still passes.
 - A replay test consumes the candidate first (revision 2, asserted) so the replay assertion cannot
   pass on an unchanged row: a façade that re-read the row would send a different
   `expected_revision`, change the payload digest and answer `IdempotencyConflict`.
-- The one-connection pool settles FIFO: a task registers on its first poll while the staging
-  transaction still holds the connection, and signals through a handshake channel. The settlement
-  asks only after the commit, so it is always behind the interference task and reads a moved
-  intent. The order is the semaphore's, never the scheduler's.
+- The one-connection handle queues leases FIFO: a task registers its acquisition on its first poll
+  while the staging transaction still holds the connection, and signals through a handshake
+  channel. The settlement asks only after the commit, so it is always behind the interference task
+  and reads a moved intent. The order is the lease queue's, never the scheduler's.
 - The interference handshake moves the intent out of pending the moment the staging commit releases
   the connection, so the first settle is refused — the `OUTCOME_UNCERTAIN` path.
 - The crash window the contract covers is exactly "staging durable, intent unsettled"; the fixture
@@ -56,7 +56,7 @@ test still passes.
 - The probe is spawned after the entry signal as a bare unit of executor work; its completion proves
   executor progress while the publisher is parked. The observation loop advances on the handle's own
   state, with `yield_now` as a politeness hint, never as the ordering proof.
-- The cancel variant waits for the same entry signal, then cancels. Its witness is a bare pool
+- The cancel variant waits for the same entry signal, then cancels. Its witness is a bare lease
   acquisition: it completes exactly when the connection is free, and the connection is free while
   the publication is parked only if the cancelled attempt released its transaction early. The
   sentinel spawned behind it is the observed state that the witness was polled to its acquisition.
@@ -104,13 +104,13 @@ test still passes.
 - `crates/mindcore-sqlite/tests/minds.rs`: the fixture expires a grant a few tens of milliseconds
   from now, so a liveness decision taken before the read still sees it live while a per-row
   decision must not.
-- The same file holds the pool's one connection open with an unrelated borrower, so `list_minds`
-  waits while the expiry passes; WAL readers are not lock-blocked, so the wait is purely the
-  pool's.
+- The same file holds the handle's one connection open with an unrelated lease, so `list_minds`
+  waits while the expiry passes; WAL readers are not lock-blocked, so the wait is purely the lease
+  queue's.
 
 ## Invariants
 
-- An ordering claim rests on an observed state — a handshake signal, a completed handle, a pool
+- An ordering claim rests on an observed state — a handshake signal, a completed handle, a lease
   acquisition — never on `yield_now` or elapsed time.
 - A timing window is a regression detector, not an ordering proof, and its length bounds nothing
   the implementation depends on.
@@ -118,8 +118,8 @@ test still passes.
   halves against each other.
 - A row the served faces must not produce is written raw, because a store from another version can
   hold it.
-- A fixture that relies on pool fairness registers before it asserts, and states which fairness fact
-  it proves — the semaphore's queue order, never the scheduler's.
+- A fixture that relies on lease fairness registers before it asserts, and states which fairness fact
+  it proves — the handle's queue order, never the scheduler's.
 - A fault park inside a synchronous fence blocks the thread that drives it, so the test that must
   release it cannot share that thread: a park entered through `LocalExecutor::run` runs under
   `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`. Wrapping the parked call in

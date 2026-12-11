@@ -35,16 +35,11 @@ carrier update changes the current judgment. That separation is the product.
 
 `mindcore_runtime::Mind` is the handle over one Mind: `open` is one registry read, and every
 operation re-reads the live state on its own transaction — the handle caches no grant and confers
-none. `capture`, `recall` and `review` compose the memory adapter, and the lifecycle operations —
-`ensure_subject`, `get_subject`, `fence_subject`, the candidate discovery and `dismiss_candidate`,
-the record create/get/list/update/promote/delete set, `issue_grant`, `list_grants`, `revoke_grant`,
-`freeze` and `unfreeze` — hand that same adapter one request each. `knowledge_get`,
-`knowledge_put` and `knowledge_list` compose the scoped store; `adopt` copies one shared source
-through the host-bound route, `write_document` writes one source through the document gate,
-`search` ranks only the documents the caller is admitted to, and `knowledge_list_page` walks a
-collection past the list's 512-row bound with a keyset cursor; `cognition_read` and `deliberate`
-reach the current judgment and the workflows behind it. No method takes a collection, an owner or
-a viewpoint, and none chooses a subject for you.
+none. `capture`, `recall` and `review` compose the memory adapter, the lifecycle operations hand
+that same adapter one request each, `knowledge_get`, `knowledge_put` and `knowledge_list` compose
+the scoped store, and `cognition_read` and `deliberate` reach the current judgment and the
+workflows behind it. The record model is in [docs/concepts.md](docs/concepts.md), and the guided
+calls are in [docs/quickstart.md](docs/quickstart.md).
 
 ## Three ways to reach one
 
@@ -109,90 +104,23 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
 
-`mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`; this workspace
-declares `0.2.0`, which is not released yet, so a `"0.1"` requirement matches the published version,
-and a host that needs only the record model and the store takes them from the registry.
-`mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are public, but their names are
-claimed only by `0.0.0` placeholder packages — name reservations, not supported implementations —
-and the first supported cohort is `0.2.0`. Until then Git is the recommended source, so this example
-takes the whole family from this repository at one revision — a registry `mindcore-base` beside a
-git `mindcore-runtime` would be two copies of the same types.
+`mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`, matching a
+`"0.1"` requirement, so a host that needs only the record model and the store takes them from the
+registry. The other public crates are `0.0.0` placeholders whose first supported cohort is `0.2.0`;
+this workspace is `0.2.0-alpha.1`, a Git-only prerelease. The example therefore takes the whole
+family from Git at one revision. `MindStore::open` uses the single-threaded host services, and the
+facade never looks up an async runtime; a host with its own executor supplies `HostServices`
+through `open_with_services`, and
+`crates/mindcore-consumer-tests/tests/host_runtime.rs` drives a default-feature store on a bare
+poll loop.
 
-```rust
-use mindcore_base::boundary::CallerId;
-use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{Capture, MemorySubjectsEnsureRequest, Mind};
-use mindcore_sqlite::MindStore;
-use serde_json::json;
-use spoke_operations::SpokeResult;
-
-/// The facade answers a refusal instead of panicking; a host maps it and keeps the code.
-fn ok<T>(result: SpokeResult<T>) -> Result<T, Box<dyn std::error::Error>> {
-    match result {
-        SpokeResult::Ok(value) => Ok(value),
-        SpokeResult::Reject(reject) => Err(format!("{}: {}", reject.code, reject.message).into()),
-    }
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let store = MindStore::open(std::path::Path::new("mind.db")).await?;
-    let caller = CallerId::new("caller_wren");
-
-    let row = ok(minds::create(&store, &CreateMind {
-        mind_id: None,
-        display_name: Some("Wren".to_string()),
-        owner: caller.clone(),
-    }).await)?;
-    let mind = ok(Mind::open(&store, &caller, &row.id).await)?;
-
-    // The subject a memory write needs is the caller's to name: `ensure_subject` registers it
-    // (and answers `created: false` once it exists). `capture` answers NOT_FOUND for a subject
-    // nobody registered.
-    let subject: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
-        "space_id": row.id.as_str(),
-        "subject_id": "wren",
-    }))?;
-    ok(mind.ensure_subject(&subject).await)?;
-
-    // A capture declares its source anchor: the production boundary refuses one without it.
-    let text = "the north gate was closed at dusk";
-    let content = json!({ "text": text });
-    let extensions = json!({
-        "mindcore": { "source_id": "docs/north-gate", "quote_span": { "start": 0, "end": text.len() } },
-    });
-    ok(mind.capture(&Capture {
-        subject: "wren",
-        context: None,
-        content: &content,
-        occurred_at: None,
-        kind_hint: None,
-        idempotency_key: "capture-north-gate",
-        extensions: Some(&extensions),
-    }).await)?;
-
-    Ok(())
-}
-```
-
-`MindStore::open` defaults to the single-threaded host services, and the facade never looks a
-runtime up: `tokio` above is only this sample's host-selected driver, used here because
-`#[tokio::main]` conveniently polls the futures. A host with its own executor supplies `HostServices`
-through `open_with_services`; a bare synchronous host can drive the same futures itself, which
-`crates/mindcore-consumer-tests/tests/host_runtime.rs` proves — it opens, writes, reads, closes and
-reopens a default-feature store on a bare poll loop, and runs a workflow deadline with no runtime at
-all:
+The guided path — create a Mind, capture, review, recall, write the carrier, read the derived
+judgment, and deliberate with a host reasoner — is [docs/quickstart.md](docs/quickstart.md). Its
+complete, runnable program is `mind_facade`, and the workspace's whole record story — adoption,
+doubt, evidence, a shared change, a reopen and the refusals — is asserted by `iteration_01`:
 
 ```sh
-cargo test --locked -p mindcore-consumer-tests --test host_runtime
-```
-
-The facade path — create a Mind, capture, review, recall, write the carrier and read the derived
-judgment, and deliberate with a host reasoner — is [docs/quickstart.md](docs/quickstart.md). The
-whole record story — adoption, doubt, evidence, a shared change, a reopen and the refusals — is
-asserted by the workspace example:
-
-```sh
+cargo run --locked -p mindcore-runtime --example mind_facade
 cargo run --locked -p mindcore-sqlite --example iteration_01
 ```
 
@@ -200,119 +128,32 @@ The record model, revision rules and provenance are in [docs/concepts.md](docs/c
 
 ## Source import and production runs
 
-The same handle admits a corpus of source documents and journals a production run over them.
+The same handle admits a batch of source documents and journals a production run over them.
+`import_documents` sends each source through the document gate and answers the pinned
+`(entry_id, version, commit, digest)` it committed under; `read_document` reads that version's
+exact bytes back. An import is **create-only**: `correction_round` changes the request identity, not
+the version fence, so replaying a source means resending the original `batch_id`,
+`correction_round` and bytes, and changing one means choosing an id nothing has occupied yet.
 
-`import_documents` sends each source through the existing document gate: the batch is validated
-and declared before the gate's one decision point, so an invalid batch publishes no document, and
-a replay of the same identity and bytes resolves from the same receipt. Each admitted document
-answers the pinned `(entry_id, version, commit, digest)` it committed under, and `read_document`
-returns that version's exact UTF-8 bytes — the stored form is a canonical source envelope, so
-plain text, CRLF, fence text and non-ASCII come back unchanged.
+An import answers one of four states — **committed**, **terminal incomplete**, **in-flight or
+uncertain**, or **committed but unreadable** — and only the last one needs a repair: replaying the
+exact original identity and bytes. That repair is best-effort; the replay answers the unchanged
+committed receipt whether or not the missing row write succeeds, so confirm the pinned versions read
+back before continuing. `start_ingest` seeds a run from one wholly committed receipt and its
+complete ordered outcome list, the built-in `mindcore-source-memory-v1` methodology extracts and
+reviews every chunk outside any storage transaction, and `resume_ingest` continues the same run
+after a reopen without duplicating a Memory. A terminal-partial import cannot seed a run.
 
-An import is **create-only**. `correction_round` changes the request identity, not the version
-fence: the facade always writes with `base: None`, so a new batch or round cannot replace an
-occupied `entry_id` — the store refuses the create and leaves the existing version in place. To
-replay a source, resend the *original* `batch_id`, `correction_round` and bytes; to change one,
-choose an id nothing has occupied yet.
-
-The four states below are the possible answers to an import call, and they need different host
-action:
-
-- **Committed** — every source is readable at its pinned version. Nothing to do.
-- **Terminal incomplete** — the gate settled a receipt naming at least one unpublished target. The
-  published documents stay published, the unpublished ones do not exist, and the receipt stays
-  incomplete for every later read. Same-identity replay republishes nothing.
-- **In-flight or uncertain** — a live attempt can still publish the request, or a decided batch has
-  not settled. Retry later; do not resend under a new identity.
-- **Committed but unreadable** — the gate's receipt and the Git head exist but its disclosure row
-  did not land, so the receipt says committed while `read_document` answers `NotFound`. Replaying
-  the exact original import identity and bytes is the repair: the gate's replay path re-runs its
-  metadata step for the same committed answer, and `read_document` then reads the pinned version.
-  It republishes nothing and creates no new version.
-  This repair is **best-effort**. The replay answers the unchanged committed receipt whether or not
-  the row write succeeds, so a repeated import can return `Committed` again while
-  `read_document`/`start_ingest` keep answering `NotFound`. Confirm the same pinned versions read
-  back before continuing; if they stay unreadable, stop and escalate — do not resend under a new
-  identity, and do not treat `Committed` as proof the documents are readable.
-
-`start_ingest` journals a run only after the gate receipt the import named is re-read and the
-import's complete ordered committed outcome list matches the run's declared sources one for one —
-a shortened, reordered, extended or retargeted projection of the same receipt refuses before any
-row is written. Every source is then read back at its pinned version and digest-checked. The
-manifest it fixes — intent, subject, methodology version, extractor and reviewer binding
-descriptors, settlement policy, concurrency bound, chunk version and the per-source ids, versions
-and digests — is never rewritten: the same run id and manifest answer the journaled run, and a
-different manifest refuses with `IDEMPOTENCY_CONFLICT` without changing it. `ingest_status` and
-`resume_ingest` read one caller's run back with its chunks in ordinal order; `resume_ingest`
-re-reads the receipt instead of inferring success from the journal.
-
-A run executes under the built-in `mindcore-source-memory-v1` methodology. The host binds an
-extractor reasoner, a reviewer reasoner and a settlement policy with `with_ingest_providers`; the
-trait types they implement are re-exported by `mindcore-runtime`, so a host compiles against that
-crate alone. Every chunk is extracted and reviewed outside any storage transaction, and accepted or
-revised claims settle through the existing capture and review boundaries. The persisted report
-accounts for every proposal — committed record ids, the reviewer's decision and stated reason, or
-the rejected, pending or failed detail. A run is `completed` only when every chunk and proposal is
-terminal; mixed or unresolved work reports `partial` or `failed`. A handle with no bound providers,
-a rebound descriptor or no journal publisher refuses a run that still has work before the first
-model call: a fresh start leaves the run it just journaled `declared` and unadvanced, and a resume
-leaves its run exactly as it was. A run whose every chunk is already terminal but which never wrote
-its report persists that report from the journal without binding any of them. An unsupported
-methodology is refused before any run row is written: a fresh start journals nothing, while a
-resume refuses before any model call and leaves its run exactly as it was.
-
-After reopen, `resume_ingest` continues the same run: completed extractor and reviewer checkpoints
-are revalidated rather than called again, and an uncertain settlement reuses its stable receipt
-identity, so no Memory is duplicated. The produced records are consumed through `recall` and record
-read. `cognition_read` remains a separate Knowledge-carrier read; production never projects Memory
-into it.
-
-Because a run is seeded only from one wholly committed receipt, a **terminal partial** import
-cannot seed a run over its published subset, and two separate imports cannot be merged into one
-run: `start_ingest` takes exactly one receipt's complete ordered outcomes. Continuing a corpus that
-the gate left partial needs a supported batch reconciliation step, which this slice does not
-provide. `resume_ingest` writes no document version and produces no duplicate Memory; it updates
-the run and chunk checkpoints, the settlement state and the persisted report. The receipt resolver
-it calls may still repair its own receipt row when only the Git decision or head witness is durable.
-
-Chunks are deterministic and lossless. `utf8-lines-v1` ends a chunk at the first newline inside the
-4096-byte window (the newline stays in the chunk) and cuts a longer line at the last code-point
-boundary at or before the bound, hashing each span with BLAKE3; the ordered chunk bytes rebuild the
-exact stored source with no gap or overlap, and each `chunk_id` derives from the document, version,
-ordinal, span and digest.
-
-The source journey, the material-to-Mind production journey, the Memory lifecycle journey, the
-knowledge journey and the whole-MVP journey are asserted from outside the library by a crate that
-depends on `mindcore-runtime` and nothing beneath it:
-
-```sh
-cargo test --locked -p mindcore-consumer-tests --test source_ingest
-cargo test --locked -p mindcore-consumer-tests --test material_to_mind
-cargo test --locked -p mindcore-consumer-tests --test memory_lifecycle
-cargo test --locked -p mindcore-consumer-tests --test knowledge_journey
-cargo test --locked -p mindcore-consumer-tests --test consumer_mvp
-```
-
-`consumer_mvp` is the acceptance journey: after a cold reopen it exercises every owner-named
-capability — registry, sources and the persisted report, candidate/subject/record/grant/freeze
-lifecycle, adoption, document search, `recall_context`, `absorb` (settle, pending, replay and
-revalidation), `deliberate`, and the existing
-capture/review/recall/cognition_read/knowledge get/put/list surface — and then proves exact-once
-pagination over 513+ live knowledge rows. `recall_context` reads knowledge through the bounded
-512-row list, so the journey runs it before the 513-row phase: a caller admitted to read Knowledge
-gets `InternalError` once the Mind holds more than 512 live knowledge rows, a recall-only caller
-instead gets the pack with an empty knowledge slot, and pagination does not compose into the
-workflow yet (tracked as `I-000314`).
+Each state, the run journal, the persisted report and the consumer journeys are in
+[docs/quickstart.md](docs/quickstart.md).
 
 ## Serving a peer
 
-`mindcore-daemon` is the reference host for the peer form: one process, one store file, one Unix
-socket. Its TOML config names the store, the socket, the responder's seed file, the journal
-directory, the admitted peers (each `public_key` mapped to a `principal`) and the one adoption
-route; every table denies unknown keys, so a typo is a start failure rather than a silently
-ignored setting. It takes a single-instance lock before it opens the store — so one database file
-is served by one process — and on `SIGTERM` or `SIGINT` it drains instead of dropping a live
-responder. A second instance on the same store exits with code 2.
+`mindcore-daemon` is the reference host for the SPOKE-peer form: one process, one store file, one
+Unix socket, configured by a TOML file whose every table denies unknown keys. It takes a
+single-instance lock before it opens the store, so one database file is served by one process, and
+on `SIGTERM` or `SIGINT` it drains instead of dropping a live responder; a second instance on the
+same store exits with code 2.
 
 ```sh
 cargo run --locked -p mindcore-daemon -- --config daemon.toml
@@ -320,19 +161,14 @@ cargo run --locked -p mindcore-daemon -- --config daemon.toml
 
 What it serves is `mindcore-runtime`'s. `MindcoreServe` composes the workflow engine, the routed
 knowledge face, the host's memory service and the optional history and adoption faces into a
-`MindcoreSurface`: the ports, a manifest and the handlers a `ConnectResponder` needs. The
-advertised `capabilities` and `tools` are derived from what is actually served, never from a
-host-supplied string, and the runtime refuses to invent what only a host can decide — transport,
-identity, admission and the journal publisher. An embedding host that supplies the same builds its
-own responder and needs no daemon.
+`MindcoreSurface`, and the advertised
+`capabilities` and `tools` are derived from what is actually served, never from a host-supplied
+string. Connect is opt-in: `mindcore-runtime`, `mindcore-spoke` and `mindcore-sqlite` compile it
+only under their `serving` feature, the default build links no transport, and an embedding host that
+supplies transport, identity, admission and the journal publisher assembles the same surface itself
+and needs no daemon.
 
-The Connect seam is opt-in, not part of the default build. `mindcore-runtime`, `mindcore-spoke` and
-`mindcore-sqlite` compile it only with their `serving` feature, the default closure links neither
-`spoke-connect` nor `libp2p`, and `mindcore-daemon` enables the feature on all three. A host that
-only calls the facade keeps the default features and compiles no transport; a host that serves peers
-selects `serving` and supplies the transport, identity, admission and publisher itself.
-
-The obligations the host takes, the `ServeFaces` fields and the served-operation list are in
+The host's obligations, the `ServeFaces` fields and the served-operation list are in
 [docs/serving.md](docs/serving.md).
 
 ## Storage and guarantees
@@ -343,11 +179,11 @@ The obligations the host takes, the `ServeFaces` fields and the served-operation
   independent open answers `StoreError::AlreadyOpen` without touching the file, clones of the
   store's connection handle share that one connection and owner, and `close` releases it so the
   next `open` reopens the file. The open lock is advisory and covers only the initialization
-  window: cooperating openers serialize classification and migration, the lock is not a lifetime
-  lock, and `MindStore` provides no cross-process lifetime exclusion — its one-owner rule is
-  process-local. A symbolic link at the store path is refused as `InvalidInput` rather than
-  followed, so its target and the link cannot be claimed as two databases. The daemon has its own
-  single-instance lock, and running two processes against one file is unsupported.
+  window; `MindStore` provides no cross-process lifetime exclusion, so running two processes
+  against one file is unsupported. A symbolic link at the store path is refused rather than
+  followed — an `InvalidInput` I/O error carried in `StoreError::Sqlx`, not a
+  `StoreError::InvalidInput` variant — so its target and the link cannot be claimed as two
+  databases.
 - **Idempotent writes.** A repeated idempotency key re-answers the recorded outcome instead of
   repeating the effect, and a replay reads the receipt rather than re-running the operation.
 - **Conditional revisions.** `expected_base_revision` makes every knowledge update a
@@ -355,17 +191,11 @@ The obligations the host takes, the `ServeFaces` fields and the served-operation
 - **Provenance that resolves.** An adopted copy anchors to its source scope, entry and revision and
   resolves through the source's retirement chain, so it names the live terminal rather than a
   retired hop.
-- **Immutable migrations.** A published migration file never changes — the lock records its
-  sha256 — and new schema arrives as appended files. Opening takes the store root's lock and runs
-  one connection's catalog snapshot, WAL setup and migration, so cooperating openers serialize. A
-  database whose applied set is a prefix of the embedded set reopens and takes the appended files;
-  a newer, divergent, unrecognized or unfinished schema is refused by typed name, keeping the main
-  database and any pending `-wal` byte-identical, and is never recreated or converted. A downgrade
-  is not a recovery: a newer store needs a build that embeds every applied version; a changed checksum
-  needs a build whose embedded file has exactly the recorded checksum; a gap is refused by every build
-  whose embedded set still names the missing version and opens under a build whose embedded set begins
-  with the observed applied versions and matches their checksums — like a dirty state, a known-good
-  copy also serves.
+- **Immutable migrations.** A published migration file never changes — the lock records its sha256
+  — and new schema arrives as appended files. A database whose applied set is a prefix of the
+  embedded set reopens and takes the appended files; a newer, divergent, unrecognized or unfinished
+  schema is refused by typed name, keeping the main database and any pending `-wal` byte-identical,
+  and is never recreated or converted. A downgrade is not a recovery.
 
 What `open` accepts and refuses is [storage compatibility](docs/storage-compatibility.md); the
 version policy behind it is [SemVer](docs/semver.md).
@@ -382,6 +212,10 @@ version policy behind it is [SemVer](docs/semver.md).
 - **One process per database file.** The single-owner rule is process-local: nothing in the library
   detects a second process on the same canonical file, running one is unsupported, and the daemon's
   single-instance lock is how the peer form stays one process.
+- **Bounded knowledge in workflows.** `recall_context` reads knowledge through the bounded 512-row
+  list: a caller admitted to read Knowledge gets `InternalError` once the Mind holds more than 512
+  live knowledge rows, a recall-only caller gets the pack with an empty knowledge slot, and
+  pagination is not composed into the workflow yet (tracked as `I-000314`).
 - **The addon is built, not shipped.** `bindings/node` loads `libmindcore_binding` from
   `target/{debug,release}` or from the path `MINDCORE_BINDING_PATH` names; build it with
   `cargo build -p mindcore-binding`.

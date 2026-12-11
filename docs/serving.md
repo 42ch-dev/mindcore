@@ -56,6 +56,7 @@ timeout_ms = 10000
 [peers.wren]
 public_key = "<64 hex digits>"
 principal = "caller_wren"
+tenant = "acme"
 
 # Optional, and present as a whole or not at all.
 [adoption]
@@ -66,9 +67,12 @@ collection = "ke_shared_library"
 ```
 
 The top level and every table deny unknown keys, so a typo is a start failure rather than a
-silently ignored setting. One `[peers.<peer_id>]` row carries both the key the peer's hello must
-prove and the `Principal` it answers as, so the allowlist, the peer keys and the principal mapping
-cannot disagree.
+silently ignored setting. One `[peers.<peer_id>]` row carries the key the peer's hello must prove,
+the `Principal` it answers as and the tenant its knowledge runs on, so the allowlist, the peer keys,
+the principal mapping and the tenant cannot disagree. The row's `tenant` selects that principal's
+authority database and document repository, and the rows together are what the daemon hands to
+`ServeFaces.principal_tenants` as principal → tenant. One principal belongs to exactly one tenant:
+two rows naming one principal under different tenants are a start failure.
 
 ### Start and stop
 
@@ -85,9 +89,12 @@ The phases run in one order, and every phase begins only after the previous one 
    transport and responder in its own task; the responder's first inbound frame is withheld until
    the surface's handlers are registered, so a peer cannot establish a session into an empty
    handler registry.
-7. On `SIGTERM` or `SIGINT`, drain: close every live session, stop accepting, remove the socket
-   name — only while it is still the socket this daemon bound — close the store's connection and
-   release the lock. A clean drain exits `0`.
+7. On `SIGTERM` or `SIGINT`, drain in this order: drop the listener so no connection is accepted,
+   stop and await the sweeper; close every tracked responder and abort and join the connection
+   set; remove the socket name — only while it is still the socket this daemon bound; close the
+   store's connection; drain every registered mutating worker; then drop the lock. The process
+   exits `0` when the socket name was removed or found absent, and `1` with a `socket:` refusal
+   when it could not be removed.
 
 A second instance on the same store is refused by the lock and exits `2`; every other start
 failure exits `1`. A store reachable under more than one name is refused rather than locked. A
@@ -176,6 +183,7 @@ across provider work.
 | `history` | whether the per-Mind history face is composed | requires `knowledge`: `true` here with `false` there is an assembly `InvalidInput` refusal before any port exists |
 | `adoption` | `Some(AdoptionRoute)`: the one shared source collection, or `None` | describes the source only; see below |
 | `principals` | peer id → `Principal` | the mapping the workflow tools and every composed face admit through; never read from the wire |
+| `principal_tenants` | principal id → tenant id | the history prune's dedup store sees only Connect's retry key — a principal and no session — so it selects the tenant from this table. The daemon derives both maps from one peer table; a host must supply the same correspondence. No `Default`: every assembly supplies it |
 | `providers` | embedder, reasoner, policy hook and domain lens | injected into each workflow call; absent ones follow each workflow's own rule, which degrades except for `deliberate` (above) |
 | `tools` | extra host tools | every descriptor is advertised and installed except the runtime's reserved ids — its own eleven tool ids (the four workflow tools, `read_container_view` and the six extension tools) and the retired `tools.mindcore.adopt` — which are dropped |
 
@@ -192,6 +200,8 @@ on the runtime it chose — the reference daemon uses a multi-thread Tokio runti
 ### Assemble, then register
 
 ```rust
+use std::sync::Arc;
+
 use spoke_connect::remote::{connect_responder, ConnectResponderOptions, RemoteIdentity};
 use spoke_operations::SpokeResult;
 
@@ -200,25 +210,39 @@ let surface = match serve.surface(faces).await {
     SpokeResult::Reject(reject) => return Err(reject.into()),
 };
 
+// The knowledge admission binds a session, so the ports are composed per connection: `session` is
+// this connection's id.
+let ports = surface.ports_for_session(session).await;
+let negotiation = Arc::clone(ports.negotiation());
+
 let responder = connect_responder(ConnectResponderOptions {
     transport: host_transport,
     identity: RemoteIdentity { seed: host_seed },
     manifest: surface.manifest.clone(),
     allowlist,
     peer_keys,
-    ports: Some(surface.ports.clone()),
+    ports: Some(Arc::new(ports)),
+    assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
     invoke_timeout_ms: Some(10_000),
 })
 .await;
 
 // Before inbound hello traffic can reach the responder.
+negotiation.bind(&responder);
 surface.register(&responder)?;
 ```
 
 `connect_responder` starts its own receive task and never installs handlers from the manifest.
-Register before the first dialer connects: a dialer may invoke an advertised tool as soon as the
-session is established. The daemon closes the same window from the transport side by withholding
-the first frame until registration succeeds.
+The ports are per connection — `ports_for_session` binds that connection's session into every
+knowledge admission, so two live connections of one peer carry distinct attribution — and binding
+the returned negotiation to the same responder is what a retirement decision reads; a session left
+unbound keeps the pre-negotiation answer, no retirement. Register before the first dialer connects:
+a dialer may invoke an advertised tool as soon as the session is established. The daemon closes the
+same window from the transport side by withholding the first frame until registration succeeds.
+
+`assemble_view_policy` is never negotiated: it is the host's current-view policy for a served
+`assemble` carrying a current cognition selection, and `mindcore_runtime::assemble_view_policy()`
+answers with the same selection the derived `MindState` uses.
 
 ### Rotating an embedding identity
 
