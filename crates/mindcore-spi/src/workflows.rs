@@ -2833,6 +2833,10 @@ mod tests {
         ) -> Result<Option<String>, SpiError> {
             unreachable!("this double serves recall only")
         }
+
+        fn deliberation(&self) -> Option<&dyn DeliberationBinding> {
+            Some(self)
+        }
     }
 
     #[cfg(feature = "deliberation")]

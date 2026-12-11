@@ -401,6 +401,10 @@ impl WorkflowBinding for StubBinding {
     ) -> Result<Option<String>, SpiError> {
         unserved()
     }
+
+    fn deliberation(&self) -> Option<&dyn DeliberationBinding> {
+        Some(self)
+    }
 }
 
 #[cfg(feature = "deliberation")]
@@ -550,6 +554,10 @@ impl WorkflowBinding for RefusingBinding {
         _idempotency_key: &str,
     ) -> Result<Option<String>, SpiError> {
         unserved()
+    }
+
+    fn deliberation(&self) -> Option<&dyn DeliberationBinding> {
+        Some(self)
     }
 }
 
@@ -1700,6 +1708,10 @@ impl WorkflowBinding for AbsorbDouble {
             .push(idempotency_key.to_string());
         Ok(self.settled_update.clone())
     }
+
+    fn deliberation(&self) -> Option<&dyn DeliberationBinding> {
+        Some(self)
+    }
 }
 
 #[cfg(feature = "deliberation")]
@@ -2719,6 +2731,10 @@ impl WorkflowBinding for DeliberateDouble {
         _idempotency_key: &str,
     ) -> Result<Option<String>, SpiError> {
         unserved()
+    }
+
+    fn deliberation(&self) -> Option<&dyn DeliberationBinding> {
+        Some(self)
     }
 }
 

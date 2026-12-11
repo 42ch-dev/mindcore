@@ -8,6 +8,7 @@
 
 use std::any::Any;
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::thread;
@@ -98,8 +99,11 @@ impl PolicyHook for AutoPolicy {
 }
 
 /// The deliberate path reads one empty snapshot, then waits on the reasoner. Every other binding
-/// leg is outside this journey and refuses if it is ever reached.
-struct MockBinding;
+/// leg is outside this journey and refuses if it is ever reached. The counter proves the bound
+/// deliberation port was read before the reasoner was consulted.
+struct MockBinding {
+    snapshots: Arc<AtomicUsize>,
+}
 
 #[async_trait]
 impl WorkflowBinding for MockBinding {
@@ -208,6 +212,10 @@ impl WorkflowBinding for MockBinding {
     ) -> Result<Option<String>, SpiError> {
         unreachable!("the deadline journey does not update")
     }
+
+    fn deliberation(&self) -> Option<&dyn DeliberationBinding> {
+        Some(self)
+    }
 }
 
 #[async_trait]
@@ -220,6 +228,7 @@ impl DeliberationBinding for MockBinding {
         _holder: &mindcore_runtime::CognitionReference,
         _max_items: u64,
     ) -> Result<DeliberateSnapshot, SpiError> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
         Ok(DeliberateSnapshot {
             records: Vec::new(),
             cognition: Vec::new(),
@@ -245,7 +254,10 @@ impl DeliberationBinding for MockBinding {
 #[test]
 fn runtime_only_bare_deadline_refusal() {
     let services = HostServices::new(Arc::new(BareTimer), Arc::new(InlineWorker));
-    let workflows = SpiMindWorkflows::new(MockBinding);
+    let snapshots = Arc::new(AtomicUsize::new(0));
+    let workflows = SpiMindWorkflows::new(MockBinding {
+        snapshots: Arc::clone(&snapshots),
+    });
     let reasoner = HungReasoner;
     let policy = AutoPolicy;
     let capabilities = MindCapabilities {
@@ -293,6 +305,11 @@ fn runtime_only_bare_deadline_refusal() {
     assert!(elapsed >= Duration::from_millis(25), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     assert!(matches!(error, SpiError::DeadlineExceeded), "{error:?}");
+    assert_eq!(
+        snapshots.load(Ordering::SeqCst),
+        1,
+        "the bound deliberation port was never read, so the refusal is not the port's"
+    );
 
     let refusal = workflow_reject(error);
     assert_eq!(refusal.code, SpokeRejectCode::InternalError);
