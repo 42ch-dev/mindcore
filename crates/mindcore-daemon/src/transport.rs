@@ -939,9 +939,19 @@ mod tests {
         );
 
         gated.open();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let state = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let state = responder.state();
+                if state != spoke_connect::remote::ConnectResponderState::Handshaking {
+                    break state;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the opened gate lets the responder advance the handshake");
         assert_ne!(
-            responder.state(),
+            state,
             spoke_connect::remote::ConnectResponderState::Handshaking,
             "an opened gate lets the responder read"
         );
