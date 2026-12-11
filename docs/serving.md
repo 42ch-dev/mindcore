@@ -89,9 +89,12 @@ The phases run in one order, and every phase begins only after the previous one 
    transport and responder in its own task; the responder's first inbound frame is withheld until
    the surface's handlers are registered, so a peer cannot establish a session into an empty
    handler registry.
-7. On `SIGTERM` or `SIGINT`, drain: close every live session, stop accepting, remove the socket
-   name — only while it is still the socket this daemon bound — close the store's connection and
-   release the lock. A clean drain exits `0`.
+7. On `SIGTERM` or `SIGINT`, drain in this order: drop the listener so no connection is accepted,
+   stop and await the sweeper; close every tracked responder and abort and join the connection
+   set; remove the socket name — only while it is still the socket this daemon bound; close the
+   store's connection; drain every registered mutating worker; then drop the lock. The process
+   exits `0` when the socket name was removed or found absent, and `1` with a `socket:` refusal
+   when it could not be removed.
 
 A second instance on the same store is refused by the lock and exits `2`; every other start
 failure exits `1`. A store reachable under more than one name is refused rather than locked. A
