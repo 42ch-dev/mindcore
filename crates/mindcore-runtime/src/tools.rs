@@ -21,10 +21,9 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use mindcore_spi::{
-    AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, Evidence,
-    HostServices, MindWorkflows,
-};
+use mindcore_spi::{AbsorbCandidateOutcome, ContextPack, HostServices, MindWorkflows};
+#[cfg(feature = "deliberation")]
+use mindcore_spi::{DeliberateOutcome, DeliberateRequest, Evidence};
 use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
@@ -47,6 +46,7 @@ pub const RECALL_CONTEXT: &str = "tools.mindcore.recall_context";
 /// Stable capability id of the capture/settle workflow.
 pub const ABSORB: &str = "tools.mindcore.absorb";
 /// Stable capability id of the deliberation workflow.
+#[cfg(feature = "deliberation")]
 pub const DELIBERATE: &str = "tools.mindcore.deliberate";
 /// Stable capability id of the cognition read.
 pub const READ_COGNITION: &str = "tools.mindcore.read_cognition";
@@ -101,7 +101,7 @@ impl WorkflowTools {
         }
     }
 
-    /// The three served tools, advertised and installable.
+    /// The served tools, advertised and installable.
     pub fn registrations(&self) -> Vec<ToolRegistration> {
         Self::advertised()
             .into_iter()
@@ -137,8 +137,8 @@ impl WorkflowTools {
 
     /// The one list both advertisement and installation read.
     #[allow(clippy::type_complexity)]
-    fn advertised() -> [(&'static str, String, fn() -> Value, fn() -> Value); 4] {
-        [
+    fn advertised() -> Vec<(&'static str, String, fn() -> Value, fn() -> Value)> {
+        let mut tools = vec![
             (
                 RECALL_CONTEXT,
                 "Recall a context pack under a token budget.".to_string(),
@@ -151,6 +151,10 @@ impl WorkflowTools {
                 absorb_input,
                 absorb_output,
             ),
+        ];
+        #[cfg(feature = "deliberation")]
+        tools.insert(
+            2,
             (
                 DELIBERATE,
                 format!(
@@ -161,13 +165,14 @@ impl WorkflowTools {
                 deliberate_input,
                 deliberate_output,
             ),
-            (
-                READ_COGNITION,
-                "Read a Mind's current judgment and its derived mind state.".to_string(),
-                read_cognition_input,
-                read_cognition_output,
-            ),
-        ]
+        );
+        tools.push((
+            READ_COGNITION,
+            "Read a Mind's current judgment and its derived mind state.".to_string(),
+            read_cognition_input,
+            read_cognition_output,
+        ));
+        tools
     }
 
     /// Serve one call for an already authenticated `peer_id`.
@@ -1388,6 +1393,7 @@ async fn absorb(
 /// The longest budget a client may hold this tool for. `deliberate` answers at this ceiling, so no
 /// client can keep an admission worker (and the responder session behind it) busy past it, and the
 /// advertised `timeout_ms` maximum is this same number.
+#[cfg(feature = "deliberation")]
 const MAX_DELIBERATE_BUDGET_MS: u64 = 60_000;
 
 /// The budget the workflow still has after `spent`: a pre-check that consumed the request's
@@ -1544,6 +1550,7 @@ impl<T> AdmissionAnswer<T> {
     }
 }
 
+#[cfg(feature = "deliberation")]
 async fn deliberate(
     workflows: &dyn MindWorkflows,
     principal: &Principal,
@@ -1684,6 +1691,7 @@ fn absorb_outcome(outcome: AbsorbCandidateOutcome) -> Value {
     }
 }
 
+#[cfg(feature = "deliberation")]
 fn deliberate_outcome(outcome: DeliberateOutcome) -> Value {
     match outcome {
         DeliberateOutcome::NoChange { verdict, judgment } => {
@@ -1741,6 +1749,7 @@ struct AbsorbArguments {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "deliberation")]
 struct DeliberateArguments {
     space_id: String,
     subject_id: String,
@@ -1751,6 +1760,7 @@ struct DeliberateArguments {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "deliberation")]
 struct EvidenceArgument {
     id: String,
     text: String,
@@ -2190,6 +2200,7 @@ fn absorb_output() -> Value {
 /// the closed object's unknown-field refusal. `target` splices the same pinned definitions
 /// `absorb` advertises — the workflow decodes exactly those DTOs, so the manifest and the handler
 /// cannot drift apart.
+#[cfg(feature = "deliberation")]
 fn deliberate_input() -> Value {
     let mut schema = json!({
         "$id": "https://mindcore.invalid/schemas/tools/deliberate.input.schema.json",
@@ -2226,6 +2237,7 @@ fn deliberate_input() -> Value {
 /// The deliberation results as the seam's closed branches: `status` alone tells a manifest-only
 /// consumer which members the outcome carries. `verdict`, `draft` and `record` are opaque product
 /// objects, so their openness is stated rather than left to draft-07's implicit default.
+#[cfg(feature = "deliberation")]
 fn deliberate_output() -> Value {
     json!({
         "oneOf": [

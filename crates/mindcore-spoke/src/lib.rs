@@ -96,6 +96,7 @@ pub(crate) const KNOWLEDGE_WRITE: &str = "knowledge_write";
 
 /// The memory capability the subject page was read under; the write rechecks
 /// it because a verdict over that page depends on it.
+#[cfg(feature = "deliberation")]
 pub(crate) const RECALL: &str = "recall";
 
 /// The derived judgment of one Mind's cognition carrier: the carrier revision
@@ -304,6 +305,7 @@ impl MemoryAdapter {
 
     /// The space-level withhold of a subjectless deliberation: refuses while any
     /// durable intent in the space is unsettled, whichever subject it belongs to.
+    #[cfg(feature = "deliberation")]
     pub(crate) async fn withhold_space_if_unsettled(
         &self,
         tx: &mut Tx<'_>,
@@ -323,6 +325,7 @@ impl MemoryAdapter {
     /// The caller's space-wide live `recall` grant, rechecked on `tx`: the
     /// requirement shape `memory.spaces.freeze` uses, moved here from the
     /// subject-level revalidation for a subjectless deliberation.
+    #[cfg(feature = "deliberation")]
     pub(crate) async fn revalidate_space(
         &self,
         tx: &mut Tx<'_>,

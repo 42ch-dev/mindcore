@@ -9,14 +9,16 @@ description = "SPOKE protocol adapter and write entry over the MIND core and its
 include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
 
 [features]
-default = []
+default = ["deliberation"]
+# The carried over contract's settlement leg; see `mindcore-spi`'s feature of the same name.
+deliberation = ["mindcore-spi/deliberation"]
 # The served memory and history faces: the only items that implement Connect roles.
 serving = ["mindcore-sqlite/serving", "dep:spoke-connect", "spoke-connect/remote-adapter"]
 
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
 mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1" }
-mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1", default-features = false }
 # The write entry holds the tenant's bare-Git store beside its pool: only this layer depends on
 # both halves of the dual-store boundary (write-entry-orchestration.md §7.1).
 mindcore-knowledge = { path = "../mindcore-knowledge", version = "0.2.0-alpha.1" }

@@ -1,0 +1,31 @@
+[package]
+name = "mindcore-nshm"
+version.workspace = true
+# `nsh-core` moves faster than the workspace: its edition is this crate's, not the root's.
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The typed `mindcore` Native Shell module: one authenticated client and its Mind handles"
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
+# Native Shell links the module into an app; nothing here goes to crates.io.
+publish = false
+keywords = ["nshm"]
+
+[features]
+# Persistence only: the module never carries the reasoner-driven settlement leg.
+default = []
+# Reserved for the provider-backed deliberation layer; Q05–Q07 export none of it.
+deliberation = ["mindcore-runtime/deliberation"]
+
+[dependencies]
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-alpha.1", default-features = false }
+nsh-core = "0.9"
+serde_json.workspace = true
+
+[dev-dependencies]
+# The declaration test reads the set's TypeScript; a build without it generates none.
+nsh-core = { version = "0.9", features = ["declarations"] }
+
+[lints.cargo]
+unused_dependencies = "allow"
