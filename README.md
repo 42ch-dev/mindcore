@@ -41,9 +41,9 @@ the scoped store, and `cognition_read` and `deliberate` reach the current judgme
 workflows behind it. The record model is in [docs/concepts.md](docs/concepts.md), and the guided
 calls are in [docs/quickstart.md](docs/quickstart.md).
 
-## Three ways to reach one
+## Four ways to reach one
 
-All three reach one kernel, so one authorization rule holds for each: live admission of the
+All four reach one kernel, so one authorization rule holds for each: live admission of the
 (principal, Mind) pair before any target is read. The cross-process contract is SPOKE Connect, and
 an HTTP API is not one of the forms.
 
@@ -52,6 +52,7 @@ an HTTP API is not one of the forms.
 | In-process Rust | a Rust host that links the library into its own process | `mindcore-runtime`: `minds::{create, list, get}` and the `Mind` handle | public crate; no supported registry release yet — built in this repository ([`Cargo.toml`](Cargo.toml), [`Cargo.lock`](Cargo.lock)) |
 | In-process TypeScript | a Node host that links the addon into its own process | `crates/mindcore-binding` (napi `cdylib`), loaded by the `bindings/node` package (`MindcoreClient`, `MindView`, `MindcoreError`) | built from this repository; the package is `private`, not on npm |
 | SPOKE peer | any SPOKE Connect peer | `mindcore-daemon` serves one over a Unix socket; a host that assembles `MindcoreServe` itself serves peers without it | built in this repository, `publish = false` |
+| In-process TSX | a Native Shell app whose engine links the nshm | `crates/mindcore-nshm`, the typed `"mindcore"` module (`MindcoreClient`, `MindHandle`, `MindcoreRefusal`) | built in this repository, `publish = false`; the typed lifecycle only (create, list, get and open Minds, structured refusals) |
 
 The binding calls the facade in-process rather than dialling another process, and a TypeScript host
 that connects to a daemon is using the SPOKE-peer form, not the TypeScript one. Every form reads
@@ -83,6 +84,7 @@ crate, or a host can hold two copies of the same types.
 | `mindcore-runtime` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-daemon` | private | none outside this workspace | git, `publish = false`; the `mindcore-daemon` binary |
 | `mindcore-binding` | private | none outside this workspace | git, `publish = false`; the addon `bindings/node` loads |
+| `mindcore-nshm` | private | none outside this workspace | git, `publish = false`; the `"mindcore"` Native Shell module |
 | `mindcore-reference` | private | none outside this workspace | git, `publish = false`; optional host-side rendering and probe |
 | `mindcore-consumer-tests` | private | none outside this workspace | git, `publish = false`; the external consumer journeys over `mindcore-runtime` |
 
@@ -219,8 +221,13 @@ version policy behind it is [SemVer](docs/semver.md).
 - **The addon is built, not shipped.** `bindings/node` loads `libmindcore_binding` from
   `target/{debug,release}` or from the path `MINDCORE_BINDING_PATH` names; build it with
   `cargo build -p mindcore-binding`.
-- **nshm is future work.** `mindcore-nshm`, the proposed native-module form, is not implemented at
-  this head and has no crate; the Node addon above is retained, and no proposed ADR is in force.
+- **The Native Shell form is typed and persistence-only.** `crates/mindcore-nshm` registers one
+  `"mindcore"` nshm: `MindcoreClient` (a host-owned authority root, tenant and authenticated
+  principal) and the `MindHandle`s it opens. `MindcoreClient.parseRefusal` preserves a refusal's
+  `code` and `details`, and the default closure links neither `deliberation` nor the serving
+  transport. The headless fixture in `fixtures/native-shell-consumer/` compiles it against the
+  declarations Native Shell generates; Q06/Q07 operations are not exported yet, and the Node addon
+  is retained until the cutover.
 
 ## Contributing / Changelog
 

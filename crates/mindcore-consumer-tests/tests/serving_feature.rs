@@ -60,6 +60,114 @@ fn the_default_closure_links_no_transport() {
     }
 }
 
+/// The Native Shell module a host links into an app: persistence only. Its default closure must
+/// reach the runtime with the reasoner-driven leg off and no transport in sight.
+#[test]
+fn the_nshm_default_closure_links_no_transport() {
+    let tree = tree("mindcore-nshm", "normal", &[]);
+    assert!(
+        tree.lines().any(|line| line.contains("mindcore-runtime")),
+        "mindcore-nshm no longer links the runtime:\n{tree}"
+    );
+    for transport in TRANSPORT {
+        assert!(
+            !tree.contains(transport),
+            "mindcore-nshm links {transport} by default:\n{tree}"
+        );
+    }
+}
+
+/// What the tree above cannot show: the manifest's own default set, its optional deliberation
+/// feature, and the absence of the Native Shell metadata section Q05 forbids.
+#[test]
+fn the_nshm_manifest_stays_persistence_only() {
+    let manifest = include_str!("../../../crates/mindcore-nshm/Cargo.toml");
+    for expected in [
+        "default = []",
+        "deliberation = [\"mindcore-runtime/deliberation\"]",
+        "default-features = false",
+    ] {
+        assert!(
+            manifest.contains(expected),
+            "crates/mindcore-nshm/Cargo.toml lost `{expected}`:\n{manifest}"
+        );
+    }
+    for forbidden in [
+        "package.metadata",
+        "serving",
+        "spoke-connect",
+        "libp2p",
+        "mindcore-sqlite",
+        "mindcore-spoke",
+        "mindcore-spi",
+    ] {
+        assert!(
+            !manifest.contains(forbidden),
+            "crates/mindcore-nshm/Cargo.toml names `{forbidden}`:\n{manifest}"
+        );
+    }
+}
+
+/// The fixture is a consumer: it imports the one specifier the generated declarations publish, and
+/// it carries no direct internal-crate path and no hand-written `.d.ts` to compile against.
+#[test]
+fn the_native_shell_fixture_imports_only_the_module() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/native-shell-consumer");
+    let config = std::fs::read_to_string(fixture.join("nsh.json")).expect("nsh.json is committed");
+    let config: serde_json::Value = serde_json::from_str(&config).expect("nsh.json is JSON");
+    assert_eq!(
+        config["dependencies"]["mindcore-nshm"]["path"],
+        "../../crates/mindcore-nshm"
+    );
+    let lock = std::fs::read_to_string(fixture.join("nsh.lock")).expect("nsh.lock is committed");
+    let lock: serde_json::Value = serde_json::from_str(&lock).expect("nsh.lock is JSON");
+    let packages = lock["packages"]
+        .as_array()
+        .expect("nsh.lock lists packages");
+    assert_eq!(packages.len(), 1, "nsh.lock pins one package: {lock}");
+    assert_eq!(packages[0]["name"], "mindcore-nshm");
+    assert_eq!(packages[0]["module"], "mindcore");
+
+    let mut sources = 0;
+    for entry in std::fs::read_dir(&fixture).expect("the fixture exists") {
+        let path = entry.expect("a fixture entry").path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        assert!(
+            !name.ends_with(".d.ts"),
+            "{} is a hand-written declaration",
+            path.display()
+        );
+        if !(name.ends_with(".ts") || name.ends_with(".tsx")) {
+            continue;
+        }
+        sources += 1;
+        let source = std::fs::read_to_string(&path).expect("a fixture source");
+        for specifier in imports(&source) {
+            assert!(
+                specifier == "mindcore" || specifier == "nsh" || specifier.starts_with("nsh/"),
+                "{} imports `{specifier}`",
+                path.display()
+            );
+        }
+    }
+    assert!(sources >= 2, "the fixture keeps its entry and its suite");
+}
+
+/// Every `from "…"` specifier in one TypeScript source.
+fn imports(source: &str) -> Vec<&str> {
+    source
+        .match_indices("from \"")
+        .filter_map(|(start, marker)| {
+            let rest = &source[start + marker.len()..];
+            rest.find('"').map(|end| &rest[..end])
+        })
+        .collect()
+}
+
 /// The other half of the boundary: the absence above is the feature's doing, not a surface that
 /// stopped existing. Activation is what puts the transport back in the same tree.
 #[test]

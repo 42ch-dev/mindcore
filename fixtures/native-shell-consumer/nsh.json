@@ -1,0 +1,12 @@
+{
+  "name": "native-shell-consumer",
+  "id": "com.example.mindcore.consumer",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "mindcore-nshm": {
+      "path": "../../crates/mindcore-nshm",
+      "version": "^0.2.0-alpha.1"
+    }
+  }
+}

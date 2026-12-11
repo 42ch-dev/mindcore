@@ -428,11 +428,42 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  # The Native Shell consumer proof. `nsh check` compiles the nshm into the app and type-checks
+  # the fixture's TSX against the declarations it generates; `nsh test` runs the lifecycle on the
+  # headless engine. No window, device, network or provider is involved. The CLI release is one of
+  # the machine-owned versions this workflow decides.
+  nshm:
+    needs: docs-only
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NSH_VERSION: "v0.9.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      # The installer links the CLI into ~/.local/bin, which a fresh runner does not search.
+      - name: Install Native Shell CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL https://nsh.dev/install.sh | sh
+          printf '%s\n' "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Check and test the consumer fixture
+        run: |
+          set -euo pipefail
+          cd fixtures/native-shell-consumer
+          nsh check
+          nsh test
+
   # The required check keeps its name while the work moved into the lanes above.
   # `always()` makes it run after a failed or skipped lane instead of being
   # skipped along with it, which is the whole point of an aggregate.
   rust:
-    needs: [docs-only, lint, tooling, tests]
+    needs: [docs-only, lint, tooling, tests, nshm]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -444,6 +475,7 @@ jobs:
           LINT_RESULT: ${{ needs.lint.result }}
           TOOLING_RESULT: ${{ needs.tooling.result }}
           TESTS_RESULT: ${{ needs.tests.result }}
+          NSHM_RESULT: ${{ needs.nshm.result }}
         run: |
           set -uo pipefail
           # Only the detector's own success proves the narrow documentation
@@ -475,6 +507,7 @@ jobs:
           require_lane lint "$LINT_RESULT"
           require_lane tooling "$TOOLING_RESULT"
           require_lane tests "$TESTS_RESULT"
+          require_lane nshm "$NSHM_RESULT"
           [ "$failed" -eq 0 ] || exit 1
           printf 'every lane succeeded (docs-only: %s)\n' "$proven_docs_only"
 
