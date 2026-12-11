@@ -168,18 +168,26 @@ The daemon composes the session's ports once, with
 `host.surface.ports_for_session(&session).await`, and passes the resulting `Arc<SessionPorts>` as
 `Arc<dyn RemoteServePorts + Send + Sync>` to `ConnectResponderOptions`. `MindcoreSurface` retains
 only the memory face's process-wide ports (`pub memory_ports`, at
-`crates/mindcore-runtime/src/serving.rs:975`); the knowledge faces are session-bound and composed
-through:
+`crates/mindcore-runtime/src/serving.rs:975`). The knowledge, history, adoption, view and
+hydration faces are composed per connection, but only the scoped-knowledge admission carries the
+minted session:
 
 ```rust
 pub async fn ports_for_session(&self, session: &str) -> SessionPorts;
 ```
 
-The definition is at `crates/mindcore-runtime/src/serving.rs:1019`. It rebuilds the knowledge,
-history and adoption faces' admission closures for the minted id, so two live connections of one
-peer keep distinct attribution. The port callback signature `(peer_id, selector)` carries no
-session (`spoke-connect 0.19.1 src/remote/serve_ports.rs:128-131`), and a process-wide session would
-answer the wrong question; a process-wide `ports` field would therefore be incorrect.
+The definition is at `crates/mindcore-runtime/src/serving.rs:1019`. It passes `session` only to
+`scoped_knowledge`, whose admission calls `bind_caller` (`serving.rs:420-451`), so two live
+connections of one peer keep distinct attribution on the knowledge path. The history and adoption
+admissions run the same tenant and Mind admission but return `base_scope(scope_id)` with no caller
+binding (`serving.rs:466-513` and `525-556`): history compares the request scope byte-for-byte, and
+adoption compares the request destination, so a caller binding there would refuse every scoped
+request. The view and hydration admissions are session-agnostic as well.
+
+The port callback signature `(peer_id, selector)` carries no session
+(`spoke-connect 0.19.1 src/remote/serve_ports.rs:128-131`), and a process-wide session would answer
+the wrong question on the knowledge path; a process-wide `ports` field would therefore be
+incorrect.
 
 #### 1.7 Startup warm
 
