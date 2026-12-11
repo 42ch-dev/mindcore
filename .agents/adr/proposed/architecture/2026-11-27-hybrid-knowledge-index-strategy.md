@@ -11,7 +11,7 @@ Mixing both carelessly creates a worse failure. If one index ranks globally and 
 
 Two product invariants raise the stakes. **Zero-lag retrieval-time revocation** requires that authentication, grant liveness and revocation checks run before any cache or index is consulted, so a revoked policy never re-enters context; a predicate evaluated after ranking cannot promise that. **Deterministic frame assembly** requires that the same input, snapshot and cursor set produce the same ranking with no model call on the fast path; fusion that depends on a reranker or on a per-deployment provider cannot promise that either.
 
-Before the delivered subset recorded in the same-name implemented record, S5 had delivered the per-tenant projection rows — `documents`, `sections`, `document_index`, `section_index`, `vectors` and the cursors (`migrations/0005_projection.sql`, `2026-11-27-derived-knowledge-indexes.md`) — as token/JSON and BLOB rows, but no ranked `search` or fusion existed. That subset selected the retrieval strategy; the remaining proposal below covers document/section ranking and evaluation.
+Before the delivered subset recorded in the same-name implemented record, S5 had delivered the per-tenant projection rows — `documents`, `sections`, `document_index`, `section_index`, `vectors` and the cursors (`migrations/0005_projection.sql`, `2026-11-27-derived-knowledge-indexes.md`) — as token/JSON and BLOB rows, but no ranked `search` or fusion existed. That subset selected the retrieval strategy; the remaining acceptance criteria below cover document/section ranking and evaluation.
 
 ## Proposal
 
