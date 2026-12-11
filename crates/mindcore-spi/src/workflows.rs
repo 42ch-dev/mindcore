@@ -18,20 +18,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 #[cfg(feature = "deliberation")]
 use chrono::{SecondsFormat, Utc};
-#[cfg(feature = "deliberation")]
-use spoke_operations::validate_cognition_record;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use spoke_operations::{
-    jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult,
-};
+#[cfg(feature = "deliberation")]
+use spoke_operations::validate_cognition_record;
+use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 #[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::CognitionReference;
 use spoke_schemas::data::memory_candidate::{ConsumedCandidate, Outcome, PendingCandidate};
 use spoke_schemas::{
-    KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest,
-    MemoryCandidatesReviewRequest, MemoryCaptureRequest, MemoryRecallRequest,
-    MemoryRecordsUpdateRequest, Principal, RetainedRecord,
+    KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
+    MemoryCaptureRequest, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
+    RetainedRecord,
 };
 
 #[cfg(feature = "deliberation")]
@@ -39,8 +37,7 @@ use crate::judgment::deliberate_judgment;
 use crate::{
     AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DefaultPolicy, DomainLens, Embedder,
     EmbeddingIdentity, HostServices, LensOutput, MindCapabilities, MindWorkflows, PolicyDecision,
-    PolicyHook, ProposalDraft, Reasoner, SettlementDraft, SpiError,
-    StructuredReasonRequest,
+    PolicyHook, ProposalDraft, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
 };
 #[cfg(feature = "deliberation")]
 use crate::{CognitionRecord, DeliberateOutcome, DeliberateRequest, Evidence, Recommendation};

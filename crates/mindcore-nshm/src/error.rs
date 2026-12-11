@@ -322,7 +322,10 @@ fn details(reason: &str, retry_class: &str) -> JsonValue {
     JsonValue::Object(
         [
             ("reason".to_owned(), JsonValue::String(reason.to_owned())),
-            ("retry_class".to_owned(), JsonValue::String(retry_class.to_owned())),
+            (
+                "retry_class".to_owned(),
+                JsonValue::String(retry_class.to_owned()),
+            ),
         ]
         .into_iter()
         .collect(),

@@ -5,7 +5,7 @@
 //! awaits it directly and reads refusals through `MindcoreClient.parseRefusal`
 //! instead of guessing at an untyped `catch`.
 
-use nsh_core::element::{native_module, Registry};
+use nsh_core::element::{Registry, native_module};
 
 mod error;
 mod services;

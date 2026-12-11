@@ -17,9 +17,9 @@ pub mod drain;
 pub mod frame;
 pub mod frame_binding;
 pub mod host;
-pub mod knowledge;
 #[cfg(feature = "deliberation")]
 pub mod judgment;
+pub mod knowledge;
 pub mod retrieval;
 pub mod routing;
 pub mod workflows;
@@ -57,13 +57,13 @@ pub use routing::{
     ShortIdEntry, ShortIdTable, CONTRACT_DIGEST, DECISION_SCHEMA_TEMPLATE, DIRECTIVE_GRAMMAR,
     PROMPT_SKELETON, VALIDATOR_VERSION,
 };
+#[cfg(feature = "deliberation")]
+pub use workflows::DeliberateSnapshot;
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
     CapturedCandidate, CitedRecord, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill,
     SettledRecord, SettledRevision, SnapshotFact, SpiMindWorkflows, WorkflowBinding,
 };
-#[cfg(feature = "deliberation")]
-pub use workflows::DeliberateSnapshot;
 
 use std::future::Future;
 
@@ -73,12 +73,12 @@ use serde_json::{json, Value};
 use spoke_operations::SpokeReject;
 #[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
+use spoke_schemas::ops::memory_candidates_review_request::Decision;
 #[cfg(feature = "deliberation")]
 use spoke_schemas::Judgment;
-use spoke_schemas::ops::memory_candidates_review_request::Decision;
 use spoke_schemas::{
-    CognitionRecord, KnowledgeEntry, MemoryCandidate, MemoryCaptureRequest,
-    MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal, RetainedRecord,
+    CognitionRecord, KnowledgeEntry, MemoryCandidate, MemoryCaptureRequest, MemoryRecallRequest,
+    MemoryRecordsUpdateRequest, Principal, RetainedRecord,
 };
 
 /// Everything a capability call or workflow can surface, in typed form.

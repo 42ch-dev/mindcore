@@ -51,7 +51,10 @@ fn every_public_method_is_declared() {
 #[test]
 fn every_rejection_code_is_a_wire_string() {
     let dts = declarations().declarations;
-    assert!(dts.contains("export type SpokeRejectCode = \"INVALID_INPUT\""), "{dts}");
+    assert!(
+        dts.contains("export type SpokeRejectCode = \"INVALID_INPUT\""),
+        "{dts}"
+    );
     for code in [
         "NOT_AUTHORIZED",
         "GRANT_REVOKED",

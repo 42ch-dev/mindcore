@@ -28,9 +28,9 @@ use spoke_operations::{
 use spoke_schemas::{KnowledgeEntry, Scope};
 
 use mindcore_sqlite::batch::{ItemKey, ItemState, JournalFamily};
-use mindcore_sqlite::{ConnectionHandle, TransactionGuard};
 #[cfg(feature = "deliberation")]
 use mindcore_sqlite::TenantDb;
+use mindcore_sqlite::{ConnectionHandle, TransactionGuard};
 
 use crate::MindKnowledgePort;
 

@@ -46,9 +46,9 @@ pub use completion::TokioCompletion;
 // The scope type an `AdoptionRoute` names its source with: a host building the route does not
 // reach into the storage crate for it.
 pub use journal::journal_dir;
-pub use mind::{Capture, Mind, Recall};
 #[cfg(feature = "deliberation")]
 pub use mind::Deliberation;
+pub use mind::{Capture, Mind, Recall};
 pub use mindcore_base::boundary::CallerId;
 pub use mindcore_base::ids::MindId;
 pub use mindcore_base::knowledge::KnowledgeScope;
@@ -64,12 +64,12 @@ pub use spoke_schemas::Principal;
 // crate names the existing SPOKE request and response types instead of a parallel schema.
 pub use spoke_schemas::{
     MemoryCandidatesDismissRequest, MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest,
-    MemoryCandidatesGetResponse, MemoryCandidatesListRequest, MemoryCandidatesListResponse, MemoryCandidatesReviewRequest,
-    MemoryCandidatesReviewResponse, MemoryCaptureRequest, MemoryCaptureResponse,
-    MemoryGrantsGrantRequest,
-    MemoryGrantsGrantResponse, MemoryGrantsListRequest, MemoryGrantsListResponse,
-    MemoryGrantsRevokeRequest, MemoryGrantsRevokeResponse, MemoryRecallRequest,
-    MemoryRecallResponse, MemoryRecordsCreateRequest, MemoryRecordsCreateResponse, MemoryRecordsDeleteRequest,
+    MemoryCandidatesGetResponse, MemoryCandidatesListRequest, MemoryCandidatesListResponse,
+    MemoryCandidatesReviewRequest, MemoryCandidatesReviewResponse, MemoryCaptureRequest,
+    MemoryCaptureResponse, MemoryGrantsGrantRequest, MemoryGrantsGrantResponse,
+    MemoryGrantsListRequest, MemoryGrantsListResponse, MemoryGrantsRevokeRequest,
+    MemoryGrantsRevokeResponse, MemoryRecallRequest, MemoryRecallResponse,
+    MemoryRecordsCreateRequest, MemoryRecordsCreateResponse, MemoryRecordsDeleteRequest,
     MemoryRecordsDeleteResponse, MemoryRecordsGetRequest, MemoryRecordsGetResponse,
     MemoryRecordsListRequest, MemoryRecordsListResponse, MemoryRecordsPromoteRequest,
     MemoryRecordsPromoteResponse, MemoryRecordsUpdateRequest, MemoryRecordsUpdateResponse,
@@ -97,8 +97,8 @@ pub use mindcore_spi::{
 // consumer that links only this crate reads a pack and an absorb outcome, and implements its
 // embedder, reasoner and lens without naming `mindcore-spi` or the workflow binding.
 pub use mindcore_spi::{
-    AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DomainLens, Embedder, EmbeddingIdentity,
-    LensOutput, ProposalDraft, Recommendation,
+    AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DomainLens, Embedder,
+    EmbeddingIdentity, LensOutput, ProposalDraft, Recommendation,
 };
 #[cfg(feature = "deliberation")]
 pub use mindcore_spi::{DeliberateOutcome, Evidence};

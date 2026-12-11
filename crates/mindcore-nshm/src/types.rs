@@ -1,20 +1,20 @@
 //! The client, its Mind handles and the data they exchange with JS.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mindcore_runtime::minds::{CreateMind, Mind as MindRecord, MindStatus};
 use mindcore_runtime::{
-    activation, authority_database, journal_dir, minds, CallerId, Mind, MindId, MindStore,
-    Principal, TenantAuthorities, TenantRepos,
+    CallerId, Mind, MindId, MindStore, Principal, TenantAuthorities, TenantRepos, activation,
+    authority_database, journal_dir, minds,
 };
-use nsh_core::element::{class, Instance, JsError, JsObject, PropEnum};
 use nsh_core::JsonValue;
+use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
 
 use crate::error::{
-    disposed, handle_closed, invalid_input, resolve, store_refusal, MindcoreRefusal, RefusalProbe,
-    SpokeRejectCode,
+    MindcoreRefusal, RefusalProbe, SpokeRejectCode, disposed, handle_closed, invalid_input,
+    resolve, store_refusal,
 };
 use crate::services::host_services;
 
@@ -141,7 +141,11 @@ impl MindcoreClient {
             principal_id,
             journal_dir: journal,
         } = options;
-        validate_text(&authority_root, "AUTHORITY_ROOT_INVALID", "the authority root")?;
+        validate_text(
+            &authority_root,
+            "AUTHORITY_ROOT_INVALID",
+            "the authority root",
+        )?;
         validate_tenant(&tenant)?;
         validate_text(
             &principal_id,
@@ -163,9 +167,8 @@ impl MindcoreClient {
         let services = host_services();
         let authorities = resolve(TenantAuthorities::open(PathBuf::from(authority_root)).await)?;
         let tenant_db = resolve(authorities.for_tenant(&tenant).await)?;
-        let repos = Arc::new(
-            TenantRepos::new(Arc::new(authorities)).with_host_services(services.clone()),
-        );
+        let repos =
+            Arc::new(TenantRepos::new(Arc::new(authorities)).with_host_services(services.clone()));
         resolve(repos.for_tenant(&tenant).await)?;
         resolve(activation::activate(&tenant_db.connection).await)?;
         let database = authority_database(&tenant_db);
@@ -267,10 +270,7 @@ impl MindcoreClient {
     }
 
     /// Opens an independent handle on `mind_id`.
-    pub async fn open_mind(
-        this: Instance<Self>,
-        mind_id: String,
-    ) -> Result<MindHandle, JsError> {
+    pub async fn open_mind(this: Instance<Self>, mind_id: String) -> Result<MindHandle, JsError> {
         let (state, closed) = Self::live(&this)?;
         validate_text(&mind_id, "MIND_ID_INVALID", "the Mind id")?;
         let id = MindId::new(mind_id.clone());

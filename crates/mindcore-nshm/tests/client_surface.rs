@@ -7,11 +7,11 @@
 use std::path::Path;
 
 use mindcore_nshm::{
-    CreateMindOptions, MindcoreClient, MindStatusKind, OpenClientOptions, RefusalProbe,
+    CreateMindOptions, MindStatusKind, MindcoreClient, OpenClientOptions, RefusalProbe,
     SpokeRejectCode,
 };
-use nsh_core::element::{Instance, JsError};
 use nsh_core::JsonValue;
+use nsh_core::element::{Instance, JsError};
 use tempfile::TempDir;
 
 fn options(root: &Path) -> OpenClientOptions {
@@ -159,7 +159,10 @@ async fn created_minds_outlive_a_close_and_a_cold_reopen() {
         .await
         .expect("the Mind is listed after the reopen");
     assert_eq!(
-        listed.iter().map(|mind| mind.id.as_str()).collect::<Vec<_>>(),
+        listed
+            .iter()
+            .map(|mind| mind.id.as_str())
+            .collect::<Vec<_>>(),
         ["mind_one"]
     );
     MindcoreClient::close(reopened)

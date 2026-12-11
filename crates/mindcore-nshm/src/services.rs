@@ -8,7 +8,9 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mindcore_runtime::{Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer};
+use mindcore_runtime::{
+    Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+};
 use nsh_core::prelude::{blocking, timer};
 
 /// The runtime-free default a host without its own engine would use, replaced by [`host_services`].

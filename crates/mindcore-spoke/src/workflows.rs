@@ -11,16 +11,16 @@ use async_trait::async_trait;
 use chrono::Utc;
 use mindcore_base::boundary::CallerId;
 #[cfg(feature = "deliberation")]
-use mindcore_base::cognition::CARRIER_NAMESPACE;
-#[cfg(feature = "deliberation")]
 use mindcore_base::cognition::carrier_records;
 #[cfg(feature = "deliberation")]
-use mindcore_sqlite::{append_cognition, read_carrier_header, read_entry, StoreError};
+use mindcore_base::cognition::CARRIER_NAMESPACE;
 use mindcore_base::ids::{SpaceId, SubjectId};
 use mindcore_base::ir::{
     CandidateState, MemoryGrantRow, MemoryJournalRow, MemoryRepository, ReceiptKey, ReceiptRead,
     ReceiptState,
 };
+#[cfg(feature = "deliberation")]
+use mindcore_spi::DeliberateSnapshot;
 use mindcore_spi::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
     CapturedCandidate, CitedRecord, EmbeddingIdentity, PageFact, PageVector, PageVectors,
@@ -28,7 +28,7 @@ use mindcore_spi::{
     WorkflowBinding,
 };
 #[cfg(feature = "deliberation")]
-use mindcore_spi::DeliberateSnapshot;
+use mindcore_sqlite::{append_cognition, read_carrier_header, read_entry, StoreError};
 use mindcore_sqlite::{
     list_entries_in, vectors, ConnectionHandle, ConnectionLease, SqliteMemoryRepository,
     TransactionGuard,
@@ -50,7 +50,7 @@ use crate::admission;
 use crate::reject::Reject;
 use crate::{principal_id, MemoryAdapter, MemoryStage, Tx, KNOWLEDGE_READ};
 #[cfg(feature = "deliberation")]
-use crate::{RECALL, KNOWLEDGE_WRITE};
+use crate::{KNOWLEDGE_WRITE, RECALL};
 #[cfg(feature = "deliberation")]
 use spoke_schemas::MemoryGrant;
 
