@@ -35,7 +35,9 @@ cargo fmt --all -- --check
 # The offline query cache must match the embedded migration and query surface.
 fixture_dir="$(mktemp -d)"
 trap 'rm -rf "$fixture_dir"' EXIT
-sqlite3 -bail "$fixture_dir/settlement.db" < crates/mindcore-sqlite/migrations/0001_init.sql
+for migration in crates/mindcore-sqlite/migrations/*.sql; do
+  sqlite3 -bail "$fixture_dir/settlement.db" < "$migration"
+done
 SQLX_OFFLINE=false DATABASE_URL="sqlite://$fixture_dir/settlement.db" \
   cargo sqlx prepare --workspace -- --locked --workspace --all-targets
 if [ -n "$(git status --porcelain --untracked-files=all -- .sqlx/)" ]; then
@@ -67,7 +69,7 @@ The delivered contract is documented in `.agents/specs/architecture/mind-model.m
   change and keep the language switcher links intact.
 - Everything under `docs/` is English and follows Diátaxis: tutorials, how-to guides, reference
   and explanation. Do not duplicate the specs; link to them.
-- `docs/assets/architecture.svg` is the README diagram. Its Archify candidate is
+- `docs/assets/architecture.svg` is the generated architecture diagram. Its Archify source is
   `docs/assets/architecture.archify.json`. Run Archify `finalize` to an untracked
   `docs/assets/architecture.html`, then export the light/dark SVG from the viewer; only the source
   JSON and the SVG are tracked.

@@ -78,5 +78,21 @@
   {
     "file": "0020_cognition_append_prior_shape.sql",
     "sha256": "06efd532efc5a68cbbbe5f46090e6af5055941516ea98ec5758f5f7cb6bef3c5"
+  },
+  {
+    "file": "0021_ingest_runs.sql",
+    "sha256": "6afc566a724efa1f0e5a720077b6f3c70272bde26d6acd03a1652ca37fa6f7d9"
+  },
+  {
+    "file": "0022_ingest_production.sql",
+    "sha256": "58a2926959e5bf39df6ab83ff9753d7ff3634a43f282ae222534638717573811"
+  },
+  {
+    "file": "0023_ingest_reviewer_absent.sql",
+    "sha256": "326103db2990e7626720769e8bf635ebdd9e87dd1be825741c571956005d0790"
+  },
+  {
+    "file": "0024_ingest_settlement_decision.sql",
+    "sha256": "9e1b14ed84db010f0b122131543229b2be7f83bde02b514886c9e81ec71c3f52"
   }
 ]

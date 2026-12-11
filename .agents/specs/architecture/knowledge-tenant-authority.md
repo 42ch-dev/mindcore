@@ -64,13 +64,13 @@ a `(principal, scope)` pair. The order inside it becomes:
 
 1. resolve the principal (and the tenant on it) from the peer id;
 2. open the tenant authority (`TenantAuthorities::for_tenant`, `## 1.5`);
-3. `admitted_mind` over **that** authority's pool — the Mind admission is the first statement, and it
+3. `admitted_mind` over **that** authority's connection — the Mind admission is the first statement, and it
    now runs on the selected database;
 4. `bind_caller(scope, principal, tenant, session)`;
 5. `validate_admission_scope(scope)`, the validator that applies the widened shape rule.
 
-Step 2 precedes step 3, and every later statement of every face runs on the pool step 2 returned.
-`admit_peer` (`lib.rs:435-453`) takes the authority instead of a pool; the history and adoption faces
+Step 2 precedes step 3, and every later statement of every face runs on the connection step 2 returned.
+`admit_peer` (`lib.rs:435-453`) takes the authority instead of a connection; the history and adoption faces
 call the same function, so they inherit the selection with no second code path.
 
 #### 1.4 Forgery surface
@@ -94,7 +94,7 @@ admitted namespace is inserted over it). Three properties together make the tena
 (`responder.rs:590-592`), so the binding is not part of the equality check — property 1 and 2 carry
 the guarantee, and the store re-applies the shape rule to whatever scope it receives.
 
-#### 1.5 Layout, opening and pool policy
+#### 1.5 Layout, opening and connection policy
 
 The authority root is the daemon's `store_path` (a directory; today's single-file path becomes the
 root and no file is migrated — compass D4):
@@ -113,28 +113,39 @@ start failure naming the file and the key, like every other config refusal
 `crates/mindcore-sqlite/src/tenants.rs`:
 
 ```rust
-pub struct TenantAuthorities { root: PathBuf, opened: tokio::sync::Mutex<BTreeMap<String, Arc<TenantDb>>> }
-
-impl TenantAuthorities {
-    pub async fn open(root: PathBuf) -> Result<Self, sqlx::Error>;      // creates <root>/tenants
-    pub async fn for_tenant(&self, tenant: &str) -> Result<Arc<TenantDb>, SpokeReject>;
-    pub async fn open_all(&self) -> Result<Vec<String>, SpokeReject>;   // every directory under tenants/
+#[derive(Clone)]
+pub struct TenantAuthorities {
+    tenants: PathBuf,                                                  // canonical <root>/tenants
+    opened: Arc<TenantCache>,
+    identities: Arc<Mutex<BTreeMap<StorageIdentity, Registration>>>,
 }
 
-pub struct TenantDb { pub tenant: String, pub pool: SqlitePool, pub repo_path: PathBuf }
+impl TenantAuthorities {
+    pub async fn open(root: PathBuf) -> SpokeResult<Self>;              // creates <root>/tenants
+    pub async fn for_tenant(&self, tenant: &str) -> SpokeResult<Arc<TenantDb>>;
+    pub async fn open_all(&self) -> SpokeResult<Vec<String>>;           // every directory under tenants/
+}
+
+pub struct TenantDb {
+    pub tenant: String,
+    pub connection: ConnectionHandle,
+    pub directory: PathBuf,                                            // canonical: no link, no `..`
+    pub repo_path: PathBuf,
+}
 ```
 
 - **Open policy**: lazy per tenant, cached for the process's life, no eviction. The tenant set is the
   configured peer set, so the cache is bounded by configuration, not by traffic.
-- **Pool**: `max_connections(1)`, `journal_mode(Wal)`, `foreign_keys(true)`,
-  `busy_timeout(5 s)` — the settings `MindStore::open` already uses
-  (`crates/mindcore-sqlite/src/store.rs:96-118`). One connection serializes that tenant's writes,
-  which is the property the dual-store ADR relies on to keep documents out of SQLite's single write
-  connection. A migration runs on open (`MIGRATOR`, `store.rs:11`), so a new tenant directory is
-  created and migrated on first use.
+- **Connection**: one owned `ConnectionHandle` per tenant instead of a pool: `journal_mode(Wal)`,
+  `foreign_keys(true)`, `busy_timeout(5 s)` and one initialization window on one physical connection
+  — the settings and window `MindStore::open` uses (`crates/mindcore-sqlite/src/store.rs`). Every
+  statement runs on a `ConnectionLease` acquired from that handle, FIFO and deadline-bound; the
+  lease owns the connection exclusively while it lives, so the tenant's writes serialize on the one
+  connection the dual-store ADR relies on. A migration runs on open (`MIGRATOR`), so a new tenant
+  directory is created and migrated on first use.
 - **No cross-tenant handle**: `TenantDb` is reachable only from `for_tenant`, and every adapter that
-  needs a pool holds `Arc<TenantAuthorities>` instead. A statement that wants a pool must name a
-  tenant first, which is the static form of "selection precedes every query".
+  needs the connection holds `Arc<TenantAuthorities>` instead. A statement that wants the connection
+  must name a tenant first, which is the static form of "selection precedes every query".
 - **Refusals**: an unknown tenant that cannot be created is an internal error naming the path; a peer
   whose principal carries no tenant is `NOT_AUTHORIZED` (no existence detail), the same answer an
   unmapped peer gets.
@@ -143,7 +154,7 @@ The repository half of the handle lives beside the gate, in
 `crates/mindcore-spoke/src/entry/authority.rs` (`TenantRepos`: one `Arc<GitDocumentStore>` per
 tenant, opened with `GitDocumentStore::open` so its recovery runs before the first request, cached
 for the process's life). It sits there rather than in `mindcore-sqlite` because only the entry layer
-depends on both crates; the SQLite crate keeps the pools and the path layout, and never names `gix`.
+depends on both crates; the SQLite crate keeps the connections and the path layout, and never names `gix`.
 
 #### 1.6 Session mint
 
@@ -189,7 +200,7 @@ step 8:
 
 | # | Step | Space | Durable effect |
 |---|------|-------|----------------|
-| 1 | admit and resolve: tenant, grant, collection, `document_ref`, claim state and owner, request id and digest, dependency parse | SQLite read on the tenant pool | none |
+| 1 | admit and resolve: tenant, grant, collection, `document_ref`, claim state and owner, request id and digest, dependency parse | SQLite read on the tenant connection | none |
 | 1b | record the intent and reserve the ids | SQLite write, **I1** | `write_intents` row (`state='staging'`, `attempt` NULL, lease), one `reserved` claim per target |
 | 2 | fence: `head` for every target, resolve each named version to its commit, apply create/update/delete rules | Git read | none |
 | 3 | validate: `Compiler::compile` + `validator` over each candidate against its base | pure | none |
@@ -241,10 +252,10 @@ identified by their file identity, not by their canonical path: a canonical path
 hard link. Opening a tenant takes the opened storage's `(device, inode)` pair and refuses when the
 process already holds that pair under a different tenant, so two configured tenants can never share
 one authority database or one repository through a link of any kind. The check runs before the
-first statement executes on the new pool and before any repository handle is retained.
+first statement executes on the new connection and before any repository handle is retained.
 
 **A claim belongs to an open, not to a call.** An identity registration has two states: `pending`
-while the open that took it has not yet produced its handle, and `committed` once the pool or
+while the open that took it has not yet produced its handle, and `committed` once the connection or
 repository exists. A `pending` registration is released when its open fails; a `committed` one is
 held for the process's life and is never released by a later open's failure. A second open of the
 same tenant while a `pending` registration exists takes a reference to it, so the identity stays
@@ -512,7 +523,7 @@ is recorded as a known side effect rather than a gate defect.
 | `reserved` + head exists | **head wins**: serve the document, repair the claim to `published` in I2-repair, then answer |
 | absent | SQLite (the row, or not-found) |
 
-The claim read is the first statement of `MindKnowledgePort`'s get path, on the tenant pool the
+The claim read is the first statement of `MindKnowledgePort`'s get path, on the tenant connection the
 binding selected, before the wrapped store is called. Recovery direction is head first, claim second,
 always in that direction, and a claim is never released while a head exists
 (`write-entry-orchestration.md` §5.3).

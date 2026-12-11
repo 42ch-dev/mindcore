@@ -1,7 +1,7 @@
 # SemVer & Storage Compatibility Policy
 
-`mindcore` follows SemVer 2.0. This document is the single source of truth for
-how version numbers move and what storage compatibility is guaranteed. The
+`mindcore` follows SemVer 2.0. This document is the single source of truth for how version numbers
+move; storage compatibility is defined by [Storage compatibility](storage-compatibility.md). The
 static rules below and the API diff are machine-checked by
 `tooling/semver/check.mjs`. CI runs its static rules only (`--static`) on every
 push and pull request; the API diff runs in `release.yml`'s read-only
@@ -56,48 +56,17 @@ While the workspace version is `0.x.y`:
   `0.20.x` version every checkout, CI run and `cargo publish --dry-run` builds
   against. A `spoke-*` **minor** bump forces a mindcore **minor** bump; a
   `spoke-*` **patch** bump may ship as a mindcore **patch**.
-- **sqlx major rule** — `sqlx` types are public: `MindStore::pool()` hands
-  callers a `sqlx::SqlitePool`. A sqlx **major** bump is therefore a breaking
-  change for consumers and forces a mindcore major-level bump even while
-  pre-1.0 — it must land on a minor bump, never a patch.
+- **sqlx major rule** — `sqlx` types remain public through
+  `StoreError::Sqlx(sqlx::Error)`, even though the store now owns a connection handle rather than
+  exposing a pool. A sqlx **major** bump is therefore a breaking change for consumers and forces a
+  mindcore major-level bump even while pre-1.0 — it must land on a minor bump, never a patch.
 
 ## Storage compatibility
 
-`mindcore-sqlite` embeds its schema from `crates/mindcore-sqlite/migrations/`
-via `sqlx::migrate!`.
-
-- **Published migration files are immutable.** Once a release ships a migration
-  file, its bytes never change; a checksum mismatch makes `sqlx` refuse an
-  existing database.
-- **New schema is append-only.** Changes arrive as new migration files with
-  increasing version prefixes; shipped files are never edited or reordered.
-- **`open` refuses an unknown applied set.** `MindStore::open` declines a
-  database whose applied migrations no longer match the embedded set (sqlx's
-  `VersionMissing`, or a checksum mismatch) rather than guessing an upgrade
-  path.
-- **First upload, then immutable.** The first upload to crates.io closed the
-  pre-release window: its migration set is the published one and the rules
-  above hold from there. A prerelease is Git-only and never uploads, but the
-  merged release pull request still runs `tooling/migrations/check.mjs` before
-  the workflow can tag its merge commit — the release PR writes the lock and
-  the migration-lock gate fails when the lock does not cover every migration in
-  that commit — so a tagged prerelease carries the locked set recorded by the
-  tag without claiming a registry version. A prerelease does not move the
-  *API* baseline: that baseline is the latest stable `v*` tag, so an alpha
-  claims no compatible API.
-
-`tooling/migrations/check.mjs` guards this policy in CI. It compares against the newest
-`migrations-v*` tag — created when `mindcore-sqlite` is uploaded, which is the point the set reached
-consumers — and falls back to the newest stable `v*` release for history before that tag existed.
-The release dispatch runs it with `--write-lock` when it cuts the release branch;
-`release.yml`'s `semver-gate` runs the same command on the merge commit before the tag and fails if
-completing the lock would change it, which catches a migration merged after the branch was cut whose
-lock entry the merge commit still lacks. That gate runs after
-`prepare`'s intent reconciliation and before the first upload; binding the version (`bind`) follows
-the gate and precedes every upload, so a rejected gate leaves neither a `release-v<version>` intent
-nor a stable tag — though the reconciliation may already have backfilled an older
-`migrations-v<version>`. A missing `mindcore-sqlite@<version>` (a 404) reports that one crate only —
-never that the rest of the cohort is absent.
+Storage compatibility has one contract page:
+[Storage compatibility](storage-compatibility.md). It defines the append-only migration set,
+published-set lock, typed schema refusals and recovery boundaries. This page defines version-number
+policy; a storage-format change still follows the pre-1.0 breaking-release rule above.
 
 ## Machine enforcement
 
