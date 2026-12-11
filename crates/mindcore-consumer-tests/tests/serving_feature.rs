@@ -15,7 +15,10 @@
 //! cargo test --locked -p mindcore-consumer-tests --test consumer_mvp --test serving_feature
 //! ```
 
+use std::path::Path;
 use std::process::Command;
+
+use serde_json::{json, Value};
 
 /// Q04-AC1's three trees: the runtime, the spoke adapter, and this consumer's whole closure. The
 /// consumer's edges are `normal,dev` because every dependency it has is a dev-dependency.
@@ -28,9 +31,12 @@ const DEFAULT_TREES: [(&str, &str); 3] = [
 /// The crates that only the opt-in feature may pull in.
 const TRANSPORT: [&str; 2] = ["spoke-connect", "libp2p"];
 
+fn cargo() -> String {
+    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
+}
+
 fn tree(package: &str, edges: &str, features: &[&str]) -> String {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let mut command = Command::new(cargo);
+    let mut command = Command::new(cargo());
     // `--frozen` is `--locked --offline`: this assertion must never reach the network.
     command
         .args(["tree", "--frozen", "-p", package, "-e", edges])
@@ -45,6 +51,23 @@ fn tree(package: &str, edges: &str, features: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("the tree is UTF-8")
+}
+
+/// The workspace as Cargo resolved it. The manifest is read as structure, never as source text:
+/// a substring matches a comment just as well as a dependency, and an equivalent layout can move
+/// it without changing what the graph enables.
+fn metadata() -> Value {
+    let output = Command::new(cargo())
+        .args(["metadata", "--frozen", "--no-deps", "--format-version", "1"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo metadata runs");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed (prepare the cache with `cargo fetch --locked` first): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("cargo metadata is JSON")
 }
 
 #[test]
@@ -77,51 +100,86 @@ fn the_nshm_default_closure_links_no_transport() {
     }
 }
 
-/// What the tree above cannot show: the manifest's own default set, its optional deliberation
-/// feature, and the absence of the Native Shell metadata section Q05 forbids.
+/// Cargo unifies features, so only the expanded tree proves no `deliberation` feature is active in
+/// the module's default graph: a transitive crate switching a default back on is invisible to any
+/// one manifest's own text.
+#[test]
+fn the_nshm_default_graph_keeps_deliberation_off() {
+    let tree = tree("mindcore-nshm", "normal,features", &[]);
+    assert!(
+        !tree.contains("deliberation"),
+        "mindcore-nshm's default graph enables deliberation:\n{tree}"
+    );
+}
+
+/// The module's own manifest as resolved structure: no Native Shell metadata section, no direct
+/// lower-crate or transport dependency, and no default feature that turns the reasoner leg on.
 #[test]
 fn the_nshm_manifest_stays_persistence_only() {
-    let manifest = include_str!("../../../crates/mindcore-nshm/Cargo.toml");
-    for expected in [
-        "default = []",
-        "deliberation = [\"mindcore-runtime/deliberation\"]",
-        "default-features = false",
-    ] {
+    let metadata = metadata();
+    let packages = metadata["packages"]
+        .as_array()
+        .expect("cargo metadata lists packages");
+    let nshm = packages
+        .iter()
+        .find(|package| package["name"] == "mindcore-nshm")
+        .expect("mindcore-nshm is a workspace member");
+    assert!(
+        nshm["metadata"].get("nsh").is_none(),
+        "mindcore-nshm declares Native Shell package metadata: {}",
+        nshm["metadata"]
+    );
+    for dependency in nshm["dependencies"]
+        .as_array()
+        .expect("the dependencies are a list")
+    {
+        if !dependency["kind"].is_null() {
+            continue;
+        }
+        let name = dependency["name"].as_str().unwrap_or_default();
         assert!(
-            manifest.contains(expected),
-            "crates/mindcore-nshm/Cargo.toml lost `{expected}`:\n{manifest}"
+            ![
+                "mindcore-spi",
+                "mindcore-spoke",
+                "mindcore-sqlite",
+                "spoke-connect",
+                "libp2p"
+            ]
+            .contains(&name),
+            "mindcore-nshm depends directly on `{name}`"
         );
     }
-    for forbidden in [
-        "package.metadata",
-        "serving",
-        "spoke-connect",
-        "libp2p",
-        "mindcore-sqlite",
-        "mindcore-spoke",
-        "mindcore-spi",
-    ] {
-        assert!(
-            !manifest.contains(forbidden),
-            "crates/mindcore-nshm/Cargo.toml names `{forbidden}`:\n{manifest}"
-        );
-    }
+    assert_eq!(
+        nshm["features"]["default"],
+        json!([]),
+        "mindcore-nshm's default feature set is no longer empty"
+    );
+    assert!(
+        nshm["features"].get("serving").is_none(),
+        "mindcore-nshm declares a serving feature"
+    );
+    // Reserved for the provider-backed layer (Q09): the one leg it opts into is the runtime's.
+    assert_eq!(
+        nshm["features"]["deliberation"],
+        json!(["mindcore-runtime/deliberation"]),
+        "mindcore-nshm's reserved deliberation feature no longer opts into the runtime's"
+    );
 }
 
 /// The fixture is a consumer: it imports the one specifier the generated declarations publish, and
 /// it carries no direct internal-crate path and no hand-written `.d.ts` to compile against.
 #[test]
 fn the_native_shell_fixture_imports_only_the_module() {
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/native-shell-consumer");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/native-shell-consumer");
     let config = std::fs::read_to_string(fixture.join("nsh.json")).expect("nsh.json is committed");
-    let config: serde_json::Value = serde_json::from_str(&config).expect("nsh.json is JSON");
+    let config: Value = serde_json::from_str(&config).expect("nsh.json is JSON");
     assert_eq!(
         config["dependencies"]["mindcore-nshm"]["path"],
         "../../crates/mindcore-nshm"
     );
     let lock = std::fs::read_to_string(fixture.join("nsh.lock")).expect("nsh.lock is committed");
-    let lock: serde_json::Value = serde_json::from_str(&lock).expect("nsh.lock is JSON");
+    let lock: Value = serde_json::from_str(&lock).expect("nsh.lock is JSON");
     let packages = lock["packages"]
         .as_array()
         .expect("nsh.lock lists packages");
@@ -129,47 +187,87 @@ fn the_native_shell_fixture_imports_only_the_module() {
     assert_eq!(packages[0]["name"], "mindcore-nshm");
     assert_eq!(packages[0]["module"], "mindcore");
 
-    let mut sources = 0;
-    for entry in std::fs::read_dir(&fixture).expect("the fixture exists") {
-        let path = entry.expect("a fixture entry").path();
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        assert!(
-            !name.ends_with(".d.ts"),
-            "{} is a hand-written declaration",
-            path.display()
-        );
-        if !(name.ends_with(".ts") || name.ends_with(".tsx")) {
-            continue;
-        }
-        sources += 1;
-        let source = std::fs::read_to_string(&path).expect("a fixture source");
-        for specifier in imports(&source) {
-            assert!(
-                specifier == "mindcore" || specifier == "nsh" || specifier.starts_with("nsh/"),
-                "{} imports `{specifier}`",
-                path.display()
-            );
-        }
-    }
-    assert!(sources >= 2, "the fixture keeps its entry and its suite");
+    let scan = scan_fixture(&fixture);
+    assert!(
+        scan.violations.is_empty(),
+        "the fixture crosses its import boundary: {:?}",
+        scan.violations
+    );
+    assert!(
+        scan.sources >= 2,
+        "the fixture keeps its entry and its suite"
+    );
 }
 
-/// Every `from "…"` specifier in one TypeScript source.
-fn imports(source: &str) -> Vec<&str> {
-    source
-        .match_indices("from \"")
-        .filter_map(|(start, marker)| {
-            let rest = &source[start + marker.len()..];
-            rest.find('"').map(|end| &rest[..end])
-        })
-        .collect()
+/// The guard's own coverage: a nested authoring path, a single-quoted specifier, a side-effect
+/// import, a dynamic import and a hand-written declaration are all findings, while the toolchain's
+/// generated output under `.nsh` is not. A flat, double-quote-only scan passes the fixture above
+/// and misses every one of them.
+#[test]
+fn the_fixture_import_guard_refuses_nested_authored_sources() {
+    let root = tempfile::tempdir().expect("a temporary fixture root");
+    let nested = root.path().join("src/deep");
+    std::fs::create_dir_all(&nested).expect("a nested source directory");
+    std::fs::write(
+        nested.join("App.tsx"),
+        "import { client } from 'mindcore';\n\
+         import 'mindcore-runtime';\n\
+         const internal = await import(\"@42ch/core\");\n",
+    )
+    .expect("a nested source");
+    std::fs::write(root.path().join("src/types.d.ts"), "export {};\n").expect("a declaration");
+    let generated = root.path().join(".nsh/types");
+    std::fs::create_dir_all(&generated).expect("generated output");
+    std::fs::write(generated.join("mindcore.d.ts"), "export {};\n")
+        .expect("a generated declaration");
+
+    let scan = scan_fixture(root.path());
+    assert_eq!(scan.sources, 1, "the nested source is read");
+    assert_eq!(scan.violations.len(), 3, "{:?}", scan.violations);
+    assert!(
+        scan.violations
+            .iter()
+            .any(|violation| violation.contains("hand-written declaration")),
+        "{:?}",
+        scan.violations
+    );
+    for specifier in ["mindcore-runtime", "@42ch/core"] {
+        assert!(
+            scan.violations
+                .iter()
+                .any(|violation| violation.contains(specifier)),
+            "{:?}",
+            scan.violations
+        );
+    }
+}
+
+/// The specifiers one source reaches, in every spelling: `from "…"`, `import "…"`, `import(…)` and
+/// `require(…)`, either quote style.
+#[test]
+fn the_fixture_import_guard_reads_every_spelling() {
+    let source = "import { a } from \"mindcore\";\n\
+                  import { b } from 'nsh';\n\
+                  import 'nsh/side-effect';\n\
+                  export { c } from 'nsh/test';\n\
+                  const d = await import(\"mindcore\");\n\
+                  const e = require('mindcore');";
+    assert_eq!(
+        imports(source),
+        [
+            "mindcore",
+            "nsh",
+            "nsh/side-effect",
+            "nsh/test",
+            "mindcore",
+            "mindcore"
+        ]
+    );
 }
 
 /// The other half of the boundary: the absence above is the feature's doing, not a surface that
-/// stopped existing. Activation is what puts the transport back in the same tree.
+/// stopped existing. Activation is what puts the transport back in the same tree, and it carries
+/// the deliberation leg the served dispatch runs.
 #[test]
 fn the_serving_feature_is_what_links_the_transport() {
     let serving = tree("mindcore-runtime", "normal", &["serving"]);
@@ -179,4 +277,156 @@ fn the_serving_feature_is_what_links_the_transport() {
             "the serving feature does not link {transport}:\n{serving}"
         );
     }
+}
+
+/// The served dispatch registers and runs the deliberation route, so the pre-Q05 host
+/// configuration — `default-features = false, features = ["serving"]` — must still reach that
+/// route's items: `serving` carries `deliberation`. Read from the resolved manifest structure, so
+/// a comment or an equivalent layout cannot satisfy it.
+#[test]
+fn the_serving_feature_carries_the_leg_it_dispatches() {
+    let metadata = metadata();
+    let runtime = metadata["packages"]
+        .as_array()
+        .expect("cargo metadata lists packages")
+        .iter()
+        .find(|package| package["name"] == "mindcore-runtime")
+        .expect("mindcore-runtime is a workspace member");
+    assert!(
+        runtime["features"]["serving"]
+            .as_array()
+            .is_some_and(|serving| serving.iter().any(|feature| feature == "deliberation")),
+        "serving no longer implies deliberation: {}",
+        runtime["features"]["serving"]
+    );
+}
+
+/// Additive features: a dependency's default features must never leave another crate's trait impl
+/// incomplete. `mindcore-spoke` without its own deliberation, against a `mindcore-spi` that has it
+/// on, is the resolution a host gets from `mindcore-runtime` with defaults off and `mindcore-spi`
+/// with defaults on.
+#[test]
+fn the_mixed_feature_graph_compiles() {
+    let output = Command::new(cargo())
+        .args([
+            "check",
+            "--frozen",
+            "-p",
+            "mindcore-spoke",
+            "--no-default-features",
+            "--features",
+            "mindcore-spi/deliberation",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo check runs");
+    assert!(
+        output.status.success(),
+        "the mixed feature graph no longer compiles (prepare the cache with `cargo fetch --locked` first): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// What one fixture scan found: the authored sources it read and every boundary it saw crossed.
+struct FixtureScan {
+    sources: usize,
+    violations: Vec<String>,
+}
+
+/// Read every authored source under `root`. `tsconfig.json` includes `**/*.ts`/`**/*.tsx`, so the
+/// walk does too; generated output (`.nsh`, `node_modules`, hidden directories) is not authored,
+/// and a declaration the toolchain writes there is not a handwritten one.
+fn scan_fixture(root: &Path) -> FixtureScan {
+    let mut scan = FixtureScan {
+        sources: 0,
+        violations: Vec::new(),
+    };
+    scan_dir(root, &mut scan);
+    scan
+}
+
+fn scan_dir(directory: &Path, scan: &mut FixtureScan) {
+    for entry in std::fs::read_dir(directory).expect("a fixture directory reads") {
+        let path = entry.expect("a fixture entry").path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if path.is_dir() {
+            if !name.starts_with('.') && name != "node_modules" {
+                scan_dir(&path, scan);
+            }
+            continue;
+        }
+        if name.ends_with(".d.ts") {
+            scan.violations
+                .push(format!("{} is a hand-written declaration", path.display()));
+            continue;
+        }
+        if !(name.ends_with(".ts") || name.ends_with(".tsx")) {
+            continue;
+        }
+        scan.sources += 1;
+        let source = std::fs::read_to_string(&path).expect("a fixture source reads");
+        for specifier in imports(&source) {
+            if !allowed_specifier(specifier) {
+                scan.violations
+                    .push(format!("{} imports `{specifier}`", path.display()));
+            }
+        }
+    }
+}
+
+/// The specifiers a fixture source may import: the generated module and Native Shell itself. Never
+/// a relative path, a lower crate or a scope package.
+fn allowed_specifier(specifier: &str) -> bool {
+    specifier == "mindcore" || specifier == "nsh" || specifier.starts_with("nsh/")
+}
+
+/// Every module specifier one source reaches, by scanning its bytes rather than one spelling of
+/// `from "`: the keyword must stand alone, then any whitespace and a call parenthesis may precede
+/// either quote style.
+fn imports(source: &str) -> Vec<&str> {
+    const KEYWORDS: [&str; 3] = ["from", "import", "require"];
+    let bytes = source.as_bytes();
+    let mut specifiers = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let boundary = index == 0 || !is_identifier(bytes[index - 1]);
+        let keyword = KEYWORDS
+            .iter()
+            .find(|keyword| boundary && bytes[index..].starts_with(keyword.as_bytes()));
+        let Some(keyword) = keyword else {
+            index += 1;
+            continue;
+        };
+        let mut cursor = index + keyword.len();
+        if cursor < bytes.len() && is_identifier(bytes[cursor]) {
+            index += 1;
+            continue;
+        }
+        while cursor < bytes.len() && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b'(')
+        {
+            cursor += 1;
+        }
+        let Some(&quote) = bytes
+            .get(cursor)
+            .filter(|byte| **byte == b'"' || **byte == b'\'')
+        else {
+            index = cursor;
+            continue;
+        };
+        let start = cursor + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != quote {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        specifiers.push(&source[start..end.min(bytes.len())]);
+        index = end + 1;
+    }
+    specifiers
+}
+
+fn is_identifier(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }

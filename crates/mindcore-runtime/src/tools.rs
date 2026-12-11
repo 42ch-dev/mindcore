@@ -138,7 +138,9 @@ impl WorkflowTools {
     /// The one list both advertisement and installation read.
     #[allow(clippy::type_complexity)]
     fn advertised() -> Vec<(&'static str, String, fn() -> Value, fn() -> Value)> {
-        let mut tools = vec![
+        // The entries are fn items, which never unify with each other: only the element type
+        // makes every slot the same `fn() -> Value` pointer.
+        let mut tools: Vec<(&'static str, String, fn() -> Value, fn() -> Value)> = vec![
             (
                 RECALL_CONTEXT,
                 "Recall a context pack under a token budget.".to_string(),
