@@ -29,7 +29,7 @@ The Mind access surface is delivered as an **nshm**: one Rust crate, one registr
 - The crate is `mindcore-nshm` — `mindcore-nshm` is unclaimed on crates.io, while `mindcore` is held by an unrelated crate at `0.2.0` — and its root carries one `#[native_module("mindcore")]` entry, so a TypeScript interface imports it by that specifier with declarations generated from its Rust types.
 - The exported surface is the contract. It is typed: `#[derive(JsObject)]` request and answer structs and `#[derive(PropEnum)]` enums, `Vec<u8>` for bytes, `SystemTime` for instants. The internal crates are not the API, and semver is promised on the exported surface rather than on internals.
 - **Cargo features per capability**, so an application that uses persistence and recall does not link deliberation: `client`, `memory`, `knowledge`, `grants`, `deliberate`. An app turns on only what it calls and pays only its size, build time and dependencies.
-- **A declared `nsh-core` version** in the crate's manifest (`nsh-core = "0.8"`), which `nsh add` checks against the running `nsh` and refuses by name instead of failing at compile time.
+- **A declared `nsh-core` version** in the crate's manifest (`nsh-core = "=0.9.0"`), matching the owner-selected Native Shell 0.9.0 host. The consumer module and a minimal host application build against that exact dependency. Version-mismatch behavior is not assumed to be an `nsh add` refusal: compatibility is established by the manifest, the host APIs used and the consumer build.
 - **The closure carries no transport.** The Connect serving surface — `mindcore-spoke`'s `serve.rs` and `mindcore-runtime`'s `MindcoreServe`, workflow tools, scoped-read session and history dedup — is a Cargo feature of those crates, and the nshm enables none of it. `spoke-connect` and its unconditional `libp2p` therefore never enter the nshm's dependency closure; an application that wants the SPOKE-peer form enables that feature on the crates it composes itself.
 - **Not in the package:** no Node-API addon, no npm package, no loader, and no second delivery form for a Native Shell application.
 
@@ -74,7 +74,7 @@ The Mind access surface is delivered as an **nshm**: one Rust crate, one registr
 
 **Pages the serving feature changes.** `2026-11-21-spoke-017-serving-cohort.md`, `2026-11-25-one-surface-serves-many-minds.md` and `2026-11-24-durable-prune-dedup.md`, which compose the served surface from the runtime; `.agents/specs/architecture/serving-seam.md`, `.agents/specs/architecture/daemon-kernel.md`, `.agents/specs/architecture/scoped-knowledge-parity.md` and `.agents/specs/architecture/knowledge-write-entry.md`; `docs/serving.md`.
 
-**Ablation.** Features per capability — removal would make every application link deliberation it never calls, which is the cost the consumer's request names. The declared `nsh-core` version — removal turns a version mismatch into a compile failure instead of a refusal by name. The serving feature — removal puts `spoke-connect` and its 206 crates of `libp2p` into the closure of an application that opens no socket. The typed surface — removal makes the wire JSON the contract, and the crate's semver promise would then be a promise about JSON shapes nobody declared.
+**Ablation.** Features per capability — removal would make every application link deliberation it never calls, which is the cost the consumer's request names. The declared `nsh-core` version — removal gives up the explicit 0.9.0 compatibility target and leaves the host API contract to transitive resolution. The serving feature — removal puts `spoke-connect` and its 206 crates of `libp2p` into the closure of an application that opens no socket. The typed surface — removal makes the wire JSON the contract, and the crate's semver promise would then be a promise about JSON shapes nobody declared.
 
 ## Alternatives considered
 
@@ -98,14 +98,14 @@ The Mind access surface is delivered as an **nshm**: one Rust crate, one registr
 - Every read answers one bounded page: no read scans a collection without a bound, and a collection larger than one page is read by cursor.
 - An application that turns on persistence and recall links no deliberation code.
 - The nshm's dependency closure contains no `spoke-connect` and no `libp2p`, and building the nshm alone compiles neither; an application that wants the served form enables that feature explicitly, and its absence changes no operation the nshm exports.
-- `nsh add` refuses a `nsh-core` version mismatch by name.
+- The consumer module declares `nsh-core = "=0.9.0"`, uses the host APIs available in that release, and builds through `nsh add` and `nsh build` on the pinned Native Shell 0.9.0 toolchain.
 - The whole surface is exercised on darwin arm64 and the result is recorded.
 - A repository-wide search of this workspace finds no `napi`, no `process.dlopen`, no `mindcore-binding` and no `bindings/node`; `tooling/semver/check.mjs` enumerates seven public crates; `README.md`, `README.zh-CN.md`, `docs/quickstart.md`, `docs/semver.md`, `docs/releasing.md` and `docs/serving.md` name the nshm as the TypeScript-host form.
 
 ## Risks
 
 - **A new semver promise on typed structs.** The exported surface can change shape only on a minor bump while pre-1.0, as the six public crates already are (`2026-12-05-public-crate-release-boundary.md`). Mitigation: the API diff covers the new crate with the rest.
-- **The toolchain floor rises with `nsh-core`.** `nsh-core` `0.8.1` is edition 2024 and declares `rust-version = 1.97`; the workspace's other crates stay on edition 2021 and CI tracks `stable` (`.github/workflows/ci.yml:66-68`), so this crate is the only edition-2024 member.
+- **The toolchain floor rises with `nsh-core`.** `nsh-core` `0.9.0` is edition 2024 and declares `rust-version = 1.97`; the workspace's other crates stay on edition 2021 and CI tracks `stable` (`.github/workflows/ci.yml`), so this crate is the only edition-2024 member. The Native Shell CLI is pinned to 0.9.0 rather than a floating release.
 - **An nshm runs with the application's permissions.** Its build scripts and procedural macros run when the application builds, and any crate in the graph can add system permissions, manifest components and linker arguments through `[package.metadata.nsh]` (nsh.dev/docs/nshm, "Security"). Mitigation: this crate declares no `[package.metadata.nsh]` entry, and a consumer reviews `nsh.lock` as it reviews its own code.
 - **A published nshm cannot name `"targets"`.** The application decides on which targets the crate is linked (nsh.dev/docs/nshm, "Dependencies"), and a target without a native filesystem has no store at all.
 - **The Knowledge receipt is an existence oracle by design** (`2026-11-27-machine-owned-knowledge-writes.md`). Mitigation: the lookup keeps the caller's own request id and digest as its key, and another principal's request answers as unknown.
