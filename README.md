@@ -49,7 +49,7 @@ an HTTP API is not one of the forms.
 
 | Form | Who it is for | Carried by | Status at this head |
 | --- | --- | --- | --- |
-| In-process Rust | a Rust host that links the library into its own process | `mindcore-runtime`: `minds::{create, list, get}` and the `Mind` handle | public crate; `0.0.0` placeholder only, no supported implementation release; built in this repository |
+| In-process Rust | a Rust host that links the library into its own process | `mindcore-runtime`: `minds::{create, list, get}` and the `Mind` handle | public crate; no supported registry release yet — built in this repository ([`Cargo.toml`](Cargo.toml), [`Cargo.lock`](Cargo.lock)) |
 | In-process TypeScript | a Node host that links the addon into its own process | `crates/mindcore-binding` (napi `cdylib`), loaded by the `bindings/node` package (`MindcoreClient`, `MindView`, `MindcoreError`) | built from this repository; the package is `private`, not on npm |
 | SPOKE peer | any SPOKE Connect peer | `mindcore-daemon` serves one over a Unix socket; a host that assembles `MindcoreServe` itself serves peers without it | built in this repository, `publish = false` |
 
@@ -59,59 +59,58 @@ and writes the same SQLite store through `mindcore-sqlite`.
 
 ## Crates
 
-Ten crates, one repository. Six are public: they are the supported API, published to crates.io in
-dependency order under the SemVer policy below. Four are private: `publish = false`, so `cargo
-publish` refuses them and they are built from a checkout — this repository's delivery surfaces and
-its own test crate, not a supported public API. A `crates.io` row takes a plain `"0.1"` requirement; a `git` row means
-`{ git = "https://github.com/42ch-dev/mindcore" }` — the family at one revision, so no host holds
+One repository, one kernel. The public crates are the supported API, published to crates.io in
+dependency order under the [SemVer policy](docs/semver.md); the private ones set `publish = false`,
+so `cargo publish` refuses them and they are built from a checkout — this repository's delivery
+surfaces and its own test crate, not a supported public API. Version authority is machine-owned:
+[`Cargo.toml`](Cargo.toml) declares dependency ranges, [`Cargo.lock`](Cargo.lock) records resolved
+versions, [release tags](https://github.com/42ch-dev/mindcore/tags) carry published identities, and
+[`tooling/semver/check.mjs`](tooling/semver/check.mjs) checks the policy. This page restates none of
+them.
+
+A host takes every mindcore crate from one source — the registry where a supported release exists,
+otherwise one git revision, `{ git = "https://github.com/42ch-dev/mindcore" }` — so no host holds
 two copies of the same types.
 
 | Crate | Visibility | Stability promise | Consumed as |
 | --- | --- | --- | --- |
-| `mindcore-base` | public | SemVer 2.0; before 1.0 the minor bump is the breaking release ([policy](docs/semver.md)) | crates.io `0.1.0`: `mindcore-base = "0.1"` |
-| `mindcore-spi` | public | SemVer 2.0, same pre-1.0 rule | crates.io `0.1.0`: `mindcore-spi = "0.1"` |
-| `mindcore-sqlite` | public | SemVer 2.0, same pre-1.0 rule; the shipped migration set is immutable | crates.io `0.1.0`: `mindcore-sqlite = "0.1"` |
-| `mindcore-knowledge` | public | SemVer 2.0 from its first supported upload (`0.2.0`) | `0.0.0` placeholder only; git until `0.2.0` |
-| `mindcore-spoke` | public | SemVer 2.0 from its first supported upload (`0.2.0`) | `0.0.0` placeholder only; git until `0.2.0` |
-| `mindcore-runtime` | public | SemVer 2.0 from its first supported upload (`0.2.0`) | `0.0.0` placeholder only; git until `0.2.0` |
+| `mindcore-base` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| `mindcore-spi` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| `mindcore-sqlite` | public | [SemVer policy](docs/semver.md); the shipped migration set is immutable | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| `mindcore-knowledge` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| `mindcore-spoke` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| `mindcore-runtime` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-daemon` | private | none outside this workspace | git, `publish = false`; the `mindcore-daemon` binary |
 | `mindcore-binding` | private | none outside this workspace | git, `publish = false`; the addon `bindings/node` loads |
 | `mindcore-reference` | private | none outside this workspace | git, `publish = false`; optional host-side rendering and probe |
 | `mindcore-consumer-tests` | private | none outside this workspace | git, `publish = false`; the external consumer journeys over `mindcore-runtime` |
 
-`mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` have their crates.io names claimed by
-minimal `0.0.0` placeholder packages. A placeholder reserves a name; it is not a supported
-implementation, so nothing should depend on it. The first supported cohort is `0.2.0`, which the
-release workflow publishes in dependency order. Until `0.2.0` is on the registry, Git is the
-recommended source for the whole family — mixing a registry `mindcore-spi` (whose `0.1.0` predates
-the knowledge module) with a git `mindcore-knowledge` loads two copies of the same types.
+Some public crates' names on crates.io are claimed by minimal placeholder packages. A placeholder
+reserves a name; it is not a supported implementation, so nothing should depend on it, and the
+release workflow publishes a supported release in dependency order. Until one is on the registry,
+Git is the recommended source for the whole family — mixing a registry crate from an earlier
+generation with a git crate that builds on the newer modules loads two copies of the same types.
 
 ## Quickstart
 
 ```toml
 [dependencies]
-# The facade has no supported implementation release yet (`0.0.0` placeholder only), so the whole
-# mindcore family comes from this repository at one revision: a registry `mindcore-base` beside a
-# git `mindcore-runtime` would be a second copy of the same crate, and the facade would not accept
-# its types.
+# The whole mindcore family comes from this repository at one revision: a registry crate beside a
+# git crate of the same family would be a second copy of the same types, and the facade would not
+# accept its types.
 mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
-spoke-operations = "0.20.0"
-spoke-schemas = "0.20.0"
-# This sample drives its futures on Tokio; the library itself requires no runtime.
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-serde_json = "1"
 ```
 
-`mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`, matching a
-`"0.1"` requirement, so a host that needs only the record model and the store takes them from the
-registry. The other public crates are `0.0.0` placeholders whose first supported cohort is `0.2.0`;
-this workspace is `0.2.0-alpha.1`, a Git-only prerelease. The example therefore takes the whole
-family from Git at one revision. `MindStore::open` uses the single-threaded host services, and the
-facade never looks up an async runtime; a host with its own executor supplies `HostServices`
-through `open_with_services`, and
-`crates/mindcore-consumer-tests/tests/host_runtime.rs` drives a default-feature store on a bare
+The complete runnable example and its resolved dependency set are owned by the checkout's
+[`Cargo.toml`](Cargo.toml) and [`Cargo.lock`](Cargo.lock): the SPOKE crates, the async runtime the
+sample drives its futures on and `serde_json` are whatever those files resolve, and
+[docs/quickstart.md](docs/quickstart.md) walks the same path. Where a public crate has a supported
+registry release, a host that needs only the record model and the store can take it from the
+registry. `MindStore::open` uses the single-threaded host services, and the facade never looks up an
+async runtime; a host with its own executor supplies `HostServices` through `open_with_services`,
+and `crates/mindcore-consumer-tests/tests/host_runtime.rs` drives a default-feature store on a bare
 poll loop.
 
 The guided path — create a Mind, capture, review, recall, write the carrier, read the derived

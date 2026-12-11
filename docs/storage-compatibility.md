@@ -105,7 +105,8 @@ A recorded unfinished migration is a different state: an applied `_sqlx_migratio
 one that wrote it, and retrying does not clear it. Keep the store and recover it from a known-good
 copy or a diagnosed repair of that row; `open` never rewrites it.
 
-At the historical `0.1.0` release the embedded set was the single `0001_init.sql`, so `open` ran
+At the [initial release](https://github.com/42ch-dev/mindcore/releases) the embedded
+set was the single `0001_init.sql`, so `open` ran
 the migrator directly and created a database that already had that schema and recorded `{1}` in
 `_sqlx_migrations`. That release accepted a database recorded as exactly `{1}` and answered any
 other recorded row set with SQLx's own migration error; there was no `SchemaRefusal` then, and with
@@ -202,14 +203,15 @@ reviewed change rather than a side effect of adding a file, so the release that 
 rests on reviewed bytes. `--write-lock` is only the release-time fold of migrations already merged
 and reviewed, and a second run on an unchanged tree is a no-op.
 
-## Version 0.1.0 (historical)
+## Historical publication
 
-`0.1.0` is the first release, so its published set was the single `0001_init.sql` at that tag — the
-`v0.1.0` lock, before any `migrations-v*` marker existed — and this page's matrix starts there. That
-historical statement is not the current working lock: `tooling/migrations/migrations.lock.json` has
-since appended `0002` through `0020`. The `v0.2.0-alpha.1` tag carries all twenty in its lock, but
-that prerelease never uploaded, so those nineteen are published only when a release uploads
-`mindcore-sqlite` with their lock entries, recorded by its `migrations-v*` marker.
+The [initial release](https://github.com/42ch-dev/mindcore/releases) published the single
+`0001_init.sql`; that release's `tooling/migrations/migrations.lock.json`, before the
+`migrations-v*` markers existed, is the starting point of the historical matrix. That statement
+is not the current working lock: `tooling/migrations/migrations.lock.json` now covers the appended
+set, while the [repository tags](https://github.com/42ch-dev/mindcore/tags) record which files each
+published or prerelease revision carried. A migration becomes published only when a release
+uploads `mindcore-sqlite` with its lock entry and the corresponding `migrations-v*` marker.
 
 - There is no data-movement path. Nothing reads a database produced by another product, by a
   fork's schema, or by a pre-release checkout of this repository and converts it. A database from a

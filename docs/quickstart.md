@@ -22,10 +22,10 @@ It is a guided path, not a complete API reference. The record model is in
 
 ## Prerequisites
 
-- A stable Rust toolchain with edition 2021 support.
-- A C toolchain (`cc`) the build can run. The workspace takes `sqlx`'s `sqlite` feature, which in
-  sqlx 0.9 turns on `sqlite-bundled`: SQLite is compiled from the source `libsqlite3-sys` vendors,
-  so no system SQLite library is linked and none needs to be installed.
+- A stable Rust toolchain satisfying the edition and `rust-version` declared in `Cargo.toml`.
+- A C toolchain (`cc`) the build can run. The workspace's `sqlx` configuration enables bundled
+  SQLite, so SQLite is compiled from the source `libsqlite3-sys` vendors; no system SQLite library
+  is linked or needs to be installed.
 - `sqlite3` CLI and `sqlx-cli` only if you also run the repository checks.
 
 ## Run the example first
@@ -48,29 +48,25 @@ construct; the rest of this page walks through every step.
 
 ```toml
 [dependencies]
-# The facade has no supported implementation release yet (`0.0.0` placeholder only), so the whole
-# mindcore family comes from this repository at one revision: a registry `mindcore-base` beside a
-# git `mindcore-runtime` would be a second copy of the same crate, and the facade would not accept
-# its types.
+# The facade has no supported implementation release yet, so the whole mindcore family comes
+# from this repository at one revision: a registry mindcore-base beside a git mindcore-runtime
+# would be a second copy of the same crate, and the facade would not accept its types.
 mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
-# The SPOKE versions this workspace pins.
-spoke-operations = "0.20.0"
-spoke-schemas = "0.20.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-serde_json = "1"
 ```
 
-`mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`; this workspace
-declares `0.2.0-alpha.1`, a prerelease available only from Git, so a `"0.1"` requirement matches the
-published version. A host that needs only the record model and the store can take them from the
-registry. Embedding the facade also needs `mindcore-knowledge` and `mindcore-spoke`: they are
-public, but their names are claimed only by `0.0.0` placeholder packages — name reservations, not
-supported implementations — and the first stable cohort is `0.2.0`. Until that is
-published, Git is the only source, so the family comes from one source — the git entries above,
-whose revision `Cargo.lock` records. A registry `mindcore-base` beside a git `mindcore-runtime`
-would load two copies of the same types.
+This is the Mindcore dependency boundary, not a complete application manifest. The runnable
+example's full dependency set is owned by `crates/mindcore-runtime/Cargo.toml` and resolved in
+`Cargo.lock`; use that manifest when building the example rather than copying third-party pins
+into prose.
+
+`mindcore-base`, `mindcore-spi` and `mindcore-sqlite` have published registry implementations.
+The facade and its remaining public dependencies do not yet have a supported stable cohort;
+until `tooling/release/` publishes one, Git is the only source for the whole family. The
+checkout's `Cargo.toml` owns its preparation version, `Cargo.lock` owns the resolved revision,
+and [docs/releasing.md](releasing.md) describes the release authority. Mixing registry and Git
+members would load two copies of the same types.
 
 ## 1. Create a Mind
 

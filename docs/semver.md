@@ -1,8 +1,9 @@
 # SemVer & Storage Compatibility Policy
 
-`mindcore` follows SemVer 2.0. This document is the single source of truth for how version numbers
-move; storage compatibility is defined by [Storage compatibility](storage-compatibility.md). The
-static rules below and the API diff are machine-checked by
+`mindcore` follows the versioning policy defined here. This document is the single source of truth
+for how version numbers move; storage compatibility is defined by
+[Storage compatibility](storage-compatibility.md). The static rules below and the API diff are
+machine-checked by
 `tooling/semver/check.mjs`. CI runs its static rules only (`--static`) on every
 push and pull request; the API diff runs in `release.yml`'s read-only
 `semver-gate` job, before `bind` creates the version's intent tag and the first
@@ -33,16 +34,15 @@ version of the crates it actually depends on, so publishing them in topological
 order lets crates.io resolve every upload. The order is not a claim that every
 crate depends on every earlier one.
 
-## Pre-1.0 rules
+## Pre-stable rules
 
-While the workspace version is `0.x.y`:
+While the workspace is pre-stable:
 
-- A **minor** bump (`0.x.0`) is the breaking-change release: API removals,
+- A **minor** bump is the breaking-change release: API removals,
   signature changes and storage-format changes land only on minor bumps.
-- A **patch** bump (`0.x.y`) carries fixes only — no API or storage-format
-  changes.
-- `cargo semver-checks` already encodes this convention: pre-1.0 it treats the
-  minor position as the SemVer "major" position.
+- A **patch** bump carries fixes only — no API or storage-format changes.
+- `cargo semver-checks` encodes this convention by treating the
+  minor position as the major compatibility position before stability.
 
 ## Dependency-follow rules
 
@@ -50,23 +50,21 @@ While the workspace version is `0.x.y`:
   the published crates' API surface, and so is `spoke-connect`:
   `mindcore-runtime`'s serving surface is assembled from its
   `RemoteServePorts` and `ConnectResponder` types. None of the three is ours
-  to publish. All three are
-  declared at the `0.20` minor line (`>=0.20.0, <0.21.0`) and follow the same
-  version policy. `Cargo.lock` remains the build pin: it fixes the exact
-  `0.20.x` version every checkout, CI run and `cargo publish --dry-run` builds
-  against. A `spoke-*` **minor** bump forces a mindcore **minor** bump; a
+  to publish. All three follow the dependency requirements declared in the root `Cargo.toml`;
+  `Cargo.lock` remains the build pin for every checkout, CI run and `cargo publish --dry-run`.
+  A `spoke-*` **minor** bump forces a mindcore **minor** bump; a
   `spoke-*` **patch** bump may ship as a mindcore **patch**.
 - **sqlx major rule** — `sqlx` types remain public through
   `StoreError::Sqlx(sqlx::Error)`, even though the store now owns a connection handle rather than
   exposing a pool. A sqlx **major** bump is therefore a breaking change for consumers and forces a
-  mindcore major-level bump even while pre-1.0 — it must land on a minor bump, never a patch.
+  mindcore breaking-release bump while pre-stable — it must land on a minor bump, never a patch.
 
 ## Storage compatibility
 
 Storage compatibility has one contract page:
 [Storage compatibility](storage-compatibility.md). It defines the append-only migration set,
 published-set lock, typed schema refusals and recovery boundaries. This page defines version-number
-policy; a storage-format change still follows the pre-1.0 breaking-release rule above.
+policy; a storage-format change still follows the pre-stable breaking-release rule above.
 
 ## Machine enforcement
 

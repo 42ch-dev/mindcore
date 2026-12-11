@@ -2,8 +2,9 @@
 
 ## Toolchain
 
-Stable Rust, edition 2021, resolver `2`. No toolchain file and no declared MSRV in this iteration;
-the workspace builds on the current stable release.
+Use the toolchain selected by the repository configuration. The workspace's edition and any
+`rust-version` floor are declared in `Cargo.toml`; CI selects its toolchain in
+`.github/workflows/ci.yml`.
 
 ## Before you push
 
