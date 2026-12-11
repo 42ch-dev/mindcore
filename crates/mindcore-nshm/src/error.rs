@@ -1,9 +1,9 @@
 //! Refusals: the lossless `SpokeReject` envelope every method may throw.
 
-use mindcore_runtime::{SpokeReject, SpokeResult};
+use mindcore_runtime::{SpokeReject, SpokeResult, StoreError};
 use nsh_core::JsonValue;
 use nsh_core::element::{
-    JsError, JsHost, JsIn, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes,
+    JsError, JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes,
 };
 
 /// The wire name of every rejection code, listed once so the mapping below cannot drop one.
@@ -247,11 +247,16 @@ impl JsValue for RefusalProbe {
 }
 
 /// One property of the thrown value as JSON, `None` when it carries none of that name.
+///
+/// A property that reads `undefined` is no property: a refusal the authority raised without
+/// `details` must not gain a `null` one on the way back.
 fn property(value: &JsIn<'_>, name: &str) -> Option<JsonValue> {
-    value
-        .field(name)
-        .ok()
-        .and_then(|field| field.get().to_json().ok())
+    let field = value.field(name).ok()?;
+    let read = field.get();
+    if read.kind() == JsKind::Undefined {
+        return None;
+    }
+    read.to_json().ok()
 }
 
 impl SpokeRejectCode {
@@ -300,21 +305,38 @@ pub(crate) fn disposed(class: &str) -> JsError {
 
 /// The refusal a store that would not open, close or serve its connection answers.
 ///
-/// `reason` is the operation's own; a closed owner keeps the authority's name for it.
-pub(crate) fn store_refusal(reason: &'static str, error: impl std::fmt::Display) -> JsError {
-    let message = error.to_string();
-    // shortcut: `mindcore-runtime` re-exports no `StoreError`, so a closed owner is recognized by
-    // the refusal's own text; upgrade when the runtime re-exports the type.
-    let reason = if message.contains("is already open in this process") {
-        "STORE_ALREADY_OPEN"
-    } else if message.starts_with("the database schema is") {
-        "STORE_SCHEMA_NOT_COMPATIBLE"
-    } else {
-        reason
-    };
-    JsError::Error(message)
+/// `reason` is the operation's own; a refusal the storage classifies keeps the storage's shape: a
+/// closed owner keeps `STORE_ALREADY_OPEN`, a schema this build cannot serve keeps its own code and
+/// metadata, and an elapsed deadline is retryable rather than terminal.
+pub(crate) fn store_refusal(reason: &'static str, error: StoreError) -> JsError {
+    match error {
+        // The authority's own envelope: its code, message and full schema metadata, unchanged.
+        StoreError::Schema(refusal) => reject_to_js_error(refusal.into_spoke_reject()),
+        StoreError::AlreadyOpen(_) => store_error("STORE_ALREADY_OPEN", "terminal", &error),
+        // A deadline that elapsed is contention, not a fault of the file.
+        StoreError::AcquireTimeout | StoreError::FenceTimeout => {
+            store_error(reason, "retryable", &error)
+        }
+        StoreError::Sqlx(_) | StoreError::ConnectionClosed | StoreError::InvalidAcquireTimeout => {
+            store_error(reason, "terminal", &error)
+        }
+    }
+}
+
+/// One storage failure as this module's own `INTERNAL_ERROR` envelope.
+fn store_error(reason: &str, retry_class: &str, error: &StoreError) -> JsError {
+    JsError::Error(error.to_string())
         .with_code(SpokeRejectCode::InternalError.js_name())
-        .with("details", details(reason, "terminal"))
+        .with("details", details(reason, retry_class))
+}
+
+/// The refusal a host root the file system would not prepare answers.
+pub(crate) fn tenant_root_refusal(root: &str, error: &std::io::Error) -> JsError {
+    JsError::Error(format!(
+        "the authority root {root} could not be prepared: {error}"
+    ))
+    .with_code(SpokeRejectCode::InternalError.js_name())
+    .with("details", details("AUTHORITY_ROOT_UNWRITABLE", "terminal"))
 }
 
 /// The `details` every refusal this module raises itself carries.
@@ -330,4 +352,84 @@ fn details(reason: &str, retry_class: &str) -> JsonValue {
         .into_iter()
         .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mindcore_runtime::{SchemaRefusal, SchemaRefusalKind};
+    use std::path::PathBuf;
+
+    /// The code, message and `details` one thrown refusal carries.
+    fn split(error: JsError) -> (String, String, JsonValue) {
+        let JsError::Fields(fields) = error else {
+            panic!("expected a structured refusal, got {error:?}");
+        };
+        let code = fields
+            .field("code")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let details = fields.field("details").cloned().unwrap_or(JsonValue::Null);
+        (code, fields.message, details)
+    }
+
+    /// Every schema kind the storage classifies keeps its own name and its full metadata.
+    #[test]
+    fn a_typed_schema_refusal_keeps_its_kind_and_versions() {
+        for (kind, name) in [
+            (SchemaRefusalKind::NewerSchema, "schema_newer"),
+            (SchemaRefusalKind::DivergentSchema, "schema_divergent"),
+            (SchemaRefusalKind::UnrecognizedSchema, "schema_unrecognized"),
+            (SchemaRefusalKind::DirtySchema, "schema_dirty"),
+        ] {
+            let refusal = SchemaRefusal {
+                kind,
+                applied: vec![1, 2, 9_999],
+                embedded: vec![1, 2],
+                version: Some(9_999),
+            };
+            let (code, _, details) = split(store_refusal(
+                "STORE_OPEN_FAILED",
+                StoreError::Schema(refusal),
+            ));
+            assert_eq!(code, "INVALID_STATUS", "{name} kept the storage's own code");
+            assert_eq!(details["kind"], name);
+            assert_eq!(
+                details["applied"],
+                serde_json::json!([1, 2, 9_999]),
+                "{name} kept the applied set"
+            );
+            assert_eq!(details["embedded"], serde_json::json!([1, 2]));
+            assert_eq!(details["version"], serde_json::json!(9_999));
+        }
+    }
+
+    /// A closed owner keeps the authority's own name; an elapsed deadline says it may be retried.
+    #[test]
+    fn a_closed_owner_and_an_elapsed_deadline_keep_their_own_reasons() {
+        let (code, message, details) = split(store_refusal(
+            "STORE_OPEN_FAILED",
+            StoreError::AlreadyOpen(PathBuf::from("/authority/authority.sqlite3")),
+        ));
+        assert_eq!(code, "INTERNAL_ERROR");
+        assert_eq!(details["reason"], "STORE_ALREADY_OPEN");
+        assert_eq!(details["retry_class"], "terminal");
+        assert!(message.contains("already open"), "{message}");
+
+        let (_, _, details) = split(store_refusal(
+            "STORE_OPEN_FAILED",
+            StoreError::AcquireTimeout,
+        ));
+        assert_eq!(details["reason"], "STORE_OPEN_FAILED");
+        assert_eq!(details["retry_class"], "retryable");
+
+        let (code, _, details) = split(store_refusal(
+            "STORE_CLOSE_FAILED",
+            StoreError::ConnectionClosed,
+        ));
+        assert_eq!(code, "INTERNAL_ERROR");
+        assert_eq!(details["reason"], "STORE_CLOSE_FAILED");
+        assert_eq!(details["retry_class"], "terminal");
+    }
 }

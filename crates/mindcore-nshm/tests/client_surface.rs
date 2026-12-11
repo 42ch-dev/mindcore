@@ -245,6 +245,17 @@ async fn a_second_owner_of_the_same_database_is_refused_until_the_first_closes()
     let root = dir.path().join("authority");
     let client = open(&root).await;
 
+    // The claim is taken before any tenant work, so a refused second open leaves the file as it
+    // found it: no connection, no activation write, no WAL frame.
+    let tenant = root.join("tenants").join("tenant_one");
+    let snapshot = || {
+        (
+            std::fs::read(tenant.join("authority.sqlite3")).ok(),
+            std::fs::read(tenant.join("authority.sqlite3-wal")).ok(),
+        )
+    };
+    let before = snapshot();
+
     let (code, _, details) = refusal(
         MindcoreClient::open(options(&root))
             .await
@@ -253,10 +264,100 @@ async fn a_second_owner_of_the_same_database_is_refused_until_the_first_closes()
     assert_eq!(code, "INTERNAL_ERROR");
     assert_eq!(details["reason"], "STORE_ALREADY_OPEN");
     assert_eq!(details["retry_class"], "terminal");
+    assert_eq!(
+        snapshot(),
+        before,
+        "a refused second open wrote to the authority"
+    );
+
+    // The refusal left the owner untouched: it still writes and reads through its own connection.
+    create(&client, "mind_one").await;
+    assert_eq!(
+        MindcoreClient::list_minds(client.clone())
+            .await
+            .expect("the owner still answers")
+            .len(),
+        1
+    );
 
     MindcoreClient::close(client)
         .await
         .expect("the first client closes");
+    let reopened = open(&root).await;
+    assert!(!reopened.with(|client| client.is_closed()));
+    MindcoreClient::close(reopened)
+        .await
+        .expect("the reopened client closes");
+}
+
+#[tokio::test]
+async fn a_close_with_a_live_handle_stops_every_connection_the_client_opened() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+    create(&client, "mind_one").await;
+    let handle = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_one".to_owned())
+            .await
+            .expect("the handle opens"),
+    );
+
+    let database = root
+        .join("tenants")
+        .join("tenant_one")
+        .join("authority.sqlite3");
+    assert!(
+        database.is_file(),
+        "the open created the tenant's authority"
+    );
+
+    MindcoreClient::close(client.clone())
+        .await
+        .expect("the client closes");
+    // The handle keeps its composition alive, yet it serves nothing and the released claim lets
+    // this process read the same file back at once.
+    assert!(handle.with(|handle| handle.is_closed()));
+    assert!(
+        handle.with(|handle| handle.info()).is_err(),
+        "a handle of a closed client still answers"
+    );
+
+    let reopened = open(&root).await;
+    assert_eq!(
+        MindcoreClient::list_minds(reopened.clone())
+            .await
+            .expect("the Mind survives the close")
+            .len(),
+        1
+    );
+    MindcoreClient::close(reopened)
+        .await
+        .expect("the reopened client closes");
+}
+
+#[tokio::test]
+async fn an_overlapping_close_is_served_the_same_release() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+
+    // The first caller takes its first poll: it starts waiting for the worker exits.
+    let first = MindcoreClient::close(client.clone());
+    tokio::pin!(first);
+    tokio::select! {
+        biased;
+        outcome = &mut first => panic!("the close resolved before the second caller ran: {outcome:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+
+    // A caller arriving while that wait is pending must observe the release, not the empty state
+    // the first caller already took.
+    MindcoreClient::close(client.clone())
+        .await
+        .expect("the overlapping close answers");
+    first.as_mut().await.expect("the first close answers too");
+
+    // The claim is free at both answers: this process reopens the file at once.
     let reopened = open(&root).await;
     assert!(!reopened.with(|client| client.is_closed()));
     MindcoreClient::close(reopened)
@@ -319,6 +420,22 @@ async fn authority_refusals_round_trip_through_the_probe() {
     assert!(MindcoreClient::parse_refusal(unknown).is_none());
     let unrelated = RefusalProbe(serde_json::json!("just a string"));
     assert!(MindcoreClient::parse_refusal(unrelated).is_none());
+
+    // A refusal the authority raised without details throws without that property at all.
+    let missing = MindcoreClient::get_mind(client.clone(), "no_such_mind".to_owned())
+        .await
+        .expect_err("a missing Mind is refused");
+    let JsError::Fields(fields) = &missing else {
+        panic!("expected a structured refusal, got {missing:?}");
+    };
+    assert_eq!(
+        fields.field("code").and_then(JsonValue::as_str),
+        Some("NOT_FOUND")
+    );
+    assert!(
+        fields.field("details").is_none(),
+        "a refusal without details must not carry the property"
+    );
 
     MindcoreClient::close(client)
         .await

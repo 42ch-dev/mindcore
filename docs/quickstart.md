@@ -801,9 +801,10 @@ pagination is not composed into it (`I-000314`).
 
 A Native Shell app reaches the same store in-process through `crates/mindcore-nshm`, which
 registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against
-the declarations `nsh check` generates; the host opens the client and owns both roots it names —
-the authority database directory and, when staged writes need one, the durable journal directory.
-The nshm creates neither and reads no ambient credential.
+the declarations `nsh check` generates; the host chooses and owns both roots it names — the
+authority database directory and, when staged writes need one, the durable journal directory.
+`MindcoreClient.open` creates `<authorityRoot>/tenants/<tenant>/` (with any missing parents)
+beneath the host's root; the nshm never creates `journalDir`, and it reads no ambient credential.
 
 ```tsx
 import { MindcoreClient } from "mindcore";
@@ -821,7 +822,11 @@ await client.close();
 ```
 
 Every fallible call rejects with a structured refusal; `MindcoreClient.parseRefusal` returns its
-`code`, `message` and lossless `details`, or `null` for a throw that is not one. The module's
+`code`, `message` and lossless `details` (the property is absent when the authority carried none),
+or `null` for a throw that is not one. Calls on a disposed object are the one exception: Native
+Shell's destructor contract makes them throw a `TypeError` instead, so `await client.close()` is
+what releases the database for a deterministic reopen. `handle.info()` answers the Mind row
+captured when the handle opened; `await client.getMind(mindId)` reads the current row. The module's
 default closure is persistence-only: it links neither the reasoner-driven `deliberation` feature
 nor the serving transport.
 
