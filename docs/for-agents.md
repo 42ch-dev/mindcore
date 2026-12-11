@@ -53,7 +53,11 @@ for migration in crates/mindcore-sqlite/migrations/*.sql; do
 done
 SQLX_OFFLINE=false DATABASE_URL="sqlite://$fixture_dir/settlement.db" \
   cargo sqlx prepare --workspace -- --locked --workspace --all-targets
-git diff --exit-code -- .sqlx/
+if [ -n "$(git status --porcelain --untracked-files=all -- .sqlx/)" ]; then
+  echo ".sqlx offline cache is stale"
+  git status --porcelain --untracked-files=all -- .sqlx/
+  exit 1
+fi
 ```
 
 To watch the story end to end:

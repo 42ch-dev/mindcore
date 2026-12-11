@@ -36,8 +36,8 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 自己的事务上重新读取实时状态——句柄不缓存授权，也不授予授权。`capture`、`recall` 与
 `review` 组合 memory adapter；生命周期操作各自向同一个 adapter 提交一个请求；
 `knowledge_get`、`knowledge_put` 与 `knowledge_list` 组合 scoped store；
-`cognition_read` 与 `deliberate` 抵达当前判断及其背后的 workflows。完整表面见
-[docs/concepts.md](docs/concepts.md) 与 [docs/quickstart.md](docs/quickstart.md)。
+`cognition_read` 与 `deliberate` 抵达当前判断及其背后的 workflows。记录模型见
+[docs/concepts.md](docs/concepts.md)，具体调用路径见 [docs/quickstart.md](docs/quickstart.md)。
 
 ## 三种接入方式
 

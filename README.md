@@ -38,8 +38,8 @@ operation re-reads the live state on its own transaction — the handle caches n
 none. `capture`, `recall` and `review` compose the memory adapter, the lifecycle operations hand
 that same adapter one request each, `knowledge_get`, `knowledge_put` and `knowledge_list` compose
 the scoped store, and `cognition_read` and `deliberate` reach the current judgment and the
-workflows behind it. The full surface is in [docs/concepts.md](docs/concepts.md) and
-[docs/quickstart.md](docs/quickstart.md).
+workflows behind it. The record model is in [docs/concepts.md](docs/concepts.md), and the guided
+calls are in [docs/quickstart.md](docs/quickstart.md).
 
 ## Three ways to reach one
 
