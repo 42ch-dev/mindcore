@@ -58,8 +58,8 @@ principal object is the one value that crosses every face's admission (`MemoryAd
 
 #### 1.3 Injection point
 
-`MindcoreServe::scoped_knowledge`'s admission callback
-(`crates/mindcore-runtime/src/lib.rs:263-286`) is the single site where the authenticated peer becomes
+The `scoped_knowledge` admission callback
+(`crates/mindcore-runtime/src/serving.rs`) is the single site where the authenticated peer becomes
 a `(principal, scope)` pair. The order inside it becomes:
 
 1. resolve the principal (and the tenant on it) from the peer id;
@@ -69,9 +69,9 @@ a `(principal, scope)` pair. The order inside it becomes:
 4. `bind_caller(scope, principal, tenant, session)`;
 5. `validate_admission_scope(scope)`, the validator that applies the widened shape rule.
 
-Step 2 precedes step 3, and every later statement of every face runs on the connection step 2 returned.
-`admit_peer` (`lib.rs:435-453`) takes the authority instead of a connection; the history and adoption faces
-call the same function, so they inherit the selection with no second code path.
+The face admission resolves the tenant (`selected_tenant`) and runs the Mind admission on
+`tenant.connection` (`admitted_mind_in`); no pool is involved. The knowledge, history and adoption
+faces call the same function, so they inherit the selection with no second code path.
 
 #### 1.4 Forgery surface
 

@@ -183,7 +183,7 @@ across provider work.
 | `history` | whether the per-Mind history face is composed | requires `knowledge`: `true` here with `false` there is an assembly `InvalidInput` refusal before any port exists |
 | `adoption` | `Some(AdoptionRoute)`: the one shared source collection, or `None` | describes the source only; see below |
 | `principals` | peer id → `Principal` | the mapping the workflow tools and every composed face admit through; never read from the wire |
-| `principal_tenants` | principal id → tenant id | the history prune's dedup store sees only Connect's retry key — a principal and no session — so it selects the tenant from this table; the same rows supply `principals`, so the two cannot name different tenants for one principal. No `Default`: every assembly supplies it |
+| `principal_tenants` | principal id → tenant id | the history prune's dedup store sees only Connect's retry key — a principal and no session — so it selects the tenant from this table. The daemon derives both maps from one peer table; a host must supply the same correspondence. No `Default`: every assembly supplies it |
 | `providers` | embedder, reasoner, policy hook and domain lens | injected into each workflow call; absent ones follow each workflow's own rule, which degrades except for `deliberate` (above) |
 | `tools` | extra host tools | every descriptor is advertised and installed except the runtime's reserved ids — its own eleven tool ids (the four workflow tools, `read_container_view` and the six extension tools) and the retired `tools.mindcore.adopt` — which are dropped |
 

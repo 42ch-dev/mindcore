@@ -71,9 +71,9 @@ two copies of the same types.
 | `mindcore-base` | public | SemVer 2.0; before 1.0 the minor bump is the breaking release ([policy](docs/semver.md)) | crates.io `0.1.0`: `mindcore-base = "0.1"` |
 | `mindcore-spi` | public | SemVer 2.0, same pre-1.0 rule | crates.io `0.1.0`: `mindcore-spi = "0.1"` |
 | `mindcore-sqlite` | public | SemVer 2.0, same pre-1.0 rule; the shipped migration set is immutable | crates.io `0.1.0`: `mindcore-sqlite = "0.1"` |
-| `mindcore-knowledge` | public | SemVer 2.0 from its first supported upload (`0.2.0`) | `0.0.0` placeholder only; Git until `0.2.0` |
-| `mindcore-spoke` | public | SemVer 2.0 from its first supported upload (`0.2.0`) | `0.0.0` placeholder only; Git until `0.2.0` |
-| `mindcore-runtime` | public | SemVer 2.0 from its first supported upload (`0.2.0`) | `0.0.0` placeholder only; Git until `0.2.0` |
+| `mindcore-knowledge` | public | SemVer 2.0 from its first supported upload (`0.2.0`) | `0.0.0` placeholder only; git until `0.2.0` |
+| `mindcore-spoke` | public | SemVer 2.0 from its first supported upload (`0.2.0`) | `0.0.0` placeholder only; git until `0.2.0` |
+| `mindcore-runtime` | public | SemVer 2.0 from its first supported upload (`0.2.0`) | `0.0.0` placeholder only; git until `0.2.0` |
 | `mindcore-daemon` | private | none outside this workspace | git, `publish = false`; the `mindcore-daemon` binary |
 | `mindcore-binding` | private | none outside this workspace | git, `publish = false`; the addon `bindings/node` loads |
 | `mindcore-reference` | private | none outside this workspace | git, `publish = false`; optional host-side rendering and probe |
@@ -160,7 +160,8 @@ cargo run --locked -p mindcore-daemon -- --config daemon.toml
 ```
 
 What it serves is `mindcore-runtime`'s. `MindcoreServe` composes the workflow engine, the routed
-knowledge face and the host's memory service into a `MindcoreSurface`, and the advertised
+knowledge face, the host's memory service and the optional history and adoption faces into a
+`MindcoreSurface`, and the advertised
 `capabilities` and `tools` are derived from what is actually served, never from a host-supplied
 string. Connect is opt-in: `mindcore-runtime`, `mindcore-spoke` and `mindcore-sqlite` compile it
 only under their `serving` feature, the default build links no transport, and an embedding host that

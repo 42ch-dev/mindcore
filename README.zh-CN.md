@@ -146,11 +146,11 @@ cargo run --locked -p mindcore-daemon -- --config daemon.toml
 ```
 
 它实际提供的是 `mindcore-runtime` 的表面。`MindcoreServe` 把 workflow engine、路由后的 knowledge
-face 与宿主的 memory service 组装成 `MindcoreSurface`，对外声明的 `capabilities` 与 `tools` 由实际
-提供的能力推导，而不是来自宿主传入的字符串。Connect 是 opt-in 的：`mindcore-runtime`、
-`mindcore-spoke` 与 `mindcore-sqlite` 只在各自的 `serving` feature 下编译它，默认构建不链接任何
-transport，而自行提供 transport、身份、准入与 journal publisher 的嵌入式宿主会组装同样的表面，
-无需 daemon。
+face、宿主的 memory service 以及可选的 history 与 adoption face 组装成 `MindcoreSurface`，对外声明的
+`capabilities` 与 `tools` 由实际提供的能力推导，而不是来自宿主传入的字符串。Connect 是 opt-in
+的：`mindcore-runtime`、`mindcore-spoke` 与 `mindcore-sqlite` 只在各自的 `serving` feature 下编译它，
+默认构建不链接任何 transport，而自行提供 transport、身份、准入与 journal publisher 的嵌入式
+宿主会组装同样的表面，无需 daemon。
 
 宿主承担的义务、`ServeFaces` 的字段与实际提供的操作清单见 [docs/serving.md](docs/serving.md)。
 
