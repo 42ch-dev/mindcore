@@ -158,31 +158,28 @@ depends on both crates; the SQLite crate keeps the connections and the path layo
 
 #### 1.6 Session mint
 
-`serve_connection` (`crates/mindcore-daemon/src/serve.rs:708-730`) mints one session id per accepted
-connection: `<unix nanos>-<connection ordinal>`, the mint shape `begin_attempt` already uses
-(`crates/mindcore-knowledge/src/store/stage.rs:451-468`), so no dependency is added. The id is bound
-into the admission binding for every request of that connection, and it dies with the process: a
-session does not survive a restart, which is what "session" means for attribution.
+`serve_connection` (`crates/mindcore-daemon/src/serve.rs:1367-1395`) mints one session id per
+accepted connection: `<unix nanos>-<connection ordinal>`, the mint shape `begin_attempt` already
+uses (`crates/mindcore-knowledge/src/store/stage.rs:451-468`), so no dependency is added. The id is
+bound into the admission binding for every request of that connection, and it dies with the
+process: a session does not survive a restart, which is what "session" means for attribution.
 
-The responder composes its ports once per connection today
-(`serve.rs:708-716`, `ports: Some(Arc::clone(&host.surface.ports))`), and `MindcoreSurface.ports` is
-an `Arc<dyn RemoteServePorts + Send + Sync>`
-(`crates/mindcore-runtime/src/serving.rs:966`, `lib.rs:124` re-export) that cannot be rebuilt from
-itself. The surface
-therefore retains the knowledge face's ingredients — the routed store, the store handle, the
-principals closure and the tenant authorities — and exposes:
+The daemon composes the session's ports once, with
+`host.surface.ports_for_session(&session).await`, and passes the resulting `Arc<SessionPorts>` as
+`Arc<dyn RemoteServePorts + Send + Sync>` to `ConnectResponderOptions`. `MindcoreSurface` retains
+only the memory face's process-wide ports (`pub memory_ports`, at
+`crates/mindcore-runtime/src/serving.rs:975`); the knowledge faces are session-bound and composed
+through:
 
 ```rust
-pub fn ports_for_session(&self, session: &str) -> Arc<dyn RemoteServePorts + Send + Sync>;
+pub async fn ports_for_session(&self, session: &str) -> SessionPorts;
 ```
 
-The daemon calls it once per accepted connection with the minted id, and it rebuilds only the
-knowledge and adoption faces' admission closures; the composed composite is four `Arc` clones and
-one closure, so no per-request work is added. The two zero-cost alternatives are rejected: the
-port callback signature `(peer_id, selector)` carries no session
-(`spoke-connect 0.19.1 src/remote/serve_ports.rs:128-131`), and a process-wide session would answer
-the wrong question — two live connections of one peer would share an attribution that the ADR's
-"session" distinguishes.
+The definition is at `crates/mindcore-runtime/src/serving.rs:1019`. It rebuilds the knowledge,
+history and adoption faces' admission closures for the minted id, so two live connections of one
+peer keep distinct attribution. The port callback signature `(peer_id, selector)` carries no
+session (`spoke-connect 0.19.1 src/remote/serve_ports.rs:128-131`), and a process-wide session would
+answer the wrong question; a process-wide `ports` field would therefore be incorrect.
 
 #### 1.7 Startup warm
 
