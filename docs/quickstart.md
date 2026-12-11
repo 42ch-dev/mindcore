@@ -52,23 +52,40 @@ the host crate, then use the same checkout's `crates/mindcore-runtime/Cargo.toml
 to review what resolved:
 
 ```sh
+workspace_dependency() {
+  node -e '
+    const fs = require("node:fs");
+    const text = fs.readFileSync("Cargo.toml", "utf8");
+    const section = text.match(/\[workspace\.dependencies\]([\s\S]*?)(?=\n\[|$)/)?.[1];
+    const entry = section?.match(new RegExp(`^${process.argv[1]}\\s*=\\s*"([^"]+)"`, "m"))?.[1];
+    if (!entry) throw new Error(`No workspace requirement for ${process.argv[1]}`);
+    process.stdout.write(entry);
+  ' "$1"
+}
+
 cargo add mindcore-base mindcore-sqlite mindcore-runtime \
   --git https://github.com/42ch-dev/mindcore
-cargo add spoke-operations spoke-schemas tokio serde_json
+cargo add spoke-operations@"$(workspace_dependency spoke-operations)" \
+  spoke-schemas@"$(workspace_dependency spoke-schemas)"
+cargo add tokio --features macros,rt-multi-thread
+cargo add serde_json
 ```
 
-The first command keeps the Mindcore family on one Git revision. The second declares every
-additional crate the walkthrough imports directly; Cargo selects their requirements, and this
-page does not copy a version or a second dependency list into prose. A host does not need
-`mindcore-spi`, `mindcore-knowledge` or `mindcore-spoke` directly unless its own code imports them.
-The complete runnable example remains `crates/mindcore-runtime/examples/mind_facade.rs`.
+The first command keeps the Mindcore family on one Git revision. The helper reads the SPOKE
+requirements from the checkout's `Cargo.toml`, so `cargo add` cannot choose a different cohort and
+this page carries no version pin. Tokio's features are stated because they are runtime behavior the
+example needs, not a version: `macros` supplies the entry-point macro and `rt-multi-thread` supplies
+the executor. Cargo selects versions; it does not infer the checkout's feature requirements.
 
 `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` have published registry implementations.
 The facade and its remaining public dependencies do not yet have a supported stable cohort;
 until `tooling/release/` publishes one, Git is the only source for the whole family. The
 checkout's `Cargo.toml` owns its preparation version, `Cargo.lock` owns the resolved revision,
 and [docs/releasing.md](releasing.md) describes the release authority. Mixing registry and Git
-members would load two copies of the same types.
+members of either the Mindcore family or the SPOKE cohort would load two copies of the same types.
+A host does not need `mindcore-spi`, `mindcore-knowledge` or `mindcore-spoke` directly unless its
+own code imports them. The complete runnable example remains
+`crates/mindcore-runtime/examples/mind_facade.rs`.
 
 ## 1. Create a Mind
 
