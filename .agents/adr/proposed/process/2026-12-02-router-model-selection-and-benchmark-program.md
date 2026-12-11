@@ -1,8 +1,6 @@
 # ADR: The router model is selected and benchmarked by one independent programme — a general-model probe first, an in-house or a released benchmark, the deterministic baseline and the rendering lift, and stay-general, train or drop decided on the evidence
-
-Status: proposed — no router exists to select or measure, the benchmark the inputs name is unreleased and unlicensed as of 2026-12-02, and none of it runs before the Stage 1 gate's Branch B
+Status: proposed — the delivered subset is recorded in the same-name implemented record; unfinished acceptance remains here
 Date: 2026-12-02
-Scope: The router model-selection and benchmark programme — its owner and post-gate position, its sequence from the deterministic baseline and rendering lift through the general-model probe and the dual-speed trigger to a trained model, its probe source and the release and licence preconditions on `MemReal-Bench`, the base-model selection mechanism, the rows it reports, the three-way decision it ends in, and why Input B's P0 is history and not a gate
 Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-dual-speed-recall-orchestration.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-action-oriented-evidence-rendering.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-write-path-delta-sensor.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-stage-2-transfer-validation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-host-profile-contract.md`
 
 ## Problem
@@ -15,36 +13,8 @@ The corpus has rules the inputs do not know. The acceptance matrix gives every r
 
 ## Proposal
 
-**One programme, one owner, one position.** The router model-selection and benchmark programme is owned by this record, post-gate, under Branch B. It is a standalone instrument: never Stage 1, never a lifecycle gate, never a waiting stage's gate. It measures a component Stage 1 does not contain, on another surface and in another regime.
-
-**The sequence, and nothing runs out of it.**
-
-| Step | What runs | What it decides |
-|---|---|---|
-| Baseline | the deterministic frame on the probe set (`M0`, the control of every comparison) and the lift the three-part rendering adds over it | what rendering is worth with no router |
-| Step 0 — general-model probe | a general model with structured output behind `ActiveRecallRouter`, Input A's own Step 0, against `Zero-Mod Core` — each candidate general model its own arm | whether a router helps at all, and which base model serves |
-| Dual-speed | the host's probe and trigger rate over the same run (`2026-12-02-dual-speed-recall-orchestration.md`) | what share of turns the deep path costs |
-| Trained model | a trained-router arm, only after the trained-model decision | whether training beats the general model |
-
-The baseline and the rendering lift come first because every later arm is compared against them and neither needs a router. The general-model probe is next because it is the cheapest falsification. The dual-speed trigger is host policy measured in the same run. A trained model is last, and only on the evidence; nothing of it exists before the decision below.
-
-**Probe source — an in-house benchmark is the mechanism, not a stopgap.** The programme runs on an in-house SMR-style benchmark built under the evaluation contract (`.agents/specs/testing/eval-contract.md`). It is a first-class instrument with four obligations: **pre-registration** — the probe set, its gold answers, its generator and its metrics hashed before any arm runs; **real-source gold answers** — every gold answer traces to a source document in the fixture, never to a model's judgement alone; **human audit** — a named sample of gold answers is audited by a person before the set is frozen, and a model audit is not a human audit; and **source-user separation** — the sources a probe set draws from are separated from the users and sessions whose turns it tests, so no probe asks a question its own source has already answered. The in-house set is not compared with the paper's figures and does not try to be: its pre-registered definitions are the measurement.
-
-**`MemReal-Bench` only when released and licensed.** The published benchmark may become the probe source, or a second source, only when three hold: it is released; its licence permits evaluation use — and, separately, any training use; and the probe source is named in the instrument's pre-registration. Until each is a dated fact, no run, record or freeze list cites it as a source. Stage 2B may adopt the paper's SMR definitions as its `H-Narrative` metric only after the first two, inside its own hashed pre-registration — the transfer record's row, not this programme's (`2026-12-02-stage-2-transfer-validation.md`).
-
-**Pre-registration precedes the build.** Arms, probe source and its licence, generator, every arm's `RouterIdentity`, budgets, thresholds and minimum sample are hashed before any router is built — the Stage 1 discipline applied to a post-gate instrument. Every probe asserts the router capability record's `Hard-part parity` and `Zero router calls, by construction and on overflow` rows; a probe on which either fails is not a valid run (`2026-12-02-active-recall-router-capability.md`).
-
-**Base-model selection is a comparison, recorded.** The general model the programme serves is selected by comparing candidate general models on the same pre-registered probe set under the same generator, and the selection is a dated corpus action on this record naming the evidence and pinning the selected `RouterIdentity` — provider, model, version and contract digest. The inputs' base-model names and latency figures are not adopted: a model's release criteria are the training track's, in its own repository. If the trained-model decision is later taken, the trained model is selected the same way — a comparison on the probe set, recorded as a dated corpus action — and no recipe, data budget, quantization target or schedule appears here or in any ADR body.
-
-**Rows — each one owner, class and position.** The programme reports: the deterministic baseline (`M0`) and the rendering lift over it; the router's net increment, with no safety or false-block regression — the Track M rule (`2026-12-02-mod-lifecycle-and-data-sovereignty.md`); SMR, as a standalone probe; router latency, the median per triggered call with assembly, route and generation broken out; abstention, agreement with a labelled abstention set; the trigger rate and fast-path share, the dual-speed record's row; the **Recall-Miss vs Realization-Failure split** — every failure decomposed into a memory the frame never delivered and a memory it delivered and the generator did not use, the one metric that chooses between router investment and rendering investment; the **Know→Use Gap** — the distance between what the probe's gold answers establish the system knew and what the reply used; and the **token bill per 1,000 turns** — the effective tokens the routed path costs per thousand turns, assembly, route and generation, beside the deterministic path's. Each is a reported row against a pre-registered bound where a bound exists, never an inherited threshold. Input A's release gates are not rows: the product accepts a router provider by its measured increment, zero safety or false-block regression and the explicit-degrade contract (`2026-12-02-active-recall-router-capability.md`).
-
-**No substitution — with one adoption Stage 2B may make.** A programme result is never Stage 1 evidence and never substitutes for `H-Factory` or `H-Game`; it never crowns universality, and Track U says nothing about the router. It is not `H-Narrative` evidence before Stage 2B runs. Stage 2B **may** adopt SMR as its `H-Narrative` metric — only inside that slice's own frozen pre-registration and only after the release and licence preconditions, exactly as the slice adopts any `H-` definition (`2026-12-02-stage-2-transfer-validation.md`). The adoption is the slice's decision, recorded in its freeze list; a standalone probe's number is never read as the slice's result.
-
-**The decision: stay-general, train or drop — after the probe.** Whether Mindcore commits to a trained router model is decided once the general-model probe has a result, among three alternatives: stay on the general model, train, or drop the router. The decision is a dated corpus action on this record naming the probe's evidence. Before it, no trained-router arm exists. The training handbook stays an external research input and is not ADR material; the only training-related decision this corpus holds is this one — the base-model selection is a comparison among general models, not training.
-
-**Input B's P0 is history, not a gate.** Input B's P0 — 1-hop linked evidence, a five-tier hard budget and a write-back gate, placed first because they cost no model call — is retained as prioritization input only. It gates nothing: the 1-hop walk is rejected (`2026-12-02-linked-evidence-hydration.md`), the five-tier hard-budget form is rejected and stays rejected (`2026-12-02-hard-constraint-reserve-and-rule-overflow.md`), and each useful piece keeps the mechanism owner it already has — the write-back and over-generalisation refusals (`2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-write-path-delta-sensor.md`). The programme creates no gate from it.
-
-**Under Branch A** nothing here runs in the core; the programme may continue as a consumer's vertical, outside the core decision.
+The standing decision and implementation evidence for the delivered subset are in
+`../../implemented/process/2026-12-02-router-model-selection-and-benchmark-program.md`. That record is authoritative for what runs now. This record retains only the unfinished proposal and acceptance below.
 
 ## Alternatives considered
 
@@ -69,15 +39,8 @@ The baseline and the rendering lift come first because every later arm is compar
 
 - The programme's pre-registration exists, hashed, before any router build: arms, probe source and its licence, generator, every arm's `RouterIdentity`, budgets, thresholds, minimum sample.
 - The in-house probe set is frozen with real-source gold answers, a recorded human audit of a named sample — a model audit does not count — and a recorded source-user separation; no probe asks a question its own source has answered.
-- No run, record or freeze list cites `MemReal-Bench` as a probe source before its release and licence are recorded as dated facts; evaluation use and training use are separate preconditions.
-- The router is in no Stage 1 arm; no tracked text cites a programme result as a Stage 1 gate, as `H-Factory` or `H-Game` evidence, or as `H-Narrative` evidence before Stage 2B runs. Stage 2B adopts SMR as `H-Narrative` only inside its own hashed pre-registration and only after `MemReal-Bench`'s release and licence are recorded as dated facts.
 - The rows owned by this record — `Router benchmark pre-registration`, `M0 baseline and rendering lift`, `Router ablation`, `Router latency`, `Abstention`, `SMR (standalone probe)`, `Recall-Miss vs Realization-Failure split`, `Know→Use Gap` and `Token bill per 1,000 turns` — appear in the acceptance matrix `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner, at post-gate, each with one class and one position. Rows owned by other records that the same run reports are not this record's: `Trigger rate and fast-path share` (dual-speed record), `Kernel never renders` and `Rendering layout` (rendering record), `Hard-part parity` and `Zero router calls, by construction and on overflow` (router capability record), and the Stage 2B adoption of SMR as `H-Narrative` (the transfer record's `H-Narrative` row).
-- Every probe asserts the router capability record's `Hard-part parity` and `Zero router calls, by construction and on overflow` rows; a probe on which either fails is not a valid run.
-- No model release threshold appears as a product acceptance row; neither input's base-model name or latency figure is adopted as a row.
 - The base-model selection and the trained-model decision are each a dated corpus action on this record taken after the general-model probe's result, naming the evidence; no trained-router arm exists before the trained-model decision.
-- No training recipe, dataset budget, quantization target or schedule appears in any ADR body.
-- Input B's P0 gates nothing: no tracked text names it as a gate, and the five-tier hard budget appears nowhere as adopted.
-- Under Branch A no row runs in the core.
 
 ## Risks
 

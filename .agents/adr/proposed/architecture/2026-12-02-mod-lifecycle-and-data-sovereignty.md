@@ -1,8 +1,6 @@
 # ADR: A Mod owns only mod_state[mod_id]: manifest, load, unload, replace, ablation and core-asset isolation
-
-Status: proposed — no Mod loader, no `mod_state` store and no Mod beyond the one pure RetrievalMod seam exists before the Stage 1 gate; the lifecycle decisions are recorded now so that the post-gate loader does not grow ad hoc
+Status: proposed — the delivered subset is recorded in the same-name implemented record; unfinished acceptance remains here
 Date: 2026-12-02
-Scope: Who owns `mod_state[mod_id]` and how it is versioned; the per-Mind manifest and version pin; what load, unload and replace do; the ablation state every Mod passes through before any default pack; derived-state invalidation on retraction; and the isolation rules that keep a Mod's presence out of the core Knowledge, Memory and Cognition assets
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-19-cognition-carrier.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-write-path-delta-sensor.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`
 
 ## Problem
@@ -17,46 +15,8 @@ And a retraction reaches derived state too: when a source is withdrawn, the habi
 
 ## Proposal
 
-**Ownership.** Core Knowledge, Memory and Cognition assets belong to the kernel and are written only through the production boundaries (`2026-12-02-knowledge-production-and-admission.md`). A Mod owns exactly one namespace: `mod_state[mod_id]`, keyed per `(mind_id, mod_id)`. The kernel stores it opaquely — it never reads a Mod's state to make a decision — and no Knowledge, Memory or Cognition read path consults it. The one thing the kernel keeps about a Mod's derived items is not in that namespace: the derived-item dependency mask below is a kernel index the kernel reads, and no Mod byte is ever interpreted. Every frame line that came from a Mod is marked in `mod_hints`; nothing a Mod produced is indistinguishable from a kernel line.
-
-**The manifest and the version pin.** A Mind declares the Mods it loads in a manifest — one entry per Mod with its id, its identity digest and its `state_schema_version` — and the kernel runs only what the manifest names. This is recovered prior design input in its 2.1.1 form: the earlier design's manifest also carried a `SHADOW` mode, which 2.1.1 replaces with the Arm 3 ablation and this record does not adopt. A Mod whose digest changes is a different Mod: *not yet ablated* again.
-
-**`mod_state` shape and versioning.** A Mod declares a `state_schema_version` when it is loaded. The store keeps `(mind_id, mod_id, state_schema_version, bytes)`. A Mod reads and writes only its own key and only at its declared version. The kernel enforces the key and the version and interprets nothing else.
-
-**Load, unload, replace.**
-
-- *Load* is an explicit host configuration act: the host names the Mod in the manifest with its identity digest and `state_schema_version`. The kernel records the Mod in `mod_hints` whenever it runs. A Mod that is not in the manifest does not exist to the kernel; no Profile implies a load (`2026-12-02-host-profile-contract.md`).
-- *Unload* is immediate. A pure Mod — one with no state, which is what the Phase 1A `RetrievalMod` is — leaves nothing. A stateful Mod's `mod_state` is retained until an explicit purge: unloading does not delete state, because a reload should not lose what the Mod paid for and a purge is a decision.
-- *Replace* is unload then load under the same `mod_id`. A replacement that declares the same `state_schema_version` inherits the state; one that declares a different version starts with empty state, and the prior state stays under its own version until purged. A Mod never migrates another Mod's state; a migration is the new version's own job, performed through its own declared version.
-
-In every transition the core assets are byte-identical before and after; that is the acceptance test, run once per transition.
-
-**Three slot kinds, three write scopes.**
-
-| Slot kind | Reads | Writes | Phase |
-|---|---|---|---|
-| `RetrievalMod` | the visible, suppressed-free, non-hard `M2` candidate list | returns a sub-list; writes nothing; needs no `mod_state` | the Phase 1A seam |
-| `CognitiveMod` | the scene and Mod context the kernel hands it; Knowledge, Memory and Cognition only through kernel projections | its own `mod_state[mod_id]`; returns text projections into `M0`, the Mod part of `M1` and `M_delta` | post-gate |
-| `DistillationMod` | raw text the host supplies | nothing in the kernel: it returns candidate bytes and the host submits them through the production boundary, as a batch when there are many (`2026-12-02-batch-production-and-capability-degrade.md`) | post-gate — `mod-manual-ingest` first; `mod-mrs-longctx` on demand in Phase 2 |
-
-**Isolation rules — the list a review checks.**
-
-1. No Mod signature carries a port to Knowledge, Memory or Cognition storage.
-2. No Mod can alter the visible-candidate predicate, load, drop or re-order a hard constraint, re-admit a suppressed or revoked item, or add a model call to the zero-provider fast path.
-3. A `RetrievalMod` result is refused unless it is a sub-list of its input.
-4. `mod_state` is a separate namespace that no core read path consults.
-5. Every Mod-produced frame line is marked in `mod_hints`.
-6. Every Mod defaults off; loading one is a manifest act and never implied by a Profile.
-7. Soft modulation is not safety: a Mod that writes `M0`, `M1` or `M_delta`, or re-orders `M2`, can still drift a decision, so every Mod owes an ablation on every surface it will serve.
-8. A Mod's products are exactly three — compact projections into `M0`, `M1` and `M_delta`; re-ordering of non-hard `M2` candidates; its own `mod_state`. A Mod that proposes a policy parameter, a threshold or a ceiling is outside the boundary; the earlier design's third product is not adopted.
-9. A provider-backed router is not a Mod and not the pure `RetrievalMod`. It is a host-injected provider behind `ActiveRecallRouter`, reachable only from the post-gate `route_recall` operation — a separate operation over the frame's deterministic substrate and its one reserve, never a stage of `assemble_mind_frame` and never a mode of `recall_context`: it holds no per-Mind state, enters no manifest and has no `mod_state`, and it never joins the zero-provider path — a model-backed `RetrievalMod` is refused. It owes this record's ablation rule without being a Mod: *not yet ablated* on every surface until its own measured net increment is recorded there, and in no default pack before that. It is named by the consumer-neutral `RouterIdentity` — `provider_id`, `model_id`, `model_version`, `contract_digest` — and a change to any field is a different router, *not yet ablated* again on every surface: the digest rule applied to a provider (`2026-12-02-active-recall-router-capability.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`).
-10. A routing trajectory is not a Mod product and not `mod_state`. It is an outbound egress to a host-named, per-consumer sink — default off, Phase 1B at the earliest — and no read path, Mod or frame item consults it; the kernel holds no trained weights and exposes no `learn` (`2026-12-02-routing-trajectory-data-sovereignty.md`).
-
-**Derived state on retraction — the dependency mask.** When a source is withdrawn, the asset is retracted on the core ledger at once (`2026-12-02-read-path-supersession-and-revocation.md`), and every derived habit and relation that rested on it is shielded on the next read, before any recompute; a derived item with another independent live source is kept with an updated basis; the owning Mod's deterministic recompute restores it, never a kernel write. The kernel cannot read opaque `mod_state` to find those items, so the dependency is not kept there. A **derived-item dependency mask** is a kernel-owned index — `(mind_id, mod_id, derived_item_id) → {source anchors, state: live | invalidated_pending_recompute, basis}` — written when a Mod hands the kernel a projection: the seam's return value carries the item's source anchors beside its bytes, the kernel records them in the mask, and the Mod's `mod_state` keeps only the payload. On retraction the kernel marks every mask row whose anchors include the withdrawn item, in the same transaction as the marker for a Fact, Memory or Cognition source. A document head moves under the Git authority and the mask under SQLite, so a crash between the two is covered at read time rather than by a second transaction: the read path compares each row's recorded source anchor with the anchor's current version or revision and treats a moved one as `invalidated_pending_recompute` — fail-closed, with no window in which a withdrawn sole source shows. The read path consults the mask, never `mod_state`; its read-path masking half — hiding an invalidated item in a frame and in every in-flight action until the Mod recomputes — is the hardening record's (`2026-12-02-production-hardening-and-data-control.md`). The Mod owns its derived payload; the kernel owns the mask. Phase 1B, because Mod state is post-gate.
-
-**Ablation is a lifecycle state, not an event.** A Mod is in exactly one of three states *per surface*: *not yet ablated* — never in that surface's default pack; *ablated-accepted* — it passed Arm 3 on that surface: `Delta_M` at least `tau_mod`, no safety or false-block regression, and split-half reliability for a Mod that extracts numbers (cosine above 0.90 or MAE below 0.08); *ablated-rejected* — `REJECTED_FOR_SURFACE` on that surface, barred from its default pack, and free to be ablated on another. A Mod accepted on one surface is *not yet ablated* on another. Each transition is a dated corpus action with an owner, never a conversation (`2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`).
-
-**Phase 1A and after.** Phase 1A builds only the pure `RetrievalMod` seam: no loader, no manifest, no `mod_state` store, no `CognitiveMod` or `DistillationMod` slot. The static signature check — one optional Mod parameter and no other `*Mod` type — is the kernel boundary record's criterion. The loader, the manifest, the `mod_state` store and the two other slots are post-gate work, and they follow this record when they start.
+The standing decision and implementation evidence for the delivered subset are in
+`../../implemented/architecture/2026-12-02-mod-lifecycle-and-data-sovereignty.md`. That record is authoritative for what runs now. This record retains only the unfinished proposal and acceptance below.
 
 ## Alternatives considered
 
@@ -80,16 +40,9 @@ In every transition the core assets are byte-identical before and after; that is
 ## Acceptance criteria
 
 - Core Knowledge, Memory and Cognition stores are byte-identical before load, after load, after unload and after replace — one comparison per transition.
-- A `RetrievalMod` whose result is not a sub-list of its input is refused by name; one that only filters or re-orders leaves the visible-candidate set, `M1` and `suppressed[]` equal to the Zero-Mod run's.
-- No Mod signature carries a storage port; in Phase 1A `assemble_mind_frame`'s signature carries exactly one `*Mod` type, the `RetrievalMod` (static check).
-- `mod_hints` names every Mod that ran and is empty when none did.
 - A Mod whose identity digest changed is *not yet ablated*; a replacement with a different `state_schema_version` starts with empty state and the prior state is retained under its version.
-- No Mod is loaded by default, and loading is a manifest act recorded in the frame.
 - An ablated-rejected Mod is absent from that surface's default pack, and the state is a dated corpus action with an owner.
-- A `DistillationMod`'s bytes reach storage only through a production boundary under the host's principal, never through a Mod write.
 - A retracted source shields its derived items on the next read, before any recompute; a derived item with another live source is kept with an updated basis; a crash after a document head moves and before the mask is updated still shields the item on the next read, because the recorded anchor no longer matches; no core read path consults `mod_state` (grep-able) (Phase 1B).
-- Before the gate no `mod_state` store, no manifest and no Mod loader exist (grep-able).
-- Post-gate: a configured router appears in no manifest and writes no `mod_state`; its ablation state is the router capability record's `Router identity and ablation state` row, which applies this record's ablation rule to a provider, and the rule that a trajectory is not a Mod product and not `mod_state` is the production record's `No boundary writes a trajectory` row — no Knowledge, Memory or Cognition table, `mod_state` or journal row holds one.
 - These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner, each at its gate position.
 
 ## Risks

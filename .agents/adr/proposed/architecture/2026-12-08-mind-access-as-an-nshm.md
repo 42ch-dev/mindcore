@@ -1,9 +1,6 @@
 # ADR: The Mind access surface is delivered as an nshm, and the Node addon is retired
-
-Status: proposed — the only application that took the TypeScript form is a Native Shell application whose script runtime has no N-API and no `process.dlopen`, so the addon has no host to load it, and the capabilities that application asks for exist in the workspace but not as one exported surface with per-capability features, a caller per principal, paginated reads, an idempotency key on every write and a migrating `open`
+Status: proposed — the delivered subset is recorded in the same-name implemented record; unfinished acceptance remains here
 Date: 2026-12-08
-Class: architecture
-Scope: The crate that carries the Mind access surface into a Native Shell application — its package name, its registration entry and specifier, its Cargo features, the machine-owned host dependency, the client and Mind operations it exports, the principal and provenance rules those operations obey, the durability contract of `open` and of every write, its boundaries, and the retirement of the Node addon
 Related: `2026-12-08-base-runs-on-the-host-executor.md`, `2026-11-25-three-delivery-forms.md`, `2026-12-05-public-crate-release-boundary.md`, `2026-11-24-release-pipeline.md`, `2026-11-20-embedded-sqlite-storage.md`, `2026-11-21-principal-routing.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-11-25-one-surface-serves-many-minds.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-28-grants-list-admin-scope-and-cursor.md`, `2026-11-25-create-default-grant-set.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `https://github.com/42ch-dev/mindcore/issues/87`
 
 ## Problem
@@ -25,59 +22,8 @@ authoritative. An nshm that opens no socket links none of it.
 
 ## Proposal
 
-The Mind access surface is delivered as an **nshm**: one Rust crate, one registration entry, one specifier.
-
-**Package and boundary.**
-
-- The crate is `mindcore-nshm` — the name must be verified as unclaimed on crates.io before publication, while the `mindcore` package belongs to an unrelated project — and its root carries one `#[native_module("mindcore")]` entry, so a TypeScript interface imports it by that specifier with declarations generated from its Rust types.
-- The exported surface is the contract. It is typed: `#[derive(JsObject)]` request and answer structs and `#[derive(PropEnum)]` enums, `Vec<u8>` for bytes, `SystemTime` for instants. The internal crates are not the API, and semver is promised on the exported surface rather than on internals.
-- **Cargo features per capability**, so an application that uses persistence and recall does not link deliberation: `client`, `memory`, `knowledge`, `grants`, `deliberate`. An app turns on only what it calls and pays only its size, build time and dependencies.
-- **A host dependency declared only in the nshm's `Cargo.toml`.** That manifest is the sole version authority; this ADR deliberately carries no version pin. Compatibility is proved by the host APIs the crate uses and by a consumer application built against the Native Shell CLI selected in CI configuration, not by prose or an assumed CLI refusal.
-- **The closure carries no transport.** The Connect serving surface — `mindcore-spoke`'s `serve.rs` and `mindcore-runtime`'s `MindcoreServe`, workflow tools, scoped-read session and history dedup — is a Cargo feature of those crates, and the nshm enables none of it. `spoke-connect` and its unconditional `libp2p` therefore never enter the nshm's dependency closure; an application that wants the SPOKE-peer form enables that feature on the crates it composes itself.
-- **Not in the package:** no Node-API addon, no npm package, no loader, and no second delivery form for a Native Shell application.
-
-**Client and Minds.**
-
-- `open(storePath, callerId, journalDir)` and the authenticated composition over an authority root — the tenant's `authority.sqlite3` beside its bare repository, the shape `authority_database` names (`crates/mindcore-runtime/src/lib.rs:120`) — plus `createMind`, `listMinds`, `getMind`, `ensureSubject`.
-- **Many Minds in one process, with no global state.** No process-global registry, no singleton Mind, no shared mutable state between Minds, and no second async runtime or background thread that outlives a call. Shutdown is the host's: a Mind handle is an instance the host owns and disposes.
-- **A caller per principal.** A client admits the caller it was opened with, and a cell writes under its own principal through a grant rather than the foreman's.
-
-**Mind surface.**
-
-- **Reads:** `knowledgeGet`, `knowledgePut`, `knowledgeList`, `capture`, `recall`, `cognitionRead`, `recall_context`.
-- **Writes:** `review`, `absorb`, `knowledge.adopt`.
-- **Every read is bounded and paginated.** Each list takes a cursor and a page bound; the 512-entry collection cap becomes one page rather than the whole answer. No read scans a collection without a bound.
-- **Reads answer with stored records, never with generated text.** What comes back is what was written; any synthesis is the host's.
-- **The Knowledge document write path is the validated gate** — the one controlled entry point of `2026-11-27-machine-owned-knowledge-writes.md`, not a row writer that accepts any bytes.
-
-**Principals and provenance.**
-
-- **The cell-principal grant**, so a cell writes under its own principal: grant and revoke on the client, typed to `memory.grants.grant`.
-- **Every write carries and returns its provenance** — principal, subject, context, carrier, and the identity of the record it created — so a caller's intent log and the store's records reconcile.
-
-**Deliberation.**
-
-- `deliberate`, with `set_providers(reasoner, policy, lens)` taking trait objects from the host's Rust code. A trait object does not cross into the script runtime, so the interface calls `deliberate` and reads the result; it never supplies a provider.
-- **The provider traits are async, deadline-bounded and cancellable.** `deliberate` takes a deadline; a provider future still running at expiry is dropped and the call answers a deadline refusal; a cancelled deliberation writes nothing.
-
-**Durability.**
-
-- **An idempotency key on every write**, and the receipt lookup that answers a replay — one record for a write delivered twice.
-- **A schema version with forward migration on `open`.** A revision bump migrates a store forward with its memory intact, and an unknown newer version is refused by name. Memory is never dropped to make an upgrade work.
-- **Confinement to the store root.** The crate writes only under the root the host hands it, so the boundary is assertable even though an nshm runs with the application's permissions.
-
-**Boundaries and testability.**
-
-- **No network and no credentials.** The crate opens no socket, reads no provider credential and writes no secret; everything external is the host's.
-- **Testable against a temporary root**, so headless tests exercise the real crate without a real store.
-
-**The Node addon is retired.** `crates/mindcore-binding` and `bindings/node` are removed, the second delivery form of `2026-11-25-three-delivery-forms.md` becomes this nshm, and the publishable cohort owned by `tooling/semver/check.mjs` gains `mindcore-nshm`, published in dependency order with the nshm last.
-
-**Records and pages this replaces.** `2026-11-25-three-delivery-forms.md` (form 2); `2026-12-05-public-crate-release-boundary.md` (the publishable cohort and the private addon); `2026-11-24-release-pipeline.md` (one `verify-*`/`publish-*` pair per public crate, and the `bindings/node` version rewrite); `2026-12-06-spoke-standardisation-cohort.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md` and `2026-12-02-mindframe-consumption-and-delivery-contract.md`, which name the native binding as a receiver, a parity form or a kernel crate; `.agents/specs/architecture/native-binding.md`, `.agents/specs/architecture/scoped-knowledge-parity.md`, `.agents/specs/architecture/daemon-kernel.md`, `.agents/specs/architecture/facade.md` and `.agents/specs/README.md`; `.agents/knowledge/architecture-patterns/a-native-addon-needs-one-failure-channel.md` and `.agents/knowledge/architecture-patterns/three-form-parity-oracles.md`; `README.md`, `README.zh-CN.md`, `docs/quickstart.md`, `docs/semver.md`, `docs/releasing.md` and `docs/serving.md`; `tooling/semver/check.mjs` and `tooling/semver/check.test.mjs`, which enumerate the public crates; `tooling/release/bump-version.mjs` and `tooling/release/release.test.mjs`, which rewrite the package's version; `tooling/eval/fixtures/pilot-40.jsonl`, whose questions name the form; and the workspace members `crates/mindcore-binding` and `bindings/node`.
-
-**Pages the serving feature changes.** `2026-11-21-spoke-017-serving-cohort.md`, `2026-11-25-one-surface-serves-many-minds.md` and `2026-11-24-durable-prune-dedup.md`, which compose the served surface from the runtime; `.agents/specs/architecture/serving-seam.md`, `.agents/specs/architecture/daemon-kernel.md`, `.agents/specs/architecture/scoped-knowledge-parity.md` and `.agents/specs/architecture/knowledge-write-entry.md`; `docs/serving.md`.
-
-**Ablation.** Features per capability — removal would make every application link deliberation it never calls, which is the cost the consumer's request names. The serving feature — removal puts `spoke-connect` and its large `libp2p` closure into the closure of an application that opens no socket. The typed surface — removal makes the wire JSON the contract, and the crate's semver promise would then be a promise about JSON shapes nobody declared.
+The standing decision and implementation evidence for the delivered subset are in
+`../../implemented/architecture/2026-12-08-mind-access-as-an-nshm.md`. That record is authoritative for what runs now. This record retains only the unfinished proposal and acceptance below.
 
 ## Alternatives considered
 
@@ -92,13 +38,10 @@ The Mind access surface is delivered as an **nshm**: one Rust crate, one registr
 ## Acceptance criteria
 
 - One module in the consumer application depends on the nshm, and a repository-wide search in that application finds no other import of a Mindcore crate.
-- Two Minds are open in one process at the same time, and closing one leaves the other unaffected.
 - The consumer opens its own `authority.sqlite3` through the nshm, creates its Mind (`mind_id = "factory:<factory_id>"`), and persists, recalls and settles through it.
 - `deliberate` runs with a `Reasoner` the host's Rust supplies, under a deadline, and a cancelled deliberation leaves no half-written record; a `DomainLens` and a `PolicyHook` are injectable; a cell-principal grant is issued; a Knowledge document is written through the validated gate.
 - A write replayed under the same idempotency key creates one record, and the write's returned provenance reconciles with the caller's intent log.
-- A revision bump migrates an existing store forward with its memory intact, and a store written by a newer version is refused by name.
 - The crate writes nothing outside the store root, opens no socket and reads no credential.
-- Every read answers one bounded page: no read scans a collection without a bound, and a collection larger than one page is read by cursor.
 - An application that turns on persistence and recall links no deliberation code.
 - The nshm's dependency closure contains no `spoke-connect` and no `libp2p`, and building the nshm alone compiles neither; an application that wants the served form enables that feature explicitly, and its absence changes no operation the nshm exports.
 - The nshm declares its host dependency only in its own manifest, and the pinned consumer fixture builds against the Native Shell CLI configured in CI. This ADR stores no competing host version.
