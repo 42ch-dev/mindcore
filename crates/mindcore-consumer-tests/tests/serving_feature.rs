@@ -243,15 +243,23 @@ fn the_fixture_import_guard_refuses_nested_authored_sources() {
 }
 
 /// The specifiers one source reaches, in every spelling: `from "…"`, `import "…"`, `import(…)` and
-/// `require(…)`, either quote style.
+/// `require(…)`, either quote style, with a block comment between the keyword and its literal. Text
+/// that only looks like an import — in a line or block comment, a quoted literal, a template or a
+/// property access — is not one.
 #[test]
 fn the_fixture_import_guard_reads_every_spelling() {
     let source = "import { a } from \"mindcore\";\n\
                   import { b } from 'nsh';\n\
                   import 'nsh/side-effect';\n\
-                  export { c } from 'nsh/test';\n\
+                  export { c } from /* the module under test */ 'nsh/test';\n\
                   const d = await import(\"mindcore\");\n\
-                  const e = require('mindcore');";
+                  const e = require('mindcore');\n\
+                  // import \"mindcore-runtime\";\n\
+                  /* require('mindcore-sqlite')\n                     import \"libp2p\" */\n\
+                  const quoted = \"import 'not-a-module'\";\n\
+                  const template = `require(\"also-not-a-module\")`;\n\
+                  const meta = import.meta;\n\
+                  const accessor = rows.from(\"not-a-module\");";
     assert_eq!(
         imports(source),
         [
@@ -383,48 +391,99 @@ fn allowed_specifier(specifier: &str) -> bool {
     specifier == "mindcore" || specifier == "nsh" || specifier.starts_with("nsh/")
 }
 
-/// Every module specifier one source reaches, by scanning its bytes rather than one spelling of
-/// `from "`: the keyword must stand alone, then any whitespace and a call parenthesis may precede
-/// either quote style.
+/// Every module specifier one source reaches, resolved over tokens rather than raw characters:
+/// comments are dropped before matching, so `from /* why */ "x"` still yields `x`, and comment or
+/// string text that merely looks like an import yields nothing.
 fn imports(source: &str) -> Vec<&str> {
     const KEYWORDS: [&str; 3] = ["from", "import", "require"];
-    let bytes = source.as_bytes();
+    let tokens = tokens(source);
     let mut specifiers = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        let boundary = index == 0 || !is_identifier(bytes[index - 1]);
-        let keyword = KEYWORDS
-            .iter()
-            .find(|keyword| boundary && bytes[index..].starts_with(keyword.as_bytes()));
-        let Some(keyword) = keyword else {
-            index += 1;
+    for (index, token) in tokens.iter().enumerate() {
+        let Token::Identifier(keyword) = token else {
             continue;
         };
-        let mut cursor = index + keyword.len();
-        if cursor < bytes.len() && is_identifier(bytes[cursor]) {
-            index += 1;
+        if !KEYWORDS.contains(keyword) {
             continue;
         }
-        while cursor < bytes.len() && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b'(')
+        // A property access (`rows.from(…)`) or a meta access (`import.meta`) never reaches a
+        // module specifier.
+        if index > 0 && matches!(tokens.get(index - 1), Some(Token::Dot))
+            || matches!(tokens.get(index + 1), Some(Token::Dot))
         {
+            continue;
+        }
+        let mut cursor = index + 1;
+        while matches!(tokens.get(cursor), Some(Token::OpenParen)) {
             cursor += 1;
         }
-        let Some(&quote) = bytes
-            .get(cursor)
-            .filter(|byte| **byte == b'"' || **byte == b'\'')
-        else {
-            index = cursor;
-            continue;
-        };
-        let start = cursor + 1;
-        let mut end = start;
-        while end < bytes.len() && bytes[end] != quote {
-            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        if let Some(Token::Text(specifier)) = tokens.get(cursor) {
+            specifiers.push(*specifier);
         }
-        specifiers.push(&source[start..end.min(bytes.len())]);
-        index = end + 1;
     }
     specifiers
+}
+
+/// One token the import guard reads: identifiers, string and template literals, and the
+/// punctuation that separates a keyword from its specifier.
+enum Token<'a> {
+    Identifier(&'a str),
+    Text(&'a str),
+    OpenParen,
+    Dot,
+}
+
+/// The token stream of one TypeScript source. Line and block comments are skipped entirely (their
+/// contents never become tokens), a quoted or backticked literal is one text token with its escapes
+/// respected, and every other byte is punctuation the guard ignores unless it is a `(` or a `.`.
+fn tokens(source: &str) -> Vec<Token<'_>> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                index += 2;
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+            }
+            quote @ (b'"' | b'\'' | b'`') => {
+                let start = index + 1;
+                index = start;
+                while index < bytes.len() && bytes[index] != quote {
+                    index += if bytes[index] == b'\\' { 2 } else { 1 };
+                }
+                let end = index.min(bytes.len());
+                tokens.push(Token::Text(&source[start..end]));
+                index = (end + 1).min(bytes.len());
+            }
+            byte if is_identifier(byte) => {
+                let start = index;
+                while index < bytes.len() && is_identifier(bytes[index]) {
+                    index += 1;
+                }
+                tokens.push(Token::Identifier(&source[start..index]));
+            }
+            b'(' => {
+                tokens.push(Token::OpenParen);
+                index += 1;
+            }
+            b'.' => {
+                tokens.push(Token::Dot);
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    tokens
 }
 
 fn is_identifier(byte: u8) -> bool {

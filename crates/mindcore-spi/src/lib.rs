@@ -57,13 +57,13 @@ pub use routing::{
     ShortIdEntry, ShortIdTable, CONTRACT_DIGEST, DECISION_SCHEMA_TEMPLATE, DIRECTIVE_GRAMMAR,
     PROMPT_SKELETON, VALIDATOR_VERSION,
 };
+#[cfg(feature = "deliberation")]
+pub use workflows::DeliberateSnapshot;
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
     CapturedCandidate, CitedRecord, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill,
     SettledRecord, SettledRevision, SnapshotFact, SpiMindWorkflows, WorkflowBinding,
 };
-#[cfg(feature = "deliberation")]
-pub use workflows::{DeliberateSnapshot, DeliberationBinding};
 
 use std::future::Future;
 

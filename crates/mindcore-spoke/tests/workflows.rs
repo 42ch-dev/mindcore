@@ -18,9 +18,9 @@ use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
 use mindcore_base::knowledge::KnowledgeScope;
 use mindcore_spi::{
-    AbsorbCandidateOutcome, CognitiveTaskKind, DeliberationBinding, Embedder, EmbeddingIdentity,
-    HostServices, MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft,
-    SpiError, SpiMindWorkflows, StructuredReasonRequest, WorkflowBinding,
+    AbsorbCandidateOutcome, CognitiveTaskKind, Embedder, EmbeddingIdentity, HostServices,
+    MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError,
+    SpiMindWorkflows, StructuredReasonRequest, WorkflowBinding,
 };
 use mindcore_spoke::{MemoryAdapter, MemoryStage, MemoryWorkflowBinding};
 use mindcore_sqlite::{
