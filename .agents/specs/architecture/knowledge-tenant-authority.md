@@ -161,8 +161,9 @@ depends on both crates; the SQLite crate keeps the connections and the path layo
 `serve_connection` (`crates/mindcore-daemon/src/serve.rs:1367-1395`) mints one session id per
 accepted connection: `<unix nanos>-<connection ordinal>`, the mint shape `begin_attempt` already
 uses (`crates/mindcore-knowledge/src/store/stage.rs:451-468`), so no dependency is added. The id is
-bound into the admission binding for every request of that connection, and it dies with the
-process: a session does not survive a restart, which is what "session" means for attribution.
+bound into the knowledge face's admission binding for every knowledge request of that connection,
+and it dies with the process: a session does not survive a restart, which is what "session" means
+for attribution.
 
 The daemon composes the session's ports once, with
 `host.surface.ports_for_session(&session).await`, and passes the resulting `Arc<SessionPorts>` as
@@ -184,10 +185,10 @@ binding (`serving.rs:466-513` and `525-556`): history compares the request scope
 adoption compares the request destination, so a caller binding there would refuse every scoped
 request. The view and hydration admissions are session-agnostic as well.
 
-The port callback signature `(peer_id, selector)` carries no session
-(`spoke-connect 0.19.1 src/remote/serve_ports.rs:128-131`), and a process-wide session would answer
-the wrong question on the knowledge path; a process-wide `ports` field would therefore be
-incorrect.
+The scoped-admission callback signature carries no session
+(`spoke-connect 0.20.0 src/remote/serve_ports.rs:115-116`, invoked at `:325-339`), and a
+process-wide session would answer the wrong question on the knowledge path; a process-wide `ports`
+field would therefore be incorrect.
 
 #### 1.7 Startup warm
 
