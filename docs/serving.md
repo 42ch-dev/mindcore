@@ -178,7 +178,7 @@ across provider work.
 | Field | What the host supplies | Constraint |
 | --- | --- | --- |
 | `manifest` | hello metadata: host id, roles, namespaces | `capabilities` and `tools` are replaced with what is served; every other member stays the host's |
-| `memory` | your `ServedMemory` service | `None` composes and advertises no memory face; `spoke-memory-transfer` is earned only by reporting all five transfer operations |
+| `memory` | your `ServedMemory` service | `None` composes and advertises no memory face; `spoke-memory-transfer` is earned only by implementing the complete transfer operation set |
 | `knowledge` | whether the per-Mind knowledge face is composed | `true` advertises `spoke-knowledge`, `spoke-knowledge-scoped` and `spoke-knowledge-view` together; the face serves every Mind from one composition and resolves the collection from the registry row on every call |
 | `history` | whether the per-Mind history face is composed | requires `knowledge`: `true` here with `false` there is an assembly `InvalidInput` refusal before any port exists |
 | `adoption` | `Some(AdoptionRoute)`: the one shared source collection, or `None` | describes the source only; see below |

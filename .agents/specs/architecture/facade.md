@@ -417,7 +417,7 @@ second run reproduces the same chunk identities.
 
 - The served surface and its many-Mind routing; the wire contract is unchanged — no operation is
   added, removed or renamed and no argument changes.
-- The native binding, which will wrap this facade; the daemon; any release before SPOKE 0.19.0.
+- The native binding, which will wrap this facade; the daemon; releases that predate the scoped-knowledge contract.
 - Space-level capabilities as a public facade surface; they stay available through the existing
   APIs.
 - A second write path, a moved validation point, or any grant widening.

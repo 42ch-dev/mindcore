@@ -48,8 +48,8 @@ opens each Mind through `Mind::open_authenticated` with its own
 
 `bindings/node/index.d.ts` declares the eight methods and mirrored wire types.
 Every standard `entry_id` is one opaque `string`; neither the binding nor the
-typings parse it. `@42ch/spoke-schemas` 0.20.0 and TypeScript are devDependencies
-of `bindings/node` only and are used only for conformance.
+typings parse it. `@42ch/spoke-schemas` (version owned by `bindings/node/package.json`) and
+TypeScript are devDependencies of `bindings/node` only and are used only for conformance.
 
 ### Parity oracle and fixtures
 
@@ -83,8 +83,8 @@ vectors; no parity exception remains.
 
 Generated Rust types decode and re-encode the committed V1–V4 and V21 wire
 vectors at runtime. TypeScript evidence is type-level mutual assignability with
-the types-only `@42ch/spoke-schemas` 0.20.0 package. Mindcore adds no generator
-and no second TypeScript runtime parser.
+the types-only `@42ch/spoke-schemas` package whose version is owned by
+`bindings/node/package.json`. Mindcore adds no generator and no second TypeScript runtime parser.
 
 ### Frame reflection settings
 

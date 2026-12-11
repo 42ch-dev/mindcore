@@ -46,7 +46,7 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 
 | 形态 | 适合谁 | 由谁承载 | 当前状态 |
 | --- | --- | --- | --- |
-| 进程内 Rust | 把库链接进自己进程的 Rust 宿主 | `mindcore-runtime`：`minds::{create, list, get}` 与 `Mind` 句柄 | 公开 crate；仅有 `0.0.0` 占位包，尚无受支持的实现版本；已在本仓库构建 |
+| 进程内 Rust | 把库链接进自己进程的 Rust 宿主 | `mindcore-runtime`：`minds::{create, list, get}` 与 `Mind` 句柄 | 公开 crate；尚无受支持的 registry 发布，已在本仓库构建（[`Cargo.toml`](Cargo.toml)、[`Cargo.lock`](Cargo.lock)） |
 | 进程内 TypeScript | 把 addon 链接进自己进程的 Node 宿主 | `crates/mindcore-binding`（napi `cdylib`），由 `bindings/node` 包加载（`MindcoreClient`、`MindView`、`MindcoreError`） | 从本仓库构建；该 package 为 `private`，不在 npm 上 |
 | SPOKE 对端 | 任何 SPOKE Connect peer | `mindcore-daemon` 通过 Unix socket 提供一个；自行组装 `MindcoreServe` 的宿主无需 daemon 也能服务对端 | 已在本仓库构建，`publish = false` |
 
@@ -55,55 +55,54 @@ binding 在自己的进程内调用 facade，而不是去连另一个进程；�
 
 ## crate 一览
 
-十个 crate，一个仓库。六个是公开 crate：它们是受支持的 API，按依赖顺序发布到 crates.io，适用下文的
-SemVer 策略。四个是私有 crate：`publish = false`，`cargo publish` 会拒绝它们，只能从 checkout 构建——
-它们是本仓库的交付表面与自用测试 crate，不是受支持的公开 API。`crates.io` 那一行可以直接写 `"0.1"` 要求；`git`
-那一行指 `{ git = "https://github.com/42ch-dev/mindcore" }`——整个 family 取自同一个 revision，因此
-没有宿主会持有同一套类型的两份副本。
+一个仓库，一个内核。公开 crate 是受支持的 API，按依赖顺序发布到 crates.io，适用
+[SemVer 策略](docs/semver.md)；私有 crate 设 `publish = false`，`cargo publish` 会拒绝它们，只能从
+checkout 构建——它们是本仓库的交付表面与自用测试 crate，不是受支持的公开 API。版本的权威在机器配置里：
+[`Cargo.toml`](Cargo.toml) 声明依赖范围，[`Cargo.lock`](Cargo.lock) 记录解析出的版本，
+[release tag](https://github.com/42ch-dev/mindcore/tags) 承载已发布身份，
+[`tooling/semver/check.mjs`](tooling/semver/check.mjs) 检查该策略。
+本页不重复其中任何一个。
+
+宿主从同一个来源取整个 mindcore family——已有受支持发布时取 registry，否则取同一个 git revision，
+`{ git = "https://github.com/42ch-dev/mindcore" }`——因此没有宿主会持有同一套类型的两份副本。
 
 | crate | 可见性 | 稳定性承诺 | 消费方式 |
 | --- | --- | --- | --- |
-| `mindcore-base` | 公开 | SemVer 2.0；1.0 之前 minor 位就是破坏性发布位（[策略](docs/semver.md)） | crates.io `0.1.0`：`mindcore-base = "0.1"` |
-| `mindcore-spi` | 公开 | SemVer 2.0，同一条 1.0 前规则 | crates.io `0.1.0`：`mindcore-spi = "0.1"` |
-| `mindcore-sqlite` | 公开 | SemVer 2.0，同一条 1.0 前规则；已发布的 migration 集合不可变 | crates.io `0.1.0`：`mindcore-sqlite = "0.1"` |
-| `mindcore-knowledge` | 公开 | 自首个受支持上传（`0.2.0`）起适用 SemVer 2.0 | 仅有 `0.0.0` 占位包；`0.2.0` 之前用 git |
-| `mindcore-spoke` | 公开 | 自首个受支持上传（`0.2.0`）起适用 SemVer 2.0 | 仅有 `0.0.0` 占位包；`0.2.0` 之前用 git |
-| `mindcore-runtime` | 公开 | 自首个受支持上传（`0.2.0`）起适用 SemVer 2.0 | 仅有 `0.0.0` 占位包；`0.2.0` 之前用 git |
+| `mindcore-base` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| `mindcore-spi` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| `mindcore-sqlite` | 公开 | [SemVer 策略](docs/semver.md)；已发布的 migration 集合不可变 | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| `mindcore-knowledge` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| `mindcore-spoke` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| `mindcore-runtime` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
 | `mindcore-daemon` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；产出 `mindcore-daemon` 可执行文件 |
 | `mindcore-binding` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；`bindings/node` 加载的 addon |
 | `mindcore-reference` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；可选的宿主侧渲染与 probe |
 | `mindcore-consumer-tests` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；面向 `mindcore-runtime` 的外部消费者旅程 |
 
-`mindcore-knowledge`、`mindcore-spoke` 与 `mindcore-runtime` 在 crates.io 上的名称由最小的 `0.0.0`
-占位包占用。占位包只保留名称，不是受支持的实现，因此不应依赖它。首个受支持的公开集合是 `0.2.0`，由
-release workflow 按依赖顺序发布。在 `0.2.0` 进入 registry 之前，整个 family 推荐取自 git——把
-registry 的 `mindcore-spi`（其 `0.1.0` 早于 knowledge 模块）与 git 的 `mindcore-knowledge` 混用会
-加载同一套类型的两份副本。
+有些公开 crate 在 crates.io 上的名称由最小占位包占用。占位包只保留名称，不是受支持的实现，因此
+不应依赖它；release workflow 会按依赖顺序发布受支持的版本。在受支持版本进入 registry 之前，整个
+family 推荐取自 git——把上一代的 registry crate 与依赖更新模块的 git crate 混用，会加载同一套类型的
+两份副本。
 
 ## 快速开始
 
 ```toml
 [dependencies]
-# facade 尚无受支持的实现版本（仅有 `0.0.0` 占位包），因此整个 mindcore family 取自本仓库的同一个 revision：
-# 把 registry 的 `mindcore-base` 与 git 的 `mindcore-runtime` 混用会得到同一套类型的第二份副本，
-# facade 不会接受它。
+# 整个 mindcore family 取自本仓库的同一个 revision：把 registry crate 与同一个 family 的 git crate
+# 混用会得到同一套类型的第二份副本，facade 不会接受它。
 mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
-spoke-operations = "0.20.0"
-spoke-schemas = "0.20.0"
-# 本示例用 Tokio 驱动 future；库本身不要求任何 runtime。
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-serde_json = "1"
 ```
 
-`mindcore-base`、`mindcore-spi` 与 `mindcore-sqlite` 在 crates.io 上是 `0.1.0`，匹配 `"0.1"` 要求，
-因此只需要记录模型与 store 的宿主可以直接从 registry 引入。其余的公开 crate 仍是 `0.0.0` 占位包，
-首个受支持的公开集合是 `0.2.0`；当前 workspace 是仅在 Git 提供的预发布版 `0.2.0-alpha.1`。
-因此这个示例把整个 family 从 git 的同一个 revision 引入。`MindStore::open` 默认使用单线程的
-host services，facade 从不查找 async runtime；自带 executor 的宿主通过 `open_with_services`
-提供 `HostServices`，`crates/mindcore-consumer-tests/tests/host_runtime.rs` 就在裸 poll 循环上
-驱动一个默认 feature 的 store。
+完整可运行的示例及其解析后的依赖集合由 checkout 的 [`Cargo.toml`](Cargo.toml) 与
+[`Cargo.lock`](Cargo.lock) 拥有：SPOKE crate、本示例驱动 future 所用的 async runtime 与
+`serde_json` 都取自这两个文件解析出的结果，[docs/quickstart.md](docs/quickstart.md) 走同一条路径。
+某个公开 crate 一旦有受支持的 registry 发布，只需要记录模型与 store 的宿主就可以直接从 registry
+引入。`MindStore::open` 默认使用单线程的 host services，facade 从不查找 async runtime；自带
+executor 的宿主通过 `open_with_services` 提供 `HostServices`，
+`crates/mindcore-consumer-tests/tests/host_runtime.rs` 就在裸 poll 循环上驱动一个默认 feature 的
+store。
 
 facade 路径——创建 Mind、capture、review、recall、写入 carrier 并读取推导出的 judgment，以及在
 宿主提供 reasoner 时 deliberate——见 [docs/quickstart.md](docs/quickstart.md)。它完整可运行的

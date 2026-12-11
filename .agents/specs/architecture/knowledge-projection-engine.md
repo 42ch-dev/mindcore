@@ -98,7 +98,7 @@ classification on the winner's cursor.
 
 **The refusal vocabulary has two layers, and they do not share a name.** `ProviderFailed` is the
 `KnowledgeError` the walk answers after a second fence loss. On the wire it cannot be that: the
-protocol's `SpokeRejectCode` (spoke-operations 0.19.1) has no such variant, and the house mapping for
+protocol's `SpokeRejectCode` has no such variant, and the house mapping for
 `KnowledgeError::ProviderFailed` is `InternalError` — the same arm `gate.rs`'s `store_refusal` and
 `storage_unavailable` use. The wire answer is therefore `InternalError` carrying the message prefix
 `provider failed:` and `details.reason = "projection_fence_lost"`; a caller that needs to distinguish

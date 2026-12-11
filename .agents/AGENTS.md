@@ -23,12 +23,20 @@
   `docs/assets/architecture.archify.json`: run Archify `finalize` to an untracked
   `docs/assets/architecture.html`, then export the light/dark SVG from the viewer. Only the source
   JSON and the SVG are tracked.
+- Version authority: machine configuration is the only source of dependency, host, toolchain
+  and release versions — `Cargo.toml`, `Cargo.lock`, workflow/toolchain files and release tags.
+  README, `docs/`, specs, ADR and knowledge MUST NOT copy scalar version pins, version-derived
+  counts or version-pinned source line numbers. Name the symbol or behavior and link the owning
+  machine file. Historical release identity belongs to the repository's tags/releases, not a
+  restated number. Until upstream MStar lint enforces this (btspoony/mstar-harness#1132), authors
+  and reviewers enforce it manually; a documentation comparison check must not become a second
+  authority.
 - Do not restate `CONTRIBUTING.md` or `CHANGELOG.md` in either README; link to them.
 - SemVer & storage-compatibility policy → `docs/semver.md` (machine-checked by
   `tooling/semver/check.mjs` in CI).
 - Releases are cut only by dispatching `.github/workflows/new-release.yml`
   (`workflow_dispatch`). Never create a release branch, release pull request, tag or GitHub Release
   by hand.
-- crates.io is the released-version authority: the released version is `0.1.0`, and the workspace
-  version is preparation state, not a stable release. Agent-prepared releases stop at a prerelease
-  (`0.2.0-alpha.1`); stable releases stay owner-manual through the same dispatch.
+- crates.io and release tags are the released-version authority; the workspace version is
+  preparation state, not a stable release. Agent-prepared releases stop at a prerelease; stable
+  releases stay owner-manual through the same dispatch.

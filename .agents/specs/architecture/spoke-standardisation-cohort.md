@@ -100,7 +100,8 @@ capability set contains `spoke-knowledge-view` and never `spoke-baseline`.
 
 Signed responder tests compare raw answer bytes. Generated Rust types decode and
 re-encode the committed vectors; TypeScript mirrored types are mutually
-assignable with the types-only `@42ch/spoke-schemas` 0.20.0 declarations.
+assignable with the types-only `@42ch/spoke-schemas` declarations whose version is owned by
+`bindings/node/package.json`.
 
 ### Phase 1B placeholders
 

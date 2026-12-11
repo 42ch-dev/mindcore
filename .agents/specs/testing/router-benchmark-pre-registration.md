@@ -84,10 +84,10 @@ same hardware class.
 
 ### Pinned models
 
-All models are served by `ollama` on the registered host through the same provider; the host runs
-provider client `0.40.12`, and the server version is run environment recorded in the run report.
-`model_version` is the lowercase hex SHA-256 of the model's registry manifest, as the provider's
-`ID` column shows it: two builds of one model name differ, so the digest is the version.
+All models are served by `ollama` on the registered host through the same provider; the
+provider client version belongs in the run report's environment record rather than in this
+pre-registration. `model_version` is the lowercase hex SHA-256 of the model's registry manifest, as
+the provider's `ID` column shows it: two builds of one model name differ, so the digest is the version.
 
 | Role | `provider_id` | `model_id` | `model_version` |
 | --- | --- | --- | --- |
