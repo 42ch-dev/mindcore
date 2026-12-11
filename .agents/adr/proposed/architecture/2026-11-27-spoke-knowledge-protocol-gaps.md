@@ -37,7 +37,7 @@ The standing decision and implementation evidence for the delivered subset are i
 
 ## Acceptance criteria
 
-- Raw metadata will be reachable only through the admin/debug read, which a normal read scope cannot call.
+- Raw metadata will be reachable only through the admin/debug read, which a normal read scope cannot call; a scoped test proves the normal read scope receives no raw metadata.
 - The later standardisation will exist as a written proposal with schema text, the assemble packet carrier, the scoped FFI path, conformance cases and SDK parity tests, tracked as planned work.
 - The remaining raw-metadata and later-standardisation criteria above each name their receiver or planned artifact and closing test; no remaining row is gated on a consumer count, and no delivered row is listed as open work.
 - No carrier in this record will be built before the Stage 1 gate; the gated lifecycle's S9 row is its only start condition.
