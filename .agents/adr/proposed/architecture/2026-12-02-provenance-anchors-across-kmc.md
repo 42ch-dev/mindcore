@@ -1,8 +1,6 @@
 # ADR: Every Knowledge, Memory and Cognition write carries a source anchor, and the frame refuses unanchored items
-
-Status: proposed — the anchor carriers are named but no write boundary enforces them yet, the frame that refuses unanchored items does not exist before the Phase 1A kernel, and no legacy row is migrated
+Status: proposed — the delivered subset is recorded in the same-name implemented record; unfinished acceptance remains here
 Date: 2026-12-02
-Scope: The anchor shape and the carrier for each record family, the write boundaries that refuse an anchor-less write, what the frame does with an item that carries no verifiable anchor, and the discarded-knowledge recall obligation if automatic extraction is ever enabled
 Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`
 
 ## Problem
@@ -13,27 +11,8 @@ Without a decision an anchor-less record packs silently, the first invariant can
 
 ## Proposal
 
-**One anchor shape for all three families.** An anchor is a `source_id` and a `quote_span`.
-
-- `source_id` names the artefact the bytes come from: a Knowledge document by `document_ref {collection, entry_id}`, or a Memory record by its record id.
-- `quote_span` names the exact bytes inside it: the `version` (or record revision), the `section_id` when the source is a document, the half-open `byte_start` / `byte_end` range and the `span_digest`. For a document source every field is present and equals the delivered `sections` row; a source that has no sections leaves `section_id` empty and the range covers the whole artefact at that revision.
-
-**The carrier is the one each family already has.**
-
-| Family | Write boundary | Carrier | Refused without |
-|---|---|---|---|
-| Knowledge — document section | the controlled write gate (`2026-11-27-machine-owned-knowledge-writes.md`) | the section itself: `document_ref`, `version`, `section_id`, `byte_start`, `byte_end`, `span_digest` from the `sections` row | nothing new; the gate already proves the section exists at that version |
-| Knowledge — Fact | `MindKnowledgePort::put` | `source_anchor.extensions.mindcore` = `{document_ref, version, section_id, byte_start, byte_end, span_digest}`; the SPOKE `SourceAnchor` is closed, so the extension bag is the receiver (`2026-11-27-spoke-knowledge-protocol-gaps.md` names it) | an anchor-less put |
-| Memory — record | `capture` | `provenance_json` must carry the two keys `source_id` and `quote_span`; other keys stay free | a capture whose `provenance_json` lacks either key |
-| Cognition — record | `deliberate`'s proposal validation | every `Judgment.evidence[]` entry `(record_id, revision)` must resolve to a memory record that carries an anchor; the record's anchors are its evidence's anchors | a record that cites an anchor-less or missing memory record |
-
-**No legacy migration.** Existing rows stay exactly as they are and are unanchored. Nothing back-fills `source_id` or `quote_span`, because a fabricated anchor is worse than a named gap.
-
-**The frame refuses an unanchored item.** An item whose anchor is missing, or whose hydrated bytes do not hash to its `span_digest`, is not packed. It is listed by id and domain in `completeness_flags.unanchored[]` (`2026-12-02-mind-frame-deterministic-assembly.md`). Every packed item carries its `source_id`, its `quote_span`, its domain label and its own version, so a reader can go from any frame line to the bytes.
-
-**`SectionHandle` is unchanged in Phase 1A.** The narrow reader returns rule and section items that already carry the span. Whether a handle itself gains the byte range is S6's decision (`2026-11-27-layered-knowledge-retrieval.md`).
-
-**Discarded-knowledge recall is registered, not built.** If `mod-mrs-longctx` or any automatic extraction is ever enabled, the practical recall rate of discarded knowledge is registered as a metric separate from anchor fidelity. That is a Phase 2 `DistillationMod` obligation; nothing in Phase 1A extracts or discards.
+The standing decision and implementation evidence for the delivered subset are in
+`../../implemented/architecture/2026-12-02-provenance-anchors-across-kmc.md`. That record is authoritative for what runs now. This record retains only the unfinished proposal and acceptance below.
 
 ## Alternatives considered
 
@@ -47,12 +26,8 @@ Without a decision an anchor-less record packs silently, the first invariant can
 
 ## Acceptance criteria
 
-- A Fact put without `source_anchor.extensions.mindcore` is refused with a named reason; a memory capture whose `provenance_json` lacks `source_id` or `quote_span` is refused with a named reason; a Cognition record citing an anchor-less memory record is refused by proposal validation.
-- An existing anchor-less record produces a frame whose `completeness_flags.unanchored[]` names it; the frame is not an error and the item is not packed.
-- An anchor round trip: the bytes hydrated through a packed item's `quote_span` hash to its `span_digest`; a tampered range fails hydration.
 - Every packed frame item carries `source_id`, `quote_span`, a domain label and its own version.
 - Track U's provenance check passes 100% on the Stage 1 fixture set, and the existing anchor-less fixtures still assemble a frame with `unanchored[]` populated.
-- No migration touches an existing row's payload or provenance.
 
 ## Risks
 
