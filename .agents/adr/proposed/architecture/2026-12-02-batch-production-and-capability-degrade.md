@@ -53,7 +53,7 @@ The standing decision and implementation evidence for the delivered subset are i
 - Declared-key fixture: the Stage 1 set carries an admitted read-set fixture of two live rows with one declared authority key and different digests; U2 sets `conflict_pending` on it and packs neither; the pair is seeded beside the gate for the benchmark's store, and no production path writes a duplicate authority.
 - The Stage 1 asset load is one fixture-producer run per family per arm; each arm's load is judged against the frozen expected-state manifest — every item loaded with its canonical bytes and marker state, or skipped by an allowed skip with its reason, pass or fail recorded per arm — and equality between arms' canonical post-load bytes and marker state is additional evidence; the frozen manifest digest — not a load receipt — is what the pre-registration records.
 - Phase 1A builds no long-context engine, no bulk staging area, no model call on the ingest path, no product batch path (`BatchReceipt`, sequential fallback) and no `DistillationMod` slot (grep-able).
-- These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner.
+- The unfinished Stage 1 and benchmark criteria above appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner; the delivered batch criteria belong to the same-name implemented record.
 
 ## Risks
 
