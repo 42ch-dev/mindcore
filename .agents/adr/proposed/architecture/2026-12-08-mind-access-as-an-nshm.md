@@ -3,7 +3,7 @@
 Status: proposed — the only application that took the TypeScript form is a Native Shell application whose script runtime has no N-API and no `process.dlopen`, so the addon has no host to load it, and the capabilities that application asks for exist in the workspace but not as one exported surface with per-capability features, a caller per principal, paginated reads, an idempotency key on every write and a migrating `open`
 Date: 2026-12-08
 Class: architecture
-Scope: The crate that carries the Mind access surface into a Native Shell application — its package name, its registration entry and specifier, its Cargo features, its declared `nsh-core` version, the client and Mind operations it exports, the principal and provenance rules those operations obey, the durability contract of `open` and of every write, its boundaries, and the retirement of the Node addon
+Scope: The crate that carries the Mind access surface into a Native Shell application — its package name, its registration entry and specifier, its Cargo features, the machine-owned host dependency, the client and Mind operations it exports, the principal and provenance rules those operations obey, the durability contract of `open` and of every write, its boundaries, and the retirement of the Node addon
 Related: `2026-12-08-base-runs-on-the-host-executor.md`, `2026-11-25-three-delivery-forms.md`, `2026-12-05-public-crate-release-boundary.md`, `2026-11-24-release-pipeline.md`, `2026-11-20-embedded-sqlite-storage.md`, `2026-11-21-principal-routing.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-11-25-one-surface-serves-many-minds.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-28-grants-list-admin-scope-and-cursor.md`, `2026-11-25-create-default-grant-set.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `https://github.com/42ch-dev/mindcore/issues/87`
 
 ## Problem
@@ -18,9 +18,10 @@ What the consumer asks for is one crate it links, not an addon. Most of it exist
 - **Idempotency exists below the facade, not on every write.** The memory receipt carries an `idempotency_key` (`crates/mindcore-sqlite/src/repository.rs:686`) and the Knowledge gate records a caller request id with a receipt that answers `committed`, `incomplete`, `in_flight` or `unknown` (`crates/mindcore-runtime/src/scoped_read.rs:128-150`), but a caller that replays after a crash has no key to present on every write, and a repeated put is refused before the store runs (`2026-11-27-machine-owned-knowledge-writes.md`).
 - **`open` does not migrate forward; it refuses and is recreated.** `MindStore::open` applies pending embedded files and refuses a database that diverges: "There is no upgrade, downgrade or data-movement path: a refused database is recreated, not converted" (`crates/mindcore-sqlite/src/store.rs:101`; `docs/storage-compatibility.md`). A revision bump that leaves a consumer's memory behind is not an upgrade.
 
-And the crate an application links must not carry a transport. `spoke-connect` brings a large `libp2p`
-closure into `mindcore-runtime` unconditionally. An nshm that opens no socket links none of it; the
-machine dependency graph, not a count in this ADR, is authoritative.
+And the crate an application links must not carry a transport by default. The resolved
+`spoke-connect` dependency is optional and enabled by the `serving` feature in
+`crates/mindcore-runtime/Cargo.toml`; the machine dependency graph, not a count in this ADR, is
+authoritative. An nshm that opens no socket links none of it.
 
 ## Proposal
 

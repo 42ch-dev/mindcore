@@ -109,7 +109,13 @@ release pull request can open, so a workspace that already reads a prerelease ca
 version again. Take the target from the configuration, not from this page:
 
 ```bash
-# target_version is read from the release configuration, never copied from prose
+set -e
+# Read the core from the workspace configuration; the maintainer chooses only
+# the prerelease identifier. Validate the result before dispatching.
+core="$(node tooling/release/next-version.mjs --current)"
+read -r -p "Prerelease identifier: " identifier
+target_version="${core}-${identifier}"
+node tooling/release/next-version.mjs "$target_version" --prerelease
 gh workflow run new-release.yml --ref main -f version="$target_version" -f prerelease=true
 ```
 

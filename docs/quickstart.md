@@ -22,10 +22,12 @@ It is a guided path, not a complete API reference. The record model is in
 
 ## Prerequisites
 
-- A stable Rust toolchain satisfying the edition and `rust-version` declared in `Cargo.toml`.
+- A stable Rust toolchain that satisfies the edition declared in `Cargo.toml`. That manifest
+  owns any `rust-version` floor if one is introduced; this guide does not declare a separate one.
 - A C toolchain (`cc`) the build can run. The workspace's `sqlx` configuration enables bundled
   SQLite, so SQLite is compiled from the source `libsqlite3-sys` vendors; no system SQLite library
   is linked or needs to be installed.
+- Node.js with `node:fs` support, used by the configuration-reading helper below.
 - `sqlite3` CLI and `sqlx-cli` only if you also run the repository checks.
 
 ## Run the example first
@@ -46,27 +48,50 @@ construct; the rest of this page walks through every step.
 
 ## Add the dependency
 
-```toml
-[dependencies]
-# The facade has no supported implementation release yet, so the whole mindcore family comes
-# from this repository at one revision: a registry mindcore-base beside a git mindcore-runtime
-# would be a second copy of the same crate, and the facade would not accept its types.
-mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
-mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
-mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
+Let Cargo write the host manifest so dependency requirements stay machine-owned. Run this from
+the host crate, then use the same checkout's `crates/mindcore-runtime/Cargo.toml` and `Cargo.lock`
+to review what resolved:
+
+```sh
+set -e
+: "${MIND_CORE_CHECKOUT:?Set this to the Mindcore checkout root}"
+command -v node >/dev/null
+
+workspace_dependency() {
+  node -e '
+    const fs = require("node:fs");
+    const text = fs.readFileSync(process.argv[1], "utf8");
+    const section = text.match(/\[workspace\.dependencies\]([\s\S]*?)(?=\n\[|$)/)?.[1];
+    const entry = section?.match(new RegExp(`^${process.argv[2]}\\s*=\\s*"([^"]+)"`, "m"))?.[1];
+    if (!entry) throw new Error(`No workspace requirement for ${process.argv[2]}`);
+    process.stdout.write(entry);
+  ' "$1" "$2"
+}
+
+cargo add mindcore-base mindcore-sqlite mindcore-runtime \
+  --git https://github.com/42ch-dev/mindcore
+cargo add spoke-operations@"$(workspace_dependency "$MIND_CORE_CHECKOUT/Cargo.toml" spoke-operations)" \
+  spoke-schemas@"$(workspace_dependency "$MIND_CORE_CHECKOUT/Cargo.toml" spoke-schemas)"
+cargo add tokio --features macros,rt-multi-thread
+cargo add serde_json
 ```
 
-This is the Mindcore dependency boundary, not a complete application manifest. The runnable
-example's full dependency set is owned by `crates/mindcore-runtime/Cargo.toml` and resolved in
-`Cargo.lock`; use that manifest when building the example rather than copying third-party pins
-into prose.
+The first command keeps the Mindcore family on one Git revision. The helper reads the SPOKE
+requirements from the supplied checkout's `Cargo.toml`, so `cargo add` cannot choose a different
+cohort and this page carries no version pin. Tokio's features are stated because they are runtime
+behavior the example needs, not a version: `macros` supplies the entry-point macro and
+`rt-multi-thread` supplies the executor. Cargo selects versions; it does not infer the checkout's
+feature requirements.
 
 `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` have published registry implementations.
 The facade and its remaining public dependencies do not yet have a supported stable cohort;
 until `tooling/release/` publishes one, Git is the only source for the whole family. The
 checkout's `Cargo.toml` owns its preparation version, `Cargo.lock` owns the resolved revision,
 and [docs/releasing.md](releasing.md) describes the release authority. Mixing registry and Git
-members would load two copies of the same types.
+members of either the Mindcore family or the SPOKE cohort would load two copies of the same types.
+A host does not need `mindcore-spi`, `mindcore-knowledge` or `mindcore-spoke` directly unless its
+own code imports them. The complete runnable example remains
+`crates/mindcore-runtime/examples/mind_facade.rs`.
 
 ## 1. Create a Mind
 

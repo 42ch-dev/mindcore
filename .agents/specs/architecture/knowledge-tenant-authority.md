@@ -90,8 +90,8 @@ admitted namespace is inserted over it). Three properties together make the tena
    id and the dependency list are the only caller members this iteration reads (§3), and none of them
    selects an authority database.
 
-`scope_matches_admission` compares `scope_id` and `viewpoint` only
-(`responder.rs:590-592`), so the binding is not part of the equality check — property 1 and 2 carry
+`scope_matches_admission` in the resolved `responder` module compares `scope_id` and `viewpoint` only,
+so the binding is not part of the equality check — property 1 and 2 carry
 the guarantee, and the store re-applies the shape rule to whatever scope it receives.
 
 #### 1.5 Layout, opening and connection policy
@@ -542,9 +542,9 @@ a row, and a `published` claim cannot coincide with a live row because a claimed
 
 #### 5.1 Shape
 
-Export is a daemon subcommand, not a wire operation: the protocol has no knowledge export operation
-(`responder.rs:340-345`), and an export over the wire would need an authorization rule the ADR does
-not ask for. The operator already holds the files, so OS permissions are the authority.
+Export is a daemon subcommand, not a wire operation: the resolved `responder` has no knowledge
+export operation, and adding one would require an authorization rule the ADR does not ask for. The
+operator already holds the files, so OS permissions are the authority.
 
 ```
 mindcore-daemon export --config <path> --tenant <id> --collection <collection> \

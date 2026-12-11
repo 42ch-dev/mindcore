@@ -26,9 +26,10 @@
 - Version authority: machine configuration is the only source of dependency, host, toolchain
   and release versions — `Cargo.toml`, `Cargo.lock`, workflow/toolchain files and release tags.
   README, `docs/`, specs, ADR and knowledge MUST NOT copy scalar version pins, version-derived
-  counts or version-pinned source line numbers. Name the symbol or behavior and link the owning
-  machine file. Historical release identity belongs to the repository's tags/releases, not a
-  restated number. Until upstream MStar lint enforces this (btspoony/mstar-harness#1132), authors
+  counts, copied membership lists or version-pinned source line numbers. Name the symbol or behavior
+  and link the owning machine file. Historical release identity belongs to the repository's
+  tags/releases, not a restated number. Until upstream MStar lint enforces this
+  (btspoony/mstar-harness#1132), authors
   and reviewers enforce it manually; a documentation comparison check must not become a second
   authority.
 - Do not restate `CONTRIBUTING.md` or `CHANGELOG.md` in either README; link to them.
