@@ -3142,26 +3142,6 @@ mod tests {
         );
         gate.release();
 
-        let mut observed = None;
-        for _ in 0..500 {
-            let states = fixture.store.attempt_states().expect("attempt states");
-            let added: Vec<_> = states
-                .into_iter()
-                .filter(|observation| !before.contains(&observation.attempt_id))
-                .collect();
-            if !added.is_empty() {
-                observed = Some(added);
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let added = observed.expect("the cancelled attempt was created");
-        assert!(
-            added.iter().all(|observation| {
-                observation.state == mindcore_knowledge::store::AttemptState::Revoked
-            }),
-            "the cancelled attempt stayed live: {added:?}"
-        );
         let mut drained = false;
         for _ in 0..500 {
             if live.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -3172,7 +3152,23 @@ mod tests {
         }
         assert!(
             drained,
-            "the registration outlived the revocation and then drained"
+            "the cancelled mint worker did not finish after release"
+        );
+
+        // The registration is dropped after the in-job discard, so a drained registry is the
+        // happens-before boundary that makes the attempt's Revoked state visible. Waiting for the
+        // first sighting of the row races the worker and can observe it Live.
+        let states = fixture.store.attempt_states().expect("attempt states");
+        let added: Vec<_> = states
+            .into_iter()
+            .filter(|observation| !before.contains(&observation.attempt_id))
+            .collect();
+        assert!(!added.is_empty(), "the cancelled attempt was created");
+        assert!(
+            added.iter().all(|observation| {
+                observation.state == mindcore_knowledge::store::AttemptState::Revoked
+            }),
+            "the cancelled attempt stayed live: {added:?}"
         );
     }
 
