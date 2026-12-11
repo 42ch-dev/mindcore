@@ -68,11 +68,12 @@ versions, [release tags](https://github.com/42ch-dev/mindcore/tags) carry publis
 [`tooling/semver/check.mjs`](tooling/semver/check.mjs) checks the policy. This page restates none of
 them.
 
-A host takes every mindcore crate from one source — the registry where a supported release exists,
-otherwise one git revision, `{ git = "https://github.com/42ch-dev/mindcore" }` — so no host holds
-two copies of the same types.
+A host takes the whole mindcore family from one source: use the registry only when a supported
+release of the family exists, otherwise use one git revision,
+`{ git = "https://github.com/42ch-dev/mindcore" }`. Do not select registry and Git separately per
+crate, or a host can hold two copies of the same types.
 
-| Crate | Visibility | Stability promise | Consumed as |
+|| Crate | Visibility | Stability promise | Source authority |
 | --- | --- | --- | --- |
 | `mindcore-base` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-spi` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |

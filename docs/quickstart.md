@@ -22,7 +22,8 @@ It is a guided path, not a complete API reference. The record model is in
 
 ## Prerequisites
 
-- A stable Rust toolchain satisfying the edition and `rust-version` declared in `Cargo.toml`.
+- A stable Rust toolchain that satisfies the edition declared in `Cargo.toml`. That manifest
+  owns any `rust-version` floor if one is introduced; this guide does not declare a separate one.
 - A C toolchain (`cc`) the build can run. The workspace's `sqlx` configuration enables bundled
   SQLite, so SQLite is compiled from the source `libsqlite3-sys` vendors; no system SQLite library
   is linked or needs to be installed.
@@ -56,10 +57,19 @@ mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 ```
 
-This is the Mindcore dependency boundary, not a complete application manifest. The runnable
-example's full dependency set is owned by `crates/mindcore-runtime/Cargo.toml` and resolved in
-`Cargo.lock`; use that manifest when building the example rather than copying third-party pins
-into prose.
+The snippet above is the Mindcore dependency boundary. The complete walkthrough also imports
+these crates directly; declare them in the host manifest and take their requirements from the
+same checkout's `crates/mindcore-runtime/Cargo.toml`, never from a version copied into prose:
+
+- `spoke-operations`
+- `spoke-schemas`
+- `tokio`
+- `serde_json`
+
+A host does not need `mindcore-spi`, `mindcore-knowledge` or `mindcore-spoke` directly unless its
+own code imports them. The complete runnable example remains
+`crates/mindcore-runtime/examples/mind_facade.rs`; its manifest and `Cargo.lock` own the resolved
+requirements.
 
 `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` have published registry implementations.
 The facade and its remaining public dependencies do not yet have a supported stable cohort;

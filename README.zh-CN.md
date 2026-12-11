@@ -63,10 +63,11 @@ checkout 构建——它们是本仓库的交付表面与自用测试 crate，�
 [`tooling/semver/check.mjs`](tooling/semver/check.mjs) 检查该策略。
 本页不重复其中任何一个。
 
-宿主从同一个来源取整个 mindcore family——已有受支持发布时取 registry，否则取同一个 git revision，
-`{ git = "https://github.com/42ch-dev/mindcore" }`——因此没有宿主会持有同一套类型的两份副本。
+宿主必须从同一个来源引入整个 mindcore family：只有存在受支持的 family 发布时才使用 registry，
+否则使用同一个 git revision，`{ git = "https://github.com/42ch-dev/mindcore" }`。不要逐个 crate
+混用 registry 与 Git，否则宿主可能持有同一份类型的两份副本。
 
-| crate | 可见性 | 稳定性承诺 | 消费方式 |
+| crate | 可见性 | 稳定性承诺 | 版本来源 |
 | --- | --- | --- | --- |
 | `mindcore-base` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
 | `mindcore-spi` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
