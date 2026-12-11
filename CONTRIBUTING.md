@@ -51,8 +51,11 @@ ADR fails before merge. A main push always runs the full suite: it has no base t
 
 Workspace tests run under `tooling/ci/test-supervisor.sh`. It preserves the command's output and
 exit status, applies the documented credential masking, and on its deadline retains process/thread
-diagnostics before terminating the supervised tree. A hang must be fixed at its owning test or
-synchronization boundary; a longer timeout or a manual waiver is not a root-cause fix.
+diagnostics before terminating the supervised tree. CI builds test binaries with `--no-run` under a
+compile budget, then executes the unchanged workspace under a separate deadline. Pull requests use
+nextest's process-per-test isolation and a 360-second per-test bound; doctests run separately under
+the same supervisor. A hang must be fixed at its owning test or synchronization boundary; a longer
+timeout, retry or manual waiver is not a root-cause fix.
 
 A pull request or merge-queue entry runs `cargo nextest run` under the supervisor with the `ci`
 profile in `.config/nextest.toml`: one process per test, no retries, no fail-fast, a 360-second
