@@ -285,6 +285,26 @@ pub trait WorkflowBinding: Send + Sync {
         fills: &[RecordFill],
     ) -> Result<(), SpiError>;
 
+    /// The opt-in reasoner-driven settlement ports, when this binding serves them.
+    ///
+    /// Declared with a default so Cargo's additive feature resolution never leaves an impl
+    /// incomplete: a binding compiled without the leg answers `None`, and the refusal belongs to
+    /// the workflow at the call rather than to a trait item another crate cannot see.
+    #[cfg(feature = "deliberation")]
+    fn deliberation(&self) -> Option<&dyn DeliberationBinding> {
+        None
+    }
+}
+
+/// The reasoner-driven settlement ports, opted into beside the persistence seam.
+///
+/// Kept off [`WorkflowBinding`] because a binding may be built without the leg — a
+/// persistence-only host, or another crate's feature set — and features are additive per crate:
+/// one dependent enabling this crate's `deliberation` must not require an item that a binding
+/// built elsewhere cannot provide.
+#[cfg(feature = "deliberation")]
+#[async_trait]
+pub trait DeliberationBinding: WorkflowBinding {
     /// Read one deliberation snapshot: the subject's authorized memory page
     /// and the caller's admitted holder carrier, on one transaction.
     ///
@@ -294,7 +314,6 @@ pub trait WorkflowBinding: Send + Sync {
     /// there is no page to read: the snapshot serves an empty memory page, and
     /// the space-level revalidation and unsettled-intent checks run in place of
     /// the subject-level pair.
-    #[cfg(feature = "deliberation")]
     async fn deliberate_snapshot(
         &self,
         principal: &Principal,
@@ -322,7 +341,6 @@ pub trait WorkflowBinding: Send + Sync {
     /// it: the write's actual or uncertain outcome is preserved even when it
     /// lands after `deadline`. The wait for SQLite's own write lock inside the
     /// begin is outside the bound.
-    #[cfg(feature = "deliberation")]
     async fn commit_cognition(
         &self,
         principal: &Principal,
@@ -334,6 +352,16 @@ pub trait WorkflowBinding: Send + Sync {
         cited: &[CitedRecord],
         deadline: std::time::Instant,
     ) -> Result<u64, SpiError>;
+}
+
+/// The refusal a binding that does not serve the reasoner-driven settlement leg answers with.
+#[cfg(feature = "deliberation")]
+fn deliberation_unavailable() -> SpiError {
+    SpiError::Settlement(SpokeReject {
+        code: SpokeRejectCode::CapabilityPortMissing,
+        message: "deliberation is unavailable on this workflow binding".to_owned(),
+        details: None,
+    })
 }
 
 /// One deliberation read: the subject's authorized memory page and the holder
@@ -1106,8 +1134,10 @@ impl SpiMindWorkflows {
         caps: &MindCapabilities<'_>,
         deadline: Instant,
     ) -> Result<DeliberateOutcome, SpiError> {
-        let snapshot = self
-            .binding
+        let Some(deliberation) = self.binding.deliberation() else {
+            return Err(deliberation_unavailable());
+        };
+        let snapshot = deliberation
             .deliberate_snapshot(
                 principal,
                 request.space_id,
@@ -1184,8 +1214,7 @@ impl SpiMindWorkflows {
         let stored = serde_json::to_value(&record)
             .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
         ensure_time_left(deadline)?;
-        let mind_state_version = self
-            .binding
+        let mind_state_version = deliberation
             .commit_cognition(
                 principal,
                 request.space_id,
@@ -2804,7 +2833,11 @@ mod tests {
         ) -> Result<Option<String>, SpiError> {
             unreachable!("this double serves recall only")
         }
+    }
 
+    #[cfg(feature = "deliberation")]
+    #[async_trait]
+    impl DeliberationBinding for RefusingBinding {
         async fn deliberate_snapshot(
             &self,
             _principal: &Principal,

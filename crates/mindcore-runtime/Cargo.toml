@@ -12,8 +12,11 @@ include = ["src/**/*.rs", "src/schemas/*.json", "Cargo.toml", "LICENSE"]
 default = ["deliberation"]
 # The reasoner-driven settlement leg (`Mind::deliberate`); a persistence-only host turns it off.
 deliberation = ["mindcore-spi/deliberation", "mindcore-spoke/deliberation"]
-# The Connect serving surface is opt-in: the default crate links no transport.
+# The Connect serving surface is opt-in: the default crate links no transport. The served
+# dispatch registers and runs the deliberation route, so serving carries the leg it dispatches:
+# `default-features = false, features = ["serving"]` is the configuration hosts already declare.
 serving = [
+    "deliberation",
     "mindcore-spoke/serving",
     "mindcore-sqlite/serving",
     "dep:spoke-connect",

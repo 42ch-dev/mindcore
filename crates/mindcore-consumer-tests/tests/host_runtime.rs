@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use mindcore_runtime::{
     workflow_reject, AbsorbSnapshot, Blocking, BlockingJoin, BlockingOutcome, CaptureOutcome,
-    CitedRecord, DeadlineTimer, DeliberateRequest, DeliberateSnapshot, Evidence, HostServices,
-    KnowledgeEntry, KnowledgeScope, MindCapabilities, MindStore, PageFact, PageVectors,
-    PolicyDecision, PolicyHook, Principal, Reasoner, RecallSnapshot, RecordFill, SettledRecord,
-    SettledRevision, SettlementDraft, SpiError, SpiMindWorkflows, SpokeRejectCode, SpokeResult,
-    StructuredReasonRequest, Timer, WorkflowBinding,
+    CitedRecord, DeadlineTimer, DeliberateRequest, DeliberateSnapshot, DeliberationBinding,
+    Evidence, HostServices, KnowledgeEntry, KnowledgeScope, MindCapabilities, MindStore, PageFact,
+    PageVectors, PolicyDecision, PolicyHook, Principal, Reasoner, RecallSnapshot, RecordFill,
+    SettledRecord, SettledRevision, SettlementDraft, SpiError, SpiMindWorkflows, SpokeRejectCode,
+    SpokeResult, StructuredReasonRequest, Timer, WorkflowBinding,
 };
 use serde_json::{json, Value};
 
@@ -208,7 +208,10 @@ impl WorkflowBinding for MockBinding {
     ) -> Result<Option<String>, SpiError> {
         unreachable!("the deadline journey does not update")
     }
+}
 
+#[async_trait]
+impl DeliberationBinding for MockBinding {
     async fn deliberate_snapshot(
         &self,
         _principal: &Principal,

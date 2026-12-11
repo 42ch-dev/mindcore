@@ -116,7 +116,7 @@ pub use mindcore_spi::{
     SettledRevision, SnapshotFact, SpiMindWorkflows, WorkflowBinding,
 };
 #[cfg(feature = "deliberation")]
-pub use mindcore_spi::{DeliberateRequest, DeliberateSnapshot};
+pub use mindcore_spi::{DeliberateRequest, DeliberateSnapshot, DeliberationBinding};
 // The record vocabulary a context pack and a validated proposal expose: a consumer reads a
 // pack's records and a cognition proposal without naming `spoke-schemas`.
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};

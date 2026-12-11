@@ -16,11 +16,12 @@ use serde_json::{json, Value};
 use mindcore_spi::{
     page_fact, snapshot_fact, AbsorbCandidateOutcome, AbsorbSnapshot, Blocking, BlockingOutcome,
     CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord, CognitiveTaskKind,
-    DeadlineTimer, DeliberateOutcome, DeliberateRequest, DeliberateSnapshot, DomainLens, Embedder,
-    EmbeddingIdentity, Evidence, HostServices, LensOutput, MindCapabilities, NoEmbeddings,
-    PageFact, PageVector, PageVectors, PolicyDecision, PolicyHook, ProposalDraft, Reasoner,
-    RecallSnapshot, Recommendation, RecordFill, SettledRecord, SettledRevision, SettlementDraft,
-    SnapshotFact, SpiError, SpiMindWorkflows, StructuredReasonRequest, Timer, WorkflowBinding,
+    DeadlineTimer, DeliberateOutcome, DeliberateRequest, DeliberateSnapshot, DeliberationBinding,
+    DomainLens, Embedder, EmbeddingIdentity, Evidence, HostServices, LensOutput, MindCapabilities,
+    NoEmbeddings, PageFact, PageVector, PageVectors, PolicyDecision, PolicyHook, ProposalDraft,
+    Reasoner, RecallSnapshot, Recommendation, RecordFill, SettledRecord, SettledRevision,
+    SettlementDraft, SnapshotFact, SpiError, SpiMindWorkflows, StructuredReasonRequest, Timer,
+    WorkflowBinding,
 };
 use spoke_operations::{validate_judgment_typed, SpokeRejectCode};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -400,7 +401,11 @@ impl WorkflowBinding for StubBinding {
     ) -> Result<Option<String>, SpiError> {
         unserved()
     }
+}
 
+#[cfg(feature = "deliberation")]
+#[async_trait]
+impl DeliberationBinding for StubBinding {
     async fn deliberate_snapshot(
         &self,
         _principal: &Principal,
@@ -546,7 +551,11 @@ impl WorkflowBinding for RefusingBinding {
     ) -> Result<Option<String>, SpiError> {
         unserved()
     }
+}
 
+#[cfg(feature = "deliberation")]
+#[async_trait]
+impl DeliberationBinding for RefusingBinding {
     async fn deliberate_snapshot(
         &self,
         _principal: &Principal,
@@ -1691,7 +1700,11 @@ impl WorkflowBinding for AbsorbDouble {
             .push(idempotency_key.to_string());
         Ok(self.settled_update.clone())
     }
+}
 
+#[cfg(feature = "deliberation")]
+#[async_trait]
+impl DeliberationBinding for AbsorbDouble {
     async fn deliberate_snapshot(
         &self,
         _principal: &Principal,
@@ -2707,7 +2720,11 @@ impl WorkflowBinding for DeliberateDouble {
     ) -> Result<Option<String>, SpiError> {
         unserved()
     }
+}
 
+#[cfg(feature = "deliberation")]
+#[async_trait]
+impl DeliberationBinding for DeliberateDouble {
     async fn deliberate_snapshot(
         &self,
         _principal: &Principal,

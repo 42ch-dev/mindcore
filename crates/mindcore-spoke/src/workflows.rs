@@ -19,14 +19,14 @@ use mindcore_base::ir::{
     CandidateState, MemoryGrantRow, MemoryJournalRow, MemoryRepository, ReceiptKey, ReceiptRead,
     ReceiptState,
 };
-#[cfg(feature = "deliberation")]
-use mindcore_spi::DeliberateSnapshot;
 use mindcore_spi::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
     CapturedCandidate, CitedRecord, EmbeddingIdentity, PageFact, PageVector, PageVectors,
     RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact, SpiError,
     WorkflowBinding,
 };
+#[cfg(feature = "deliberation")]
+use mindcore_spi::{DeliberateSnapshot, DeliberationBinding};
 #[cfg(feature = "deliberation")]
 use mindcore_sqlite::{append_cognition, read_carrier_header, read_entry, StoreError};
 use mindcore_sqlite::{
@@ -1455,6 +1455,14 @@ impl WorkflowBinding for MemoryWorkflowBinding {
     }
 
     #[cfg(feature = "deliberation")]
+    fn deliberation(&self) -> Option<&dyn DeliberationBinding> {
+        Some(self)
+    }
+}
+
+#[cfg(feature = "deliberation")]
+#[async_trait]
+impl DeliberationBinding for MemoryWorkflowBinding {
     async fn deliberate_snapshot(
         &self,
         principal: &Principal,
@@ -1526,7 +1534,6 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         )))
     }
 
-    #[cfg(feature = "deliberation")]
     async fn commit_cognition(
         &self,
         principal: &Principal,
