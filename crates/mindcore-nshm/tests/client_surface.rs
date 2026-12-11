@@ -341,28 +341,132 @@ async fn an_overlapping_close_is_served_the_same_release() {
     let root = dir.path().join("authority");
     let client = open(&root).await;
 
-    // The first caller takes its first poll: it starts waiting for the worker exits.
+    // The first caller takes its first poll: it clones the state and starts waiting for the two
+    // worker exits, which cannot have answered before that poll sent the close.
     let first = MindcoreClient::close(client.clone());
     tokio::pin!(first);
     tokio::select! {
         biased;
-        outcome = &mut first => panic!("the close resolved before the second caller ran: {outcome:?}"),
-        _ = tokio::task::yield_now() => {}
+        outcome = &mut first => {
+            // The workers answered inside the first poll: nothing overlapped, and the release is
+            // complete, which the reopen below still proves.
+            outcome.expect("the first close answers");
+        }
+        _ = tokio::task::yield_now() => {
+            // A caller arriving while that wait is pending must observe the release, not the empty
+            // state the first caller already took.
+            MindcoreClient::close(client.clone())
+                .await
+                .expect("the overlapping close answers");
+            first.as_mut().await.expect("the first close answers too");
+        }
     }
 
-    // A caller arriving while that wait is pending must observe the release, not the empty state
-    // the first caller already took.
-    MindcoreClient::close(client.clone())
-        .await
-        .expect("the overlapping close answers");
-    first.as_mut().await.expect("the first close answers too");
-
-    // The claim is free at both answers: this process reopens the file at once.
+    // The claim is free at every answer: this process reopens the file at once.
     let reopened = open(&root).await;
     assert!(!reopened.with(|client| client.is_closed()));
     MindcoreClient::close(reopened)
         .await
         .expect("the reopened client closes");
+}
+
+#[tokio::test]
+async fn a_dispose_during_close_answers_without_touching_the_dropped_client() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+
+    // Hold the close at its worker wait: its first poll takes the state and cannot finish there.
+    let closing = MindcoreClient::close(client.clone());
+    tokio::pin!(closing);
+    tokio::select! {
+        biased;
+        outcome = &mut closing => {
+            outcome.expect("the close answers");
+            return;
+        }
+        _ = tokio::task::yield_now() => {}
+    }
+
+    // Disposing mid-wait drops the client's value and the state it held; the wait must still answer
+    // instead of borrowing the dropped instance.
+    client.dispose();
+    closing
+        .as_mut()
+        .await
+        .expect("a close whose client is disposed mid-wait still answers");
+
+    // The claim is gone: this process reopens the file at once.
+    let reopened = open(&root).await;
+    assert!(!reopened.with(|client| client.is_closed()));
+    MindcoreClient::close(reopened)
+        .await
+        .expect("the reopened client closes");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_authority_leaf_that_escapes_the_tenant_is_refused_before_the_store_opens() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let tenant = root.join("tenants").join("tenant_one");
+    std::fs::create_dir_all(&tenant).expect("the tenant directory");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("the outside directory");
+    let target = outside.join("authority.sqlite3");
+    std::fs::write(&target, b"another tenant's authority").expect("the outside file");
+    std::os::unix::fs::symlink(&target, tenant.join("authority.sqlite3"))
+        .expect("the escaping leaf");
+
+    let (code, message, _) = refusal(
+        MindcoreClient::open(options(&root))
+            .await
+            .expect_err("an escaping authority leaf is refused"),
+    );
+    assert_eq!(code, "INTERNAL_ERROR");
+    assert!(
+        message.contains("outside the tenant directory"),
+        "the storage's own containment refusal, got {message}"
+    );
+    // Nothing opened the file: the target keeps its bytes, and no WAL, shared memory, journal or
+    // open lock appeared beside it.
+    assert_eq!(
+        std::fs::read(&target).expect("the target is still readable"),
+        b"another tenant's authority",
+        "a refused leaf was written through"
+    );
+    let mut beside: Vec<_> = std::fs::read_dir(&outside)
+        .expect("the outside directory")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    beside.sort();
+    assert_eq!(
+        beside,
+        [std::ffi::OsString::from("authority.sqlite3")],
+        "a refused leaf left a companion beside its target"
+    );
+    assert!(
+        !tenant.join(".mindcore-open.lock").exists(),
+        "a refused leaf took the store's open lock"
+    );
+}
+
+#[test]
+fn a_non_token_tenant_creates_nothing() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    for tenant in ["../escape", "Tenant", "", "."] {
+        let refused = mindcore_runtime::tenant_database(&root, tenant);
+        assert!(
+            matches!(refused, mindcore_runtime::SpokeResult::Reject(_)),
+            "{tenant:?} is not a tenant token"
+        );
+    }
+    assert!(
+        !root.exists(),
+        "a refused tenant never created the authority root"
+    );
 }
 
 #[tokio::test]

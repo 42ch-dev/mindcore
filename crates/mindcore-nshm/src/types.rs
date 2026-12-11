@@ -14,7 +14,7 @@ use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
 
 use crate::error::{
     MindcoreRefusal, RefusalProbe, SpokeRejectCode, disposed, handle_closed, invalid_input,
-    reject_to_js_error, resolve, store_refusal, tenant_root_refusal,
+    reject_to_js_error, resolve, store_refusal,
 };
 use crate::services::host_services;
 
@@ -171,9 +171,10 @@ impl MindcoreClient {
         let services = host_services();
         // The store claims this process's exclusive ownership of the authority database before the
         // tenant cache opens anything: a second open is refused before any tenant work runs, and
-        // the claim lasts until the worker `close` awaits exits.
-        let database = tenant_database(Path::new(&authority_root), &tenant)
-            .map_err(|error| tenant_root_refusal(&authority_root, &error))?;
+        // the claim lasts until the worker `close` awaits exits. The path itself is resolved by the
+        // storage's own rules, so an escaping or non-regular leaf is refused before any open,
+        // lock, checkpoint or migration.
+        let database = resolve(tenant_database(Path::new(&authority_root), &tenant))?;
         let store = MindStore::open_with_services(&database, services.clone())
             .await
             .map_err(|error| store_refusal("STORE_OPEN_FAILED", error))?;
@@ -344,8 +345,12 @@ impl MindcoreClient {
         // waits for the worker is served that same acknowledgement instead of a premature answer.
         let tenant = state.tenant.connection.close().await;
         let store = state.store.connection().close().await;
-        // The workers exited: the caches may drop now without stranding a connection.
-        this.with_mut(|client| client.state.take());
+        // The workers exited: the caches may drop now without stranding a connection. A client
+        // disposed during the wait already dropped them with its value, and a disposed instance
+        // refuses every borrow, so only a live one releases here.
+        if !this.is_disposed() {
+            this.with_mut(|client| client.state = None);
+        }
         tenant
             .and(store)
             .map_err(|error| store_refusal("STORE_CLOSE_FAILED", error))

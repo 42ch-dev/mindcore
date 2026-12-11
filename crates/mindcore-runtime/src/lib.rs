@@ -30,7 +30,7 @@ mod serving;
 #[cfg(feature = "serving")]
 pub mod tools;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mindcore_base::cognition::LastCommitted;
@@ -58,9 +58,13 @@ pub use mindcore_base::knowledge::KnowledgeScope;
 pub use mindcore_spoke::entry::activation;
 pub use mindcore_spoke::entry::TenantRepos;
 pub use mindcore_spoke::Cognition;
-// The storage refusals the host maps itself: a refused open or close keeps the storage's own
-// classification instead of being recognized by its message text.
-pub use mindcore_sqlite::{KnowledgeEntryPage, MindStore, TenantAuthorities, TenantDb};
+// The storage refusals and leaf rules the host applies itself: a refused open or close keeps the
+// storage's own classification, and a path is judged by the same rules the tenant cache uses
+// instead of being recognized by message text.
+pub use mindcore_sqlite::{
+    directory_leaf, is_tenant_token, regular_file_leaf, storage_leaf, KnowledgeEntryPage,
+    MindStore, TenantAuthorities, TenantDb,
+};
 pub use mindcore_sqlite::{SchemaRefusal, SchemaRefusalKind, StoreError};
 pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
 pub use spoke_schemas::Principal;
@@ -145,24 +149,60 @@ pub fn authority_database(tenant: &TenantDb) -> std::path::PathBuf {
 
 /// The authority database a tenant resolves to under `root`, before the tenant cache opens it.
 ///
-/// A host that must take the store's ownership claim before the tenant cache runs asks here: the
-/// directory is created and canonical, it is the same direct child of `<root>/tenants` the cache
-/// serves, and a link out of the root is refused rather than followed. An existing database leaf
-/// keeps its resolved path, so the store and the tenant's own connection still name one file.
-pub fn tenant_database(root: &Path, tenant: &str) -> std::io::Result<std::path::PathBuf> {
-    let tenants = root.join("tenants");
-    std::fs::create_dir_all(&tenants)?;
-    let tenants = std::fs::canonicalize(&tenants)?;
-    let directory = tenants.join(tenant);
-    std::fs::create_dir_all(&directory)?;
-    if std::fs::canonicalize(&directory)? != directory {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "the tenant directory is a link or resolves outside the tenant root",
-        ));
+/// A host that must take the store's ownership claim before the tenant cache runs asks here, and
+/// the answer is the cache's own: a tenant that is not a token creates nothing, the directory is a
+/// canonical direct child of `<root>/tenants` and never a link out of it, and the leaf is the
+/// storage's regular file resolving inside that directory. A leaf that would escape is refused
+/// here — before the store opens the file, takes its lock, checkpoints or migrates anything.
+pub fn tenant_database(root: &Path, tenant: &str) -> SpokeResult<PathBuf> {
+    if !is_tenant_token(tenant) {
+        return unopenable(
+            &root.join("tenants").join(tenant),
+            &format!("{tenant:?} is not a tenant id: `^[a-z0-9][a-z0-9_-]{{0,62}}$`"),
+        );
     }
-    let leaf = directory.join(AUTHORITY_DATABASE);
-    Ok(std::fs::canonicalize(&leaf).unwrap_or(leaf))
+    let tenants = root.join("tenants");
+    if let SpokeResult::Reject(reject) = directory_leaf(&tenants) {
+        return SpokeResult::Reject(reject);
+    }
+    let tenants = match std::fs::canonicalize(&tenants) {
+        Ok(canonical) => canonical,
+        Err(error) => return unopenable(&tenants, &error.to_string()),
+    };
+    let directory = tenants.join(tenant);
+    if let SpokeResult::Reject(reject) = directory_leaf(&directory) {
+        return SpokeResult::Reject(reject);
+    }
+    match std::fs::canonicalize(&directory) {
+        Ok(canonical) if canonical == directory => {}
+        Ok(_) => {
+            return unopenable(
+                &directory,
+                "the tenant directory is a link or resolves outside the tenant root",
+            );
+        }
+        Err(error) => return unopenable(&directory, &error.to_string()),
+    }
+    let leaf = match storage_leaf(&directory, AUTHORITY_DATABASE) {
+        SpokeResult::Ok(leaf) => leaf,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match regular_file_leaf(&leaf) {
+        SpokeResult::Ok(()) => SpokeResult::Ok(leaf),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// One tenant path the storage would not open, refused exactly as the tenant cache refuses it.
+fn unopenable<T>(path: &Path, reason: &str) -> SpokeResult<T> {
+    SpokeResult::Reject(SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: format!(
+            "the tenant authority {} could not be opened: {reason}",
+            path.display()
+        ),
+        details: None,
+    })
 }
 
 /// The host's current-view policy for a served `assemble`: the same `mindcore_append_order`

@@ -330,15 +330,6 @@ fn store_error(reason: &str, retry_class: &str, error: &StoreError) -> JsError {
         .with("details", details(reason, retry_class))
 }
 
-/// The refusal a host root the file system would not prepare answers.
-pub(crate) fn tenant_root_refusal(root: &str, error: &std::io::Error) -> JsError {
-    JsError::Error(format!(
-        "the authority root {root} could not be prepared: {error}"
-    ))
-    .with_code(SpokeRejectCode::InternalError.js_name())
-    .with("details", details("AUTHORITY_ROOT_UNWRITABLE", "terminal"))
-}
-
 /// The `details` every refusal this module raises itself carries.
 fn details(reason: &str, retry_class: &str) -> JsonValue {
     JsonValue::Object(
