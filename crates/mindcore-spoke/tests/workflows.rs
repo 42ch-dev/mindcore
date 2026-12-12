@@ -66,10 +66,13 @@ enum SideEffect {
     /// Moves every record and poisons one record's new-revision row, so a
     /// lookup of the moved page would fail to decode.
     MovePageAndPoisonVector,
-    /// Moves one admitted Knowledge row and the covering `knowledge_read`
-    /// grant's revision: admission survives both, so only the pinned snapshot
-    /// digest can tell the read that a row and a grant moved under it.
-    MoveKnowledge,
+    /// Moves one admitted Knowledge row's revision: admission survives, so only
+    /// the pinned digest's row fold can tell the read that a row moved.
+    MoveKnowledgeRow,
+    /// Moves the covering `knowledge_read` grant's revision: admission still
+    /// covers, so only the pinned digest's grant fold can tell the release that
+    /// the authority moved under it.
+    MoveKnowledgeGrant,
 }
 
 /// Revoke the fixture principal's recall grant.
@@ -151,24 +154,33 @@ impl Embedder for BoundaryEmbedder {
                     .await
                     .expect("revoke the knowledge grant");
             }
-            SideEffect::MoveKnowledge => {
-                let mut connection = self
-                    .connection
-                    .acquire()
-                    .await
-                    .expect("the tenant's connection");
+            SideEffect::MoveKnowledgeRow => {
                 sqlx::query(
                     "UPDATE knowledge_entries \
                      SET revision = revision + 1, \
                          payload = json_set(payload, '$.revision', revision + 1) \
                      WHERE collection = 'wren' AND entry_id = 'ke_gate'",
                 )
-                .execute(&mut *connection)
+                .execute(
+                    &mut *self
+                        .connection
+                        .acquire()
+                        .await
+                        .expect("the tenant's connection"),
+                )
                 .await
                 .expect("move the admitted knowledge row");
+            }
+            SideEffect::MoveKnowledgeGrant => {
                 sqlx::query("UPDATE memory_grants SET revision = revision + 1 WHERE grant_id = ?")
                     .bind("grt_knowledge")
-                    .execute(&mut *connection)
+                    .execute(
+                        &mut *self
+                            .connection
+                            .acquire()
+                            .await
+                            .expect("the tenant's connection"),
+                    )
                     .await
                     .expect("move the covering knowledge grant");
             }
@@ -1587,14 +1599,9 @@ async fn revoked_knowledge_admission_during_provider_work_is_a_revision_conflict
     );
 }
 
-/// A row and a covering grant that move while provider work runs leave the pinned digest behind:
-/// the release refuses the snapshot instead of packing a set it never pinned.
-///
-/// Admission survives both moves — the grant keeps covering and the row keeps its id — so only the
-/// digest that folds every admitted `(entry_id, revision)` and covering `(grant_id, revision)`
-/// pair can tell the release that the read moved under it.
-#[tokio::test]
-async fn a_moved_knowledge_row_or_grant_during_provider_work_is_a_revision_conflict() {
+/// The knowledge-slot read one drift harness serves: the seeded record, the row and the grant,
+/// then the pack the side effect moves the snapshot under.
+async fn drifted_pack(side_effect: SideEffect) -> SpiError {
     let harness = Harness::open().await;
     harness.grant(&["recall"]).await;
     harness.knowledge_grant(PRINCIPAL).await;
@@ -1606,9 +1613,9 @@ async fn a_moved_knowledge_row_or_grant_during_provider_work_is_a_revision_confl
         )
         .await;
     harness.entry("wren", "ke_gate", "closed after dusk").await;
-    let (workflows, embedder) = harness.binding(SideEffect::MoveKnowledge);
+    let (workflows, embedder) = harness.binding(side_effect);
 
-    let error = workflows
+    workflows
         .recall_context(
             &principal(),
             &request(Some("north gate"), 10),
@@ -1621,12 +1628,16 @@ async fn a_moved_knowledge_row_or_grant_during_provider_work_is_a_revision_confl
             },
         )
         .await
-        .expect_err("a moved admitted set must not release a pack");
+        .expect_err("a moved admitted set must not release a pack")
+}
 
+/// A refusal the release owes for a moved Knowledge snapshot: the same code and retry class
+/// whatever part of the snapshot moved.
+fn assert_revision_conflict(error: SpiError, why: &str) {
     let SpiError::Settlement(reject) = error else {
         panic!("expected a settlement refusal, got {error:?}");
     };
-    assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
+    assert_eq!(reject.code, SpokeRejectCode::RevisionConflict, "{why}");
     assert_eq!(
         reject
             .details
@@ -1634,8 +1645,24 @@ async fn a_moved_knowledge_row_or_grant_during_provider_work_is_a_revision_confl
             .and_then(|details| details.get("retry_class"))
             .and_then(Value::as_str),
         Some("retryable"),
-        "the caller retries against the snapshot it now reads"
+        "{why}: the caller retries against the snapshot it now reads"
     );
+}
+
+/// An admitted `(entry_id, revision)` that moves while provider work runs leaves the pinned digest
+/// behind: admission survived, so only the row fold can tell.
+#[tokio::test]
+async fn a_moved_knowledge_row_during_provider_work_is_a_revision_conflict() {
+    let error = drifted_pack(SideEffect::MoveKnowledgeRow).await;
+    assert_revision_conflict(error, "a moved admitted row");
+}
+
+/// A covering `(grant_id, revision)` that moves while provider work runs leaves the pinned digest
+/// behind: the grant still covers, so only the covering-grant fold can tell.
+#[tokio::test]
+async fn a_moved_knowledge_grant_during_provider_work_is_a_revision_conflict() {
+    let error = drifted_pack(SideEffect::MoveKnowledgeGrant).await;
+    assert_revision_conflict(error, "a moved covering grant");
 }
 
 async fn granted_harness() -> Harness {

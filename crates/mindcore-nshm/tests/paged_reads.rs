@@ -816,8 +816,44 @@ async fn memory_pages_walk_every_record_once() {
     .expect("the principal's own list reads");
     assert!(own.records.is_empty(), "the caller holds no record");
 
-    // Both Memory reads keep the same page bound and the same cursor refusal.
-    for max_items in [0, 513] {
+    // Both Memory reads keep the authority's own page bound — `MemoryAdapter`'s 100, never the
+    // Knowledge collection's 512 — and the same cursor refusal.
+    let wide = MindHandle::recall(
+        handle.clone(),
+        RecallInput {
+            subject: SUBJECT.to_owned(),
+            selection: json!({"mode": "subject_all"}),
+            max_items: 100,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("the authority's whole page bound is served");
+    assert_eq!(
+        wide.records.len(),
+        RECORDS.len(),
+        "every record fits its page"
+    );
+    let wide = MindHandle::records_list(
+        handle.clone(),
+        RecordsListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            scope: None,
+            include_tombstoned: None,
+            limit: Some(100),
+            cursor: None,
+        },
+    )
+    .await
+    .expect("the authority's whole page bound is served");
+    assert_eq!(
+        wide.records.len(),
+        RECORDS.len(),
+        "every record fits its page"
+    );
+    for max_items in [0, 101] {
         let refused = refusal(
             MindHandle::recall(
                 handle.clone(),
@@ -834,9 +870,9 @@ async fn memory_pages_walk_every_record_once() {
             .expect_err("the recall bound is refused"),
         );
         assert_eq!(refused.0, "INVALID_INPUT", "maxItems {max_items}");
-        assert!(refused.1.contains("512"), "{}", refused.1);
+        assert!(refused.1.contains("100"), "{}", refused.1);
     }
-    for limit in [0, 513] {
+    for limit in [0, 101] {
         assert_eq!(
             code(
                 MindHandle::records_list(

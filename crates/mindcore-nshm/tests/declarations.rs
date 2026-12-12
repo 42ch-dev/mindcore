@@ -71,6 +71,9 @@ fn the_paged_reads_are_declared() {
         // The page bound and the cursor are the caller's own input and an opaque string.
         "limit: number;",
         "cursor?: string | null;",
+        // The declared docs carry each read's own bound: Memory the authority's 100, Knowledge 512.
+        "Rows per page, `1` to `512`; anything else is refused `INVALID_INPUT`.",
+        "Records per page, `1` to `100`; anything else is refused `INVALID_INPUT`.",
         "nextCursor?: string | null;",
         // Every bag stays `unknown`: no stored field is dropped on the way out.
         "body: unknown;",

@@ -20,8 +20,12 @@ use serde_json::Map;
 use crate::error::{SpokeRejectCode, invalid_input, resolve};
 use crate::types::validate_text;
 
-/// The largest page a read answers: the collection-bound limit the surfaces share.
+/// The largest page a Knowledge read answers: the collection-bound limit the knowledge surfaces
+/// share.
 const MAX_PAGE: u32 = 512;
+/// The largest page a Memory read answers: `MemoryAdapter`'s own `max_page_size`, which the
+/// authority enforces however the caller asks.
+const MAX_MEMORY_PAGE: u32 = 100;
 
 /// How the host asks for one page of a Mind's Knowledge collection.
 #[derive(Debug, Clone, JsObject)]
@@ -90,7 +94,7 @@ pub struct RecallInput {
     pub subject: String,
     /// The read selection member, exactly as the wire carries it.
     pub selection: JsonValue,
-    /// Records per page, `1` to `512`; anything else is refused `INVALID_INPUT`.
+    /// Records per page, `1` to `100`; anything else is refused `INVALID_INPUT`.
     pub max_items: u32,
     /// The byte budget of a page, when the caller sets one.
     pub max_bytes: Option<u64>,
@@ -184,7 +188,7 @@ pub struct RecordsListInput {
     pub scope: Option<JsonValue>,
     /// Whether deleted records are listed too.
     pub include_tombstoned: Option<bool>,
-    /// Records per page, `1` to `512`; anything else is refused `INVALID_INPUT`.
+    /// Records per page, `1` to `100`; anything else is refused `INVALID_INPUT`.
     pub limit: Option<u32>,
     /// The opaque `nextCursor` of the previous page; absent starts at the first record.
     pub cursor: Option<String>,
@@ -242,7 +246,7 @@ pub(crate) async fn recall(
     input: RecallInput,
 ) -> Result<MemoryRecallPageView, JsError> {
     validate_text(&input.subject, "SUBJECT_INVALID", "the subject")?;
-    let max_items = u64::from(page_size(input.max_items, "maxItems")?.get());
+    let max_items = u64::from(memory_page_size(input.max_items, "maxItems")?.get());
     let recall = Recall {
         subject: &input.subject,
         selection: &input.selection,
@@ -291,7 +295,7 @@ pub(crate) async fn recall_context(
             ));
         }
     };
-    let max_items = u64::from(page_size(input.recall.max_items, "maxItems")?.get());
+    let max_items = u64::from(memory_page_size(input.recall.max_items, "maxItems")?.get());
     let knowledge = input.knowledge.unwrap_or(KnowledgeReadPlan {
         page_size: None,
         cursor: None,
@@ -343,7 +347,7 @@ pub(crate) async fn records_list(
     input: RecordsListInput,
 ) -> Result<MemoryRecordsPageView, JsError> {
     let limit = match input.limit {
-        Some(limit) => Some(page_size(limit, "limit")?.get()),
+        Some(limit) => Some(memory_page_size(limit, "limit")?.get()),
         None => None,
     };
     let subject_id = match input.subject_id {
@@ -450,14 +454,25 @@ impl MemoryRecordView {
     }
 }
 
-/// One page bound as the authority takes it: `1..=512`, anything else the caller's own refusal.
+/// One Knowledge page bound as the authority takes it: `1..=512`, anything else the caller's own
+/// refusal.
 fn page_size(value: u32, member: &str) -> Result<NonZeroU32, JsError> {
+    bounded_page(value, member, MAX_PAGE, "rows")
+}
+
+/// One Memory page bound as the authority takes it: `1..=100`, anything else the caller's own
+/// refusal. The authority's own `max_page_size` is the bound; this surface never raises it.
+fn memory_page_size(value: u32, member: &str) -> Result<NonZeroU32, JsError> {
+    bounded_page(value, member, MAX_MEMORY_PAGE, "records")
+}
+
+fn bounded_page(value: u32, member: &str, bound: u32, unit: &str) -> Result<NonZeroU32, JsError> {
     NonZeroU32::new(value)
-        .filter(|size| size.get() <= MAX_PAGE)
+        .filter(|size| size.get() <= bound)
         .ok_or_else(|| {
             invalid_input(
                 "PAGE_LIMIT_INVALID",
-                format!("`{member}` is 1 to {MAX_PAGE} rows, not {value}"),
+                format!("`{member}` is 1 to {bound} {unit}, not {value}"),
             )
         })
 }
