@@ -49,6 +49,56 @@ fn every_public_method_is_declared() {
 }
 
 #[test]
+fn the_paged_reads_are_declared() {
+    let set = declarations();
+    let dts = &set.declarations;
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    for expected in [
+        "export interface KnowledgeListPageOptions",
+        "export interface KnowledgeEntryView",
+        "export interface KnowledgeEntryPageView",
+        "export interface CognitionView",
+        "export interface RecallInput",
+        "export interface MemoryRecordView",
+        "export interface MemoryRecallPageView",
+        "export interface RecordsListInput",
+        "export interface MemoryRecordsPageView",
+        "knowledgeGet(entryId: string, revision?: number | null): Promise<KnowledgeEntryView>;",
+        "knowledgeListPage(options: KnowledgeListPageOptions): Promise<KnowledgeEntryPageView>;",
+        "cognitionRead(): Promise<CognitionView | null>;",
+        "recall(input: RecallInput): Promise<MemoryRecallPageView>;",
+        "recordsList(input: RecordsListInput): Promise<MemoryRecordsPageView>;",
+        // The page bound and the cursor are the caller's own input and an opaque string.
+        "limit: number;",
+        "cursor?: string | null;",
+        "nextCursor?: string | null;",
+        // Every bag stays `unknown`: no stored field is dropped on the way out.
+        "body: unknown;",
+        "sourceAnchor?: unknown | null;",
+        "adoptionAnchor?: unknown | null;",
+        "modules: unknown;",
+        "extensions: unknown;",
+        "tombstone?: unknown | null;",
+        "records: (MemoryRecordView)[];",
+        "entries: (KnowledgeEntryView)[];",
+        "truncated?: boolean;",
+        "carrierRevision: number;",
+        "records: (unknown)[];",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+    // `recordsList` takes the subject and the selection it applies, both optional.
+    for expected in [
+        "subjectId?: string | null;",
+        "scope?: unknown | null;",
+        "includeTombstoned?: boolean | null;",
+        "limit?: number | null;",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+}
+
+#[test]
 fn every_rejection_code_is_a_wire_string() {
     let dts = declarations().declarations;
     assert!(
