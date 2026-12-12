@@ -6402,11 +6402,7 @@ pub async fn knowledge_release(
     // changes the measured bytes.
     let keep = |entry_id: &str, entry: &KnowledgeEntry| {
         let used = spent.load(Ordering::Relaxed);
-        if used == query.budget
-            || query
-                .after_entry_id
-                .map_or(false, |after| entry_id <= after)
-        {
+        if used == query.budget || query.after_entry_id.is_some_and(|after| entry_id <= after) {
             return SpokeResult::Ok(false);
         }
         match serialized_len(entry) {
@@ -6422,10 +6418,7 @@ pub async fn knowledge_release(
         keep,
         &mut digest,
         |entry_id, _, entry| {
-            if query
-                .after_entry_id
-                .map_or(false, |after| entry_id <= after)
-            {
+            if query.after_entry_id.is_some_and(|after| entry_id <= after) {
                 return SpokeResult::Ok(());
             }
             let size = match serialized_len(entry) {
