@@ -846,13 +846,17 @@ nor the serving transport.
 
 A handle also answers typed reads: `knowledgeGet`, `knowledgeListPage`, `cognitionRead`, `recall`,
 `recallContext` and `recordsList`. Their cursors are opaque `string | null` values whose grammar
-and bindings stay the authority's, so a malformed, foreign or moved cursor rejects `CURSOR_INVALID`
-and a page limit outside `1..=512` rejects `INVALID_INPUT`; open bags cross as `unknown`, so no
-stored field is dropped or reinterpreted at the boundary. `knowledgeListPage` is the paged path past
-the bounded list, and `recallContext({ recall, maxTokens, knowledge?: { pageSize?, cursor? } })` is
-the context pack: its `knowledge.cursor` continues a `knowledgeListPage`, and its plan's
-`pageSize` is the release's `1..=512` page step. `recordsList` defaults to the handle's own
-authenticated principal as the subject.
+and bindings stay the authority's, so a malformed, foreign or moved cursor rejects `CURSOR_INVALID`;
+open bags cross as `unknown`, so no stored field is dropped or reinterpreted at the boundary. Page
+bounds are the authority's own, one per family: Memory reads take `recall.maxItems` and
+`recordsList.limit` in `1..=100` — the memory adapter's `max_page_size` — while Knowledge reads
+take `knowledgeListPage.limit` and the context pack's `knowledge.pageSize` in `1..=512`. A value
+outside its own bound rejects `INVALID_INPUT`, and `0` is always outside. `knowledgeListPage` is
+the paged path past the bounded list, and
+`recallContext({ recall, maxTokens, knowledge?: { pageSize?, cursor? } })` is the context pack: its
+`knowledge.cursor` continues a `knowledgeListPage`, and its plan's `pageSize` is the release's
+Knowledge page step. `recordsList` defaults to the handle's own authenticated principal as the
+subject.
 
 The headless fixture in
 [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the consumer proof:

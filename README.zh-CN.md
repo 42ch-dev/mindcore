@@ -192,6 +192,8 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
 - **列表有界，读取分页。** `knowledge_list` 保留 512 行存活行上限，超过时回答
   `COLLECTION_OVER_CAPACITY`；`knowledge_list_page` 与 `recall_context` 的 knowledge 槽都按
   `1..=512` 行的 keyset 分页读取同一批被准入的行，因此更大的集合可以被走完或打包而不被截断。
+  Memory 读取沿用 adapter 自己的页上限：`recall.maxItems` 与 record list 的 `limit` 为
+  `1..=100`。
   畸形、外来或已移动的 cursor 回答 `CURSOR_INVALID`；pack 固定一份 snapshot digest 并在 release
   时重新校验，因此 provider 工作期间发生移动的行或覆盖授权是 `REVISION_CONFLICT`，而不是部分
   pack。

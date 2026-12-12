@@ -217,10 +217,11 @@ version policy behind it is [SemVer](docs/semver.md).
 - **Bounded list, paged reads.** `knowledge_list` keeps its 512-live-row bound and answers
   `COLLECTION_OVER_CAPACITY` over it; `knowledge_list_page` and `recall_context`'s Knowledge slot
   read the same admitted rows in `1..=512`-row keyset pages under an opaque cursor, so a larger
-  collection is walked or packed without truncation. A malformed, foreign or moved cursor is
-  `CURSOR_INVALID`, and the pack pins one snapshot digest and revalidates it on release, so a row
-  or a covering grant that moved during provider work is `REVISION_CONFLICT` rather than a partial
-  pack.
+  collection is walked or packed without truncation. Memory reads keep the adapter's own page
+  bound instead: `recall.maxItems` and a record list's `limit` are `1..=100`. A malformed, foreign
+  or moved cursor is `CURSOR_INVALID`, and the pack pins one snapshot digest and revalidates it on
+  release, so a row or a covering grant that moved during provider work is `REVISION_CONFLICT`
+  rather than a partial pack.
 - **The addon is built, not shipped.** `bindings/node` loads `libmindcore_binding` from
   `target/{debug,release}` or from the path `MINDCORE_BINDING_PATH` names; build it with
   `cargo build -p mindcore-binding`.

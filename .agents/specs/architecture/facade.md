@@ -56,13 +56,13 @@ destination are the host's and the Mind's, never request-selected.
 | `capture(&Capture)` | the memory adapter's `capture` with the Mind's id as `space_id` | one `BEGIN IMMEDIATE`, committed | the adapter's own, over the caller-named subject and placement |
 | `absorb(&Capture)` | `SpiMindWorkflows::absorb` over the same `MemoryCaptureRequest` `capture` sends, with the Mind's id as `space_id`, the handle's lens and providers, and its publisher when bound | the workflow's own: the capture transaction, each settlement on the capture and review boundaries' transactions, and one durable pending-decision marker | the same capture admission `capture` runs, then each settlement's own |
 | `review(candidate_id, decision, key)` | the candidate's revision and status read as metadata; `review_candidate` staged in one `BEGIN IMMEDIATE`; the staged intent read on it; publication off the async worker before the staging commits; `settle_journal` on a second transaction | the fold below | the adapter's own: `review` and `records_write` over the candidate |
-| `recall(&Recall)` | the memory adapter's `recall` | one read transaction, rolled back | the adapter's own, over the caller-named selection |
+| `recall(&Recall)` | the memory adapter's `recall`; `max_items` is that adapter's own page bound (`max_page_size`, `1..=100`), never the Knowledge collection's | one read transaction, rolled back | the adapter's own, over the caller-named selection |
 | `recall_context(&Recall, max_tokens)` / `recall_context_with_plan(&Recall, max_tokens, &KnowledgeReadPlan)` | `SpiMindWorkflows::recall_context` over the same `MemoryRecallRequest` `recall` sends, with the Mind's id as `space_id` and the handle's providers; the Knowledge slot is pinned, then released page by page (below) | the workflow's own: the recall snapshot and its vector read, then the projection fill; the release is one transaction that re-reads the page, streams the admitted Knowledge set and verifies the pin before it commits the fills | the recall snapshot's own admission and withhold, rebuilt on each snapshot read, and the release's own re-read of the admitted rows and the covering `knowledge_read` grants |
 | `ensure_subject` / `get_subject` / `fence_subject` | the memory adapter's `ensure_subject`, `get_subject` and `fence_subject` with the Mind's id as `space_id` | the writes one `BEGIN IMMEDIATE`, committed; the read one transaction, rolled back | the adapter's own live space and subject grant, fence and freeze gates |
 | `list_candidates` / `get_candidate` | the memory adapter's reads | one read transaction, rolled back | the adapter's own, over the caller-named subject |
 | `dismiss_candidate` | the adapter's staged `dismiss_candidate`, then the one fold: intent read on the staging transaction, publication before it commits, `settle_journal` on a second transaction | one `BEGIN IMMEDIATE`, then the settlement transaction | the adapter's own: `review` over the candidate |
 | `create_record` / `update_record` / `promote_record` / `delete_record` | the adapter's staged operation, then the same one fold | one `BEGIN IMMEDIATE`, then the settlement transaction; a no-op promotion answers `Ready` and commits its own transaction | the adapter's own live grant, subject, placement, freeze and revision gates |
-| `get_record` / `list_records` | the memory adapter's reads | one read transaction, rolled back | the adapter's own live grant and placement selection, tombstone visibility included |
+| `get_record` / `list_records` | the memory adapter's reads; a record list's `limit` is that adapter's own page bound (`max_page_size`, `1..=100`) | one read transaction, rolled back | the adapter's own live grant and placement selection, tombstone visibility included |
 | `issue_grant` / `revoke_grant` | the memory adapter's `grant` and `revoke_grant` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`, and for issuance its non-amplification rule |
 | `list_grants` | the memory adapter's `list_grants` | one read transaction, rolled back | the adapter's live grants: an admin caller sees every grant, any other caller only its own |
 | `freeze` / `unfreeze` | the memory adapter's `freeze_space` and `unfreeze_space` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`; the freeze/unfreeze transitions are the adapter's |
@@ -176,6 +176,12 @@ document keeps the underlying read's own refusal; an already-withheld document i
 so it is omitted from ranking and the query may answer no hits. A zero limit is the caller's
 `INVALID_INPUT` before any read; the facade invents no hit.
 
+Memory pages carry the memory adapter's own bound, not a page size shared with Knowledge: every
+memory read's page member — `recall`'s `max_items`, a record list's `limit`, a candidate or grant
+list's `limit` — is that adapter's `max_page_size`, `1..=100`, checked by the adapter that answers
+it, and the facade neither widens nor re-validates it. The `1..=512` bound below is the Knowledge
+collection's.
+
 `knowledge_list_page(limit, cursor)` pages the same live, non-document rows `knowledge_list` lists
 — both apply the caller-scoped disclosure predicate, so a withheld row is absent from both — in
 `entry_id ASC` order, through the store's one keyset helper on one read transaction. The predicate's
@@ -225,7 +231,8 @@ a plan without one starts at the first admitted row, and a plan without a size r
 `Mind::recall_context_with_plan` is the same read under an explicit one. A cursor chooses where
 packing starts, never what the pin covers: the digest always folds every admitted row, so the
 release re-reads the whole sequence. A page cursor continues a pack after its row; a pack answers a
-budget-cut `ContextPack`, not a page, and issues no cursor of its own.
+budget-cut `ContextPack`, not a page, and issues no cursor of its own. The pack's Memory leg keeps
+`recall`'s own `max_items` bound (`1..=100`); only the Knowledge page step is `1..=512`.
 
 The plan's cursor is `knowledge_list_page`'s, in both directions: the two reads share one admitted
 set, one predicate digest and one codec, so a page's `nextCursor` continues a pack and a pack's
@@ -522,7 +529,8 @@ host that needs it embeds the adapter or the served surface directly.
 - `recall_context`'s Knowledge slot is read under one `KnowledgeReadPlan`: the snapshot retains no
   entry, the release retains at most one plan page plus the budget's entries, and a moved admitted
   row or covering `knowledge_read` grant answers `RevisionConflict` rather than a partial pack.
-  A `1..=512` page size is the only accepted one, and the plan's cursor is the page's own.
+  A `1..=512` Knowledge page size is the only accepted one, and the plan's cursor is the page's
+  own; the pack's Memory leg stays on the adapter's `1..=100` bound.
 - `knowledge_list_page` visits every live non-document row of an unchanged collection exactly once
   in `entry_id` order. A cursor is bound to the Mind, its collection, the caller and the predicate
   it was issued under, and a moved snapshot refuses it `CURSOR_INVALID` rather than restarting or
