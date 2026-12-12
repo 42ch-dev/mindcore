@@ -404,13 +404,14 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         // batch item and delegates to `write_document_with_receipt`, which carries the gate's own
         // replay flag beside the entry and opens no store or transaction of its own.
         // The two receipt lookups are reads: the Memory row resolves on a deferred transaction and
-        // the document receipt resolves through the retained port's own read.
+        // the document receipt resolves through the retained port's own read. `admit_adoption` is
+        // also a read-only live-admission probe; `adopt_with_receipt` keeps the write transaction.
         (
             "mindcore-runtime/src/mind.rs",
             "knowledge_put knowledge_put_carrier knowledge_delete_document knowledge_write_receipt \
              memory_write_receipt document_write_receipt \
              create_record update_record promote_record delete_record write_document \
-             write_document_with_receipt",
+             write_document_with_receipt adopt_with_receipt admit_adoption",
         ),
         ("mindcore-runtime/src/scoped_read.rs", "delete write_receipt write_receipt_value"),
         ("mindcore-sqlite/src/cognition.rs", "write_carrier"),
