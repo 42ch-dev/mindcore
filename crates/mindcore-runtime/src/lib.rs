@@ -38,6 +38,7 @@ use mindcore_spoke::{
     entry::split::SplitKnowledgePort, MindKnowledgePort, ScopedKnowledgeBoundary,
 };
 use mindcore_sqlite::RoutedKnowledgeStore;
+use serde_json::Map;
 use spoke_operations::CurrentViewPolicy;
 use spoke_schemas::Scope;
 
@@ -150,16 +151,23 @@ pub fn authority_database(tenant: &TenantDb) -> std::path::PathBuf {
 /// The authority database a tenant resolves to under `root`, before the tenant cache opens it.
 ///
 /// A host that must take the store's ownership claim before the tenant cache runs asks here, and
-/// the answer is the cache's own: a tenant that is not a token creates nothing, the directory is a
-/// canonical direct child of `<root>/tenants` and never a link out of it, and the leaf is the
-/// storage's regular file resolving inside that directory. A leaf that would escape is refused
+/// the answer is the cache's own: a tenant that is not a token is refused `INVALID_INPUT` and
+/// creates nothing, the directory is a canonical direct child of `<root>/tenants` and never a link
+/// out of it, and the leaf is the storage's regular file resolving inside that directory. A leaf
+/// that would escape is refused
 /// here — before the store opens the file, takes its lock, checkpoints or migrates anything.
 pub fn tenant_database(root: &Path, tenant: &str) -> SpokeResult<PathBuf> {
+    // A tenant that is not a token is the caller's own input, refused as input; only a path the
+    // storage would not open is an internal error.
     if !is_tenant_token(tenant) {
-        return unopenable(
-            &root.join("tenants").join(tenant),
-            &format!("{tenant:?} is not a tenant id: `^[a-z0-9][a-z0-9_-]{{0,62}}$`"),
-        );
+        return SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message: format!("{tenant:?} is not a tenant id: `^[a-z0-9][a-z0-9_-]{{0,62}}$`"),
+            details: Some(Map::from_iter([
+                ("reason".to_owned(), "TENANT_INVALID".into()),
+                ("retry_class".to_owned(), "terminal".into()),
+            ])),
+        });
     }
     let tenants = root.join("tenants");
     if let SpokeResult::Reject(reject) = directory_leaf(&tenants) {

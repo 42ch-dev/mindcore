@@ -513,11 +513,16 @@ fn a_non_token_tenant_creates_nothing() {
     let dir = TempDir::new().expect("a temporary root");
     let root = dir.path().join("authority");
     for tenant in ["../escape", "Tenant", "", "."] {
-        let refused = mindcore_runtime::tenant_database(&root, tenant);
-        assert!(
-            matches!(refused, mindcore_runtime::SpokeResult::Reject(_)),
-            "{tenant:?} is not a tenant token"
-        );
+        let mindcore_runtime::SpokeResult::Reject(reject) =
+            mindcore_runtime::tenant_database(&root, tenant)
+        else {
+            panic!("{tenant:?} is not a tenant token");
+        };
+        // The caller's own input, refused as input rather than as a storage fault.
+        assert_eq!(reject.code.as_str(), "INVALID_INPUT", "{tenant:?}");
+        let details = reject.details.expect("the fixed details");
+        assert_eq!(details["reason"], "TENANT_INVALID", "{tenant:?}");
+        assert_eq!(details["retry_class"], "terminal", "{tenant:?}");
     }
     assert!(
         !root.exists(),
