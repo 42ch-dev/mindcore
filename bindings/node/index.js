@@ -212,6 +212,13 @@ export class MindView {
   }
 
   async review(candidateId, decision, idempotencyKey) {
+    if (typeof idempotencyKey !== 'string') {
+      throw new MindcoreError(
+        'INVALID_INPUT',
+        '`idempotencyKey` is 1 to 128 bytes and carries no control characters',
+        { reason: 'IDEMPOTENCY_KEY_INVALID', retry_class: 'terminal' },
+      );
+    }
     return settle(await binding.mindReview(this.#handle, candidateId, decision, idempotencyKey));
   }
 
