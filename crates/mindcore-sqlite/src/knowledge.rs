@@ -5333,6 +5333,159 @@ mod tests {
         drop(lease);
     }
 
+    /// A budget that is not exactly consumed still stops the hydration: two rows fit, half a row
+    /// remains, and every later page folds into the digest without being hydrated.
+    ///
+    /// This is the case a cursor-only retention gate misses: `tokens_used` never reaches the budget,
+    /// so only a per-row byte decision can end the hydration.
+    #[tokio::test]
+    async fn knowledge_entry_page_release_stops_hydrating_when_no_row_can_still_fit() {
+        let (_temp, store) = page_fixture(6, "character").await;
+        let scope = scope_of("wren");
+
+        // The uniform row's charge, measured by one whole-budget release.
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let whole = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 6,
+                    after_entry_id: None,
+                    budget: usize::MAX,
+                },
+            )
+            .await,
+            "the whole release",
+        );
+        let _ = tx.rollback().await;
+        drop(lease);
+        assert_eq!(whole.entries.len(), 6, "every row fits the whole budget");
+        let size = whole.tokens_used / 6;
+        assert_eq!(whole.tokens_used, size * 6, "the rows are uniform");
+        assert!(size > 2, "a row has a measurable charge: {size}");
+
+        // Two rows fit exactly; the remaining half row fits nothing, so one page is hydrated.
+        reset_observed_pages();
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let partial = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 2,
+                    after_entry_id: None,
+                    budget: 2 * size + size / 2,
+                },
+            )
+            .await,
+            "the partial release",
+        );
+        let _ = tx.rollback().await;
+        drop(lease);
+        assert_eq!(
+            partial.entries.len(),
+            2,
+            "exactly the rows the budget holds"
+        );
+        assert_eq!(
+            partial.tokens_used,
+            2 * size,
+            "the pack charges what it packs"
+        );
+        assert_eq!(
+            observed_pages(),
+            (1, 1),
+            "only the page that contributes an entry is packed and hydrated"
+        );
+    }
+
+    /// A row too large for the budget does not end the walk: a later, smaller row still packs, and
+    /// only the page that contributes is hydrated.
+    #[tokio::test]
+    async fn knowledge_entry_page_release_packs_a_later_row_after_an_oversized_one() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("page.db"))
+            .await
+            .expect("open store");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        // One page per row: the oversized row cannot be packed, the small one can.
+        expect_ok(
+            write_entry(&mut tx, "wren", sized_entry("ke_big", 4096), None).await,
+            "the oversized row",
+        );
+        expect_ok(
+            write_entry(&mut tx, "wren", plain_carrier("ke_small"), None).await,
+            "the small row",
+        );
+        tx.commit().await.expect("commit the seed");
+        drop(lease);
+
+        let scope = scope_of("wren");
+        reset_observed_pages();
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let released = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 1,
+                    after_entry_id: None,
+                    budget: 1000,
+                },
+            )
+            .await,
+            "the release",
+        );
+        let _ = tx.rollback().await;
+        drop(lease);
+        let packed: Vec<&str> = released
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect();
+        assert_eq!(
+            packed,
+            ["ke_small"],
+            "the row after the oversized one still packs"
+        );
+        assert!(
+            released.tokens_used <= 1000,
+            "the pack never exceeds its budget: {}",
+            released.tokens_used
+        );
+        assert_eq!(
+            observed_pages(),
+            (1, 1),
+            "the oversized row's page is folded, the fitting row's page is hydrated"
+        );
+    }
+
+    /// One row whose summary carries `summary_bytes` bytes, so a test can size it against a budget.
+    fn sized_entry(entry_id: &str, summary_bytes: usize) -> KnowledgeEntry {
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": entry_id,
+            "entry_type": "character",
+            "canonical_name": format!("{entry_id} name"),
+            "status": "confirmed",
+            "body": { "summary": "x".repeat(summary_bytes) },
+            "revision": 1,
+            "extensions": {},
+        }))
+        .expect("a sized row")
+    }
+
     /// A page step outside `1..=512` is the caller's own input error, and a cursor whose snapshot
     /// moved is refused rather than silently restarted.
     #[tokio::test]
@@ -6033,16 +6186,17 @@ const PAGE_CONTINUATION_SQL: &str = "SELECT entry_id, revision, payload FROM kno
 /// was hydrated, so the bytes it measures are the bytes the pack carries. The digest is folded by
 /// the same [`admit_row`] the pin uses, before hydration.
 ///
-/// `keep` decides, per admitted row, whether the caller can still use it: a row it declines is
-/// folded and dropped, never retained and never hydrated. A page that retains nothing is never
-/// hydrated, so a release whose budget is spent — or whose cursor already passed the page — pays
-/// only the digest, while any page with a potentially fitting row is hydrated before measurement.
+/// `keep` decides, per admitted row and on its decoded form, whether the caller could still use
+/// it: a row it declines is folded and dropped, never retained and never hydrated. A page that
+/// retains nothing is never hydrated, so a release whose budget is spent — or whose cursor already
+/// passed the page — pays only the digest. A declined row never latches the walk: a later, smaller
+/// row may still fit.
 async fn page_admitted(
     tx: &mut Transaction<'_, Sqlite>,
     collection: &str,
     scope: &Scope,
     page_size: usize,
-    keep: impl Fn(&str) -> bool,
+    mut keep: impl FnMut(&str, &KnowledgeEntry) -> SpokeResult<bool>,
     digest: &mut KnowledgeDigest,
     mut visit: impl FnMut(&str, i64, &KnowledgeEntry) -> SpokeResult<()>,
 ) -> SpokeResult<()> {
@@ -6079,11 +6233,15 @@ async fn page_admitted(
         let mut entries: Vec<KnowledgeEntry> = Vec::with_capacity(rows.len());
         for (entry_id, revision, payload) in rows {
             match admit_row(digest, scope, &entry_id, revision, &payload) {
-                SpokeResult::Ok(Some(entry)) if keep(&entry_id) => {
-                    admitted.push((entry_id, revision));
-                    entries.push(entry);
-                }
-                SpokeResult::Ok(_) => {}
+                SpokeResult::Ok(Some(entry)) => match keep(&entry_id, &entry) {
+                    SpokeResult::Ok(true) => {
+                        admitted.push((entry_id, revision));
+                        entries.push(entry);
+                    }
+                    SpokeResult::Ok(false) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                },
+                SpokeResult::Ok(None) => {}
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
         }
@@ -6229,15 +6387,32 @@ pub async fn knowledge_release(
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let mut digest = KnowledgeDigest::new(query.collection, &predicate);
     let mut entries = Vec::new();
     let mut tokens_used = 0usize;
-    // Nothing can fit once the budget is spent or the cursor has not been passed, so those rows
-    // feed the digest alone: they are never hydrated and never retained.
-    let settled = std::sync::atomic::AtomicBool::new(query.budget == 0);
-    let keep = |entry_id: &str| {
-        !settled.load(std::sync::atomic::Ordering::Relaxed)
-            && query.after_entry_id.map_or(true, |after| entry_id > after)
+    // The bytes the authoritative pack decision has charged, published to the pre-filter below.
+    let spent = AtomicUsize::new(0);
+    // The pre-filter that keeps a page from being hydrated for nothing: a row whose decoded size
+    // already exceeds the bytes left — or a read whose budget is spent, or a row behind the pinned
+    // cursor — cannot contribute, and hydration only adds cognition records, so its measured size
+    // never shrinks. Declining one row never latches the walk: a later, smaller row may still fit.
+    // It never accounts; the authoritative decision runs on the hydrated entry, because hydration
+    // changes the measured bytes.
+    let keep = |entry_id: &str, entry: &KnowledgeEntry| {
+        let used = spent.load(Ordering::Relaxed);
+        if used == query.budget
+            || query
+                .after_entry_id
+                .map_or(false, |after| entry_id <= after)
+        {
+            return SpokeResult::Ok(false);
+        }
+        match serialized_len(entry) {
+            SpokeResult::Ok(size) => SpokeResult::Ok(size <= query.budget - used),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     };
     let walked = page_admitted(
         tx,
@@ -6247,7 +6422,10 @@ pub async fn knowledge_release(
         keep,
         &mut digest,
         |entry_id, _, entry| {
-            if !query.after_entry_id.map_or(true, |after| entry_id > after) {
+            if query
+                .after_entry_id
+                .map_or(false, |after| entry_id <= after)
+            {
                 return SpokeResult::Ok(());
             }
             let size = match serialized_len(entry) {
@@ -6258,9 +6436,7 @@ pub async fn knowledge_release(
                 tokens_used += size;
                 entries.push(entry.clone());
             }
-            if tokens_used == query.budget {
-                settled.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+            spent.store(tokens_used, Ordering::Relaxed);
             SpokeResult::Ok(())
         },
     )
