@@ -37,14 +37,30 @@ when a staged write needs one), supplies the tenant and the authenticated princi
 when to `await client.close()`; the nshm opens no socket, reads no ambient credential and keeps no
 global registry.
 
+Its writes are the facade's, keyed and receipted: `capture`, `review`, `absorb`, `adopt`,
+`knowledgePut`, `knowledgePutCarrier` and `writeDocument` each require an `idempotencyKey` of `1` to
+`128` control-free bytes, run the same validated admission and gate the Rust handle runs, and answer
+one receipt whose `state`, `replayed`, `requestDigest` and per-target `outcomes` travel beside one
+`provenance` naming the principal, Mind, operation, artifact ids, committed revision and timestamps.
+A repeated key carrying the same request replays one record and the receipt it holds
+(`replayed: true`), another request under that key rejects `IDEMPOTENCY_CONFLICT`, and `writeReceipt`
+resolves a key only under the handle's own principal and Mind — another principal reads `unknown`
+without learning whether the key exists or which digest it binds. A cell principal opens its own
+granted handle through `openMindAs`, with a principal fixed at open and no caller switching, and
+`issueGrant`, `listGrants` and `revokeGrant` administer the grants behind it; no grant is cached, so a
+revocation rejects the next call on an already-open handle. None of this is served: the module opens
+no listener and no wire operation changes.
+
 Its manifest's default closure is persistence-only — no `serving` feature, no `deliberation`, and
 neither `spoke-connect` nor `libp2p` — which the Rust assertions in
 [`crates/mindcore-consumer-tests/tests/serving_feature.rs`](../crates/mindcore-consumer-tests/tests/serving_feature.rs)
 and `cargo tree -p mindcore-nshm` both pin. The fixture in
 [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) compiles the module headless:
-`nsh check` against the declarations Native Shell generates, then `nsh test` for the client and
-Mind-handle lifecycles. A host that needs to serve peers assembles `MindcoreServe` as above or
-uses `mindcore-daemon`; the Native Shell form never becomes that listener.
+`nsh check` against the declarations Native Shell generates, then `nsh test` for the complete
+deterministic journey — the client and handle lifecycles, the keyed writes with their replays,
+conflicts and receipts, the cell-principal grant handle and its live revocation, the paged reads past
+the 512-row bound and the context pack. A host that needs to serve peers assembles `MindcoreServe` as
+above or uses `mindcore-daemon`; the Native Shell form never becomes that listener.
 
 ## The reference host
 

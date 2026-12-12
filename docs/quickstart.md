@@ -269,8 +269,9 @@ valid wire request; `selection` is the read-selection member exactly as the wire
 
 ## 6. Write the carrier and read the judgment
 
-The cognition carrier is an ordinary knowledge entry, and `knowledge_put` is its one validation
-boundary. The entry id comes from the handle; a host never composes it.
+The cognition carrier is an ordinary knowledge entry, and `knowledge_put_carrier` is its one
+validated boundary — the same gate `knowledge_put` uses, with the carrier's own rules. The entry id
+comes from the handle; a host never composes it.
 
 ```rust
 use mindcore_base::cognition::append_cognition_record;
@@ -323,14 +324,18 @@ let record = serde_json::json!({
 let updated = append_cognition_record(&carrier, record)
     .expect("one valid record appends to the carrier");
 let written = ok(
-    mind.knowledge_put(updated, Some(carrier_revision)).await,
+    mind.knowledge_put_carrier(updated, Some(carrier_revision), "carrier-update")
+        .await,
     "write the carrier",
 );
 ```
 
 The expected revision makes the write a compare-and-swap: a row that has moved answers
-`StoredRevisionStale`, and the refusal leaves it untouched. The carrier, its validation boundary
-and the derived state are in [Concepts](concepts.md#cognition).
+`StoredRevisionStale`, and the refusal leaves it untouched. The third argument is the caller's
+idempotency key, which every exported write requires, and the answer carries the write's receipt:
+the same key carrying the same request replays the settled revision and that receipt instead of
+writing again, while the same key carrying other bytes answers `IDEMPOTENCY_CONFLICT`. The carrier,
+its validation boundary and the derived state are in [Concepts](concepts.md#cognition).
 
 ```rust
 let cognition = ok(mind.cognition_read().await, "cognition read")
@@ -732,10 +737,12 @@ let adopted = ok(mind.adopt(&adoption).await, "adopt");
 `adopt` requires the request's source and destination to equal the route's source and the opened
 Mind: any other value answers the fixed `NotAuthorized` — the direct port's `NotFound` for a
 mismatched source is collapsed here — before the port's one transaction admits the caller, resolves
-the destination, walks the retirement chain and writes the anchored copy; a repeat answers
-`already_present` from the stored anchor. `write_document` is the same single-put gate an import
-reaches, for one source: the exact UTF-8 text travels in the canonical envelope, and the answer
-carries `extensions.mindcore.write_receipt`.
+the destination, walks the retirement chain and writes the anchored copy. The request's
+`idempotency_key` is the write's key: the same key replays the recorded adoption, while a different
+key aimed at a copy that already exists answers `already_present` from the stored anchor.
+`write_document` is the same single-put gate an import reaches, for one source: the exact UTF-8 text
+travels in the canonical envelope, `req-1` is that write's idempotency key, and the answer carries
+`extensions.mindcore.write_receipt`.
 
 `SourceDocument` is already in scope from step 8's import, so this step reuses that binding and
 writes a document id of its own: create-only `write_document(None)` refuses an occupied id, and
@@ -858,15 +865,34 @@ the paged path past the bounded list, and
 Knowledge page step. `recordsList` defaults to the handle's own authenticated principal as the
 subject.
 
+Writes are explicit and keyed. `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
+`knowledgePutCarrier` and `writeDocument` each require `idempotencyKey` — `1` to `128` bytes, no
+control characters — and each answers a receipt: its `state` (`committed`, `incomplete`, `in_flight`,
+`unknown` or `failed`), `replayed`, `requestDigest`, the per-target `outcomes` a document write
+reports, and one `provenance` naming the principal, Mind, operation and artifact ids with the
+committed revision and timestamps. The same key carrying the same request replays that receipt and
+writes nothing (`replayed: true`); another request under the same key rejects `IDEMPOTENCY_CONFLICT`
+with `details.reason = "REQUEST_DIGEST_MISMATCH"`. `writeReceipt({ operation, idempotencyKey,
+requestDigest? })` reads one back under the handle's own principal and Mind — a key this principal
+never used, or another principal's, answers `unknown` without disclosing the record or its digest —
+and every receipt lookup re-reads the live grants, so a revoked grant refuses it too.
+
+`ensureSubject` provisions a subject, and `createMind` and `openMind` open the owner's handles.
+`openMindAs(mindId, principalId)` opens a cell principal's own handle over the same store, with a
+principal fixed at open and no caller switching: without a live grant it rejects `NOT_FOUND`, and
+`issueGrant`, `listGrants` and `revokeGrant` administer the grants it depends on. No handle caches a
+grant, so a revocation rejects the next call on an already-open cell handle with `NOT_AUTHORIZED`.
+
 The headless fixture in
 [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the consumer proof:
-`nsh check` type-checks it against the generated declarations and `nsh test` runs it headless. It
-covers the lifecycle, the page and plan bound refusals, a cursor outside the authority's grammar
-and a real `recallContext` pack over the Mind's carrier row. It seeds no Knowledge rows of its own,
-because the write surface that would let it do so is deferred to Q07 with the write exports; the
-pack past 512 rows is proven by the Rust handle and consumer regressions that drive the same code —
-[`crates/mindcore-nshm/tests/paged_reads.rs`](../crates/mindcore-nshm/tests/paged_reads.rs) and
-[`crates/mindcore-consumer-tests/tests/consumer_mvp.rs`](../crates/mindcore-consumer-tests/tests/consumer_mvp.rs).
+`nsh check` type-checks it against the generated declarations and `nsh test` runs it headless, and
+`"mindcore"` is its only Mindcore import. It drives the complete deterministic journey: create and
+open a Mind, `ensureSubject`, `capture` with its replay, `review`, `recall`, `knowledgePut` with its
+replay and its digest conflict, 520 seeded rows walked exactly once through `knowledgeListPage` and
+packed by `recallContext`, an ungranted `openMindAs` refusal, an issued grant, the cell handle's own
+write and receipt, cross-principal `writeReceipt` answering `unknown` both ways, `listGrants`, a
+revocation that rejects the already-open cell handle, and a `cognitionRead` that is `null`. The
+page and plan bound refusals and a cursor outside the authority's grammar are in the same suite.
 Both fixture commands resolve the Native Shell CLI and the crate versions the repository's
 machine-owned manifests and CI workflow configure.
 
