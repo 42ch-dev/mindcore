@@ -1137,8 +1137,10 @@ fn four_write_boundaries_are_present() {
                 // The page continues the admitted-set read: it decodes the same live/non-`spec`
                 // rows the caller's disclosure covers and writes nothing.
                 "knowledge_entry_page",
-                // The pinned-snapshot reads of Q06: both open a deferred read, fold the admitted
-                // rows into the snapshot digest and write nothing.
+                // The recall's two-phase read: the pin folds the admitted sequence's snapshot
+                // digest and retains nothing; the release streams that sequence into the pack's
+                // remaining bytes inside the caller's release transaction. Both decode the same
+                // live/non-`spec` admitted rows and write nothing themselves.
                 "knowledge_pin",
                 "knowledge_release",
             ],
@@ -1151,6 +1153,9 @@ fn four_write_boundaries_are_present() {
                 "with_frame_session",
                 "retire_identity",
                 "recall_context",
+                // The bounded-plan entry point the facade and the nshm call: the same read as
+                // `recall_context`, with the caller's page size and opaque cursor.
+                "recall_context_with_plan",
                 "absorb",
                 // The raw-body variant of `absorb`: a caller that already rendered the capture
                 // body keeps the same receipt identity and crosses no new boundary.
@@ -1159,10 +1164,12 @@ fn four_write_boundaries_are_present() {
                 "route_recall",
                 "page_fact",
                 "snapshot_fact",
-                // The bounded context read of Q06: the plan variant pins, ranks and releases on
-                // the same reads as `recall_context`, and the pack is the pure byte rule a
-                // release applies to the streamed entries. Neither writes.
+                // The bounded context read pins, ranks and releases on the same reads as
+                // `recall_context`; the pack is the pure byte rule a release applies to the
+                // streamed entries. Neither writes.
                 "recall_context_with_plan",
+                // The Knowledge pack rule the release mirrors: whole entries only, in sequence
+                // order, one token per serialized byte. A pure function over its arguments.
                 "pack_knowledge",
             ],
         ),
