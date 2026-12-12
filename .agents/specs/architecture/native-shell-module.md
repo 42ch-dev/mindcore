@@ -224,7 +224,8 @@ own the versions, not this page.
 - A refusal reaches JavaScript with its code, message and details unchanged, and `parseRefusal`
   answers a typed refusal or `null`, never a guessed code.
 - The module opens no socket, reads no ambient credential, keeps no process-wide registry and
-  creates neither the authority root itself nor the journal root.
+  creates the authority root it is handed and the tenant directory beneath it, never the journal
+  root.
 - One owning client per physical authority database per process; each handle has one fixed
   principal; closing one handle never closes another's connection.
 - No grant is cached: admission is re-read live on every call, so a revocation applies to an
