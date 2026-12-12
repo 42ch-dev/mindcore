@@ -23,8 +23,9 @@ permissions:
 jobs:
 # A pull request or merge-queue entry whose changed files (against the merge base
 # of its head and its base) are all documentation cannot change the result of
-# `lint`, `tooling` or `tests`: they check Rust sources, manifests, migrations and
-# tooling scripts, none of which read Markdown or the architecture assets.
+# `lint`, `tooling`, `tests` or `nshm`: they check Rust sources, manifests,
+# migrations, tooling scripts and the consumer fixture, none of which read
+# Markdown or the architecture assets.
 # `corpus` does read Markdown — it lints `.agents/specs` and `.agents/adr` — so it
 # runs on every pull request, merge group and main push, pure documentation
 # included (issue #169): a malformed spec or ADR must fail before merge, not after.
@@ -43,10 +44,10 @@ jobs:
 # classifier, or any other path is not pure documentation. While the gate itself
 # is being rolled out the base does not carry it yet; the job then applies the
 # same allowlist from this workflow definition, never from a file in the head's
-# tree. `lint`, `tooling` and `tests` each skip only when the detector's job
-# succeeded and its output is exactly `true`; a failed, cancelled or skipped
+# tree. `lint`, `tooling`, `tests` and `nshm` each skip only when the detector's
+# job succeeded and its output is exactly `true`; a failed, cancelled or skipped
 # detector, or a missing output, runs them. `rust` keeps the required check name
-# and is now only an aggregate: it needs all four jobs and succeeds solely when
+# and is now only an aggregate: it needs all five jobs and succeeds solely when
 # every lane succeeded, or when every lane was skipped behind that proven verdict.
 #
 # This job runs on a pull request and on a merge-queue entry, the two events that
@@ -127,8 +128,10 @@ jobs:
             )"
           fi
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
-  # The three lanes below are independent: none needs another, so a code change
-  # starts all of them at once and each restores the same Rust cache namespace.
+  # The three lanes below — `lint`, `tooling` and `tests` — are independent: none
+  # needs another, so a code change starts all of them at once and each restores
+  # the same Rust cache namespace. `nshm` is independent of them for the same
+  # reason and skips on the identical docs-only verdict.
   lint:
     needs: docs-only
     # A prerequisite that fails or is skipped must still let the lane run;
@@ -428,11 +431,64 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  # The Native Shell consumer proof. `nsh check` compiles the nshm into the app and type-checks
+  # the fixture's TSX against the declarations it generates; `nsh test` runs the lifecycle on the
+  # headless engine. No window, device, network or provider is involved. The CLI release is one of
+  # the machine-owned versions this workflow decides.
+  nshm:
+    needs: docs-only
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The fixture's `nsh` build compiles its `mindcore-nshm` path dependency, whose compile-time
+      # SQLx checks read the offline data in the tree rather than a database on this runner.
+      SQLX_OFFLINE: "true"
+      NSH_VERSION: "v0.9.0"
+      # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
+      # `nsh-linux-x86_64.tar.gz.sha256` asset next to it. The downloaded bytes
+      # must match this file before anything is extracted, so a re-tagged or
+      # altered release fails the lane instead of running.
+      NSH_ARCHIVE_SHA256: "d6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      # The archive comes from the release tag URL and is matched against the
+      # digest above before extraction: no unpinned remote code runs here.
+      - name: Install Native Shell CLI
+        run: |
+          set -euo pipefail
+          asset=nsh-linux-x86_64.tar.gz
+          archive="$RUNNER_TEMP/$asset"
+          curl -fsSL --retry 3 --retry-all-errors \
+            "https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset" -o "$archive"
+          printf '%s  %s\n' "$NSH_ARCHIVE_SHA256" "$archive" | sha256sum -c -
+          # The CLI finds its runtimes next to bin/nsh, so the tree stays whole.
+          install -d "$HOME/.nsh"
+          tar -xzf "$archive" -C "$HOME/.nsh" --strip-components=1
+          printf '%s\n' "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          # The digest proves the bytes, not the version they carry.
+          version=$("$HOME/.nsh/bin/nsh" --version)
+          printf 'installed %s\n' "$version"
+          read -r _ actual _ <<< "$version"
+          [ "$actual" = "${NSH_VERSION#v}" ] ||
+            { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
+      - name: Check and test the consumer fixture
+        run: |
+          set -euo pipefail
+          cd fixtures/native-shell-consumer
+          nsh check
+          nsh test
+
   # The required check keeps its name while the work moved into the lanes above.
   # `always()` makes it run after a failed or skipped lane instead of being
   # skipped along with it, which is the whole point of an aggregate.
   rust:
-    needs: [docs-only, lint, tooling, tests]
+    needs: [docs-only, lint, tooling, tests, nshm]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -444,6 +500,7 @@ jobs:
           LINT_RESULT: ${{ needs.lint.result }}
           TOOLING_RESULT: ${{ needs.tooling.result }}
           TESTS_RESULT: ${{ needs.tests.result }}
+          NSHM_RESULT: ${{ needs.nshm.result }}
         run: |
           set -uo pipefail
           # Only the detector's own success proves the narrow documentation
@@ -475,6 +532,7 @@ jobs:
           require_lane lint "$LINT_RESULT"
           require_lane tooling "$TOOLING_RESULT"
           require_lane tests "$TESTS_RESULT"
+          require_lane nshm "$NSHM_RESULT"
           [ "$failed" -eq 0 ] || exit 1
           printf 'every lane succeeded (docs-only: %s)\n' "$proven_docs_only"
 

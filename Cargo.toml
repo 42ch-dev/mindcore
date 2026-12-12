@@ -9,6 +9,7 @@ members = [
     "crates/mindcore-runtime",
     "crates/mindcore-daemon",
     "crates/mindcore-binding",
+    "crates/mindcore-nshm",
     "crates/mindcore-reference",
     "crates/mindcore-consumer-tests",
 ]

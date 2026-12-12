@@ -28,6 +28,24 @@ one that only calls the facade keeps the default features and links no transport
 Every form reads and writes the same store through `mindcore-sqlite`, and the cross-process
 contract is SPOKE Connect. No HTTP surface exists.
 
+## The Native Shell form
+
+`crates/mindcore-nshm` is not a served surface and carries no transport of its own: it is the
+in-process module a Native Shell engine links, exporting the typed `"mindcore"` specifier that TSX
+imports and nothing beneath it. The host owns the authority root (and the durable journal root
+when a staged write needs one), supplies the tenant and the authenticated principal, and decides
+when to `await client.close()`; the nshm opens no socket, reads no ambient credential and keeps no
+global registry.
+
+Its manifest's default closure is persistence-only — no `serving` feature, no `deliberation`, and
+neither `spoke-connect` nor `libp2p` — which the Rust assertions in
+[`crates/mindcore-consumer-tests/tests/serving_feature.rs`](../crates/mindcore-consumer-tests/tests/serving_feature.rs)
+and `cargo tree -p mindcore-nshm` both pin. The fixture in
+[`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) compiles the module headless:
+`nsh check` against the declarations Native Shell generates, then `nsh test` for the client and
+Mind-handle lifecycles. A host that needs to serve peers assembles `MindcoreServe` as above or
+uses `mindcore-daemon`; the Native Shell form never becomes that listener.
+
 ## The reference host
 
 ```sh

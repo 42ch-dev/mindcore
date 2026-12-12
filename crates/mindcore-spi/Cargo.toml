@@ -8,6 +8,14 @@ repository.workspace = true
 description = "MIND ladder contract crate: capability and workflow seams over the published SPOKE DTOs"
 include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
 
+[features]
+default = ["deliberation"]
+# The reasoner-driven settlement workflow: `SpiMindWorkflows::deliberate` and its prompt schema.
+# The `deliberate_snapshot`/`commit_cognition` ports on `WorkflowBinding` are gated by this same
+# feature and default to the capability refusal, so a persistence-only host links no prompt schema
+# and an impl that omits them still satisfies the trait in a deliberation build.
+deliberation = []
+
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
 spoke-schemas.workspace = true

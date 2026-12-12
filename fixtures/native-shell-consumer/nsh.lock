@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "mindcore-nshm",
+      "version": "0.2.0-alpha.1",
+      "path": "../../crates/mindcore-nshm",
+      "module": "mindcore"
+    }
+  ]
+}

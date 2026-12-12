@@ -83,6 +83,7 @@ impl Reject {
     /// The space-level withholding of a subjectless deliberation: any durable
     /// intent in the space is unsettled, whichever subject it belongs to. The
     /// refusal names the space and no subject.
+    #[cfg(feature = "deliberation")]
     pub(crate) fn unreconciled_space(space_id: &str) -> Self {
         Self::terminal(
             SpokeRejectCode::InternalError,

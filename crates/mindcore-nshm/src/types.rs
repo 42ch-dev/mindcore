@@ -1,0 +1,521 @@
+//! The client, its Mind handles and the data they exchange with JS.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Waker};
+
+use mindcore_runtime::minds::{CreateMind, Mind as MindRecord, MindStatus};
+use mindcore_runtime::{
+    CallerId, Mind, MindId, MindStore, Principal, SpokeResult, TenantAuthorities, TenantDb,
+    TenantRepos, activation, is_tenant_token, journal_dir, minds, tenant_database,
+};
+use nsh_core::JsonValue;
+use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
+
+use crate::error::{
+    MindcoreRefusal, RefusalProbe, SpokeRejectCode, disposed, handle_closed, invalid_input,
+    reject_to_js_error, resolve, store_refusal,
+};
+use crate::services::host_services;
+
+/// How the host opens an owning client: one authority root, one tenant and the
+/// caller identity every call of that client runs under.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct OpenClientOptions {
+    /// The host-owned authority root directory.
+    pub authority_root: String,
+    /// The non-empty tenant token, resolved under `<authorityRoot>/tenants/<tenant>/`.
+    pub tenant: String,
+    /// The non-empty authenticated caller identity, fixed for the client's lifetime.
+    pub principal_id: String,
+    /// The host-owned durable journal root the staged writes need; the module never creates it.
+    pub journal_dir: Option<String>,
+}
+
+/// How the host asks for one new Mind.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct CreateMindOptions {
+    /// The Mind id to use; absent mints a fresh one.
+    pub mind_id: Option<String>,
+    /// The display label to give it.
+    pub display_name: Option<String>,
+}
+
+/// The lifecycle status of one Mind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum MindStatusKind {
+    /// The Mind accepts writes.
+    Active,
+    /// The Mind refuses writes.
+    Frozen,
+}
+
+/// One Mind as the authority holds it.
+#[derive(Debug, Clone, JsObject)]
+pub struct MindInfo {
+    /// The Mind id.
+    pub id: String,
+    /// The display label the host gave it, when it has one.
+    pub display_name: Option<String>,
+    /// Its lifecycle status.
+    pub status: MindStatusKind,
+    /// The Knowledge collection that holds its carrier entry.
+    pub knowledge_collection: String,
+    /// The Knowledge entry that carries its cognition.
+    pub carrier_entry_id: String,
+    /// The RFC 3339 timestamp the authority created it at.
+    pub created_at: String,
+}
+
+impl MindInfo {
+    /// The boundary shape of one registry row.
+    fn of(record: MindRecord) -> Self {
+        Self {
+            id: record.id.as_str().to_owned(),
+            display_name: record.display_name,
+            status: match record.status {
+                MindStatus::Active => MindStatusKind::Active,
+                MindStatus::Frozen => MindStatusKind::Frozen,
+            },
+            knowledge_collection: record.knowledge.collection,
+            carrier_entry_id: record.carrier_entry_id,
+            created_at: record.created_at,
+        }
+    }
+}
+
+/// What one open client owns: the authority database, its tenant's connection and the caches every
+/// handle shares.
+///
+/// `close` awaits both connections' workers before it drops this value, so the file claim is
+/// released and the SQLite workers are gone by the time the caches drop.
+struct ClientState {
+    store: MindStore,
+    /// The tenant's own connection: `close` stops its worker beside the store's.
+    tenant: Arc<TenantDb>,
+    repos: Arc<TenantRepos>,
+    principal: Principal,
+    caller: CallerId,
+    journal: Option<PathBuf>,
+}
+
+/// An owning client: one authority database, one tenant and one fixed
+/// authenticated principal, shared by every Mind handle it opens.
+#[class]
+pub struct MindcoreClient {
+    principal_id: String,
+    tenant: String,
+    closed: Arc<AtomicBool>,
+    /// Cleared by `close` only after both workers acknowledged; a failed close keeps it, so a
+    /// retry can await the release that never arrived.
+    state: Option<Arc<ClientState>>,
+}
+
+impl std::fmt::Debug for MindcoreClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MindcoreClient")
+            .field("tenant", &self.tenant)
+            .field("principal_id", &self.principal_id)
+            .field("closed", &self.closed.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for MindcoreClient {
+    fn drop(&mut self) {
+        // A disposed client closes its handles: they read this flag, never the client's value.
+        self.closed.store(true, Ordering::SeqCst);
+        // A dispose may be the host's whole teardown, and a `MindHandle` it opened keeps a
+        // connection clone alive, so the release is requested here instead of waiting for the
+        // client's value to be the last holder. The engine thread never waits for the workers:
+        // they exit and free the file claim on their own, and a host that needs the claim gone
+        // before it returns awaits `close`.
+        if let Some(state) = self.state.take() {
+            request_close(state.tenant.connection.close());
+            request_close(state.store.connection().close());
+        }
+    }
+}
+
+/// Requests one connection's shutdown from a synchronous context.
+///
+/// The close future records the request on its first poll and then waits for the worker's
+/// acknowledgement; dropping it there strands neither the worker nor the file claim, so a
+/// `dispose` asks for the release without waiting for it.
+fn request_close(close: impl Future) {
+    let mut close = std::pin::pin!(close);
+    let _ = close.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+}
+
+#[class]
+impl MindcoreClient {
+    /// Opens one owning client over `options`.
+    ///
+    /// The options are validated before any file is touched. Opening creates
+    /// `<authorityRoot>/tenants/<tenant>/` below the host-owned root and never the journal root.
+    /// One client owns one physical authority database per process: a second open against the
+    /// same database is refused.
+    pub async fn open(options: OpenClientOptions) -> Result<MindcoreClient, JsError> {
+        let OpenClientOptions {
+            authority_root,
+            tenant,
+            principal_id,
+            journal_dir: journal,
+        } = options;
+        validate_text(
+            &authority_root,
+            "AUTHORITY_ROOT_INVALID",
+            "the authority root",
+        )?;
+        validate_tenant(&tenant)?;
+        validate_text(
+            &principal_id,
+            "PRINCIPAL_ID_INVALID",
+            "the authenticated principal id",
+        )?;
+        let journal = match journal {
+            Some(directory) => {
+                validate_text(&directory, "JOURNAL_DIR_INVALID", "the journal directory")?;
+                Some(PathBuf::from(directory))
+            }
+            None => None,
+        };
+        let principal = host_principal(&principal_id, &tenant)?;
+        let caller = CallerId::new(principal_id.clone());
+
+        // One composition for the repository cache and the store: a handle opened over them must
+        // name the same authority or the runtime refuses it.
+        let services = host_services();
+        // The store claims this process's exclusive ownership of the authority database before the
+        // tenant cache opens anything: a second open is refused before any tenant work runs, and
+        // the claim lasts until the worker `close` awaits exits. The path itself is resolved by the
+        // storage's own rules, so an escaping or non-regular leaf is refused before any open,
+        // lock, checkpoint or migration.
+        let database = resolve(tenant_database(Path::new(&authority_root), &tenant))?;
+        let store = MindStore::open_with_services(&database, services.clone())
+            .await
+            .map_err(|error| store_refusal("STORE_OPEN_FAILED", error))?;
+        let authorities = match TenantAuthorities::open(PathBuf::from(&authority_root)).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => {
+                // Nothing this open started may outlive it.
+                let _ = store.connection().close().await;
+                return Err(reject_to_js_error(reject));
+            }
+        };
+        let tenant_db = match authorities.for_tenant(&tenant).await {
+            SpokeResult::Ok(tenant_db) => tenant_db,
+            SpokeResult::Reject(reject) => {
+                let _ = store.connection().close().await;
+                return Err(reject_to_js_error(reject));
+            }
+        };
+        let repos = Arc::new(TenantRepos::new(Arc::new(authorities)).with_host_services(services));
+        let refused = async {
+            resolve(repos.for_tenant(&tenant).await)?;
+            resolve(activation::activate(&tenant_db.connection).await)?;
+            Ok::<(), JsError>(())
+        }
+        .await;
+        if let Err(error) = refused {
+            let _ = tenant_db.connection.close().await;
+            let _ = store.connection().close().await;
+            return Err(error);
+        }
+
+        Ok(Self {
+            principal_id,
+            tenant,
+            closed: Arc::new(AtomicBool::new(false)),
+            state: Some(Arc::new(ClientState {
+                store,
+                tenant: tenant_db,
+                repos,
+                principal,
+                caller,
+                journal,
+            })),
+        })
+    }
+
+    /// Reads a structured refusal out of a thrown value.
+    ///
+    /// Answers `null` for any throw that is not a Mindcore refusal.
+    pub fn parse_refusal(error: RefusalProbe) -> Option<MindcoreRefusal> {
+        let object = error.0.as_object()?;
+        let code = SpokeRejectCode::from_wire(object.get("code")?.as_str()?)?;
+        let message = object
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        Some(MindcoreRefusal {
+            code,
+            message,
+            details: object.get("details").cloned(),
+        })
+    }
+
+    /// The authenticated principal every call of this client runs under.
+    #[getter]
+    pub fn principal_id(&self) -> String {
+        self.principal_id.clone()
+    }
+
+    /// The tenant this client's authority root resolves minds under.
+    #[getter]
+    pub fn tenant(&self) -> String {
+        self.tenant.clone()
+    }
+
+    /// Whether this client is closed or disposed: every call on it and on the handles it opened
+    /// refuses once this is `true`, including while a `close` is still awaiting the workers.
+    #[getter]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Creates one Mind under this client's tenant.
+    pub async fn create_mind(
+        this: Instance<Self>,
+        options: Option<CreateMindOptions>,
+    ) -> Result<MindInfo, JsError> {
+        let (state, _) = Self::live(&this)?;
+        let options = options.unwrap_or(CreateMindOptions {
+            mind_id: None,
+            display_name: None,
+        });
+        let mind_id = match options.mind_id {
+            Some(id) => {
+                validate_text(&id, "MIND_ID_INVALID", "the Mind id")?;
+                Some(MindId::new(id))
+            }
+            None => None,
+        };
+        let request = CreateMind {
+            mind_id,
+            display_name: options.display_name,
+            owner: state.caller.clone(),
+        };
+        let record = resolve(minds::create(&state.store, &request).await)?;
+        Ok(MindInfo::of(record))
+    }
+
+    /// Lists the Minds this client's principal may see.
+    pub async fn list_minds(this: Instance<Self>) -> Result<Vec<MindInfo>, JsError> {
+        let (state, _) = Self::live(&this)?;
+        let records = resolve(minds::list(&state.store, &state.caller).await)?;
+        Ok(records.into_iter().map(MindInfo::of).collect())
+    }
+
+    /// Reads one Mind's current info.
+    pub async fn get_mind(this: Instance<Self>, mind_id: String) -> Result<MindInfo, JsError> {
+        let (state, _) = Self::live(&this)?;
+        validate_text(&mind_id, "MIND_ID_INVALID", "the Mind id")?;
+        let id = MindId::new(mind_id);
+        let record = resolve(minds::get(&state.store, &state.caller, &id).await)?;
+        Ok(MindInfo::of(record))
+    }
+
+    /// Opens an independent handle on `mind_id`.
+    pub async fn open_mind(this: Instance<Self>, mind_id: String) -> Result<MindHandle, JsError> {
+        let (state, closed) = Self::live(&this)?;
+        validate_text(&mind_id, "MIND_ID_INVALID", "the Mind id")?;
+        let id = MindId::new(mind_id.clone());
+        let record = resolve(minds::get(&state.store, &state.caller, &id).await)?;
+        let mut mind = resolve(
+            Mind::open_authenticated(
+                &state.store,
+                state.principal.clone(),
+                &mind_id,
+                &state.repos,
+            )
+            .await,
+        )?;
+        if let Some(journal) = &state.journal {
+            mind = mind.with_journal_publisher(journal_dir(journal.clone()));
+        }
+        Ok(MindHandle::of(
+            record,
+            mind,
+            state.caller.as_str().to_owned(),
+            closed,
+        ))
+    }
+
+    /// Closes this client and the handles it opened.
+    ///
+    /// Idempotent and concurrent-safe: every caller awaits the same worker exits, so any resolved
+    /// `close` means the file claim is gone and a cold reopen of the same authority database in
+    /// this process succeeds. A disposed client requests that same release without waiting for it,
+    /// so a host that must reopen from the next statement awaits this instead.
+    pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
+        if this.is_disposed() {
+            return Err(disposed("MindcoreClient"));
+        }
+        let state = this.with_mut(|client| {
+            client.closed.store(true, Ordering::SeqCst);
+            client.state.clone()
+        });
+        let Some(state) = state else {
+            return Ok(());
+        };
+        // Both handles are clone-safe and idempotent, so a caller arriving while the first still
+        // waits for the worker is served that same acknowledgement instead of a premature answer.
+        let tenant = state.tenant.connection.close().await;
+        let store = state.store.connection().close().await;
+        // The workers exited: the caches may drop now without stranding a connection. A failed
+        // close keeps the state, so a retry awaits the release it never saw instead of answering
+        // success over a live worker and a held claim. A client disposed during the wait already
+        // dropped the state with its value, and a disposed instance refuses every borrow, so only
+        // a live one releases here.
+        let released = tenant.and(store);
+        if released.is_ok() && !this.is_disposed() {
+            this.with_mut(|client| client.state = None);
+        }
+        released.map_err(|error| store_refusal("STORE_CLOSE_FAILED", error))
+    }
+
+    /// The live authority of `this`, refusing a disposed or closed client without borrowing one.
+    fn live(this: &Instance<Self>) -> Result<(Arc<ClientState>, Arc<AtomicBool>), JsError> {
+        if this.is_disposed() {
+            return Err(disposed("MindcoreClient"));
+        }
+        let (closed, state, flag) = this.with(|client| {
+            (
+                client.closed.load(Ordering::SeqCst),
+                client.state.clone(),
+                Arc::clone(&client.closed),
+            )
+        });
+        match state {
+            Some(state) if !closed => Ok((state, flag)),
+            _ => Err(handle_closed("the mindcore client")),
+        }
+    }
+}
+
+/// One Mind's handle: bound to one Mind and one fixed authenticated principal,
+/// and independent of every sibling handle over the same client.
+#[class]
+pub struct MindHandle {
+    info: MindInfo,
+    principal_id: String,
+    /// The live handle Q06's reads run on; `close` drops it while sibling handles keep theirs.
+    #[allow(dead_code)]
+    mind: Option<Arc<Mind>>,
+    /// The owning client's flag: closing the client closes every handle it opened.
+    client_closed: Arc<AtomicBool>,
+    closed: bool,
+}
+
+#[class]
+impl MindHandle {
+    /// The Mind this handle is bound to.
+    #[getter]
+    pub fn mind_id(&self) -> String {
+        self.info.id.clone()
+    }
+
+    /// The authenticated principal every call of this handle runs under.
+    #[getter]
+    pub fn principal_id(&self) -> String {
+        self.principal_id.clone()
+    }
+
+    /// The Knowledge entry that carries this Mind's cognition.
+    #[getter]
+    pub fn carrier_entry_id(&self) -> String {
+        self.info.carrier_entry_id.clone()
+    }
+
+    /// Whether this handle was closed or its client was.
+    #[getter]
+    pub fn is_closed(&self) -> bool {
+        self.closed || self.client_closed.load(Ordering::SeqCst)
+    }
+
+    /// This Mind's info as `openMind` read it: a snapshot of the row, not a live read.
+    ///
+    /// `client.getMind(mindId)` is the current row.
+    pub fn info(&self) -> Result<MindInfo, JsError> {
+        self.check()?;
+        Ok(self.info.clone())
+    }
+
+    /// Closes only this handle: sibling handles and the client stay usable.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.mind = None;
+    }
+
+    /// The handle's own refusal once it, or its client, closed.
+    fn check(&self) -> Result<(), JsError> {
+        if self.is_closed() {
+            Err(handle_closed("the Mind handle"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The handle one `openMind` answers with.
+    fn of(
+        record: MindRecord,
+        mind: Mind,
+        principal_id: String,
+        client_closed: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            info: MindInfo::of(record),
+            principal_id,
+            mind: Some(Arc::new(mind)),
+            client_closed,
+            closed: false,
+        }
+    }
+}
+
+/// The caller side of one client's authority: a principal with the client's fixed tenant.
+fn host_principal(principal_id: &str, tenant: &str) -> Result<Principal, JsError> {
+    serde_json::from_value(serde_json::json!({
+        "principal_id": principal_id,
+        "extensions": {"mindcore": {"tenant": tenant}},
+    }))
+    .map_err(|error| {
+        invalid_input(
+            "PRINCIPAL_ID_INVALID",
+            format!("the caller principal does not decode: {error}"),
+        )
+    })
+}
+
+/// A host string an operation names a path, id or identity with.
+fn validate_text(value: &str, reason: &'static str, what: &str) -> Result<(), JsError> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(invalid_input(
+            reason,
+            format!("{what} must be non-empty and carry no control characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// A tenant token: the directory name the authority resolves minds under.
+///
+/// The grammar is the authority's own (`is_tenant_token`), so nshm accepts exactly the tenants the
+/// tenant cache serves and only the refusal below is this surface's.
+fn validate_tenant(tenant: &str) -> Result<(), JsError> {
+    if is_tenant_token(tenant) {
+        Ok(())
+    } else {
+        Err(invalid_input(
+            "TENANT_INVALID",
+            "the tenant must be a lowercase token of at most 63 characters",
+        ))
+    }
+}

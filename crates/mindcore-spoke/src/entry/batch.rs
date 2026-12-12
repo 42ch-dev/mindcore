@@ -28,7 +28,9 @@ use spoke_operations::{
 use spoke_schemas::{KnowledgeEntry, Scope};
 
 use mindcore_sqlite::batch::{ItemKey, ItemState, JournalFamily};
-use mindcore_sqlite::{ConnectionHandle, TenantDb, TransactionGuard};
+#[cfg(feature = "deliberation")]
+use mindcore_sqlite::TenantDb;
+use mindcore_sqlite::{ConnectionHandle, TransactionGuard};
 
 use crate::MindKnowledgePort;
 
@@ -2357,6 +2359,7 @@ pub async fn memory(
 }
 
 /// One Cognition record a batch appends, in declared order.
+#[cfg(feature = "deliberation")]
 #[derive(Clone)]
 pub struct CognitionItem<'a> {
     pub item_id: String,
@@ -2368,6 +2371,7 @@ pub struct CognitionItem<'a> {
 /// The chain is kept on the carrier's cognition head, which advances by exactly one per append.
 /// A head the journal cannot attribute is `unconfirmed`, never settled: the append may have
 /// committed before its J2 write, and that window is honest uncertainty.
+#[cfg(feature = "deliberation")]
 pub async fn cognition(
     workflows: &dyn mindcore_spi::MindWorkflows,
     authority: &TenantDb,
@@ -2726,6 +2730,7 @@ pub async fn cognition(
     )
 }
 
+#[cfg(feature = "deliberation")]
 fn cognition_digest(item: &CognitionItem<'_>) -> SpokeResult<String> {
     let evidence: Vec<Value> = item
         .request
@@ -2752,6 +2757,7 @@ fn cognition_digest(item: &CognitionItem<'_>) -> SpokeResult<String> {
     }))
 }
 
+#[cfg(feature = "deliberation")]
 async fn carrier_head(
     connection: &ConnectionHandle,
     collection: &str,
@@ -2769,6 +2775,7 @@ async fn carrier_head(
     SpokeResult::Ok(header.head_seq.unwrap_or(0).max(0) as u64)
 }
 
+#[cfg(feature = "deliberation")]
 async fn carrier_revision(
     connection: &ConnectionHandle,
     collection: &str,
@@ -2784,6 +2791,7 @@ async fn carrier_revision(
     }
 }
 
+#[cfg(feature = "deliberation")]
 async fn append_seq_of(
     connection: &ConnectionHandle,
     collection: &str,
@@ -2813,6 +2821,7 @@ async fn append_seq_of(
     }
 }
 
+#[cfg(feature = "deliberation")]
 async fn settle_no_write(
     connection: &ConnectionHandle,
     key: &ItemKey<'_>,

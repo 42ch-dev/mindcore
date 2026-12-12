@@ -17,6 +17,7 @@ pub mod drain;
 pub mod frame;
 pub mod frame_binding;
 pub mod host;
+#[cfg(feature = "deliberation")]
 pub mod judgment;
 pub mod knowledge;
 pub mod retrieval;
@@ -56,11 +57,12 @@ pub use routing::{
     ShortIdEntry, ShortIdTable, CONTRACT_DIGEST, DECISION_SCHEMA_TEMPLATE, DIRECTIVE_GRAMMAR,
     PROMPT_SKELETON, VALIDATOR_VERSION,
 };
+#[cfg(feature = "deliberation")]
+pub use workflows::DeliberateSnapshot;
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
-    CapturedCandidate, CitedRecord, DeliberateSnapshot, PageFact, PageVector, PageVectors,
-    RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact, SpiMindWorkflows,
-    WorkflowBinding,
+    CapturedCandidate, CitedRecord, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill,
+    SettledRecord, SettledRevision, SnapshotFact, SpiMindWorkflows, WorkflowBinding,
 };
 
 use std::future::Future;
@@ -69,11 +71,14 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{json, Value};
 use spoke_operations::SpokeReject;
+#[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::ops::memory_candidates_review_request::Decision;
+#[cfg(feature = "deliberation")]
+use spoke_schemas::Judgment;
 use spoke_schemas::{
-    CognitionRecord, Judgment, KnowledgeEntry, MemoryCandidate, MemoryCaptureRequest,
-    MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal, RetainedRecord,
+    CognitionRecord, KnowledgeEntry, MemoryCandidate, MemoryCaptureRequest, MemoryRecallRequest,
+    MemoryRecordsUpdateRequest, Principal, RetainedRecord,
 };
 
 /// Everything a capability call or workflow can surface, in typed form.
@@ -489,6 +494,7 @@ pub enum AbsorbCandidateOutcome {
 }
 
 /// One piece of supplied evidence, already admitted to the caller's scope.
+#[cfg(feature = "deliberation")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Evidence<'a> {
     /// Stable evidence id the workflow validates against the verdict.
@@ -498,6 +504,7 @@ pub struct Evidence<'a> {
 }
 
 /// One deliberation request: derive a verdict for a cognition target.
+#[cfg(feature = "deliberation")]
 #[derive(Debug, Clone)]
 pub struct DeliberateRequest<'a> {
     /// Memory space the deliberation runs in.
@@ -530,6 +537,7 @@ pub struct DeliberateRequest<'a> {
 /// Every variant carries the [`Judgment`] the workflow built and validated for
 /// this attempt (`spoke-judgment`): the portable projection of the same verdict,
 /// its target and its revision-pinned citations.
+#[cfg(feature = "deliberation")]
 #[derive(Debug, Clone)]
 pub enum DeliberateOutcome {
     /// The verdict settled and a `MindState` was derived.
@@ -586,6 +594,7 @@ pub trait MindWorkflows: Send + Sync {
     ) -> Result<Vec<AbsorbCandidateOutcome>, SpiError>;
 
     /// Derive a validated verdict over supplied evidence.
+    #[cfg(feature = "deliberation")]
     async fn deliberate(
         &self,
         principal: &Principal,

@@ -39,9 +39,9 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 `cognition_read` 与 `deliberate` 抵达当前判断及其背后的 workflows。记录模型见
 [docs/concepts.md](docs/concepts.md)，具体调用路径见 [docs/quickstart.md](docs/quickstart.md)。
 
-## 三种接入方式
+## 四种接入方式
 
-三种形态通向同一个内核，因此每一个都遵守同一条授权规则：读取任何目标之前，先对 (principal, Mind)
+四种形态通向同一个内核，因此每一个都遵守同一条授权规则：读取任何目标之前，先对 (principal, Mind)
 这一对做实时准入。跨进程的契约是 SPOKE Connect，HTTP API 不属于其中任何一种形态。
 
 | 形态 | 适合谁 | 由谁承载 | 当前状态 |
@@ -49,9 +49,10 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 | 进程内 Rust | 把库链接进自己进程的 Rust 宿主 | `mindcore-runtime`：`minds::{create, list, get}` 与 `Mind` 句柄 | 公开 crate；尚无受支持的 registry 发布，已在本仓库构建（[`Cargo.toml`](Cargo.toml)、[`Cargo.lock`](Cargo.lock)） |
 | 进程内 TypeScript | 把 addon 链接进自己进程的 Node 宿主 | `crates/mindcore-binding`（napi `cdylib`），由 `bindings/node` 包加载（`MindcoreClient`、`MindView`、`MindcoreError`） | 从本仓库构建；该 package 为 `private`，不在 npm 上 |
 | SPOKE 对端 | 任何 SPOKE Connect peer | `mindcore-daemon` 通过 Unix socket 提供一个；自行组装 `MindcoreServe` 的宿主无需 daemon 也能服务对端 | 已在本仓库构建，`publish = false` |
+| 进程内 TSX | 引擎链接 nshm 的 Native Shell 应用 | `crates/mindcore-nshm`，带类型的 `"mindcore"` 模块（`MindcoreClient`、`MindHandle`、`MindcoreRefusal`） | 已在本仓库构建，`publish = false`；仅带类型的生命周期（创建、列出、读取、打开 Mind，以及结构化拒绝） |
 
 binding 在自己的进程内调用 facade，而不是去连另一个进程；而一个连接 daemon 的 TypeScript 宿主用的
-是 SPOKE 对端形态，不是 TypeScript 形态。三种形态都通过 `mindcore-sqlite` 读写同一个 SQLite 存储。
+是 SPOKE 对端形态，不是 TypeScript 形态。四种形态都通过 `mindcore-sqlite` 读写同一个 SQLite 存储。
 
 ## crate 一览
 
@@ -77,6 +78,7 @@ checkout 构建——它们是本仓库的交付表面与自用测试 crate，�
 | `mindcore-runtime` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
 | `mindcore-daemon` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；产出 `mindcore-daemon` 可执行文件 |
 | `mindcore-binding` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；`bindings/node` 加载的 addon |
+| `mindcore-nshm` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；`"mindcore"` Native Shell 模块 |
 | `mindcore-reference` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；可选的宿主侧渲染与 probe |
 | `mindcore-consumer-tests` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；面向 `mindcore-runtime` 的外部消费者旅程 |
 
@@ -193,8 +195,11 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
 - **addon 需要构建，不在发布物里。** `bindings/node` 从 `target/{debug,release}` 或
   `MINDCORE_BINDING_PATH` 指定的路径加载 `libmindcore_binding`；构建命令为
   `cargo build -p mindcore-binding`。
-- **nshm 属于未来工作。** `mindcore-nshm` 是提议中的 native module 形态，在当前 HEAD 尚未实现，
-  也没有对应 crate；上面的 Node addon 仍然保留，任何 proposed ADR 都尚未生效。
+- **Native Shell 形态是带类型的，且只做持久化。** `crates/mindcore-nshm` 注册一个 `"mindcore"`
+  nshm：`MindcoreClient`（由宿主持有 authority root、tenant 与已认证 principal）以及它打开的
+  `MindHandle`。`MindcoreClient.parseRefusal` 原样保留拒绝的 `code` 与 `details`，默认闭包既不链接
+  `deliberation`，也不链接 serving 传输层。`fixtures/native-shell-consumer/` 的无头 fixture 会针对
+  Native Shell 生成的声明编译它；Q06/Q07 操作尚未导出，Node addon 在切换完成前继续保留。
 
 ## 贡献与变更日志
 

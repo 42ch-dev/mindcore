@@ -11,30 +11,36 @@ use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(feature = "deliberation")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+#[cfg(feature = "deliberation")]
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use spoke_operations::{
-    jcs_sha256_hex, validate_cognition_record, SpokeReject, SpokeRejectCode, SpokeResult,
-};
+#[cfg(feature = "deliberation")]
+use spoke_operations::validate_cognition_record;
+use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
+#[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::CognitionReference;
 use spoke_schemas::data::memory_candidate::{ConsumedCandidate, Outcome, PendingCandidate};
 use spoke_schemas::{
-    CognitionRecord, KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest,
-    MemoryCandidatesReviewRequest, MemoryCaptureRequest, MemoryRecallRequest,
-    MemoryRecordsUpdateRequest, Principal, RetainedRecord,
+    KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
+    MemoryCaptureRequest, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
+    RetainedRecord,
 };
 
+#[cfg(feature = "deliberation")]
 use crate::judgment::deliberate_judgment;
 use crate::{
-    AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DefaultPolicy, DeliberateOutcome,
-    DeliberateRequest, DomainLens, Embedder, EmbeddingIdentity, Evidence, HostServices, LensOutput,
-    MindCapabilities, MindWorkflows, PolicyDecision, PolicyHook, ProposalDraft, Reasoner,
-    Recommendation, SettlementDraft, SpiError, StructuredReasonRequest,
+    AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DefaultPolicy, DomainLens, Embedder,
+    EmbeddingIdentity, HostServices, LensOutput, MindCapabilities, MindWorkflows, PolicyDecision,
+    PolicyHook, ProposalDraft, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
 };
+#[cfg(feature = "deliberation")]
+use crate::{CognitionRecord, DeliberateOutcome, DeliberateRequest, Evidence, Recommendation};
 
 /// BM25 term-frequency saturation and length normalisation (the standard
 /// defaults; the scoring runs in memory over the bounded recall page only).
@@ -288,14 +294,22 @@ pub trait WorkflowBinding: Send + Sync {
     /// there is no page to read: the snapshot serves an empty memory page, and
     /// the space-level revalidation and unsettled-intent checks run in place of
     /// the subject-level pair.
+    ///
+    /// Declared here in every deliberation build, with a refusing default: Cargo's features are
+    /// additive across dependents, so one crate's enabled feature must never leave another
+    /// crate's impl incomplete, and no host has to migrate to a second trait. A binding built
+    /// without the leg answers the same capability refusal as [`Self::admit_frame`].
+    #[cfg(feature = "deliberation")]
     async fn deliberate_snapshot(
         &self,
-        principal: &Principal,
-        space_id: &str,
-        subject_id: Option<&str>,
-        holder: &CognitionReference,
-        max_items: u64,
-    ) -> Result<DeliberateSnapshot, SpiError>;
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: Option<&str>,
+        _holder: &CognitionReference,
+        _max_items: u64,
+    ) -> Result<DeliberateSnapshot, SpiError> {
+        Err(deliberation_unavailable())
+    }
 
     /// Append `record` to the holder carrier and persist the replacement under
     /// one caller-managed write transaction.
@@ -315,21 +329,38 @@ pub trait WorkflowBinding: Send + Sync {
     /// it: the write's actual or uncertain outcome is preserved even when it
     /// lands after `deadline`. The wait for SQLite's own write lock inside the
     /// begin is outside the bound.
+    ///
+    /// Declared with a refusing default for the same additive-feature reason as
+    /// [`Self::deliberate_snapshot`].
+    #[cfg(feature = "deliberation")]
     async fn commit_cognition(
         &self,
-        principal: &Principal,
-        space_id: &str,
-        subject_id: Option<&str>,
-        holder: &CognitionReference,
-        expected_carrier_revision: u64,
-        record: Value,
-        cited: &[CitedRecord],
-        deadline: std::time::Instant,
-    ) -> Result<u64, SpiError>;
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: Option<&str>,
+        _holder: &CognitionReference,
+        _expected_carrier_revision: u64,
+        _record: Value,
+        _cited: &[CitedRecord],
+        _deadline: std::time::Instant,
+    ) -> Result<u64, SpiError> {
+        Err(deliberation_unavailable())
+    }
+}
+
+/// The refusal a binding that does not serve the reasoner-driven settlement leg answers with.
+#[cfg(feature = "deliberation")]
+fn deliberation_unavailable() -> SpiError {
+    SpiError::Settlement(SpokeReject {
+        code: SpokeRejectCode::CapabilityPortMissing,
+        message: "deliberation is unavailable on this workflow binding".to_owned(),
+        details: None,
+    })
 }
 
 /// One deliberation read: the subject's authorized memory page and the holder
 /// carrier's current-view cognition records, read on one transaction.
+#[cfg(feature = "deliberation")]
 #[derive(Debug, Clone)]
 pub struct DeliberateSnapshot {
     /// The bounded, ACL- and withholding-checked subject page, in adapter
@@ -1051,6 +1082,7 @@ impl SpiMindWorkflows {
     /// uncertain outcome is preserved. Only a definite
     /// stale-revision conflict starts another attempt — at most twice, and
     /// never after the request deadline.
+    #[cfg(feature = "deliberation")]
     pub async fn deliberate(
         &self,
         principal: &Principal,
@@ -1086,6 +1118,7 @@ impl SpiMindWorkflows {
         }
     }
 
+    #[cfg(feature = "deliberation")]
     async fn deliberate_attempt(
         &self,
         principal: &Principal,
@@ -1217,6 +1250,7 @@ impl MindWorkflows for SpiMindWorkflows {
         SpiMindWorkflows::absorb(self, principal, request, lens, caps).await
     }
 
+    #[cfg(feature = "deliberation")]
     async fn deliberate(
         &self,
         principal: &Principal,
@@ -1256,15 +1290,18 @@ const ABSORB_PAGE_ITEMS: u64 = 32;
 
 /// Bounded subject page one deliberation reads: one recall page, never a
 /// second page.
+#[cfg(feature = "deliberation")]
 const DELIBERATE_PAGE_ITEMS: u64 = 32;
 
 /// Retries after the first attempt, so a stale carrier or citation never
 /// loops past three snapshots.
+#[cfg(feature = "deliberation")]
 const DELIBERATE_RETRIES: usize = 2;
 
 /// The identity every visible memory record's reference carries: the record
 /// kind and the Mindcore realm namespace. A basis entry naming any other pair
 /// claims an identity this snapshot never admitted.
+#[cfg(feature = "deliberation")]
 pub(crate) const MEMORY_RECORD_IDENTITY: (&str, &str) = ("memory_record", "mindcore");
 
 /// The longest request deadline the engine honours. A timeout is clamped here
@@ -1287,6 +1324,7 @@ pub(crate) fn deadline_after(timeout: Duration) -> Instant {
 /// The request's single deadline: no phase starts once it elapsed, so a
 /// reasoner, lens or policy that returns late never starts the carrier write.
 /// An outcome already in flight is never reported as a deadline refusal.
+#[cfg(feature = "deliberation")]
 fn ensure_time_left(deadline: Instant) -> Result<(), SpiError> {
     if Instant::now() >= deadline {
         return Err(SpiError::DeadlineExceeded);
@@ -1373,6 +1411,7 @@ fn absorb_schema() -> Value {
 }
 
 /// Fixed skeleton of the deliberate leg; a lens only adds guidance below it.
+#[cfg(feature = "deliberation")]
 const DELIBERATE_PROMPT: &str = "Deliberate what one cognition holder should record for the \
      supplied cognition target, resting only on the supplied evidence and the holder's visible \
      records. Return exactly one verdict. recommendation.kind is none when nothing should be \
@@ -1412,6 +1451,7 @@ pub(crate) fn task_prompt(
 /// Output schema handed to the deliberate reasoner. The workflow validates
 /// the reply and every cited id itself; the inner record is validated by the
 /// pinned cognition schema after the workflow stamps its own fields.
+#[cfg(feature = "deliberation")]
 fn deliberate_schema() -> Value {
     let strings = json!({ "type": "array", "items": { "type": "string" } });
     json!({
@@ -1448,6 +1488,7 @@ fn deliberate_schema() -> Value {
 
 /// One validated deliberation verdict, with everything the workflow will
 /// settle or revalidate.
+#[cfg(feature = "deliberation")]
 struct DeliberateProposal {
     recommendation: Recommendation,
     record: Option<CognitionRecord>,
@@ -1457,6 +1498,7 @@ struct DeliberateProposal {
 
 /// Every reference a verdict may cite: the supplied evidence ids plus the
 /// memory and cognition records this snapshot made visible.
+#[cfg(feature = "deliberation")]
 fn admitted_references(evidence: &[Evidence<'_>], snapshot: &DeliberateSnapshot) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     let mut admit = |id: &str| {
@@ -1480,6 +1522,7 @@ fn admitted_references(evidence: &[Evidence<'_>], snapshot: &DeliberateSnapshot)
 
 /// The reasoner payload: the admitted evidence as data, beside the visible
 /// memory page, the visible cognition records and the target.
+#[cfg(feature = "deliberation")]
 fn deliberate_payload(request: &DeliberateRequest<'_>, snapshot: &DeliberateSnapshot) -> String {
     let evidence: Vec<Value> = request
         .evidence
@@ -1503,6 +1546,7 @@ fn deliberate_payload(request: &DeliberateRequest<'_>, snapshot: &DeliberateSnap
 
 /// Validate the closed verdict shape, every cited reference and the proposed
 /// record, stamping the workflow-owned fields from trusted inputs.
+#[cfg(feature = "deliberation")]
 fn deliberate_proposal(
     verdict: &Value,
     request: &DeliberateRequest<'_>,
@@ -1555,6 +1599,7 @@ fn deliberate_proposal(
 
 /// Every memory citation a judgment carries must be anchored. A `none` verdict still
 /// builds a judgment whose evidence names its cited records, so the check is unconditional.
+#[cfg(feature = "deliberation")]
 fn validate_citation_anchors(
     cited: &[CitedRecord],
     snapshot: &DeliberateSnapshot,
@@ -1581,6 +1626,7 @@ fn validate_citation_anchors(
 /// citations, whose revisions the commit revalidates. An id with a fabricated
 /// kind/namespace, or one the verdict never cited, names no source the write
 /// transaction can recheck.
+#[cfg(feature = "deliberation")]
 fn validate_basis(
     draft: &Value,
     snapshot: &DeliberateSnapshot,
@@ -1625,6 +1671,7 @@ fn validate_basis(
 }
 
 /// The structured recommendation of one verdict.
+#[cfg(feature = "deliberation")]
 fn deliberate_recommendation(object: &Map<String, Value>) -> Result<Recommendation, SpiError> {
     let recommendation = object
         .get("recommendation")
@@ -1660,6 +1707,7 @@ fn deliberate_recommendation(object: &Map<String, Value>) -> Result<Recommendati
 /// The exact references the verdict cites, each checked against the allowlist
 /// the snapshot authorized; a memory record is citable only when it carries the
 /// capture anchor its `Judgment.evidence` entry will claim.
+#[cfg(feature = "deliberation")]
 fn deliberate_citations(
     object: &Map<String, Value>,
     request: &DeliberateRequest<'_>,
@@ -1700,6 +1748,7 @@ fn deliberate_citations(
 }
 
 /// `field`: unique nonempty ids, never repeated.
+#[cfg(feature = "deliberation")]
 fn string_ids(object: &Map<String, Value>, field: &str) -> Result<Vec<String>, SpiError> {
     let values = object
         .get(field)
@@ -1722,6 +1771,7 @@ fn string_ids(object: &Map<String, Value>, field: &str) -> Result<Vec<String>, S
 /// Stamp the workflow-owned fields onto the proposed record, then validate it
 /// against the pinned cognition schema. The model supplies only content; the
 /// identity, holder, target, context, timestamps and view are trusted inputs.
+#[cfg(feature = "deliberation")]
 fn stamp_cognition_record(
     draft: &Value,
     request: &DeliberateRequest<'_>,
@@ -1786,6 +1836,7 @@ fn stamp_cognition_record(
 /// Whether the record validates with the assessment context derived from the
 /// subject, as a request that supplied none would have stamped it. A subjectless
 /// request derives nothing, so its supplied context never gets this fallback.
+#[cfg(feature = "deliberation")]
 fn validates_with_derived_context(record: &Value, request: &DeliberateRequest<'_>) -> bool {
     let Some(subject_id) = request.subject_id else {
         return false;
@@ -1806,6 +1857,7 @@ fn validates_with_derived_context(record: &Value, request: &DeliberateRequest<'_
 
 /// A fresh record id: the workflow clock plus a digest of the trusted target
 /// identity, unique within this carrier without a stored counter.
+#[cfg(feature = "deliberation")]
 fn new_record_id(request: &DeliberateRequest<'_>) -> Result<String, SpiError> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1823,12 +1875,14 @@ fn new_record_id(request: &DeliberateRequest<'_>) -> Result<String, SpiError> {
     Ok(format!("cog_{nanos:x}_{}", &digest[..16]))
 }
 
+#[cfg(feature = "deliberation")]
 fn render_value<T: Serialize>(value: &T) -> Result<Value, SpiError> {
     serde_json::to_value(value).map_err(|error| SpiError::InvalidInput(error.to_string()))
 }
 
 /// A definite stale-revision conflict: no effect committed, so a fresh attempt
 /// over a fresh snapshot can succeed.
+#[cfg(feature = "deliberation")]
 fn stale_revision(error: &SpiError) -> bool {
     matches!(
         error,
@@ -2608,6 +2662,7 @@ fn record_text(record: &RetainedRecord) -> &str {
 /// Whether the record carries the capture anchor contract: a `source_id` and, in the `mindcore`
 /// extension namespace, the `quote_span` every capture persists. A record captured without the
 /// anchor extension never has one, so a judgment resting on it is refused by proposal validation.
+#[cfg(feature = "deliberation")]
 fn record_carries_anchor(record: &RetainedRecord) -> bool {
     let provenance = match record {
         RetainedRecord::LiveRecord(record) => &record.provenance,
@@ -2772,6 +2827,7 @@ mod tests {
             unreachable!("this double serves recall only")
         }
 
+        #[cfg(feature = "deliberation")]
         async fn deliberate_snapshot(
             &self,
             _principal: &Principal,
@@ -2783,6 +2839,7 @@ mod tests {
             unreachable!("this double serves recall only")
         }
 
+        #[cfg(feature = "deliberation")]
         async fn commit_cognition(
             &self,
             _principal: &Principal,
