@@ -40,6 +40,8 @@ use spoke_schemas::{
     KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry, Principal, Scope,
 };
 
+use crate::mind::MemoryWriteReceipt;
+
 /// The `SchemaVersion` ceiling on the wire (`2^53 - 1`), from the pinned schema crate: every
 /// structural `schema_version` member is bounded by it, and the generated carriers are not.
 const SCHEMA_VERSION_MAX: u64 = spoke_schemas::integers::SCHEMA_VERSION_MAX;
@@ -82,16 +84,17 @@ impl AdoptionService {
     pub(crate) fn new(tenants: Arc<TenantAuthorities>, source: AdoptionRoute) -> Self {
         Self { tenants, source }
     }
-}
 
-#[async_trait]
-impl AdoptionPort for AdoptionService {
-    async fn adopt_knowledge_entry(
+    /// [`AdoptionPort::adopt_knowledge_entry`] answering the receipt the same transaction filed:
+    /// a fresh copy answers the row this call wrote, and a repeated key answers the retained one,
+    /// with the port's own replay classification. The response is never derived from the receipt
+    /// alone, so the leg that answered it is the leg that wrote it.
+    pub(crate) async fn adopt_with_receipt(
         &self,
         principal: &Principal,
         scope: &Scope,
         request: &KnowledgeAdoptRequest,
-    ) -> SpokeResult<KnowledgeAdoptResponse> {
+    ) -> SpokeResult<(KnowledgeAdoptResponse, MemoryWriteReceipt, bool)> {
         if request.source_scope_id.as_str() != self.source.scope_id {
             return source_absent();
         }
@@ -117,30 +120,45 @@ impl AdoptionPort for AdoptionService {
             Err(error) => return SpokeResult::Reject(adoption_fault("begin", error)),
         };
         let answer = adopt_in(&mut transaction, &self.source, principal, scope, request).await;
-        let answer = match answer {
-            SpokeResult::Ok(answer) => answer,
+        let (response, receipt, replayed) = match answer {
+            SpokeResult::Ok(answer) => match answer {
+                AdoptionAnswer::Fresh(response, receipt) => {
+                    return match transaction.commit().await {
+                        Ok(()) => {
+                            SpokeResult::Ok((response, MemoryWriteReceipt::of(receipt), false))
+                        }
+                        // The row the receipt names may be durable: the caller resolves the key
+                        // instead of retrying blind.
+                        Err(error) => SpokeResult::Reject(adoption_uncertain("commit", error)),
+                    };
+                }
+                AdoptionAnswer::Replayed(response, receipt) => (response, receipt, true),
+            },
             SpokeResult::Reject(reject) => {
                 let _ = transaction.rollback().await;
                 return SpokeResult::Reject(adoption_refusal(reject));
             }
         };
-        // A replayed answer wrote nothing, so its transaction only ever reads; a fresh answer
-        // carries the row and the receipt this transaction wrote and commits both.
-        let response = match answer {
-            AdoptionAnswer::Fresh(response) => {
-                return match transaction.commit().await {
-                    Ok(()) => SpokeResult::Ok(response),
-                    // The row the receipt names may be durable: the caller resolves the key
-                    // instead of retrying blind.
-                    Err(error) => SpokeResult::Reject(adoption_uncertain("commit", error)),
-                };
-            }
-            AdoptionAnswer::Replayed(response) => response,
-        };
+        // A replayed answer wrote nothing, so its transaction only ever reads.
         if let Err(error) = transaction.rollback().await {
             return SpokeResult::Reject(adoption_fault("rollback", error));
         }
-        SpokeResult::Ok(response)
+        SpokeResult::Ok((response, MemoryWriteReceipt::of(receipt), replayed))
+    }
+}
+
+#[async_trait]
+impl AdoptionPort for AdoptionService {
+    async fn adopt_knowledge_entry(
+        &self,
+        principal: &Principal,
+        scope: &Scope,
+        request: &KnowledgeAdoptRequest,
+    ) -> SpokeResult<KnowledgeAdoptResponse> {
+        match self.adopt_with_receipt(principal, scope, request).await {
+            SpokeResult::Ok((response, _, _)) => SpokeResult::Ok(response),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 }
 
@@ -148,9 +166,9 @@ impl AdoptionPort for AdoptionService {
 /// the answer a repeated key already holds.
 enum AdoptionAnswer {
     /// The copy, its anchor and its receipt are this transaction's own work: commit them.
-    Fresh(KnowledgeAdoptResponse),
+    Fresh(KnowledgeAdoptResponse, ReviewReceiptIr),
     /// The receipt a repeated key holds: the transaction wrote nothing and rolls back.
-    Replayed(KnowledgeAdoptResponse),
+    Replayed(KnowledgeAdoptResponse, ReviewReceiptIr),
 }
 
 /// The one transaction's work, in step order: the grant first, then the request's own revision,
@@ -184,8 +202,8 @@ async fn adopt_in(
     }
     let now = Utc::now();
     match adoption_probe(transaction, &space, principal, request).await {
-        SpokeResult::Ok(Some(response)) => {
-            return SpokeResult::Ok(AdoptionAnswer::Replayed(response))
+        SpokeResult::Ok(Some((response, receipt))) => {
+            return SpokeResult::Ok(AdoptionAnswer::Replayed(response, receipt))
         }
         SpokeResult::Ok(None) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -333,7 +351,7 @@ async fn adopt_in(
     if let Err(error) = inserted {
         return SpokeResult::Reject(adoption_fault("receipt", error));
     }
-    SpokeResult::Ok(AdoptionAnswer::Fresh(response))
+    SpokeResult::Ok(AdoptionAnswer::Fresh(response, receipt))
 }
 
 /// One adoption's request digest: the canonical `KnowledgeAdoptRequest` the caller sent, hashed
@@ -370,7 +388,7 @@ async fn adoption_probe(
     space: &SpaceId,
     principal: &Principal,
     request: &KnowledgeAdoptRequest,
-) -> SpokeResult<Option<KnowledgeAdoptResponse>> {
+) -> SpokeResult<Option<(KnowledgeAdoptResponse, ReviewReceiptIr)>> {
     let key = ReceiptKey {
         space: space.clone(),
         requester: CallerId::new(principal.principal_id.as_str()),
@@ -392,11 +410,13 @@ async fn adoption_probe(
             if receipt.payload_digest != digest {
                 return adoption_conflict();
             }
-            match receipt.state {
-                ReceiptState::Committed { result, .. } => match serde_json::from_value(result) {
-                    Ok(response) => SpokeResult::Ok(Some(response)),
-                    Err(error) => SpokeResult::Reject(adoption_fault("receipt", error)),
-                },
+            match &receipt.state {
+                ReceiptState::Committed { result, .. } => {
+                    match serde_json::from_value(result.clone()) {
+                        Ok(response) => SpokeResult::Ok(Some((response, *receipt))),
+                        Err(error) => SpokeResult::Reject(adoption_fault("receipt", error)),
+                    }
+                }
                 // An adoption receipt is only ever written settled, so a staged or failed row is
                 // not an answer this call may replay.
                 ReceiptState::Pending => spoke_reject(
@@ -407,8 +427,8 @@ async fn adoption_probe(
                 ReceiptState::Failed { error, .. } => SpokeResult::Reject(SpokeReject {
                     code: SpokeRejectCode::try_from_str(&error.code)
                         .unwrap_or(SpokeRejectCode::InternalError),
-                    message: error.message,
-                    details: (!error.details.is_empty()).then_some(error.details),
+                    message: error.message.clone(),
+                    details: (!error.details.is_empty()).then_some(error.details.clone()),
                 }),
             }
         }

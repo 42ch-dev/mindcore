@@ -36,6 +36,7 @@ use std::sync::{mpsc, Arc};
 use tempfile::TempDir;
 
 const OWNER: &str = "caller_wren";
+const CELL: &str = "cell_context";
 
 fn request(owner: &str) -> CreateMind {
     CreateMind {
@@ -8395,4 +8396,99 @@ async fn workflow_absorb_refuses_malformed_content_and_extensions_like_capture_d
             "the workflow facade answers the adapter's refusal for the same body: {key}"
         );
     }
+}
+
+/// F-009: a review receipt is admitted under the candidate's immutable capture placement, so a
+/// record promoted to another context afterwards never shifts what the decision wrote under.
+#[tokio::test]
+async fn a_review_receipt_keeps_its_candidates_capture_placement() {
+    let (dir, _host_store) = fixture().await;
+    let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
+        dir.path().join("tenants"),
+    )
+    .await));
+    let authority = ok(authorities.for_tenant("acme").await);
+    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+        .await
+        .expect("the tenant store opens");
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
+        &authorities,
+    )));
+    let principal = |id: &str| {
+        serde_json::from_value(json!({
+            "principal_id": id,
+            "extensions": {"mindcore": {"tenant": "acme"}},
+        }))
+        .expect("an authenticated principal")
+    };
+    let owner = ok(Mind::open_authenticated(&store, principal(OWNER), space, &repos).await);
+
+    // One grant decides inside `ctx_one`; another carries a promotion from `ctx_one` into
+    // `ctx_two`. Only the deciding grant holds `review`, and only for `ctx_one`.
+    let deciding: MemoryGrantsGrantRequest = serde_json::from_value(json!({
+        "space_id": space,
+        "principal_id": CELL,
+        "capabilities": ["capture", "review", "records_write"],
+        "subject_id": SUBJECT,
+        "context_ids": ["ctx_one"],
+        "shared_access": false,
+        "idempotency_key": "g-cell-ctx-one",
+    }))
+    .expect("a context-scoped grant request");
+    ok(owner.issue_grant(&deciding).await);
+    let promoting: MemoryGrantsGrantRequest = serde_json::from_value(json!({
+        "space_id": space,
+        "principal_id": CELL,
+        "capabilities": ["promote", "records_write"],
+        "subject_id": SUBJECT,
+        "context_ids": ["ctx_one", "ctx_two"],
+        "shared_access": false,
+        "idempotency_key": "g-cell-promote",
+    }))
+    .expect("a promotion grant covering both contexts");
+    ok(owner.issue_grant(&promoting).await);
+
+    let cell = ok(Mind::open_authenticated(&store, principal(CELL), space, &repos).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let captured = ok(cell
+        .capture(&Capture {
+            context: Some("ctx_one"),
+            ..capture("cap-cell-placement", "silver birch bark")
+        })
+        .await);
+    let candidate = value_of(&captured)["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("a candidate id")
+        .to_string();
+    let reviewed = value_of(&ok(cell
+        .review(&candidate, &promote(), "rev-cell-placement")
+        .await));
+    let record_id = reviewed["result"]["record_ids"][0]
+        .as_str()
+        .expect("a retained record id")
+        .to_string();
+    assert_eq!(
+        reviewed["result"]["outcome"], "promoted",
+        "the decision settles: {reviewed}"
+    );
+
+    ok(cell
+        .promote_record(&record_promote(
+            space,
+            &record_id,
+            1,
+            "ctx_two",
+            "pr-cell-placement",
+        ))
+        .await);
+
+    // The record now sits in `ctx_two`; the receipt still names its candidate's `ctx_one`.
+    let held = ok(cell
+        .memory_write_receipt("memory.candidates.review", "rev-cell-placement")
+        .await)
+    .expect("the receipt answers under the candidate's capture placement");
+    assert_eq!(held.receipt_id, reviewed["receipt_id"]);
 }

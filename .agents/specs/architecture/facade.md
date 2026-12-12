@@ -169,6 +169,17 @@ and a document write that published nothing and holds no receipt answers `Revisi
 `details.reason = "WRITE_UNSETTLED"`; both are resolved by repeating the same request under the same
 key, never by a blind retry, and neither is ever reported as committed.
 
+The Memory writes also answer that receipt from the write itself: `capture_with_receipt`,
+`review_with_receipt`, `absorb_with_receipt` and `adopt_with_receipt` return the response, the
+receipt and the replay flag together, and the plain `capture`/`review`/`absorb`/`adopt` delegate to
+them. Capture resolves the authorized subject and placement inside the same immediate-write
+transaction and reads the committed row back before it commits; review resolves the candidate inside
+the staging transaction and reads the settled row back before its settlement commits; adoption
+already files its receipt in the write transaction and returns it. No answer re-probes
+`memory_write_receipt` after the write is durable, so a committed write is never followed by a
+refusal for an answer the write itself produced — including a `drop` decision, a capture the
+classifier empties, a recovered in-flight settlement and an `OUTCOME_UNCERTAIN` replay.
+
 `memory_write_receipt(operation, key)`, `document_write_receipt(key, digest)` and
 `knowledge_write_receipt(key, digest)` read one receipt back under the handle's own Mind and
 principal. Each runs the handle's live Mind admission first, so a handle whose last grant is revoked
@@ -179,14 +190,18 @@ requires — `capture`, `review` + `records_write`, `knowledge_write`, or the ad
 `knowledge_write` + `knowledge_read` — on the same deferred transaction that reads the row, so a
 caller left holding only an unrelated grant in the same Mind reads no receipt, and an operation
 name this surface never filed is refused `INVALID_INPUT`. For `memory.capture` and
-`memory.candidates.review` that coverage is resolved from the stored receipt itself: the capture
-result's candidate, or the review's candidate or record, names the subject and placement, and the
-lookup admits a space-wide grant or a live grant on that same subject with the placement's shared
-and context coverage — a live grant on another subject never admits it. A result that names no
-resolvable subject — pending, failed, a capture that classified nothing, a review with no record to
-name, or a reclaimed body — keeps the space-wide requirement, so it answers no subject-scoped grant
-rather than guessing a subject. A key this principal never used, or one another
-principal used, answers no receipt at all: existence and digest stay undisclosed. A supplied digest
+`memory.candidates.review` a retained receipt's coverage is resolved from the stored result itself:
+the capture result's candidate, or the candidate the review consumed (`memory_candidates.consumed_by`
+names the receipt), provides the subject and the immutable capture placement, and the lookup admits
+a space-wide grant or a live grant on that same subject with the placement's shared and context
+coverage — a live grant on another subject never admits it, and a record's later scope never shifts
+a review receipt away from its candidate's placement. A retained result that names no resolvable
+subject — pending, failed, or a capture that classified nothing — keeps the space-wide requirement,
+so it answers no subject-scoped grant rather than guessing a subject. A key with no retained row —
+never used by this principal, used by another, or reclaimed — names no subject, so before it answers
+`unknown` the lookup requires at least one live grant of this principal carrying the queried
+operation's capabilities, whatever its subject: a caller holding only an unrelated grant is refused
+`NOT_AUTHORIZED` instead, and existence and digest stay undisclosed either way. A supplied digest
 that disagrees with the stored one is the same `IdempotencyConflict`. The Native Shell boundary
 projects both stores into one `WriteReceipt` and `WriteProvenance` shape — `principalId`, `mindId`,
 `operation`, `artifactIds`, the committed revision and the authority's timestamps — so a caller reads

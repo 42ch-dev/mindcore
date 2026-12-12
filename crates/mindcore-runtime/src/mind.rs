@@ -173,7 +173,7 @@ pub struct KnowledgePutOutcome {
 
 impl MemoryWriteReceipt {
     /// The boundary shape of one retained receipt row.
-    fn of(receipt: ReviewReceiptIr) -> Self {
+    pub(crate) fn of(receipt: ReviewReceiptIr) -> Self {
         let state = match receipt.state {
             ReceiptState::Pending => MemoryWriteReceiptState::InFlight,
             ReceiptState::Committed {
@@ -200,6 +200,20 @@ impl MemoryWriteReceipt {
             state,
         }
     }
+}
+
+/// One Memory write's answer: the response the operation rendered, the receipt the same write
+/// transaction committed under the caller's key, and whether this call replayed a receipt instead
+/// of writing. The receipt needs no second lookup, so a committed write is never followed by an
+/// authorization refusal for the answer it already holds.
+#[derive(Clone, Debug)]
+pub struct MemoryWriteOutcome<T> {
+    /// The operation's own response.
+    pub response: T,
+    /// The receipt the write transaction committed, or the one a replay holds.
+    pub receipt: MemoryWriteReceipt,
+    /// `true` when the answer is a persisted receipt, not a fresh write.
+    pub replayed: bool,
 }
 
 /// One memory capture in plain arguments; the handle renders the wire body with the Mind's
@@ -329,9 +343,11 @@ fn receipt_capabilities(operation: &str) -> Option<&'static [&'static str]> {
 /// result names no stored row this Mind can resolve.
 ///
 /// Only metadata rows are read, on the caller's own transaction, so the subject is the stored one
-/// — never a caller-supplied claim and never another subject's. A pending or failed receipt, a
-/// capture that classified nothing and a review with no record to name all answer `None`; their
-/// lookup then keeps the space-wide requirement rather than guessing a subject.
+/// — never a caller-supplied claim and never another subject's. A capture resolves through the
+/// candidate its receipt names; a review resolves through the candidate its receipt consumed, so
+/// its immutable capture placement is what the decision wrote under and a record's later scope
+/// never shifts it. A pending or failed receipt and a capture that classified nothing answer
+/// `None`; their lookup then keeps the space-wide requirement rather than guessing a subject.
 async fn receipt_subject(
     transaction: &mut Transaction<'_, Sqlite>,
     space: &SpaceId,
@@ -365,41 +381,40 @@ async fn receipt_subject(
             }
         }
         "memory.candidates.review" => {
-            match result.get("candidate_id").and_then(Value::as_str) {
-                Some(candidate_id) => match LocalExecutor::run(
-                    SqliteMemoryRepository.candidate_head(transaction, space, candidate_id),
-                ) {
-                    Ok(Some(head)) => (head.subject_id, head.capture_scope),
-                    Ok(None) => return SpokeResult::Ok(None),
-                    Err(_) => {
-                        return retryable_internal(
-                            "the review receipt's candidate subject could not be read",
-                        )
-                    }
-                },
-                None => {
-                    let Some(record_id) = first("record_ids") else {
-                        return SpokeResult::Ok(None);
-                    };
-                    match LocalExecutor::run(SqliteMemoryRepository.record_head(
-                        transaction,
-                        space,
-                        record_id,
-                    )) {
-                        Ok(Some(head)) => (head.subject_id, head.scope),
-                        Ok(None) => return SpokeResult::Ok(None),
-                        Err(_) => {
-                            return retryable_internal(
-                                "the review receipt's record subject could not be read",
-                            )
-                        }
-                    }
+            match LocalExecutor::run(SqliteMemoryRepository.candidate_head_by_receipt(
+                transaction,
+                space,
+                &receipt.receipt_id,
+            )) {
+                Ok(Some(head)) => (head.subject_id, head.capture_scope),
+                Ok(None) => return SpokeResult::Ok(None),
+                Err(_) => {
+                    return retryable_internal(
+                        "the review receipt's candidate subject could not be read",
+                    )
                 }
             }
         }
         _ => return SpokeResult::Ok(None),
     };
     SpokeResult::Ok(Some(resolved))
+}
+
+/// The receipt row one Memory write committed under `key`, read on the transaction that wrote it:
+/// the answer's own receipt, never a second lookup authorization. A pending row is readable (a
+/// caller settling a journaled write holds one), so only a missing or reclaimed row is a fault.
+async fn retained_receipt(
+    transaction: &mut Transaction<'_, Sqlite>,
+    key: &ReceiptKey,
+) -> SpokeResult<ReviewReceiptIr> {
+    match LocalExecutor::run(SqliteMemoryRepository.review_receipt(transaction, key)) {
+        Ok(Some(ReceiptRead::Retained(receipt))) => SpokeResult::Ok(*receipt),
+        Ok(_) => retryable_internal(format!(
+            "the {} receipt under this idempotency key was not retained",
+            key.operation
+        )),
+        Err(_) => retryable_internal("the memory receipt could not be read"),
+    }
 }
 
 /// The caller key every gated Knowledge write requires: `1` to [`MAX_KEY_BYTES`] bytes with no
@@ -582,10 +597,13 @@ fn staged_key(body: &Value) -> SpokeResult<&str> {
 }
 
 /// One accepted publication job's answer to the awaiting frame: what its staging classified as and
-/// whether the fence committed it. `fresh` is job-local state and never leaves this call.
+/// whether the fence committed it. `fresh` is job-local state and never leaves this call. A ready
+/// body replays a receipt that already exists, so the row read inside the staging transaction
+/// travels with the answer instead of being looked up again after the commit.
 struct PublishedStage {
     answer: StagedAnswer,
     committed: bool,
+    receipt: Option<Box<ReviewReceiptIr>>,
 }
 
 /// The classification one accepted publication job reaches after its staging ran.
@@ -1055,6 +1073,20 @@ impl Mind {
         &self,
         request: &spoke_schemas::KnowledgeAdoptRequest,
     ) -> SpokeResult<spoke_schemas::KnowledgeAdoptResponse> {
+        match self.adopt_with_receipt(request).await {
+            SpokeResult::Ok(outcome) => SpokeResult::Ok(outcome.response),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// [`Self::adopt`] answering the receipt its write transaction committed: the adoption port
+    /// already files one per adopted copy, and a repeated key answers the row that receipt holds.
+    /// The replay flag is the port's own classification, so a copy written here is never reported
+    /// as a replay and a replay never re-writes the destination.
+    pub async fn adopt_with_receipt(
+        &self,
+        request: &spoke_schemas::KnowledgeAdoptRequest,
+    ) -> SpokeResult<MemoryWriteOutcome<spoke_schemas::KnowledgeAdoptResponse>> {
         let Some(route) = self.adoption.clone() else {
             return not_authorized();
         };
@@ -1075,13 +1107,17 @@ impl Mind {
             return not_authorized();
         };
         let service = crate::adoption::AdoptionService::new(Arc::clone(port.authorities()), route);
-        spoke_operations::AdoptionPort::adopt_knowledge_entry(
-            &service,
-            frame.principal(),
-            &scope,
-            request,
-        )
-        .await
+        match service
+            .adopt_with_receipt(frame.principal(), &scope, request)
+            .await
+        {
+            SpokeResult::Ok((response, receipt, replayed)) => SpokeResult::Ok(MemoryWriteOutcome {
+                response,
+                receipt,
+                replayed,
+            }),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// Write one UTF-8 source document into this Mind's registered collection through the existing
@@ -1210,7 +1246,28 @@ impl Mind {
     /// Capture one memory into this Mind: the adapter's `capture` over one immediate-write
     /// transaction, with the Mind's id as `space_id`.
     pub async fn capture(&self, capture: &Capture<'_>) -> SpokeResult<MemoryCaptureResponse> {
+        match self.capture_with_receipt(capture).await {
+            SpokeResult::Ok(outcome) => SpokeResult::Ok(outcome.response),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// [`Self::capture`] answering the receipt it committed: the adapter's own subject and
+    /// placement admission runs inside the same immediate-write transaction, and the returned
+    /// receipt is read from that transaction's row before it commits. A fresh write, a replay, a
+    /// classification that produced no candidate and a subject-less capture all answer the same
+    /// way, so no answer is followed by a lookup that could refuse it.
+    pub async fn capture_with_receipt(
+        &self,
+        capture: &Capture<'_>,
+    ) -> SpokeResult<MemoryWriteOutcome<MemoryCaptureResponse>> {
         let request = self.capture_request(capture);
+        let key = ReceiptKey {
+            space: SpaceId::new(self.row.id.as_str()),
+            requester: self.caller.clone(),
+            operation: "memory.capture".to_owned(),
+            idempotency_key: capture.idempotency_key.to_owned(),
+        };
 
         let mut lease = match self.connection.acquire().await {
             Ok(lease) => lease,
@@ -1224,11 +1281,11 @@ impl Mind {
         };
         let stage = self
             .adapter
-            .capture(&mut guard, &principal(&self.caller), request)
+            .capture_with_replay(&mut guard, &principal(&self.caller), request)
             .await;
-        let body = match stage {
-            SpokeResult::Ok(MemoryStage::Ready(body)) => body,
-            SpokeResult::Ok(unexpected) => {
+        let (body, replayed) = match stage {
+            SpokeResult::Ok((MemoryStage::Ready(body), replayed)) => (body, replayed),
+            SpokeResult::Ok((unexpected, _)) => {
                 let _ = guard.rollback().await;
                 return retryable_internal(format!(
                     "the adapter answered an unexpected stage: {unexpected:?}"
@@ -1239,11 +1296,22 @@ impl Mind {
                 return SpokeResult::Reject(reject);
             }
         };
+        let receipt = match retained_receipt(&mut guard, &key).await {
+            SpokeResult::Ok(receipt) => receipt,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
         if let Err(error) = guard.commit().await {
             return uncertain(format!("capture committed an unknown outcome: {error}"));
         }
         match serde_json::from_value(body) {
-            Ok(response) => SpokeResult::Ok(response),
+            Ok(response) => SpokeResult::Ok(MemoryWriteOutcome {
+                response,
+                receipt: MemoryWriteReceipt::of(receipt),
+                replayed,
+            }),
             Err(error) => uncertain(format!(
                 "the adapter's committed response does not match its schema: {error}"
             )),
@@ -1341,6 +1409,20 @@ impl Mind {
     /// any provider or policy await, so `absorb` promises no engine deadline: a stalled provider
     /// leaves the durable capture to replay rather than bounding the call.
     pub async fn absorb(&self, capture: &Capture<'_>) -> SpokeResult<Vec<AbsorbCandidateOutcome>> {
+        match self.absorb_with_receipt(capture).await {
+            SpokeResult::Ok(outcome) => SpokeResult::Ok(outcome.response),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// [`Self::absorb`] answering the capture receipt the same run holds, with the replay flag the
+    /// capture transaction itself observed. The receipt is the committed row the workflow captured
+    /// under — a fresh capture, a replay, and a capture that classified nothing all answer it —
+    /// so no answer is followed by a lookup that could refuse it.
+    pub async fn absorb_with_receipt(
+        &self,
+        capture: &Capture<'_>,
+    ) -> SpokeResult<MemoryWriteOutcome<Vec<AbsorbCandidateOutcome>>> {
         let body = self.capture_request(capture);
         let request: MemoryCaptureRequest = match decode_request(&body, "memory.capture request") {
             SpokeResult::Ok(request) => request,
@@ -1349,7 +1431,7 @@ impl Mind {
         let workflows = SpiMindWorkflows::new(self.workflow_binding());
         let caps = self.providers.capabilities(&self.services);
         match workflows
-            .absorb_with_body(
+            .absorb_with_body_and_receipt(
                 &principal(&self.caller),
                 &body,
                 &request,
@@ -1358,7 +1440,11 @@ impl Mind {
             )
             .await
         {
-            Ok(outcomes) => SpokeResult::Ok(outcomes),
+            Ok((outcomes, receipt, replayed)) => SpokeResult::Ok(MemoryWriteOutcome {
+                response: outcomes,
+                receipt: MemoryWriteReceipt::of(receipt),
+                replayed,
+            }),
             Err(error) => SpokeResult::Reject(workflow_reject(error)),
         }
     }
@@ -2533,11 +2619,15 @@ impl Mind {
     ///
     /// The live Mind admission, the operation's own capability coverage and the receipt read share
     /// one deferred transaction, so no receipt answers under coverage its write path no longer
-    /// holds. The subject-scoped Memory operations admit the receipt under the subject its stored
-    /// result names, resolved from the same transaction's metadata rows; a fresh key has no receipt
-    /// to disclose and a result that names no resolvable subject keeps the space-wide requirement,
-    /// so it fails closed for a subject-scoped grant rather than guessing a subject. A name this
-    /// surface never filed is the caller's own input mistake, refused `INVALID_INPUT`.
+    /// holds. The subject-scoped Memory operations admit a retained receipt under the subject its
+    /// stored result names, resolved from the same transaction's metadata rows (a review under the
+    /// candidate it consumed, so the decision's immutable capture placement is what is checked). A
+    /// key with no retained row — never written, or reclaimed — names no subject, so the lookup
+    /// requires at least one live grant carrying the operation's capabilities instead: a caller
+    /// holding only an unrelated grant is refused without learning whether the key exists. A
+    /// retained result that names no resolvable subject keeps the space-wide requirement, so it
+    /// fails closed for a subject-scoped grant rather than guessing a subject. A name this surface
+    /// never filed is the caller's own input mistake, refused `INVALID_INPUT`.
     pub async fn memory_write_receipt(
         &self,
         operation: &str,
@@ -2587,19 +2677,15 @@ impl Mind {
             }
         }
         // The Memory operations write under a subject's own coverage, so a retained receipt is
-        // admitted under the subject its stored result names. A fresh key has no receipt to
-        // disclose, and a result that names no resolvable subject keeps the space-wide
-        // requirement, so such a receipt fails closed for a subject-scoped grant instead of
-        // guessing a subject.
+        // admitted under the subject its stored result names. A key with no retained row names no
+        // subject, so it instead requires one live grant carrying the operation's capabilities: a
+        // caller holding only an unrelated grant learns nothing about whether the key exists. A
+        // retained result that names no resolvable subject keeps the space-wide requirement, so it
+        // fails closed for a subject-scoped grant instead of guessing a subject.
         let subject_scoped = matches!(operation, "memory.capture" | "memory.candidates.review");
-        let retained = if subject_scoped {
+        let hit = if subject_scoped {
             match LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key)) {
-                Ok(Some(ReceiptRead::Retained(receipt))) => Some(receipt),
-                Ok(Some(ReceiptRead::Evicted { .. })) => None,
-                Ok(None) => {
-                    let _ = guard.rollback().await;
-                    return SpokeResult::Ok(None);
-                }
+                Ok(hit) => hit,
                 Err(_) => {
                     let _ = guard.rollback().await;
                     return retryable_internal("the memory receipt could not be read");
@@ -2608,8 +2694,8 @@ impl Mind {
         } else {
             None
         };
-        let admission = match (&retained, subject_scoped) {
-            (Some(receipt), true) => {
+        let admission = match (&hit, subject_scoped) {
+            (Some(ReceiptRead::Retained(receipt)), true) => {
                 match receipt_subject(&mut guard, &key.space, operation, receipt).await {
                     SpokeResult::Ok(Some((subject_id, placement))) => {
                         self.adapter
@@ -2639,6 +2725,16 @@ impl Mind {
                     }
                 }
             }
+            (_, true) => {
+                self.adapter
+                    .require_any_grant(
+                        &mut guard,
+                        &principal(&self.caller),
+                        self.row.id.as_str(),
+                        capabilities,
+                    )
+                    .await
+            }
             _ => {
                 self.adapter
                     .require_space_grants(
@@ -2657,17 +2753,26 @@ impl Mind {
                 other => retryable_internal(format!("the receipt admission failed: {other}")),
             };
         }
-        let read = match retained {
-            Some(receipt) => Ok(Some(ReceiptRead::Retained(receipt))),
-            None => LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key)),
+        let hit = match hit {
+            Some(hit) => Some(hit),
+            // An absent or reclaimed subject-scoped key was already answered above.
+            None if subject_scoped => None,
+            None => {
+                match LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key)) {
+                    Ok(hit) => hit,
+                    Err(_) => {
+                        let _ = guard.rollback().await;
+                        return retryable_internal("the memory receipt could not be read");
+                    }
+                }
+            }
         };
         let _ = guard.rollback().await;
-        match read {
-            Ok(Some(ReceiptRead::Retained(receipt))) => {
+        match hit {
+            Some(ReceiptRead::Retained(receipt)) => {
                 SpokeResult::Ok(Some(MemoryWriteReceipt::of(*receipt)))
             }
-            Ok(_) => SpokeResult::Ok(None),
-            Err(_) => retryable_internal("the memory receipt could not be read"),
+            _ => SpokeResult::Ok(None),
         }
     }
 
@@ -2896,6 +3001,36 @@ impl Mind {
         deadline: std::time::Instant,
         stage: impl FnOnce(&mut Transaction<'_, Sqlite>) -> SpokeResult<MemoryStage> + Send + 'static,
     ) -> SpokeResult<T> {
+        match self
+            .settle_staged_with_receipt(
+                operation,
+                begin_failure,
+                idempotency_key,
+                lease,
+                deadline,
+                stage,
+            )
+            .await
+        {
+            SpokeResult::Ok((response, _, _)) => SpokeResult::Ok(response),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// [`Self::settle_staged`]'s receipt: the same fold, answering the receipt the write settled
+    /// under and whether this call merely replayed one. A ready body replays a receipt that already
+    /// exists, read on the staging transaction; a pending one is settled and read again before the
+    /// settlement commits. Neither answer is a lookup after the write is durable, so no committed
+    /// write can be followed by a refusal.
+    async fn settle_staged_with_receipt<T: serde::de::DeserializeOwned>(
+        &self,
+        operation: &str,
+        begin_failure: &str,
+        idempotency_key: &str,
+        lease: ConnectionLease,
+        deadline: std::time::Instant,
+        stage: impl FnOnce(&mut Transaction<'_, Sqlite>) -> SpokeResult<MemoryStage> + Send + 'static,
+    ) -> SpokeResult<(T, MemoryWriteReceipt, bool)> {
         let space = SpaceId::new(self.row.id.as_str());
         let job_space = space.clone();
         let publisher = self.publisher.as_ref().map(Arc::clone);
@@ -2905,6 +3040,7 @@ impl Mind {
             operation: operation.to_string(),
             idempotency_key: idempotency_key.to_string(),
         };
+        let job_key = key.clone();
         let operation_owned = operation.to_string();
         let begin_failure = begin_failure.to_string();
         let services = self.services.clone();
@@ -2919,15 +3055,25 @@ impl Mind {
                 // say which staging a terminal the fence could not observe left behind.
                 let mut terminal: Option<StageTerminal> = None;
                 let mut committed = false;
+                let mut ready_receipt: Option<Box<ReviewReceiptIr>> = None;
                 let fenced = lease.fenced_until(
                     deadline,
                     |transaction| {
                         let staged = stage(transaction);
+                        // A ready body replays a receipt that already exists; reading it on this
+                        // transaction keeps the answer from needing a lookup after the commit.
+                        if matches!(&staged, SpokeResult::Ok(MemoryStage::Ready(_))) {
+                            if let Ok(Some(ReceiptRead::Retained(receipt))) = LocalExecutor::run(
+                                SqliteMemoryRepository.review_receipt(&mut *transaction, &job_key),
+                            ) {
+                                ready_receipt = Some(receipt);
+                            }
+                        }
                         publish_staged(
                             transaction,
                             staged,
                             &operation_owned,
-                            &key,
+                            &job_key,
                             &job_space,
                             publisher.as_ref(),
                         )
@@ -2947,7 +3093,11 @@ impl Mind {
                     },
                 );
                 match fenced {
-                    Ok(answer) => SpokeResult::Ok(PublishedStage { answer, committed }),
+                    Ok(answer) => SpokeResult::Ok(PublishedStage {
+                        answer,
+                        committed,
+                        receipt: ready_receipt,
+                    }),
                     // A refused `BEGIN` ran no work and left the lease usable, so the caller's own
                     // begin-failure message is the one it already knows. A terminal the database did
                     // not answer retired the lease; the answer says which staging is now unproven.
@@ -2987,7 +3137,11 @@ impl Mind {
                 });
             }
         };
-        let PublishedStage { answer, committed } = match staged {
+        let PublishedStage {
+            answer,
+            committed,
+            receipt: ready_receipt,
+        } = match staged {
             SpokeResult::Ok(published) => published,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -3000,8 +3154,15 @@ impl Mind {
                         "{operation}'s ready transaction was rolled back before it committed"
                     ));
                 }
+                let Some(receipt) = ready_receipt else {
+                    return retryable_internal(format!(
+                        "the receipt {operation} replays could not be read"
+                    ));
+                };
                 return match serde_json::from_value(body) {
-                    Ok(response) => SpokeResult::Ok(response),
+                    Ok(response) => {
+                        SpokeResult::Ok((response, MemoryWriteReceipt::of(*receipt), true))
+                    }
                     Err(error) => retryable_internal(format!(
                         "the adapter's ready answer does not match its schema: {error}"
                     )),
@@ -3070,13 +3231,24 @@ impl Mind {
                 ));
             }
         };
+        let receipt =
+            match LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *settlement, &key))
+            {
+                Ok(Some(ReceiptRead::Retained(receipt))) => receipt,
+                _ => {
+                    let _ = settlement.rollback().await;
+                    return uncertain(format!(
+                        "settlement of receipt {receipt_id} did not retain its receipt"
+                    ));
+                }
+            };
         if let Err(error) = settlement.commit().await {
             return uncertain(format!(
                 "settlement of receipt {receipt_id} committed an unknown outcome: {error}"
             ));
         }
         match serde_json::from_value(body) {
-            Ok(response) => SpokeResult::Ok(response),
+            Ok(response) => SpokeResult::Ok((response, MemoryWriteReceipt::of(*receipt), false)),
             Err(error) => uncertain(format!(
                 "the settled receipt {receipt_id} does not match its schema: {error}"
             )),
@@ -3134,6 +3306,25 @@ impl Mind {
         decision: &Decision,
         idempotency_key: &str,
     ) -> SpokeResult<MemoryCandidatesReviewResponse> {
+        match self
+            .review_with_receipt(candidate_id, decision, idempotency_key)
+            .await
+        {
+            SpokeResult::Ok(outcome) => SpokeResult::Ok(outcome.response),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// [`Self::review`] answering the receipt it settled: the candidate's own admission runs in
+    /// the staging transaction, a repeated key reports the receipt that transaction already holds,
+    /// and an in-flight staging is settled and read back before its settlement commits. The
+    /// returned receipt is therefore the committed row itself, never a lookup after the write.
+    pub async fn review_with_receipt(
+        &self,
+        candidate_id: &str,
+        decision: &Decision,
+        idempotency_key: &str,
+    ) -> SpokeResult<MemoryWriteOutcome<MemoryCandidatesReviewResponse>> {
         let space = SpaceId::new(self.row.id.as_str());
         let caller = principal(&self.caller);
         let adapter = self.adapter.clone();
@@ -3146,25 +3337,34 @@ impl Mind {
             Ok(lease) => lease,
             Err(_) => return retryable_internal("mind storage is unavailable"),
         };
-        self.settle_staged(
-            "memory.candidates.review",
-            "review staging transaction could not begin",
-            idempotency_key,
-            lease,
-            deadline,
-            move |transaction| {
-                LocalExecutor::run(review_stage(
-                    transaction,
-                    &adapter,
-                    &caller,
-                    &space,
-                    &candidate_id,
-                    &decision,
-                    &job_key,
-                ))
-            },
-        )
-        .await
+        match self
+            .settle_staged_with_receipt(
+                "memory.candidates.review",
+                "review staging transaction could not begin",
+                idempotency_key,
+                lease,
+                deadline,
+                move |transaction| {
+                    LocalExecutor::run(review_stage(
+                        transaction,
+                        &adapter,
+                        &caller,
+                        &space,
+                        &candidate_id,
+                        &decision,
+                        &job_key,
+                    ))
+                },
+            )
+            .await
+        {
+            SpokeResult::Ok((response, receipt, replayed)) => SpokeResult::Ok(MemoryWriteOutcome {
+                response,
+                receipt,
+                replayed,
+            }),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// Read this Mind's judgment over one read transaction, rolled back after the read. The

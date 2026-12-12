@@ -592,11 +592,9 @@ pub(crate) async fn capture(
 ) -> Result<CaptureWriteResult, JsError> {
     validate_key(&input.idempotency_key)?;
     validate_text(&input.subject, "SUBJECT_INVALID", "the subject")?;
-    let operation = WriteOperationKind::MemoryCapture;
-    let before = probe(mind, operation, &input.idempotency_key).await?;
     let content = json!({ "text": input.text });
-    let response = resolve(
-        mind.capture(&Capture {
+    let written = resolve(
+        mind.capture_with_receipt(&Capture {
             subject: &input.subject,
             context: input.context.as_deref(),
             content: &content,
@@ -607,21 +605,19 @@ pub(crate) async fn capture(
         })
         .await,
     )?;
-    let receipt = settle(
-        mind,
-        operation,
-        principal_id,
-        mind_id,
-        &input.idempotency_key,
-        before,
-    )
-    .await?;
-    let body = printed(serde_json::to_value(&response))?;
+    let body = printed(serde_json::to_value(&written.response))?;
     let result = receipt_result(&body);
     Ok(CaptureWriteResult {
         candidate_ids: strings(result, "candidate_ids"),
         classified: number(result, "classified")?.unwrap_or_default(),
-        receipt,
+        receipt: memory_receipt(
+            principal_id,
+            mind_id,
+            WriteOperationKind::MemoryCapture,
+            &input.idempotency_key,
+            written.receipt,
+            written.replayed,
+        ),
     })
 }
 
@@ -642,27 +638,23 @@ pub(crate) async fn review(
         serde_json::from_value(input.decision),
         "the review decision",
     )?;
-    let operation = WriteOperationKind::MemoryCandidatesReview;
-    let before = probe(mind, operation, &input.idempotency_key).await?;
-    let response = resolve(
-        mind.review(&input.candidate_id, &decision, &input.idempotency_key)
+    let written = resolve(
+        mind.review_with_receipt(&input.candidate_id, &decision, &input.idempotency_key)
             .await,
     )?;
-    let receipt = settle(
-        mind,
-        operation,
-        principal_id,
-        mind_id,
-        &input.idempotency_key,
-        before,
-    )
-    .await?;
-    let body = printed(serde_json::to_value(&response))?;
+    let body = printed(serde_json::to_value(&written.response))?;
     let result = receipt_result(&body);
     Ok(ReviewWriteResult {
         outcome: text(result, "outcome")?,
         record_ids: strings(result, "record_ids"),
-        receipt,
+        receipt: memory_receipt(
+            principal_id,
+            mind_id,
+            WriteOperationKind::MemoryCandidatesReview,
+            &input.idempotency_key,
+            written.receipt,
+            written.replayed,
+        ),
     })
 }
 
@@ -675,12 +667,9 @@ pub(crate) async fn absorb(
 ) -> Result<AbsorbWriteResult, JsError> {
     validate_key(&input.idempotency_key)?;
     validate_text(&input.subject, "SUBJECT_INVALID", "the subject")?;
-    let operation = WriteOperationKind::MemoryAbsorb;
-    // `absorb` replays the capture receipt, so the capture operation's row is what its key holds.
-    let before = probe(mind, operation, &input.idempotency_key).await?;
     let content = json!({ "text": input.text });
-    let outcomes = resolve(
-        mind.absorb(&Capture {
+    let written = resolve(
+        mind.absorb_with_receipt(&Capture {
             subject: &input.subject,
             context: input.context.as_deref(),
             content: &content,
@@ -691,18 +680,21 @@ pub(crate) async fn absorb(
         })
         .await,
     )?;
-    let receipt = settle(
-        mind,
-        operation,
-        principal_id,
-        mind_id,
-        &input.idempotency_key,
-        before,
-    )
-    .await?;
+    // `absorb` replays the capture receipt, so the capture operation's row is what its key holds.
     Ok(AbsorbWriteResult {
-        outcomes: outcomes.into_iter().map(AbsorbCandidateView::of).collect(),
-        receipt,
+        outcomes: written
+            .response
+            .into_iter()
+            .map(AbsorbCandidateView::of)
+            .collect(),
+        receipt: memory_receipt(
+            principal_id,
+            mind_id,
+            WriteOperationKind::MemoryAbsorb,
+            &input.idempotency_key,
+            written.receipt,
+            written.replayed,
+        ),
     })
 }
 
@@ -735,10 +727,8 @@ pub(crate) async fn adopt(
         })),
         "the adoption request",
     )?;
-    let operation = WriteOperationKind::KnowledgeAdopt;
-    let before = probe(mind, operation, &input.idempotency_key).await?;
-    let response = resolve(mind.adopt(&request).await)?;
-    let (outcome, entry) = match response {
+    let written = resolve(mind.adopt_with_receipt(&request).await)?;
+    let (outcome, entry) = match written.response {
         KnowledgeAdoptResponse::Variant0 { outcome, entry, .. } => (outcome.to_string(), entry),
         KnowledgeAdoptResponse::Variant1 { .. } => {
             return Err(unexpected("the adoption answer is an error envelope"));
@@ -749,19 +739,17 @@ pub(crate) async fn adopt(
     let entry: KnowledgeEntry = serde_json::from_value(printed(serde_json::to_value(&entry))?)
         .map_err(|error| unexpected(format!("the adopted entry does not decode: {error}")))?;
     let entry = KnowledgeEntryView::of(entry)?;
-    let receipt = settle(
-        mind,
-        operation,
-        principal_id,
-        mind_id,
-        &input.idempotency_key,
-        before,
-    )
-    .await?;
     Ok(AdoptWriteResult {
         outcome,
         entry,
-        receipt,
+        receipt: memory_receipt(
+            principal_id,
+            mind_id,
+            WriteOperationKind::KnowledgeAdopt,
+            &input.idempotency_key,
+            written.receipt,
+            written.replayed,
+        ),
     })
 }
 
@@ -970,39 +958,6 @@ pub(crate) async fn write_receipt(
     }
 }
 
-/// The receipt one settled Memory write answers, replaying the row a repeated key holds.
-async fn settle(
-    mind: &Mind,
-    operation: WriteOperationKind,
-    principal_id: &str,
-    mind_id: &str,
-    idempotency_key: &str,
-    before: Option<MemoryWriteReceipt>,
-) -> Result<WriteReceipt, JsError> {
-    // Only a committed pre-probe is a replay. A pending or in-flight row is the write this call
-    // recovers: the module re-reads the settled receipt rather than reporting the stale row.
-    let replayed = matches!(
-        &before,
-        Some(receipt) if matches!(receipt.state, MemoryWriteReceiptState::Committed { .. })
-    );
-    let receipt = match before {
-        Some(receipt) if replayed => receipt,
-        _ => match probe(mind, operation, idempotency_key).await? {
-            Some(receipt) => receipt,
-            // The write answered but its receipt is not durable: the outcome is unresolved.
-            None => return Err(uncertain()),
-        },
-    };
-    Ok(memory_receipt(
-        principal_id,
-        mind_id,
-        operation,
-        idempotency_key,
-        receipt,
-        replayed,
-    ))
-}
-
 /// The receipt one Memory write holds under its key, as the boundary reports it.
 fn memory_receipt(
     principal_id: &str,
@@ -1140,19 +1095,6 @@ fn unknown(
         outcomes: Vec::new(),
         failure: None,
     }
-}
-
-/// The receipt this handle's principal holds for one Memory operation, or `None` when the key is
-/// fresh.
-async fn probe(
-    mind: &Mind,
-    operation: WriteOperationKind,
-    idempotency_key: &str,
-) -> Result<Option<MemoryWriteReceipt>, JsError> {
-    let store = operation
-        .memory_operation()
-        .ok_or_else(|| unexpected("a document write has no memory receipt"))?;
-    resolve(mind.memory_write_receipt(store, idempotency_key).await)
 }
 
 /// The ids one committed receipt names, and the revision it assigned.
@@ -1303,13 +1245,6 @@ fn digest_conflict() -> JsError {
             "details",
             json!({"reason": REQUEST_DIGEST_MISMATCH, "retry_class": "terminal"}),
         )
-}
-
-/// A settlement this module cannot classify: the caller resolves the key instead of retrying.
-fn uncertain() -> JsError {
-    JsError::Error("the write's outcome is not settled".to_owned())
-        .with_code(SpokeRejectCode::OutcomeUncertain.js_name())
-        .with("details", json!({"retry_class": "uncertain"}))
 }
 
 /// A refusal for an authority answer this surface cannot project.

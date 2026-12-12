@@ -51,7 +51,8 @@ pub use journal::journal_dir;
 #[cfg(feature = "deliberation")]
 pub use mind::Deliberation;
 pub use mind::{
-    Capture, KnowledgePutOutcome, MemoryWriteReceipt, MemoryWriteReceiptState, Mind, Recall,
+    Capture, KnowledgePutOutcome, MemoryWriteOutcome, MemoryWriteReceipt, MemoryWriteReceiptState,
+    Mind, Recall,
 };
 pub use mindcore_base::boundary::CallerId;
 pub use mindcore_base::ids::MindId;

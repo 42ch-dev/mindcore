@@ -1071,6 +1071,20 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
             };
             let candidate_ids = candidate_ids(&body)?;
+            // The capture transaction has just written (or replayed) this key's receipt; reading
+            // it here keeps the answer from needing a lookup after the commit.
+            let op = MemoryAdapter::op(
+                request.space_id.as_str(),
+                principal_id(principal),
+                "memory.capture",
+                Some(request.idempotency_key.as_str()),
+                rendered,
+            )
+            .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
+            let receipt = admission::probe(&SqliteMemoryRepository, &mut transaction, &op)
+                .await
+                .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?
+                .ok_or_else(|| internal("the capture transaction wrote no receipt".to_string()))?;
             let decision = if replayed {
                 absorb_decision(
                     &mut transaction,
@@ -1113,6 +1127,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             Ok(CaptureOutcome {
                 candidates,
                 replayed,
+                receipt,
             })
         }
         .await;

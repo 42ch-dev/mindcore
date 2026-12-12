@@ -426,6 +426,47 @@ impl MemoryAdapter {
         Ok(())
     }
 
+    /// `principal`'s own live grant carrying every one of `capabilities` in `space_id`, whatever
+    /// subject and placement it names: the admission an absent or reclaimed receipt lookup needs.
+    ///
+    /// Such a key names no stored row, so no requirement is guessed from it. The caller must still
+    /// hold at least one live grant for the operation's capabilities, so a caller holding only an
+    /// unrelated grant is refused without learning whether the key ever existed.
+    pub async fn require_any_grant(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        capabilities: &[&str],
+    ) -> Result<(), SpiError> {
+        let caller = principal_id(principal);
+        let space = SpaceId::new(space_id.to_string());
+        let now = Utc::now();
+        let rows = admission::grants(tx, &space)
+            .await
+            .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
+        let holds = rows
+            .iter()
+            .filter(|row| admission::live_grant(row, now))
+            .any(|row| {
+                row.principal_id.as_str() == caller
+                    && capabilities
+                        .iter()
+                        .all(|capability| row.capabilities.iter().any(|held| held == capability))
+            });
+        if !holds {
+            return Err(SpiError::Settlement(
+                Reject::not_authorized(format!(
+                    "principal {caller} holds no live grant for this receipt's capabilities in \
+                     space {}",
+                    space.as_str()
+                ))
+                .into_spoke(),
+            ));
+        }
+        Ok(())
+    }
+
     /// `(grant_id, revision)` of the caller's live grants that cover `capability` in `space_id` at
     /// `now`: the authority [`Self::require_space_grants_at`] admits on, read on the same
     /// transaction and clock, so a pagination cursor binds exactly that selection. A grant that

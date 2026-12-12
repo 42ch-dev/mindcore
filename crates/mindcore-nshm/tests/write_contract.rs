@@ -1924,3 +1924,311 @@ async fn a_revoked_or_expired_subject_grant_reads_no_receipt() {
     );
     assert_eq!(code, "NOT_AUTHORIZED", "{details:?}");
 }
+
+/// F-009: a subject-scoped `drop` decision settles and replays one receipt, and the candidate is
+/// consumed exactly once. The write answers the receipt its own transaction committed, so no part
+/// of the answer is a lookup that could refuse it.
+#[tokio::test]
+async fn a_subject_scoped_drop_review_settles_and_replays_one_receipt() {
+    let host = host().await;
+    registered(&host).await;
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], SUBJECT, "g-cell-drop-capture"),
+    )
+    .await
+    .expect("the capture grant issues");
+    let cell = open_as(&host, CELL).await;
+    let captured = MindHandle::capture(
+        cell.clone(),
+        capture_input("cap-cell-drop", "silver birch bark"),
+    )
+    .await
+    .expect("the capture settles");
+    let candidate = captured.candidate_ids[0].clone();
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(
+            CELL,
+            &["review", "records_write"],
+            SUBJECT,
+            "g-cell-drop-review",
+        ),
+    )
+    .await
+    .expect("the review grant issues");
+
+    let drop_input = |key: &str| ReviewWriteRequest {
+        idempotency_key: key.to_owned(),
+        candidate_id: candidate.clone(),
+        decision: json!({ "action": "drop" }),
+    };
+    let dropped = MindHandle::review(cell.clone(), drop_input("rev-cell-drop"))
+        .await
+        .expect("the drop settles under the subject-scoped grant");
+    assert_eq!(dropped.outcome, "dropped");
+    assert!(dropped.record_ids.is_empty(), "a drop writes no record");
+    assert_eq!(dropped.receipt.state, WriteReceiptState::Committed);
+    assert!(!dropped.receipt.replayed);
+    let held = receipt(
+        &cell,
+        WriteOperationKind::MemoryCandidatesReview,
+        "rev-cell-drop",
+    )
+    .await;
+    assert_eq!(held.state, WriteReceiptState::Committed);
+    assert_eq!(held.receipt_id, dropped.receipt.receipt_id);
+
+    let replay = MindHandle::review(cell.clone(), drop_input("rev-cell-drop"))
+        .await
+        .expect("the repeated key replays");
+    assert!(replay.receipt.replayed);
+    assert_eq!(replay.receipt.receipt_id, dropped.receipt.receipt_id);
+    assert_eq!(replay.outcome, "dropped");
+
+    let (code, details) = refused(
+        MindHandle::review(cell, review_input("rev-cell-drop-again", &candidate))
+            .await
+            .expect_err("the consumed candidate is never decided twice"),
+    );
+    assert_eq!(code, "CANDIDATE_CONSUMED", "{details:?}");
+}
+
+/// F-009: a capture or absorb the classifier leaves with no candidate still commits its receipt,
+/// and a subject-scoped `capture` grant reads that receipt back from the write itself.
+#[tokio::test]
+async fn a_subject_scoped_zero_candidate_capture_and_absorb_settle_their_receipts() {
+    let host = host().await;
+    registered(&host).await;
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], SUBJECT, "g-cell-empty"),
+    )
+    .await
+    .expect("the subject-scoped capture grant issues");
+    let cell = open_as(&host, CELL).await;
+
+    let captured = MindHandle::capture(cell.clone(), capture_input("cap-cell-empty", "   "))
+        .await
+        .expect("a capture the classifier drops still settles");
+    assert!(captured.candidate_ids.is_empty());
+    assert_eq!(captured.classified, 0);
+    assert_eq!(captured.receipt.state, WriteReceiptState::Committed);
+    assert!(captured.receipt.provenance.artifact_ids.is_empty());
+
+    let absorbed = MindHandle::absorb(
+        cell.clone(),
+        AbsorbWriteRequest {
+            idempotency_key: "abs-cell-empty".to_owned(),
+            subject: SUBJECT.to_owned(),
+            text: "   ".to_owned(),
+            context: None,
+            kind_hint: None,
+            extensions: Some(json!({
+                "mindcore": {
+                    "source_id": "docs/abs-cell-empty",
+                    "quote_span": { "start": 0, "end": 3 },
+                }
+            })),
+        },
+    )
+    .await
+    .expect("an absorb with no candidate still settles");
+    assert!(absorbed.outcomes.is_empty());
+    assert_eq!(absorbed.receipt.state, WriteReceiptState::Committed);
+    assert!(absorbed.receipt.provenance.artifact_ids.is_empty());
+}
+
+/// F-009: a repeat after an interrupted settlement settles the retained receipt under the same
+/// subject-scoped grant and answers the receipt it just committed, not the stale in-flight row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subject_scoped_in_flight_review_retry_settles_its_receipt() {
+    let host = host().await;
+    registered(&host).await;
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], SUBJECT, "g-cell-recover-capture"),
+    )
+    .await
+    .expect("the capture grant issues");
+    let cell = open_as(&host, CELL).await;
+    let captured = MindHandle::capture(
+        cell.clone(),
+        capture_input("cap-cell-recover", "silver birch bark"),
+    )
+    .await
+    .expect("the capture settles");
+    let candidate = captured.candidate_ids[0].clone();
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(
+            CELL,
+            &["review", "records_write"],
+            SUBJECT,
+            "g-cell-recover-review",
+        ),
+    )
+    .await
+    .expect("the review grant issues");
+    let reviewed = MindHandle::review(cell.clone(), review_input("rev-cell-recover", &candidate))
+        .await
+        .expect("the decision settles");
+    assert_eq!(reviewed.receipt.state, WriteReceiptState::Committed);
+
+    // The retained state a settlement fault leaves: the receipt and its intent are durable and
+    // unsettled, which no API path can stage deliberately.
+    let (_authorities, tenant) = tenant_authority(&host.root).await;
+    {
+        let mut lease = tenant
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant connection");
+        sqlx::query(
+            "UPDATE memory_receipts SET status = 'pending', result_json = NULL, completed_at = NULL \
+             WHERE op = 'memory.candidates.review' AND idempotency_key = ?",
+        )
+        .bind("rev-cell-recover")
+        .execute(&mut *lease)
+        .await
+        .expect("retain the review receipt");
+        sqlx::query("UPDATE memory_journal SET state = 'pending' WHERE state = 'applied'")
+            .execute(&mut *lease)
+            .await
+            .expect("restore the intent to pending");
+    }
+
+    let recovered = MindHandle::review(cell.clone(), review_input("rev-cell-recover", &candidate))
+        .await
+        .expect("the repeat settles the retained receipt");
+    assert_eq!(recovered.receipt.state, WriteReceiptState::Committed);
+    assert!(
+        !recovered.receipt.replayed,
+        "this call settled the write, so it is no replay"
+    );
+    assert_eq!(
+        recovered.receipt.receipt_id, reviewed.receipt.receipt_id,
+        "one receipt, settled by the repeat"
+    );
+
+    let replay = MindHandle::review(cell.clone(), review_input("rev-cell-recover", &candidate))
+        .await
+        .expect("a settled key replays");
+    assert!(replay.receipt.replayed);
+}
+
+/// F-009: a reclaimed key resend answers the adapter's own expiry or conflict refusal under a
+/// subject-scoped grant, because the write path no longer probes its receipt first.
+#[tokio::test]
+async fn a_subject_scoped_evicted_key_answers_expiry_and_conflict() {
+    let host = host().await;
+    registered(&host).await;
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], SUBJECT, "g-cell-evicted"),
+    )
+    .await
+    .expect("the subject-scoped capture grant issues");
+    let cell = open_as(&host, CELL).await;
+    let captured = MindHandle::capture(
+        cell.clone(),
+        capture_input("cap-cell-evicted", "silver birch bark"),
+    )
+    .await
+    .expect("the capture settles");
+    assert_eq!(captured.candidate_ids.len(), 1);
+
+    let (_authorities, tenant) = tenant_authority(&host.root).await;
+    {
+        let mut lease = tenant
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant connection");
+        sqlx::query(
+            "UPDATE memory_receipts SET result_json = NULL \
+             WHERE op = 'memory.capture' AND idempotency_key = ?",
+        )
+        .bind("cap-cell-evicted")
+        .execute(&mut *lease)
+        .await
+        .expect("the receipt body is reclaimed");
+    }
+
+    let (code, details) = refused(
+        MindHandle::capture(
+            cell.clone(),
+            capture_input("cap-cell-evicted", "silver birch bark"),
+        )
+        .await
+        .expect_err("a reclaimed key never re-executes"),
+    );
+    assert_eq!(code, "RECEIPT_EXPIRED", "{details:?}");
+
+    let (code, details) = refused(
+        MindHandle::capture(cell, capture_input("cap-cell-evicted", "larch bark"))
+            .await
+            .expect_err("a changed payload under the key conflicts"),
+    );
+    assert_eq!(code, "IDEMPOTENCY_CONFLICT", "{details:?}");
+}
+
+/// F-010: an absent receipt key answers `unknown` only to a caller that holds a live grant for the
+/// queried operation's capabilities; an unrelated grant is refused without learning whether the
+/// key was ever used.
+#[tokio::test]
+async fn an_absent_receipt_lookup_needs_a_live_grant_for_its_capabilities() {
+    let host = host().await;
+    registered(&host).await;
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        grant_input(CELL, &["recall"], "g-cell-recall-absent"),
+    )
+    .await
+    .expect("the unrelated grant issues");
+    let cell = open_as(&host, CELL).await;
+
+    for operation in [
+        WriteOperationKind::MemoryCapture,
+        WriteOperationKind::MemoryCandidatesReview,
+    ] {
+        let (code, details) = refused(
+            MindHandle::write_receipt(
+                cell.clone(),
+                WriteReceiptQuery {
+                    operation,
+                    idempotency_key: "never-written".to_owned(),
+                    request_digest: None,
+                },
+            )
+            .await
+            .expect_err("an unrelated grant learns nothing about the key"),
+        );
+        assert_eq!(code, "NOT_AUTHORIZED", "{details:?}");
+    }
+
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], SUBJECT, "g-cell-capture-absent"),
+    )
+    .await
+    .expect("the subject-scoped capture grant issues");
+    let held = receipt(&cell, WriteOperationKind::MemoryCapture, "never-written").await;
+    assert_eq!(held.state, WriteReceiptState::Unknown);
+    assert!(held.receipt_id.is_empty());
+
+    // The review lookup still needs `review` and `records_write` on one live grant.
+    let (code, _) = refused(
+        MindHandle::write_receipt(
+            cell,
+            WriteReceiptQuery {
+                operation: WriteOperationKind::MemoryCandidatesReview,
+                idempotency_key: "never-written".to_owned(),
+                request_digest: None,
+            },
+        )
+        .await
+        .expect_err("a capture grant never answers a review lookup"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+}
