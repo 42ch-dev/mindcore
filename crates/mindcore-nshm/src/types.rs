@@ -91,7 +91,7 @@ impl MindInfo {
 /// What one open client owns: the authority database, its tenant's connection and the caches every
 /// handle shares.
 ///
-/// `close` awaits both connections' workers before it takes this value, so the file claim is
+/// `close` awaits both connections' workers before it drops this value, so the file claim is
 /// released and the SQLite workers are gone by the time the caches drop.
 struct ClientState {
     store: MindStore,
@@ -110,7 +110,8 @@ pub struct MindcoreClient {
     principal_id: String,
     tenant: String,
     closed: Arc<AtomicBool>,
-    /// Taken by `close` once its worker acknowledgement arrives; `None` after the release.
+    /// Cleared by `close` only after both workers acknowledged; a failed close keeps it, so a
+    /// retry can await the release that never arrived.
     state: Option<Arc<ClientState>>,
 }
 
@@ -272,7 +273,8 @@ impl MindcoreClient {
         self.tenant.clone()
     }
 
-    /// Whether `close` released this client's authority connection.
+    /// Whether this client is closed or disposed: every call on it and on the handles it opened
+    /// refuses once this is `true`, including while a `close` is still awaiting the workers.
     #[getter]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
@@ -367,15 +369,16 @@ impl MindcoreClient {
         // waits for the worker is served that same acknowledgement instead of a premature answer.
         let tenant = state.tenant.connection.close().await;
         let store = state.store.connection().close().await;
-        // The workers exited: the caches may drop now without stranding a connection. A client
-        // disposed during the wait already dropped them with its value, and a disposed instance
-        // refuses every borrow, so only a live one releases here.
-        if !this.is_disposed() {
+        // The workers exited: the caches may drop now without stranding a connection. A failed
+        // close keeps the state, so a retry awaits the release it never saw instead of answering
+        // success over a live worker and a held claim. A client disposed during the wait already
+        // dropped the state with its value, and a disposed instance refuses every borrow, so only
+        // a live one releases here.
+        let released = tenant.and(store);
+        if released.is_ok() && !this.is_disposed() {
             this.with_mut(|client| client.state = None);
         }
-        tenant
-            .and(store)
-            .map_err(|error| store_refusal("STORE_CLOSE_FAILED", error))
+        released.map_err(|error| store_refusal("STORE_CLOSE_FAILED", error))
     }
 
     /// The live authority of `this`, refusing a disposed or closed client without borrowing one.

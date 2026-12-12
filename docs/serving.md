@@ -38,8 +38,9 @@ when to `await client.close()`; the nshm opens no socket, reads no ambient crede
 global registry.
 
 Its manifest's default closure is persistence-only — no `serving` feature, no `deliberation`, and
-neither `spoke-connect` nor `libp2p` — which the consumer fixture's Rust assertion and
-`cargo tree -p mindcore-nshm` both pin. The fixture in
+neither `spoke-connect` nor `libp2p` — which the Rust assertions in
+[`crates/mindcore-consumer-tests/tests/serving_feature.rs`](../crates/mindcore-consumer-tests/tests/serving_feature.rs)
+and `cargo tree -p mindcore-nshm` both pin. The fixture in
 [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) compiles the module headless:
 `nsh check` against the declarations Native Shell generates, then `nsh test` for the client and
 Mind-handle lifecycles. A host that needs to serve peers assembles `MindcoreServe` as above or
