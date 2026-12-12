@@ -15,13 +15,13 @@ use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{AbsorbCandidateOutcome, ContextPack, Embedder, EmbeddingIdentity};
 use mindcore_runtime::{
-    Capture, Deliberation, MemoryCandidatesDismissRequest, MemoryCandidatesGetRequest,
-    MemoryCandidatesListRequest, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
-    MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest,
-    MemoryRecordsGetRequest, MemoryRecordsListRequest, MemoryRecordsPromoteRequest,
-    MemoryRecordsUpdateRequest, MemorySpacesFreezeRequest, MemorySpacesUnfreezeRequest,
-    MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest, MemorySubjectsGetRequest, Mind,
-    MindProviders, Recall,
+    Capture, Deliberation, KnowledgeReadPlan, MemoryCandidatesDismissRequest,
+    MemoryCandidatesGetRequest, MemoryCandidatesListRequest, MemoryGrantsGrantRequest,
+    MemoryGrantsListRequest, MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest,
+    MemoryRecordsDeleteRequest, MemoryRecordsGetRequest, MemoryRecordsListRequest,
+    MemoryRecordsPromoteRequest, MemoryRecordsUpdateRequest, MemorySpacesFreezeRequest,
+    MemorySpacesUnfreezeRequest, MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest,
+    MemorySubjectsGetRequest, Mind, MindProviders, Recall,
 };
 use mindcore_spi::SpiError;
 use mindcore_sqlite::{ConnectionHandle, MindStore, SqliteMemoryRepository};
@@ -6779,6 +6779,196 @@ async fn knowledge_list_and_page_agree_on_the_admitted_set() {
     );
 }
 
+/// The Knowledge slot of a context pack reads what `knowledge_list_page` reads: the authenticated
+/// handle's own viewpoint admits the caller's `owner-private` rows, the bare handle's viewpoint-free
+/// read withholds them, and a `kp1.` cursor minted by the page continues the pack.
+#[tokio::test]
+async fn recall_context_shares_the_page_viewpoint_and_its_cursor() {
+    let fixture = knowledge_fixture().await;
+    seed_mind_rows(&fixture, 9).await;
+    ensure_subject(&fixture.store, &fixture.mind).await;
+    let handle = fixture.handle().await;
+    let selection = json!({ "mode": "subject_all" });
+
+    // The pack carries exactly the page's admitted set, in the same order.
+    let mut listed = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = ok(handle
+            .knowledge_list_page(limit(200), cursor.as_deref())
+            .await);
+        listed.extend(page.entries.iter().map(|entry| entry.entry_id.clone()));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let pack = ok(handle
+        .recall_context(&recall_query(&selection), token_budget())
+        .await);
+    let packed: Vec<String> = pack
+        .knowledge
+        .iter()
+        .map(|entry| entry.entry_id.clone())
+        .collect();
+    assert_eq!(
+        packed, listed,
+        "the pack discloses exactly the rows the page discloses"
+    );
+    assert!(
+        packed.iter().any(|entry_id| entry_id == "ke_0000"),
+        "the authenticated handle admits the caller's own owner-private row"
+    );
+    assert!(
+        !packed.iter().any(|entry_id| entry_id == "ke_0003"),
+        "another caller's owner-private row never reaches the pack"
+    );
+
+    // The page's cursor continues the pack: every packed row sorts after it.
+    let first = ok(handle.knowledge_list_page(limit(2), None).await);
+    let cursor = first.next_cursor.clone().expect("the read continues");
+    let after = first
+        .entries
+        .last()
+        .expect("a first page row")
+        .entry_id
+        .clone();
+    let plan = KnowledgeReadPlan {
+        page_size: std::num::NonZeroUsize::new(2).expect("a bounded page size"),
+        cursor: Some(cursor),
+    };
+    let continued = ok(handle
+        .recall_context_with_plan(&recall_query(&selection), token_budget(), &plan)
+        .await);
+    assert!(
+        !continued.knowledge.is_empty(),
+        "the continuation packs rows"
+    );
+    assert!(
+        continued
+            .knowledge
+            .iter()
+            .all(|entry| entry.entry_id > after),
+        "the pack starts after the row the cursor named: {:?}",
+        continued
+            .knowledge
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // A bare handle has no admitted viewpoint and no cursor identity.
+    let bare = ok(Mind::open(
+        &fixture.store,
+        &CallerId::new(OWNER),
+        &MindId::new(fixture.mind.clone()),
+    )
+    .await);
+    let bare_pack = ok(bare
+        .recall_context(&recall_query(&selection), token_budget())
+        .await);
+    let bare_ids: Vec<&str> = bare_pack
+        .knowledge
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
+    assert!(
+        !bare_ids.contains(&"ke_0000"),
+        "the viewpoint-free pack withholds every owner-private row: {bare_ids:?}"
+    );
+    assert!(
+        bare_ids.contains(&"ke_carrier"),
+        "the viewpoint-free pack still serves the public collection"
+    );
+    assert_eq!(
+        reject_of(
+            bare.recall_context_with_plan(&recall_query(&selection), token_budget(), &plan)
+                .await
+        )
+        .code,
+        SpokeRejectCode::NotAuthorized,
+        "a bare handle cannot continue a cursor it never could mint"
+    );
+
+    // A cursor another Mind minted is refused, and so is one whose snapshot moved.
+    let second = ok(minds::create(&fixture.store, &request(OWNER)).await);
+    let second_collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(second.id.as_str()));
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the second seed");
+    for index in 0..2 {
+        ok(mindcore_sqlite::write_entry(
+            &mut tx,
+            &second_collection,
+            entry(&format!("ke_second_{index}"), "another mind's row"),
+            None,
+        )
+        .await);
+    }
+    tx.commit().await.expect("commit the second seed");
+    drop(lease);
+    let elsewhere = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        second.id.as_str(),
+        &fixture.repos,
+    )
+    .await);
+    let elsewhere_page = ok(elsewhere.knowledge_list_page(limit(2), None).await);
+    let foreign = KnowledgeReadPlan {
+        page_size: std::num::NonZeroUsize::new(2).expect("a bounded page size"),
+        cursor: elsewhere_page.next_cursor.clone(),
+    };
+    assert_eq!(
+        reject_of(
+            handle
+                .recall_context_with_plan(&recall_query(&selection), token_budget(), &foreign)
+                .await
+        )
+        .code,
+        SpokeRejectCode::CursorInvalid,
+        "another Mind's cursor is not this read's"
+    );
+
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the insert");
+    ok(mindcore_sqlite::write_entry(
+        &mut tx,
+        &collection,
+        entry("ke_late", "a row that arrives between reads"),
+        None,
+    )
+    .await);
+    tx.commit().await.expect("commit the insert");
+    drop(lease);
+    assert_eq!(
+        reject_of(
+            handle
+                .recall_context_with_plan(&recall_query(&selection), token_budget(), &plan)
+                .await
+        )
+        .code,
+        SpokeRejectCode::CursorInvalid,
+        "a moved snapshot refuses the cursor instead of restarting or skipping"
+    );
+
+    // The plan's own bound is the collection's.
+    let over = KnowledgeReadPlan {
+        page_size: std::num::NonZeroUsize::new(513).expect("a positive page size"),
+        cursor: None,
+    };
+    assert_eq!(
+        reject_of(
+            handle
+                .recall_context_with_plan(&recall_query(&selection), token_budget(), &over)
+                .await
+        )
+        .code,
+        SpokeRejectCode::InvalidInput
+    );
+}
 /// S04-AC4 through the public handle: another Mind's page and a moved snapshot both refuse the
 /// cursor, and a limit past the bound is the caller's own input error.
 #[tokio::test]

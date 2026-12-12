@@ -14,13 +14,14 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use mindcore_spi::{
-    page_fact, snapshot_fact, AbsorbCandidateOutcome, AbsorbSnapshot, Blocking, BlockingOutcome,
-    CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord, CognitiveTaskKind,
-    DeadlineTimer, DeliberateOutcome, DeliberateRequest, DeliberateSnapshot, DomainLens, Embedder,
-    EmbeddingIdentity, Evidence, HostServices, LensOutput, MindCapabilities, NoEmbeddings,
-    PageFact, PageVector, PageVectors, PolicyDecision, PolicyHook, ProposalDraft, Reasoner,
-    RecallSnapshot, Recommendation, RecordFill, SettledRecord, SettledRevision, SettlementDraft,
-    SnapshotFact, SpiError, SpiMindWorkflows, StructuredReasonRequest, Timer, WorkflowBinding,
+    pack_knowledge, page_fact, snapshot_fact, AbsorbCandidateOutcome, AbsorbSnapshot, Blocking,
+    BlockingOutcome, CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord,
+    CognitiveTaskKind, DeadlineTimer, DeliberateOutcome, DeliberateRequest, DeliberateSnapshot,
+    DomainLens, Embedder, EmbeddingIdentity, Evidence, HostServices, KnowledgePack, KnowledgePin,
+    KnowledgeReadPlan, LensOutput, MindCapabilities, NoEmbeddings, PageFact, PageVector,
+    PageVectors, PolicyDecision, PolicyHook, ProposalDraft, Reasoner, RecallSnapshot,
+    Recommendation, RecordFill, SettledRecord, SettledRevision, SettlementDraft, SnapshotFact,
+    SpiError, SpiMindWorkflows, StructuredReasonRequest, Timer, WorkflowBinding,
 };
 use spoke_operations::{validate_judgment_typed, SpokeRejectCode};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -131,8 +132,35 @@ fn entry(entry_id: &str, summary: &str) -> KnowledgeEntry {
     .expect("entry")
 }
 
-fn snapshot(records: Vec<RetainedRecord>, knowledge: Vec<KnowledgeEntry>) -> RecallSnapshot {
-    RecallSnapshot { records, knowledge }
+/// One served read: the page the pin reads and the Knowledge sequence the release packs.
+///
+/// The doubles model the binding's two phases, so the pin carries only a digest the release can
+/// re-derive — a moved sequence is a moved pin, never a materialized slot.
+#[derive(Clone)]
+struct SnapshotPage {
+    records: Vec<RetainedRecord>,
+    knowledge: Vec<KnowledgeEntry>,
+}
+
+impl SnapshotPage {
+    /// The pin this page's Knowledge sequence folds to: its ids and revisions, in order.
+    fn pin(&self) -> KnowledgePin {
+        KnowledgePin {
+            snapshot_digest: Some(
+                self.knowledge
+                    .iter()
+                    .map(|entry| {
+                        format!("{}@{}", entry.entry_id, entry.revision.unwrap_or_default())
+                    })
+                    .collect(),
+            ),
+            after_entry_id: None,
+        }
+    }
+}
+
+fn snapshot(records: Vec<RetainedRecord>, knowledge: Vec<KnowledgeEntry>) -> SnapshotPage {
+    SnapshotPage { records, knowledge }
 }
 
 /// A retained record whose body the tombstone scrubbed: metadata only, no text left
@@ -178,7 +206,7 @@ struct StubBinding {
 }
 
 struct StubInner {
-    snapshots: Mutex<Vec<RecallSnapshot>>,
+    snapshots: Mutex<Vec<SnapshotPage>>,
     calls: AtomicUsize,
     stored: Mutex<HashMap<(String, String, u64), Vec<f32>>>,
     vector_reads: AtomicUsize,
@@ -187,7 +215,7 @@ struct StubInner {
 }
 
 impl StubBinding {
-    fn new(snapshots: Vec<RecallSnapshot>) -> Self {
+    fn new(snapshots: Vec<SnapshotPage>) -> Self {
         Self {
             inner: Arc::new(StubInner {
                 snapshots: Mutex::new(snapshots),
@@ -201,7 +229,7 @@ impl StubBinding {
     }
 
     /// The page the read of `index` serves.
-    fn page(&self, index: usize) -> RecallSnapshot {
+    fn page(&self, index: usize) -> SnapshotPage {
         let snapshots = self.inner.snapshots.lock().expect("snapshots");
         snapshots[index.min(snapshots.len() - 1)].clone()
     }
@@ -263,9 +291,15 @@ impl WorkflowBinding for StubBinding {
         &self,
         _principal: &Principal,
         _request: &MemoryRecallRequest,
+        _plan: &KnowledgeReadPlan,
     ) -> Result<RecallSnapshot, SpiError> {
         let call = self.inner.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.page(call))
+        let page = self.page(call);
+        let knowledge = page.pin();
+        Ok(RecallSnapshot {
+            records: page.records,
+            knowledge,
+        })
     }
 
     async fn recall_vectors(
@@ -367,11 +401,13 @@ impl WorkflowBinding for StubBinding {
         _identity: Option<&EmbeddingIdentity>,
         expected: &SnapshotFact,
         fills: &[RecordFill],
-    ) -> Result<(), SpiError> {
+        _plan: &KnowledgeReadPlan,
+        knowledge_budget: usize,
+    ) -> Result<KnowledgePack, SpiError> {
         self.inner.settle_calls.fetch_add(1, Ordering::SeqCst);
         let call = self.inner.calls.fetch_add(1, Ordering::SeqCst);
         let page = self.page(call);
-        if &snapshot_fact(&page.records, &page.knowledge) != expected {
+        if snapshot_fact(&page.records, page.pin()) != *expected {
             return Err(revision_conflict());
         }
         self.inner
@@ -379,7 +415,11 @@ impl WorkflowBinding for StubBinding {
             .lock()
             .expect("settled fills")
             .extend(fills.iter().cloned());
-        Ok(())
+        let (entries, tokens_used) = pack_knowledge(page.knowledge, knowledge_budget)?;
+        Ok(KnowledgePack {
+            entries,
+            tokens_used,
+        })
     }
 
     async fn fill_record_vectors(
@@ -443,6 +483,7 @@ impl WorkflowBinding for RefusingBinding {
         &self,
         _principal: &Principal,
         _request: &MemoryRecallRequest,
+        _plan: &KnowledgeReadPlan,
     ) -> Result<RecallSnapshot, SpiError> {
         Err(self.0.clone())
     }
@@ -524,7 +565,9 @@ impl WorkflowBinding for RefusingBinding {
         _identity: Option<&EmbeddingIdentity>,
         _expected: &SnapshotFact,
         _fills: &[RecordFill],
-    ) -> Result<(), SpiError> {
+        _plan: &KnowledgeReadPlan,
+        _knowledge_budget: usize,
+    ) -> Result<KnowledgePack, SpiError> {
         unreachable!("a refused page never reaches the release boundary")
     }
 
@@ -1500,6 +1543,7 @@ impl WorkflowBinding for AbsorbDouble {
         &self,
         _principal: &Principal,
         _request: &MemoryRecallRequest,
+        _plan: &KnowledgeReadPlan,
     ) -> Result<RecallSnapshot, SpiError> {
         unserved()
     }
@@ -1659,7 +1703,9 @@ impl WorkflowBinding for AbsorbDouble {
         _identity: Option<&EmbeddingIdentity>,
         _expected: &SnapshotFact,
         _fills: &[RecordFill],
-    ) -> Result<(), SpiError> {
+        _plan: &KnowledgeReadPlan,
+        _knowledge_budget: usize,
+    ) -> Result<KnowledgePack, SpiError> {
         unserved()
     }
 
@@ -2606,6 +2652,7 @@ impl WorkflowBinding for DeliberateDouble {
         &self,
         _principal: &Principal,
         _request: &MemoryRecallRequest,
+        _plan: &KnowledgeReadPlan,
     ) -> Result<RecallSnapshot, SpiError> {
         unserved()
     }
@@ -2685,7 +2732,9 @@ impl WorkflowBinding for DeliberateDouble {
         _identity: Option<&EmbeddingIdentity>,
         _expected: &SnapshotFact,
         _fills: &[RecordFill],
-    ) -> Result<(), SpiError> {
+        _plan: &KnowledgeReadPlan,
+        _knowledge_budget: usize,
+    ) -> Result<KnowledgePack, SpiError> {
         unserved()
     }
 

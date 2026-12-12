@@ -5064,6 +5064,344 @@ mod tests {
         }
     }
 
+    /// The pin folds exactly the digest a page's cursor carries: one walk, one definition, so a
+    /// `kp1.` cursor minted by `knowledge_entry_page` continues a recall and vice versa.
+    #[tokio::test]
+    async fn knowledge_entry_page_and_the_recall_pin_fold_one_digest() {
+        let (_temp, store) = page_fixture(513, "character").await;
+        let scope = scope_of("wren");
+        let first = expect_ok(
+            page(&store, &scope, "p_wren", "spc_wren", "wren", 200, None).await,
+            "the first page",
+        );
+        let cursor = first.next_cursor.clone().expect("the walk continues");
+
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let pinned = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: Some(&cursor),
+                    grant_revisions: &[],
+                },
+            )
+            .await,
+            "the pin",
+        );
+        // The release re-reads the sequence and folds the same digest, packing into the budget.
+        let released = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 200,
+                    after_entry_id: pinned.after_entry_id.as_deref(),
+                    budget: usize::MAX,
+                },
+            )
+            .await,
+            "the release",
+        );
+        let _ = tx.rollback().await;
+        drop(lease);
+
+        assert_eq!(
+            expect_ok(decode_page_cursor(&cursor), "the page's cursor").snapshot_digest,
+            pinned.snapshot_digest,
+            "a page cursor and a pin bind one digest"
+        );
+        assert_eq!(
+            released.snapshot_digest, pinned.snapshot_digest,
+            "the release folds the digest it pinned"
+        );
+        assert_eq!(pinned.after_entry_id.as_deref(), Some("ke_0199"));
+        let packed: Vec<&str> = released
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect();
+        let expected: Vec<String> = (200..513).map(|index| format!("ke_{index:04}")).collect();
+        assert_eq!(
+            packed,
+            expected.iter().map(String::as_str).collect::<Vec<_>>(),
+            "the release packs the admitted sequence after the pinned row"
+        );
+        // A budget that fits one row packs one row and charges its bytes.
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let one = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 7,
+                    after_entry_id: None,
+                    budget: 300,
+                },
+            )
+            .await,
+            "a bounded release",
+        );
+        let _ = tx.rollback().await;
+        assert!(one.entries.len() < 513, "the budget cuts the pack");
+        assert!(
+            one.tokens_used <= 300,
+            "the pack never exceeds its budget: {}",
+            one.tokens_used
+        );
+    }
+
+    /// The pin folds the whole admitted sequence without decoding a page or hydrating one: a
+    /// regression that observes the two costs the release pays and the pin may not.
+    ///
+    /// The counts are thread-local and reset by this test alone, so a parallel test in the same
+    /// binary cannot move them. A pin that built a page, or that hydrated one to fold the digest,
+    /// would fail here while still answering the right digest — which is exactly the shape the
+    /// contract forbids.
+    #[tokio::test]
+    async fn knowledge_entry_page_pin_folds_without_packing_or_hydrating_a_page() {
+        let (_temp, store) = page_fixture(513, "character").await;
+        let scope = scope_of("wren");
+        reset_observed_pages();
+
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let pinned = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: None,
+                    grant_revisions: &[],
+                },
+            )
+            .await,
+            "the pin",
+        );
+        let _ = tx.rollback().await;
+        assert_eq!(
+            observed_pages(),
+            (0, 0),
+            "the pin decodes, admits and folds one row at a time: no page, no hydration"
+        );
+
+        // The release pays both costs, and still folds the digest the pin fixed.
+        let mut tx = lease.begin().await.expect("begin");
+        let released = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 7,
+                    after_entry_id: None,
+                    budget: usize::MAX,
+                },
+            )
+            .await,
+            "the release",
+        );
+        let _ = tx.rollback().await;
+        let (packed, hydrated) = observed_pages();
+        assert!(
+            packed >= 513 / 7 && hydrated > 0,
+            "the release packs and hydrates bounded pages: {packed} pages, {hydrated} hydrated"
+        );
+        assert_eq!(
+            released.snapshot_digest, pinned.snapshot_digest,
+            "the release folds the digest a page and a pin both bind"
+        );
+        assert_eq!(released.entries.len(), 513, "every admitted row is packed");
+    }
+
+    /// The query plan of the continuation page seeks from its predecessor: its detail carries
+    /// `entry_id>?`, while the first page's keyset head does not.
+    ///
+    /// This is the regression for a single `(? IS NULL OR entry_id > ?)` statement, whose OR made
+    /// SQLite fall back to the collection prefix alone and re-read the collection on every page.
+    #[tokio::test]
+    async fn knowledge_entry_page_continuation_seeks_from_its_predecessor() {
+        let (_temp, store) = page_fixture(3, "character").await;
+        let mut lease = hold(&store).await;
+        let head: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {PAGE_FIRST_SQL}"
+        )))
+        .bind("wren")
+        .bind(7i64)
+        .fetch_all(&mut *lease)
+        .await
+        .expect("the head plan is readable");
+        let continuation: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(
+            format!("EXPLAIN QUERY PLAN {PAGE_CONTINUATION_SQL}"),
+        ))
+        .bind("wren")
+        .bind("ke_0001")
+        .bind(7i64)
+        .fetch_all(&mut *lease)
+        .await
+        .expect("the continuation plan is readable");
+        drop(lease);
+        let detail = |rows: Vec<(i64, i64, i64, String)>| {
+            rows.into_iter()
+                .map(|(_, _, _, detail)| detail)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let (head, continuation) = (detail(head), detail(continuation));
+        assert!(
+            continuation.contains("entry_id>?"),
+            "the continuation page seeks from its predecessor: {continuation}"
+        );
+        assert!(
+            !head.contains("entry_id>?"),
+            "the first page is the keyset's head, not a continuation: {head}"
+        );
+    }
+
+    /// A release retains and hydrates only pages that can still contribute: rows before the pinned
+    /// cursor and rows after the budget is spent feed the digest alone.
+    #[tokio::test]
+    async fn knowledge_entry_page_release_folds_without_hydrating_spent_or_passed_rows() {
+        let (_temp, store) = page_fixture(40, "character").await;
+        let scope = scope_of("wren");
+        let mut lease = hold(&store).await;
+
+        // A cursor past the whole collection: every row is folded, none is hydrated.
+        reset_observed_pages();
+        let mut tx = lease.begin().await.expect("begin");
+        let passed = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 7,
+                    after_entry_id: Some("ke_9999"),
+                    budget: usize::MAX,
+                },
+            )
+            .await,
+            "a release past its cursor",
+        );
+        let _ = tx.rollback().await;
+        assert!(passed.entries.is_empty(), "no row follows the cursor");
+        assert_eq!(
+            observed_pages(),
+            (0, 0),
+            "a page the cursor already passed is folded, never hydrated"
+        );
+
+        // A spent budget: the first page retains what fits, the rest only feeds the digest.
+        reset_observed_pages();
+        let mut tx = lease.begin().await.expect("begin");
+        let spent = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 7,
+                    after_entry_id: None,
+                    budget: 0,
+                },
+            )
+            .await,
+            "a release with no budget",
+        );
+        let _ = tx.rollback().await;
+        assert!(spent.entries.is_empty(), "no bytes remain to pack");
+        assert_eq!(
+            observed_pages(),
+            (0, 0),
+            "a spent budget folds every page without hydrating one"
+        );
+        drop(lease);
+    }
+
+    /// A page step outside `1..=512` is the caller's own input error, and a cursor whose snapshot
+    /// moved is refused rather than silently restarted.
+    #[tokio::test]
+    async fn knowledge_entry_page_release_refuses_a_bad_step_and_a_moved_cursor() {
+        let (_temp, store) = page_fixture(3, "character").await;
+        let scope = scope_of("wren");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        for page_size in [0usize, SERVED_KNOWLEDGE_LIST_LIMIT + 1] {
+            match knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size,
+                    after_entry_id: None,
+                    budget: usize::MAX,
+                },
+            )
+            .await
+            {
+                SpokeResult::Reject(reject) => assert_eq!(
+                    reject.code,
+                    SpokeRejectCode::InvalidInput,
+                    "page size {page_size} is outside the bound"
+                ),
+                SpokeResult::Ok(_) => panic!("page size {page_size} must refuse"),
+            }
+        }
+        let _ = tx.rollback().await;
+        drop(lease);
+
+        // A cursor minted before a row arrived names a snapshot this read no longer serves.
+        let before = expect_ok(
+            page(&store, &scope, "p_wren", "spc_wren", "wren", 2, None).await,
+            "the first page",
+        );
+        let cursor = before.next_cursor.clone().expect("the walk continues");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        expect_ok(
+            write_entry(&mut tx, "wren", plain_carrier("ke_late"), None).await,
+            "a late row",
+        );
+        tx.commit().await.expect("commit the late row");
+        drop(lease);
+
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let refused = knowledge_pin(
+            &mut tx,
+            &KnowledgePinQuery {
+                collection: "wren",
+                principal_id: "p_wren",
+                space_id: "spc_wren",
+                scope: &scope,
+                cursor: Some(&cursor),
+                grant_revisions: &[],
+            },
+        )
+        .await;
+        let _ = tx.rollback().await;
+        match refused {
+            SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::CursorInvalid),
+            SpokeResult::Ok(_) => panic!("a moved snapshot refuses the cursor"),
+        }
+    }
+
     /// An `owner-private` row under a named owner.
     fn owner_private(entry_id: &str, owner: &str) -> KnowledgeEntry {
         let mut entry = plain_carrier(entry_id);
@@ -5531,6 +5869,413 @@ fn internal_error_string<T>(error: &sqlx::Error) -> SpokeResult<T> {
     internal(format!("knowledge storage is unavailable: {error}"))
 }
 
+/// The one BLAKE3 walk a page, a recall pin and a recall release fold: the collection, the read
+/// predicate, every admitted live non-`spec` `(entry_id, revision)` pair in `entry_id ASC` order,
+/// then the live covering `(grant_id, revision)` pairs. Two reads agree on the snapshot only when
+/// every part agrees, so a moved row, a moved covering grant or another predicate is a different
+/// digest.
+struct KnowledgeDigest {
+    hasher: blake3::Hasher,
+}
+
+impl KnowledgeDigest {
+    fn new(collection: &str, predicate: &str) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(collection.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(predicate.as_bytes());
+        hasher.update(&[0]);
+        Self { hasher }
+    }
+
+    fn admit(&mut self, entry_id: &str, revision: i64) {
+        self.hasher.update(entry_id.as_bytes());
+        self.hasher.update(&[0]);
+        self.hasher.update(&revision.to_le_bytes());
+    }
+
+    fn grants(&mut self, revisions: &[(String, i64)]) {
+        for (grant_id, revision) in revisions {
+            self.hasher.update(grant_id.as_bytes());
+            self.hasher.update(&[0]);
+            self.hasher.update(&revision.to_le_bytes());
+        }
+    }
+
+    /// The digest a `kp1.` cursor carries.
+    fn finish(self) -> String {
+        self.hasher.finalize().to_hex()[..32].to_string()
+    }
+}
+
+/// One token is charged per UTF-8 byte of the serialized item: the pack rule the workflow applies
+/// to the Memory slot too.
+fn serialized_len(entry: &KnowledgeEntry) -> SpokeResult<usize> {
+    match serde_json::to_string(entry) {
+        Ok(serialized) => SpokeResult::Ok(serialized.len()),
+        Err(error) => invalid_input(format!("a knowledge entry is not serializable: {error}")),
+    }
+}
+
+// Test-only observation of the two costs a pin must never pay: hydrating a decoded page, and
+// holding a decoded page at all. Both are thread-local, so a parallel test in the same binary
+// cannot move the counter a regression reads.
+#[cfg(test)]
+thread_local! {
+    static PACKED_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HYDRATED_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The `(packed, hydrated)` page counts this thread observed since it was last reset.
+#[cfg(test)]
+fn observed_pages() -> (usize, usize) {
+    (
+        PACKED_PAGES.with(std::cell::Cell::get),
+        HYDRATED_PAGES.with(std::cell::Cell::get),
+    )
+}
+
+/// Start this thread's page counts over: a regression counts only its own read.
+#[cfg(test)]
+fn reset_observed_pages() {
+    PACKED_PAGES.with(|count| count.set(0));
+    HYDRATED_PAGES.with(|count| count.set(0));
+}
+
+/// One live row's admission, and the only place a page, a pin and a release agree on what an
+/// admitted row is: `digest` folds the row's `(entry_id, revision)` pair in walk order, and the
+/// decoded entry is returned only to a caller that needs it.
+///
+/// The payload is the only place the disclosure record lives, so admission decodes it; the
+/// admitted set is the list's own predicate, never a read-local second rule. A withheld row folds
+/// nothing and decodes into nothing the caller can keep.
+fn admit_row(
+    digest: &mut KnowledgeDigest,
+    scope: &Scope,
+    entry_id: &str,
+    revision: i64,
+    payload: &str,
+) -> SpokeResult<Option<KnowledgeEntry>> {
+    let entry = match decode(payload) {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), scope) {
+        SpokeResult::Ok(admitted) if admitted.is_empty() => SpokeResult::Ok(None),
+        SpokeResult::Ok(_) => {
+            digest.admit(entry_id, revision);
+            SpokeResult::Ok(Some(entry))
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Fold `collection`'s admitted live non-document sequence in `entry_id ASC` order, one row at a
+/// time: a single streaming statement, one payload decode and one disclosure decision per live
+/// row, no decoded page and no cognition hydration.
+///
+/// This is the pin's walk. It retains no `KnowledgeEntry` value beyond the row being folded, so
+/// its retained memory is `O(1)` in the collection's size while it still folds the digest
+/// [`knowledge_entry_page`] carries.
+async fn fold_admitted(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    scope: &Scope,
+    digest: &mut KnowledgeDigest,
+    mut visit: impl FnMut(&str, i64, &KnowledgeEntry) -> SpokeResult<()>,
+) -> SpokeResult<()> {
+    let mut rows = sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT entry_id, revision, payload FROM knowledge_entries \
+         WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+           AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
+         ORDER BY entry_id ASC",
+    )
+    .bind(collection)
+    .fetch(&mut **tx);
+    while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+        let (entry_id, revision, payload) = match row {
+            Ok(row) => row,
+            Err(error) => return internal_error_string(&error),
+        };
+        match admit_row(digest, scope, &entry_id, revision, &payload) {
+            SpokeResult::Ok(Some(entry)) => {
+                if let SpokeResult::Reject(reject) = visit(&entry_id, revision, &entry) {
+                    return SpokeResult::Reject(reject);
+                }
+            }
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    }
+    SpokeResult::Ok(())
+}
+
+/// The first page of a collection's live non-document rows: the keyset's head, which the
+/// primary key seeks directly.
+const PAGE_FIRST_SQL: &str = "SELECT entry_id, revision, payload FROM knowledge_entries \
+     WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+       AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
+     ORDER BY entry_id ASC LIMIT ?";
+
+/// One continuation page: `entry_id > ?` seeks the primary key from the predecessor's last row
+/// instead of scanning the collection from its start, so a page costs its own rows.
+const PAGE_CONTINUATION_SQL: &str = "SELECT entry_id, revision, payload FROM knowledge_entries \
+     WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+       AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
+       AND entry_id > ? \
+     ORDER BY entry_id ASC LIMIT ?";
+
+/// Visit `collection`'s admitted live non-document sequence in `entry_id ASC` order, in bounded
+/// keyset pages of `page_size` rows: one payload decode and one disclosure decision per live row,
+/// and at most `page_size` decoded entries resident at a time.
+///
+/// This is the release's walk: `visit` sees each admitted row in sequence order, after its page
+/// was hydrated, so the bytes it measures are the bytes the pack carries. The digest is folded by
+/// the same [`admit_row`] the pin uses, before hydration.
+///
+/// `keep` decides, per admitted row, whether the caller can still use it: a row it declines is
+/// folded and dropped, never retained and never hydrated. A page that retains nothing is never
+/// hydrated, so a release whose budget is spent — or whose cursor already passed the page — pays
+/// only the digest, while any page with a potentially fitting row is hydrated before measurement.
+async fn page_admitted(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    scope: &Scope,
+    page_size: usize,
+    keep: impl Fn(&str) -> bool,
+    digest: &mut KnowledgeDigest,
+    mut visit: impl FnMut(&str, i64, &KnowledgeEntry) -> SpokeResult<()>,
+) -> SpokeResult<()> {
+    let mut after: Option<String> = None;
+    loop {
+        // The head and a continuation are different statements: the continuation's `entry_id > ?`
+        // seeks the primary key from its predecessor, where the first page's keyset head does.
+        let rows: Result<Vec<(String, i64, String)>, sqlx::Error> = match after.as_deref() {
+            None => {
+                sqlx::query_as(PAGE_FIRST_SQL)
+                    .bind(collection)
+                    .bind(page_size as i64)
+                    .fetch_all(&mut **tx)
+                    .await
+            }
+            Some(after) => {
+                sqlx::query_as(PAGE_CONTINUATION_SQL)
+                    .bind(collection)
+                    .bind(after)
+                    .bind(page_size as i64)
+                    .fetch_all(&mut **tx)
+                    .await
+            }
+        };
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) => return internal_error_string(&error),
+        };
+        // The fetched keys are what the next page starts after, whether or not disclosure admits
+        // them: a long withheld run advances the walk instead of restarting it.
+        let exhausted = rows.len() < page_size;
+        let next_after = rows.last().map(|(entry_id, _, _)| entry_id.clone());
+        let mut admitted: Vec<(String, i64)> = Vec::with_capacity(rows.len());
+        let mut entries: Vec<KnowledgeEntry> = Vec::with_capacity(rows.len());
+        for (entry_id, revision, payload) in rows {
+            match admit_row(digest, scope, &entry_id, revision, &payload) {
+                SpokeResult::Ok(Some(entry)) if keep(&entry_id) => {
+                    admitted.push((entry_id, revision));
+                    entries.push(entry);
+                }
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+        if !entries.is_empty() {
+            #[cfg(test)]
+            {
+                PACKED_PAGES.with(|count| count.set(count.get() + 1));
+                HYDRATED_PAGES.with(|count| count.set(count.get() + 1));
+            }
+            if let SpokeResult::Reject(reject) =
+                hydrate_cognition_records(tx, collection, &mut entries, &SnapshotSeam::default())
+                    .await
+            {
+                return SpokeResult::Reject(reject);
+            }
+            for ((entry_id, revision), entry) in admitted.iter().zip(&entries) {
+                if let SpokeResult::Reject(reject) = visit(entry_id, *revision, entry) {
+                    return SpokeResult::Reject(reject);
+                }
+            }
+        }
+        match next_after {
+            Some(next) if !exhausted => after = Some(next),
+            _ => return SpokeResult::Ok(()),
+        }
+    }
+}
+
+/// What a recall pin fixed about the Knowledge set: the snapshot digest a cursor and the release
+/// both bind, and the row a supplied `kp1.` cursor names, where the release starts packing.
+pub struct KnowledgePin {
+    pub snapshot_digest: String,
+    pub after_entry_id: Option<String>,
+}
+
+/// The one streaming read a recall pin makes.
+pub struct KnowledgePinQuery<'a> {
+    pub collection: &'a str,
+    pub principal_id: &'a str,
+    pub space_id: &'a str,
+    pub scope: &'a Scope,
+    /// The caller's opaque `kp1.` cursor, when the plan carried one.
+    pub cursor: Option<&'a str>,
+    pub grant_revisions: &'a [(String, i64)],
+}
+
+/// Pin the collection's whole admitted sequence without retaining a single entry: the same digest
+/// [`knowledge_entry_page`] carries, over the same predicate and covering grants.
+///
+/// A supplied cursor is validated against the read it was issued for and against this pinned
+/// digest; anything else answers `CursorInvalid` rather than restarting or skipping.
+pub async fn knowledge_pin(
+    tx: &mut Transaction<'_, Sqlite>,
+    query: &KnowledgePinQuery<'_>,
+) -> SpokeResult<KnowledgePin> {
+    let predicate = match predicate_digest(query.scope) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let cursor = match query.cursor {
+        Some(raw) => match decode_page_cursor(raw) {
+            SpokeResult::Ok(cursor) => {
+                if cursor.principal_id != query.principal_id
+                    || cursor.space_id != query.space_id
+                    || cursor.collection != query.collection
+                    || cursor.predicate_digest != predicate
+                {
+                    return cursor_invalid("cursor was issued for another read");
+                }
+                Some(cursor)
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        },
+        None => None,
+    };
+    let after = cursor.as_ref().map(|cursor| cursor.after_entry_id.clone());
+    let mut digest = KnowledgeDigest::new(query.collection, &predicate);
+    let mut saw_after = after.is_none();
+    let walked = fold_admitted(
+        tx,
+        query.collection,
+        query.scope,
+        &mut digest,
+        |entry_id, _, _| {
+            if !saw_after {
+                saw_after = Some(entry_id) == after.as_deref();
+            }
+            SpokeResult::Ok(())
+        },
+    )
+    .await;
+    if let SpokeResult::Reject(reject) = walked {
+        return SpokeResult::Reject(reject);
+    }
+    digest.grants(query.grant_revisions);
+    let snapshot_digest = digest.finish();
+    if let Some(cursor) = &cursor {
+        if cursor.snapshot_digest != snapshot_digest {
+            return cursor_invalid("the authorized set changed since the cursor was issued");
+        }
+        if !saw_after {
+            return cursor_invalid("cursor no longer names a row in this read");
+        }
+    }
+    SpokeResult::Ok(KnowledgePin {
+        snapshot_digest,
+        after_entry_id: after,
+    })
+}
+
+/// The Knowledge a recall release packed, in collection order, and the bytes it charged.
+pub struct KnowledgeRelease {
+    pub entries: Vec<KnowledgeEntry>,
+    pub tokens_used: usize,
+    pub snapshot_digest: String,
+}
+
+/// The one streaming read a recall release makes.
+pub struct KnowledgeReleaseQuery<'a> {
+    pub collection: &'a str,
+    pub scope: &'a Scope,
+    pub grant_revisions: &'a [(String, i64)],
+    /// Rows per page step: `1..=SERVED_KNOWLEDGE_LIST_LIMIT`.
+    pub page_size: usize,
+    /// Where packing starts: after the row a pinned cursor named, or from the first row.
+    pub after_entry_id: Option<&'a str>,
+    /// The bytes left after the Memory slot; a row that does not fit is dropped, never cut.
+    pub budget: usize,
+}
+
+/// Stream the admitted sequence into the remaining byte budget and fold the same digest the pin
+/// folded, so the caller can refuse a snapshot that moved before it releases anything.
+pub async fn knowledge_release(
+    tx: &mut Transaction<'_, Sqlite>,
+    query: &KnowledgeReleaseQuery<'_>,
+) -> SpokeResult<KnowledgeRelease> {
+    if query.page_size == 0 || query.page_size > SERVED_KNOWLEDGE_LIST_LIMIT {
+        return invalid_input(format!(
+            "a recall page is 1 to {SERVED_KNOWLEDGE_LIST_LIMIT} rows"
+        ));
+    }
+    let predicate = match predicate_digest(query.scope) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let mut digest = KnowledgeDigest::new(query.collection, &predicate);
+    let mut entries = Vec::new();
+    let mut tokens_used = 0usize;
+    // Nothing can fit once the budget is spent or the cursor has not been passed, so those rows
+    // feed the digest alone: they are never hydrated and never retained.
+    let settled = std::sync::atomic::AtomicBool::new(query.budget == 0);
+    let keep = |entry_id: &str| {
+        !settled.load(std::sync::atomic::Ordering::Relaxed)
+            && query.after_entry_id.map_or(true, |after| entry_id > after)
+    };
+    let walked = page_admitted(
+        tx,
+        query.collection,
+        query.scope,
+        query.page_size,
+        keep,
+        &mut digest,
+        |entry_id, _, entry| {
+            if !query.after_entry_id.map_or(true, |after| entry_id > after) {
+                return SpokeResult::Ok(());
+            }
+            let size = match serialized_len(entry) {
+                SpokeResult::Ok(size) => size,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            if size <= query.budget.saturating_sub(tokens_used) {
+                tokens_used += size;
+                entries.push(entry.clone());
+            }
+            if tokens_used == query.budget {
+                settled.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            SpokeResult::Ok(())
+        },
+    )
+    .await;
+    if let SpokeResult::Reject(reject) = walked {
+        return SpokeResult::Reject(reject);
+    }
+    digest.grants(query.grant_revisions);
+    SpokeResult::Ok(KnowledgeRelease {
+        entries,
+        tokens_used,
+        snapshot_digest: digest.finish(),
+    })
+}
+
 /// One bounded keyset page of `collection`'s live non-document rows under `query.scope`, plus the
 /// snapshot digest the next cursor carries.
 ///
@@ -5580,11 +6325,7 @@ pub async fn knowledge_entry_page(
     };
     let after = cursor.as_ref().map(|c| c.after_entry_id.clone());
 
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(query.collection.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(predicate.as_bytes());
-    hasher.update(&[0]);
+    let mut digest = KnowledgeDigest::new(query.collection, &predicate);
     // The cursor's row, then the admitted entries of the page that follows it. Both are decided in
     // the one streaming pass: every live non-document row is decoded for admission and the admitted
     // sequence feeds the digest, while only the page's entries are retained. A page is thus an
@@ -5618,9 +6359,7 @@ pub async fn knowledge_entry_page(
                 SpokeResult::Ok(_) => {}
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
-            hasher.update(entry_id.as_bytes());
-            hasher.update(&[0]);
-            hasher.update(&revision.to_le_bytes());
+            digest.admit(&entry_id, revision);
             if !after_seen {
                 after_seen = Some(entry_id.as_str()) == after.as_deref();
                 continue;
@@ -5636,12 +6375,8 @@ pub async fn knowledge_entry_page(
     if !after_seen {
         return cursor_invalid("cursor no longer names a row in this read");
     }
-    for (grant_id, revision) in query.grant_revisions {
-        hasher.update(grant_id.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(&revision.to_le_bytes());
-    }
-    let snapshot_digest = hasher.finalize().to_hex()[..32].to_string();
+    digest.grants(query.grant_revisions);
+    let snapshot_digest = digest.finish();
 
     if let Some(cursor) = &cursor {
         if cursor.snapshot_digest != snapshot_digest {

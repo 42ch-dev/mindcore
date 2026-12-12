@@ -49,7 +49,7 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 | 进程内 Rust | 把库链接进自己进程的 Rust 宿主 | `mindcore-runtime`：`minds::{create, list, get}` 与 `Mind` 句柄 | 公开 crate；尚无受支持的 registry 发布，已在本仓库构建（[`Cargo.toml`](Cargo.toml)、[`Cargo.lock`](Cargo.lock)） |
 | 进程内 TypeScript | 把 addon 链接进自己进程的 Node 宿主 | `crates/mindcore-binding`（napi `cdylib`），由 `bindings/node` 包加载（`MindcoreClient`、`MindView`、`MindcoreError`） | 从本仓库构建；该 package 为 `private`，不在 npm 上 |
 | SPOKE 对端 | 任何 SPOKE Connect peer | `mindcore-daemon` 通过 Unix socket 提供一个；自行组装 `MindcoreServe` 的宿主无需 daemon 也能服务对端 | 已在本仓库构建，`publish = false` |
-| 进程内 TSX | 引擎链接 nshm 的 Native Shell 应用 | `crates/mindcore-nshm`，带类型的 `"mindcore"` 模块（`MindcoreClient`、`MindHandle`、`MindcoreRefusal`） | 已在本仓库构建，`publish = false`；仅带类型的生命周期（创建、列出、读取、打开 Mind，以及结构化拒绝） |
+| 进程内 TSX | 引擎链接 nshm 的 Native Shell 应用 | `crates/mindcore-nshm`，带类型的 `"mindcore"` 模块（`MindcoreClient`、`MindHandle`、`MindcoreRefusal`） | 已在本仓库构建，`publish = false`；带类型的生命周期（创建、列出、读取、打开 Mind）与带类型的读取（单条与分页 Knowledge、cognition、Memory recall 与 record，以及 context pack），以及结构化拒绝 |
 
 binding 在自己的进程内调用 facade，而不是去连另一个进程；而一个连接 daemon 的 TypeScript 宿主用的
 是 SPOKE 对端形态，不是 TypeScript 形态。四种形态都通过 `mindcore-sqlite` 读写同一个 SQLite 存储。
@@ -189,9 +189,14 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
 - **尚无数据搬迁。** 把既有 store 或 provider 迁入 Mindcore 尚未实现，也没有升级工具。
 - **每个数据库文件一个进程。** 单 owner 规则是进程内的：库不会检测同一 canonical 文件上的第二个
   进程，这样运行不受支持；daemon 的单实例锁是对端形态保持单进程的方式。
-- **workflow 中的知识读取有界。** `recall_context` 的知识读取走有界的 512 行列表：被准入读取
-  Knowledge 的调用方在存活 knowledge 行超过 512 行时得到 `InternalError`，而只有 recall 准入的
-  调用方仍会收到 knowledge 槽为空的 pack；分页目前不能组合进该 workflow（记录为 `I-000314`）。
+- **列表有界，读取分页。** `knowledge_list` 保留 512 行存活行上限，超过时回答
+  `COLLECTION_OVER_CAPACITY`；`knowledge_list_page` 与 `recall_context` 的 knowledge 槽都按
+  `1..=512` 行的 keyset 分页读取同一批被准入的行，因此更大的集合可以被走完或打包而不被截断。
+  Memory 读取沿用 adapter 自己的页上限：`recall.maxItems` 与 record list 的 `limit` 为
+  `1..=100`。
+  畸形、外来或已移动的 cursor 回答 `CURSOR_INVALID`；pack 固定一份 snapshot digest 并在 release
+  时重新校验，因此 provider 工作期间发生移动的行或覆盖授权是 `REVISION_CONFLICT`，而不是部分
+  pack。
 - **addon 需要构建，不在发布物里。** `bindings/node` 从 `target/{debug,release}` 或
   `MINDCORE_BINDING_PATH` 指定的路径加载 `libmindcore_binding`；构建命令为
   `cargo build -p mindcore-binding`。
@@ -199,7 +204,9 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
   nshm：`MindcoreClient`（由宿主持有 authority root、tenant 与已认证 principal）以及它打开的
   `MindHandle`。`MindcoreClient.parseRefusal` 原样保留拒绝的 `code` 与 `details`，默认闭包既不链接
   `deliberation`，也不链接 serving 传输层。`fixtures/native-shell-consumer/` 的无头 fixture 会针对
-  Native Shell 生成的声明编译它；Q06/Q07 操作尚未导出，Node addon 在切换完成前继续保留。
+  Native Shell 生成的声明编译它，并驱动已导出的读取与 context pack；可用于播种大集合的写入表面
+  尚未导出，因此超过 512 行的 pack 由 Rust handle 与消费者回归证明，Node addon 在切换完成前继续
+  保留。
 
 ## 贡献与变更日志
 

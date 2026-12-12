@@ -18,6 +18,11 @@ use crate::error::{
     MindcoreRefusal, RefusalProbe, SpokeRejectCode, disposed, handle_closed, invalid_input,
     reject_to_js_error, resolve, store_refusal,
 };
+use crate::reads::{
+    CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
+    KnowledgeListPageOptions, MemoryRecallPageView, MemoryRecordsPageView, RecallContextInput,
+    RecallInput, RecordsListInput,
+};
 use crate::services::host_services;
 
 /// How the host opens an owning client: one authority root, one tenant and the
@@ -406,8 +411,7 @@ impl MindcoreClient {
 pub struct MindHandle {
     info: MindInfo,
     principal_id: String,
-    /// The live handle Q06's reads run on; `close` drops it while sibling handles keep theirs.
-    #[allow(dead_code)]
+    /// The live handle every read runs on; `close` drops it while sibling handles keep theirs.
     mind: Option<Arc<Mind>>,
     /// The owning client's flag: closing the client closes every handle it opened.
     client_closed: Arc<AtomicBool>,
@@ -448,10 +452,100 @@ impl MindHandle {
         Ok(self.info.clone())
     }
 
+    /// Reads one entry of this Mind's Knowledge collection.
+    ///
+    /// `revision` names a stored revision to read; absent reads the current one. Admission and
+    /// the refusals are the authority's.
+    pub async fn knowledge_get(
+        this: Instance<Self>,
+        entry_id: String,
+        revision: Option<u64>,
+    ) -> Result<KnowledgeEntryView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::reads::knowledge_get(&mind, entry_id, revision).await
+    }
+
+    /// Reads one bounded page of this Mind's Knowledge collection.
+    ///
+    /// The page enumerates the same admitted rows the bounded list does, `limit` at a time: `limit`
+    /// is `1` to `512` and the cursor is the opaque `nextCursor` of the previous page. A cursor
+    /// bound to another Mind, another caller, another predicate or another collection snapshot
+    /// refuses `CURSOR_INVALID` instead of restarting or skipping.
+    pub async fn knowledge_list_page(
+        this: Instance<Self>,
+        options: KnowledgeListPageOptions,
+    ) -> Result<KnowledgeEntryPageView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::reads::knowledge_list_page(&mind, options).await
+    }
+
+    /// Reads this Mind's committed cognition, or `null` for a Mind that has judged nothing.
+    pub async fn cognition_read(this: Instance<Self>) -> Result<Option<CognitionView>, JsError> {
+        let mind = Self::live(&this)?;
+        crate::reads::cognition_read(&mind).await
+    }
+
+    /// Reads one ranked page of this Mind's settled Memory records.
+    pub async fn recall(
+        this: Instance<Self>,
+        input: RecallInput,
+    ) -> Result<MemoryRecallPageView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::reads::recall(&mind, input).await
+    }
+
+    /// Packs one context: this Mind's ranked Memory page and its Knowledge collection, under
+    /// `maxTokens`.
+    ///
+    /// The Knowledge slot is read page by page under `knowledge.pageSize` (`1` to `512`), so a
+    /// collection past the 512-row list bound is packed without being materialized. A
+    /// `knowledge.cursor` is the opaque `nextCursor` a previous `knowledgeListPage` answered: this
+    /// handle's admitted read continues after that row and refuses `CURSOR_INVALID` for a cursor
+    /// another Mind, another caller, another predicate or a moved snapshot issued. The release
+    /// revalidates the whole admitted snapshot, so a row or covering grant that moved while
+    /// providers ran is `REVISION_CONFLICT` rather than a partial pack.
+    pub async fn recall_context(
+        this: Instance<Self>,
+        input: RecallContextInput,
+    ) -> Result<ContextPackView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::reads::recall_context(&mind, input).await
+    }
+
+    /// Lists one page of this Mind's Memory records.
+    ///
+    /// An absent `subjectId` names the handle's own authenticated principal as the subject, and an
+    /// absent `scope` lists every record that subject holds.
+    pub async fn records_list(
+        this: Instance<Self>,
+        input: RecordsListInput,
+    ) -> Result<MemoryRecordsPageView, JsError> {
+        let mind = Self::live(&this)?;
+        let (space_id, principal_id) =
+            this.with(|handle| (handle.info.id.clone(), handle.principal_id.clone()));
+        crate::reads::records_list(&mind, space_id, principal_id, input).await
+    }
+
     /// Closes only this handle: sibling handles and the client stay usable.
     pub fn close(&mut self) {
         self.closed = true;
         self.mind = None;
+    }
+
+    /// The live Mind `this` reads through: a disposed, closed or client-closed handle refuses
+    /// before anything is read.
+    fn live(this: &Instance<Self>) -> Result<Arc<Mind>, JsError> {
+        if this.is_disposed() {
+            return Err(disposed("MindHandle"));
+        }
+        this.with(|handle| {
+            handle.check()?;
+            handle
+                .mind
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(|| handle_closed("the Mind handle"))
+        })
     }
 
     /// The handle's own refusal once it, or its client, closed.
@@ -495,7 +589,7 @@ fn host_principal(principal_id: &str, tenant: &str) -> Result<Principal, JsError
 }
 
 /// A host string an operation names a path, id or identity with.
-fn validate_text(value: &str, reason: &'static str, what: &str) -> Result<(), JsError> {
+pub(crate) fn validate_text(value: &str, reason: &'static str, what: &str) -> Result<(), JsError> {
     if value.is_empty() || value.chars().any(char::is_control) {
         return Err(invalid_input(
             reason,
