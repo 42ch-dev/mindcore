@@ -325,14 +325,14 @@ describe('the in-process binding', () => {
       },
     );
 
-    // Every required positional key gets the same structured refusal, not a napi TypeError.
+    // A missing or non-string idempotency key gets the binding's refusal shape, not a napi TypeError.
     for (const key of [undefined, 42]) {
       await assert.rejects(
         () => mind.review('candidate-missing', { kind: 'reject' }, key),
         (error) => {
           assert.ok(error instanceof MindcoreError);
           assert.equal(error.code, 'INVALID_INPUT');
-          assert.equal(error.details.reason, 'IDEMPOTENCY_KEY_INVALID');
+          assert.deepEqual(error.details, { retry_class: 'terminal' });
           return true;
         },
       );
@@ -341,7 +341,7 @@ describe('the in-process binding', () => {
         (error) => {
           assert.ok(error instanceof MindcoreError);
           assert.equal(error.code, 'INVALID_INPUT');
-          assert.equal(error.details.reason, 'IDEMPOTENCY_KEY_INVALID');
+          assert.deepEqual(error.details, { retry_class: 'terminal' });
           return true;
         },
       );
