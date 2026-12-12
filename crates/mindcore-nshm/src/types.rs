@@ -687,10 +687,11 @@ impl MindHandle {
     /// Copies one shared entry into this Mind under a required caller key.
     ///
     /// It needs the client's own `adoptionRoute`: the request names the source entry, and the
-    /// source scope and collection are the host's configuration, so a client opened without one
-    /// answers the fixed `NOT_AUTHORIZED` before reading anything. A repeated key replays the
-    /// original adoption answer; a distinct key aimed at a copy that already exists answers
-    /// `already_present` instead of writing a second one.
+    /// source scope and collection are the host's configuration, so a revoked handle or a client
+    /// opened without one answers the fixed `NOT_AUTHORIZED` before any request field — the
+    /// caller key included — is judged. A repeated key replays the original adoption answer; a
+    /// distinct key aimed at a copy that already exists answers `already_present` instead of
+    /// writing a second one.
     pub async fn adopt(
         this: Instance<Self>,
         input: AdoptWriteRequest,

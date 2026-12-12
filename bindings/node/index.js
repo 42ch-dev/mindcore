@@ -156,6 +156,15 @@ export class MindView {
   }
 
   async knowledgePut(entry, expectedBaseRevision, idempotencyKey) {
+    // napi rejects a missing string argument with its own TypeError before the binding's refusal
+    // mapping runs, so the key is judged here to keep every failure introspectable.
+    if (typeof idempotencyKey !== 'string') {
+      throw new MindcoreError(
+        'INVALID_INPUT',
+        '`idempotencyKey` is 1 to 128 bytes and carries no control characters',
+        { reason: 'IDEMPOTENCY_KEY_INVALID', retry_class: 'terminal' },
+      );
+    }
     if (entry?.entry_id === this.carrierEntryId) {
       return settle(await binding.mindKnowledgePutCarrier(this.#handle, entry, expectedBaseRevision, idempotencyKey));
     }

@@ -324,6 +324,19 @@ describe('the in-process binding', () => {
         return true;
       },
     );
+
+    // A missing or non-string key is the same structured refusal, not a napi TypeError.
+    for (const key of [undefined, 42]) {
+      await assert.rejects(
+        () => mind.knowledgePut(written, baseRevision, key),
+        (error) => {
+          assert.ok(error instanceof MindcoreError);
+          assert.equal(error.code, 'INVALID_INPUT');
+          assert.equal(error.details.reason, 'IDEMPOTENCY_KEY_INVALID');
+          return true;
+        },
+      );
+    }
   });
 
   it('answers NOT_FOUND for a Mind that was never created', async () => {

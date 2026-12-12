@@ -708,6 +708,10 @@ pub(crate) async fn adopt(
     mind_id: &str,
     input: AdoptWriteRequest,
 ) -> Result<AdoptWriteResult, JsError> {
+    // The handle's live admission and its configured route are judged before any request field,
+    // so a revoked or route-less handle answers the fixed `NOT_AUTHORIZED` whatever the key or
+    // the source names. The runtime re-runs the admission and its transaction re-authorizes.
+    resolve(mind.admit_adoption().await)?;
     validate_key(&input.idempotency_key)?;
     validate_text(
         &input.source_scope_id,

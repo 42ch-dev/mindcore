@@ -344,6 +344,8 @@ async fn every_write_requires_a_caller_key() {
         );
         assert_eq!(code, "INVALID_INPUT");
 
+        // Adoption admits the live grant and its route before any request field, so the
+        // route-less handle here answers the fixed refusal whatever the key carries.
         let (code, _) = refused(
             MindHandle::adopt(
                 host.handle.clone(),
@@ -356,9 +358,9 @@ async fn every_write_requires_a_caller_key() {
                 },
             )
             .await
-            .expect_err("an invalid key is refused"),
+            .expect_err("an unconfigured handle adopts nothing"),
         );
-        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(code, "NOT_AUTHORIZED");
 
         let (code, _) = refused(
             MindHandle::knowledge_put(host.handle.clone(), knowledge_input(key, "the note", None))
@@ -1353,16 +1355,73 @@ async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_c
 #[tokio::test]
 async fn a_client_without_an_adoption_route_keeps_the_fixed_refusal() {
     let host = host().await;
+    let over_long = "k".repeat(129);
+    for key in ["adopt-noroute", "", over_long.as_str(), "key\u{7}one"] {
+        let (code, details) = refused(
+            MindHandle::adopt(host.handle.clone(), adopt_input(key, 1))
+                .await
+                .expect_err("an unconfigured handle adopts nothing"),
+        );
+        assert_eq!(code, "NOT_AUTHORIZED", "{key:?}");
+        assert!(
+            details.is_null() || details.get("reason").is_none(),
+            "the refusal names no route or key: {details:?}"
+        );
+    }
+}
+
+/// On an admitted handle a malformed key is still the key refusal, judged after live admission.
+#[tokio::test]
+async fn an_admitted_adoption_judges_its_key_after_admission() {
+    let (_dir, _client, handle, _root) = adoption_host().await;
     let (code, details) = refused(
-        MindHandle::adopt(host.handle.clone(), adopt_input("adopt-noroute", 1))
+        MindHandle::adopt(handle, adopt_input("", 1))
             .await
-            .expect_err("an unconfigured handle adopts nothing"),
+            .expect_err("an empty key adopts nothing"),
     );
-    assert_eq!(code, "NOT_AUTHORIZED");
-    assert!(
-        details.is_null() || details.get("reason").is_none(),
-        "the refusal names no route: {details:?}"
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "IDEMPOTENCY_KEY_INVALID");
+}
+
+/// A revoked handle answers the fixed refusal before the boundary judges its key or its source.
+#[tokio::test]
+async fn a_revoked_handle_refuses_adoption_before_its_key() {
+    let (_dir, client, owner, _root) = adoption_host().await;
+    let grant = MindHandle::issue_grant(
+        owner.clone(),
+        grant_input(CELL, &["knowledge_read", "knowledge_write"], "g-cell-adopt"),
+    )
+    .await
+    .expect("the cell grant issues");
+    let cell = Instance::new(
+        MindcoreClient::open_mind_as(client.clone(), MIND.to_owned(), CELL.to_owned())
+            .await
+            .expect("the granted cell opens"),
     );
+    MindHandle::revoke_grant(
+        owner,
+        GrantRevokeInput {
+            grant_id: grant.grant_id,
+            expected_revision: 1,
+            idempotency_key: "grv-adopt".to_owned(),
+        },
+    )
+    .await
+    .expect("the grant is revoked");
+
+    let over_long = "k".repeat(129);
+    for key in ["", over_long.as_str(), "key\u{7}one"] {
+        let (code, details) = refused(
+            MindHandle::adopt(cell.clone(), adopt_input(key, 1))
+                .await
+                .expect_err("a revoked handle adopts nothing"),
+        );
+        assert_eq!(code, "NOT_AUTHORIZED", "{key:?}");
+        assert!(
+            details.is_null() || details.get("reason").is_none(),
+            "the refusal names no key: {details:?}"
+        );
+    }
 }
 
 /// A document replay projects the version its receipt bound, not the head a later write left.

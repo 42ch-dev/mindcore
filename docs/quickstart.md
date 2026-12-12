@@ -332,7 +332,7 @@ let written = ok(
 
 The expected revision makes the write a compare-and-swap: a row that has moved answers
 `StoredRevisionStale`, and the refusal leaves it untouched. The third argument is the caller's
-idempotency key, which every exported write requires, and the answer carries the write's receipt:
+idempotency key, which these keyed writes require, and the answer carries the write's receipt:
 the same key carrying the same request replays the settled revision and that receipt instead of
 writing again, while the same key carrying other bytes answers `IDEMPOTENCY_CONFLICT`. The carrier,
 its validation boundary and the derived state are in [Concepts](concepts.md#cognition).

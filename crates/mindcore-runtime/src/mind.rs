@@ -1079,19 +1079,32 @@ impl Mind {
         }
     }
 
-    /// [`Self::adopt`] answering the receipt its write transaction committed: the adoption port
-    /// already files one per adopted copy, and a repeated key answers the row that receipt holds.
-    /// The replay flag is the port's own classification, so a copy written here is never reported
-    /// as a replay and a replay never re-writes the destination.
+    /// The live admission every adoption passes, before any request field is judged.
     ///
-    /// The live admission runs before any request field is inspected, so a revoked handle answers
-    /// the one fixed `NOT_AUTHORIZED` without learning whether a route is bound or what the request
-    /// named. The caller key is then judged before the adoption transaction opens, so an empty,
-    /// over-128-byte or control-carrying key answers `INVALID_INPUT` and adopts nothing.
-    pub async fn adopt_with_receipt(
+    /// The Native Shell write boundary calls this ahead of validating or decoding its request, so
+    /// a handle whose live grant is gone, a handle without the authenticated composition and a
+    /// client opened without the host's adoption route all answer the one fixed `NOT_AUTHORIZED`
+    /// whatever the request carries. Nothing is cached: [`Self::adopt_with_receipt`] runs the same
+    /// admission again and the adoption transaction re-authorizes the grant, so this call only
+    /// decides which refusal wins.
+    pub async fn admit_adoption(&self) -> SpokeResult<()> {
+        match self.adoption_admission().await {
+            SpokeResult::Ok(_) => SpokeResult::Ok(()),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// [`Self::admit_adoption`] with the context its caller's transaction needs. The live grant is
+    /// read before any request field is judged: a revoked handle can probe neither a bound route
+    /// nor the key it named.
+    async fn adoption_admission(
         &self,
-        request: &spoke_schemas::KnowledgeAdoptRequest,
-    ) -> SpokeResult<MemoryWriteOutcome<spoke_schemas::KnowledgeAdoptResponse>> {
+    ) -> SpokeResult<(
+        crate::AdoptionRoute,
+        Arc<MindKnowledgePort>,
+        Scope,
+        Principal,
+    )> {
         let Some(route) = self.adoption.clone() else {
             return not_authorized();
         };
@@ -1105,11 +1118,29 @@ impl Mind {
         let Some(frame) = self.frame.as_ref() else {
             return not_authorized();
         };
-        // The live grant is read before any request field is judged: a revoked handle can probe
-        // neither a bound route nor the key it named.
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
         }
+        SpokeResult::Ok((route, Arc::clone(port), scope, frame.principal().clone()))
+    }
+
+    /// [`Self::adopt`] answering the receipt its write transaction committed: the adoption port
+    /// already files one per adopted copy, and a repeated key answers the row that receipt holds.
+    /// The replay flag is the port's own classification, so a copy written here is never reported
+    /// as a replay and a replay never re-writes the destination.
+    ///
+    /// The live admission runs before any request field is inspected, so a revoked handle answers
+    /// the one fixed `NOT_AUTHORIZED` without learning whether a route is bound or what the request
+    /// named. The caller key is then judged before the adoption transaction opens, so an empty,
+    /// over-128-byte or control-carrying key answers `INVALID_INPUT` and adopts nothing.
+    pub async fn adopt_with_receipt(
+        &self,
+        request: &spoke_schemas::KnowledgeAdoptRequest,
+    ) -> SpokeResult<MemoryWriteOutcome<spoke_schemas::KnowledgeAdoptResponse>> {
+        let (route, port, scope, principal) = match self.adoption_admission().await {
+            SpokeResult::Ok(admission) => admission,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         // The caller key is judged before the adoption transaction opens, so a bad key adopts
         // nothing.
         if let SpokeResult::Reject(reject) =
@@ -1125,7 +1156,7 @@ impl Mind {
         }
         let service = crate::adoption::AdoptionService::new(Arc::clone(port.authorities()), route);
         match service
-            .adopt_with_receipt(frame.principal(), &scope, request)
+            .adopt_with_receipt(&principal, &scope, request)
             .await
         {
             SpokeResult::Ok((response, receipt, replayed)) => SpokeResult::Ok(MemoryWriteOutcome {
@@ -2135,8 +2166,9 @@ impl Mind {
                 ))
             }
         };
-        // Live admission precedes every input interpretation, so a revoked handle answers the
-        // capability refusal whatever the request carries and no input error stands in for it.
+        // The caller key is judged before this transaction opens; live admission then precedes
+        // every other input interpretation, so a revoked handle answers the capability refusal
+        // whatever the entry carries and no entry error stands in for it.
         if let Err(error) = self
             .adapter
             .require_space_grants(
