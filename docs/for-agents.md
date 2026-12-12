@@ -36,7 +36,11 @@ cargo fmt --all -- --check
 SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets -- -D warnings
 SQLX_OFFLINE=true cargo test --locked --workspace
 node --test tooling/ci/*.test.mjs
+(cd fixtures/native-shell-consumer && nsh check && nsh test)
 ```
+
+The `nshm` fixture lane is required by the CI aggregate. Use the Native Shell CLI version pinned by
+`.github/workflows/ci.yml`; the lane checks and tests the consumer fixture without deploying it.
 
 `tooling/ci/test-supervisor.sh` bounds CI test execution and captures diagnostics before
 terminating a hung process tree. CI builds workspace tests with `--no-run` under a separate
