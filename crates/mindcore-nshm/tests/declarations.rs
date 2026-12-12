@@ -99,6 +99,28 @@ fn the_paged_reads_are_declared() {
 }
 
 #[test]
+fn the_context_pack_and_its_plan_are_declared() {
+    let set = declarations();
+    let dts = &set.declarations;
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    for expected in [
+        "export interface KnowledgeReadPlan",
+        "export interface RecallContextInput",
+        "export interface ContextPackView",
+        "recallContext(input: RecallContextInput): Promise<ContextPackView>;",
+        // The plan's bounds are the collection's, and its cursor stays an opaque string.
+        "pageSize?: number | null;",
+        "maxTokens: number;",
+        "knowledge?: KnowledgeReadPlan | null;",
+        "recall: RecallInput;",
+        "knowledge: (KnowledgeEntryView)[];",
+        "tokensUsed: number;",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+}
+
+#[test]
 fn every_rejection_code_is_a_wire_string() {
     let dts = declarations().declarations;
     assert!(

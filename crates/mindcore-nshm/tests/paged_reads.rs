@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mindcore_nshm::{
-    KnowledgeEntryPageView, KnowledgeListPageOptions, MindHandle, MindcoreClient,
-    OpenClientOptions, RecallInput, RecordsListInput,
+    ContextPackView, KnowledgeEntryPageView, KnowledgeListPageOptions, KnowledgeReadPlan,
+    MindHandle, MindcoreClient, OpenClientOptions, RecallContextInput, RecallInput,
+    RecordsListInput,
 };
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
@@ -546,6 +547,158 @@ async fn a_cursor_moves_with_its_caller_its_predicate_and_its_grants() {
         ),
         "CURSOR_INVALID",
         "a replaced covering grant moves the snapshot the cursor binds"
+    );
+}
+
+/// One context-pack request over the seeded subject, with the plan the caller plans.
+fn pack_input(max_tokens: u32, knowledge: Option<KnowledgeReadPlan>) -> RecallContextInput {
+    RecallContextInput {
+        recall: RecallInput {
+            subject: SUBJECT.to_owned(),
+            selection: json!({"mode": "subject_all"}),
+            max_items: 1,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        },
+        max_tokens,
+        knowledge,
+    }
+}
+
+/// The ids one pack carries, in pack order.
+fn packed(pack: &ContextPackView) -> Vec<String> {
+    pack.knowledge
+        .iter()
+        .map(|entry| entry.entry_id.clone())
+        .collect()
+}
+
+/// The context pack reads the whole collection past the list bound: a 513-row Mind packs without
+/// `COLLECTION_OVER_CAPACITY`, deterministically, and continues the `kp1.` cursor a
+/// `knowledgeListPage` minted until the snapshot moves.
+#[tokio::test]
+async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor() {
+    let seeded = seed().await;
+    let owner_client = client(&seeded.root, OWNER).await;
+    let handle = open_handle(&owner_client, &seeded.mind).await;
+
+    // No plan: the whole collection, page by page, under a budget that fits all of it.
+    let pack = MindHandle::recall_context(handle.clone(), pack_input(200_000, None))
+        .await
+        .expect("a collection past the bound packs without refusing");
+    assert_eq!(
+        packed(&pack),
+        seeded.expected(),
+        "every admitted row exactly once, in entry-id order"
+    );
+    assert_eq!(pack.records.len(), 1, "the Memory page takes its own bound");
+    assert!(pack.tokens_used > 0, "the pack reports what it charged");
+
+    let again = MindHandle::recall_context(handle.clone(), pack_input(200_000, None))
+        .await
+        .expect("the same read packs the same way");
+    assert_eq!(packed(&again), packed(&pack), "the pack is deterministic");
+    assert_eq!(again.tokens_used, pack.tokens_used);
+
+    // A page's own cursor continues the pack, from the row it named.
+    let first = page(&handle, 2, None).await.expect("the first page reads");
+    let after = first
+        .entries
+        .last()
+        .expect("a first page row")
+        .entry_id
+        .clone();
+    let cursor = first.next_cursor.clone().expect("the read continues");
+    let continued = MindHandle::recall_context(
+        handle.clone(),
+        pack_input(
+            200_000,
+            Some(KnowledgeReadPlan {
+                page_size: Some(2),
+                cursor: Some(cursor.clone()),
+            }),
+        ),
+    )
+    .await
+    .expect("the cursor continues the pack");
+    assert_eq!(
+        packed(&continued),
+        seeded
+            .expected()
+            .into_iter()
+            .filter(|entry_id| entry_id > &after)
+            .collect::<Vec<_>>(),
+        "the pack starts after the row the cursor named"
+    );
+
+    // The plan's own bounds are the collection's.
+    for (max_tokens, page_size) in [(0u32, None), (200_000, Some(0u32)), (200_000, Some(513u32))] {
+        let refused = refusal(
+            MindHandle::recall_context(
+                handle.clone(),
+                pack_input(
+                    max_tokens,
+                    page_size.map(|page_size| KnowledgeReadPlan {
+                        page_size: Some(page_size),
+                        cursor: None,
+                    }),
+                ),
+            )
+            .await
+            .expect_err("the plan bound is refused"),
+        );
+        assert_eq!(
+            refused.0, "INVALID_INPUT",
+            "maxTokens {max_tokens}, pageSize {page_size:?}: {}",
+            refused.1
+        );
+    }
+
+    // A malformed cursor, and a cursor whose binding was replaced, are the authority's refusal.
+    for refused in [
+        KnowledgeReadPlan {
+            page_size: Some(2),
+            cursor: Some("kp1.not-json".to_owned()),
+        },
+        KnowledgeReadPlan {
+            page_size: Some(2),
+            cursor: Some(mutated(&cursor, "predicate_digest")),
+        },
+    ] {
+        assert_eq!(
+            code(
+                MindHandle::recall_context(handle.clone(), pack_input(200_000, Some(refused)))
+                    .await
+                    .expect_err("a foreign cursor is refused")
+            ),
+            "CURSOR_INVALID"
+        );
+    }
+
+    // A row written between the two reads moves the snapshot the cursor binds.
+    drop(handle);
+    drop(owner_client);
+    write_late_row(&seeded).await;
+    let owner_client = client(&seeded.root, OWNER).await;
+    let handle = open_handle(&owner_client, &seeded.mind).await;
+    assert_eq!(
+        code(
+            MindHandle::recall_context(
+                handle.clone(),
+                pack_input(
+                    200_000,
+                    Some(KnowledgeReadPlan {
+                        page_size: Some(2),
+                        cursor: Some(cursor),
+                    }),
+                ),
+            )
+            .await
+            .expect_err("a moved snapshot refuses the cursor")
+        ),
+        "CURSOR_INVALID",
+        "a moved snapshot refuses the cursor instead of restarting or skipping"
     );
 }
 

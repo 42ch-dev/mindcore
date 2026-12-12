@@ -53,15 +53,53 @@ const RERANK_PROMPT: &str = "Rank the supplied memory records by how directly ea
      one serves the query. Return every record_id exactly once, most relevant \
      first, in record_ids. Do not add, remove or repeat ids.";
 
-/// One authorized read snapshot: the single SPOKE recall page plus the
-/// caller's admitted knowledge entries, read on one transaction.
+/// One authorized read snapshot: the single SPOKE recall page plus the pinned
+/// state of the caller's admitted knowledge set, read on one transaction.
 #[derive(Debug, Clone)]
 pub struct RecallSnapshot {
     /// The bounded recall page in adapter order.
     pub records: Vec<RetainedRecord>,
-    /// Admitted knowledge entries in stored order; empty when the binding
-    /// serves no knowledge collection for this caller.
-    pub knowledge: Vec<KnowledgeEntry>,
+    /// The knowledge set's pinned snapshot; no entry is retained here.
+    pub knowledge: KnowledgePin,
+}
+
+/// What a recall pin fixed about the Knowledge set, without materializing it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnowledgePin {
+    /// The 32-byte BLAKE3 snapshot digest the read's `kp1.` cursors carry, or
+    /// `None` when this caller holds no admitted knowledge collection.
+    pub snapshot_digest: Option<String>,
+    /// The admitted row a supplied `kp1.` cursor named: the release packs the
+    /// sequence that follows it.
+    pub after_entry_id: Option<String>,
+}
+
+/// The bounded Knowledge read a recall plans: rows per page step and the
+/// opaque cursor a previous page issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnowledgeReadPlan {
+    /// Rows per page step, `1..=512`.
+    pub page_size: NonZeroUsize,
+    /// The `kp1.` cursor to continue; `None` starts the sequence.
+    pub cursor: Option<String>,
+}
+
+impl Default for KnowledgeReadPlan {
+    fn default() -> Self {
+        Self {
+            // The collection bound every read surface shares.
+            page_size: NonZeroUsize::new(512).expect("the shared page bound"),
+            cursor: None,
+        }
+    }
+}
+
+/// The Knowledge a release packed inside its own transaction, in collection
+/// order, and the bytes it charged.
+#[derive(Debug, Clone, Default)]
+pub struct KnowledgePack {
+    pub entries: Vec<KnowledgeEntry>,
+    pub tokens_used: usize,
 }
 
 /// One record of an authorized page: its id and the revision the page served.
@@ -69,9 +107,9 @@ pub struct RecallSnapshot {
 /// Two reads served the same page only when every pair matches in page order.
 pub type PageFact = (String, u64);
 
-/// The facts a released recall must still serve: the page and the admitted
-/// knowledge entries, each in read order.
-pub type SnapshotFact = (Vec<PageFact>, Vec<(String, Option<u64>)>);
+/// The facts a released recall must still serve: the page, and the pinned
+/// Knowledge snapshot digest.
+pub type SnapshotFact = (Vec<PageFact>, KnowledgePin);
 
 /// One authorized page row and the vector stored for it under one identity.
 ///
@@ -124,6 +162,7 @@ pub trait WorkflowBinding: Send + Sync {
         &self,
         principal: &Principal,
         request: &MemoryRecallRequest,
+        plan: &KnowledgeReadPlan,
     ) -> Result<RecallSnapshot, SpiError>;
 
     /// Read the authorized page again and, for every record it still serves
@@ -250,18 +289,22 @@ pub trait WorkflowBinding: Send + Sync {
         record_id: &str,
     ) -> Result<Option<SettledRecord>, SpiError>;
 
-    /// Reauthorize the released recall and store its remaining vectors, all in
-    /// one transaction.
+    /// Reauthorize the released recall, store its remaining vectors and pack
+    /// the Knowledge slot, all in one transaction.
     ///
     /// The read rebuilds admission and withholding and compares the page and
-    /// the knowledge set to `expected`: a refusal or a moved set aborts before
-    /// anything is written. When there is a fill to write, the transaction
-    /// takes the write reservation at begin (`BEGIN IMMEDIATE`), so no other
-    /// connection can commit between that reauthorization and the write: a
-    /// caller that sees `Ok` therefore releases a page whose cache write
-    /// observed the same live reauthorization. A fill that no page row still
-    /// serves live at its revision is skipped, and with the reservation held a
-    /// cache-only storage failure is a miss rather than a refused release.
+    /// the pinned knowledge digest to `expected`: a refusal or a moved set
+    /// (`REVISION_CONFLICT`) aborts before anything is written or returned.
+    /// The Knowledge sequence is streamed in bounded pages of `plan.page_size`
+    /// from `expected`'s pinned row into `knowledge_budget` bytes, so a
+    /// collection of any size is packed without materializing it. When there
+    /// is a fill to write, the transaction takes the write reservation at
+    /// begin (`BEGIN IMMEDIATE`), so no other connection can commit between
+    /// that reauthorization and the write: a caller that sees `Ok` therefore
+    /// releases a page whose cache write observed the same live
+    /// reauthorization. A fill that no page row still serves live at its
+    /// revision is skipped, and with the reservation held a cache-only storage
+    /// failure is a miss rather than a refused release.
     async fn settle_recall(
         &self,
         principal: &Principal,
@@ -269,7 +312,9 @@ pub trait WorkflowBinding: Send + Sync {
         identity: Option<&EmbeddingIdentity>,
         expected: &SnapshotFact,
         fills: &[RecordFill],
-    ) -> Result<(), SpiError>;
+        plan: &KnowledgeReadPlan,
+        knowledge_budget: usize,
+    ) -> Result<KnowledgePack, SpiError>;
 
     /// Store every warmed vector for `space_id` under `identity` on one
     /// transaction, rechecking each record's live revision and withholding.
@@ -612,10 +657,13 @@ impl SpiMindWorkflows {
     /// released: a refused reread propagates and a changed page or knowledge
     /// set returns `REVISION_CONFLICT`, so no record revision or grant that
     /// moved during provider work reaches the pack. The page's missing vectors
-    /// are written inside that same call, so no awaited cache work can observe
-    /// a later refusal after the release was authorized. The query slot is
-    /// installed only once that call succeeded, so a refused recall leaves no
-    /// cache entry behind.
+    /// and the Knowledge slot are packed inside that same call, so no awaited
+    /// cache work can observe a later refusal after the release was
+    /// authorized. The query slot is installed only once that call succeeded,
+    /// so a refused recall leaves no cache entry behind.
+    ///
+    /// This entry point takes the shared default plan: the whole collection
+    /// page by page, from the first row.
     pub async fn recall_context(
         &self,
         principal: &Principal,
@@ -623,22 +671,63 @@ impl SpiMindWorkflows {
         max_tokens: NonZeroUsize,
         caps: &MindCapabilities<'_>,
     ) -> Result<ContextPack, SpiError> {
-        let RecallSnapshot { records, knowledge } =
-            self.binding.recall_snapshot(principal, request).await?;
-        let expected = snapshot_fact(&records, &knowledge);
+        self.recall_context_with_plan(
+            principal,
+            request,
+            max_tokens,
+            &KnowledgeReadPlan::default(),
+            caps,
+        )
+        .await
+    }
+
+    /// [`Self::recall_context`] under an explicit bounded Knowledge plan.
+    ///
+    /// The pin reads the page and folds the admitted Knowledge sequence's
+    /// digest without retaining an entry; ranking and record packing run with
+    /// no transaction open; the release revalidates both and streams the
+    /// Knowledge sequence into the bytes the records left. Retained memory is
+    /// therefore `O(page_size + max_tokens)`, whatever the collection holds.
+    pub async fn recall_context_with_plan(
+        &self,
+        principal: &Principal,
+        request: &MemoryRecallRequest,
+        max_tokens: NonZeroUsize,
+        plan: &KnowledgeReadPlan,
+        caps: &MindCapabilities<'_>,
+    ) -> Result<ContextPack, SpiError> {
+        let RecallSnapshot { records, knowledge } = self
+            .binding
+            .recall_snapshot(principal, request, plan)
+            .await?;
+        let expected = snapshot_fact(&records, knowledge);
         let RankedRecall {
             records: ranked,
             fills,
             query,
         } = self.rank(principal, request, records, caps).await?;
+        let (packed_records, record_tokens) = pack_records(ranked, max_tokens.get())?;
         let identity = caps.embedder.and_then(|embedder| embedder.identity());
-        self.binding
-            .settle_recall(principal, request, identity, &expected, &fills)
+        let knowledge = self
+            .binding
+            .settle_recall(
+                principal,
+                request,
+                identity,
+                &expected,
+                &fills,
+                plan,
+                max_tokens.get().saturating_sub(record_tokens),
+            )
             .await?;
         if let Some(slot) = query {
             self.install_query(slot);
         }
-        pack(ranked, knowledge, max_tokens)
+        Ok(ContextPack {
+            records: packed_records,
+            knowledge: knowledge.entries,
+            tokens_used: record_tokens + knowledge.tokens_used,
+        })
     }
 
     /// Decide what each captured candidate becomes.
@@ -2187,15 +2276,9 @@ pub fn page_fact(records: &[RetainedRecord]) -> Vec<PageFact> {
         .collect()
 }
 
-/// The facts of one authorized recall read: the page and the knowledge set.
-pub fn snapshot_fact(records: &[RetainedRecord], knowledge: &[KnowledgeEntry]) -> SnapshotFact {
-    (
-        page_fact(records),
-        knowledge
-            .iter()
-            .map(|entry| (entry.entry_id.clone(), entry.revision))
-            .collect(),
-    )
+/// The facts of one authorized recall read: the page and the pinned Knowledge snapshot.
+pub fn snapshot_fact(records: &[RetainedRecord], knowledge: KnowledgePin) -> SnapshotFact {
+    (page_fact(records), knowledge)
 }
 
 fn revision_conflict() -> SpiError {
@@ -2597,39 +2680,42 @@ async fn reasoner_permutation(
     Ok(permutation)
 }
 
-/// Whole items only, memory records first, then knowledge entries, each in its
-/// own order; one token is charged per UTF-8 byte of the serialized item and
-/// an item that does not fit is skipped rather than cut.
-fn pack(
+/// Whole records only, in rank order; one token is charged per UTF-8 byte of the
+/// serialized item and an item that does not fit is skipped rather than cut.
+fn pack_records(
     records: Vec<RetainedRecord>,
-    knowledge: Vec<KnowledgeEntry>,
-    max_tokens: NonZeroUsize,
-) -> Result<ContextPack, SpiError> {
-    let budget = max_tokens.get();
+    budget: usize,
+) -> Result<(Vec<RetainedRecord>, usize), SpiError> {
     let mut tokens_used = 0usize;
-    let mut packed_records = Vec::new();
+    let mut packed = Vec::new();
     for record in records {
         let size = serialized_len(&record)?;
         if size > budget.saturating_sub(tokens_used) {
             continue;
         }
         tokens_used += size;
-        packed_records.push(record);
+        packed.push(record);
     }
-    let mut packed_knowledge = Vec::new();
-    for entry in knowledge {
+    Ok((packed, tokens_used))
+}
+
+/// Whole knowledge entries only, in the sequence's own order, under `budget`:
+/// the rule a release applies while it streams the collection.
+pub fn pack_knowledge(
+    entries: impl IntoIterator<Item = KnowledgeEntry>,
+    budget: usize,
+) -> Result<(Vec<KnowledgeEntry>, usize), SpiError> {
+    let mut tokens_used = 0usize;
+    let mut packed = Vec::new();
+    for entry in entries {
         let size = serialized_len(&entry)?;
         if size > budget.saturating_sub(tokens_used) {
             continue;
         }
         tokens_used += size;
-        packed_knowledge.push(entry);
+        packed.push(entry);
     }
-    Ok(ContextPack {
-        records: packed_records,
-        knowledge: packed_knowledge,
-        tokens_used,
-    })
+    Ok((packed, tokens_used))
 }
 
 fn serialized_len<T: Serialize>(item: &T) -> Result<usize, SpiError> {
@@ -2721,6 +2807,7 @@ mod tests {
             &self,
             _principal: &Principal,
             _request: &MemoryRecallRequest,
+            _plan: &KnowledgeReadPlan,
         ) -> Result<RecallSnapshot, SpiError> {
             Err(SpiError::Settlement(SpokeReject {
                 code: SpokeRejectCode::NotAuthorized,
@@ -2746,7 +2833,9 @@ mod tests {
             _identity: Option<&EmbeddingIdentity>,
             _expected: &SnapshotFact,
             _fills: &[RecordFill],
-        ) -> Result<(), SpiError> {
+            _plan: &KnowledgeReadPlan,
+            _knowledge_budget: usize,
+        ) -> Result<KnowledgePack, SpiError> {
             unreachable!("a refused page never reaches the release boundary")
         }
 

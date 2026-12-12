@@ -29,7 +29,8 @@ use mindcore_base::knowledge::{
 };
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
-    AbsorbCandidateOutcome, ContextPack, HostServices, MindWorkflows, SpiError, SpiMindWorkflows,
+    AbsorbCandidateOutcome, ContextPack, HostServices, KnowledgeReadPlan, MindWorkflows, SpiError,
+    SpiMindWorkflows,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
@@ -948,26 +949,49 @@ impl Mind {
     /// vector-ranks it without the reasoner's permutation; both rerank. Provider work runs
     /// outside any transaction and the release revalidates the page and knowledge set it
     /// planned over.
+    ///
+    /// The Knowledge slot is read page by page under the default plan, so a collection past the
+    /// bounded list's 512 rows is packed without being materialized.
     pub async fn recall_context(
         &self,
         recall: &Recall<'_>,
         max_tokens: NonZeroUsize,
+    ) -> SpokeResult<ContextPack> {
+        self.recall_context_with_plan(recall, max_tokens, &KnowledgeReadPlan::default())
+            .await
+    }
+
+    /// [`Self::recall_context`] under an explicit bounded Knowledge plan: `page_size` rows per
+    /// release page step and, when the caller continues an earlier read, the opaque `kp1.` cursor
+    /// a `knowledge_list_page` answered. A cursor this handle's admitted read did not issue — or
+    /// one whose snapshot moved — answers `CURSOR_INVALID`; a bare handle has no cursor identity
+    /// and answers `NOT_AUTHORIZED`.
+    pub async fn recall_context_with_plan(
+        &self,
+        recall: &Recall<'_>,
+        max_tokens: NonZeroUsize,
+        plan: &KnowledgeReadPlan,
     ) -> SpokeResult<ContextPack> {
         let request: MemoryRecallRequest =
             match decode_request(&self.recall_request(recall), "memory.recall request") {
                 SpokeResult::Ok(request) => request,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-        let workflows = SpiMindWorkflows::new(self.workflow_binding());
+        // The pack's Knowledge slot reads under the same admitted scope `knowledge_list_page`
+        // does, so the two share one disclosure set, predicate digest and cursor grammar. A bare
+        // handle has no admitted viewpoint and keeps the viewpoint-free read.
+        let mut binding = self.workflow_binding();
+        if self.frame.is_some() {
+            match self.disclosure_scope() {
+                SpokeResult::Ok(scope) => binding = binding.with_knowledge_scope(scope),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+        let workflows = SpiMindWorkflows::new(binding);
         let caps = self.providers.capabilities(&self.services);
-        match MindWorkflows::recall_context(
-            &workflows,
-            &principal(&self.caller),
-            &request,
-            max_tokens,
-            &caps,
-        )
-        .await
+        match workflows
+            .recall_context_with_plan(&principal(&self.caller), &request, max_tokens, plan, &caps)
+            .await
         {
             Ok(pack) => SpokeResult::Ok(pack),
             Err(error) => SpokeResult::Reject(workflow_reject(error)),

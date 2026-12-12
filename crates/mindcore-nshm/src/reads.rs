@@ -141,6 +141,39 @@ pub struct MemoryRecallPageView {
     pub truncated: bool,
 }
 
+/// The bounded Knowledge read a context pack plans.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct KnowledgeReadPlan {
+    /// Rows per release page step, `1` to `512`; absent reads the maximum.
+    pub page_size: Option<u32>,
+    /// The opaque cursor a previous `knowledgeListPage` answered; absent starts the sequence.
+    pub cursor: Option<String>,
+}
+
+/// One context pack as the host asks for it.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct RecallContextInput {
+    /// The Memory recall the pack serves.
+    pub recall: RecallInput,
+    /// The byte budget: one token per UTF-8 byte of each packed item.
+    pub max_tokens: u32,
+    /// The bounded Knowledge read; absent reads the whole collection, page by page.
+    pub knowledge: Option<KnowledgeReadPlan>,
+}
+
+/// One packed context as JS reads it.
+#[derive(Debug, Clone, JsObject)]
+pub struct ContextPackView {
+    /// The packed records, in the authority's ranked order.
+    pub records: Vec<MemoryRecordView>,
+    /// The packed Knowledge entries, in collection order.
+    pub knowledge: Vec<KnowledgeEntryView>,
+    /// The tokens the whole pack charged.
+    pub tokens_used: u64,
+}
+
 /// One record list as the host supplies it.
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
@@ -236,6 +269,67 @@ pub(crate) async fn recall(
             "the authority's recall answer is an error envelope",
         )),
     }
+}
+
+/// One packed context: the Memory page ranked and the Knowledge collection streamed into the
+/// bytes the records left behind.
+///
+/// The pack reads the Knowledge slot in bounded pages under the plan's `pageSize`, starting after
+/// the row its cursor names, and revalidates the whole admitted snapshot before returning: a row
+/// or covering grant that moved during provider work is `REVISION_CONFLICT`, never a partial pack.
+pub(crate) async fn recall_context(
+    mind: &Mind,
+    input: RecallContextInput,
+) -> Result<ContextPackView, JsError> {
+    validate_text(&input.recall.subject, "SUBJECT_INVALID", "the subject")?;
+    let max_tokens = match std::num::NonZeroUsize::new(input.max_tokens as usize) {
+        Some(max_tokens) => max_tokens,
+        None => {
+            return Err(invalid_input(
+                "MAX_TOKENS_INVALID",
+                "`maxTokens` must be at least one",
+            ));
+        }
+    };
+    let max_items = u64::from(page_size(input.recall.max_items, "maxItems")?.get());
+    let knowledge = input.knowledge.unwrap_or(KnowledgeReadPlan {
+        page_size: None,
+        cursor: None,
+    });
+    let page = match knowledge.page_size {
+        Some(value) => page_size(value, "pageSize")?,
+        None => NonZeroU32::new(MAX_PAGE).expect("the shared page bound"),
+    };
+    let recall = Recall {
+        subject: &input.recall.subject,
+        selection: &input.recall.selection,
+        max_items,
+        max_bytes: input.recall.max_bytes,
+        query: input.recall.query.as_deref(),
+        cursor: input.recall.cursor.as_deref(),
+    };
+    let plan = mindcore_runtime::KnowledgeReadPlan {
+        page_size: std::num::NonZeroUsize::new(page.get() as usize)
+            .expect("a bounded page is positive"),
+        cursor: knowledge.cursor,
+    };
+    let pack = resolve(
+        mind.recall_context_with_plan(&recall, max_tokens, &plan)
+            .await,
+    )?;
+    Ok(ContextPackView {
+        records: pack
+            .records
+            .into_iter()
+            .map(|record| MemoryRecordView::of(serde_json::to_value(&record)))
+            .collect::<Result<_, _>>()?,
+        knowledge: pack
+            .knowledge
+            .into_iter()
+            .map(KnowledgeEntryView::of)
+            .collect::<Result<_, _>>()?,
+        tokens_used: pack.tokens_used as u64,
+    })
 }
 
 /// One page of one subject's Memory records.

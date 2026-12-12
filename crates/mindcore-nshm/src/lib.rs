@@ -14,8 +14,9 @@ mod types;
 
 pub use error::{MindcoreRefusal, RefusalProbe, SpokeRejectCode};
 pub use reads::{
-    CognitionView, KnowledgeEntryPageView, KnowledgeEntryView, KnowledgeListPageOptions,
-    MemoryRecallPageView, MemoryRecordView, MemoryRecordsPageView, RecallInput, RecordsListInput,
+    CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
+    KnowledgeListPageOptions, KnowledgeReadPlan, MemoryRecallPageView, MemoryRecordView,
+    MemoryRecordsPageView, RecallContextInput, RecallInput, RecordsListInput,
 };
 pub use types::{
     CreateMindOptions, MindHandle, MindInfo, MindStatusKind, MindcoreClient, OpenClientOptions,

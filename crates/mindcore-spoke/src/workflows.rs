@@ -22,28 +22,27 @@ use mindcore_base::ir::{
 #[cfg(feature = "deliberation")]
 use mindcore_spi::DeliberateSnapshot;
 use mindcore_spi::{
-    page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
-    CapturedCandidate, CitedRecord, EmbeddingIdentity, PageFact, PageVector, PageVectors,
-    RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact, SpiError,
-    WorkflowBinding,
+    page_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord,
+    EmbeddingIdentity, KnowledgePack, KnowledgePin, KnowledgeReadPlan, PageFact, PageVector,
+    PageVectors, RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact,
+    SpiError, WorkflowBinding,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_sqlite::{append_cognition, read_carrier_header, read_entry, StoreError};
 use mindcore_sqlite::{
-    list_entries_in, vectors, ConnectionHandle, ConnectionLease, SqliteMemoryRepository,
-    TransactionGuard,
+    knowledge_pin, knowledge_release, vectors, ConnectionHandle, ConnectionLease,
+    KnowledgePinQuery, KnowledgeReleaseQuery, SqliteMemoryRepository, TransactionGuard,
+    SERVED_KNOWLEDGE_LIST_LIMIT,
 };
 use serde_json::{json, Map, Value};
-use spoke_operations::{
-    knowledge_entry_visible_to_viewpoint, SpokeReject, SpokeRejectCode, SpokeResult,
-};
+use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 #[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::{CognitionReference, CognitionReferenceKind};
 use spoke_schemas::data::memory_candidate::PlacementScope;
 use spoke_schemas::{
-    KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
+    MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
     MemoryCaptureRequest, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
-    RetainedRecord,
+    RetainedRecord, Scope,
 };
 
 use crate::admission;
@@ -253,6 +252,10 @@ pub struct MemoryWorkflowBinding {
     /// The served surface binds none; its carrier access resolves the registry
     /// row of the request's `space_id` instead.
     carrier_binding: Option<(String, String, String)>,
+    /// The admitted disclosure scope a facade handle binds for its Knowledge slot: the
+    /// authenticated caller's own, so this binding and `knowledge_list_page` admit one set under
+    /// one predicate digest. `None` keeps the viewpoint-free read the served surface uses.
+    knowledge_scope: Option<Scope>,
     frame_authorization_time: Option<chrono::DateTime<Utc>>,
     /// A case's post-handover step: it runs with the caller's own absolute deadline once the
     /// settlement's lease is in hand and before the deadline re-check, so expiry can be forced
@@ -293,6 +296,7 @@ impl MemoryWorkflowBinding {
             publisher: None,
             services: mindcore_spi::HostServices::single_threaded(),
             carrier_binding: None,
+            knowledge_scope: None,
             frame_authorization_time: None,
             #[cfg(test)]
             after_acquire: None,
@@ -610,6 +614,16 @@ impl MemoryWorkflowBinding {
         self
     }
 
+    /// Bind the admitted disclosure scope the Knowledge slot reads under: the authenticated
+    /// handle's own scope, whose viewpoint names its caller, so the pack and
+    /// `knowledge_list_page` enumerate one admitted set and accept each other's `kp1.` cursors.
+    /// The served surface binds none and keeps the viewpoint-free read.
+    #[must_use]
+    pub fn with_knowledge_scope(mut self, scope: Scope) -> Self {
+        self.knowledge_scope = Some(scope);
+        self
+    }
+
     /// The collection one carrier access serves: a bound Mind answers its own
     /// collection first, and otherwise the registry row of `space_id`, read on
     /// the caller's transaction. A `space_id` with no row answers `None`, so a
@@ -703,49 +717,181 @@ impl MemoryWorkflowBinding {
         }
         Ok(())
     }
-    /// Fill the pack's knowledge slot from the collection the request's `space_id` names.
-    ///
-    /// The slot is independent of the memory page: a space with no registry row — a Mind the
-    /// caller never listed, or none at all — or a caller without a live [`KNOWLEDGE_READ`] grant
-    /// in the request's space reads its records with an empty slot. A missing row never reveals
+    /// The Knowledge read one recall serves, or `None` when this caller holds no admitted
+    /// collection: no registry row for the request's `space_id` — a Mind the caller never listed,
+    /// or none at all — or no live [`KNOWLEDGE_READ`] grant in it. A missing row never reveals
     /// whether the named Mind exists.
     ///
-    /// The slot applies the same disclosure predicate as the served knowledge list. This binding
-    /// carries no admitted viewpoint, so an entry a viewpoint-free read hides — an `owner`-private
-    /// one — never reaches the pack, however large the recall's budget.
+    /// The returned scope is the one `knowledge_list_page` admits under, so the pack applies the
+    /// same disclosure predicate and binds the same predicate digest: the authenticated handle's
+    /// own scope, or the viewpoint-free scope of the request's space for the served surface and a
+    /// bare handle — an entry a viewpoint-free read hides never reaches the pack.
     ///
-    /// Best effort: the slot never decides whether the recall is authorized. Storage and list
-    /// failures are not authorization, and still fail the call.
-    async fn knowledge_slot(
+    /// Best effort: the slot never decides whether the recall is authorized. Storage failures are
+    /// not authorization, and still fail the call.
+    async fn knowledge_read(
         &self,
         tx: &mut Tx<'_>,
         principal: &Principal,
         request: &MemoryRecallRequest,
-    ) -> Result<Vec<KnowledgeEntry>, SpiError> {
+    ) -> Result<Option<(String, Scope, Vec<(String, i64)>)>, SpiError> {
         let Some(collection) = self
             .carrier_collection(tx, request.space_id.as_str())
             .await?
         else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
+        let now = Utc::now();
         match self
             .adapter
-            .require_space_grants(tx, principal, request.space_id.as_str(), &[KNOWLEDGE_READ])
+            .require_space_grants_at(
+                tx,
+                principal,
+                request.space_id.as_str(),
+                &[KNOWLEDGE_READ],
+                now,
+            )
             .await
         {
             Ok(()) => {}
             Err(SpiError::Settlement(reject)) if reject.code == SpokeRejectCode::NotAuthorized => {
-                return Ok(Vec::new())
+                return Ok(None)
             }
             Err(error) => return Err(error),
         }
-        match list_entries_in(tx, &collection).await {
-            SpokeResult::Ok(entries) => Ok(entries
-                .into_iter()
-                .filter(|entry| knowledge_entry_visible_to_viewpoint(entry, None))
-                .collect()),
+        let revisions = self
+            .adapter
+            .covering_grant_revisions(
+                tx,
+                principal,
+                request.space_id.as_str(),
+                KNOWLEDGE_READ,
+                now,
+            )
+            .await?;
+        let scope = match &self.knowledge_scope {
+            Some(scope) => scope.clone(),
+            None => match serde_json::from_value(json!({
+                "scope_id": request.space_id.as_str(),
+            })) {
+                Ok(scope) => scope,
+                Err(error) => {
+                    return Err(internal(format!(
+                        "the viewpoint-free read scope could not be built: {error}"
+                    )))
+                }
+            },
+        };
+        Ok(Some((collection, scope, revisions)))
+    }
+
+    /// Pin the admitted Knowledge sequence's snapshot digest, retaining no entry: the digest a
+    /// `kp1.` cursor from `knowledge_list_page` carries, so one cursor grammar spans both reads.
+    async fn pin_knowledge(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        request: &MemoryRecallRequest,
+        plan: &KnowledgeReadPlan,
+    ) -> Result<KnowledgePin, SpiError> {
+        if plan.page_size.get() > SERVED_KNOWLEDGE_LIST_LIMIT {
+            return Err(SpiError::Settlement(
+                Reject::terminal(
+                    SpokeRejectCode::InvalidInput,
+                    format!("a recall page is 1 to {SERVED_KNOWLEDGE_LIST_LIMIT} rows"),
+                )
+                .into_spoke(),
+            ));
+        }
+        // A viewpoint-free binding has no cursor identity, so it can neither mint nor continue one.
+        if plan.cursor.is_some() && self.knowledge_scope.is_none() {
+            return Err(not_authorized(
+                "a knowledge cursor needs an authenticated handle".to_string(),
+            ));
+        }
+        let Some((collection, scope, revisions)) =
+            self.knowledge_read(tx, principal, request).await?
+        else {
+            if plan.cursor.is_some() {
+                return Err(not_authorized(
+                    "a knowledge cursor needs an admitted knowledge read".to_string(),
+                ));
+            }
+            return Ok(KnowledgePin::default());
+        };
+        match knowledge_pin(
+            tx,
+            &KnowledgePinQuery {
+                collection: &collection,
+                principal_id: principal_id(principal),
+                space_id: request.space_id.as_str(),
+                scope: &scope,
+                cursor: plan.cursor.as_deref(),
+                grant_revisions: &revisions,
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(pin) => Ok(KnowledgePin {
+                snapshot_digest: Some(pin.snapshot_digest),
+                after_entry_id: pin.after_entry_id,
+            }),
             SpokeResult::Reject(reject) => Err(SpiError::Settlement(reject)),
         }
+    }
+
+    /// Reauthorize and pack the Knowledge slot inside the release transaction: the sequence is
+    /// streamed in bounded pages from the pinned row into `budget` bytes, and the digest that
+    /// covered every admitted row and covering grant must still hold before anything is returned.
+    async fn release_knowledge(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        request: &MemoryRecallRequest,
+        expected: &KnowledgePin,
+        plan: &KnowledgeReadPlan,
+        budget: usize,
+    ) -> Result<KnowledgePack, SpiError> {
+        let Some((collection, scope, revisions)) =
+            self.knowledge_read(tx, principal, request).await?
+        else {
+            return match expected.snapshot_digest {
+                None => Ok(KnowledgePack::default()),
+                Some(_) => Err(revision_conflict(
+                    "the knowledge admission moved while provider work ran; retry the recall",
+                )),
+            };
+        };
+        let Some(pinned) = expected.snapshot_digest.as_deref() else {
+            return Err(revision_conflict(
+                "the knowledge admission moved while provider work ran; retry the recall",
+            ));
+        };
+        let released = match knowledge_release(
+            tx,
+            &KnowledgeReleaseQuery {
+                collection: &collection,
+                scope: &scope,
+                grant_revisions: &revisions,
+                page_size: plan.page_size.get(),
+                after_entry_id: expected.after_entry_id.as_deref(),
+                budget,
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(released) => released,
+            SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+        };
+        if released.snapshot_digest != pinned {
+            return Err(revision_conflict(
+                "the authorized knowledge snapshot moved while provider work ran; retry the recall",
+            ));
+        }
+        Ok(KnowledgePack {
+            entries: released.entries,
+            tokens_used: released.tokens_used,
+        })
     }
 
     /// The authorized recall page of `request`, read through `memory.recall`
@@ -808,6 +954,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         &self,
         principal: &Principal,
         request: &MemoryRecallRequest,
+        plan: &KnowledgeReadPlan,
     ) -> Result<RecallSnapshot, SpiError> {
         let mut lease = self.lease().await?;
         let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
@@ -816,7 +963,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 .authorized_page(&mut transaction, principal, request)
                 .await?;
             let knowledge = self
-                .knowledge_slot(&mut transaction, principal, request)
+                .pin_knowledge(&mut transaction, principal, request, plan)
                 .await?;
             Ok(RecallSnapshot { records, knowledge })
         }
@@ -1289,7 +1436,9 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         identity: Option<&EmbeddingIdentity>,
         expected: &SnapshotFact,
         fills: &[RecordFill],
-    ) -> Result<(), SpiError> {
+        plan: &KnowledgeReadPlan,
+        knowledge_budget: usize,
+    ) -> Result<KnowledgePack, SpiError> {
         let identity_hash = identity
             .filter(|_| !fills.is_empty())
             .and_then(|identity| vector_identity(identity).ok());
@@ -1313,18 +1462,21 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             let records = self
                 .authorized_page(&mut transaction, principal, request)
                 .await?;
-            let knowledge = self
-                .knowledge_slot(&mut transaction, principal, request)
-                .await?;
-            if &snapshot_fact(&records, &knowledge) != expected {
-                return Err(SpiError::Settlement(
-                    Reject::retryable(
-                        SpokeRejectCode::RevisionConflict,
-                        "the authorized snapshot moved while provider work ran; retry the recall",
-                    )
-                    .into_spoke(),
+            if page_fact(&records) != expected.0 {
+                return Err(revision_conflict(
+                    "the authorized page moved while provider work ran; retry the recall",
                 ));
             }
+            let knowledge = self
+                .release_knowledge(
+                    &mut transaction,
+                    principal,
+                    request,
+                    &expected.1,
+                    plan,
+                    knowledge_budget,
+                )
+                .await?;
             if let Some(identity_hash) = identity_hash.as_deref() {
                 for fill in fills {
                     let live = records.iter().any(|record| match record {
@@ -1347,15 +1499,15 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     .await;
                 }
             }
-            Ok(())
+            Ok(knowledge)
         }
         .await;
         // The release leg is best effort: a vector it could not write never fails the recall, but
         // a commit the database did not answer still retires the connection instead of reusing it.
         match released {
-            Ok(()) => {
+            Ok(knowledge) => {
                 let _ = transaction.commit().await;
-                Ok(())
+                Ok(knowledge)
             }
             Err(error) => {
                 let _ = transaction.rollback().await;
@@ -1846,9 +1998,14 @@ fn decode_record(body: Value) -> Result<RetainedRecord, SpiError> {
     })
 }
 
-#[cfg(feature = "deliberation")]
 fn not_authorized(message: String) -> SpiError {
     SpiError::Settlement(Reject::not_authorized(message).into_spoke())
+}
+
+/// The release's refusal for a snapshot that moved while providers ran: retryable, and identical
+/// whether the page, a Knowledge row or a covering grant moved.
+fn revision_conflict(message: &str) -> SpiError {
+    SpiError::Settlement(Reject::retryable(SpokeRejectCode::RevisionConflict, message).into_spoke())
 }
 
 /// The storage partition of one serving embedder.

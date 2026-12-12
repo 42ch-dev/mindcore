@@ -66,6 +66,10 @@ enum SideEffect {
     /// Moves every record and poisons one record's new-revision row, so a
     /// lookup of the moved page would fail to decode.
     MovePageAndPoisonVector,
+    /// Moves one admitted Knowledge row and the covering `knowledge_read`
+    /// grant's revision: admission survives both, so only the pinned snapshot
+    /// digest can tell the read that a row and a grant moved under it.
+    MoveKnowledge,
 }
 
 /// Revoke the fixture principal's recall grant.
@@ -146,6 +150,27 @@ impl Embedder for BoundaryEmbedder {
                     )
                     .await
                     .expect("revoke the knowledge grant");
+            }
+            SideEffect::MoveKnowledge => {
+                let mut connection = self
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection");
+                sqlx::query(
+                    "UPDATE knowledge_entries \
+                     SET revision = revision + 1, \
+                         payload = json_set(payload, '$.revision', revision + 1) \
+                     WHERE collection = 'wren' AND entry_id = 'ke_gate'",
+                )
+                .execute(&mut *connection)
+                .await
+                .expect("move the admitted knowledge row");
+                sqlx::query("UPDATE memory_grants SET revision = revision + 1 WHERE grant_id = ?")
+                    .bind("grt_knowledge")
+                    .execute(&mut *connection)
+                    .await
+                    .expect("move the covering knowledge grant");
             }
             SideEffect::BumpRevision => {
                 sqlx::query("UPDATE memory_records SET revision = revision + 1")
@@ -982,18 +1007,20 @@ async fn knowledge_slot_reads_only_the_bound_collection() {
     );
 }
 
-/// The knowledge slot is a served list too: an admitted recall decodes at most the served bound
-/// and refuses a larger collection instead of reading it whole.
+/// The knowledge slot is streamed, not listed: a collection past the served bound is packed whole
+/// when the budget allows it, deterministically, and cut only by the byte budget.
 #[tokio::test]
-async fn knowledge_slot_refuses_a_collection_over_the_served_bound() {
+async fn knowledge_slot_serves_a_collection_past_the_served_bound() {
     let harness = Harness::open().await;
     harness.grant(&["recall"]).await;
     harness.knowledge_grant(PRINCIPAL).await;
-    for index in 0..(SERVED_KNOWLEDGE_LIST_LIMIT - 1) {
+    // The carrier plus one row per written id: the collection ends past the list bound.
+    for index in 0..SERVED_KNOWLEDGE_LIST_LIMIT {
         harness
-            .entry("wren", &format!("ke_{index:04}"), "bounded entry")
+            .entry("wren", &format!("ke_{index:04}"), "paged entry")
             .await;
     }
+    let total = SERVED_KNOWLEDGE_LIST_LIMIT + 1;
     let (workflows, embedder) = harness.binding(SideEffect::None);
     let capabilities = MindCapabilities {
         services: bare_services(),
@@ -1005,30 +1032,51 @@ async fn knowledge_slot_refuses_a_collection_over_the_served_bound() {
     let pack = workflows
         .recall_context(&principal(), &request(None, 10), budget(), &capabilities)
         .await
-        .expect("a collection at the bound is served whole");
+        .expect("a collection past the bound is served whole");
+    let entries: Vec<&str> = pack
+        .knowledge
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
+    let mut expected: Vec<String> = (0..SERVED_KNOWLEDGE_LIST_LIMIT)
+        .map(|index| format!("ke_{index:04}"))
+        .collect();
+    expected.push("ke_wren".to_owned());
+    expected.sort();
+    assert_eq!(entries.len(), total, "every admitted row reaches the pack");
     assert_eq!(
-        pack.knowledge.len(),
-        SERVED_KNOWLEDGE_LIST_LIMIT,
-        "the slot carries the whole bounded collection"
+        entries, expected,
+        "the slot carries the whole collection in entry-id order"
     );
 
-    harness
-        .entry("wren", "ke_over", "one row past the bound")
-        .await;
-    let error = workflows
+    let again = workflows
         .recall_context(&principal(), &request(None, 10), budget(), &capabilities)
         .await
-        .expect_err("an over-bound collection refuses the recall's knowledge slot");
-    let SpiError::Settlement(reject) = error else {
-        panic!("expected a settlement refusal, got {error:?}");
-    };
-    assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        .expect("the same read packs the same way");
+    assert_eq!(
+        again
+            .knowledge
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        entries,
+        "the pack is deterministic across reads"
+    );
+
+    // The byte budget, not the collection bound, is what cuts the slot.
+    let tight = NonZeroUsize::new(4096).expect("a non-zero budget");
+    let cut = workflows
+        .recall_context(&principal(), &request(None, 10), tight, &capabilities)
+        .await
+        .expect("a tight budget still serves the recall");
     assert!(
-        reject
-            .message
-            .contains(&SERVED_KNOWLEDGE_LIST_LIMIT.to_string()),
-        "the refusal names the bound: {}",
-        reject.message
+        !cut.knowledge.is_empty(),
+        "the first fitting rows are packed"
+    );
+    assert!(cut.knowledge.len() < total, "the budget cut the collection");
+    assert!(
+        cut.tokens_used <= tight.get(),
+        "the pack never exceeds its budget"
     );
 }
 
@@ -1536,6 +1584,57 @@ async fn revoked_knowledge_admission_during_provider_work_is_a_revision_conflict
             .and_then(Value::as_str),
         Some("retryable"),
         "the retried call reads an empty slot rather than the revoked one"
+    );
+}
+
+/// A row and a covering grant that move while provider work runs leave the pinned digest behind:
+/// the release refuses the snapshot instead of packing a set it never pinned.
+///
+/// Admission survives both moves — the grant keeps covering and the row keeps its id — so only the
+/// digest that folds every admitted `(entry_id, revision)` and covering `(grant_id, revision)`
+/// pair can tell the release that the read moved under it.
+#[tokio::test]
+async fn a_moved_knowledge_row_or_grant_during_provider_work_is_a_revision_conflict() {
+    let harness = Harness::open().await;
+    harness.grant(&["recall"]).await;
+    harness.knowledge_grant(PRINCIPAL).await;
+    harness
+        .record(
+            "rec_a",
+            "the north gate is closed",
+            "2026-11-20T09:00:01.000Z",
+        )
+        .await;
+    harness.entry("wren", "ke_gate", "closed after dusk").await;
+    let (workflows, embedder) = harness.binding(SideEffect::MoveKnowledge);
+
+    let error = workflows
+        .recall_context(
+            &principal(),
+            &request(Some("north gate"), 10),
+            budget(),
+            &MindCapabilities {
+                services: bare_services(),
+                router: None,
+                embedder: Some(&embedder),
+                ..bare_caps()
+            },
+        )
+        .await
+        .expect_err("a moved admitted set must not release a pack");
+
+    let SpiError::Settlement(reject) = error else {
+        panic!("expected a settlement refusal, got {error:?}");
+    };
+    assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("retry_class"))
+            .and_then(Value::as_str),
+        Some("retryable"),
+        "the caller retries against the snapshot it now reads"
     );
 }
 

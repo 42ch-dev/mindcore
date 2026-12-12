@@ -19,8 +19,9 @@ use crate::error::{
     reject_to_js_error, resolve, store_refusal,
 };
 use crate::reads::{
-    CognitionView, KnowledgeEntryPageView, KnowledgeEntryView, KnowledgeListPageOptions,
-    MemoryRecallPageView, MemoryRecordsPageView, RecallInput, RecordsListInput,
+    CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
+    KnowledgeListPageOptions, MemoryRecallPageView, MemoryRecordsPageView, RecallContextInput,
+    RecallInput, RecordsListInput,
 };
 use crate::services::host_services;
 
@@ -491,6 +492,24 @@ impl MindHandle {
     ) -> Result<MemoryRecallPageView, JsError> {
         let mind = Self::live(&this)?;
         crate::reads::recall(&mind, input).await
+    }
+
+    /// Packs one context: this Mind's ranked Memory page and its Knowledge collection, under
+    /// `maxTokens`.
+    ///
+    /// The Knowledge slot is read page by page under `knowledge.pageSize` (`1` to `512`), so a
+    /// collection past the 512-row list bound is packed without being materialized. A
+    /// `knowledge.cursor` is the opaque `nextCursor` a previous `knowledgeListPage` answered: this
+    /// handle's admitted read continues after that row and refuses `CURSOR_INVALID` for a cursor
+    /// another Mind, another caller, another predicate or a moved snapshot issued. The release
+    /// revalidates the whole admitted snapshot, so a row or covering grant that moved while
+    /// providers ran is `REVISION_CONFLICT` rather than a partial pack.
+    pub async fn recall_context(
+        this: Instance<Self>,
+        input: RecallContextInput,
+    ) -> Result<ContextPackView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::reads::recall_context(&mind, input).await
     }
 
     /// Lists one page of this Mind's Memory records.
