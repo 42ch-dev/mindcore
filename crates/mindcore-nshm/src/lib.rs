@@ -8,10 +8,16 @@
 use nsh_core::element::{Registry, native_module};
 
 mod error;
+mod reads;
 mod services;
 mod types;
 
 pub use error::{MindcoreRefusal, RefusalProbe, SpokeRejectCode};
+pub use reads::{
+    CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
+    KnowledgeListPageOptions, KnowledgeReadPlan, MemoryRecallPageView, MemoryRecordView,
+    MemoryRecordsPageView, RecallContextInput, RecallInput, RecordsListInput,
+};
 pub use types::{
     CreateMindOptions, MindHandle, MindInfo, MindStatusKind, MindcoreClient, OpenClientOptions,
 };

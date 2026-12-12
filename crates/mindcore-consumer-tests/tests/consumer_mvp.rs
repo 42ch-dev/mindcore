@@ -1729,6 +1729,69 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
         "a changed collection refuses the cursor instead of restarting"
     );
 
+    // The pack streams the same collection the page walks: no `COLLECTION_OVER_CAPACITY`, and the
+    // same read packs the same rows under the same budget.
+    let pack = ok(handle
+        .recall_context(
+            &Recall {
+                subject: SUBJECT,
+                selection: &selection,
+                max_items: 10,
+                max_bytes: None,
+                query: Some("gate"),
+                cursor: None,
+            },
+            token_budget(),
+        )
+        .await);
+    let knowledge: Vec<&str> = pack
+        .knowledge
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
+    assert!(
+        !knowledge.is_empty(),
+        "the pack's Knowledge slot serves a collection past the list bound"
+    );
+    assert!(
+        knowledge
+            .iter()
+            .all(|entry_id| expected.iter().any(|live| live == entry_id)),
+        "the pack carries only live admitted rows: {knowledge:?}"
+    );
+    assert!(
+        pack.tokens_used <= token_budget().get(),
+        "the pack never exceeds its budget: {}",
+        pack.tokens_used
+    );
+    assert!(
+        expected.contains(&handle.carrier_entry_id().to_owned()),
+        "the pack's collection is the handle's carrier collection"
+    );
+    let repeated = ok(handle
+        .recall_context(
+            &Recall {
+                subject: SUBJECT,
+                selection: &selection,
+                max_items: 10,
+                max_bytes: None,
+                query: Some("gate"),
+                cursor: None,
+            },
+            token_budget(),
+        )
+        .await);
+    assert_eq!(
+        repeated
+            .knowledge
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        knowledge,
+        "the same read packs the same Knowledge rows"
+    );
+    assert_eq!(repeated.tokens_used, pack.tokens_used);
+
     // Row 12 — the existing consumption surface beside the new capabilities.
     let regression_text = "the gate was oiled at noon";
     let regression = capture_value(&handle, SUBJECT, "cap-mvp-regression", regression_text).await;

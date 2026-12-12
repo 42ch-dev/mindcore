@@ -53,6 +53,75 @@ test("a refusal the authority raised without details carries none", async () => 
   await client.close();
 });
 
+test("paged reads and the context pack reach past the collection bound", async () => {
+  const client = await MindcoreClient.open({
+    authorityRoot: freshRoot(),
+    tenant: "tenant_one",
+    principalId: "caller_one",
+  });
+  const mind = await client.createMind({ mindId: "mind_paged" });
+  const handle = await client.openMind("mind_paged");
+
+  // A page enumerates the Mind's live rows: its carrier is one of them.
+  const page = await handle.knowledgeListPage({ limit: 512 });
+  expect(page.entries.map((entry) => entry.entryId)).toEqual([mind.carrierEntryId]);
+  expect(page.nextCursor ?? null).toBeNull();
+
+  // The page bound is the collection's: 0 and 513 are the caller's own refusal.
+  for (const limit of [0, 513]) {
+    let thrown: unknown;
+    try {
+      await handle.knowledgeListPage({ limit });
+    } catch (error) {
+      thrown = error;
+    }
+    const refusal = refusalOf(thrown);
+    expect(refusal.code).toBe("INVALID_INPUT");
+    expect(refusal.message).toContain("512");
+  }
+
+  // A cursor is an opaque string: one outside the authority's grammar is refused, never restarted.
+  let malformed: unknown;
+  try {
+    await handle.knowledgeListPage({ limit: 2, cursor: "kp1.not-json" });
+  } catch (error) {
+    malformed = error;
+  }
+  expect(refusalOf(malformed).code).toBe("CURSOR_INVALID");
+
+  // The context pack streams the same admitted rows into its Knowledge slot.
+  const recall = { subject: "subject_one", selection: { mode: "subject_all" }, maxItems: 2 };
+  const pack = await handle.recallContext({ recall, maxTokens: 4096 });
+  expect(pack.knowledge.map((entry) => entry.entryId)).toEqual([mind.carrierEntryId]);
+  expect(pack.records).toEqual([]);
+  expect(pack.tokensUsed).toBeGreaterThan(0);
+
+  // The same refusals cross the pack's bounded plan.
+  let cursor: unknown;
+  try {
+    await handle.recallContext({
+      recall,
+      maxTokens: 4096,
+      knowledge: { pageSize: 2, cursor: "kp1.not-json" },
+    });
+  } catch (error) {
+    cursor = error;
+  }
+  expect(refusalOf(cursor).code).toBe("CURSOR_INVALID");
+
+  let over: unknown;
+  try {
+    await handle.recallContext({ recall, maxTokens: 4096, knowledge: { pageSize: 513 } });
+  } catch (error) {
+    over = error;
+  }
+  const refusal = refusalOf(over);
+  expect(refusal.code).toBe("INVALID_INPUT");
+  expect(refusal.message).toContain("512");
+
+  handle.close();
+  await client.close();
+});
 test("two Minds live independently and the client reopens after close", async () => {
   const options = {
     authorityRoot: freshRoot(),
