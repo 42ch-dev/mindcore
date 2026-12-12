@@ -441,6 +441,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      # The fixture's `nsh` build compiles its `mindcore-nshm` path dependency, whose compile-time
+      # SQLx checks read the offline data in the tree rather than a database on this runner.
+      SQLX_OFFLINE: "true"
       NSH_VERSION: "v0.9.0"
       # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
       # `nsh-linux-x86_64.tar.gz.sha256` asset next to it. The downloaded bytes
