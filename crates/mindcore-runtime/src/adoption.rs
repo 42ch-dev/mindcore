@@ -371,10 +371,7 @@ fn adoption_digest(request: &KnowledgeAdoptRequest) -> SpokeResult<String> {
     };
     // shortcut: a source revision at exactly 2^53 refuses here, where JCS has no integer token
     // for it; upgrade: when a served adoption must anchor that endpoint.
-    match jcs_sha256_hex(&canonical) {
-        SpokeResult::Ok(digest) => SpokeResult::Ok(digest),
-        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-    }
+    jcs_sha256_hex(&canonical)
 }
 
 /// The receipt a repeated key already holds for this destination scope and principal, or `None`
