@@ -1951,13 +1951,25 @@ pub async fn document(
     request_id: &str,
     dependencies: Option<&Value>,
 ) -> SpokeResult<KnowledgeEntry> {
+    match document_with_replay(split, scope, item, request_id, dependencies).await {
+        SpokeResult::Ok((entry, _)) => SpokeResult::Ok(entry),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// [`document`] carrying whether this call replayed a persisted receipt instead of writing.
+pub async fn document_with_replay(
+    split: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    item: &DocumentItem<'_>,
+    request_id: &str,
+    dependencies: Option<&Value>,
+) -> SpokeResult<(KnowledgeEntry, bool)> {
     let wire = match wire_put_entry(item, request_id, dependencies) {
         SpokeResult::Ok(wire) => wire,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    split
-        .put_scoped_knowledge_entry(scope, wire, item.base)
-        .await
+    split.put_document(scope, wire, item.base).await
 }
 
 /// One item as the single-put wire shape carries it: the entry with its intent members set under

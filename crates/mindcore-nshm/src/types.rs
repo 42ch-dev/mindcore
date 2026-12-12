@@ -8,8 +8,9 @@ use std::task::{Context, Waker};
 
 use mindcore_runtime::minds::{CreateMind, Mind as MindRecord, MindStatus};
 use mindcore_runtime::{
-    CallerId, Mind, MindId, MindStore, Principal, SpokeResult, TenantAuthorities, TenantDb,
-    TenantRepos, activation, is_tenant_token, journal_dir, minds, tenant_database,
+    AdoptionRoute, CallerId, KnowledgeScope, Mind, MindId, MindStore, Principal, SpokeResult,
+    TenantAuthorities, TenantDb, TenantRepos, activation, is_tenant_token, journal_dir, minds,
+    tenant_database,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
@@ -24,6 +25,14 @@ use crate::reads::{
     RecallInput, RecordsListInput,
 };
 use crate::services::host_services;
+use crate::write::{
+    AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest, AdoptWriteResult,
+    CaptureWriteRequest, CaptureWriteResult, DocumentWriteRequest, EnsureSubjectInput,
+    GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantsListInput,
+    GrantsListResult, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
+    KnowledgePutWriteResult, ReviewWriteRequest, ReviewWriteResult, SubjectInfo, WriteReceipt,
+    WriteReceiptQuery,
+};
 
 /// How the host opens an owning client: one authority root, one tenant and the
 /// caller identity every call of that client runs under.
@@ -38,6 +47,41 @@ pub struct OpenClientOptions {
     pub principal_id: String,
     /// The host-owned durable journal root the staged writes need; the module never creates it.
     pub journal_dir: Option<String>,
+    /// The host's own shared adoption source. Present, every handle the client opens adopts from
+    /// it; absent, `adopt` keeps its fixed `NOT_AUTHORIZED`. The module never invents a source and
+    /// no adoption request selects one.
+    pub adoption_route: Option<AdoptionRouteOptions>,
+}
+
+/// The host's one shared adoption source: the id its copies carry on the wire and the collection
+/// they are read from.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct AdoptionRouteOptions {
+    /// The host-owned source scope id, recorded in every adopted copy's anchor.
+    pub scope_id: String,
+    /// The collection the shared entries live in; never a registered Mind's own collection.
+    pub source_collection: String,
+}
+
+impl AdoptionRouteOptions {
+    /// The route every handle of the client binds, once its inputs are the host's valid ones.
+    fn into_route(self) -> Result<AdoptionRoute, JsError> {
+        validate_text(
+            &self.scope_id,
+            "ADOPTION_ROUTE_INVALID",
+            "the adoption source scope id",
+        )?;
+        validate_text(
+            &self.source_collection,
+            "ADOPTION_ROUTE_INVALID",
+            "the adoption source collection",
+        )?;
+        Ok(AdoptionRoute {
+            scope_id: self.scope_id,
+            source: KnowledgeScope::new(self.source_collection),
+        })
+    }
 }
 
 /// How the host asks for one new Mind.
@@ -106,6 +150,8 @@ struct ClientState {
     principal: Principal,
     caller: CallerId,
     journal: Option<PathBuf>,
+    /// The host's configured adoption source, bound to every handle this client opens.
+    adoption: Option<AdoptionRoute>,
 }
 
 /// An owning client: one authority database, one tenant and one fixed
@@ -171,6 +217,7 @@ impl MindcoreClient {
             tenant,
             principal_id,
             journal_dir: journal,
+            adoption_route,
         } = options;
         validate_text(
             &authority_root,
@@ -190,6 +237,9 @@ impl MindcoreClient {
             }
             None => None,
         };
+        let adoption = adoption_route
+            .map(AdoptionRouteOptions::into_route)
+            .transpose()?;
         let principal = host_principal(&principal_id, &tenant)?;
         let caller = CallerId::new(principal_id.clone());
 
@@ -244,6 +294,7 @@ impl MindcoreClient {
                 principal,
                 caller,
                 journal,
+                adoption,
             })),
         })
     }
@@ -345,12 +396,58 @@ impl MindcoreClient {
         if let Some(journal) = &state.journal {
             mind = mind.with_journal_publisher(journal_dir(journal.clone()));
         }
+        if let Some(route) = &state.adoption {
+            mind = mind.with_adoption_route(route.clone());
+        }
         Ok(MindHandle::of(
             record,
             mind,
             state.caller.as_str().to_owned(),
             closed,
         ))
+    }
+
+    /// Opens an independent handle on `mind_id` for another principal, over this client's own
+    /// store and repositories.
+    ///
+    /// The cell principal is fixed for the returned handle's lifetime and this client's principal
+    /// never changes. The open is the registry's own live read: a principal with no live grant in
+    /// the Mind's space answers `NOT_FOUND`, exactly as a Mind it cannot see does. No second store
+    /// is opened and no grant is cached, so a revocation after this call refuses the next read or
+    /// write on the handle.
+    pub async fn open_mind_as(
+        this: Instance<Self>,
+        mind_id: String,
+        principal_id: String,
+    ) -> Result<MindHandle, JsError> {
+        let (state, closed) = Self::live(&this)?;
+        validate_text(&mind_id, "MIND_ID_INVALID", "the Mind id")?;
+        validate_text(
+            &principal_id,
+            "PRINCIPAL_ID_INVALID",
+            "the cell principal id",
+        )?;
+        let tenant = this.with(|client| client.tenant.clone());
+        let id = MindId::new(mind_id.clone());
+        let caller = CallerId::new(principal_id.clone());
+        // The registry read is the open's live-grant check: no live grant means no visible Mind.
+        let record = resolve(minds::get(&state.store, &caller, &id).await)?;
+        let mut mind = resolve(
+            Mind::open_authenticated(
+                &state.store,
+                host_principal(&principal_id, &tenant)?,
+                &mind_id,
+                &state.repos,
+            )
+            .await,
+        )?;
+        if let Some(journal) = &state.journal {
+            mind = mind.with_journal_publisher(journal_dir(journal.clone()));
+        }
+        if let Some(route) = &state.adoption {
+            mind = mind.with_adoption_route(route.clone());
+        }
+        Ok(MindHandle::of(record, mind, principal_id, closed))
     }
 
     /// Closes this client and the handles it opened.
@@ -416,6 +513,17 @@ pub struct MindHandle {
     /// The owning client's flag: closing the client closes every handle it opened.
     client_closed: Arc<AtomicBool>,
     closed: bool,
+}
+
+impl std::fmt::Debug for MindHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MindHandle")
+            .field("mind_id", &self.info.id)
+            .field("principal_id", &self.principal_id)
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
 }
 
 #[class]
@@ -526,10 +634,174 @@ impl MindHandle {
         crate::reads::records_list(&mind, space_id, principal_id, input).await
     }
 
+    /// Registers one subject in this Mind's space.
+    ///
+    /// `subjectId` names the subject; an existing one answers its current status and revision with
+    /// `created: false`.
+    pub async fn ensure_subject(
+        this: Instance<Self>,
+        input: EnsureSubjectInput,
+    ) -> Result<SubjectInfo, JsError> {
+        let mind = Self::live(&this)?;
+        crate::write::ensure_subject(&mind, input).await
+    }
+
+    /// Captures one subject's text under a required caller key.
+    ///
+    /// The answer names the candidates the capture classified and the receipt it settled under
+    /// `idempotencyKey`. The same key carrying the same request replays that receipt
+    /// (`replayed: true`) and classifies nothing new; the same key carrying another request
+    /// refuses `IDEMPOTENCY_CONFLICT`.
+    pub async fn capture(
+        this: Instance<Self>,
+        input: CaptureWriteRequest,
+    ) -> Result<CaptureWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::capture(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Settles one pending candidate under a required caller key.
+    ///
+    /// A repeated key replays the decision's original outcome and record ids without creating a
+    /// second record; another request under the same key refuses `IDEMPOTENCY_CONFLICT`.
+    pub async fn review(
+        this: Instance<Self>,
+        input: ReviewWriteRequest,
+    ) -> Result<ReviewWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::review(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Captures and settles one subject's text under a required caller key.
+    ///
+    /// Absorb shares the capture receipt, so a key that captured and then absorbs replays that
+    /// one record set under either call.
+    pub async fn absorb(
+        this: Instance<Self>,
+        input: AbsorbWriteRequest,
+    ) -> Result<AbsorbWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::absorb(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Copies one shared entry into this Mind under a required caller key.
+    ///
+    /// It needs the client's own `adoptionRoute`: the request names the source entry, and the
+    /// source scope and collection are the host's configuration, so a revoked handle or a client
+    /// opened without one answers the fixed `NOT_AUTHORIZED` before any request field — the
+    /// caller key included — is judged. A repeated key replays the original adoption answer; a
+    /// distinct key aimed at a copy that already exists answers `already_present` instead of
+    /// writing a second one.
+    pub async fn adopt(
+        this: Instance<Self>,
+        input: AdoptWriteRequest,
+    ) -> Result<AdoptWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::adopt(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Writes one entry into this Mind's Knowledge collection under a required caller key.
+    ///
+    /// A repeated key carrying the same request replays the stored entry and the original receipt
+    /// (`replayed: true`) without writing; the same key carrying another request refuses
+    /// `IDEMPOTENCY_CONFLICT` with `details.reason = "REQUEST_DIGEST_MISMATCH"`. A `spec.` id or
+    /// the `spec` entry type belongs to `writeDocument`.
+    pub async fn knowledge_put(
+        this: Instance<Self>,
+        input: KnowledgePutWriteRequest,
+    ) -> Result<KnowledgePutWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::knowledge_put(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Updates this Mind's own carrier entry under a required caller key.
+    ///
+    /// The carrier stays unanchored and keeps its stored `entryType`; the same key replays the
+    /// original revision and receipt, and another request under that key refuses
+    /// `IDEMPOTENCY_CONFLICT`.
+    pub async fn knowledge_put_carrier(
+        this: Instance<Self>,
+        input: KnowledgePutCarrierWriteRequest,
+    ) -> Result<KnowledgePutWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::knowledge_put_carrier(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Writes one `spec.` document through the document gate under a required caller key.
+    ///
+    /// A repeated key replays the published version and its receipt; different bytes under the
+    /// same key refuse `IDEMPOTENCY_CONFLICT`.
+    pub async fn write_document(
+        this: Instance<Self>,
+        input: DocumentWriteRequest,
+    ) -> Result<KnowledgePutWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::write_document(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Issues one grant in this Mind's space under a required caller key.
+    ///
+    /// The granter's live admin coverage and the authority's non-amplification rule decide it;
+    /// `details.reason` carries the authority's refusal. The space is this handle's Mind.
+    pub async fn issue_grant(
+        this: Instance<Self>,
+        input: GrantIssueInput,
+    ) -> Result<GrantIssueResult, JsError> {
+        let (mind, _, mind_id) = Self::writer(&this)?;
+        crate::write::issue_grant(&mind, &mind_id, input).await
+    }
+
+    /// Lists one page of this Mind's grants under this handle's live grants.
+    ///
+    /// An admin caller sees every grant; any other caller sees only its own. A `principalId`
+    /// filter is applied only for an admin, so a non-admin listing another principal answers its
+    /// own grants. Nothing here caches a grant.
+    pub async fn list_grants(
+        this: Instance<Self>,
+        input: Option<GrantsListInput>,
+    ) -> Result<GrantsListResult, JsError> {
+        let (mind, _, mind_id) = Self::writer(&this)?;
+        crate::write::list_grants(&mind, &mind_id, input).await
+    }
+
+    /// Revokes one grant in this Mind's space under a required caller key.
+    ///
+    /// The next operation on any already-open handle re-reads its live grants and refuses the
+    /// revoked one with `NOT_AUTHORIZED`; no handle holds a grant across the revocation.
+    pub async fn revoke_grant(
+        this: Instance<Self>,
+        input: GrantRevokeInput,
+    ) -> Result<GrantRevokeResult, JsError> {
+        let (mind, _, mind_id) = Self::writer(&this)?;
+        crate::write::revoke_grant(&mind, &mind_id, input).await
+    }
+
+    /// Resolves one receipt under this handle's own principal and Mind.
+    ///
+    /// A key this principal never used, or one another principal used, answers
+    /// `state: "unknown"` without disclosing whether it exists or which digest it binds. A
+    /// supplied `requestDigest` that disagrees with the receipt refuses
+    /// `IDEMPOTENCY_CONFLICT` with `details.reason = "REQUEST_DIGEST_MISMATCH"`.
+    pub async fn write_receipt(
+        this: Instance<Self>,
+        query: WriteReceiptQuery,
+    ) -> Result<WriteReceipt, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::write_receipt(&mind, &principal_id, &mind_id, query).await
+    }
+
     /// Closes only this handle: sibling handles and the client stay usable.
     pub fn close(&mut self) {
         self.closed = true;
         self.mind = None;
+    }
+
+    /// The live Mind and the identity every write of this handle is attributed to.
+    fn writer(this: &Instance<Self>) -> Result<(Arc<Mind>, String, String), JsError> {
+        let mind = Self::live(this)?;
+        let (principal_id, mind_id) =
+            this.with(|handle| (handle.principal_id.clone(), handle.info.id.clone()));
+        Ok((mind, principal_id, mind_id))
     }
 
     /// The live Mind `this` reads through: a disposed, closed or client-closed handle refuses

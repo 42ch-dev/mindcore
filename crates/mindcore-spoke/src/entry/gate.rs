@@ -223,13 +223,31 @@ pub async fn write(
     request: &GateRequest<'_>,
     services: &HostServices,
 ) -> SpokeResult<Receipt> {
+    match write_with_replay(connection, store, request, services).await {
+        SpokeResult::Ok((receipt, _)) => SpokeResult::Ok(receipt),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The same write, carrying whether **this call** replayed a persisted receipt instead of writing.
+///
+/// A replay is a request id whose terminal receipt already stood when the call arrived: the gate
+/// answered it and staged nothing, so `true` is never reported for the call that wrote the row. A
+/// retry that settled its own pending attempt reports `false`; the next same-key resend of that
+/// terminal receipt reports `true`, and a `Receipt::InFlight` answer is never a replay.
+pub async fn write_with_replay(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+    services: &HostServices,
+) -> SpokeResult<(Receipt, bool)> {
     // A direct gate call is an assembly point too: the store it mutates and the seams it was handed
     // must name one composition, or the same write would run deadlines and Git jobs on two hosts.
     if !store.services().same_composition(services) {
         return SpokeResult::Reject(super::composition_refusal());
     }
     match steps(connection, store, request, services).await {
-        SpokeResult::Ok(Receipt::Unknown) => unsettled(),
+        SpokeResult::Ok((Receipt::Unknown, _)) => unsettled(),
         other => other,
     }
 }
@@ -555,7 +573,7 @@ async fn steps(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
     services: &HostServices,
-) -> SpokeResult<Receipt> {
+) -> SpokeResult<(Receipt, bool)> {
     // Step 1: the members this gate owns, in the order §2.3's rows name them.
     ok!(label_grammar(request));
     ok!(request_id_domain(request.request_id));
@@ -699,7 +717,7 @@ async fn steps(
             // The release has to have happened for that to hold: `Skipped` means a ref lock was busy,
             // so the old attempt is still live and the claims are still reserved — advancing now
             // would leave two live attempts for one request and orphan the first one's staging set.
-            Receipt::Unknown => {
+            (Receipt::Unknown, _) => {
                 if observed.attempt.is_some() && observed.state == IntentState::Staging {
                     let _registration = store
                         .mutating_work_registry()
@@ -707,17 +725,19 @@ async fn steps(
                     match ok!(sweep::release(connection, store, &observed).await) {
                         Release::Released | Release::Settled | Release::NotReleased => {}
                         Release::Skipped | Release::NeedsDecision => {
-                            return SpokeResult::Ok(Receipt::InFlight);
+                            // No terminal receipt stands for this request, so nothing replays.
+                            return SpokeResult::Ok((Receipt::InFlight, false));
                         }
                     }
                 }
             }
-            answer => {
+            (answer, replayed) => {
                 // A replay is the repair path: a call that committed its receipt and then lost the
                 // process — or whose metadata row write failed — answers the same receipt and
-                // re-runs step 8 here.
+                // re-runs step 8 here. The flag is `decide`'s: only a terminal receipt that stood
+                // on arrival is a replay.
                 ensure_metadata_for(connection, store, request.request_id, &answer).await;
-                return SpokeResult::Ok(answer);
+                return SpokeResult::Ok((answer, replayed));
             }
         }
     }
@@ -821,9 +841,14 @@ async fn steps(
             Err(reject) => return SpokeResult::Reject(reject),
         }
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
-        // so its receipt is the answer. `unknown` says no durable record proves this request
-        // published — the put boundary refuses it rather than echo the submitted entry.
-        return settle_receipt(connection, store, request, services).await;
+        // so its receipt is the answer. This call's I1 was fresh, so no terminal receipt stood when
+        // it arrived: whatever settles here is this call's work, never a replay. `unknown` says no
+        // durable record proves this request published — the put boundary refuses it rather than
+        // echo the submitted entry.
+        return match settle_receipt(connection, store, request, services).await {
+            SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, false)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        };
     };
     // Confirmed installation: ownership moves from the guard to the row's recovery path, and the
     // guards the mint job held stay with this write through its publication cleanup.
@@ -1122,10 +1147,14 @@ async fn steps(
             }
             return SpokeResult::Reject(store_refusal(error, "the publication"));
         }
-        // A decision already exists for this operation id: the request is a replay of a decided
-        // write, and an unsettled batch is completed before the receipt answers.
+        // A decision already exists for this operation id, so an unsettled batch is completed
+        // before the receipt answers. This call's I1 was fresh, so no terminal receipt stood when
+        // it arrived: the settlement it runs is its own work, never a replay.
         Published::Batch(Err(KnowledgeError::AlreadyExists(_))) => {
-            return settle_receipt(connection, store, request, services).await
+            return match settle_receipt(connection, store, request, services).await {
+                SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, false)),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            };
         }
         Published::Batch(Err(error)) => {
             if let Some(SpokeResult::Reject(reject)) = release {
@@ -1167,7 +1196,7 @@ async fn steps(
             .await
             {
                 Ok(Ok(false)) => {}
-                Ok(Ok(true)) => return SpokeResult::Ok(Receipt::InFlight),
+                Ok(Ok(true)) => return SpokeResult::Ok((Receipt::InFlight, false)),
                 Ok(Err(error)) => return SpokeResult::Reject(store_refusal(error, "the decision")),
                 Err(reject) => return SpokeResult::Reject(reject),
             }
@@ -1242,7 +1271,7 @@ async fn steps(
     // publication fence: the row write takes the tenant's write lock, which the fence held for the
     // Git move.
     ensure_metadata_rows(connection, store, &outcomes, request.request_id).await;
-    SpokeResult::Ok(outcome_receipt(state, outcomes))
+    SpokeResult::Ok((outcome_receipt(state, outcomes), false))
 }
 
 /// Step 8 for a receipt that already carries outcomes: the publish is the first write, every replay
@@ -1798,13 +1827,15 @@ async fn decide(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
     services: &HostServices,
-) -> SpokeResult<Receipt> {
+) -> SpokeResult<(Receipt, bool)> {
     let collection = request
         .targets
         .first()
         .map(|target| target.collection.as_str())
         .unwrap_or("");
-    let answer = ok!(receipt::receipt(
+    // The receipt that stood when this call arrived decides the replay flag, and `written` keeps a
+    // read repair this call ran from counting as one that stood before it.
+    let (arrival, arrival_written) = ok!(receipt::receipt_with(
         connection,
         store,
         collection,
@@ -1812,9 +1843,18 @@ async fn decide(
         request.request_id,
     )
     .await);
-    match answer {
-        Receipt::InFlight => settle_receipt(connection, store, request, services).await,
-        settled => SpokeResult::Ok(settled),
+    match arrival {
+        // A decided-but-unsettled batch this call completes answers terminal: the settlement is
+        // this call's own work, so it is not a replay.
+        Receipt::InFlight => SpokeResult::Ok((
+            ok!(settle_receipt(connection, store, request, services).await),
+            false,
+        )),
+        answer => {
+            let replayed = matches!(answer, Receipt::Committed(_) | Receipt::Incomplete(_))
+                && !arrival_written;
+            SpokeResult::Ok((answer, replayed))
+        }
     }
 }
 
@@ -4324,6 +4364,20 @@ mod tests {
         .await
     }
 
+    /// The same write, carrying the flag the public replay attribution is made of.
+    async fn gate_with_replay(
+        fixture: &Fixture,
+        request: &GateRequest<'_>,
+    ) -> SpokeResult<(Receipt, bool)> {
+        super::write_with_replay(
+            &fixture.db.connection,
+            &fixture.store,
+            request,
+            bare_services(),
+        )
+        .await
+    }
+
     /// The test host: a plain-thread worker plus the host completion executor.
     ///
     /// A pooled fence cannot be completed by the inline driver (its connection return would be
@@ -6620,9 +6674,9 @@ mod tests {
             lease_expires_at: live,
         };
         assert_eq!(
-            expect_ok(gate(&fixture, &replay).await, "the live replay"),
-            Receipt::InFlight,
-            "a live attempt with no decision answers in flight"
+            expect_ok(gate_with_replay(&fixture, &replay).await, "the live replay"),
+            (Receipt::InFlight, false),
+            "a live attempt with no decision answers in flight, and replays nothing"
         );
 
         // The unrelated decision is exactly where it was: the tenant-wide pass never ran.
@@ -6917,6 +6971,53 @@ mod tests {
             "the replay settles the batch and answers its receipt"
         );
         assert_eq!(row(&fixture, "req-busy").await.state, IntentState::Settled);
+    }
+
+    // The replay flag names one fact only: a terminal receipt that already stood when the call
+    // arrived. The busy batch's own answer is in flight, the call that settles it did that work,
+    // and only the next same-key resend replays.
+    #[tokio::test]
+    async fn the_replay_flag_names_only_a_terminal_receipt_that_preceded_the_call() {
+        let fixture = fixture().await;
+        let guard = lock_head(&fixture, "spec.b");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-flag",
+            request_digest: &digest(72),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        assert_eq!(
+            expect_ok(gate_with_replay(&fixture, &request).await, "the busy batch"),
+            (Receipt::InFlight, false),
+            "a decided batch has no terminal receipt to replay"
+        );
+        std::fs::remove_file(&guard).expect("release the head");
+
+        let (settled, replayed) =
+            expect_ok(gate_with_replay(&fixture, &request).await, "the settlement");
+        assert!(
+            matches!(settled, Receipt::Committed(_)),
+            "the resend settles its own decided batch: {settled:?}"
+        );
+        assert!(
+            !replayed,
+            "the call that settles its own batch is not replaying one"
+        );
+
+        let (replay, replayed) =
+            expect_ok(gate_with_replay(&fixture, &request).await, "the resend");
+        assert_eq!(replay, settled, "the terminal receipt answers unchanged");
+        assert!(
+            replayed,
+            "a same-key resend of a terminal receipt is a replay"
+        );
     }
 
     /// Q01-AC63: a same-request replay of a decided batch settles it, and the I2 is submitted by the

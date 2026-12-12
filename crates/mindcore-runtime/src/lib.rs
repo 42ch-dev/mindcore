@@ -50,7 +50,10 @@ pub use completion::TokioCompletion;
 pub use journal::journal_dir;
 #[cfg(feature = "deliberation")]
 pub use mind::Deliberation;
-pub use mind::{Capture, Mind, Recall};
+pub use mind::{
+    Capture, KnowledgePutOutcome, MemoryWriteOutcome, MemoryWriteReceipt, MemoryWriteReceiptState,
+    Mind, Recall,
+};
 pub use mindcore_base::boundary::CallerId;
 pub use mindcore_base::ids::MindId;
 pub use mindcore_base::knowledge::KnowledgeScope;
@@ -91,7 +94,9 @@ pub use spoke_schemas::{
 // crate matches outcomes and refusal codes without naming `spoke-operations`, and reads a batch
 // receipt's typed state instead of decoding its JSON.
 pub use mindcore_spoke::entry::batch::{BatchReceipt, BatchState};
-pub use mindcore_spoke::entry::receipt::Receipt;
+pub use mindcore_spoke::entry::receipt::{Outcome as ReceiptOutcome, Receipt};
+// One document write's receipt lookup answer: the decider's state and whether this call wrote it.
+pub use mindcore_spoke::ServedWriteReceipt;
 // The adoption, document-write, search and pagination DTOs the knowledge entry points take and
 // answer with, so a host that links only this crate names the existing types instead of reaching
 // beneath them.

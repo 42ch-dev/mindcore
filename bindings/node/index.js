@@ -155,11 +155,20 @@ export class MindView {
     return settle(await binding.mindKnowledgeGet(this.#handle, entryId, revision));
   }
 
-  async knowledgePut(entry, expectedBaseRevision) {
-    if (entry?.entry_id === this.carrierEntryId) {
-      return settle(await binding.mindKnowledgePutCarrier(this.#handle, entry, expectedBaseRevision));
+  async knowledgePut(entry, expectedBaseRevision, idempotencyKey) {
+    // napi rejects a missing string argument with its own TypeError before the binding's refusal
+    // mapping runs, so the key is judged here to keep every failure introspectable.
+    if (typeof idempotencyKey !== 'string') {
+      throw new MindcoreError(
+        'INVALID_INPUT',
+        '`idempotencyKey` is 1 to 128 bytes and carries no control characters',
+        { reason: 'IDEMPOTENCY_KEY_INVALID', retry_class: 'terminal' },
+      );
     }
-    return settle(await binding.mindKnowledgePut(this.#handle, entry, expectedBaseRevision));
+    if (entry?.entry_id === this.carrierEntryId) {
+      return settle(await binding.mindKnowledgePutCarrier(this.#handle, entry, expectedBaseRevision, idempotencyKey));
+    }
+    return settle(await binding.mindKnowledgePut(this.#handle, entry, expectedBaseRevision, idempotencyKey));
   }
 
   async knowledgeList() {
@@ -203,6 +212,13 @@ export class MindView {
   }
 
   async review(candidateId, decision, idempotencyKey) {
+    if (typeof idempotencyKey !== 'string') {
+      throw new MindcoreError(
+        'INVALID_INPUT',
+        '`idempotencyKey` is 1 to 128 bytes and carries no control characters',
+        { reason: 'IDEMPOTENCY_KEY_INVALID', retry_class: 'terminal' },
+      );
+    }
     return settle(await binding.mindReview(this.#handle, candidateId, decision, idempotencyKey));
   }
 

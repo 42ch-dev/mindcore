@@ -29,6 +29,8 @@ nsh-core = { version = "0.9", features = ["declarations"] }
 # The lifecycle journey drives the client on an executor like the engine's own.
 tokio.workspace = true
 tempfile = "3.27.0"
+# The regressions stage the persisted states only an interrupted write leaves behind.
+sqlx.workspace = true
 
 [lints.cargo]
 unused_dependencies = "allow"

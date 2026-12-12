@@ -6,7 +6,7 @@ The orchestration half of the knowledge write entry: the intent lifecycle, the p
 
 ## Current state
 
-Implemented in `mindcore-spoke/src/entry/{gate,intent,receipt,deps,sweep,activation}.rs` and `mindcore-sqlite/migrations/{0003_write_entry,0004_publication_witness}.sql`. The receipt answers from a persisted receipt column, the append-only witness, the settled record and the decision ref, with the attribution walk as positive evidence only; a retry cannot erase an earlier attempt's candidate. A write's head moves go through the gate under the publication fence (`## 2.6`); the two other
+Implemented in `mindcore-spoke/src/entry/{gate,intent,receipt,deps,sweep,activation}.rs` and `mindcore-sqlite/migrations/{0003_write_entry,0004_publication_witness}.sql`. The receipt answers from a persisted receipt column, the append-only witness, the settled record and the decision ref, with the attribution walk as positive evidence only; a retry cannot erase an earlier attempt's candidate. Every exported document write in `mindcore-runtime` — `write_document` and each import — reaches this gate, so its caller key is the intent's `request_id` and its receipt is this decider's answer (`## 2.7`). A write's head moves go through the gate under the publication fence (`## 2.6`); the two other
 places a head can move are the settlement entry (`entry::sweep::settle_tenant`, which takes the same
 fence) and the boot warm-before-accept, which opens each tenant's store before the socket is bound.
 
@@ -402,6 +402,27 @@ runs this recovery (`serve.rs:307`, `serve.rs:504-543`). The per-tenant cache th
 once, so recovery has no concurrent guarded write to interleave with: a tenant created after startup
 has no decisions to recover, and a tenant that could have one was warmed. A caller that opens a known
 tenant's store lazily while it already serves writes is outside this contract.
+
+#### 2.7 The uniform exported receipt
+
+A receipt lookup is not the decider alone. `Mind::document_write_receipt` and
+`Mind::knowledge_write_receipt` run the handle's live Mind admission before any intent row is read,
+so a revoked or missing grant answers the fixed `NOT_AUTHORIZED` and a plain `Mind::open` handle,
+which carries no authenticated frame, answers the same refusal. Only then does the decider run, under
+the same `(collection, principal_id, request_id)` key, so a key recorded under another Mind or
+another principal is invisible: the lookup answers `unknown`, never a conflict, and discloses neither
+the record nor its digest. A caller-supplied digest that disagrees with the stored one is refused
+`IDEMPOTENCY_CONFLICT` with `details.reason = "REQUEST_DIGEST_MISMATCH"`.
+
+The ordinary Knowledge put is not a document and does not enter this gate. `Mind::knowledge_put` and
+`Mind::knowledge_put_carrier` file their receipts in `memory_receipts` under `knowledge.put` and
+`knowledge.put_carrier`, in the same transaction as the live admission, the anchor, carrier and CAS
+checks and the store's `write_entry`; `adopt` files under `knowledge.adopt` in the adoption
+transaction. Both stores are projected into one `WriteReceipt` / `WriteProvenance` shape at the Native
+Shell boundary — the decider's `committed`, `incomplete`, `in_flight` and `unknown`, plus the target
+outcomes for a document write and the principal, Mind, operation, artifact ids, revision and
+timestamps — so a caller reads the same fields whichever store holds the row. `OUTCOME_UNCERTAIN`
+keeps its meaning wherever a settlement is uncertain, and no path retries a receipt on its own.
 
 #### 3. Commit trailers
 
@@ -828,3 +849,5 @@ on, so no store or entry symbol can become a compile input.
   beside a write passes a guard; it does not open its own transaction over the store. Any such flow
   refuses rather than committing a partial write, so a caller's claim, row and records land together
   or not at all.
+- A change to how an exported write is keyed, digests its request, replays or conflicts, or projects
+  its receipt across both stores updates `## 2.7` in the same change.

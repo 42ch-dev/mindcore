@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 #[cfg(feature = "deliberation")]
 use chrono::{SecondsFormat, Utc};
+use mindcore_base::ir::ReviewReceiptIr;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 #[cfg(feature = "deliberation")]
@@ -436,6 +437,9 @@ pub struct CaptureOutcome {
     pub candidates: Vec<CapturedCandidate>,
     /// The capture key already held a receipt, so no candidate here is fresh.
     pub replayed: bool,
+    /// The receipt the capture transaction committed, read before it committed: the answer a
+    /// caller reports needs no lookup after the write is durable.
+    pub receipt: ReviewReceiptIr,
 }
 
 /// One candidate a capture receipt holds, with the state a replay reports
@@ -783,9 +787,27 @@ impl SpiMindWorkflows {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<Vec<AbsorbCandidateOutcome>, SpiError> {
+        self.absorb_with_body_and_receipt(principal, body, request, lens, caps)
+            .await
+            .map(|(outcomes, _, _)| outcomes)
+    }
+
+    /// [`Self::absorb_with_body`] answering the capture receipt the same run holds, with the
+    /// replay flag the capture transaction itself observed. A fresh capture, a replay and a
+    /// capture that classified nothing all answer the committed row, so no caller needs a lookup
+    /// after the write is durable.
+    pub async fn absorb_with_body_and_receipt(
+        &self,
+        principal: &Principal,
+        body: &Value,
+        request: &MemoryCaptureRequest,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+    ) -> Result<(Vec<AbsorbCandidateOutcome>, ReviewReceiptIr, bool), SpiError> {
         let CaptureOutcome {
             candidates,
             replayed,
+            receipt,
         } = self.binding.capture(principal, request, body).await?;
         let mut outcomes = Vec::with_capacity(candidates.len());
         let mut held: Vec<String> = Vec::new();
@@ -833,7 +855,7 @@ impl SpiMindWorkflows {
                 .record_absorb_pending(principal, request, body, &pending)
                 .await?;
         }
-        Ok(outcomes)
+        Ok((outcomes, receipt, replayed))
     }
 
     /// Decide and settle one freshly captured candidate.

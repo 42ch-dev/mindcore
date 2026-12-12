@@ -232,7 +232,11 @@ async fn seed() -> Seeded {
     let carrier = owner.carrier_entry_id().to_owned();
     for index in 0..ROWS {
         ok(owner
-            .knowledge_put(row(&format!("ke_{index:04}")), None)
+            .knowledge_put(
+                row(&format!("ke_{index:04}")),
+                None,
+                &format!("seed-{index:04}"),
+            )
             .await);
     }
     ok(owner.ensure_subject(&subject_ensure(&mind)).await);
@@ -261,7 +265,7 @@ async fn write_late_row(seeded: &Seeded) {
         &MindId::new(seeded.mind.clone()),
     )
     .await);
-    ok(owner.knowledge_put(row("ke_late"), None).await);
+    ok(owner.knowledge_put(row("ke_late"), None, "seed-late").await);
     runtime.close().await;
 }
 
@@ -302,6 +306,7 @@ fn options(root: &Path, principal: &str) -> OpenClientOptions {
         tenant: TENANT.to_owned(),
         principal_id: principal.to_owned(),
         journal_dir: None,
+        adoption_route: None,
     }
 }
 

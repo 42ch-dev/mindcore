@@ -273,7 +273,11 @@ async fn the_knowledge_journey_survives_a_store_reopen() {
     // 513 ordinary rows, then the whole collection past the bounded list's contract.
     for index in 0..ROWS {
         ok(handle
-            .knowledge_put(row(&format!("ke_{index:04}")), None)
+            .knowledge_put(
+                row(&format!("ke_{index:04}")),
+                None,
+                &format!("seed-{index:04}"),
+            )
             .await);
     }
     let seen = walk(&handle).await;
@@ -341,9 +345,11 @@ async fn the_knowledge_journey_survives_a_store_reopen() {
     let host = reopen(host).await;
     let reopened = host.handle().await;
 
+    // The same key replays the answer its own receipt recorded: a cold store still answers
+    // the first adoption, never a second copy under a different outcome.
     let repeat = ok(reopened.adopt(&adopt_request(&mind)).await);
     let repeat = serde_json::to_value(&repeat).expect("the adoption answer prints");
-    assert_eq!(repeat["outcome"], "already_present");
+    assert_eq!(repeat["outcome"], "adopted");
     assert_eq!(repeat["entry"]["revision"], adopted["entry"]["revision"]);
 
     assert_eq!(
@@ -367,7 +373,9 @@ async fn the_knowledge_journey_survives_a_store_reopen() {
     // restarting or skipping.
     let first = ok(reopened.knowledge_list_page(page_limit(), None).await);
     let cursor = first.next_cursor.clone().expect("the read continues");
-    ok(reopened.knowledge_put(row("ke_late"), None).await);
+    ok(reopened
+        .knowledge_put(row("ke_late"), None, "seed-late")
+        .await);
     assert_eq!(
         reject_code(
             reopened
