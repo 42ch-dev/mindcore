@@ -36,7 +36,7 @@ cargo fmt --all -- --check
 SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets -- -D warnings
 SQLX_OFFLINE=true cargo test --locked --workspace
 node --test tooling/ci/*.test.mjs
-(cd fixtures/native-shell-consumer && nsh check && nsh test)
+(cd fixtures/native-shell-consumer && SQLX_OFFLINE=true nsh check && SQLX_OFFLINE=true nsh test)
 ```
 
 The `nshm` fixture lane is required by the CI aggregate. Use the Native Shell CLI version pinned by
