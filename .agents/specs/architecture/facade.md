@@ -28,6 +28,13 @@ uses that composition; ordinary opens have no session and refuse frame assembly 
 The authenticated facade and `MindWorkflows` use the same frame assembly and watermark checks.
 Their release revalidation is optimistic and does not make the SQLite and Git reads atomic.
 
+A cell principal's handle is the same authenticated composition over the same store: the Native
+Shell client opens it with `openMindAs(mind_id, principal_id)`, which reads the registry under the
+cell caller — the open's live grant check, so a principal with no live grant answers the registry's
+`NotFound` — and binds a principal fixed for that handle's lifetime. The owning client's principal
+and every already-open handle keep their own; no second store opens and no grant is cached, so a
+revocation refuses the next operation on the already-open cell handle.
+
 Two inputs are the host's and the handle never invents them, as on the served surface: the journal
 publisher `review` settles through, supplied with `with_journal_publisher` (`journal_dir(root)` is
 the one publisher the crate offers), and the providers `recall_context`, `absorb` and `deliberate`
@@ -67,14 +74,15 @@ destination are the host's and the Mind's, never request-selected.
 | `list_grants` | the memory adapter's `list_grants` | one read transaction, rolled back | the adapter's live grants: an admin caller sees every grant, any other caller only its own |
 | `freeze` / `unfreeze` | the memory adapter's `freeze_space` and `unfreeze_space` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`; the freeze/unfreeze transitions are the adapter's |
 | `knowledge_get(entry_id, revision)` | `read_entry`, or `read_entry_at_revision` when a revision is named, on the row's collection | one read transaction, rolled back | space-wide `knowledge_read` |
-| `knowledge_put(entry, expected)` | `write_entry` — the one cognition validation boundary — on the row's collection | one `BEGIN IMMEDIATE`, committed | space-wide `knowledge_write` |
+| `knowledge_put(entry, expected, key)` | the validated write gate on the row's collection: live admission, the receipt probe under the caller's key, the anchor/CAS checks, the store's `write_entry` — the one cognition validation boundary — and the receipt that binds the write | one `BEGIN IMMEDIATE`, committed | the gate's live space-wide `knowledge_write` admission on that transaction, before the key's receipt is probed |
+| `knowledge_put_carrier(entry, expected, key)` | the same gate on the carrier seam: the id must be the row's `carrier_entry_id`, the entry stays unanchored and keeps its stored `entry_type` | one `BEGIN IMMEDIATE`, committed | the gate's live space-wide `knowledge_write` admission on that transaction |
 | `knowledge_list()` | `list_entries_in` on the row's collection — the bounded list: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and `knowledge_list_page` is the separate path past that bound | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_list_page(limit, cursor)` | the store's `knowledge_entry_page` keyset helper on the row's collection — the same live, non-document predicate and `entry_id ASC` order as `knowledge_list`, `1..=512` rows per page | one read transaction, rolled back | space-wide `knowledge_read` |
 | `search(query, limit)` | the retained port's `layered_read` and `ensure` over the Mind's registered collection, then the served reader's own `search` under the handle-bound scope: discovery admits the candidates, ranking admits every section, and every hit is re-authorized; the facade adds no lexical or vector implementation | the served reader's own read path; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
 | `import_documents(&DocumentImport)` | `entry::batch::documents_with_request_digest` — the existing document gate, which also returns the request digest it bound — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
-| `adopt(&KnowledgeAdoptRequest)` | the existing `AdoptionService` over the host-bound `AdoptionRoute`: one immediate-write transaction covering the grant check, the registry destination, the retirement terminal, the destination read and the create-only copy | the adoption port's one `BEGIN IMMEDIATE`, committed only when a copy was written | the adoption port's `knowledge_write` and `knowledge_read` on that transaction, after the facade has compared the request's source and destination for equality with the bound route and the opened Mind |
-| `write_document(&SourceDocument, expected, request_id)` | one `DocumentItem` shaped exactly as an import item (the reserved label, the canonical source envelope), then the split's one single-put gate | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`), before the source is interpreted |
+| `adopt(&KnowledgeAdoptRequest)` | the existing `AdoptionService` over the host-bound `AdoptionRoute`: one immediate-write transaction covering the grant check, the request key's receipt probe, the registry destination, the retirement terminal, the destination read and the create-only copy | the adoption port's one `BEGIN IMMEDIATE`: every fresh key commits it, `already_present` included, because that answer inserts the `memory_receipts` row the key now holds; only a same-key replay, which wrote nothing, rolls it back | the adoption port's `knowledge_write` and `knowledge_read` on that transaction, after the facade has compared the request's source and destination for equality with the bound route and the opened Mind |
+| `write_document(&SourceDocument, expected, request_id)` | one `DocumentItem` shaped exactly as an import item (the reserved label, the canonical source envelope), then the split's one single-put gate; `request_id` is the write's idempotency key | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`), before the source is interpreted |
 | `read_document(entry_id, version)` | `MindHistoryReads::history_scoped` on the row's collection — its admission transaction, then the document store's own `log` and `blob` reads — then the envelope is verified and decoded | an admission transaction, committed; then the store's Git reads, no SQLite transaction | scoped `knowledge_read`, re-admitted per read |
 | `start_ingest(&StartIngest)` | `write_receipt` on the import's request, one ordered comparison against the receipt's complete committed outcome list, `read_document` per pinned source with a digest check, `ingest::start` journaling the run and its chunks, then one executed pass: extract and review each unfinished chunk, settle accepted and revised claims through capture and review, and persist the report in the statement that marks the run terminal | the receipt and each pinned source are read outside it; the replay read resolves an existing run with no transaction; a new run and all its chunks are written in one `BEGIN IMMEDIATE`; role calls run outside any transaction, and settlement uses the capture/review boundaries' own transactions; the report is written in the terminal statement | the port's `batch_context` (`knowledge_write` and `knowledge_read`), then each settlement's own capture/review admission |
 | `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks and persisted report on one connection lease | an admission transaction, committed by `batch_context`; then two plain reads on that lease, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
@@ -139,6 +147,66 @@ whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is 
 source-import entry point reads that grant before it interprets the run id, the methodology, the
 import or the bound.
 
+### Idempotent writes and receipts
+
+Every exported write takes the caller's own key: `capture`, `review` and `absorb` carry it as the
+request's `idempotency_key`, `adopt` as the adoption request's, `knowledge_put` and
+`knowledge_put_carrier` as their third argument, and `write_document` as its request id — one
+`1..=128`-byte, control-free domain, refused `InvalidInput` before any transaction opens. The key's
+identity is the handle's authenticated principal, the opened Mind, the operation and the key, so one
+principal's key in one Mind is one logical write: two principals use one key independently, and the
+same key in two Minds is two writes.
+
+A write answers the receipt it settled, not only its record. Inside the write's own transaction the
+gate probes its receipt store before writing — `memory_receipts` for the Memory writes and for
+`knowledge_put`/`knowledge_put_carrier` (`knowledge.adopt` for an adoption), `write_intents` for a
+document — under the RFC 8785 JCS SHA-256 digest of the request, reusing the one canonicalization the
+served surface uses. The same key carrying the same request replays one record and the receipt it
+holds (`replayed: true`) and writes nothing; the same key carrying another request answers
+`IdempotencyConflict`, with `details.reason = "REQUEST_DIGEST_MISMATCH"` on the Knowledge paths. A
+Memory write whose receipt is still in flight answers `OutcomeUncertain` (`retry_class: uncertain`),
+and a document write that published nothing and holds no receipt answers `RevisionConflict` with
+`details.reason = "WRITE_UNSETTLED"`; both are resolved by repeating the same request under the same
+key, never by a blind retry, and neither is ever reported as committed.
+
+The Memory writes also answer that receipt from the write itself: `capture_with_receipt`,
+`review_with_receipt`, `absorb_with_receipt` and `adopt_with_receipt` return the response, the
+receipt and the replay flag together, and the plain `capture`/`review`/`absorb`/`adopt` delegate to
+them. Capture resolves the authorized subject and placement inside the same immediate-write
+transaction and reads the committed row back before it commits; review resolves the candidate inside
+the staging transaction and reads the settled row back before its settlement commits; adoption
+already files its receipt in the write transaction and returns it. No answer re-probes
+`memory_write_receipt` after the write is durable, so a committed write is never followed by a
+refusal for an answer the write itself produced — including a `drop` decision, a capture the
+classifier empties, a recovered in-flight settlement and an `OUTCOME_UNCERTAIN` replay.
+
+`memory_write_receipt(operation, key)`, `document_write_receipt(key, digest)` and
+`knowledge_write_receipt(key, digest)` read one receipt back under the handle's own Mind and
+principal. Each runs the handle's live Mind admission first, so a handle whose last grant is revoked
+or missing answers the fixed `NOT_AUTHORIZED` before any receipt row is read, and a plain
+`Mind::open` handle, which carries no authenticated frame, answers the same refusal.
+`memory_write_receipt` also requires the live capability the queried operation's own write path
+requires — `capture`, `review` + `records_write`, `knowledge_write`, or the adoption pair
+`knowledge_write` + `knowledge_read` — on the same deferred transaction that reads the row, so a
+caller left holding only an unrelated grant in the same Mind reads no receipt, and an operation
+name this surface never filed is refused `INVALID_INPUT`. For `memory.capture` and
+`memory.candidates.review` a retained receipt's coverage is resolved from the stored result itself:
+the capture result's candidate, or the candidate the review consumed (`memory_candidates.consumed_by`
+names the receipt), provides the subject and the immutable capture placement, and the lookup admits
+a space-wide grant or a live grant on that same subject with the placement's shared and context
+coverage — a live grant on another subject never admits it, and a record's later scope never shifts
+a review receipt away from its candidate's placement. A retained result that names no resolvable
+subject — pending, failed, or a capture that classified nothing — keeps the space-wide requirement,
+so it answers no subject-scoped grant rather than guessing a subject. A key with no retained row —
+never used by this principal, used by another, or reclaimed — names no subject, so before it answers
+`unknown` the lookup requires at least one live grant of this principal carrying the queried
+operation's capabilities, whatever its subject: a caller holding only an unrelated grant is refused
+`NOT_AUTHORIZED` instead, and existence and digest stay undisclosed either way. A supplied digest
+that disagrees with the stored one is the same `IdempotencyConflict`. The Native Shell boundary
+projects both stores into one `WriteReceipt` and `WriteProvenance` shape — `principalId`, `mindId`,
+`operation`, `artifactIds`, the committed revision and the authority's timestamps — so a caller reads
+the same fields whichever store holds the row.
+
 ### Adoption and document write
 
 `adopt` is composition over the served adoption port, not a second copy path. The handle requires
@@ -146,15 +214,18 @@ the request's `source_scope_id` to equal its bound route and its `destination_sc
 opened Mind; a mismatch is the one fixed `NOT_AUTHORIZED` before the service is called — the same
 refusal the direct port answers `NOT_FOUND` for a mismatched source — so the request is never
 rewritten and the caller learns nothing about the configured route. The port then runs the one
-transaction that admits the caller, resolves the registered destination, walks
-the retirement chain to its live terminal, applies the create-only occupancy rules and writes the
-anchored copy. Source identity, the anchor triple and the repeat answer (`already_present`) are the
-port's own. A retired source copies from its terminal under that terminal's id and revision.
+transaction that admits the caller, probes the request key's receipt, resolves the registered
+destination, walks the retirement chain to its live terminal, applies the create-only occupancy rules
+and writes the anchored copy. Source identity, the anchor triple and the repeat answer are the port's
+own: the same key replays the recorded adoption, and a distinct key aimed at a copy that already
+exists answers `already_present`. A retired source copies from its terminal under that terminal's id
+and revision.
 A zero `source_revision` is refused as `INVALID_INPUT` only after that transaction's live grant
 check, so a handle whose grant was revoked answers the one fixed `NOT_AUTHORIZED` for a bad
 revision exactly as for a good one, before any source or destination row is read.
 
-`write_document` is the same gate an import reaches, for one source instead of a batch. The source
+`write_document` is the same gate an import reaches, for one source instead of a batch, and its
+request id is the write's idempotency key. The source
 becomes one `DocumentItem` by the same constructor the import uses — the reserved `spec.` label is
 checked first, the exact UTF-8 text travels in the canonical envelope — and then runs the split's
 single-put gate on the split the retained port already holds. It calls neither `knowledge_put` nor
@@ -518,6 +589,21 @@ host that needs it embeds the adapter or the served surface directly.
   its own transaction, so a no-op promotion's receipt is durable before it answers.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
   durable staging answers `OUTCOME_UNCERTAIN`.
+- Every exported write requires a caller key of `1..=128` control-free bytes; the same key and
+  request replay one record with `replayed: true`, and another request under that key answers
+  `IdempotencyConflict`. An uncertain Memory settlement stays `OutcomeUncertain` and an unsettled
+  document write answers `WRITE_UNSETTLED`; both resolve under the same key.
+- A receipt lookup runs the handle's live admission before it reads a row: a revoked grant answers
+  the fixed `NOT_AUTHORIZED`, and another principal's key — or one used under another Mind — answers
+  as unknown without disclosing the record or its digest. No facade step caches a receipt or retries
+  an uncertain write on its own.
+- `knowledge_put` and `knowledge_put_carrier` reach the one validated gate — admission, the receipt
+  probe, the anchor, carrier and CAS checks and the store's `write_entry` in one transaction — and add
+  no second writer; a `spec` entry type or a `spec.` id is refused here and belongs to
+  `write_document`.
+- A cell principal's handle is another authenticated handle over the same store with a principal
+  fixed at open: the owner's principal never switches, the open answers `NotFound` without a live
+  grant, and a revocation refuses the next operation on the already-open handle.
 - No facade operation accepts a caller-supplied collection, owner or viewpoint; the knowledge list
   and page derive the disclosure `viewpoint` from the authenticated caller's own principal id.
 - No facade operation selects an adoption route, source or destination: `adopt` compares the
@@ -599,7 +685,12 @@ host that needs it embeds the adapter or the served surface directly.
 - `crates/mindcore-runtime/examples/mind_facade.rs` — the documented end-to-end example:
 
   `cargo run --locked -p mindcore-runtime --example mind_facade`.
-- Tests: `crates/mindcore-runtime/tests/mind.rs`.
+- Tests: `crates/mindcore-runtime/tests/mind.rs`, and
+  `crates/mindcore-nshm/tests/write_contract.rs` for the boundary's key, replay, provenance and
+  principal-scoped receipt contract.
+- `fixtures/native-shell-consumer/mindcore.test.tsx` — the headless Native Shell journey over the
+  exported writes, receipts, cell-grant handles and the page and plan bounds:
+  `(cd fixtures/native-shell-consumer && nsh check && nsh test)`.
 
 ## Change obligations
 
@@ -618,5 +709,8 @@ host that needs it embeds the adapter or the served surface directly.
 - Changing source import, the run/status/resume surface or the chunk scheme updates § `Source
   import and production runs`, the operations table rows, the invariants and both consumer journeys
   in the same change.
+- Changing a write's key domain, receipt identity, digest input or replay/conflict/uncertain answer
+  updates § `Idempotent writes and receipts`, the operations table rows and the invariants in the
+  same change.
 - Moving a listed path or command updates `Where it lives` in the same change; weakening or
   strengthening any invariant updates `Invariants` in the same change.

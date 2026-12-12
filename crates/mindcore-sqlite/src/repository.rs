@@ -1296,6 +1296,38 @@ pub struct MemoryImportRow {
 pub struct SqliteMemoryRepository;
 
 impl SqliteMemoryRepository {
+    /// The subject and capture placement of the candidate a review receipt consumed, read from
+    /// metadata columns only. A review receipt names no candidate of its own, so this is how its
+    /// immutable capture placement is resolved — never a record's later scope.
+    pub async fn candidate_head_by_receipt(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        space: &SpaceId,
+        receipt_id: &str,
+    ) -> RepoResult<Option<MemoryCandidateHead>> {
+        let row = sqlx::query_as::<_, (String, String, Option<String>)>(
+            "SELECT subject_id, capture_visibility, capture_context_id FROM memory_candidates \
+             WHERE space_id = ? AND json_extract(consumed_by_json, '$.receipt_id') = ?",
+        )
+        .bind(space.as_str())
+        .bind(receipt_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(decode_row)?;
+        row.map(|(subject_id, capture_visibility, capture_context_id)| {
+            placement_of(
+                capture_visibility.as_str(),
+                capture_context_id,
+                "candidate capture",
+            )
+            .map(|capture_scope| MemoryCandidateHead {
+                subject_id,
+                capture_scope,
+            })
+        })
+        .transpose()
+    }
+
     /// The serving path's grant read: one principal's existing-space grants in
     /// `(space_id, grant_id)` order, decoded one row at a time, so peak memory is
     /// a row plus SQLx's delivery buffer rather than the whole grant history.

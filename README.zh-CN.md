@@ -49,7 +49,7 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 | 进程内 Rust | 把库链接进自己进程的 Rust 宿主 | `mindcore-runtime`：`minds::{create, list, get}` 与 `Mind` 句柄 | 公开 crate；尚无受支持的 registry 发布，已在本仓库构建（[`Cargo.toml`](Cargo.toml)、[`Cargo.lock`](Cargo.lock)） |
 | 进程内 TypeScript | 把 addon 链接进自己进程的 Node 宿主 | `crates/mindcore-binding`（napi `cdylib`），由 `bindings/node` 包加载（`MindcoreClient`、`MindView`、`MindcoreError`） | 从本仓库构建；该 package 为 `private`，不在 npm 上 |
 | SPOKE 对端 | 任何 SPOKE Connect peer | `mindcore-daemon` 通过 Unix socket 提供一个；自行组装 `MindcoreServe` 的宿主无需 daemon 也能服务对端 | 已在本仓库构建，`publish = false` |
-| 进程内 TSX | 引擎链接 nshm 的 Native Shell 应用 | `crates/mindcore-nshm`，带类型的 `"mindcore"` 模块（`MindcoreClient`、`MindHandle`、`MindcoreRefusal`） | 已在本仓库构建，`publish = false`；带类型的生命周期（创建、列出、读取、打开 Mind）与带类型的读取（单条与分页 Knowledge、cognition、Memory recall 与 record，以及 context pack），以及结构化拒绝 |
+| 进程内 TSX | 引擎链接 nshm 的 Native Shell 应用 | `crates/mindcore-nshm`，带类型的 `"mindcore"` 模块（`MindcoreClient`、`MindHandle`、`MindcoreRefusal`） | 已在本仓库构建，`publish = false`；带类型的生命周期（创建、列出、读取、打开，以及 cell principal 的 `openMindAs`）、带类型的读取（单条与分页 Knowledge、cognition、Memory recall 与 record，以及 context pack），以及必须携带 `idempotencyKey`、并回答一份带 provenance 的 receipt 的写入，另有结构化拒绝 |
 
 binding 在自己的进程内调用 facade，而不是去连另一个进程；而一个连接 daemon 的 TypeScript 宿主用的
 是 SPOKE 对端形态，不是 TypeScript 形态。四种形态都通过 `mindcore-sqlite` 读写同一个 SQLite 存储。
@@ -166,8 +166,11 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
   因此让两个进程同时使用同一个文件不受支持。store 路径上的符号链接会拒绝而不会被跟随——载体是
   `StoreError::Sqlx` 内的 `InvalidInput` I/O 错误，不是 `StoreError::InvalidInput` 变体——因此它
   的目标与链接不会被当成两个数据库。
-- **幂等写入。** 重复的 idempotency key 会重新返回已记录的结果，而不是再次执行；重放读取的是
-  receipt，而不是重跑操作。
+- **带回执的幂等写入。** 每个导出的写操作都要求调用方 key（`1..=128` 字节、不含控制字符），并
+  回答它结算的 receipt：同一 key 携带同一请求时重新返回已记录的结果与 receipt
+  （`replayed: true`），而不重复执行；同一 key 携带另一请求时回答 `IDEMPOTENCY_CONFLICT`；
+  receipt 只在句柄自身的 principal 与 Mind 下解析，且先重新读取实时授权。结果不确定时仍为
+  `OUTCOME_UNCERTAIN`，并由同一 key 解决。
 - **条件修订。** `expected_base_revision` 让每次 knowledge 更新成为 compare-and-swap，拒绝不会改动
   该行。
 - **可解析的 provenance。** 被采纳的副本锚定到来源的 scope、entry 与 revision，并沿来源的
@@ -202,11 +205,16 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
   `cargo build -p mindcore-binding`。
 - **Native Shell 形态是带类型的，且只做持久化。** `crates/mindcore-nshm` 注册一个 `"mindcore"`
   nshm：`MindcoreClient`（由宿主持有 authority root、tenant 与已认证 principal）以及它打开的
-  `MindHandle`。`MindcoreClient.parseRefusal` 原样保留拒绝的 `code` 与 `details`，默认闭包既不链接
+  `MindHandle`，其中包含 cell principal 通过 `openMindAs` 打开的、带授权的独立句柄。每个写操作都
+  必须携带 key：`capture`、`review`、`absorb`、`adopt`、`knowledgePut`、`knowledgePutCarrier` 与
+   `writeDocument` 要求 `idempotencyKey` 并回答一份带 provenance 的 receipt；`writeReceipt` 只在
+  句柄自身的 principal 与 Mind 下解析 key；`issueGrant`、`listGrants` 与 `revokeGrant` 已导出。
+  `adopt` 只从宿主在打开时配置的 `adoptionRoute`（`{ scopeId, sourceCollection }`）拷贝，未配置时
+  回答 `NOT_AUTHORIZED`，请求本身永远不选择来源。
+  `MindcoreClient.parseRefusal` 原样保留拒绝的 `code` 与 `details`，默认闭包既不链接
   `deliberation`，也不链接 serving 传输层。`fixtures/native-shell-consumer/` 的无头 fixture 会针对
-  Native Shell 生成的声明编译它，并驱动已导出的读取与 context pack；可用于播种大集合的写入表面
-  尚未导出，因此超过 512 行的 pack 由 Rust handle 与消费者回归证明，Node addon 在切换完成前继续
-  保留。
+  Native Shell 生成的声明编译它，并驱动完整旅程——带 key 的写入及其 receipt、cell 授权句柄、超过
+  512 行的分页遍历与 context pack——Node addon 在切换完成前继续保留。
 
 ## 贡献与变更日志
 

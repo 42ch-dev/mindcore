@@ -52,7 +52,7 @@ an HTTP API is not one of the forms.
 | In-process Rust | a Rust host that links the library into its own process | `mindcore-runtime`: `minds::{create, list, get}` and the `Mind` handle | public crate; no supported registry release yet — built in this repository ([`Cargo.toml`](Cargo.toml), [`Cargo.lock`](Cargo.lock)) |
 | In-process TypeScript | a Node host that links the addon into its own process | `crates/mindcore-binding` (napi `cdylib`), loaded by the `bindings/node` package (`MindcoreClient`, `MindView`, `MindcoreError`) | built from this repository; the package is `private`, not on npm |
 | SPOKE peer | any SPOKE Connect peer | `mindcore-daemon` serves one over a Unix socket; a host that assembles `MindcoreServe` itself serves peers without it | built in this repository, `publish = false` |
-| In-process TSX | a Native Shell app whose engine links the nshm | `crates/mindcore-nshm`, the typed `"mindcore"` module (`MindcoreClient`, `MindHandle`, `MindcoreRefusal`) | built in this repository, `publish = false`; the typed lifecycle (create, list, get and open Minds) and typed reads (single and paged Knowledge, cognition, Memory recall and records, and the context pack), with structured refusals |
+| In-process TSX | a Native Shell app whose engine links the nshm | `crates/mindcore-nshm`, the typed `"mindcore"` module (`MindcoreClient`, `MindHandle`, `MindcoreRefusal`) | built in this repository, `publish = false`; the typed lifecycle (create, list, get, open, and a cell principal's `openMindAs`), typed reads (single and paged Knowledge, cognition, Memory recall and records, and the context pack), and keyed writes that answer one receipt with provenance, with structured refusals |
 
 The binding calls the facade in-process rather than dialling another process, and a TypeScript host
 that connects to a daemon is using the SPOKE-peer form, not the TypeScript one. Every form reads
@@ -186,8 +186,12 @@ The host's obligations, the `ServeFaces` fields and the served-operation list ar
   followed — an `InvalidInput` I/O error carried in `StoreError::Sqlx`, not a
   `StoreError::InvalidInput` variant — so its target and the link cannot be claimed as two
   databases.
-- **Idempotent writes.** A repeated idempotency key re-answers the recorded outcome instead of
-  repeating the effect, and a replay reads the receipt rather than re-running the operation.
+- **Idempotent writes with receipts.** Every exported write requires a caller key of `1..=128`
+  control-free bytes and answers the receipt it settled: the same key carrying the same request
+  re-answers the recorded outcome and receipt (`replayed: true`) instead of repeating the effect,
+  another request under that key answers `IDEMPOTENCY_CONFLICT`, and a receipt is resolved only under
+  the handle's own principal and Mind, after the live grant is re-read. An uncertain settlement stays
+  `OUTCOME_UNCERTAIN` and is resolved under the same key.
 - **Conditional revisions.** `expected_base_revision` makes every knowledge update a
   compare-and-swap, and a refusal leaves the row untouched.
 - **Provenance that resolves.** An adopted copy anchors to its source scope, entry and revision and
@@ -227,12 +231,18 @@ version policy behind it is [SemVer](docs/semver.md).
   `cargo build -p mindcore-binding`.
 - **The Native Shell form is typed and persistence-only.** `crates/mindcore-nshm` registers one
   `"mindcore"` nshm: `MindcoreClient` (a host-owned authority root, tenant and authenticated
-  principal) and the `MindHandle`s it opens. `MindcoreClient.parseRefusal` preserves a refusal's
-  `code` and `details`, and the default closure links neither `deliberation` nor the serving
+  principal) and the `MindHandle`s it opens, a cell principal's own granted handle through
+  `openMindAs` included. Every write is keyed: `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
+  `knowledgePutCarrier` and `writeDocument` require an `idempotencyKey` and answer one receipt with
+  its provenance, `writeReceipt` resolves a key only under the handle's own principal and Mind, and
+  `issueGrant`, `listGrants` and `revokeGrant` are exported. `adopt` copies from the host's own
+  `adoptionRoute` (`{ scopeId, sourceCollection }`) bound at open and refuses `NOT_AUTHORIZED` without
+  one, so no request ever selects a source. `MindcoreClient.parseRefusal` preserves a
+  refusal's `code` and `details`, and the default closure links neither `deliberation` nor the serving
   transport. The headless fixture in `fixtures/native-shell-consumer/` compiles it against the
-  declarations Native Shell generates and drives the exported reads and the context pack; the write
-  surface that would seed a large collection is not exported yet, so the >512-row pack is proven by
-  the Rust handle and consumer regressions, and the Node addon is retained until the cutover.
+  declarations Native Shell generates and drives the complete journey — the keyed writes and their
+  receipts, a cell-grant handle, the >512-row page walk and the context pack — and the Node addon is
+  retained until the cutover.
 
 ## Contributing / Changelog
 

@@ -151,6 +151,18 @@ pub async fn admitted_mind_at(
     located.map(|(_, mind)| mind)
 }
 
+/// [`admitted_mind`] on the caller's own transaction, so a caller that admits and then reads or
+/// writes shares one snapshot: a revocation cannot land between the admission and the work.
+pub async fn admitted_mind_in(
+    tx: &mut Tx<'_>,
+    principal_id: &str,
+    space_id: &str,
+) -> Result<AdmittedMind, SpokeReject> {
+    let space = SpaceId::new(space_id.to_string());
+    let (_, mind) = admit_carrier_location(tx, principal_id, &space, space_id).await?;
+    Ok(mind)
+}
+
 /// Admission for the host-side `deliberate` handler: [`admitted_mind`], narrowed to the carrier
 /// entry id it binds the write to.
 pub async fn admitted_carrier_entry(
@@ -1059,6 +1071,20 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
             };
             let candidate_ids = candidate_ids(&body)?;
+            // The capture transaction has just written (or replayed) this key's receipt; reading
+            // it here keeps the answer from needing a lookup after the commit.
+            let op = MemoryAdapter::op(
+                request.space_id.as_str(),
+                principal_id(principal),
+                "memory.capture",
+                Some(request.idempotency_key.as_str()),
+                rendered,
+            )
+            .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
+            let receipt = admission::probe(&SqliteMemoryRepository, &mut transaction, &op)
+                .await
+                .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?
+                .ok_or_else(|| internal("the capture transaction wrote no receipt".to_string()))?;
             let decision = if replayed {
                 absorb_decision(
                     &mut transaction,
@@ -1101,6 +1127,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             Ok(CaptureOutcome {
                 candidates,
                 replayed,
+                receipt,
             })
         }
         .await;

@@ -20,6 +20,7 @@ fn options(root: &Path) -> OpenClientOptions {
         tenant: "tenant_one".to_owned(),
         principal_id: "caller_one".to_owned(),
         journal_dir: None,
+        adoption_route: None,
     }
 }
 
@@ -105,6 +106,29 @@ async fn host_inputs_are_refused_before_the_filesystem_is_touched() {
     );
     assert_eq!(code, "INVALID_INPUT");
     assert_eq!(details["reason"], "JOURNAL_DIR_INVALID");
+
+    // The host's adoption route is input too: an empty source scope or collection is refused
+    // before the authority root exists.
+    for route in [
+        mindcore_nshm::AdoptionRouteOptions {
+            scope_id: String::new(),
+            source_collection: "shared_source".to_owned(),
+        },
+        mindcore_nshm::AdoptionRouteOptions {
+            scope_id: "spc_shared".to_owned(),
+            source_collection: String::new(),
+        },
+    ] {
+        let mut invalid_route = options(&root);
+        invalid_route.adoption_route = Some(route);
+        let (code, _, details) = refusal(
+            MindcoreClient::open(invalid_route)
+                .await
+                .expect_err("an empty adoption route is refused"),
+        );
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(details["reason"], "ADOPTION_ROUTE_INVALID");
+    }
 
     assert!(
         !root.exists(),

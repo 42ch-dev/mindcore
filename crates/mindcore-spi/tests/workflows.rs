@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use async_trait::async_trait;
+use mindcore_base::ir::{ReceiptState, ReviewReceiptIr};
 use serde_json::{json, Value};
 
 use mindcore_spi::{
@@ -1597,6 +1598,20 @@ impl WorkflowBinding for AbsorbDouble {
         Ok(CaptureOutcome {
             candidates,
             replayed: call > 0,
+            receipt: ReviewReceiptIr {
+                receipt_id: "rct_absorb_double".to_string(),
+                space_id: "sp_absorb".to_string(),
+                requester: "principal".to_string(),
+                operation: "memory.capture".to_string(),
+                idempotency_key: None,
+                payload_digest: String::new(),
+                created_at: "2026-01-01T00:00:00.000Z".to_string(),
+                state: ReceiptState::Committed {
+                    completed_at: "2026-01-01T00:00:00.000Z".to_string(),
+                    result: Value::Null,
+                },
+                extensions: serde_json::Map::new(),
+            },
         })
     }
 

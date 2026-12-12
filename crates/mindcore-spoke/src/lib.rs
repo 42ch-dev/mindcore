@@ -50,7 +50,8 @@ pub use served_knowledge::{
 pub use served_review::{AnchorTarget, Findings, MindReviewDecisions, Reanchored};
 pub use transfer::OPERATIONS as TRANSFER_OPERATIONS;
 pub use workflows::{
-    admitted_carrier_entry, admitted_mind, admitted_mind_at, AdmittedMind, MemoryWorkflowBinding,
+    admitted_carrier_entry, admitted_mind, admitted_mind_at, admitted_mind_in, AdmittedMind,
+    MemoryWorkflowBinding,
 };
 
 /// Decode one rendered request body through the adapter's own wire admission, for a caller
@@ -76,7 +77,9 @@ use spoke_schemas::Principal;
 use sqlx::{Sqlite, Transaction};
 
 use mindcore_base::ids::{SpaceId, SubjectId};
-use mindcore_base::ir::{MemoryRepository, ReceiptFailure, ReceiptState, ReviewReceiptIr};
+use mindcore_base::ir::{
+    MemoryRepository, Placement, ReceiptFailure, ReceiptState, ReviewReceiptIr,
+};
 use mindcore_spi::SpiError;
 use mindcore_sqlite::{read_entry, SqliteMemoryRepository};
 
@@ -380,6 +383,86 @@ impl MemoryAdapter {
                     .into_spoke(),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// `principal`'s own live coverage for one receipted Memory operation whose stored result names
+    /// `subject_id` and `placement`: exactly the requirement that operation's write path admitted.
+    ///
+    /// A subject-scoped grant covers only its own subject; a space-wide grant still covers every
+    /// subject, as it did when the write ran. All `capabilities` must be covered by one grant, the
+    /// §6.5 rule the write path applies.
+    pub async fn require_receipt_grants(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        placement: &Placement,
+        capabilities: &[&str],
+    ) -> Result<(), SpiError> {
+        let caller = principal_id(principal);
+        let space = SpaceId::new(space_id.to_string());
+        let now = Utc::now();
+        let rows = admission::grants(tx, &space)
+            .await
+            .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
+        let grants = admission::live_wire_grants(&rows, now)
+            .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
+        let requirements: Vec<_> = capabilities
+            .iter()
+            .map(|capability| admission::placement_requirement(capability, subject_id, placement))
+            .collect();
+        if !admission::one_grant_covers(&grants, caller, space.as_str(), now, &requirements) {
+            return Err(SpiError::Settlement(
+                Reject::not_authorized(format!(
+                    "principal {caller} holds no live grant covering this receipt's subject in space {}",
+                    space.as_str()
+                ))
+                .into_spoke(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `principal`'s own live grant carrying every one of `capabilities` in `space_id`, whatever
+    /// subject and placement it names: the admission an absent or reclaimed receipt lookup needs.
+    ///
+    /// Such a key names no stored row, so no requirement is guessed from it. The caller must still
+    /// hold at least one live grant for the operation's capabilities, so a caller holding only an
+    /// unrelated grant is refused without learning whether the key ever existed.
+    pub async fn require_any_grant(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        capabilities: &[&str],
+    ) -> Result<(), SpiError> {
+        let caller = principal_id(principal);
+        let space = SpaceId::new(space_id.to_string());
+        let now = Utc::now();
+        let rows = admission::grants(tx, &space)
+            .await
+            .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
+        let holds = rows
+            .iter()
+            .filter(|row| admission::live_grant(row, now))
+            .any(|row| {
+                row.principal_id.as_str() == caller
+                    && capabilities
+                        .iter()
+                        .all(|capability| row.capabilities.iter().any(|held| held == capability))
+            });
+        if !holds {
+            return Err(SpiError::Settlement(
+                Reject::not_authorized(format!(
+                    "principal {caller} holds no live grant for this receipt's capabilities in \
+                     space {}",
+                    space.as_str()
+                ))
+                .into_spoke(),
+            ));
         }
         Ok(())
     }

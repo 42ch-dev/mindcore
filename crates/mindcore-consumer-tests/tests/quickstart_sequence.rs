@@ -716,7 +716,11 @@ async fn the_documented_step_10_sequence_runs_as_assembled() {
     // rows it walks before paging.
     for index in 0..513u32 {
         ok(mind
-            .knowledge_put(knowledge_row(&format!("ke_{index:04}")), None)
+            .knowledge_put(
+                knowledge_row(&format!("ke_{index:04}")),
+                None,
+                &format!("seed-{index:04}"),
+            )
             .await);
     }
     let mut cursor: Option<String> = None;

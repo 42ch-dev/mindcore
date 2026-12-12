@@ -402,9 +402,12 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         // transaction they run in and owns none.
         // `write_document` is gate composition, not a new boundary: it shapes the source like the
         // batch item and delegates to `entry::batch::document`, opening no store or transaction.
+        // The two receipt lookups are reads: the Memory row resolves on a deferred transaction and
+        // the document receipt resolves through the retained port's own read.
         (
             "mindcore-runtime/src/mind.rs",
             "knowledge_put knowledge_put_carrier knowledge_delete_document knowledge_write_receipt \
+             memory_write_receipt document_write_receipt \
              create_record update_record promote_record delete_record write_document",
         ),
         ("mindcore-runtime/src/scoped_read.rs", "delete write_receipt write_receipt_value"),
@@ -1157,6 +1160,9 @@ fn four_write_boundaries_are_present() {
                 // The raw-body variant of `absorb`: a caller that already rendered the capture
                 // body keeps the same receipt identity and crosses no new boundary.
                 "absorb_with_body",
+                // The same run answering the capture receipt it holds: the receipt its own
+                // transaction read, never a post-write lookup, so it crosses no boundary either.
+                "absorb_with_body_and_receipt",
                 "deliberate",
                 "route_recall",
                 "page_fact",

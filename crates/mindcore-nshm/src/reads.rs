@@ -405,7 +405,7 @@ impl CognitionView {
 
 impl KnowledgeEntryView {
     /// The boundary shape of one stored entry: its typed identity, its bags untouched.
-    fn of(entry: KnowledgeEntry) -> Result<Self, JsError> {
+    pub(crate) fn of(entry: KnowledgeEntry) -> Result<Self, JsError> {
         let mut fields = object(serde_json::to_value(&entry))?;
         Ok(Self {
             entry_id: text(&mut fields, "entry_id")?,
