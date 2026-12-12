@@ -31,7 +31,7 @@ test-gates = []
 
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
-mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1", default-features = false }
 spoke-schemas.workspace = true
 spoke-operations.workspace = true
 serde.workspace = true

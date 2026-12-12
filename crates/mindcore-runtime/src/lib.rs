@@ -30,6 +30,7 @@ mod serving;
 #[cfg(feature = "serving")]
 pub mod tools;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mindcore_base::cognition::LastCommitted;
@@ -46,7 +47,9 @@ pub use completion::TokioCompletion;
 // The scope type an `AdoptionRoute` names its source with: a host building the route does not
 // reach into the storage crate for it.
 pub use journal::journal_dir;
-pub use mind::{Capture, Deliberation, Mind, Recall};
+#[cfg(feature = "deliberation")]
+pub use mind::Deliberation;
+pub use mind::{Capture, Mind, Recall};
 pub use mindcore_base::boundary::CallerId;
 pub use mindcore_base::ids::MindId;
 pub use mindcore_base::knowledge::KnowledgeScope;
@@ -55,7 +58,14 @@ pub use mindcore_base::knowledge::KnowledgeScope;
 pub use mindcore_spoke::entry::activation;
 pub use mindcore_spoke::entry::TenantRepos;
 pub use mindcore_spoke::Cognition;
-pub use mindcore_sqlite::{KnowledgeEntryPage, MindStore, TenantAuthorities, TenantDb};
+// The storage refusals and leaf rules the host applies itself: a refused open or close keeps the
+// storage's own classification, and a path is judged by the same rules the tenant cache uses
+// instead of being recognized by message text.
+pub use mindcore_sqlite::{
+    directory_leaf, is_tenant_token, regular_file_leaf, storage_leaf, KnowledgeEntryPage,
+    MindStore, TenantAuthorities, TenantDb,
+};
+pub use mindcore_sqlite::{SchemaRefusal, SchemaRefusalKind, StoreError};
 pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
 pub use spoke_schemas::Principal;
 // The Memory lifecycle DTOs the facade methods take and answer with: a host that links only this
@@ -63,9 +73,10 @@ pub use spoke_schemas::Principal;
 pub use spoke_schemas::{
     MemoryCandidatesDismissRequest, MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest,
     MemoryCandidatesGetResponse, MemoryCandidatesListRequest, MemoryCandidatesListResponse,
-    MemoryCandidatesReviewRequest, MemoryCaptureRequest, MemoryGrantsGrantRequest,
-    MemoryGrantsGrantResponse, MemoryGrantsListRequest, MemoryGrantsListResponse,
-    MemoryGrantsRevokeRequest, MemoryGrantsRevokeResponse, MemoryRecallRequest,
+    MemoryCandidatesReviewRequest, MemoryCandidatesReviewResponse, MemoryCaptureRequest,
+    MemoryCaptureResponse, MemoryGrantsGrantRequest, MemoryGrantsGrantResponse,
+    MemoryGrantsListRequest, MemoryGrantsListResponse, MemoryGrantsRevokeRequest,
+    MemoryGrantsRevokeResponse, MemoryRecallRequest, MemoryRecallResponse,
     MemoryRecordsCreateRequest, MemoryRecordsCreateResponse, MemoryRecordsDeleteRequest,
     MemoryRecordsDeleteResponse, MemoryRecordsGetRequest, MemoryRecordsGetResponse,
     MemoryRecordsListRequest, MemoryRecordsListResponse, MemoryRecordsPromoteRequest,
@@ -94,9 +105,11 @@ pub use mindcore_spi::{
 // consumer that links only this crate reads a pack and an absorb outcome, and implements its
 // embedder, reasoner and lens without naming `mindcore-spi` or the workflow binding.
 pub use mindcore_spi::{
-    AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DeliberateOutcome, DomainLens,
-    Embedder, EmbeddingIdentity, Evidence, LensOutput, ProposalDraft, Recommendation,
+    AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DomainLens, Embedder,
+    EmbeddingIdentity, LensOutput, ProposalDraft, Recommendation,
 };
+#[cfg(feature = "deliberation")]
+pub use mindcore_spi::{DeliberateOutcome, Evidence};
 // The execution seams a host composes once: it names its own timer and worker, and no
 // `mindcore-spi` dependency enters its graph for that.
 pub use mindcore_spi::{
@@ -107,10 +120,11 @@ pub use mindcore_spi::{
 // visibility-only re-exports; no production entry point or behavior is added.
 pub use mindcore_spi::{
     AbsorbSnapshot, CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord,
-    DeliberateRequest, DeliberateSnapshot, MindCapabilities, PageFact, PageVector, PageVectors,
-    RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact, SpiMindWorkflows,
-    WorkflowBinding,
+    MindCapabilities, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill, SettledRecord,
+    SettledRevision, SnapshotFact, SpiMindWorkflows, WorkflowBinding,
 };
+#[cfg(feature = "deliberation")]
+pub use mindcore_spi::{DeliberateRequest, DeliberateSnapshot};
 // The record vocabulary a context pack and a validated proposal expose: a consumer reads a
 // pack's records and a cognition proposal without naming `spoke-schemas`.
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -123,11 +137,72 @@ pub use providers::{workflow_reject, MindProviders};
 #[cfg(feature = "serving")]
 pub use serving::{MindcoreServe, MindcoreSurface, ServeFaces, SessionPorts, ToolRegistration};
 
+/// The file name every tenant's authority database carries beside its repository.
+const AUTHORITY_DATABASE: &str = "authority.sqlite3";
+
 /// The tenant authority database file `MindStore::open` must open so that
 /// `Mind::open_authenticated` accepts the pair: `<tenant>/authority.sqlite3`, the layout the
 /// tenant cache already writes.
 pub fn authority_database(tenant: &TenantDb) -> std::path::PathBuf {
-    tenant.directory.join("authority.sqlite3")
+    tenant.directory.join(AUTHORITY_DATABASE)
+}
+
+/// The authority database a tenant resolves to under `root`, before the tenant cache opens it.
+///
+/// A host that must take the store's ownership claim before the tenant cache runs asks here, and
+/// the answer is the cache's own: a tenant that is not a token creates nothing, the directory is a
+/// canonical direct child of `<root>/tenants` and never a link out of it, and the leaf is the
+/// storage's regular file resolving inside that directory. A leaf that would escape is refused
+/// here — before the store opens the file, takes its lock, checkpoints or migrates anything.
+pub fn tenant_database(root: &Path, tenant: &str) -> SpokeResult<PathBuf> {
+    if !is_tenant_token(tenant) {
+        return unopenable(
+            &root.join("tenants").join(tenant),
+            &format!("{tenant:?} is not a tenant id: `^[a-z0-9][a-z0-9_-]{{0,62}}$`"),
+        );
+    }
+    let tenants = root.join("tenants");
+    if let SpokeResult::Reject(reject) = directory_leaf(&tenants) {
+        return SpokeResult::Reject(reject);
+    }
+    let tenants = match std::fs::canonicalize(&tenants) {
+        Ok(canonical) => canonical,
+        Err(error) => return unopenable(&tenants, &error.to_string()),
+    };
+    let directory = tenants.join(tenant);
+    if let SpokeResult::Reject(reject) = directory_leaf(&directory) {
+        return SpokeResult::Reject(reject);
+    }
+    match std::fs::canonicalize(&directory) {
+        Ok(canonical) if canonical == directory => {}
+        Ok(_) => {
+            return unopenable(
+                &directory,
+                "the tenant directory is a link or resolves outside the tenant root",
+            );
+        }
+        Err(error) => return unopenable(&directory, &error.to_string()),
+    }
+    let leaf = match storage_leaf(&directory, AUTHORITY_DATABASE) {
+        SpokeResult::Ok(leaf) => leaf,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match regular_file_leaf(&leaf) {
+        SpokeResult::Ok(()) => SpokeResult::Ok(leaf),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// One tenant path the storage would not open, refused exactly as the tenant cache refuses it.
+fn unopenable<T>(path: &Path, reason: &str) -> SpokeResult<T> {
+    SpokeResult::Reject(SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: format!(
+            "the tenant authority {} could not be opened: {reason}",
+            path.display()
+        ),
+        details: None,
+    })
 }
 
 /// The host's current-view policy for a served `assemble`: the same `mindcore_append_order`

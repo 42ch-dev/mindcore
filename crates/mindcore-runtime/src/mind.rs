@@ -29,9 +29,10 @@ use mindcore_base::knowledge::{
 };
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
-    AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, HostServices,
-    MindWorkflows, SpiError, SpiMindWorkflows,
+    AbsorbCandidateOutcome, ContextPack, HostServices, MindWorkflows, SpiError, SpiMindWorkflows,
 };
+#[cfg(feature = "deliberation")]
+use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
 use mindcore_spoke::carrier::ViewLayer;
 use mindcore_spoke::{
     Cognition, ContainerView, DeletedDocument, MemoryAdapter, MemoryStage, MemoryWorkflowBinding,
@@ -45,6 +46,7 @@ use mindcore_sqlite::{
     RoutedKnowledgeStore, SqliteMemoryRepository, TransactionGuard,
 };
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+#[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::{
@@ -149,6 +151,7 @@ pub struct Recall<'a> {
 /// One deliberation in plain arguments: a target and the evidence the verdict
 /// may rest on. There is no subject: the facade's `deliberate` is space-level,
 /// and the request carries the Mind's id as its assessment context.
+#[cfg(feature = "deliberation")]
 pub struct Deliberation<'a> {
     /// The cognition target being assessed.
     pub target: &'a CognitionTarget,
@@ -2663,6 +2666,7 @@ impl Mind {
     /// as holder and the Mind's id as the assessment context. The space-level
     /// revalidation and unsettled-intent checks stand where the subject-level
     /// pair would; no path chooses a subject.
+    #[cfg(feature = "deliberation")]
     pub async fn deliberate(
         &self,
         deliberation: &Deliberation<'_>,

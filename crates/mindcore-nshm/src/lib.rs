@@ -1,0 +1,23 @@
+//! The `mindcore` Native Shell module: one authenticated client over one
+//! authority root, and the independent Mind handles it opens.
+//!
+//! Every exported method is fallible and answers a typed value, so a consumer
+//! awaits it directly and reads refusals through `MindcoreClient.parseRefusal`
+//! instead of guessing at an untyped `catch`.
+
+use nsh_core::element::{Registry, native_module};
+
+mod error;
+mod services;
+mod types;
+
+pub use error::{MindcoreRefusal, RefusalProbe, SpokeRejectCode};
+pub use types::{
+    CreateMindOptions, MindHandle, MindInfo, MindStatusKind, MindcoreClient, OpenClientOptions,
+};
+
+/// `native` registers the module's classes: the single entry `"mindcore"`.
+#[native_module("mindcore")]
+fn native(registry: &mut Registry) {
+    registry.class::<MindcoreClient>().class::<MindHandle>();
+}

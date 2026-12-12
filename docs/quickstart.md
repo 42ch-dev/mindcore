@@ -3,8 +3,8 @@
 This tutorial takes you from an empty directory to a Mind that has heard something, settled it
 into a record, recalled it, written one judgment and read the `MindState` derived from it. You
 operate the Mind through `mindcore_runtime::Mind`, the facade in `mindcore-runtime` — one of the
-three ways to reach a Mind, and the one a Rust host links into its own process. The
-[README](../README.md#three-ways-to-reach-one) names the other two; [Serving a peer](serving.md)
+four ways to reach a Mind, and the one a Rust host links into its own process. The
+[README](../README.md#four-ways-to-reach-one) names the other three; [Serving a peer](serving.md)
 covers the SPOKE-peer form.
 
 It is a guided path, not a complete API reference. The record model is in
@@ -796,6 +796,45 @@ one journey after a cold reopen in
 bounded 512-row list: a caller admitted to read Knowledge gets `InternalError` beyond 512 live
 knowledge rows, a recall-only caller instead gets the pack with an empty knowledge slot, and
 pagination is not composed into it (`I-000314`).
+
+## The Native Shell form
+
+A Native Shell app reaches the same store in-process through `crates/mindcore-nshm`, which
+registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against
+the declarations `nsh check` generates; the host chooses and owns both roots it names — the
+authority database directory and, when staged writes need one, the durable journal directory.
+`MindcoreClient.open` creates `<authorityRoot>/tenants/<tenant>/` (with any missing parents)
+beneath the host's root; the nshm never creates `journalDir`, and it reads no ambient credential.
+
+```tsx
+import { MindcoreClient } from "mindcore";
+
+const client = await MindcoreClient.open({
+  authorityRoot: "/var/lib/my-host/authority",
+  tenant: "tenant_one",
+  principalId: "caller_one",
+  journalDir: "/var/lib/my-host/journal",
+});
+const mind = await client.createMind({ displayName: "First" });
+const handle = await client.openMind(mind.id);
+console.log(handle.carrierEntryId);
+await client.close();
+```
+
+Every fallible call rejects with a structured refusal; `MindcoreClient.parseRefusal` returns its
+`code`, `message` and lossless `details` (the property is absent when the authority carried none),
+or `null` for a throw that is not one. Calls on a disposed object are the one exception: Native
+Shell's destructor contract makes them throw a `TypeError` instead, so `await client.close()` is
+what releases the database for a deterministic reopen. `handle.info()` answers the Mind row
+captured when the handle opened; `await client.getMind(mindId)` reads the current row. The module's
+default closure is persistence-only: it links neither the reasoner-driven `deliberation` feature
+nor the serving transport.
+
+The headless fixture in
+[`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the consumer proof:
+`nsh check` type-checks it against the generated declarations and `nsh test` runs the lifecycle
+headless. Both resolve the Native Shell CLI and the crate versions the repository's machine-owned
+manifests and CI workflow configure.
 
 ## Run the full story
 

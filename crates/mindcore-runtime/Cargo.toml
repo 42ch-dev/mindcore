@@ -9,9 +9,14 @@ description = "The Mind facade and serving surface: one Mind's memory, knowledge
 include = ["src/**/*.rs", "src/schemas/*.json", "Cargo.toml", "LICENSE"]
 
 [features]
-default = []
-# The Connect serving surface is opt-in: the default crate links no transport.
+default = ["deliberation"]
+# The reasoner-driven settlement leg (`Mind::deliberate`); a persistence-only host turns it off.
+deliberation = ["mindcore-spi/deliberation", "mindcore-spoke/deliberation"]
+# The Connect serving surface is opt-in: the default crate links no transport. The served
+# dispatch registers and runs the deliberation route, so serving carries the leg it dispatches:
+# `default-features = false, features = ["serving"]` is the configuration hosts already declare.
 serving = [
+    "deliberation",
     "mindcore-spoke/serving",
     "mindcore-sqlite/serving",
     "dep:spoke-connect",
@@ -31,8 +36,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
 mindcore-knowledge = { path = "../mindcore-knowledge", version = "0.2.0-alpha.1" }
 mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1" }
-mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1" }
-mindcore-spoke = { path = "../mindcore-spoke", version = "0.2.0-alpha.1" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1", default-features = false }
+mindcore-spoke = { path = "../mindcore-spoke", version = "0.2.0-alpha.1", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 spoke-connect = { workspace = true, optional = true, features = ["remote-adapter"] }

@@ -10,39 +10,49 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use mindcore_base::boundary::CallerId;
-use mindcore_base::cognition::{carrier_records, CARRIER_NAMESPACE};
+#[cfg(feature = "deliberation")]
+use mindcore_base::cognition::carrier_records;
+#[cfg(feature = "deliberation")]
+use mindcore_base::cognition::CARRIER_NAMESPACE;
 use mindcore_base::ids::{SpaceId, SubjectId};
 use mindcore_base::ir::{
     CandidateState, MemoryGrantRow, MemoryJournalRow, MemoryRepository, ReceiptKey, ReceiptRead,
     ReceiptState,
 };
+#[cfg(feature = "deliberation")]
+use mindcore_spi::DeliberateSnapshot;
 use mindcore_spi::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
-    CapturedCandidate, CitedRecord, DeliberateSnapshot, EmbeddingIdentity, PageFact, PageVector,
-    PageVectors, RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact,
-    SpiError, WorkflowBinding,
+    CapturedCandidate, CitedRecord, EmbeddingIdentity, PageFact, PageVector, PageVectors,
+    RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact, SpiError,
+    WorkflowBinding,
 };
+#[cfg(feature = "deliberation")]
+use mindcore_sqlite::{append_cognition, read_carrier_header, read_entry, StoreError};
 use mindcore_sqlite::{
-    append_cognition, list_entries_in, read_carrier_header, read_entry, vectors, ConnectionHandle,
-    ConnectionLease, SqliteMemoryRepository, StoreError, TransactionGuard,
+    list_entries_in, vectors, ConnectionHandle, ConnectionLease, SqliteMemoryRepository,
+    TransactionGuard,
 };
 use serde_json::{json, Map, Value};
 use spoke_operations::{
     knowledge_entry_visible_to_viewpoint, SpokeReject, SpokeRejectCode, SpokeResult,
 };
+#[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::{CognitionReference, CognitionReferenceKind};
 use spoke_schemas::data::memory_candidate::PlacementScope;
 use spoke_schemas::{
     KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
-    MemoryCaptureRequest, MemoryGrant, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
+    MemoryCaptureRequest, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
     RetainedRecord,
 };
 
 use crate::admission;
 use crate::reject::Reject;
-use crate::{
-    principal_id, MemoryAdapter, MemoryStage, Tx, KNOWLEDGE_READ, KNOWLEDGE_WRITE, RECALL,
-};
+use crate::{principal_id, MemoryAdapter, MemoryStage, Tx, KNOWLEDGE_READ};
+#[cfg(feature = "deliberation")]
+use crate::{KNOWLEDGE_WRITE, RECALL};
+#[cfg(feature = "deliberation")]
+use spoke_schemas::MemoryGrant;
 
 /// Publishes one intent's file targets and confirms them: `Ok(())` only when
 /// every target's exact bytes landed at its path.
@@ -566,6 +576,7 @@ impl MemoryWorkflowBinding {
     }
 
     /// Every live-admission candidate of `space_id`, read on `tx`.
+    #[cfg(feature = "deliberation")]
     async fn space_grants(
         &self,
         tx: &mut Tx<'_>,
@@ -624,6 +635,7 @@ impl MemoryWorkflowBinding {
     /// A bound carrier is the only carrier this binding serves in its space: a
     /// holder naming any other entry is refused before any carrier read or
     /// append, so the binding's identity is enforced and not merely resolved.
+    #[cfg(feature = "deliberation")]
     fn require_bound_carrier(
         &self,
         space_id: &str,
@@ -647,6 +659,7 @@ impl MemoryWorkflowBinding {
     /// Resolved once, so the carrier read and its CAS append stay pinned to one collection. A
     /// space with no registry row is the admission refusal before any carrier access: it is as
     /// target-free as a missing grant, so a peer never learns whether the named Mind exists.
+    #[cfg(feature = "deliberation")]
     async fn admitted_collection(
         &self,
         tx: &mut Tx<'_>,
@@ -667,6 +680,7 @@ impl MemoryWorkflowBinding {
     /// The subject's own admission, rechecked inside the write transaction: the
     /// snapshot read needs it, so a grant revoked while the reasoner ran refuses
     /// the write even when the verdict cites no memory record at all.
+    #[cfg(feature = "deliberation")]
     async fn revalidate_subject(
         &self,
         transaction: &mut Tx<'_>,
@@ -1440,6 +1454,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             .map(str::to_string))
     }
 
+    #[cfg(feature = "deliberation")]
     async fn deliberate_snapshot(
         &self,
         principal: &Principal,
@@ -1511,6 +1526,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         )))
     }
 
+    #[cfg(feature = "deliberation")]
     async fn commit_cognition(
         &self,
         principal: &Principal,
@@ -1830,6 +1846,7 @@ fn decode_record(body: Value) -> Result<RetainedRecord, SpiError> {
     })
 }
 
+#[cfg(feature = "deliberation")]
 fn not_authorized(message: String) -> SpiError {
     SpiError::Settlement(Reject::not_authorized(message).into_spoke())
 }
@@ -1850,6 +1867,7 @@ fn vector_identity(identity: &EmbeddingIdentity) -> Result<String, SpiError> {
 /// The holder must be this carrier entry in the Mindcore realm: the carrier
 /// record invariant accepts nothing else. The carrier row is addressed by its
 /// own id, so the id check identifies the holder's row.
+#[cfg(feature = "deliberation")]
 fn carrier_holder(holder: &CognitionReference, entry_id: &str) -> Result<(), SpiError> {
     if holder.kind == CognitionReferenceKind::KnowledgeEntry
         && holder.namespace.as_str() == CARRIER_NAMESPACE
@@ -1915,6 +1933,7 @@ fn uncertain_commit(operation: &str, error: sqlx::Error) -> SpiError {
 /// where the write starts, so the expiry is rechecked here rather than trusted
 /// to the acquisition window. Pure in `now` so the refusal is testable without
 /// a connection.
+#[cfg(feature = "deliberation")]
 fn deadline_still_open(
     now: std::time::Instant,
     deadline: std::time::Instant,
