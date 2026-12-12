@@ -1,13 +1,15 @@
 //! The client, its Mind handles and the data they exchange with JS.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Waker};
 
 use mindcore_runtime::minds::{CreateMind, Mind as MindRecord, MindStatus};
 use mindcore_runtime::{
     CallerId, Mind, MindId, MindStore, Principal, SpokeResult, TenantAuthorities, TenantDb,
-    TenantRepos, activation, journal_dir, minds, tenant_database,
+    TenantRepos, activation, is_tenant_token, journal_dir, minds, tenant_database,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
@@ -127,7 +129,26 @@ impl Drop for MindcoreClient {
     fn drop(&mut self) {
         // A disposed client closes its handles: they read this flag, never the client's value.
         self.closed.store(true, Ordering::SeqCst);
+        // A dispose may be the host's whole teardown, and a `MindHandle` it opened keeps a
+        // connection clone alive, so the release is requested here instead of waiting for the
+        // client's value to be the last holder. The engine thread never waits for the workers:
+        // they exit and free the file claim on their own, and a host that needs the claim gone
+        // before it returns awaits `close`.
+        if let Some(state) = self.state.take() {
+            request_close(state.tenant.connection.close());
+            request_close(state.store.connection().close());
+        }
     }
+}
+
+/// Requests one connection's shutdown from a synchronous context.
+///
+/// The close future records the request on its first poll and then waits for the worker's
+/// acknowledgement; dropping it there strands neither the worker nor the file claim, so a
+/// `dispose` asks for the release without waiting for it.
+fn request_close(close: impl Future) {
+    let mut close = std::pin::pin!(close);
+    let _ = close.as_mut().poll(&mut Context::from_waker(Waker::noop()));
 }
 
 #[class]
@@ -329,7 +350,8 @@ impl MindcoreClient {
     ///
     /// Idempotent and concurrent-safe: every caller awaits the same worker exits, so any resolved
     /// `close` means the file claim is gone and a cold reopen of the same authority database in
-    /// this process succeeds.
+    /// this process succeeds. A disposed client requests that same release without waiting for it,
+    /// so a host that must reopen from the next statement awaits this instead.
     pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
             return Err(disposed("MindcoreClient"));
@@ -481,16 +503,11 @@ fn validate_text(value: &str, reason: &'static str, what: &str) -> Result<(), Js
 }
 
 /// A tenant token: the directory name the authority resolves minds under.
+///
+/// The grammar is the authority's own (`is_tenant_token`), so nshm accepts exactly the tenants the
+/// tenant cache serves and only the refusal below is this surface's.
 fn validate_tenant(tenant: &str) -> Result<(), JsError> {
-    let bytes = tenant.as_bytes();
-    let valid = bytes.split_first().is_some_and(|(first, rest)| {
-        (first.is_ascii_lowercase() || first.is_ascii_digit())
-            && tenant.len() <= 63
-            && rest.iter().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
-            })
-    });
-    if valid {
+    if is_tenant_token(tenant) {
         Ok(())
     } else {
         Err(invalid_input(

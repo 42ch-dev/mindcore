@@ -404,6 +404,62 @@ async fn a_dispose_during_close_answers_without_touching_the_dropped_client() {
         .expect("the reopened client closes");
 }
 
+#[tokio::test]
+async fn a_disposed_client_releases_the_claim_a_live_handle_would_keep() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+    create(&client, "mind_one").await;
+    // The handle keeps a clone of the store's connection, so a release that waited for the last
+    // holder would outlive the dispose.
+    let handle = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_one".to_owned())
+            .await
+            .expect("the handle opens"),
+    );
+
+    // The host tears down with dispose and never awaits close.
+    client.dispose();
+    assert!(client.is_disposed());
+    assert!(handle.with(|handle| handle.is_closed()));
+
+    // The claim is free for this process: the same file opens again, and the Mind is still there.
+    // Dispose cannot wait (it runs no async work), so the release is the two workers' own exit:
+    // the loop yields to them and fails if they never free the claim.
+    let reopened = reopen(&root).await;
+    let listed = MindcoreClient::list_minds(reopened.clone())
+        .await
+        .expect("the Mind is listed after the dispose");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|mind| mind.id.as_str())
+            .collect::<Vec<_>>(),
+        ["mind_one"]
+    );
+    MindcoreClient::close(reopened)
+        .await
+        .expect("the reopened client closes");
+}
+
+/// Opens `root` again once the disposed client's workers released it, up to a bound that only an
+/// unreleased claim reaches.
+async fn reopen(root: &Path) -> Instance<MindcoreClient> {
+    for _ in 0..1_000 {
+        match MindcoreClient::open(options(root)).await {
+            Ok(client) => return Instance::new(client),
+            Err(error) => {
+                // Only the claim of the client the test just disposed is acceptable here.
+                let (code, _, details) = refusal(error);
+                assert_eq!(code, "INTERNAL_ERROR");
+                assert_eq!(details["reason"], "STORE_ALREADY_OPEN");
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("a disposed client kept the authority claimed");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_authority_leaf_that_escapes_the_tenant_is_refused_before_the_store_opens() {
