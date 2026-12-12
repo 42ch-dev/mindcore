@@ -313,6 +313,18 @@ async fn client(root: &Path, principal: &str) -> Instance<MindcoreClient> {
     )
 }
 
+/// Ends one session the way a host does: the handle releases its Mind, then the client awaits its
+/// workers' exit and releases the store's owner token, so the next client may claim the same root.
+///
+/// Dropping the Rust values is not enough: a Native Shell instance is disposed by the engine, and
+/// a dropped client keeps the physical database claimed.
+async fn close_session(handle: Instance<MindHandle>, client: Instance<MindcoreClient>) {
+    handle.with_mut(|handle| handle.close());
+    MindcoreClient::close(client)
+        .await
+        .expect("the client closes and releases its authority database");
+}
+
 async fn open_handle(client: &Instance<MindcoreClient>, mind: &str) -> Instance<MindHandle> {
     Instance::new(
         MindcoreClient::open_mind(client.clone(), mind.to_owned())
@@ -480,8 +492,7 @@ async fn a_cursor_moves_with_its_caller_its_predicate_and_its_grants() {
         .expect("the first page reads")
         .next_cursor
         .expect("the read continues");
-    drop(owner);
-    drop(owner_client);
+    close_session(owner, owner_client).await;
 
     write_late_row(&seeded).await;
 
@@ -512,8 +523,7 @@ async fn a_cursor_moves_with_its_caller_its_predicate_and_its_grants() {
         ),
         "CURSOR_INVALID"
     );
-    drop(owner);
-    drop(owner_client);
+    close_session(owner, owner_client).await;
 
     // Another admitted caller cannot continue this caller's page, and mints its own.
     let reader_client = client(&seeded.root, READER).await;
@@ -531,8 +541,7 @@ async fn a_cursor_moves_with_its_caller_its_predicate_and_its_grants() {
         .expect("the reader's first page reads")
         .next_cursor
         .expect("the reader's read continues");
-    drop(reader);
-    drop(reader_client);
+    close_session(reader, reader_client).await;
 
     // The reader keeps read admission while the covering grant it was admitted under is replaced.
     move_reader_grant(&seeded).await;
@@ -548,6 +557,7 @@ async fn a_cursor_moves_with_its_caller_its_predicate_and_its_grants() {
         "CURSOR_INVALID",
         "a replaced covering grant moves the snapshot the cursor binds"
     );
+    close_session(reader, reader_client).await;
 }
 
 /// One context-pack request over the seeded subject, with the plan the caller plans.
@@ -677,8 +687,7 @@ async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor()
     }
 
     // A row written between the two reads moves the snapshot the cursor binds.
-    drop(handle);
-    drop(owner_client);
+    close_session(handle, owner_client).await;
     write_late_row(&seeded).await;
     let owner_client = client(&seeded.root, OWNER).await;
     let handle = open_handle(&owner_client, &seeded.mind).await;
