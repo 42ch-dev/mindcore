@@ -826,6 +826,8 @@ the declarations `nsh check` generates; the host chooses and owns both roots it 
 authority database directory and, when staged writes need one, the durable journal directory.
 `MindcoreClient.open` creates `<authorityRoot>/tenants/<tenant>/` (with any missing parents)
 beneath the host's root; the nshm never creates `journalDir`, and it reads no ambient credential.
+Its current contract is
+[`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md).
 
 ```tsx
 import { MindcoreClient } from "mindcore";

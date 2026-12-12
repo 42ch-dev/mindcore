@@ -24,7 +24,13 @@ authoritative. An nshm that opens no socket links none of it.
 
 The substrate for the nshm now supports independent store handles, bounded knowledge_list_page reads beyond the former collection cap, forward migration that preserves rows, and named refusal of a newer schema. Runtime serving transport is optional rather than part of the default dependency closure.
 
-These are substrate capabilities only. No mindcore-nshm crate, Native Shell consumer fixture, per-capability nshm feature split or Node addon retirement exists.
+These are substrate capabilities, joined by the delivered `mindcore-nshm` crate, the headless Native Shell consumer fixture and the persistence-only nshm feature split. Node addon retirement does not exist. The delivered crate satisfies the persistence-only dependency
+and host-manifest/fixture acceptance criteria. The same-name proposed record retains every
+criterion not met by that delivered subset: the consumer application's own dependency and
+create/persist/recall/settle journey, deliberate `Reasoner` execution under a deadline with
+injection and cancellation, replay provenance reconciled with the caller's intent log, darwin
+arm64 evidence, Node addon retirement and documentation naming. This implemented record does
+not mark those criteria complete.
 
 ### Implementation evidence
 

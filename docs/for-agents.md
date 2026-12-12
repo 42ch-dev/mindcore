@@ -16,6 +16,7 @@ entry: layout, checks, and documentation conventions. User-facing usage lives in
 | `crates/mindcore-runtime` | Facade, workflow composition and Connect surface assembly |
 | `crates/mindcore-daemon` | Unix-socket SPOKE host |
 | `crates/mindcore-binding` | Retired-in-proposal Node N-API addon; source retained |
+| `crates/mindcore-nshm` | Typed `"mindcore"` Native Shell module over the facade |
 | `crates/mindcore-reference` | Host-side rendering reference and probe |
 | `crates/mindcore-consumer-tests` | External consumer journeys |
 | `.agents/specs/` | Normative architecture and data contracts |
@@ -35,7 +36,11 @@ cargo fmt --all -- --check
 SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets -- -D warnings
 SQLX_OFFLINE=true cargo test --locked --workspace
 node --test tooling/ci/*.test.mjs
+(cd fixtures/native-shell-consumer && SQLX_OFFLINE=true nsh check && SQLX_OFFLINE=true nsh test)
 ```
+
+The `nshm` fixture lane is required by the CI aggregate. Use the Native Shell CLI version pinned by
+`.github/workflows/ci.yml`; the lane checks and tests the consumer fixture without deploying it.
 
 `tooling/ci/test-supervisor.sh` bounds CI test execution and captures diagnostics before
 terminating a hung process tree. CI builds workspace tests with `--no-run` under a separate
