@@ -22,7 +22,9 @@ use serde_json::{json, Map, Value};
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{mint, MindId, SpaceId};
-use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState, ReviewReceiptIr};
+use mindcore_base::ir::{
+    MemoryRepository, Placement, ReceiptKey, ReceiptRead, ReceiptState, ReviewReceiptIr,
+};
 use mindcore_base::knowledge::{
     adoption_anchor_introduced, adoption_anchor_reserved, fact_put_needs_anchor,
     source_anchor_required,
@@ -321,6 +323,83 @@ fn receipt_capabilities(operation: &str) -> Option<&'static [&'static str]> {
         "knowledge.adopt" => Some(&crate::adoption::ADOPTION_CAPABILITIES),
         _ => None,
     }
+}
+
+/// The subject and placement one retained Memory receipt's own result names, or `None` when the
+/// result names no stored row this Mind can resolve.
+///
+/// Only metadata rows are read, on the caller's own transaction, so the subject is the stored one
+/// — never a caller-supplied claim and never another subject's. A pending or failed receipt, a
+/// capture that classified nothing and a review with no record to name all answer `None`; their
+/// lookup then keeps the space-wide requirement rather than guessing a subject.
+async fn receipt_subject(
+    transaction: &mut Transaction<'_, Sqlite>,
+    space: &SpaceId,
+    operation: &str,
+    receipt: &ReviewReceiptIr,
+) -> SpokeResult<Option<(String, Placement)>> {
+    let ReceiptState::Committed { result, .. } = &receipt.state else {
+        return SpokeResult::Ok(None);
+    };
+    let Some(result) = result.as_object() else {
+        return SpokeResult::Ok(None);
+    };
+    let first = |field: &str| -> Option<&str> { result.get(field)?.as_array()?.first()?.as_str() };
+    let resolved = match operation {
+        "memory.capture" => {
+            let Some(candidate_id) = first("candidate_ids") else {
+                return SpokeResult::Ok(None);
+            };
+            match LocalExecutor::run(SqliteMemoryRepository.candidate_head(
+                transaction,
+                space,
+                candidate_id,
+            )) {
+                Ok(Some(head)) => (head.subject_id, head.capture_scope),
+                Ok(None) => return SpokeResult::Ok(None),
+                Err(_) => {
+                    return retryable_internal(
+                        "the capture receipt's candidate subject could not be read",
+                    )
+                }
+            }
+        }
+        "memory.candidates.review" => {
+            match result.get("candidate_id").and_then(Value::as_str) {
+                Some(candidate_id) => match LocalExecutor::run(
+                    SqliteMemoryRepository.candidate_head(transaction, space, candidate_id),
+                ) {
+                    Ok(Some(head)) => (head.subject_id, head.capture_scope),
+                    Ok(None) => return SpokeResult::Ok(None),
+                    Err(_) => {
+                        return retryable_internal(
+                            "the review receipt's candidate subject could not be read",
+                        )
+                    }
+                },
+                None => {
+                    let Some(record_id) = first("record_ids") else {
+                        return SpokeResult::Ok(None);
+                    };
+                    match LocalExecutor::run(SqliteMemoryRepository.record_head(
+                        transaction,
+                        space,
+                        record_id,
+                    )) {
+                        Ok(Some(head)) => (head.subject_id, head.scope),
+                        Ok(None) => return SpokeResult::Ok(None),
+                        Err(_) => {
+                            return retryable_internal(
+                                "the review receipt's record subject could not be read",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        _ => return SpokeResult::Ok(None),
+    };
+    SpokeResult::Ok(Some(resolved))
 }
 
 /// The caller key every gated Knowledge write requires: `1` to [`MAX_KEY_BYTES`] bytes with no
@@ -2453,9 +2532,12 @@ impl Mind {
     /// sweep reclaimed reads as absent rather than as a second answer.
     ///
     /// The live Mind admission, the operation's own capability coverage and the receipt read share
-    /// one deferred transaction, so a grant revoked before it refuses before any row is read and no
-    /// receipt answers under coverage its write path no longer holds. A name this surface never
-    /// filed is the caller's own input mistake, refused `INVALID_INPUT`.
+    /// one deferred transaction, so no receipt answers under coverage its write path no longer
+    /// holds. The subject-scoped Memory operations admit the receipt under the subject its stored
+    /// result names, resolved from the same transaction's metadata rows; a fresh key has no receipt
+    /// to disclose and a result that names no resolvable subject keeps the space-wide requirement,
+    /// so it fails closed for a subject-scoped grant rather than guessing a subject. A name this
+    /// surface never filed is the caller's own input mistake, refused `INVALID_INPUT`.
     pub async fn memory_write_receipt(
         &self,
         operation: &str,
@@ -2504,23 +2586,81 @@ impl Mind {
                 return SpokeResult::Reject(reject);
             }
         }
-        if let Err(error) = self
-            .adapter
-            .require_space_grants(
-                &mut guard,
-                &principal(&self.caller),
-                self.row.id.as_str(),
-                capabilities,
-            )
-            .await
-        {
+        // The Memory operations write under a subject's own coverage, so a retained receipt is
+        // admitted under the subject its stored result names. A fresh key has no receipt to
+        // disclose, and a result that names no resolvable subject keeps the space-wide
+        // requirement, so such a receipt fails closed for a subject-scoped grant instead of
+        // guessing a subject.
+        let subject_scoped = matches!(operation, "memory.capture" | "memory.candidates.review");
+        let retained = if subject_scoped {
+            match LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key)) {
+                Ok(Some(ReceiptRead::Retained(receipt))) => Some(receipt),
+                Ok(Some(ReceiptRead::Evicted { .. })) => None,
+                Ok(None) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Ok(None);
+                }
+                Err(_) => {
+                    let _ = guard.rollback().await;
+                    return retryable_internal("the memory receipt could not be read");
+                }
+            }
+        } else {
+            None
+        };
+        let admission = match (&retained, subject_scoped) {
+            (Some(receipt), true) => {
+                match receipt_subject(&mut guard, &key.space, operation, receipt).await {
+                    SpokeResult::Ok(Some((subject_id, placement))) => {
+                        self.adapter
+                            .require_receipt_grants(
+                                &mut guard,
+                                &principal(&self.caller),
+                                self.row.id.as_str(),
+                                &subject_id,
+                                &placement,
+                                capabilities,
+                            )
+                            .await
+                    }
+                    SpokeResult::Ok(None) => {
+                        self.adapter
+                            .require_space_grants(
+                                &mut guard,
+                                &principal(&self.caller),
+                                self.row.id.as_str(),
+                                capabilities,
+                            )
+                            .await
+                    }
+                    SpokeResult::Reject(reject) => {
+                        let _ = guard.rollback().await;
+                        return SpokeResult::Reject(reject);
+                    }
+                }
+            }
+            _ => {
+                self.adapter
+                    .require_space_grants(
+                        &mut guard,
+                        &principal(&self.caller),
+                        self.row.id.as_str(),
+                        capabilities,
+                    )
+                    .await
+            }
+        };
+        if let Err(error) = admission {
             let _ = guard.rollback().await;
             return match error {
                 SpiError::Settlement(reject) => SpokeResult::Reject(reject),
                 other => retryable_internal(format!("the receipt admission failed: {other}")),
             };
         }
-        let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key));
+        let read = match retained {
+            Some(receipt) => Ok(Some(ReceiptRead::Retained(receipt))),
+            None => LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key)),
+        };
         let _ = guard.rollback().await;
         match read {
             Ok(Some(ReceiptRead::Retained(receipt))) => {

@@ -1164,10 +1164,6 @@ fn four_write_boundaries_are_present() {
                 "route_recall",
                 "page_fact",
                 "snapshot_fact",
-                // The bounded context read pins, ranks and releases on the same reads as
-                // `recall_context`; the pack is the pure byte rule a release applies to the
-                // streamed entries. Neither writes.
-                "recall_context_with_plan",
                 // The Knowledge pack rule the release mirrors: whole entries only, in sequence
                 // order, one token per serialized byte. A pure function over its arguments.
                 "pack_knowledge",

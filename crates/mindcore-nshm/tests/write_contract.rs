@@ -28,6 +28,7 @@ const CELL: &str = "cell_one";
 const MIND: &str = "mn_q07";
 const OTHER_MIND: &str = "mn_q07_other";
 const SUBJECT: &str = "subject_one";
+const OTHER_SUBJECT: &str = "subject_two";
 const DOCUMENT: &str = "spec.notes";
 const ENTRY: &str = "ke_notes";
 const CELL_ENTRY: &str = "ke_cell_notes";
@@ -103,6 +104,30 @@ fn refusal(error: JsError) -> (String, String, JsonValue) {
 fn refused(error: JsError) -> (String, JsonValue) {
     let (code, _, details) = refusal(error);
     (code, details)
+}
+
+/// One subject-scoped grant, least-privilege: the named capabilities on one subject, with access
+/// to its shared rows.
+fn subject_grant_input(
+    principal: &str,
+    capabilities: &[&str],
+    subject: &str,
+    key: &str,
+) -> GrantIssueInput {
+    GrantIssueInput {
+        shared_access: Some(true),
+        subject_id: Some(subject.to_owned()),
+        ..grant_input(principal, capabilities, key)
+    }
+}
+
+/// One cell handle over the host's authority store.
+async fn open_as(host: &Host, principal: &str) -> Instance<MindHandle> {
+    Instance::new(
+        MindcoreClient::open_mind_as(host.client.clone(), MIND.to_owned(), principal.to_owned())
+            .await
+            .expect("the granted cell opens"),
+    )
 }
 
 fn capture_input(key: &str, text: &str) -> CaptureWriteRequest {
@@ -220,6 +245,26 @@ async fn capture(host: &Host, key: &str, text: &str) -> CaptureWriteResult {
     MindHandle::capture(host.handle.clone(), capture_input(key, text))
         .await
         .expect("the capture settles")
+}
+
+/// One capture of another subject, for the grants that must never cross.
+fn capture_input_for(key: &str, subject: &str, text: &str) -> CaptureWriteRequest {
+    CaptureWriteRequest {
+        subject: subject.to_owned(),
+        ..capture_input(key, text)
+    }
+}
+
+/// One registered subject beyond the suite's own.
+async fn register(host: &Host, subject: &str) {
+    MindHandle::ensure_subject(
+        host.handle.clone(),
+        EnsureSubjectInput {
+            subject_id: subject.to_owned(),
+        },
+    )
+    .await
+    .expect("the subject registers");
 }
 
 /// One receipt lookup through a handle.
@@ -1632,4 +1677,250 @@ async fn a_revoked_handle_answers_authorization_before_interpreting_its_input() 
         .expect_err("the carrier mismatch is never interpreted first"),
     );
     assert_eq!(code, "NOT_AUTHORIZED");
+}
+
+/// F-005: a least-privilege subject-scoped capture grant runs capture, absorb and the receipt
+/// lookups their shared `memory.capture` row answers.
+#[tokio::test]
+async fn a_subject_scoped_capture_grant_captures_and_reads_its_receipt() {
+    let host = host().await;
+    registered(&host).await;
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], SUBJECT, "g-cell-capture"),
+    )
+    .await
+    .expect("the subject-scoped capture grant issues");
+    let cell = open_as(&host, CELL).await;
+
+    let captured = MindHandle::capture(
+        cell.clone(),
+        capture_input("cap-cell-subject", "silver birch bark"),
+    )
+    .await
+    .expect("the subject-scoped capture settles");
+    assert_eq!(captured.receipt.state, WriteReceiptState::Committed);
+    assert_eq!(captured.candidate_ids.len(), 1);
+    let held = receipt(&cell, WriteOperationKind::MemoryCapture, "cap-cell-subject").await;
+    assert_eq!(held.state, WriteReceiptState::Committed);
+    assert_eq!(held.receipt_id, captured.receipt.receipt_id);
+
+    let absorbed = MindHandle::absorb(
+        cell.clone(),
+        AbsorbWriteRequest {
+            idempotency_key: "abs-cell-subject".to_owned(),
+            subject: SUBJECT.to_owned(),
+            text: "silver birch bark".to_owned(),
+            context: None,
+            kind_hint: None,
+            extensions: Some(json!({
+                "mindcore": {
+                    "source_id": "docs/abs-cell-subject",
+                    "quote_span": { "start": 0, "end": "silver birch bark".len() },
+                }
+            })),
+        },
+    )
+    .await
+    .expect("the subject-scoped absorb settles");
+    assert_eq!(absorbed.receipt.state, WriteReceiptState::Committed);
+    let held_absorb = receipt(&cell, WriteOperationKind::MemoryAbsorb, "abs-cell-subject").await;
+    assert_eq!(held_absorb.receipt_id, absorbed.receipt.receipt_id);
+}
+
+/// F-005: a subject-scoped `review` + `records_write` grant decides one candidate of that subject
+/// and reads the review receipt back.
+#[tokio::test]
+async fn a_subject_scoped_review_grant_reviews_and_reads_its_receipt() {
+    let host = host().await;
+    registered(&host).await;
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], SUBJECT, "g-cell-capture-review"),
+    )
+    .await
+    .expect("the capture grant issues");
+    let cell = open_as(&host, CELL).await;
+    let captured = MindHandle::capture(
+        cell.clone(),
+        capture_input("cap-cell-review", "silver birch bark"),
+    )
+    .await
+    .expect("the capture settles");
+    let candidate = captured.candidate_ids[0].clone();
+
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["review", "records_write"], SUBJECT, "g-cell-review"),
+    )
+    .await
+    .expect("the subject-scoped review grant issues");
+    let reviewed = MindHandle::review(cell.clone(), review_input("rev-cell-subject", &candidate))
+        .await
+        .expect("the subject-scoped review settles");
+    assert_eq!(reviewed.outcome, "promoted");
+    let held = receipt(
+        &cell,
+        WriteOperationKind::MemoryCandidatesReview,
+        "rev-cell-subject",
+    )
+    .await;
+    assert_eq!(held.state, WriteReceiptState::Committed);
+    assert_eq!(held.receipt_id, reviewed.receipt.receipt_id);
+    assert_eq!(held.provenance.artifact_ids, reviewed.record_ids);
+}
+
+/// F-005: another subject's live grant with the same capability never authorizes this subject's
+/// receipt, and still serves its own subject.
+#[tokio::test]
+async fn a_live_grant_on_another_subject_never_reads_this_subjects_receipt() {
+    let host = host().await;
+    registered(&host).await;
+    register(&host, OTHER_SUBJECT).await;
+    let captured_grant = MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], SUBJECT, "g-cell-capture-a"),
+    )
+    .await
+    .expect("the subject A grant issues");
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], OTHER_SUBJECT, "g-cell-capture-b"),
+    )
+    .await
+    .expect("the subject B grant issues");
+    let cell = open_as(&host, CELL).await;
+    MindHandle::capture(
+        cell.clone(),
+        capture_input("cap-cell-a", "silver birch bark"),
+    )
+    .await
+    .expect("the subject A capture settles");
+
+    MindHandle::revoke_grant(
+        host.handle.clone(),
+        GrantRevokeInput {
+            grant_id: captured_grant.grant_id,
+            expected_revision: 1,
+            idempotency_key: "grv-cell-capture-a".to_owned(),
+        },
+    )
+    .await
+    .expect("the subject A grant is revoked");
+
+    // The subject B grant is live and carries the same capability; it covers only B.
+    let (code, details) = refused(
+        MindHandle::write_receipt(
+            cell.clone(),
+            WriteReceiptQuery {
+                operation: WriteOperationKind::MemoryCapture,
+                idempotency_key: "cap-cell-a".to_owned(),
+                request_digest: None,
+            },
+        )
+        .await
+        .expect_err("subject B's grant reads no subject A receipt"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED", "{details:?}");
+
+    let captured_b = MindHandle::capture(
+        cell.clone(),
+        capture_input_for("cap-cell-b", OTHER_SUBJECT, "silver birch bark"),
+    )
+    .await
+    .expect("the subject B capture settles");
+    let held_b = receipt(&cell, WriteOperationKind::MemoryCapture, "cap-cell-b").await;
+    assert_eq!(held_b.receipt_id, captured_b.receipt.receipt_id);
+}
+
+/// F-005: a revoked or expired subject grant refuses `NOT_AUTHORIZED` before any stored result
+/// answers, even while another live grant keeps the handle admitted.
+#[tokio::test]
+async fn a_revoked_or_expired_subject_grant_reads_no_receipt() {
+    let host = host().await;
+    registered(&host).await;
+    register(&host, OTHER_SUBJECT).await;
+    let revoked = MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], SUBJECT, "g-cell-revoke-a"),
+    )
+    .await
+    .expect("the subject A grant issues");
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], OTHER_SUBJECT, "g-cell-revoke-b"),
+    )
+    .await
+    .expect("the subject B grant keeps the handle admitted");
+    let cell = open_as(&host, CELL).await;
+    MindHandle::capture(
+        cell.clone(),
+        capture_input("cap-cell-revoked", "silver birch bark"),
+    )
+    .await
+    .expect("the subject A capture settles");
+    MindHandle::revoke_grant(
+        host.handle.clone(),
+        GrantRevokeInput {
+            grant_id: revoked.grant_id,
+            expected_revision: 1,
+            idempotency_key: "grv-cell-revoke-a".to_owned(),
+        },
+    )
+    .await
+    .expect("the subject A grant is revoked");
+    let (code, details) = refused(
+        MindHandle::write_receipt(
+            cell.clone(),
+            WriteReceiptQuery {
+                operation: WriteOperationKind::MemoryCapture,
+                idempotency_key: "cap-cell-revoked".to_owned(),
+                request_digest: None,
+            },
+        )
+        .await
+        .expect_err("a revoked subject grant reads no receipt"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED", "{details:?}");
+
+    // Expiry: the grant row lapses while the other subject's live grant keeps admission alive.
+    let expiring = MindHandle::issue_grant(
+        host.handle.clone(),
+        subject_grant_input(CELL, &["capture"], SUBJECT, "g-cell-expire-a"),
+    )
+    .await
+    .expect("the subject A grant re-issues");
+    MindHandle::capture(
+        cell.clone(),
+        capture_input("cap-cell-expired", "silver birch bark"),
+    )
+    .await
+    .expect("the subject A capture settles");
+    {
+        let (_authorities, tenant) = tenant_authority(&host.root).await;
+        let mut lease = tenant
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant connection");
+        sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE grant_id = ?")
+            .bind("2000-01-01T00:00:00Z")
+            .bind(&expiring.grant_id)
+            .execute(&mut *lease)
+            .await
+            .expect("the subject A grant expires");
+    }
+    let (code, details) = refused(
+        MindHandle::write_receipt(
+            cell.clone(),
+            WriteReceiptQuery {
+                operation: WriteOperationKind::MemoryCapture,
+                idempotency_key: "cap-cell-expired".to_owned(),
+                request_digest: None,
+            },
+        )
+        .await
+        .expect_err("an expired subject grant reads no receipt"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED", "{details:?}");
 }

@@ -171,14 +171,21 @@ key, never by a blind retry, and neither is ever reported as committed.
 
 `memory_write_receipt(operation, key)`, `document_write_receipt(key, digest)` and
 `knowledge_write_receipt(key, digest)` read one receipt back under the handle's own Mind and
-principal. Each runs the handle's live Mind admission first, so a revoked or missing grant answers the
-fixed `NOT_AUTHORIZED` before any receipt row is read, and a plain `Mind::open` handle, which carries
-no authenticated frame, answers the same refusal. `memory_write_receipt` also requires the live
-capability the queried operation's own write path requires — `capture`, `review` +
-`records_write`, `knowledge_write`, or the adoption pair `knowledge_write` + `knowledge_read` — on
-the same deferred transaction that then reads the row, so a caller left holding only an unrelated
-grant in the same Mind reads no receipt, and an operation name this surface never filed is refused
-`INVALID_INPUT`. A key this principal never used, or one another
+principal. Each runs the handle's live Mind admission first, so a handle whose last grant is revoked
+or missing answers the fixed `NOT_AUTHORIZED` before any receipt row is read, and a plain
+`Mind::open` handle, which carries no authenticated frame, answers the same refusal.
+`memory_write_receipt` also requires the live capability the queried operation's own write path
+requires — `capture`, `review` + `records_write`, `knowledge_write`, or the adoption pair
+`knowledge_write` + `knowledge_read` — on the same deferred transaction that reads the row, so a
+caller left holding only an unrelated grant in the same Mind reads no receipt, and an operation
+name this surface never filed is refused `INVALID_INPUT`. For `memory.capture` and
+`memory.candidates.review` that coverage is resolved from the stored receipt itself: the capture
+result's candidate, or the review's candidate or record, names the subject and placement, and the
+lookup admits a space-wide grant or a live grant on that same subject with the placement's shared
+and context coverage — a live grant on another subject never admits it. A result that names no
+resolvable subject — pending, failed, a capture that classified nothing, a review with no record to
+name, or a reclaimed body — keeps the space-wide requirement, so it answers no subject-scoped grant
+rather than guessing a subject. A key this principal never used, or one another
 principal used, answers no receipt at all: existence and digest stay undisclosed. A supplied digest
 that disagrees with the stored one is the same `IdempotencyConflict`. The Native Shell boundary
 projects both stores into one `WriteReceipt` and `WriteProvenance` shape — `principalId`, `mindId`,
