@@ -23,8 +23,9 @@ permissions:
 jobs:
 # A pull request or merge-queue entry whose changed files (against the merge base
 # of its head and its base) are all documentation cannot change the result of
-# `lint`, `tooling` or `tests`: they check Rust sources, manifests, migrations and
-# tooling scripts, none of which read Markdown or the architecture assets.
+# `lint`, `tooling`, `tests` or `nshm`: they check Rust sources, manifests,
+# migrations, tooling scripts and the consumer fixture, none of which read
+# Markdown or the architecture assets.
 # `corpus` does read Markdown — it lints `.agents/specs` and `.agents/adr` — so it
 # runs on every pull request, merge group and main push, pure documentation
 # included (issue #169): a malformed spec or ADR must fail before merge, not after.
@@ -43,10 +44,10 @@ jobs:
 # classifier, or any other path is not pure documentation. While the gate itself
 # is being rolled out the base does not carry it yet; the job then applies the
 # same allowlist from this workflow definition, never from a file in the head's
-# tree. `lint`, `tooling` and `tests` each skip only when the detector's job
-# succeeded and its output is exactly `true`; a failed, cancelled or skipped
+# tree. `lint`, `tooling`, `tests` and `nshm` each skip only when the detector's
+# job succeeded and its output is exactly `true`; a failed, cancelled or skipped
 # detector, or a missing output, runs them. `rust` keeps the required check name
-# and is now only an aggregate: it needs all four jobs and succeeds solely when
+# and is now only an aggregate: it needs all five jobs and succeeds solely when
 # every lane succeeded, or when every lane was skipped behind that proven verdict.
 #
 # This job runs on a pull request and on a merge-queue entry, the two events that
@@ -127,8 +128,10 @@ jobs:
             )"
           fi
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
-  # The three lanes below are independent: none needs another, so a code change
-  # starts all of them at once and each restores the same Rust cache namespace.
+  # The three lanes below — `lint`, `tooling` and `tests` — are independent: none
+  # needs another, so a code change starts all of them at once and each restores
+  # the same Rust cache namespace. `nshm` is independent of them for the same
+  # reason and skips on the identical docs-only verdict.
   lint:
     needs: docs-only
     # A prerequisite that fails or is skipped must still let the lane run;
