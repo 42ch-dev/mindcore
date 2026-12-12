@@ -306,8 +306,10 @@ pub(crate) fn disposed(class: &str) -> JsError {
 /// The refusal a store that would not open, close or serve its connection answers.
 ///
 /// `reason` is the operation's own; a refusal the storage classifies keeps the storage's shape: a
-/// closed owner keeps `STORE_ALREADY_OPEN`, a schema this build cannot serve keeps its own code and
-/// metadata, and an elapsed deadline is retryable rather than terminal.
+/// closed owner keeps `STORE_ALREADY_OPEN`, a schema this build cannot serve keeps the storage
+/// envelope (`INVALID_STATUS` plus `details.kind` and schema versions), and an elapsed deadline is
+/// retryable rather than terminal. `INVALID_STATUS` with a schema `details.kind` is the documented
+/// schema-mismatch signal; it is not an invitation to retry with a different status.
 pub(crate) fn store_refusal(reason: &'static str, error: StoreError) -> JsError {
     match error {
         // The authority's own envelope: its code, message and full schema metadata, unchanged.
