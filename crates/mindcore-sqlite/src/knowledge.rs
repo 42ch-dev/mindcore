@@ -5160,6 +5160,73 @@ mod tests {
         );
     }
 
+    /// The pin folds the whole admitted sequence without decoding a page or hydrating one: a
+    /// regression that observes the two costs the release pays and the pin may not.
+    ///
+    /// The counts are thread-local and reset by this test alone, so a parallel test in the same
+    /// binary cannot move them. A pin that built a page, or that hydrated one to fold the digest,
+    /// would fail here while still answering the right digest — which is exactly the shape the
+    /// contract forbids.
+    #[tokio::test]
+    async fn knowledge_entry_page_pin_folds_without_packing_or_hydrating_a_page() {
+        let (_temp, store) = page_fixture(513, "character").await;
+        let scope = scope_of("wren");
+        reset_observed_pages();
+
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let pinned = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: None,
+                    grant_revisions: &[],
+                },
+            )
+            .await,
+            "the pin",
+        );
+        let _ = tx.rollback().await;
+        assert_eq!(
+            observed_pages(),
+            (0, 0),
+            "the pin decodes, admits and folds one row at a time: no page, no hydration"
+        );
+
+        // The release pays both costs, and still folds the digest the pin fixed.
+        let mut tx = lease.begin().await.expect("begin");
+        let released = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 7,
+                    after_entry_id: None,
+                    budget: usize::MAX,
+                },
+            )
+            .await,
+            "the release",
+        );
+        let _ = tx.rollback().await;
+        let (packed, hydrated) = observed_pages();
+        assert!(
+            packed >= 513 / 7 && hydrated > 0,
+            "the release packs and hydrates bounded pages: {packed} pages, {hydrated} hydrated"
+        );
+        assert_eq!(
+            released.snapshot_digest, pinned.snapshot_digest,
+            "the release folds the digest a page and a pin both bind"
+        );
+        assert_eq!(released.entries.len(), 513, "every admitted row is packed");
+    }
+
     /// A page step outside `1..=512` is the caller's own input error, and a cursor whose snapshot
     /// moved is refused rather than silently restarted.
     #[tokio::test]
@@ -5744,14 +5811,107 @@ fn serialized_len(entry: &KnowledgeEntry) -> SpokeResult<usize> {
     }
 }
 
+// Test-only observation of the two costs a pin must never pay: hydrating a decoded page, and
+// holding a decoded page at all. Both are thread-local, so a parallel test in the same binary
+// cannot move the counter a regression reads.
+#[cfg(test)]
+thread_local! {
+    static PACKED_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HYDRATED_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The `(packed, hydrated)` page counts this thread observed since it was last reset.
+#[cfg(test)]
+fn observed_pages() -> (usize, usize) {
+    (
+        PACKED_PAGES.with(std::cell::Cell::get),
+        HYDRATED_PAGES.with(std::cell::Cell::get),
+    )
+}
+
+/// Start this thread's page counts over: a regression counts only its own read.
+#[cfg(test)]
+fn reset_observed_pages() {
+    PACKED_PAGES.with(|count| count.set(0));
+    HYDRATED_PAGES.with(|count| count.set(0));
+}
+
+/// One live row's admission, and the only place a page, a pin and a release agree on what an
+/// admitted row is: `digest` folds the row's `(entry_id, revision)` pair in walk order, and the
+/// decoded entry is returned only to a caller that needs it.
+///
+/// The payload is the only place the disclosure record lives, so admission decodes it; the
+/// admitted set is the list's own predicate, never a read-local second rule. A withheld row folds
+/// nothing and decodes into nothing the caller can keep.
+fn admit_row(
+    digest: &mut KnowledgeDigest,
+    scope: &Scope,
+    entry_id: &str,
+    revision: i64,
+    payload: &str,
+) -> SpokeResult<Option<KnowledgeEntry>> {
+    let entry = match decode(payload) {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), scope) {
+        SpokeResult::Ok(admitted) if admitted.is_empty() => SpokeResult::Ok(None),
+        SpokeResult::Ok(_) => {
+            digest.admit(entry_id, revision);
+            SpokeResult::Ok(Some(entry))
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Fold `collection`'s admitted live non-document sequence in `entry_id ASC` order, one row at a
+/// time: a single streaming statement, one payload decode and one disclosure decision per live
+/// row, no decoded page and no cognition hydration.
+///
+/// This is the pin's walk. It retains no `KnowledgeEntry` value beyond the row being folded, so
+/// its retained memory is `O(1)` in the collection's size while it still folds the digest
+/// [`knowledge_entry_page`] carries.
+async fn fold_admitted(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    scope: &Scope,
+    digest: &mut KnowledgeDigest,
+    mut visit: impl FnMut(&str, i64, &KnowledgeEntry) -> SpokeResult<()>,
+) -> SpokeResult<()> {
+    let mut rows = sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT entry_id, revision, payload FROM knowledge_entries \
+         WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+           AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
+         ORDER BY entry_id ASC",
+    )
+    .bind(collection)
+    .fetch(&mut **tx);
+    while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+        let (entry_id, revision, payload) = match row {
+            Ok(row) => row,
+            Err(error) => return internal_error_string(&error),
+        };
+        match admit_row(digest, scope, &entry_id, revision, &payload) {
+            SpokeResult::Ok(Some(entry)) => {
+                if let SpokeResult::Reject(reject) = visit(&entry_id, revision, &entry) {
+                    return SpokeResult::Reject(reject);
+                }
+            }
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    }
+    SpokeResult::Ok(())
+}
+
 /// Visit `collection`'s admitted live non-document sequence in `entry_id ASC` order, in bounded
 /// keyset pages of `page_size` rows: one payload decode and one disclosure decision per live row,
 /// and at most `page_size` decoded entries resident at a time.
 ///
-/// `visit` sees each admitted row in sequence order, after its page was hydrated. The digest is
-/// folded in that same order, before hydration, so a pin that only folds and a release that packs
-/// fold one definition.
-async fn walk_admitted(
+/// This is the release's walk: `visit` sees each admitted row in sequence order, after its page
+/// was hydrated, so the bytes it measures are the bytes the pack carries. The digest is folded by
+/// the same [`admit_row`] the pin uses, before hydration.
+async fn page_admitted(
     tx: &mut Transaction<'_, Sqlite>,
     collection: &str,
     scope: &Scope,
@@ -5782,23 +5942,23 @@ async fn walk_admitted(
         // them: a long withheld run advances the walk instead of restarting it.
         let exhausted = rows.len() < page_size;
         let next_after = rows.last().map(|(entry_id, _, _)| entry_id.clone());
+        #[cfg(test)]
+        PACKED_PAGES.with(|count| count.set(count.get() + 1));
         let mut admitted: Vec<(String, i64)> = Vec::with_capacity(rows.len());
         let mut entries: Vec<KnowledgeEntry> = Vec::with_capacity(rows.len());
         for (entry_id, revision, payload) in rows {
-            let entry = match decode(&payload) {
-                SpokeResult::Ok(entry) => entry,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), scope) {
-                SpokeResult::Ok(admitted) if admitted.is_empty() => continue,
-                SpokeResult::Ok(_) => {}
+            match admit_row(digest, scope, &entry_id, revision, &payload) {
+                SpokeResult::Ok(Some(entry)) => {
+                    admitted.push((entry_id, revision));
+                    entries.push(entry);
+                }
+                SpokeResult::Ok(None) => {}
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
-            digest.admit(&entry_id, revision);
-            admitted.push((entry_id, revision));
-            entries.push(entry);
         }
         if !entries.is_empty() {
+            #[cfg(test)]
+            HYDRATED_PAGES.with(|count| count.set(count.get() + 1));
             if let SpokeResult::Reject(reject) =
                 hydrate_cognition_records(tx, collection, &mut entries, &SnapshotSeam::default())
                     .await
@@ -5868,11 +6028,10 @@ pub async fn knowledge_pin(
     let after = cursor.as_ref().map(|cursor| cursor.after_entry_id.clone());
     let mut digest = KnowledgeDigest::new(query.collection, &predicate);
     let mut saw_after = after.is_none();
-    let walked = walk_admitted(
+    let walked = fold_admitted(
         tx,
         query.collection,
         query.scope,
-        SERVED_KNOWLEDGE_LIST_LIMIT,
         &mut digest,
         |entry_id, _, _| {
             if !saw_after {
@@ -5939,7 +6098,7 @@ pub async fn knowledge_release(
     let mut digest = KnowledgeDigest::new(query.collection, &predicate);
     let mut entries = Vec::new();
     let mut tokens_used = 0usize;
-    let walked = walk_admitted(
+    let walked = page_admitted(
         tx,
         query.collection,
         query.scope,

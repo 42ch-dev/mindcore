@@ -66,8 +66,9 @@ pub struct RecallSnapshot {
 /// What a recall pin fixed about the Knowledge set, without materializing it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KnowledgePin {
-    /// The 32-byte BLAKE3 snapshot digest the read's `kp1.` cursors carry, or
-    /// `None` when this caller holds no admitted knowledge collection.
+    /// The BLAKE3 snapshot digest's first 16 bytes, encoded as 32 lowercase hex
+    /// characters — exactly the value a `kp1.` cursor carries — or `None` when
+    /// this caller holds no admitted knowledge collection.
     pub snapshot_digest: Option<String>,
     /// The admitted row a supplied `kp1.` cursor named: the release packs the
     /// sequence that follows it.
