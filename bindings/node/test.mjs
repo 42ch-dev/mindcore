@@ -325,8 +325,17 @@ describe('the in-process binding', () => {
       },
     );
 
-    // A missing or non-string key is the same structured refusal, not a napi TypeError.
+    // Every required positional key gets the same structured refusal, not a napi TypeError.
     for (const key of [undefined, 42]) {
+      await assert.rejects(
+        () => mind.review('candidate-missing', { kind: 'reject' }, key),
+        (error) => {
+          assert.ok(error instanceof MindcoreError);
+          assert.equal(error.code, 'INVALID_INPUT');
+          assert.equal(error.details.reason, 'IDEMPOTENCY_KEY_INVALID');
+          return true;
+        },
+      );
       await assert.rejects(
         () => mind.knowledgePut(written, baseRevision, key),
         (error) => {
