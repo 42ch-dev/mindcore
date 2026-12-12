@@ -10,6 +10,7 @@ Current-state specifications of the Mindcore repository. Each page describes the
 | [`architecture/serving-principal-routing.md`](architecture/serving-principal-routing.md) | Per-principal route map, carrier admission and the recall knowledge slot |
 | [`architecture/daemon-kernel.md`](architecture/daemon-kernel.md) | The sidecar daemon: config, the store lock, framing, lifecycle, composition and shutdown |
 | [`architecture/native-binding.md`](architecture/native-binding.md) | The napi-rs binding: exported surface, the result object, declarations and addon loading |
+| [`architecture/native-shell-module.md`](architecture/native-shell-module.md) | The typed `"mindcore"` Native Shell module: client and handle lifecycles, refusals, paged reads, keyed writes and the headless consumer fixture |
 | [`architecture/spoke-standardisation-cohort.md`](architecture/spoke-standardisation-cohort.md) | SPOKE 0.20 view/hydration, v1 identity, compact issuance, retained extensions and old-client conformance |
 | [`architecture/scoped-knowledge-parity.md`](architecture/scoped-knowledge-parity.md) | Shared scoped Knowledge facade, native binding/Node surface and the three-form parity oracle |
 | [`architecture/serving-seam.md`](architecture/serving-seam.md) | Signed Connect serving: Knowledge face, workflow tools, and the store shape they require |

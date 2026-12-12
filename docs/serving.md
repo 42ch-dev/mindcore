@@ -35,7 +35,8 @@ in-process module a Native Shell engine links, exporting the typed `"mindcore"` 
 imports and nothing beneath it. The host owns the authority root (and the durable journal root
 when a staged write needs one), supplies the tenant and the authenticated principal, and decides
 when to `await client.close()`; the nshm opens no socket, reads no ambient credential and keeps no
-global registry.
+global registry. Its current contract is
+[`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md).
 
 Its writes are the facade's, keyed and receipted: `capture`, `review`, `absorb`, `adopt`,
 `knowledgePut`, `knowledgePutCarrier` and `writeDocument` each require an `idempotencyKey` of `1` to
