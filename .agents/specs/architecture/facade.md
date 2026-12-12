@@ -143,10 +143,11 @@ the composed code's, not a second vocabulary:
   its stored concurrency bound is out of range, all before any role call.
 
 Only the live-grant refusals are blanket: a handle without the authenticated composition, or one
-whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input beyond the caller key's
-own domain is interpreted, since a receipted write judges its key before it opens any transaction.
-Every source-import entry point reads that grant before it interprets the run id, the methodology,
-the import or the bound.
+whose grant is gone, answers the one fixed `NOT_AUTHORIZED` in place of the input's own refusal.
+Ordering is per write: `adopt` reads the live grant before it judges the caller key, so a revoked
+handle learns nothing about the route, the source or the key it named, while every other keyed write
+judges its key before the transaction that reads the grant opens. Every source-import entry point
+reads that grant before it interprets the run id, the methodology, the import or the bound.
 
 ### Idempotent writes and receipts
 

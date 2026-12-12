@@ -207,10 +207,11 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
   `cargo build -p mindcore-binding`。
 - **Native Shell 形态是带类型的，且只做持久化。** `crates/mindcore-nshm` 注册一个 `"mindcore"`
   nshm：`MindcoreClient`（由宿主持有 authority root、tenant 与已认证 principal）以及它打开的
-  `MindHandle`，其中包含 cell principal 通过 `openMindAs` 打开的、带授权的独立句柄。每个写操作都
-  必须携带 key：`capture`、`review`、`absorb`、`adopt`、`knowledgePut`、`knowledgePutCarrier` 与
-   `writeDocument` 要求 `idempotencyKey` 并回答一份带 provenance 的 receipt；`writeReceipt` 只在
-  句柄自身的 principal 与 Mind 下解析 key；`issueGrant`、`listGrants` 与 `revokeGrant` 已导出。
+  `MindHandle`，其中包含 cell principal 通过 `openMindAs` 打开的、带授权的独立句柄。需要 key 的
+  写操作——`capture`、`review`、`absorb`、`adopt`、`knowledgePut`、`knowledgePutCarrier` 与
+  `writeDocument`——要求 `idempotencyKey` 并回答一份带 provenance 的 receipt；`issueGrant` 与
+  `revokeGrant` 同样需要 key，但不回答 `WriteReceipt`；`ensureSubject` 不带 key。`writeReceipt`
+  只在句柄自身的 principal 与 Mind 下解析 key；`listGrants` 与上述操作一并导出。
   `adopt` 只从宿主在打开时配置的 `adoptionRoute`（`{ scopeId, sourceCollection }`）拷贝，未配置时
   回答 `NOT_AUTHORIZED`，请求本身永远不选择来源。
   `MindcoreClient.parseRefusal` 原样保留拒绝的 `code` 与 `details`，默认闭包既不链接

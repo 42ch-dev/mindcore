@@ -1,10 +1,13 @@
 //! The writes a Mind handle answers with: one caller key, one durable receipt, one provenance.
 //!
-//! Every write here requires an `idempotencyKey` (`1` to `128` bytes, no control characters) and
-//! answers the receipt the authority settled under it. A repeated key replays the answer its
-//! receipt already holds (`replayed: true`) and creates nothing; the same key carrying a different
-//! request answers `IDEMPOTENCY_CONFLICT`, and a settlement the authority cannot classify stays
-//! `OUTCOME_UNCERTAIN` instead of being reported as committed.
+//! The keyed receipt writes here — `capture`, `review`, `absorb`, `adopt`, `knowledge_put`,
+//! `knowledge_put_carrier` and `write_document` — require an `idempotencyKey` (`1` to `128` bytes,
+//! no control characters) and answer the receipt the authority settled under it. `issue_grant` and
+//! `revoke_grant` are keyed grant operations that answer no `WriteReceipt`, and `ensure_subject` is
+//! unkeyed. A repeated key replays the answer its receipt already holds (`replayed: true`) and
+//! creates nothing; the same key carrying a different request answers `IDEMPOTENCY_CONFLICT`, and a
+//! settlement the authority cannot classify stays `OUTCOME_UNCERTAIN` instead of being reported as
+//! committed.
 //!
 //! The receipts come from the two stores the authority already keeps: `memory_receipts` for the
 //! Memory writes and adoptions, `write_intents` for document writes. Nothing here persists a

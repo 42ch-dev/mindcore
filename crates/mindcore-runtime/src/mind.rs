@@ -417,8 +417,8 @@ async fn retained_receipt(
     }
 }
 
-/// The caller key every gated Knowledge write requires: `1` to [`MAX_KEY_BYTES`] bytes with no
-/// control characters.
+/// The caller key every keyed write requires: `1` to [`MAX_KEY_BYTES`] bytes with no control
+/// characters.
 fn validate_idempotency_key(key: &str) -> SpokeResult<()> {
     if !key.is_empty() && key.len() <= MAX_KEY_BYTES && !key.chars().any(char::is_control) {
         return SpokeResult::Ok(());
@@ -1083,6 +1083,11 @@ impl Mind {
     /// already files one per adopted copy, and a repeated key answers the row that receipt holds.
     /// The replay flag is the port's own classification, so a copy written here is never reported
     /// as a replay and a replay never re-writes the destination.
+    ///
+    /// The live admission runs before any request field is inspected, so a revoked handle answers
+    /// the one fixed `NOT_AUTHORIZED` without learning whether a route is bound or what the request
+    /// named. The caller key is then judged before the adoption transaction opens, so an empty,
+    /// over-128-byte or control-carrying key answers `INVALID_INPUT` and adopts nothing.
     pub async fn adopt_with_receipt(
         &self,
         request: &spoke_schemas::KnowledgeAdoptRequest,
@@ -1097,21 +1102,26 @@ impl Mind {
             SpokeResult::Ok(scope) => scope,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        let Some(frame) = self.frame.as_ref() else {
+            return not_authorized();
+        };
+        // The live grant is read before any request field is judged: a revoked handle can probe
+        // neither a bound route nor the key it named.
+        if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
+            return SpokeResult::Reject(reject);
+        }
+        // The caller key is judged before the adoption transaction opens, so a bad key adopts
+        // nothing.
+        if let SpokeResult::Reject(reject) =
+            validate_idempotency_key(request.idempotency_key.as_str())
+        {
+            return SpokeResult::Reject(reject);
+        }
         if request.destination_scope_id.as_str() != self.row.id.as_str() {
             return not_authorized();
         }
         if request.source_scope_id.as_str() != route.scope_id {
             return not_authorized();
-        }
-        let Some(frame) = self.frame.as_ref() else {
-            return not_authorized();
-        };
-        // The caller key is judged before the adoption transaction opens, so a bad key adopts
-        // nothing; the route and destination checks above stay ahead of it.
-        if let SpokeResult::Reject(reject) =
-            validate_idempotency_key(request.idempotency_key.as_str())
-        {
-            return SpokeResult::Reject(reject);
         }
         let service = crate::adoption::AdoptionService::new(Arc::clone(port.authorities()), route);
         match service
@@ -1156,7 +1166,11 @@ impl Mind {
 
     /// [`Self::write_document`] carrying whether this call replayed a persisted receipt instead of
     /// writing. The flag is the gate's own: the call that wrote the receipt reports `false`, and a
-    /// repeat that staged nothing reports `true`, so no answer is attributed from a second lookup.
+    /// repeat whose terminal receipt already stood on arrival reports `true`, so no answer is
+    /// attributed from a second lookup.
+    ///
+    /// The caller key is judged first: an empty, over-128-byte or control-carrying key refuses
+    /// `INVALID_INPUT` before the grant read opens a transaction, so a refused key stages nothing.
     pub async fn write_document_with_receipt(
         &self,
         document: &crate::ingest::SourceDocument,
@@ -3360,6 +3374,9 @@ impl Mind {
     /// the staging transaction, a repeated key reports the receipt that transaction already holds,
     /// and an in-flight staging is settled and read back before its settlement commits. The
     /// returned receipt is therefore the committed row itself, never a lookup after the write.
+    ///
+    /// The caller key is judged first: an empty, over-128-byte or control-carrying key refuses
+    /// `INVALID_INPUT` before any transaction opens, so a refused review stages nothing.
     pub async fn review_with_receipt(
         &self,
         candidate_id: &str,

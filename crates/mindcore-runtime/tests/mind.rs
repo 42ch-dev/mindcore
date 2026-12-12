@@ -6870,6 +6870,66 @@ async fn a_revoked_knowledge_grant_refuses_before_the_source_revision_is_read() 
     );
 }
 
+/// A revoked handle cannot probe the adoption route with a malformed key either: the live grant is
+/// read before the route, source, destination or key domain, so a matching and a mismatching
+/// request answer the same fixed `NOT_AUTHORIZED` and nothing is written.
+#[tokio::test]
+async fn a_revoked_handle_cannot_probe_the_route_with_a_malformed_adopt_key() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let destination =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let source_before = collection_rows(&fixture.store, SOURCE_COLLECTION).await;
+    let destination_before = collection_rows(&fixture.store, &destination).await;
+
+    let listed = value_of(&ok(handle.list_grants(&grants_list(&fixture.mind)).await));
+    let grant_id = listed["grants"]
+        .as_array()
+        .expect("a grant page")
+        .iter()
+        .find(|grant| grant["principal_id"] == OWNER)
+        .and_then(|grant| grant["grant_id"].as_str())
+        .expect("the owner's grant")
+        .to_owned();
+    ok(handle
+        .revoke_grant(&grant_revoke(&fixture.mind, &grant_id, 1, "g-revoke-key"))
+        .await);
+
+    let mut matching = adopt_request("ke_shared", 1);
+    matching.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    matching.idempotency_key = "bad\nkey".parse().expect("an idempotency key");
+    let mut other_source = matching.clone();
+    other_source.source_scope_id = "spc_other".parse().expect("a foreign source");
+    let mut other_destination = matching.clone();
+    other_destination.destination_scope_id =
+        "spc_elsewhere".parse().expect("a foreign destination");
+
+    let refused = reject_of(handle.adopt(&matching).await);
+    assert_eq!(refused.code, SpokeRejectCode::NotAuthorized);
+    assert!(refused.details.is_none(), "{refused:?}");
+    assert_eq!(
+        reject_of(handle.adopt(&other_source).await),
+        refused,
+        "the refusal names nothing the request inspected"
+    );
+    assert_eq!(
+        reject_of(handle.adopt(&other_destination).await),
+        refused,
+        "the refusal names nothing the request inspected"
+    );
+
+    assert_eq!(
+        collection_rows(&fixture.store, SOURCE_COLLECTION).await,
+        source_before,
+        "a refused adoption reads no source row"
+    );
+    assert_eq!(
+        collection_rows(&fixture.store, &destination).await,
+        destination_before,
+        "a revoked caller with a bad key writes nothing"
+    );
+}
+
 #[tokio::test]
 async fn an_admitted_caller_still_learns_a_zero_source_revision_is_invalid() {
     let fixture = knowledge_fixture().await;

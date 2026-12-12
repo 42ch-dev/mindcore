@@ -235,10 +235,11 @@ version policy behind it is [SemVer](docs/semver.md).
 - **The Native Shell form is typed and persistence-only.** `crates/mindcore-nshm` registers one
   `"mindcore"` nshm: `MindcoreClient` (a host-owned authority root, tenant and authenticated
   principal) and the `MindHandle`s it opens, a cell principal's own granted handle through
-  `openMindAs` included. Every write is keyed: `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
-  `knowledgePutCarrier` and `writeDocument` require an `idempotencyKey` and answer one receipt with
-  its provenance, `writeReceipt` resolves a key only under the handle's own principal and Mind, and
-  `issueGrant`, `listGrants` and `revokeGrant` are exported. `adopt` copies from the host's own
+  `openMindAs` included. The keyed writes — `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
+  `knowledgePutCarrier` and `writeDocument` — require an `idempotencyKey` and answer one receipt with
+  its provenance, while `issueGrant` and `revokeGrant` take a key but answer no `WriteReceipt` and
+  `ensureSubject` is unkeyed. `writeReceipt` resolves a key only under the handle's own principal and
+  Mind, and `listGrants` is exported alongside them. `adopt` copies from the host's own
   `adoptionRoute` (`{ scopeId, sourceCollection }`) bound at open and refuses `NOT_AUTHORIZED` without
   one, so no request ever selects a source. `MindcoreClient.parseRefusal` preserves a
   refusal's `code` and `details`, and the default closure links neither `deliberation` nor the serving
