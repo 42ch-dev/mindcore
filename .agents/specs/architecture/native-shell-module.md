@@ -78,8 +78,9 @@ collection itself.
 
 ### The handles
 
-`openMind(mindId)` and `getMind` answer `MindInfo`; `openMind` and `openMindAs` answer a
-`MindHandle`. Each handle holds its own `Mind` reference and its parent client's closed flag, with
+`createMind` and `getMind` answer `MindInfo`, and `listMinds` answers a `MindInfo` array;
+`openMind(mindId)` and `openMindAs(mindId, principalId)` answer a `MindHandle`. Each handle holds
+its own `Mind` reference and its parent client's closed flag, with
 `mindId`, `principalId`, `carrierEntryId` and `isClosed` as getters. `info()` answers the row
 snapshot taken when the handle opened; `getMind` is the current row.
 
@@ -114,8 +115,10 @@ recallContext(input: RecallContextInput): Promise<ContextPackView>
   `pageSize` in `1..=512` (default `512`). `ContextPackView` carries the packed `records`,
   `knowledge` and `tokensUsed`.
 - `KnowledgeEntryView` and `MemoryRecordView` project the typed core fields and keep the open SPOKE
-  bags (`body`, `extensions`, `scope`, `content`, `provenance`, `mindState`) as `unknown`, so no
-  field is dropped.
+  bags as `unknown`, so no field is dropped. `KnowledgeEntryView` carries `body`, `modules`,
+  `extensions`, `sourceAnchor` and `adoptionAnchor`; `MemoryRecordView` carries `scope`, `content`,
+  `provenance`, `tombstone` and `extensions`. `CognitionView`, returned by `cognitionRead`, is the
+  view that carries `mindState`.
 
 Cursors cross the boundary only as opaque `string | null`; no cursor field or parser is exported.
 The `kp1.` Knowledge codec and the Memory codec stay in the storage and provider crates, and a
