@@ -2427,12 +2427,17 @@ impl Mind {
     /// The lookup is the dedup namespace's own: this Mind as the space, the authenticated caller as
     /// the requester, and the operation and key exactly as the caller names them. Another
     /// principal's receipt under the same key is invisible here, and a receipt body the retention
-    /// sweep reclaimed reads as absent rather than as a second answer.
+    /// sweep reclaimed reads as absent rather than as a second answer. It runs after the handle's
+    /// live Mind admission, so a revoked grant refuses `NOT_AUTHORIZED` before any receipt row is
+    /// read.
     pub async fn memory_write_receipt(
         &self,
         operation: &str,
         idempotency_key: &str,
     ) -> SpokeResult<Option<MemoryWriteReceipt>> {
+        if let SpokeResult::Reject(reject) = self.admit_live_mind().await {
+            return SpokeResult::Reject(reject);
+        }
         let key = ReceiptKey {
             space: SpaceId::new(self.row.id.as_str()),
             requester: self.caller.clone(),
@@ -2467,12 +2472,17 @@ impl Mind {
     ///
     /// The decider and its admission are the retained port's — the same one `write_document`
     /// writes through — so a handle composed without the hosted session seam still resolves its
-    /// document receipts, under live grants, and never on a caller-supplied scope.
+    /// document receipts, under live grants, and never on a caller-supplied scope. The lookup runs
+    /// after the handle's live Mind admission, so a revoked grant refuses `NOT_AUTHORIZED` before
+    /// the port reads.
     pub async fn document_write_receipt(
         &self,
         request_id: &str,
         digest: Option<&str>,
     ) -> SpokeResult<ServedWriteReceipt> {
+        if let SpokeResult::Reject(reject) = self.admit_live_mind().await {
+            return SpokeResult::Reject(reject);
+        }
         let Some(port) = self.knowledge_port() else {
             return not_authorized();
         };
@@ -2483,12 +2493,16 @@ impl Mind {
         port.write_receipt(&scope, request_id, digest).await
     }
 
-    /// Resolve one of the handle's own document writes from its recorded receipt.
+    /// Resolve one of the handle's own document writes from its recorded receipt, after the
+    /// handle's live Mind admission: a revoked grant refuses `NOT_AUTHORIZED` before the read.
     pub async fn knowledge_write_receipt(
         &self,
         request_id: &str,
         digest: Option<&str>,
     ) -> SpokeResult<ServedWriteReceipt> {
+        if let SpokeResult::Reject(reject) = self.admit_live_mind().await {
+            return SpokeResult::Reject(reject);
+        }
         let (scoped, _, scope) = match self.scoped_scope() {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),

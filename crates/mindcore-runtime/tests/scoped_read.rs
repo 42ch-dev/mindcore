@@ -1899,6 +1899,25 @@ async fn an_opened_mind_keeps_live_admission_before_identity_checks() {
     );
     assert_identity(&control, "entry_id", "ENTRY_ID_BARE");
 
+    // The receipt lookups share the same live admission: they answer while the grant lives.
+    assert!(
+        expect_ok(
+            mind.memory_write_receipt("knowledge.put", "never-seen")
+                .await,
+            "the live memory receipt",
+        )
+        .is_none(),
+        "a key the owner never used has no memory receipt"
+    );
+    expect_ok(
+        mind.knowledge_write_receipt("never-seen", None).await,
+        "the live knowledge receipt",
+    );
+    expect_ok(
+        mind.document_write_receipt("never-seen", None).await,
+        "the live document receipt",
+    );
+
     sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE space_id = ?")
         .bind(NOW)
         .bind(MIND)
@@ -1930,6 +1949,42 @@ async fn an_opened_mind_keeps_live_admission_before_identity_checks() {
     );
     assert_eq!(listed.code, SpokeRejectCode::NotAuthorized);
     assert!(listed.details.is_none());
+
+    // Every receipt lookup re-reads the live grants and refuses before reading any row.
+    for (label, reject) in [
+        (
+            "memory",
+            expect_reject(
+                mind.memory_write_receipt("knowledge.put", "never-seen")
+                    .await,
+                "the revoked memory receipt",
+            ),
+        ),
+        (
+            "knowledge",
+            expect_reject(
+                mind.knowledge_write_receipt("never-seen", None).await,
+                "the revoked knowledge receipt",
+            ),
+        ),
+        (
+            "document",
+            expect_reject(
+                mind.document_write_receipt("never-seen", None).await,
+                "the revoked document receipt",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::NotAuthorized,
+            "the {label} receipt"
+        );
+        assert!(
+            reject.details.is_none(),
+            "the {label} refusal names nothing"
+        );
+    }
 
     let handle: HydrationHandle = serde_json::from_value(json!({
         "entry_id": "not-a-v1-id", "revision": 1, "section_id": "alpha",

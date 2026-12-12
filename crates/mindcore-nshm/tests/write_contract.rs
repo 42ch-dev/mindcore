@@ -901,6 +901,18 @@ async fn revoking_a_cell_grant_refuses_the_next_operation_on_the_open_handle() {
     )
     .await
     .expect("the granted cell writes while the grant is live");
+    let document = MindHandle::write_document(
+        cell.clone(),
+        DocumentWriteRequest {
+            idempotency_key: "doc-cell-1".to_owned(),
+            entry_id: "spec.cell".to_owned(),
+            bytes: "the cell document\n".to_owned(),
+            expected_base_revision: None,
+        },
+    )
+    .await
+    .expect("the granted cell writes a document while the grant is live");
+    assert_eq!(document.receipt.state, WriteReceiptState::Committed);
 
     let listed = MindHandle::list_grants(host.handle.clone(), None)
         .await
@@ -948,6 +960,26 @@ async fn revoking_a_cell_grant_refuses_the_next_operation_on_the_open_handle() {
         .expect_err("a revoked grant refuses the write"),
     );
     assert_eq!(code, "NOT_AUTHORIZED");
+
+    // Receipt lookups run after live admission too: a revoked grant reads no receipt.
+    for (operation, key) in [
+        (WriteOperationKind::KnowledgePut, "kp-cell-live"),
+        (WriteOperationKind::KnowledgeDocumentWrite, "doc-cell-1"),
+    ] {
+        let (code, _) = refused(
+            MindHandle::write_receipt(
+                cell.clone(),
+                WriteReceiptQuery {
+                    operation,
+                    idempotency_key: key.to_owned(),
+                    request_digest: None,
+                },
+            )
+            .await
+            .expect_err("a revoked grant refuses the receipt lookup"),
+        );
+        assert_eq!(code, "NOT_AUTHORIZED", "{operation:?}");
+    }
 
     // The refused calls wrote nothing, and the owner still serves the shared Mind.
     let stored = MindHandle::knowledge_get(host.handle.clone(), CELL_ENTRY.to_owned(), None)
