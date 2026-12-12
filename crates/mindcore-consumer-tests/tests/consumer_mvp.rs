@@ -1405,8 +1405,13 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
         adopted["entry"]["adoption_anchor"]["source_scope_id"],
         SHARED_SCOPE
     );
+    // A repeated key replays the adoption answer its receipt recorded.
     let adopted_again = value_of!(&ok(handle.adopt(&adopt_request(&mind)).await));
-    assert_eq!(adopted_again["outcome"], "already_present");
+    assert_eq!(adopted_again["outcome"], "adopted");
+    assert_eq!(
+        adopted_again["entry"]["revision"], adopted["entry"]["revision"],
+        "the replay names the copy the first call wrote"
+    );
     let document = SourceDocument {
         entry_id: DOCUMENT.to_owned(),
         bytes: PROSE.to_owned(),

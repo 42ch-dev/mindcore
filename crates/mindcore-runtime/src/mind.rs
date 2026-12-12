@@ -2189,6 +2189,27 @@ impl Mind {
         }
     }
 
+    /// Resolve one of the handle's own document writes from the authenticated port it retained at
+    /// open, with this handle's own admitted scope.
+    ///
+    /// The decider and its admission are the retained port's — the same one `write_document`
+    /// writes through — so a handle composed without the hosted session seam still resolves its
+    /// document receipts, under live grants, and never on a caller-supplied scope.
+    pub async fn document_write_receipt(
+        &self,
+        request_id: &str,
+        digest: Option<&str>,
+    ) -> SpokeResult<ServedWriteReceipt> {
+        let Some(port) = self.knowledge_port() else {
+            return not_authorized();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        port.write_receipt(&scope, request_id, digest).await
+    }
+
     /// Resolve one of the handle's own document writes from its recorded receipt.
     pub async fn knowledge_write_receipt(
         &self,

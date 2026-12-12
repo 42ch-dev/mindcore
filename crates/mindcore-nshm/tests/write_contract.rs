@@ -400,11 +400,6 @@ async fn an_absorb_replays_the_capture_receipt_it_shares() {
     assert_eq!(held.receipt_id, first.receipt.receipt_id);
 }
 
-/// Blocked residual: `Mind::write_document` answers the fixed `NOT_AUTHORIZED` on the handle this
-/// client opens (the runtime's own document composition is exercised by
-/// `crates/mindcore-consumer-tests/tests/knowledge_journey.rs`). Kept as a documented block rather
-/// than weakened; see `.mstar/sdd/nshm-q07-write-contract/task-1-report.md`.
-#[ignore = "document write refuses NOT_AUTHORIZED on the nshm composition; see task-1 report"]
 #[tokio::test]
 async fn a_document_write_replays_one_version_and_reports_its_receipt() {
     let host = host().await;

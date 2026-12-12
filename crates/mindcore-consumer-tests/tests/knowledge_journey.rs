@@ -341,9 +341,11 @@ async fn the_knowledge_journey_survives_a_store_reopen() {
     let host = reopen(host).await;
     let reopened = host.handle().await;
 
+    // The same key replays the answer its own receipt recorded: a cold store still answers
+    // the first adoption, never a second copy under a different outcome.
     let repeat = ok(reopened.adopt(&adopt_request(&mind)).await);
     let repeat = serde_json::to_value(&repeat).expect("the adoption answer prints");
-    assert_eq!(repeat["outcome"], "already_present");
+    assert_eq!(repeat["outcome"], "adopted");
     assert_eq!(repeat["entry"]["revision"], adopted["entry"]["revision"]);
 
     assert_eq!(

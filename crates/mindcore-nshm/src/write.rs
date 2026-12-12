@@ -545,7 +545,7 @@ pub(crate) async fn write_document(
     validate_text(&input.entry_id, "ENTRY_ID_INVALID", "the document id")?;
     // A receipt this handle already holds is the replay: the gate answers that answer again.
     let before = resolve(
-        mind.knowledge_write_receipt(&input.idempotency_key, None)
+        mind.document_write_receipt(&input.idempotency_key, None)
             .await,
     )?;
     let replayed = !matches!(before.receipt, Receipt::Unknown);
@@ -616,7 +616,7 @@ pub(crate) async fn write_receipt(
         }
         None => {
             let served = resolve(
-                mind.knowledge_write_receipt(
+                mind.document_write_receipt(
                     &query.idempotency_key,
                     query.request_digest.as_deref(),
                 )
