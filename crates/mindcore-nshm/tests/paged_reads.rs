@@ -1,0 +1,939 @@
+//! Paged reads through the Native Shell handle: a collection past its 512-row bound, the opaque
+//! cursors that refuse instead of restarting, and the Memory pages beside them.
+//!
+//! Every journey seeds its rows through the ordinary `mindcore-runtime` facade, tears that
+//! composition down, and then reads the same authority through the handle a host actually opens —
+//! so a page proves the exported surface, not a private shortcut. A cursor minted in one client
+//! session is continued in the next, which is what a host does between renders.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use mindcore_nshm::{
+    ContextPackView, KnowledgeEntryPageView, KnowledgeListPageOptions, KnowledgeReadPlan,
+    MindHandle, MindcoreClient, OpenClientOptions, RecallContextInput, RecallInput,
+    RecordsListInput,
+};
+use mindcore_runtime::minds::{self, CreateMind};
+use mindcore_runtime::{
+    CallerId, KnowledgeEntry, MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest,
+    MemoryRecordsCreateRequest, MemorySubjectsEnsureRequest, Mind, MindId, MindStore, SpokeResult,
+    TenantAuthorities, TenantDb, TenantRepos, activation, authority_database, journal_dir,
+};
+use nsh_core::JsonValue;
+use nsh_core::element::{Instance, JsError};
+use serde_json::json;
+use tempfile::TempDir;
+
+const TENANT: &str = "tenant_one";
+const OWNER: &str = "caller_one";
+const READER: &str = "caller_two";
+const SUBJECT: &str = "subject_one";
+const MIND: &str = "mn_q06";
+const OTHER: &str = "mn_other";
+/// The rows past the bounded list's 512-entry contract.
+const ROWS: u32 = 513;
+/// The page this walk uses: not the maximum, so the bound itself is what ends the last page.
+const PAGE: u32 = 200;
+/// The subject's records: one page of two and a page of one.
+const RECORDS: [&str; 3] = ["memory one", "memory two", "memory three"];
+
+fn ok<T>(result: SpokeResult<T>) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
+    }
+}
+
+/// The code, message and details of one structured refusal.
+fn refusal(error: JsError) -> (String, String, JsonValue) {
+    let JsError::Fields(fields) = error else {
+        panic!("expected a structured refusal, got {error:?}");
+    };
+    let mut code = None;
+    let mut details = JsonValue::Null;
+    for (name, value) in &fields.fields {
+        match *name {
+            "code" => code = value.as_str().map(str::to_owned),
+            "details" => details = value.clone(),
+            _ => {}
+        }
+    }
+    (code.expect("a refusal code"), fields.message, details)
+}
+
+/// The refusal code one call answered.
+fn code(error: JsError) -> String {
+    refusal(error).0
+}
+
+/// One activated tenant's authority store, its repositories and its tenant connection: what a
+/// seeding or mutating phase between two reads opens and closes.
+struct Runtime {
+    store: MindStore,
+    tenant: Arc<TenantDb>,
+    repos: Arc<TenantRepos>,
+}
+
+impl Runtime {
+    async fn open(root: &Path) -> Self {
+        let authorities = Arc::new(ok(TenantAuthorities::open(root.to_path_buf()).await));
+        let tenant = ok(authorities.for_tenant(TENANT).await);
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        ok(repos.for_tenant(TENANT).await);
+        ok(activation::activate(&tenant.connection).await);
+        let store = MindStore::open(&authority_database(&tenant))
+            .await
+            .expect("the tenant authority store");
+        Self {
+            store,
+            tenant,
+            repos,
+        }
+    }
+
+    /// Releases every connection the phase opened, so the next client may claim the database.
+    async fn close(self) {
+        self.store.close().await;
+        let _ = self.tenant.connection.close().await;
+        drop(self.repos);
+    }
+}
+
+/// One seeded authority root: the Minds it holds and the carrier row of the paged Mind.
+struct Seeded {
+    _dir: TempDir,
+    root: PathBuf,
+    mind: String,
+    other: String,
+    carrier: String,
+}
+
+impl Seeded {
+    /// Every live row the paged Mind holds: the written rows and the carrier, in ascending order.
+    fn expected(&self) -> Vec<String> {
+        let mut ids: Vec<String> = (0..ROWS).map(|index| format!("ke_{index:04}")).collect();
+        ids.push(self.carrier.clone());
+        ids.sort();
+        ids
+    }
+}
+
+/// One confirmed row with a source anchor, the shape a public fact put carries.
+fn row(entry_id: &str) -> KnowledgeEntry {
+    serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "character",
+        "canonical_name": format!("row {entry_id}"),
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "revision": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{entry_id}"),
+            "extensions": {"mindcore": {}},
+        },
+    }))
+    .expect("a valid knowledge row")
+}
+
+fn subject_ensure(space: &str) -> MemorySubjectsEnsureRequest {
+    serde_json::from_value(json!({ "space_id": space, "subject_id": SUBJECT }))
+        .expect("an ensure request")
+}
+
+fn record_create(space: &str, key: &str, text: &str) -> MemoryRecordsCreateRequest {
+    serde_json::from_value(json!({
+        "space_id": space,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": text },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": key,
+    }))
+    .expect("a record creation request")
+}
+
+fn grant_request(space: &str, principal: &str, key: &str) -> MemoryGrantsGrantRequest {
+    serde_json::from_value(json!({
+        "space_id": space,
+        "principal_id": principal,
+        "capabilities": ["knowledge_read"],
+        "context_ids": [],
+        "shared_access": false,
+        "idempotency_key": key,
+    }))
+    .expect("a grant issuance request")
+}
+
+fn grant_revoke(space: &str, grant_id: &str) -> MemoryGrantsRevokeRequest {
+    serde_json::from_value(json!({
+        "space_id": space,
+        "grant_id": grant_id,
+        "expected_revision": 1,
+        "idempotency_key": "g-reader-revoke",
+    }))
+    .expect("a grant revocation request")
+}
+
+/// Issues one `knowledge_read` grant and answers its id.
+async fn grant(mind: &Mind, space: &str, principal: &str, key: &str) -> String {
+    let answer = serde_json::to_value(ok(mind
+        .issue_grant(&grant_request(space, principal, key))
+        .await))
+    .expect("the grant answer prints");
+    answer["result"]["grant_id"]
+        .as_str()
+        .expect("the grant answer names the grant")
+        .to_owned()
+}
+
+/// Seeds the collection past the bound, the subject's records and the reader's grant, then
+/// releases the database.
+async fn seed() -> Seeded {
+    let dir = TempDir::new().expect("temporary root");
+    let root = dir.path().join("root");
+    let runtime = Runtime::open(&root).await;
+    let mind = ok(minds::create(
+        &runtime.store,
+        &CreateMind {
+            mind_id: Some(MindId::new(MIND)),
+            display_name: Some("Paged".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await)
+    .id
+    .as_str()
+    .to_owned();
+    let other = ok(minds::create(
+        &runtime.store,
+        &CreateMind {
+            mind_id: Some(MindId::new(OTHER)),
+            display_name: Some("Other".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await)
+    .id
+    .as_str()
+    .to_owned();
+    // A record write settles through the durable journal the host owns, as a served host has one.
+    std::fs::create_dir_all(root.join("journal")).expect("the journal root the host owns");
+    let owner = ok(Mind::open(
+        &runtime.store,
+        &CallerId::new(OWNER),
+        &MindId::new(mind.clone()),
+    )
+    .await)
+    .with_journal_publisher(journal_dir(root.join("journal")));
+    let carrier = owner.carrier_entry_id().to_owned();
+    for index in 0..ROWS {
+        ok(owner
+            .knowledge_put(row(&format!("ke_{index:04}")), None)
+            .await);
+    }
+    ok(owner.ensure_subject(&subject_ensure(&mind)).await);
+    for (index, text) in RECORDS.iter().enumerate() {
+        ok(owner
+            .create_record(&record_create(&mind, &format!("r-{index}"), text))
+            .await);
+    }
+    grant(&owner, &mind, READER, "g-reader-1").await;
+    runtime.close().await;
+    Seeded {
+        _dir: dir,
+        root,
+        mind,
+        other,
+        carrier,
+    }
+}
+
+/// Writes one more row through the runtime, moving the collection's snapshot.
+async fn write_late_row(seeded: &Seeded) {
+    let runtime = Runtime::open(&seeded.root).await;
+    let owner = ok(Mind::open(
+        &runtime.store,
+        &CallerId::new(OWNER),
+        &MindId::new(seeded.mind.clone()),
+    )
+    .await);
+    ok(owner.knowledge_put(row("ke_late"), None).await);
+    runtime.close().await;
+}
+
+/// Revokes the reader's grant and issues it again: the admission stays open while the set of
+/// covering grants a cursor binds moves under it.
+async fn move_reader_grant(seeded: &Seeded) {
+    let runtime = Runtime::open(&seeded.root).await;
+    let owner = ok(Mind::open(
+        &runtime.store,
+        &CallerId::new(OWNER),
+        &MindId::new(seeded.mind.clone()),
+    )
+    .await);
+    let listed = serde_json::to_value(ok(owner
+        .list_grants(
+            &serde_json::from_value(json!({"space_id": seeded.mind, "principal_id": READER}))
+                .expect("a grant list request"),
+        )
+        .await))
+    .expect("the grant list answer prints");
+    let grant_id = listed["grants"]
+        .as_array()
+        .expect("a grant page")
+        .first()
+        .and_then(|grant| grant["grant_id"].as_str())
+        .expect("the reader's grant")
+        .to_owned();
+    ok(owner
+        .revoke_grant(&grant_revoke(&seeded.mind, &grant_id))
+        .await);
+    grant(&owner, &seeded.mind, READER, "g-reader-2").await;
+    runtime.close().await;
+}
+
+fn options(root: &Path, principal: &str) -> OpenClientOptions {
+    OpenClientOptions {
+        authority_root: root.display().to_string(),
+        tenant: TENANT.to_owned(),
+        principal_id: principal.to_owned(),
+        journal_dir: None,
+    }
+}
+
+async fn client(root: &Path, principal: &str) -> Instance<MindcoreClient> {
+    Instance::new(
+        MindcoreClient::open(options(root, principal))
+            .await
+            .expect("the client opens"),
+    )
+}
+
+/// Ends one session the way a host does: the handle releases its Mind, then the client awaits its
+/// workers' exit and releases the store's owner token, so the next client may claim the same root.
+///
+/// Dropping the Rust values is not enough: a Native Shell instance is disposed by the engine, and
+/// a dropped client keeps the physical database claimed.
+async fn close_session(handle: Instance<MindHandle>, client: Instance<MindcoreClient>) {
+    handle.with_mut(|handle| handle.close());
+    MindcoreClient::close(client)
+        .await
+        .expect("the client closes and releases its authority database");
+}
+
+async fn open_handle(client: &Instance<MindcoreClient>, mind: &str) -> Instance<MindHandle> {
+    Instance::new(
+        MindcoreClient::open_mind(client.clone(), mind.to_owned())
+            .await
+            .expect("the Mind opens"),
+    )
+}
+
+async fn page(
+    handle: &Instance<MindHandle>,
+    limit: u32,
+    cursor: Option<&str>,
+) -> Result<KnowledgeEntryPageView, JsError> {
+    MindHandle::knowledge_list_page(
+        handle.clone(),
+        KnowledgeListPageOptions {
+            limit,
+            cursor: cursor.map(str::to_owned),
+        },
+    )
+    .await
+}
+
+/// Every id one handle's page path visits, in answer order.
+async fn walk(handle: &Instance<MindHandle>, limit: u32, pages: usize) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..pages {
+        let answers = page(handle, limit, cursor.as_deref())
+            .await
+            .expect("the page reads");
+        ids.extend(
+            answers
+                .entries
+                .iter()
+                .map(|entry| entry.entry_id.clone())
+                .collect::<Vec<_>>(),
+        );
+        match answers.next_cursor {
+            Some(next) => {
+                assert!(
+                    !answers.entries.is_empty(),
+                    "a continued page is never empty"
+                );
+                assert_ne!(
+                    cursor.as_deref(),
+                    Some(next.as_str()),
+                    "the cursor advances"
+                );
+                cursor = Some(next);
+            }
+            None => return ids,
+        }
+    }
+    panic!("the walk did not end within its page bound");
+}
+
+/// One `kp1.` cursor with a bound digest replaced: well-formed, canonical, and naming another
+/// read than the one it is used for.
+fn mutated(cursor: &str, member: &str) -> String {
+    let marker = format!("\"{member}\":\"");
+    let start = cursor.find(&marker).expect("the cursor binds the member") + marker.len();
+    let mut bytes = cursor.as_bytes().to_vec();
+    bytes[start] = if bytes[start] == b'0' { b'1' } else { b'0' };
+    String::from_utf8(bytes).expect("the cursor stays UTF-8")
+}
+
+#[tokio::test]
+async fn every_knowledge_row_past_the_collection_bound_is_paged_exactly_once() {
+    let seeded = seed().await;
+    let client = client(&seeded.root, OWNER).await;
+    let handle = open_handle(&client, &seeded.mind).await;
+
+    assert_eq!(
+        walk(&handle, PAGE, 4).await,
+        seeded.expected(),
+        "every live row exactly once, in ascending id order"
+    );
+
+    // One entry reads as its stored fields, and an id the collection does not hold refuses.
+    let entry = MindHandle::knowledge_get(handle.clone(), "ke_0000".to_owned(), None)
+        .await
+        .expect("the written row reads");
+    assert_eq!(entry.entry_id, "ke_0000");
+    assert_eq!(entry.canonical_name, "row ke_0000");
+    assert_eq!(entry.entry_type, "character");
+    assert_eq!(entry.status, "confirmed");
+    assert_eq!(entry.revision, Some(1));
+    assert_eq!(
+        entry
+            .source_anchor
+            .as_ref()
+            .and_then(|anchor| anchor.get("source_id")),
+        Some(&JsonValue::String("docs/ke_0000".to_owned())),
+        "the stored anchor crosses untouched"
+    );
+    assert_eq!(
+        code(
+            MindHandle::knowledge_get(handle.clone(), "ke_missing".to_owned(), None)
+                .await
+                .expect_err("an absent entry is refused")
+        ),
+        "KNOWLEDGE_ENTRY_NOT_FOUND"
+    );
+
+    // A Mind that has judged nothing answers no cognition rather than an empty record.
+    assert!(
+        MindHandle::cognition_read(handle.clone())
+            .await
+            .expect("the cognition read answers")
+            .is_none()
+    );
+
+    // The page bound is the collection's, not the caller's: outside `1..=512` is its own refusal.
+    for limit in [0, 513] {
+        let refused = refusal(
+            page(&handle, limit, None)
+                .await
+                .expect_err("the limit is refused"),
+        );
+        assert_eq!(refused.0, "INVALID_INPUT", "limit {limit}: {}", refused.1);
+        assert!(
+            refused.1.contains("512"),
+            "the refusal names the bound: {}",
+            refused.1
+        );
+    }
+
+    // A cursor outside the grammar is the authority's own refusal.
+    assert_eq!(
+        code(
+            page(&handle, PAGE, Some("kp1.not-json"))
+                .await
+                .expect_err("a malformed cursor is refused")
+        ),
+        "CURSOR_INVALID"
+    );
+
+    // A cursor names the Mind that minted it.
+    let cursor = page(&handle, 2, None)
+        .await
+        .expect("the first page reads")
+        .next_cursor
+        .expect("the read continues");
+    let other = open_handle(&client, &seeded.other).await;
+    assert_eq!(
+        code(
+            page(&other, 2, Some(&cursor))
+                .await
+                .expect_err("another Mind cannot continue this page")
+        ),
+        "CURSOR_INVALID"
+    );
+}
+
+#[tokio::test]
+async fn a_cursor_moves_with_its_caller_its_predicate_and_its_grants() {
+    let seeded = seed().await;
+
+    // A cursor minted before the collection moved.
+    let owner_client = client(&seeded.root, OWNER).await;
+    let owner = open_handle(&owner_client, &seeded.mind).await;
+    let stale = page(&owner, 2, None)
+        .await
+        .expect("the first page reads")
+        .next_cursor
+        .expect("the read continues");
+    close_session(owner, owner_client).await;
+
+    write_late_row(&seeded).await;
+
+    // The same caller continues after a row arrived: the snapshot moved, so the cursor refuses
+    // rather than skipping the row it never saw.
+    let owner_client = client(&seeded.root, OWNER).await;
+    let owner = open_handle(&owner_client, &seeded.mind).await;
+    assert_eq!(
+        code(
+            page(&owner, 2, Some(&stale))
+                .await
+                .expect_err("a moved snapshot refuses the cursor")
+        ),
+        "CURSOR_INVALID"
+    );
+
+    // A cursor whose bound predicate is not this read's refuses on that binding alone.
+    let fresh = page(&owner, 2, None)
+        .await
+        .expect("a fresh page reads")
+        .next_cursor
+        .expect("the read continues");
+    assert_eq!(
+        code(
+            page(&owner, 2, Some(&mutated(&fresh, "predicate_digest")))
+                .await
+                .expect_err("a changed predicate refuses the cursor")
+        ),
+        "CURSOR_INVALID"
+    );
+    close_session(owner, owner_client).await;
+
+    // Another admitted caller cannot continue this caller's page, and mints its own.
+    let reader_client = client(&seeded.root, READER).await;
+    let reader = open_handle(&reader_client, &seeded.mind).await;
+    assert_eq!(
+        code(
+            page(&reader, 2, Some(&fresh))
+                .await
+                .expect_err("another caller cannot continue this page")
+        ),
+        "CURSOR_INVALID"
+    );
+    let reader_cursor = page(&reader, 2, None)
+        .await
+        .expect("the reader's first page reads")
+        .next_cursor
+        .expect("the reader's read continues");
+    close_session(reader, reader_client).await;
+
+    // The reader keeps read admission while the covering grant it was admitted under is replaced.
+    move_reader_grant(&seeded).await;
+
+    let reader_client = client(&seeded.root, READER).await;
+    let reader = open_handle(&reader_client, &seeded.mind).await;
+    assert_eq!(
+        code(
+            page(&reader, 2, Some(&reader_cursor))
+                .await
+                .expect_err("a moved grant set refuses the cursor")
+        ),
+        "CURSOR_INVALID",
+        "a replaced covering grant moves the snapshot the cursor binds"
+    );
+    close_session(reader, reader_client).await;
+}
+
+/// One context-pack request over the seeded subject, with the plan the caller plans.
+fn pack_input(max_tokens: u32, knowledge: Option<KnowledgeReadPlan>) -> RecallContextInput {
+    RecallContextInput {
+        recall: RecallInput {
+            subject: SUBJECT.to_owned(),
+            selection: json!({"mode": "subject_all"}),
+            max_items: 1,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        },
+        max_tokens,
+        knowledge,
+    }
+}
+
+/// The ids one pack carries, in pack order.
+fn packed(pack: &ContextPackView) -> Vec<String> {
+    pack.knowledge
+        .iter()
+        .map(|entry| entry.entry_id.clone())
+        .collect()
+}
+
+/// The context pack reads the whole collection past the list bound: a 513-row Mind packs without
+/// `COLLECTION_OVER_CAPACITY`, deterministically, and continues the `kp1.` cursor a
+/// `knowledgeListPage` minted until the snapshot moves.
+#[tokio::test]
+async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor() {
+    let seeded = seed().await;
+    let owner_client = client(&seeded.root, OWNER).await;
+    let handle = open_handle(&owner_client, &seeded.mind).await;
+
+    // No plan: the whole collection, page by page, under a budget that fits all of it.
+    let pack = MindHandle::recall_context(handle.clone(), pack_input(200_000, None))
+        .await
+        .expect("a collection past the bound packs without refusing");
+    assert_eq!(
+        packed(&pack),
+        seeded.expected(),
+        "every admitted row exactly once, in entry-id order"
+    );
+    assert_eq!(pack.records.len(), 1, "the Memory page takes its own bound");
+    assert!(pack.tokens_used > 0, "the pack reports what it charged");
+
+    let again = MindHandle::recall_context(handle.clone(), pack_input(200_000, None))
+        .await
+        .expect("the same read packs the same way");
+    assert_eq!(packed(&again), packed(&pack), "the pack is deterministic");
+    assert_eq!(again.tokens_used, pack.tokens_used);
+
+    // A page's own cursor continues the pack, from the row it named.
+    let first = page(&handle, 2, None).await.expect("the first page reads");
+    let after = first
+        .entries
+        .last()
+        .expect("a first page row")
+        .entry_id
+        .clone();
+    let cursor = first.next_cursor.clone().expect("the read continues");
+    let continued = MindHandle::recall_context(
+        handle.clone(),
+        pack_input(
+            200_000,
+            Some(KnowledgeReadPlan {
+                page_size: Some(2),
+                cursor: Some(cursor.clone()),
+            }),
+        ),
+    )
+    .await
+    .expect("the cursor continues the pack");
+    assert_eq!(
+        packed(&continued),
+        seeded
+            .expected()
+            .into_iter()
+            .filter(|entry_id| entry_id > &after)
+            .collect::<Vec<_>>(),
+        "the pack starts after the row the cursor named"
+    );
+
+    // The plan's own bounds are the collection's.
+    for (max_tokens, page_size) in [(0u32, None), (200_000, Some(0u32)), (200_000, Some(513u32))] {
+        let refused = refusal(
+            MindHandle::recall_context(
+                handle.clone(),
+                pack_input(
+                    max_tokens,
+                    page_size.map(|page_size| KnowledgeReadPlan {
+                        page_size: Some(page_size),
+                        cursor: None,
+                    }),
+                ),
+            )
+            .await
+            .expect_err("the plan bound is refused"),
+        );
+        assert_eq!(
+            refused.0, "INVALID_INPUT",
+            "maxTokens {max_tokens}, pageSize {page_size:?}: {}",
+            refused.1
+        );
+    }
+
+    // A malformed cursor, and a cursor whose binding was replaced, are the authority's refusal.
+    for refused in [
+        KnowledgeReadPlan {
+            page_size: Some(2),
+            cursor: Some("kp1.not-json".to_owned()),
+        },
+        KnowledgeReadPlan {
+            page_size: Some(2),
+            cursor: Some(mutated(&cursor, "predicate_digest")),
+        },
+    ] {
+        assert_eq!(
+            code(
+                MindHandle::recall_context(handle.clone(), pack_input(200_000, Some(refused)))
+                    .await
+                    .expect_err("a foreign cursor is refused")
+            ),
+            "CURSOR_INVALID"
+        );
+    }
+
+    // A row written between the two reads moves the snapshot the cursor binds.
+    close_session(handle, owner_client).await;
+    write_late_row(&seeded).await;
+    let owner_client = client(&seeded.root, OWNER).await;
+    let handle = open_handle(&owner_client, &seeded.mind).await;
+    assert_eq!(
+        code(
+            MindHandle::recall_context(
+                handle.clone(),
+                pack_input(
+                    200_000,
+                    Some(KnowledgeReadPlan {
+                        page_size: Some(2),
+                        cursor: Some(cursor),
+                    }),
+                ),
+            )
+            .await
+            .expect_err("a moved snapshot refuses the cursor")
+        ),
+        "CURSOR_INVALID",
+        "a moved snapshot refuses the cursor instead of restarting or skipping"
+    );
+}
+
+/// The texts one page answered, as the records carry them.
+fn texts(records: &[mindcore_nshm::MemoryRecordView]) -> Vec<String> {
+    records
+        .iter()
+        .map(|record| {
+            record.content["text"]
+                .as_str()
+                .expect("a record carries its text")
+                .to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn memory_pages_walk_every_record_once() {
+    let seeded = seed().await;
+    let client = client(&seeded.root, OWNER).await;
+    let handle = open_handle(&client, &seeded.mind).await;
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for step in 0..2 {
+        let answers = MindHandle::recall(
+            handle.clone(),
+            RecallInput {
+                subject: SUBJECT.to_owned(),
+                selection: json!({"mode": "subject_all"}),
+                max_items: 2,
+                max_bytes: None,
+                query: None,
+                cursor: cursor.clone(),
+            },
+        )
+        .await
+        .expect("the recall page reads");
+        let answered = texts(&answers.records);
+        seen.extend(answered.clone());
+        if step == 0 {
+            assert_eq!(answered.len(), 2, "the page takes its own bound");
+            assert!(answers.truncated, "the budget cut the authorized set");
+            cursor = Some(answers.next_cursor.expect("the recall continues"));
+        } else {
+            assert_eq!(answered.len(), 1, "the last page takes what is left");
+            assert!(!answers.truncated, "the last page is the whole remainder");
+            assert!(answers.next_cursor.is_none(), "the recall ends");
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        ["memory one", "memory three", "memory two"],
+        "every record exactly once"
+    );
+
+    // A record page carries the stored record's typed fields beside its bags.
+    let listed = MindHandle::records_list(
+        handle.clone(),
+        RecordsListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            scope: None,
+            include_tombstoned: None,
+            limit: Some(2),
+            cursor: None,
+        },
+    )
+    .await
+    .expect("the record list reads");
+    assert_eq!(listed.records.len(), 2, "the page takes its own bound");
+    for record in &listed.records {
+        assert_eq!(record.space_id, seeded.mind);
+        assert_eq!(record.subject_id, SUBJECT);
+        assert_eq!(record.kind, "fact");
+        assert_eq!(record.revision, 1);
+        assert!(record.tombstone.is_none(), "a live record has no tombstone");
+        assert!(!record.created_at.is_empty());
+    }
+    let mut seen = texts(&listed.records);
+    let next = listed.next_cursor.expect("the list continues");
+    let rest = MindHandle::records_list(
+        handle.clone(),
+        RecordsListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            scope: None,
+            include_tombstoned: None,
+            limit: Some(2),
+            cursor: Some(next),
+        },
+    )
+    .await
+    .expect("the next record page reads");
+    assert!(rest.next_cursor.is_none(), "the list ends");
+    seen.extend(texts(&rest.records));
+    seen.sort();
+    assert_eq!(
+        seen,
+        ["memory one", "memory three", "memory two"],
+        "every record exactly once"
+    );
+
+    // An absent subject names the handle's own principal, which holds no record here.
+    let own = MindHandle::records_list(
+        handle.clone(),
+        RecordsListInput {
+            subject_id: None,
+            scope: None,
+            include_tombstoned: None,
+            limit: None,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("the principal's own list reads");
+    assert!(own.records.is_empty(), "the caller holds no record");
+
+    // Both Memory reads keep the authority's own page bound — `MemoryAdapter`'s 100, never the
+    // Knowledge collection's 512 — and the same cursor refusal.
+    let wide = MindHandle::recall(
+        handle.clone(),
+        RecallInput {
+            subject: SUBJECT.to_owned(),
+            selection: json!({"mode": "subject_all"}),
+            max_items: 100,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("the authority's whole page bound is served");
+    assert_eq!(
+        wide.records.len(),
+        RECORDS.len(),
+        "every record fits its page"
+    );
+    let wide = MindHandle::records_list(
+        handle.clone(),
+        RecordsListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            scope: None,
+            include_tombstoned: None,
+            limit: Some(100),
+            cursor: None,
+        },
+    )
+    .await
+    .expect("the authority's whole page bound is served");
+    assert_eq!(
+        wide.records.len(),
+        RECORDS.len(),
+        "every record fits its page"
+    );
+    for max_items in [0, 101] {
+        let refused = refusal(
+            MindHandle::recall(
+                handle.clone(),
+                RecallInput {
+                    subject: SUBJECT.to_owned(),
+                    selection: json!({"mode": "subject_all"}),
+                    max_items,
+                    max_bytes: None,
+                    query: None,
+                    cursor: None,
+                },
+            )
+            .await
+            .expect_err("the recall bound is refused"),
+        );
+        assert_eq!(refused.0, "INVALID_INPUT", "maxItems {max_items}");
+        assert!(refused.1.contains("100"), "{}", refused.1);
+    }
+    for limit in [0, 101] {
+        assert_eq!(
+            code(
+                MindHandle::records_list(
+                    handle.clone(),
+                    RecordsListInput {
+                        subject_id: Some(SUBJECT.to_owned()),
+                        scope: None,
+                        include_tombstoned: None,
+                        limit: Some(limit),
+                        cursor: None,
+                    },
+                )
+                .await
+                .expect_err("the list bound is refused")
+            ),
+            "INVALID_INPUT",
+            "limit {limit}"
+        );
+    }
+    assert_eq!(
+        code(
+            MindHandle::recall(
+                handle.clone(),
+                RecallInput {
+                    subject: SUBJECT.to_owned(),
+                    selection: json!({"mode": "subject_all"}),
+                    max_items: 2,
+                    max_bytes: None,
+                    query: None,
+                    cursor: Some("not-a-cursor".to_owned()),
+                },
+            )
+            .await
+            .expect_err("a foreign recall cursor is refused")
+        ),
+        "CURSOR_INVALID"
+    );
+    assert_eq!(
+        code(
+            MindHandle::records_list(
+                handle.clone(),
+                RecordsListInput {
+                    subject_id: Some(SUBJECT.to_owned()),
+                    scope: None,
+                    include_tombstoned: None,
+                    limit: None,
+                    cursor: Some("not-a-cursor".to_owned()),
+                },
+            )
+            .await
+            .expect_err("a foreign list cursor is refused")
+        ),
+        "CURSOR_INVALID"
+    );
+}

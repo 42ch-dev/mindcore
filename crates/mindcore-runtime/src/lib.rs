@@ -120,9 +120,10 @@ pub use mindcore_spi::{
 // The external consumer's mock workflow binding uses only the existing SPI contract. These are
 // visibility-only re-exports; no production entry point or behavior is added.
 pub use mindcore_spi::{
-    AbsorbSnapshot, CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord,
-    MindCapabilities, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill, SettledRecord,
-    SettledRevision, SnapshotFact, SpiMindWorkflows, WorkflowBinding,
+    pack_knowledge, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome, CapturedCandidate,
+    CitedRecord, KnowledgePack, KnowledgePin, KnowledgeReadPlan, MindCapabilities, PageFact,
+    PageVector, PageVectors, RecallSnapshot, RecordFill, SettledRecord, SettledRevision,
+    SnapshotFact, SpiMindWorkflows, WorkflowBinding,
 };
 #[cfg(feature = "deliberation")]
 pub use mindcore_spi::{DeliberateRequest, DeliberateSnapshot};

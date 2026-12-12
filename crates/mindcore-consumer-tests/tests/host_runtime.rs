@@ -111,6 +111,7 @@ impl WorkflowBinding for MockBinding {
         &self,
         _principal: &Principal,
         _request: &mindcore_runtime::MemoryRecallRequest,
+        _plan: &mindcore_runtime::KnowledgeReadPlan,
     ) -> Result<RecallSnapshot, SpiError> {
         unreachable!("the deadline journey does not recall")
     }
@@ -190,7 +191,9 @@ impl WorkflowBinding for MockBinding {
         _identity: Option<&mindcore_runtime::EmbeddingIdentity>,
         _expected: &mindcore_runtime::SnapshotFact,
         _fills: &[RecordFill],
-    ) -> Result<(), SpiError> {
+        _plan: &mindcore_runtime::KnowledgeReadPlan,
+        _knowledge_budget: usize,
+    ) -> Result<mindcore_runtime::KnowledgePack, SpiError> {
         unreachable!("the deadline journey does not settle")
     }
 

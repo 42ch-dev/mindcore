@@ -60,9 +60,10 @@ pub use routing::{
 #[cfg(feature = "deliberation")]
 pub use workflows::DeliberateSnapshot;
 pub use workflows::{
-    page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
-    CapturedCandidate, CitedRecord, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill,
-    SettledRecord, SettledRevision, SnapshotFact, SpiMindWorkflows, WorkflowBinding,
+    pack_knowledge, page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
+    CapturedCandidate, CitedRecord, KnowledgePack, KnowledgePin, KnowledgeReadPlan, PageFact,
+    PageVector, PageVectors, RecallSnapshot, RecordFill, SettledRecord, SettledRevision,
+    SnapshotFact, SpiMindWorkflows, WorkflowBinding,
 };
 
 use std::future::Future;
