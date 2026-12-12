@@ -1,16 +1,22 @@
 # ADR: mind-viewer is the monorepo's first Native Shell consumer, and it reaches a Mind only through the nshm
 
-Status: proposed — no `apps/` tree and no viewer exist; the access surface's exported operations remain proposed
+Status: proposed — no `apps/` tree and no viewer exist; the delivered nshm surface still needs a UI consumer
 Date: 2026-12-11
 Related: `2026-12-08-mind-access-as-an-nshm.md`, `2026-12-08-base-runs-on-the-host-executor.md`, `2026-11-25-three-delivery-forms.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-11-20-embedded-sqlite-storage.md`, `2026-11-21-principal-routing.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-11-25-one-surface-serves-many-minds.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-28-grants-list-admin-scope-and-cursor.md`, `2026-11-25-create-default-grant-set.md`, `2026-12-05-public-crate-release-boundary.md`
 
 ## Problem
 
-The Mind access surface's delivery form is decided but unexercised. The proposed nshm record (`2026-12-08-mind-access-as-an-nshm.md`) names one crate, one registration entry and one TypeScript specifier as the form a Native Shell application links; its implemented sibling records the delivered subset — the `mindcore-nshm` crate, the headless consumer fixture and the persistence-only feature split — while the Node-addon retirement remains absent. Every other reachable form has a consumer: the facade has the quickstart example, the daemon has the served surface, the addon has `bindings/node`. The nshm has only its own Rust and headless-fixture tests, so nothing shows that a TypeScript UI can complete a Mind bound with it, that a read past the collection bound pages instead of refusing, or that two Mind handles in one resident process stay independent.
+The Mind access surface's delivery form is decided but unexercised. The proposed nshm record (`2026-12-08-mind-access-as-an-nshm.md`) names one crate, one registration entry and one TypeScript specifier as the form a Native Shell application links; its implemented sibling records the delivered subset — the `mindcore-nshm` crate, the headless consumer fixture and the persistence-only feature split — while the Node-addon retirement remains absent. Every other reachable form has a consumer: the facade has the quickstart example, the daemon has the served surface, the addon has `bindings/node`. The delivered headless fixture already proves over-512-row paging, invalid cursor refusal and two live
+Mind handles in one resident process. What remains unproven is that a TypeScript UI can complete a
+Mind through the nshm; the viewer supplies that UI consumer rather than repeating the substrate
+proofs.
 
 The first consumer also decides what the workspace's fourth surface must not become. The repository already ships an in-process facade, a sidecar daemon and a Node addon. A viewer that opens `authority.sqlite3` or the journal repository itself, re-implements a facet or a grant check, or asks for an ambient credential would be a fourth implementation whose divergences are discovered by users, not by the boundary. The same risk decides placement: a separate repository would let the viewer's toolchain, lockfile and nshm pin drift from the workspace that owns them, while a monorepo weakens the proof that an external consumer can build against the same surface with nothing but its declared dependency.
 
-And the first consumer must not freeze the surface it consumes. The exported operations, cursor grammar, write receipts and provenance are still proposals in that record, with acceptance of their own; the viewer is a driver for them, not their authority.
+And the first consumer must not freeze the surface it consumes. The delivered nshm operations,
+cursor grammar, write receipts and provenance have their own acceptance; the viewer is a driver for
+them, not their authority, and the access record's remaining consumer-application criteria stay
+with that record.
 
 ## Proposal
 
@@ -39,10 +45,10 @@ And the first consumer must not freeze the surface it consumes. The exported ope
 
 - The application's Mindcore import is the `mindcore` nshm specifier alone; a repository-wide search under `apps/mind-viewer` finds no `mindcore-runtime`, `mindcore-sqlite`, `mindcore-spoke`, `mindcore-binding`, `mindcore-spi`, SPOKE crate or second native module, and the consumer fixture's dependency assertion agrees.
 - The app compiles only the generated TypeScript declarations from the nshm, exports and consumes typed classes/modules, and has no generic JSON-RPC envelope or string-routed request layer.
-- A local headless Native Shell consumer fixture creates one Mind, reopens it, and completes the first slice: capture, pending-candidate review, settled recall, Knowledge page/read and cognition read. No provider, account, network egress or daemon is configured.
-- A read of a collection holding more than the former 512-entry bound pages without truncation, and an invalid, cross-Mind or cross-caller cursor is refused rather than followed.
-- A write replayed under the same idempotency key creates one record and returns the original receipt; the same key under a different payload is refused as an idempotency conflict.
-- Two Minds opened in one process remain independent: closing one handle leaves the other's reads and writes working, and a cell principal is reached by a separately opened granted handle rather than by switching the caller.
+- The viewer app creates one Mind, reopens it, and completes the first slice through the nshm: capture, pending-candidate review, settled recall, Knowledge page/read and cognition read. No provider, account, network egress or daemon is configured. The delivered headless fixture already proves the substrate journey; the app proves its UI consumer path.
+- In the viewer app, a read of a collection holding more than the former 512-entry bound pages without truncation, and an invalid, cross-Mind or cross-caller cursor is refused rather than followed. The headless fixture already proves the underlying nshm behavior.
+- In the viewer app, a write replayed under the same idempotency key creates one record and returns the original receipt; the same key under a different payload is refused as an idempotency conflict.
+- In the viewer app, two Minds opened in one process remain independent: closing one handle leaves the other's reads and writes working, and a cell principal is reached by a separately opened granted handle rather than by switching the caller.
 - A structured refusal reaches the UI as a named error with no partial-success state, and no facade-invented or transport-invented code replaces the nshm's own.
 - The fixture proves the boundary statically and at runtime: no viewer code opens SQLite or Git, reads a credential, or writes outside the host-supplied roots.
 - The first slice runs disconnected; a repository-wide search in the app finds no provider, account, daemon or serving-transport dependency, and enabling one later changes no storage-ownership or dependency rule.
