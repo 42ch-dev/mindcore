@@ -298,6 +298,30 @@ pub struct DocumentWriteRequest {
     pub expected_base_revision: Option<u64>,
 }
 
+/// One ordinary Knowledge entry to write.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct KnowledgePutWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The entry, exactly as the wire carries it.
+    pub entry: JsonValue,
+    /// The base revision the caller expects; absent is a create.
+    pub expected_base_revision: Option<u64>,
+}
+
+/// One update of the Mind's own carrier entry.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct KnowledgePutCarrierWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The carrier, exactly as the wire carries it.
+    pub entry: JsonValue,
+    /// The base revision the caller expects; absent is a create.
+    pub expected_base_revision: Option<u64>,
+}
+
 /// One entry write's answer: the stored entry and its receipt.
 #[derive(Debug, Clone, JsObject)]
 pub struct KnowledgePutWriteResult {
@@ -530,6 +554,77 @@ pub(crate) async fn adopt(
     Ok(AdoptWriteResult {
         outcome,
         entry,
+        receipt,
+    })
+}
+
+/// Writes one ordinary Knowledge entry through the validated gate under the caller's key.
+pub(crate) async fn knowledge_put(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: KnowledgePutWriteRequest,
+) -> Result<KnowledgePutWriteResult, JsError> {
+    knowledge_put_inner(mind, principal_id, mind_id, input, false).await
+}
+
+/// Updates the Mind's own carrier entry through the validated gate under the caller's key.
+pub(crate) async fn knowledge_put_carrier(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: KnowledgePutCarrierWriteRequest,
+) -> Result<KnowledgePutWriteResult, JsError> {
+    knowledge_put_inner(
+        mind,
+        principal_id,
+        mind_id,
+        KnowledgePutWriteRequest {
+            idempotency_key: input.idempotency_key,
+            entry: input.entry,
+            expected_base_revision: input.expected_base_revision,
+        },
+        true,
+    )
+    .await
+}
+
+/// One Knowledge put, the ordinary write and the carrier seam alike: the gate answers the entry
+/// and the receipt it settled, so the boundary only projects them and names the operation.
+async fn knowledge_put_inner(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: KnowledgePutWriteRequest,
+    carrier: bool,
+) -> Result<KnowledgePutWriteResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    let entry: KnowledgeEntry =
+        decoded(serde_json::from_value(input.entry), "the knowledge entry")?;
+    let operation = match carrier {
+        true => WriteOperationKind::KnowledgePutCarrier,
+        false => WriteOperationKind::KnowledgePut,
+    };
+    let written = resolve(match carrier {
+        true => {
+            mind.knowledge_put_carrier(entry, input.expected_base_revision, &input.idempotency_key)
+                .await
+        }
+        false => {
+            mind.knowledge_put(entry, input.expected_base_revision, &input.idempotency_key)
+                .await
+        }
+    })?;
+    let receipt = memory_receipt(
+        principal_id,
+        mind_id,
+        operation,
+        &input.idempotency_key,
+        written.receipt,
+        written.replayed,
+    );
+    Ok(KnowledgePutWriteResult {
+        entry: KnowledgeEntryView::of(written.entry)?,
         receipt,
     })
 }
@@ -848,7 +943,9 @@ fn published_result(
             (strings(result, "candidate_ids"), None)
         }
         WriteOperationKind::MemoryCandidatesReview => (strings(result, "record_ids"), None),
-        WriteOperationKind::KnowledgeAdopt => match result.get("entry") {
+        WriteOperationKind::KnowledgeAdopt
+        | WriteOperationKind::KnowledgePut
+        | WriteOperationKind::KnowledgePutCarrier => match result.get("entry") {
             Some(entry) => (
                 entry
                     .get("entry_id")

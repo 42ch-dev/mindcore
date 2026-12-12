@@ -17,11 +17,11 @@
 //! borrowed-transaction entry points on that same transaction, against the collection the row
 //! resolved at open. Revisions and refusals are the store's own.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 
 use mindcore_base::boundary::CallerId;
-use mindcore_base::ids::{MindId, SpaceId};
+use mindcore_base::ids::{mint, MindId, SpaceId};
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState, ReviewReceiptIr};
 use mindcore_base::knowledge::{
     adoption_anchor_introduced, adoption_anchor_reserved, fact_put_needs_anchor,
@@ -35,6 +35,8 @@ use mindcore_spi::{
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
 use mindcore_spoke::carrier::ViewLayer;
+use mindcore_spoke::entry::intent::REQUEST_DIGEST_MISMATCH;
+use mindcore_spoke::entry::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
 use mindcore_spoke::{
     Cognition, ContainerView, DeletedDocument, MemoryAdapter, MemoryStage, MemoryWorkflowBinding,
     MindKnowledgePort, ServedWriteReceipt,
@@ -46,7 +48,7 @@ use mindcore_sqlite::{
     ConnectionLease, KnowledgeEntryPage, KnowledgePageQuery, LocalExecutor, MindStore,
     RoutedKnowledgeStore, SqliteMemoryRepository, TransactionGuard,
 };
-use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 #[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::memory_candidates_review_request::Decision;
@@ -116,6 +118,15 @@ pub struct Mind {
 /// gate records this fixed marker rather than an invented peer session.
 const IN_PROCESS_SESSION: &str = "in-process";
 
+/// The `memory_receipts` operation an ordinary gated Knowledge put is filed under.
+const KNOWLEDGE_PUT_OPERATION: &str = "knowledge.put";
+
+/// The `memory_receipts` operation the Mind's own carrier update is filed under.
+const KNOWLEDGE_PUT_CARRIER_OPERATION: &str = "knowledge.put_carrier";
+
+/// The longest caller key the authority accepts, in bytes.
+const MAX_KEY_BYTES: usize = 128;
+
 /// One memory receipt as the write boundary reads it: the dedup identity the operation was filed
 /// under and the state the adapter settled it in.
 #[derive(Clone, Debug, PartialEq)]
@@ -144,6 +155,18 @@ pub enum MemoryWriteReceiptState {
         message: String,
         details: Map<String, Value>,
     },
+}
+
+/// One gated Knowledge put's answer: the entry the authority now holds, the receipt it settled
+/// under the caller's key, and whether this call replayed a receipt instead of writing.
+#[derive(Clone, Debug)]
+pub struct KnowledgePutOutcome {
+    /// The entry the write stored, or the one the replayed receipt holds.
+    pub entry: KnowledgeEntry,
+    /// The receipt filed under the caller's key.
+    pub receipt: MemoryWriteReceipt,
+    /// `true` when the answer is a persisted receipt, not a fresh write.
+    pub replayed: bool,
 }
 
 impl MemoryWriteReceipt {
@@ -283,6 +306,159 @@ fn principal(caller: &CallerId) -> Principal {
         "extensions": {},
     }))
     .expect("a caller id is a valid principal")
+}
+
+/// The caller key every gated Knowledge write requires: `1` to [`MAX_KEY_BYTES`] bytes with no
+/// control characters.
+fn validate_idempotency_key(key: &str) -> SpokeResult<()> {
+    if !key.is_empty() && key.len() <= MAX_KEY_BYTES && !key.chars().any(char::is_control) {
+        return SpokeResult::Ok(());
+    }
+    reject(
+        SpokeRejectCode::InvalidInput,
+        format!("idempotency_key is 1 to {MAX_KEY_BYTES} bytes with no control characters"),
+        "terminal",
+    )
+}
+
+/// One entry aimed at the reserved document label: the type and the id prefix both belong to the
+/// document gate, so a raw row is never written under either.
+fn document_label_refusal(entry: &KnowledgeEntry) -> Option<SpokeReject> {
+    if entry.entry_type != DOCUMENT_TYPE && !entry.entry_id.starts_with(DOCUMENT_PREFIX) {
+        return None;
+    }
+    Some(SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: format!(
+            "knowledge entry {} carries the reserved document label; write it through the \
+             document gate",
+            entry.entry_id
+        ),
+        details: Some(Map::from_iter([
+            (
+                "reason".to_string(),
+                Value::String(DOCUMENT_LABEL_INVALID.to_string()),
+            ),
+            (
+                "retry_class".to_string(),
+                Value::String("terminal".to_string()),
+            ),
+        ])),
+    })
+}
+
+/// One Knowledge put's request digest: the Mind, the collection, the target, whether this is the
+/// carrier seam and the caller's own baseline fence, over the submitted entry. The same key
+/// aimed at the same logical write replays; anything else under that key conflicts.
+fn knowledge_put_digest(
+    scope_id: &str,
+    collection: &str,
+    entry: &KnowledgeEntry,
+    carrier_update: bool,
+    expected_base_revision: Option<u64>,
+) -> SpokeResult<String> {
+    jcs_sha256_hex(&json!({
+        "scope_id": scope_id,
+        "collection": collection,
+        "entry_id": entry.entry_id,
+        "carrier_update": carrier_update,
+        "expected_base_revision": expected_base_revision,
+        "entry": entry,
+    }))
+}
+
+/// The receipt a repeated key already holds for this Mind, principal and operation, or `None` when
+/// the key is fresh. The lookup runs before any row or anchor read, so a replay answers the
+/// original write from the receipt alone; another principal's key is invisible here.
+async fn knowledge_put_replay(
+    transaction: &mut Transaction<'_, Sqlite>,
+    space: &MindId,
+    caller: &CallerId,
+    operation: &str,
+    idempotency_key: &str,
+    digest: &str,
+) -> SpokeResult<Option<KnowledgePutOutcome>> {
+    let key = ReceiptKey {
+        space: SpaceId::new(space.as_str()),
+        requester: caller.clone(),
+        operation: operation.to_owned(),
+        idempotency_key: idempotency_key.to_owned(),
+    };
+    let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(transaction, &key));
+    let hit = match read {
+        Ok(None) => return SpokeResult::Ok(None),
+        Ok(Some(hit)) => hit,
+        Err(_) => return retryable_internal("the knowledge write receipt could not be read"),
+    };
+    match hit {
+        ReceiptRead::Retained(receipt) => {
+            if receipt.payload_digest != digest {
+                return knowledge_put_conflict();
+            }
+            let outcome = MemoryWriteReceipt::of(*receipt.clone());
+            match receipt.state {
+                ReceiptState::Committed { result, .. } => match result.get("entry") {
+                    Some(entry) => match serde_json::from_value(entry.clone()) {
+                        Ok(entry) => SpokeResult::Ok(Some(KnowledgePutOutcome {
+                            entry,
+                            receipt: outcome,
+                            replayed: true,
+                        })),
+                        Err(_) => retryable_internal(
+                            "the knowledge write receipt's entry does not decode",
+                        ),
+                    },
+                    None => retryable_internal("the knowledge write receipt carries no entry"),
+                },
+                // A put receipt is only ever written settled, so a pending row is not an answer
+                // this call may replay: the caller resolves the key instead of retrying blind.
+                ReceiptState::Pending => {
+                    uncertain("the knowledge write under this idempotency key is still in flight")
+                }
+                ReceiptState::Failed { error, .. } => SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::try_from_str(&error.code)
+                        .unwrap_or(SpokeRejectCode::InternalError),
+                    message: error.message,
+                    details: (!error.details.is_empty()).then_some(error.details),
+                }),
+            }
+        }
+        // The retained digest still names the request, so a reclaimed body is expiry, never a
+        // re-execution under the same key.
+        ReceiptRead::Evicted { payload_digest, .. } => {
+            if payload_digest != digest {
+                return knowledge_put_conflict();
+            }
+            reject(
+                SpokeRejectCode::ReceiptExpired,
+                "the knowledge write receipt under this idempotency key was reclaimed",
+                "terminal",
+            )
+        }
+    }
+}
+
+/// One key aimed at a different Knowledge write.
+fn knowledge_put_conflict<T>() -> SpokeResult<T> {
+    SpokeResult::Reject(SpokeReject {
+        code: SpokeRejectCode::IdempotencyConflict,
+        message: "idempotency_key was used for a different Knowledge write".to_string(),
+        details: Some(Map::from_iter([
+            (
+                "reason".to_string(),
+                Value::String(REQUEST_DIGEST_MISMATCH.to_string()),
+            ),
+            (
+                "retry_class".to_string(),
+                Value::String("terminal".to_string()),
+            ),
+        ])),
+    })
+}
+
+/// One receipt timestamp in the authority's format: milliseconds and `Z`.
+fn stamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 /// The ready body of one adapter operation, decoded into its pinned response type. Any other
@@ -1663,47 +1839,42 @@ impl Mind {
         result
     }
 
-    /// Write one entry of this Mind's collection: `knowledge_write` admitted on one
-    /// immediate-write transaction, then the store's `write_entry` on it, committed. The
-    /// revision check and every refusal are the store's own. Public Fact puts require a
-    /// source anchor unless the stored row is an adopted copy whose `adoption_anchor` is
-    /// preserved; the Mind's own carrier uses [`Self::knowledge_put_carrier`].
+    /// Write one entry of this Mind's collection under the caller's idempotency key.
+    ///
+    /// One immediate-write transaction carries the whole write: key validation, live
+    /// `knowledge_write` admission, the receipt probe, the anchor/carrier/CAS checks, the store's
+    /// `write_entry` and the receipt that binds it. A repeated key carrying the same request
+    /// replays the stored entry and the original receipt (`replayed: true`) without writing; the
+    /// same key carrying another request refuses `IDEMPOTENCY_CONFLICT` with
+    /// `details.reason = "REQUEST_DIGEST_MISMATCH"`. A settlement the authority cannot classify
+    /// stays `OUTCOME_UNCERTAIN` and is resolved under the same key, never retried blind.
+    ///
+    /// Public Fact puts require a source anchor unless the stored row is an adopted copy whose
+    /// `adoption_anchor` is preserved; the Mind's own carrier uses
+    /// [`Self::knowledge_put_carrier`]. The reserved document label is refused here: a `spec.` id
+    /// or the `spec` entry type is written through the document gate, never as a raw row.
     pub async fn knowledge_put(
         &self,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
-    ) -> SpokeResult<KnowledgeEntry> {
-        self.knowledge_put_inner(entry, expected_base_revision, false)
+        idempotency_key: &str,
+    ) -> SpokeResult<KnowledgePutOutcome> {
+        self.knowledge_put_inner(entry, expected_base_revision, idempotency_key, false)
             .await
     }
 
-    /// Update the Mind's own carrier entry. This is the only entry allowed to omit a
-    /// `source_anchor`: the id must equal the row's `carrier_entry_id`, the carrier must stay
-    /// unanchored and keep its stored `entry_type`, and the write still goes through the same
-    /// `knowledge_write` admission and `write_entry` transaction.
+    /// Update the Mind's own carrier entry under the caller's idempotency key. This is the only
+    /// entry allowed to omit a `source_anchor`: the id must equal the row's `carrier_entry_id`,
+    /// the carrier must stay unanchored and keep its stored `entry_type`, and the write still goes
+    /// through the same idempotent admission, `write_entry` transaction and receipt as
+    /// [`Self::knowledge_put`].
     pub async fn knowledge_put_carrier(
         &self,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
-    ) -> SpokeResult<KnowledgeEntry> {
-        if entry.entry_id != self.row.carrier_entry_id {
-            return reject(
-                SpokeRejectCode::InvalidInput,
-                format!(
-                    "carrier update names {} but this Mind's carrier is {}",
-                    entry.entry_id, self.row.carrier_entry_id
-                ),
-                "terminal",
-            );
-        }
-        if entry.source_anchor.is_some() {
-            return reject(
-                SpokeRejectCode::InvalidInput,
-                "carrier update must keep source_anchor unset",
-                "terminal",
-            );
-        }
-        self.knowledge_put_inner(entry, expected_base_revision, true)
+        idempotency_key: &str,
+    ) -> SpokeResult<KnowledgePutOutcome> {
+        self.knowledge_put_inner(entry, expected_base_revision, idempotency_key, true)
             .await
     }
 
@@ -1711,8 +1882,48 @@ impl Mind {
         &self,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
+        idempotency_key: &str,
         carrier_update: bool,
-    ) -> SpokeResult<KnowledgeEntry> {
+    ) -> SpokeResult<KnowledgePutOutcome> {
+        if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
+            return SpokeResult::Reject(reject);
+        }
+        if let Some(reject) = document_label_refusal(&entry) {
+            return SpokeResult::Reject(reject);
+        }
+        if carrier_update {
+            if entry.entry_id != self.row.carrier_entry_id {
+                return reject(
+                    SpokeRejectCode::InvalidInput,
+                    format!(
+                        "carrier update names {} but this Mind's carrier is {}",
+                        entry.entry_id, self.row.carrier_entry_id
+                    ),
+                    "terminal",
+                );
+            }
+            if entry.source_anchor.is_some() {
+                return reject(
+                    SpokeRejectCode::InvalidInput,
+                    "carrier update must keep source_anchor unset",
+                    "terminal",
+                );
+            }
+        }
+        let operation = match carrier_update {
+            true => KNOWLEDGE_PUT_CARRIER_OPERATION,
+            false => KNOWLEDGE_PUT_OPERATION,
+        };
+        let digest = match knowledge_put_digest(
+            self.row.id.as_str(),
+            &self.row.knowledge.collection,
+            &entry,
+            carrier_update,
+            expected_base_revision,
+        ) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let mut lease = match self.connection.acquire().await {
             Ok(lease) => lease,
             Err(_) => return retryable_internal("mind storage is unavailable"),
@@ -1740,6 +1951,28 @@ impl Mind {
                 SpiError::Settlement(reject) => SpokeResult::Reject(reject),
                 other => retryable_internal(format!("knowledge admission failed: {other}")),
             };
+        }
+        // The receipt is probed before any row or anchor read, so a replay answers the original
+        // answer without re-running the write's checks.
+        match knowledge_put_replay(
+            &mut guard,
+            &self.row.id,
+            &self.caller,
+            operation,
+            idempotency_key,
+            &digest,
+        )
+        .await
+        {
+            SpokeResult::Ok(Some(outcome)) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Ok(outcome);
+            }
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
         }
         let stored =
             match read_entry(&mut guard, &self.row.knowledge.collection, &entry.entry_id).await {
@@ -1783,23 +2016,63 @@ impl Mind {
             let _ = guard.rollback().await;
             return source_anchor_required(&entry.entry_id);
         }
-        let written = write_entry(
+        let written = match write_entry(
             &mut guard,
             &self.row.knowledge.collection,
             entry,
             expected_base_revision,
         )
-        .await;
-        if written.is_reject() {
+        .await
+        {
+            SpokeResult::Ok(written) => written,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let now = Utc::now();
+        let result = match serde_json::to_value(&written) {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = guard.rollback().await;
+                return retryable_internal(format!(
+                    "the written knowledge entry does not print: {error}"
+                ));
+            }
+        };
+        let receipt = ReviewReceiptIr {
+            receipt_id: mint("rct"),
+            space_id: self.row.id.as_str().to_owned(),
+            requester: self.caller.as_str().to_owned(),
+            operation: operation.to_owned(),
+            idempotency_key: Some(idempotency_key.to_owned()),
+            payload_digest: digest,
+            created_at: stamp(now),
+            state: ReceiptState::Committed {
+                completed_at: stamp(now),
+                result: json!({ "entry": result }),
+            },
+            extensions: Map::new(),
+        };
+        let inserted =
+            LocalExecutor::run(SqliteMemoryRepository.insert_receipt(&mut *guard, &receipt, None));
+        if let Err(error) = inserted {
             let _ = guard.rollback().await;
-            return written;
+            return retryable_internal(format!(
+                "the knowledge write receipt could not be recorded: {error}"
+            ));
         }
+        let answer = KnowledgePutOutcome {
+            entry: written,
+            receipt: MemoryWriteReceipt::of(receipt),
+            replayed: false,
+        };
         if let Err(error) = guard.commit().await {
             return uncertain(format!(
                 "knowledge write committed an unknown outcome: {error}"
             ));
         }
-        written
+        SpokeResult::Ok(answer)
     }
 
     /// The scope the facade's knowledge list and page disclose under: the authenticated caller's

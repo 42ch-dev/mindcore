@@ -9,9 +9,9 @@ use std::path::Path;
 
 use mindcore_nshm::{
     AbsorbWriteRequest, AdoptWriteRequest, CaptureWriteRequest, CaptureWriteResult,
-    DocumentWriteRequest, EnsureSubjectInput, MindHandle, MindcoreClient, OpenClientOptions,
-    ReviewWriteRequest, SubjectInfo, WriteOperationKind, WriteReceipt, WriteReceiptQuery,
-    WriteReceiptState,
+    DocumentWriteRequest, EnsureSubjectInput, KnowledgePutCarrierWriteRequest,
+    KnowledgePutWriteRequest, MindHandle, MindcoreClient, OpenClientOptions, ReviewWriteRequest,
+    SubjectInfo, WriteOperationKind, WriteReceipt, WriteReceiptQuery, WriteReceiptState,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -23,6 +23,7 @@ const OWNER: &str = "caller_one";
 const MIND: &str = "mn_q07";
 const SUBJECT: &str = "subject_one";
 const DOCUMENT: &str = "spec.notes";
+const ENTRY: &str = "ke_notes";
 
 /// One open client and the Mind handle it opened, over its own temporary authority root.
 struct Host {
@@ -106,6 +107,32 @@ fn capture_input(key: &str, text: &str) -> CaptureWriteRequest {
                 "quote_span": { "start": 0, "end": text.len() },
             }
         })),
+    }
+}
+
+/// One ordinary Knowledge entry, as the wire carries it.
+fn knowledge_entry(name: &str) -> JsonValue {
+    json!({
+        "schema_version": 1,
+        "entry_id": ENTRY,
+        "entry_type": "character",
+        "canonical_name": name,
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{ENTRY}"),
+            "extensions": {"mindcore": {}},
+        },
+    })
+}
+
+fn knowledge_input(key: &str, name: &str, base: Option<u64>) -> KnowledgePutWriteRequest {
+    KnowledgePutWriteRequest {
+        idempotency_key: key.to_owned(),
+        entry: knowledge_entry(name),
+        expected_base_revision: base,
     }
 }
 
@@ -218,6 +245,27 @@ async fn every_write_requires_a_caller_key() {
                     source_entry_id: "ke_shared".to_owned(),
                     source_revision: 1,
                     destination_entry_id: None,
+                },
+            )
+            .await
+            .expect_err("an invalid key is refused"),
+        );
+        assert_eq!(code, "INVALID_INPUT");
+
+        let (code, _) = refused(
+            MindHandle::knowledge_put(host.handle.clone(), knowledge_input(key, "the note", None))
+                .await
+                .expect_err("an invalid key is refused"),
+        );
+        assert_eq!(code, "INVALID_INPUT");
+
+        let (code, _) = refused(
+            MindHandle::knowledge_put_carrier(
+                host.handle.clone(),
+                KnowledgePutCarrierWriteRequest {
+                    idempotency_key: key.to_owned(),
+                    entry: knowledge_entry("the carrier"),
+                    expected_base_revision: None,
                 },
             )
             .await
@@ -447,6 +495,165 @@ async fn a_document_write_replays_one_version_and_reports_its_receipt() {
     assert_eq!(held.receipt_id, "doc-1");
     assert_eq!(held.provenance.artifact_ids, vec![DOCUMENT.to_owned()]);
     assert_eq!(held.provenance.committed_revision, first.entry.revision);
+}
+
+#[tokio::test]
+async fn a_repeated_knowledge_key_replays_one_entry_and_reports_its_provenance() {
+    let host = host().await;
+
+    let first = MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input("kp-1", "the note", None),
+    )
+    .await
+    .expect("the entry is written");
+    assert_eq!(first.entry.entry_id, ENTRY);
+    assert_eq!(first.entry.revision, Some(1));
+    assert_eq!(first.receipt.state, WriteReceiptState::Committed);
+    assert!(!first.receipt.replayed);
+    assert_eq!(first.receipt.provenance.principal_id, OWNER);
+    assert_eq!(first.receipt.provenance.mind_id, MIND);
+    assert_eq!(
+        first.receipt.provenance.operation,
+        WriteOperationKind::KnowledgePut
+    );
+    assert_eq!(
+        first.receipt.provenance.artifact_ids,
+        vec![ENTRY.to_owned()]
+    );
+    assert_eq!(first.receipt.provenance.committed_revision, Some(1));
+    assert!(first.receipt.provenance.created_at.is_some());
+    assert!(first.receipt.provenance.completed_at.is_some());
+    assert_eq!(first.receipt.idempotency_key, "kp-1");
+    assert_eq!(
+        first.receipt.request_digest.as_deref().map(str::len),
+        Some(64)
+    );
+
+    let replay = MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input("kp-1", "the note", None),
+    )
+    .await
+    .expect("the repeated key replays");
+    assert!(replay.receipt.replayed);
+    assert_eq!(replay.receipt.receipt_id, first.receipt.receipt_id);
+    assert_eq!(
+        replay.entry.revision,
+        Some(1),
+        "the replay wrote no revision"
+    );
+    assert_eq!(
+        replay.receipt.provenance.committed_revision,
+        Some(1),
+        "the replayed receipt names the revision it settled"
+    );
+
+    let held = receipt(&host, WriteOperationKind::KnowledgePut, "kp-1").await;
+    assert_eq!(held.state, WriteReceiptState::Committed);
+    assert_eq!(held.receipt_id, first.receipt.receipt_id);
+    assert_eq!(held.provenance.artifact_ids, vec![ENTRY.to_owned()]);
+
+    let conflict = MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input("kp-1", "the changed note", None),
+    )
+    .await
+    .expect_err("one key carrying another entry conflicts");
+    let (code, details) = refused(conflict);
+    assert_eq!(code, "IDEMPOTENCY_CONFLICT");
+    assert_eq!(details["reason"], "REQUEST_DIGEST_MISMATCH");
+
+    let stored = MindHandle::knowledge_get(host.handle.clone(), ENTRY.to_owned(), None)
+        .await
+        .expect("the entry is readable");
+    assert_eq!(stored.revision, Some(1), "the conflict wrote nothing");
+    assert_eq!(stored.canonical_name, "the note");
+}
+
+#[tokio::test]
+async fn the_knowledge_put_gate_keeps_cas_and_the_document_label() {
+    let host = host().await;
+
+    MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input("kp-cas-1", "one", None),
+    )
+    .await
+    .expect("the entry is created");
+    let updated = MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input("kp-cas-2", "two", Some(1)),
+    )
+    .await
+    .expect("the entry is updated");
+    assert_eq!(updated.entry.revision, Some(2));
+
+    let stale = MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input("kp-cas-3", "three", Some(1)),
+    )
+    .await
+    .expect_err("a moved revision refuses the write");
+    assert_eq!(refused(stale).0, "STORED_REVISION_STALE");
+
+    let mut labelled = knowledge_input("kp-spec", "a document", None);
+    labelled.entry["entry_type"] = json!("spec");
+    let refusal = MindHandle::knowledge_put(host.handle.clone(), labelled)
+        .await
+        .expect_err("the reserved document label is refused");
+    let (code, details) = refused(refusal);
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "DOCUMENT_LABEL_INVALID");
+}
+
+#[tokio::test]
+async fn a_repeated_carrier_key_replays_one_revision() {
+    let host = host().await;
+    let carrier_id = host.handle.with(|handle| handle.carrier_entry_id());
+    let carrier = MindHandle::knowledge_get(host.handle.clone(), carrier_id.clone(), None)
+        .await
+        .expect("the carrier is readable");
+    let revision = carrier.revision.expect("the carrier has a revision");
+    let entry = json!({
+        "schema_version": 1,
+        "entry_id": carrier_id,
+        "entry_type": carrier.entry_type,
+        "canonical_name": carrier.canonical_name,
+        "status": carrier.status,
+        "body": { "summary": "one carrier update" },
+        "extensions": {},
+    });
+    let input = |key: &str| KnowledgePutCarrierWriteRequest {
+        idempotency_key: key.to_owned(),
+        entry: entry.clone(),
+        expected_base_revision: Some(revision),
+    };
+
+    let first = MindHandle::knowledge_put_carrier(host.handle.clone(), input("kpc-1"))
+        .await
+        .expect("the carrier updates");
+    assert_eq!(first.entry.revision, Some(revision + 1));
+    assert!(!first.receipt.replayed);
+    assert_eq!(
+        first.receipt.provenance.operation,
+        WriteOperationKind::KnowledgePutCarrier
+    );
+    assert_eq!(
+        first.receipt.provenance.committed_revision,
+        Some(revision + 1)
+    );
+
+    let replay = MindHandle::knowledge_put_carrier(host.handle.clone(), input("kpc-1"))
+        .await
+        .expect("the repeated key replays");
+    assert!(replay.receipt.replayed);
+    assert_eq!(replay.entry.revision, Some(revision + 1));
+    assert_eq!(replay.receipt.receipt_id, first.receipt.receipt_id);
+
+    let held = receipt(&host, WriteOperationKind::KnowledgePutCarrier, "kpc-1").await;
+    assert_eq!(held.state, WriteReceiptState::Committed);
+    assert_eq!(held.provenance.artifact_ids, vec![carrier_id]);
 }
 
 #[tokio::test]

@@ -50,7 +50,9 @@ pub use completion::TokioCompletion;
 pub use journal::journal_dir;
 #[cfg(feature = "deliberation")]
 pub use mind::Deliberation;
-pub use mind::{Capture, MemoryWriteReceipt, MemoryWriteReceiptState, Mind, Recall};
+pub use mind::{
+    Capture, KnowledgePutOutcome, MemoryWriteReceipt, MemoryWriteReceiptState, Mind, Recall,
+};
 pub use mindcore_base::boundary::CallerId;
 pub use mindcore_base::ids::MindId;
 pub use mindcore_base::knowledge::KnowledgeScope;

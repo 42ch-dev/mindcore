@@ -1222,9 +1222,14 @@ async fn knowledge_write_then_read_by_revision_answers_the_stored_entry() {
     let handle = ok(Mind::open(&store, &owner, &created.id).await);
 
     let written = ok(handle
-        .knowledge_put(entry("ke_fact", "fact one"), None)
+        .knowledge_put(entry("ke_fact", "fact one"), None, "kp-create")
         .await);
-    assert_eq!(written.revision, Some(1), "the create assigns revision 1");
+    assert_eq!(
+        written.entry.revision,
+        Some(1),
+        "the create assigns revision 1"
+    );
+    assert!(!written.replayed, "a fresh key writes");
 
     let current = ok(handle.knowledge_get("ke_fact", None).await);
     assert_eq!(current.entry_id, "ke_fact");
@@ -1258,16 +1263,16 @@ async fn a_stale_revision_refuses_stored_revision_stale() {
     let handle = ok(Mind::open(&store, &owner, &created.id).await);
 
     ok(handle
-        .knowledge_put(entry("ke_fact", "fact one"), None)
+        .knowledge_put(entry("ke_fact", "fact one"), None, "kp-first")
         .await);
     ok(handle
-        .knowledge_put(entry("ke_fact", "fact two"), Some(1))
+        .knowledge_put(entry("ke_fact", "fact two"), Some(1), "kp-second")
         .await);
 
     assert_eq!(
         reject_code(
             handle
-                .knowledge_put(entry("ke_fact", "fact three"), Some(1))
+                .knowledge_put(entry("ke_fact", "fact three"), Some(1), "kp-stale")
                 .await
         ),
         SpokeRejectCode::StoredRevisionStale,
@@ -1284,7 +1289,7 @@ async fn a_caller_without_knowledge_write_is_refused_and_the_row_is_untouched() 
     let created = ok(minds::create(&store, &request(OWNER)).await);
     let owner_handle = ok(Mind::open(&store, &owner, &created.id).await);
     ok(owner_handle
-        .knowledge_put(entry("ke_fact", "fact one"), None)
+        .knowledge_put(entry("ke_fact", "fact one"), None, "kp-owner")
         .await);
 
     let reader = CallerId::new("caller_reader");
@@ -1299,7 +1304,7 @@ async fn a_caller_without_knowledge_write_is_refused_and_the_row_is_untouched() 
 
     let refuse = reject_of(
         reader_handle
-            .knowledge_put(entry("ke_fact", "defaced"), Some(1))
+            .knowledge_put(entry("ke_fact", "defaced"), Some(1), "kp-reader")
             .await,
     );
     assert_eq!(
@@ -1324,7 +1329,7 @@ async fn a_caller_without_knowledge_read_reads_nothing() {
     let created = ok(minds::create(&store, &request(OWNER)).await);
     let owner_handle = ok(Mind::open(&store, &owner, &created.id).await);
     ok(owner_handle
-        .knowledge_put(entry("ke_fact", "fact one"), None)
+        .knowledge_put(entry("ke_fact", "fact one"), None, "kp-owner")
         .await);
 
     let writer = CallerId::new("caller_writer");
@@ -1347,6 +1352,240 @@ async fn a_caller_without_knowledge_read_reads_nothing() {
         SpokeRejectCode::NotAuthorized,
         "a caller without knowledge_read reads no list"
     );
+}
+
+/// The reason member a refusal carries, when it names one.
+fn reason(reject: &SpokeReject) -> Option<&str> {
+    reject
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+}
+
+/// A repeated key replays the stored entry and the original receipt: one row, one revision, one
+/// receipt, and the second answer is marked `replayed`.
+#[tokio::test]
+async fn a_repeated_knowledge_key_replays_the_entry_and_its_receipt() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let first = ok(handle
+        .knowledge_put(entry("ke_fact", "fact one"), None, "kp-replay")
+        .await);
+    assert!(!first.replayed, "a fresh key writes");
+    let replay = ok(handle
+        .knowledge_put(entry("ke_fact", "fact one"), None, "kp-replay")
+        .await);
+    assert!(replay.replayed, "the repeated key replays");
+    assert_eq!(
+        replay.entry.revision, first.entry.revision,
+        "the replay answers the original revision"
+    );
+    assert_eq!(
+        replay.receipt.receipt_id, first.receipt.receipt_id,
+        "one receipt answers both calls"
+    );
+    assert_eq!(
+        replay.receipt.request_digest, first.receipt.request_digest,
+        "the replay binds the same request digest"
+    );
+
+    let current = ok(handle.knowledge_get("ke_fact", None).await);
+    assert_eq!(current.revision, Some(1), "the replay wrote no revision");
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_receipts WHERE space_id = ? AND op = 'knowledge.put'",
+    )
+    .bind(created.id.as_str())
+    .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count the receipts");
+    assert_eq!(receipts, 1, "one receipt is filed under the key");
+}
+
+/// The same key carrying a different request is a conflict, and it writes nothing.
+#[tokio::test]
+async fn a_changed_request_under_the_same_key_refuses_idempotency_conflict() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    ok(handle
+        .knowledge_put(entry("ke_fact", "fact one"), None, "kp-conflict")
+        .await);
+    let reject = reject_of(
+        handle
+            .knowledge_put(entry("ke_fact", "the changed row"), None, "kp-conflict")
+            .await,
+    );
+    assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(
+        reason(&reject),
+        Some("REQUEST_DIGEST_MISMATCH"),
+        "the conflict names the changed request digest"
+    );
+
+    let current = ok(handle.knowledge_get("ke_fact", None).await);
+    assert_eq!(current.revision, Some(1), "the refused put wrote nothing");
+    assert_eq!(current.canonical_name.as_str(), "fact one");
+}
+
+/// The carrier seam files its own operation and replays under its own key.
+#[tokio::test]
+async fn the_carrier_seam_files_its_own_operation_and_replays_under_its_key() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let revision = carrier.revision.expect("the carrier has a revision");
+    let mut next = carrier;
+    next.body.summary = Some("one carrier update".to_string());
+
+    let first = ok(handle
+        .knowledge_put_carrier(next.clone(), Some(revision), "kp-carrier-replay")
+        .await);
+    assert!(!first.replayed, "a fresh key writes");
+    let replay = ok(handle
+        .knowledge_put_carrier(next, Some(revision), "kp-carrier-replay")
+        .await);
+    assert!(replay.replayed, "the repeated key replays");
+    assert_eq!(replay.entry.revision, Some(revision + 1));
+    assert_eq!(replay.receipt.receipt_id, first.receipt.receipt_id);
+
+    let operation: String = sqlx::query_scalar(
+        "SELECT op FROM memory_receipts WHERE space_id = ? AND idempotency_key = ?",
+    )
+    .bind(created.id.as_str())
+    .bind("kp-carrier-replay")
+    .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the carrier receipt");
+    assert_eq!(operation, "knowledge.put_carrier");
+}
+
+/// The reserved document label never reaches the row writer from the exported put.
+#[tokio::test]
+async fn the_put_gate_refuses_the_reserved_document_label() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let mut labelled = entry("ke_labelled", "a document by type");
+    labelled.entry_type = "spec".to_string();
+    let reject = reject_of(handle.knowledge_put(labelled, None, "kp-spec-type").await);
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(reason(&reject), Some("DOCUMENT_LABEL_INVALID"));
+
+    let reject = reject_of(
+        handle
+            .knowledge_put(entry("spec.notes", "a document by id"), None, "kp-spec-id")
+            .await,
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(reason(&reject), Some("DOCUMENT_LABEL_INVALID"));
+
+    let collection = mindcore_sqlite::minds::knowledge_collection_of(&created.id);
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? \
+         AND entry_id IN ('ke_labelled', 'spec.notes')",
+    )
+    .bind(collection)
+    .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count the rows");
+    assert_eq!(rows, 0, "a refused document label writes no row");
+}
+
+/// A public put cannot introduce the reserved adoption anchor.
+#[tokio::test]
+async fn a_public_put_cannot_introduce_an_adoption_anchor() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let mut adopted = entry("ke_adopted", "an adopted copy");
+    adopted.source_anchor = None;
+    adopted.adoption_anchor = Some(
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "source_scope_id": "scope_shared",
+            "source_entry_id": "ke_shared",
+            "source_revision": 1,
+            "extensions": {},
+        }))
+        .expect("a valid adoption anchor"),
+    );
+    let reject = reject_of(handle.knowledge_put(adopted, None, "kp-adopted").await);
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(reason(&reject), Some("ADOPTION_ANCHOR_RESERVED"));
+}
+
+/// An in-flight receipt is never answered as a write: the key stays uncertain until the receipt
+/// settles, and then replays.
+#[tokio::test]
+async fn an_in_flight_receipt_keeps_the_uncertain_outcome_and_resolves_under_its_key() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    ok(handle
+        .knowledge_put(entry("ke_fact", "fact one"), None, "kp-uncertain")
+        .await);
+    let (result, completed_at): (String, String) = sqlx::query_as(
+        "SELECT result_json, completed_at FROM memory_receipts WHERE idempotency_key = ?",
+    )
+    .bind("kp-uncertain")
+    .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the settled receipt");
+    sqlx::query(
+        "UPDATE memory_receipts SET status = 'pending', result_json = NULL, completed_at = NULL \
+         WHERE idempotency_key = ?",
+    )
+    .bind("kp-uncertain")
+    .execute(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("stage the receipt");
+
+    let in_flight = reject_of(
+        handle
+            .knowledge_put(entry("ke_fact", "fact one"), None, "kp-uncertain")
+            .await,
+    );
+    assert_eq!(in_flight.code, SpokeRejectCode::OutcomeUncertain);
+    assert_eq!(
+        in_flight
+            .details
+            .as_ref()
+            .and_then(|details| details.get("retry_class"))
+            .and_then(Value::as_str),
+        Some("uncertain"),
+        "an unsettled key is resolved, never retried blind"
+    );
+
+    sqlx::query(
+        "UPDATE memory_receipts SET status = 'committed', result_json = ?, completed_at = ? \
+         WHERE idempotency_key = ?",
+    )
+    .bind(result)
+    .bind(completed_at)
+    .bind("kp-uncertain")
+    .execute(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("settle the receipt");
+    let replay = ok(handle
+        .knowledge_put(entry("ke_fact", "fact one"), None, "kp-uncertain")
+        .await);
+    assert!(replay.replayed, "the settled receipt answers the same key");
+    assert_eq!(replay.entry.revision, Some(1));
 }
 
 /// One promotion over the supplied evidence; `record_ids` names no memory record
@@ -2906,13 +3145,15 @@ async fn the_carrier_update_keeps_source_anchor_unset() {
     let mut next = carrier.clone();
     next.body.summary = Some("the carrier after one update".to_string());
 
-    let written = ok(handle.knowledge_put_carrier(next, Some(revision)).await);
+    let written = ok(handle
+        .knowledge_put_carrier(next, Some(revision), "kp-carrier")
+        .await);
     assert!(
-        written.source_anchor.is_none(),
+        written.entry.source_anchor.is_none(),
         "the carrier stays unanchored"
     );
     assert_eq!(
-        written.revision,
+        written.entry.revision,
         Some(revision + 1),
         "the carrier update is one revision step"
     );
@@ -2930,7 +3171,11 @@ async fn the_carrier_seam_refuses_a_foreign_entry_id() {
     let mut foreign = carrier;
     foreign.entry_id = "ke_foreign".to_string();
 
-    let reject = reject_of(handle.knowledge_put_carrier(foreign, None).await);
+    let reject = reject_of(
+        handle
+            .knowledge_put_carrier(foreign, None, "kp-foreign")
+            .await,
+    );
     assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
     assert!(
         reject.message.contains("ke_foreign"),
@@ -2957,7 +3202,11 @@ async fn the_carrier_seam_refuses_an_anchored_update() {
         .expect("a valid source anchor"),
     );
 
-    let reject = reject_of(handle.knowledge_put_carrier(anchored, None).await);
+    let reject = reject_of(
+        handle
+            .knowledge_put_carrier(anchored, None, "kp-anchored")
+            .await,
+    );
     assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
     assert!(
         reject.message.contains("source_anchor"),
@@ -2980,7 +3229,7 @@ async fn the_carrier_seam_refuses_a_relabelled_update() {
 
     let reject = reject_of(
         handle
-            .knowledge_put_carrier(relabelled, Some(revision))
+            .knowledge_put_carrier(relabelled, Some(revision), "kp-relabelled")
             .await,
     );
     assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
@@ -3004,7 +3253,11 @@ async fn a_public_character_put_without_an_anchor_is_still_refused() {
     public.entry_type = "character".to_string();
     public.source_anchor = None;
 
-    let reject = reject_of(handle.knowledge_put(public, Some(revision)).await);
+    let reject = reject_of(
+        handle
+            .knowledge_put(public, Some(revision), "kp-public")
+            .await,
+    );
     assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
     assert_eq!(
         reject
@@ -3040,7 +3293,11 @@ async fn a_public_anchored_put_cannot_reshape_the_carrier() {
         .expect("a valid source anchor"),
     );
 
-    let reject = reject_of(handle.knowledge_put(reshaped, before.revision).await);
+    let reject = reject_of(
+        handle
+            .knowledge_put(reshaped, before.revision, "kp-reshape")
+            .await,
+    );
     assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
     assert!(
         reject.message.contains("registered carrier"),

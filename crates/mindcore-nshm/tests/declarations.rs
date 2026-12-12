@@ -140,6 +140,8 @@ fn the_write_surface_is_declared() {
         "export interface AbsorbWriteResult",
         "export interface AdoptWriteRequest",
         "export interface AdoptWriteResult",
+        "export interface KnowledgePutWriteRequest",
+        "export interface KnowledgePutCarrierWriteRequest",
         "export interface DocumentWriteRequest",
         "export interface KnowledgePutWriteResult",
         "export interface WriteReceipt",
@@ -151,6 +153,8 @@ fn the_write_surface_is_declared() {
         "review(input: ReviewWriteRequest): Promise<ReviewWriteResult>;",
         "absorb(input: AbsorbWriteRequest): Promise<AbsorbWriteResult>;",
         "adopt(input: AdoptWriteRequest): Promise<AdoptWriteResult>;",
+        "knowledgePut(input: KnowledgePutWriteRequest): Promise<KnowledgePutWriteResult>;",
+        "knowledgePutCarrier(input: KnowledgePutCarrierWriteRequest): Promise<KnowledgePutWriteResult>;",
         "writeDocument(input: DocumentWriteRequest): Promise<KnowledgePutWriteResult>;",
         "writeReceipt(query: WriteReceiptQuery): Promise<WriteReceipt>;",
         // The state and operation vocabularies are the wire's own strings.
@@ -178,6 +182,9 @@ fn the_write_surface_is_declared() {
         "subjectId: string;",
         "created: boolean;",
         "entry: KnowledgeEntryView;",
+        // The write request carries the entry as the wire supplies it, open and untyped here.
+        "entry: unknown;",
+        "expectedBaseRevision?: number | null;",
         "receipt: WriteReceipt;",
     ] {
         assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");

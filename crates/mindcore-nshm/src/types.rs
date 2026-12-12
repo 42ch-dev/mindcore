@@ -27,8 +27,8 @@ use crate::services::host_services;
 use crate::write::{
     AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest, AdoptWriteResult,
     CaptureWriteRequest, CaptureWriteResult, DocumentWriteRequest, EnsureSubjectInput,
-    KnowledgePutWriteResult, ReviewWriteRequest, ReviewWriteResult, SubjectInfo, WriteReceipt,
-    WriteReceiptQuery,
+    KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest, KnowledgePutWriteResult,
+    ReviewWriteRequest, ReviewWriteResult, SubjectInfo, WriteReceipt, WriteReceiptQuery,
 };
 
 /// How the host opens an owning client: one authority root, one tenant and the
@@ -592,6 +592,33 @@ impl MindHandle {
     ) -> Result<AdoptWriteResult, JsError> {
         let (mind, principal_id, mind_id) = Self::writer(&this)?;
         crate::write::adopt(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Writes one entry into this Mind's Knowledge collection under a required caller key.
+    ///
+    /// A repeated key carrying the same request replays the stored entry and the original receipt
+    /// (`replayed: true`) without writing; the same key carrying another request refuses
+    /// `IDEMPOTENCY_CONFLICT` with `details.reason = "REQUEST_DIGEST_MISMATCH"`. A `spec.` id or
+    /// the `spec` entry type belongs to `writeDocument`.
+    pub async fn knowledge_put(
+        this: Instance<Self>,
+        input: KnowledgePutWriteRequest,
+    ) -> Result<KnowledgePutWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::knowledge_put(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Updates this Mind's own carrier entry under a required caller key.
+    ///
+    /// The carrier stays unanchored and keeps its stored `entryType`; the same key replays the
+    /// original revision and receipt, and another request under that key refuses
+    /// `IDEMPOTENCY_CONFLICT`.
+    pub async fn knowledge_put_carrier(
+        this: Instance<Self>,
+        input: KnowledgePutCarrierWriteRequest,
+    ) -> Result<KnowledgePutWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::knowledge_put_carrier(&mind, &principal_id, &mind_id, input).await
     }
 
     /// Writes one `spec.` document through the document gate under a required caller key.
