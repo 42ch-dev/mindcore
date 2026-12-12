@@ -124,6 +124,67 @@ fn the_context_pack_and_its_plan_are_declared() {
 }
 
 #[test]
+fn the_write_surface_is_declared() {
+    let set = declarations();
+    let dts = &set.declarations;
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    for expected in [
+        "export interface EnsureSubjectInput",
+        "export interface SubjectInfo",
+        "export interface CaptureWriteRequest",
+        "export interface CaptureWriteResult",
+        "export interface ReviewWriteRequest",
+        "export interface ReviewWriteResult",
+        "export interface AbsorbWriteRequest",
+        "export interface AbsorbCandidateView",
+        "export interface AbsorbWriteResult",
+        "export interface AdoptWriteRequest",
+        "export interface AdoptWriteResult",
+        "export interface DocumentWriteRequest",
+        "export interface KnowledgePutWriteResult",
+        "export interface WriteReceipt",
+        "export interface WriteProvenance",
+        "export interface WriteTargetOutcome",
+        "export interface WriteReceiptQuery",
+        "ensureSubject(input: EnsureSubjectInput): Promise<SubjectInfo>;",
+        "capture(input: CaptureWriteRequest): Promise<CaptureWriteResult>;",
+        "review(input: ReviewWriteRequest): Promise<ReviewWriteResult>;",
+        "absorb(input: AbsorbWriteRequest): Promise<AbsorbWriteResult>;",
+        "adopt(input: AdoptWriteRequest): Promise<AdoptWriteResult>;",
+        "writeDocument(input: DocumentWriteRequest): Promise<KnowledgePutWriteResult>;",
+        "writeReceipt(query: WriteReceiptQuery): Promise<WriteReceipt>;",
+        // The state and operation vocabularies are the wire's own strings.
+        "export type WriteReceiptState = \"committed\" | \"incomplete\" | \"in_flight\" | \"unknown\" | \"failed\";",
+        "export type WriteOperationKind = \"memory.capture\" | \"memory.candidates.review\" | \"memory.absorb\" | \"knowledge.put\" | \"knowledge.put_carrier\" | \"knowledge.adopt\" | \"knowledge.document.write\";",
+        "receiptId: string;",
+        "idempotencyKey: string;",
+        "requestDigest?: string | null;",
+        "state: WriteReceiptState;",
+        "replayed: boolean;",
+        "provenance: WriteProvenance;",
+        "outcomes: (WriteTargetOutcome)[];",
+        "failure?: MindcoreRefusal | null;",
+        "principalId: string;",
+        "mindId: string;",
+        "operation: WriteOperationKind;",
+        "artifactIds: (string)[];",
+        "committedRevision?: number | null;",
+        "createdAt?: string | null;",
+        "completedAt?: string | null;",
+        "published: boolean;",
+        "candidateIds: (string)[];",
+        "recordIds: (string)[];",
+        "classified: number;",
+        "subjectId: string;",
+        "created: boolean;",
+        "entry: KnowledgeEntryView;",
+        "receipt: WriteReceipt;",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+}
+
+#[test]
 fn every_rejection_code_is_a_wire_string() {
     let dts = declarations().declarations;
     assert!(

@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{MindId, SpaceId};
-use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead};
+use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState, ReviewReceiptIr};
 use mindcore_base::knowledge::{
     adoption_anchor_introduced, adoption_anchor_reserved, fact_put_needs_anchor,
     source_anchor_required,
@@ -115,6 +115,67 @@ pub struct Mind {
 /// The attribution an in-process facade write carries: the form has no connection, so the write
 /// gate records this fixed marker rather than an invented peer session.
 const IN_PROCESS_SESSION: &str = "in-process";
+
+/// One memory receipt as the write boundary reads it: the dedup identity the operation was filed
+/// under and the state the adapter settled it in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryWriteReceipt {
+    /// The `memory_receipts.receipt_id` the operation wrote.
+    pub receipt_id: String,
+    /// The RFC 8785 JCS SHA-256 digest of the request the receipt binds.
+    pub request_digest: String,
+    /// The RFC 3339 instant the receipt was created at.
+    pub created_at: String,
+    /// The state the receipt row holds.
+    pub state: MemoryWriteReceiptState,
+}
+
+/// The state one memory receipt holds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MemoryWriteReceiptState {
+    /// The row is staged and no terminal answer is durable yet.
+    InFlight,
+    /// The operation committed this outcome.
+    Committed { completed_at: String, result: Value },
+    /// The operation recorded this failure.
+    Failed {
+        completed_at: String,
+        code: String,
+        message: String,
+        details: Map<String, Value>,
+    },
+}
+
+impl MemoryWriteReceipt {
+    /// The boundary shape of one retained receipt row.
+    fn of(receipt: ReviewReceiptIr) -> Self {
+        let state = match receipt.state {
+            ReceiptState::Pending => MemoryWriteReceiptState::InFlight,
+            ReceiptState::Committed {
+                completed_at,
+                result,
+            } => MemoryWriteReceiptState::Committed {
+                completed_at,
+                result,
+            },
+            ReceiptState::Failed {
+                completed_at,
+                error,
+            } => MemoryWriteReceiptState::Failed {
+                completed_at,
+                code: error.code,
+                message: error.message,
+                details: error.details,
+            },
+        };
+        Self {
+            receipt_id: receipt.receipt_id,
+            request_digest: receipt.payload_digest,
+            created_at: receipt.created_at,
+            state,
+        }
+    }
+}
 
 /// One memory capture in plain arguments; the handle renders the wire body with the Mind's
 /// id as `space_id`.
@@ -2086,6 +2147,46 @@ impl Mind {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         scoped.delete(&scope, document, request_id).await
+    }
+
+    /// The receipt this handle's own principal holds for one memory operation and caller key.
+    ///
+    /// The lookup is the dedup namespace's own: this Mind as the space, the authenticated caller as
+    /// the requester, and the operation and key exactly as the caller names them. Another
+    /// principal's receipt under the same key is invisible here, and a receipt body the retention
+    /// sweep reclaimed reads as absent rather than as a second answer.
+    pub async fn memory_write_receipt(
+        &self,
+        operation: &str,
+        idempotency_key: &str,
+    ) -> SpokeResult<Option<MemoryWriteReceipt>> {
+        let key = ReceiptKey {
+            space: SpaceId::new(self.row.id.as_str()),
+            requester: self.caller.clone(),
+            operation: operation.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the receipt read transaction could not begin: {error}"
+                ))
+            }
+        };
+        let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key));
+        let _ = guard.rollback().await;
+        match read {
+            Ok(Some(ReceiptRead::Retained(receipt))) => {
+                SpokeResult::Ok(Some(MemoryWriteReceipt::of(*receipt)))
+            }
+            Ok(_) => SpokeResult::Ok(None),
+            Err(_) => retryable_internal("the memory receipt could not be read"),
+        }
     }
 
     /// Resolve one of the handle's own document writes from its recorded receipt.

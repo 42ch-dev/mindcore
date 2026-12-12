@@ -11,6 +11,7 @@ mod error;
 mod reads;
 mod services;
 mod types;
+mod write;
 
 pub use error::{MindcoreRefusal, RefusalProbe, SpokeRejectCode};
 pub use reads::{
@@ -20,6 +21,13 @@ pub use reads::{
 };
 pub use types::{
     CreateMindOptions, MindHandle, MindInfo, MindStatusKind, MindcoreClient, OpenClientOptions,
+};
+pub use write::{
+    AbsorbCandidateView, AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest,
+    AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult, DocumentWriteRequest,
+    EnsureSubjectInput, KnowledgePutWriteResult, ReviewWriteRequest, ReviewWriteResult,
+    SubjectInfo, WriteOperationKind, WriteProvenance, WriteReceipt, WriteReceiptQuery,
+    WriteReceiptState, WriteTargetOutcome,
 };
 
 /// `native` registers the module's classes: the single entry `"mindcore"`.

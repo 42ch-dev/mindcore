@@ -6395,10 +6395,120 @@ async fn adopt_writes_the_copy_and_keeps_the_anchor_and_receipt() {
 
     let repeat = value_of(&ok(handle.adopt(&request).await));
     assert_eq!(
-        repeat["outcome"], "already_present",
-        "a repeat resolves from the stored anchor, not a second copy"
+        repeat["outcome"], "adopted",
+        "the same key replays the answer its receipt recorded"
     );
     assert_eq!(repeat["entry"]["revision"], adopted["entry"]["revision"]);
+
+    let mut distinct = request.clone();
+    distinct.idempotency_key = "ke_shared-1-again".parse().expect("an idempotency key");
+    let already = value_of(&ok(handle.adopt(&distinct).await));
+    assert_eq!(
+        already["outcome"], "already_present",
+        "a distinct key resolves from the stored anchor, not a second copy"
+    );
+    assert_eq!(already["entry"]["revision"], adopted["entry"]["revision"]);
+}
+
+#[tokio::test]
+async fn adopt_refuses_one_key_aimed_at_another_request() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let mut request = adopt_request("ke_shared", 1);
+    request.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    let destination =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+
+    ok(handle.adopt(&request).await);
+    let before = collection_rows(&fixture.store, &destination).await;
+
+    let mut changed = request.clone();
+    changed.destination_entry_id = Some("ke_elsewhere".parse().expect("a destination id"));
+    let refused = reject_of(handle.adopt(&changed).await);
+    assert_eq!(refused.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some("REQUEST_DIGEST_MISMATCH"),
+        "the conflict names the request identity it refused"
+    );
+    assert_eq!(
+        collection_rows(&fixture.store, &destination).await,
+        before,
+        "a conflicting key writes no second copy"
+    );
+}
+
+#[tokio::test]
+async fn adopt_records_its_own_receipt_under_the_destination_scope() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let mut request = adopt_request("ke_shared", 1);
+    request.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+    ok(handle.adopt(&request).await);
+
+    let receipt = ok(handle
+        .memory_write_receipt("knowledge.adopt", request.idempotency_key.as_str())
+        .await)
+    .expect("the adoption recorded a receipt under its key");
+    assert!(receipt.receipt_id.starts_with("rct_"), "{receipt:?}");
+    assert_eq!(receipt.request_digest.len(), 64, "{receipt:?}");
+    assert!(
+        receipt
+            .request_digest
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase()),
+        "the digest is 64 lowercase hex characters: {receipt:?}"
+    );
+    assert_eq!(
+        receipt.created_at,
+        match &receipt.state {
+            mindcore_runtime::MemoryWriteReceiptState::Committed { completed_at, .. } => {
+                completed_at.clone()
+            }
+            other => panic!("expected a committed adoption receipt, got {other:?}"),
+        }
+    );
+    match &receipt.state {
+        mindcore_runtime::MemoryWriteReceiptState::Committed { result, .. } => {
+            assert_eq!(result["outcome"], "adopted");
+            assert_eq!(result["entry"]["entry_id"], "ke_shared");
+        }
+        other => panic!("expected a committed adoption receipt, got {other:?}"),
+    }
+
+    let stored: (String, String, String, String) = sqlx::query_as(
+        "SELECT space_id, requester_principal_id, op, status FROM memory_receipts \
+         WHERE space_id = ? AND requester_principal_id = ? AND op = ? AND idempotency_key = ?",
+    )
+    .bind(&fixture.mind)
+    .bind(OWNER)
+    .bind("knowledge.adopt")
+    .bind(request.idempotency_key.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the receipt row");
+    assert_eq!(
+        stored,
+        (
+            fixture.mind.clone(),
+            OWNER.to_owned(),
+            "knowledge.adopt".to_owned(),
+            "committed".to_owned()
+        ),
+        "the receipt is filed under the destination scope and the caller"
+    );
+
+    assert!(
+        ok(handle
+            .memory_write_receipt("knowledge.adopt", "unused")
+            .await)
+        .is_none(),
+        "a key this principal never used answers no receipt"
+    );
 }
 
 #[tokio::test]

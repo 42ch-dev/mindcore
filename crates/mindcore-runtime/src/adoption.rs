@@ -12,25 +12,29 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
+use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::lock::Mutex;
-use serde_json::json;
+use serde_json::{json, Map};
 use sqlx::{Sqlite, Transaction};
 
-use mindcore_base::ids::SpaceId;
+use mindcore_base::boundary::CallerId;
+use mindcore_base::ids::{mint, SpaceId};
+use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState, ReviewReceiptIr};
 use mindcore_base::knowledge::{
     adoption_fault as fixed_fault, AdoptionWritePort, KnowledgeScope, SERVED_REVISION_BOUND,
 };
 use mindcore_spi::{adopt_knowledge_entry_typed, AdoptionOutcome};
 use mindcore_spoke::authorize_knowledge;
+use mindcore_spoke::entry::intent::REQUEST_DIGEST_MISMATCH;
 use mindcore_sqlite::minds::registered_collection;
 use mindcore_sqlite::{
-    load_retirement_entry, read_entry, retirement_successors_of, write_entry, TenantAuthorities,
-    TransactionGuard,
+    load_retirement_entry, read_entry, retirement_successors_of, write_entry, LocalExecutor,
+    SqliteMemoryRepository, TenantAuthorities, TransactionGuard,
 };
 use spoke_operations::{
-    filter_knowledge_entries_by_scope, resolve_retirement_chain, spoke_reject, AdoptionPort,
-    KnowledgeEntryPort, RetirementChainEntry, RetirementTerminal, SpokeReject, SpokeRejectCode,
-    SpokeResult,
+    filter_knowledge_entries_by_scope, jcs_sha256_hex, resolve_retirement_chain, spoke_reject,
+    AdoptionPort, KnowledgeEntryPort, RetirementChainEntry, RetirementTerminal, SpokeReject,
+    SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::{
     KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry, Principal, Scope,
@@ -44,6 +48,9 @@ const SCHEMA_VERSION_MAX: u64 = spoke_schemas::integers::SCHEMA_VERSION_MAX;
 /// Mind's collection and returns the copy, so it is a knowledge put and a get together. The
 /// admission and the port's transaction both require it, so the runtime shares this one list.
 pub(crate) const ADOPTION_CAPABILITIES: [&str; 2] = ["knowledge_write", "knowledge_read"];
+
+/// The `memory_receipts` operation an adoption's dedup namespace is filed under.
+const ADOPTION_OPERATION: &str = "knowledge.adopt";
 
 /// The source side of the surface: the one collection adoption reads for every admitted Mind,
 /// named on the wire by a host-owned id that lands in each copy's anchor.
@@ -109,31 +116,41 @@ impl AdoptionPort for AdoptionService {
             Ok(transaction) => transaction,
             Err(error) => return SpokeResult::Reject(adoption_fault("begin", error)),
         };
-        let outcome = adopt_in(&mut transaction, &self.source, principal, scope, request).await;
-        let outcome = match outcome {
-            SpokeResult::Ok(outcome) => outcome,
+        let answer = adopt_in(&mut transaction, &self.source, principal, scope, request).await;
+        let answer = match answer {
+            SpokeResult::Ok(answer) => answer,
             SpokeResult::Reject(reject) => {
                 let _ = transaction.rollback().await;
                 return SpokeResult::Reject(adoption_refusal(reject));
             }
         };
-        let created = matches!(&outcome, AdoptionOutcome::Created(_));
-        let response = match adopted(outcome) {
-            SpokeResult::Ok(response) => response,
-            SpokeResult::Reject(reject) => {
-                let _ = transaction.rollback().await;
-                return SpokeResult::Reject(reject);
+        // A replayed answer wrote nothing, so its transaction only ever reads; a fresh answer
+        // carries the row and the receipt this transaction wrote and commits both.
+        let response = match answer {
+            AdoptionAnswer::Fresh(response) => {
+                return match transaction.commit().await {
+                    Ok(()) => SpokeResult::Ok(response),
+                    // The row the receipt names may be durable: the caller resolves the key
+                    // instead of retrying blind.
+                    Err(error) => SpokeResult::Reject(adoption_uncertain("commit", error)),
+                };
             }
+            AdoptionAnswer::Replayed(response) => response,
         };
-        let settled = match created {
-            true => transaction.commit().await,
-            false => transaction.rollback().await,
-        };
-        if let Err(error) = settled {
-            return SpokeResult::Reject(adoption_fault("commit", error));
+        if let Err(error) = transaction.rollback().await {
+            return SpokeResult::Reject(adoption_fault("rollback", error));
         }
         SpokeResult::Ok(response)
     }
+}
+
+/// What one adoption transaction answered: a fresh copy whose receipt this transaction wrote, or
+/// the answer a repeated key already holds.
+enum AdoptionAnswer {
+    /// The copy, its anchor and its receipt are this transaction's own work: commit them.
+    Fresh(KnowledgeAdoptResponse),
+    /// The receipt a repeated key holds: the transaction wrote nothing and rolls back.
+    Replayed(KnowledgeAdoptResponse),
 }
 
 /// The one transaction's work, in step order: the grant first, then the request's own revision,
@@ -146,7 +163,7 @@ async fn adopt_in(
     principal: &Principal,
     admitted: &Scope,
     request: &KnowledgeAdoptRequest,
-) -> SpokeResult<AdoptionOutcome> {
+) -> SpokeResult<AdoptionAnswer> {
     let space = SpaceId::new(admitted.scope_id.as_str());
     if let SpokeResult::Reject(reject) = authorize_knowledge(
         &mut *transaction,
@@ -164,6 +181,14 @@ async fn adopt_in(
             "an adoption anchors a positive source revision",
             None,
         );
+    }
+    let now = Utc::now();
+    match adoption_probe(transaction, &space, principal, request).await {
+        SpokeResult::Ok(Some(response)) => {
+            return SpokeResult::Ok(AdoptionAnswer::Replayed(response))
+        }
+        SpokeResult::Ok(None) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
     let destination = match registered_collection(&mut **transaction, &admitted.scope_id).await {
         SpokeResult::Ok(Some(collection)) => collection,
@@ -249,24 +274,174 @@ async fn adopt_in(
         .as_deref()
         .map(String::as_str)
         .unwrap_or(terminal.source_entry_id.as_str());
-    let src = AdoptionSource {
-        collection,
-        gate: &gate,
+    let outcome = {
+        let src = AdoptionSource {
+            collection,
+            gate: &gate,
+        };
+        let dst = AdoptionDestination {
+            collection: &destination,
+            scope: admitted,
+            gate: &gate,
+        };
+        adopt_knowledge_entry_typed(
+            &src,
+            &dst,
+            &terminal.source_scope_id,
+            &terminal.source_entry_id,
+            destination_id,
+            expected_revision,
+        )
+        .await
     };
-    let dst = AdoptionDestination {
-        collection: &destination,
-        scope: admitted,
-        gate: &gate,
+    let outcome = match outcome {
+        SpokeResult::Ok(outcome) => outcome,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    adopt_knowledge_entry_typed(
-        &src,
-        &dst,
-        &terminal.source_scope_id,
-        &terminal.source_entry_id,
-        destination_id,
-        expected_revision,
+    let response = match adopted(outcome) {
+        SpokeResult::Ok(response) => response,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let result = match serde_json::to_value(&response) {
+        Ok(result) => result,
+        Err(error) => return SpokeResult::Reject(adoption_fault("receipt", error)),
+    };
+    // The digest is only needed once the request is known to be one the store accepts: a
+    // revision outside the JCS integer range is refused by the copy rules above, never here.
+    let digest = match adoption_digest(request) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let receipt = ReviewReceiptIr {
+        receipt_id: mint("rct"),
+        space_id: space.as_str().to_owned(),
+        requester: principal.principal_id.as_str().to_owned(),
+        operation: ADOPTION_OPERATION.to_owned(),
+        idempotency_key: Some(request.idempotency_key.as_str().to_owned()),
+        payload_digest: digest,
+        created_at: stamp(now),
+        state: ReceiptState::Committed {
+            completed_at: stamp(now),
+            result,
+        },
+        extensions: Map::new(),
+    };
+    let inserted = {
+        let mut guard = gate.lock().await;
+        LocalExecutor::run(SqliteMemoryRepository.insert_receipt(&mut **guard, &receipt, None))
+    };
+    if let Err(error) = inserted {
+        return SpokeResult::Reject(adoption_fault("receipt", error));
+    }
+    SpokeResult::Ok(AdoptionAnswer::Fresh(response))
+}
+
+/// One adoption's request digest: the canonical `KnowledgeAdoptRequest` the caller sent, hashed
+/// under RFC 8785 JCS (SHA-256). The typed request renders exactly the digest members — the source,
+/// the destination, the caller's key and its extensions — and drops the members it did not carry,
+/// so two calls under one key conflict only when the logical request changed.
+fn adoption_digest(request: &KnowledgeAdoptRequest) -> SpokeResult<String> {
+    let canonical = match serde_json::to_value(request) {
+        Ok(canonical) => canonical,
+        Err(error) => {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                format!("the adoption request does not render: {error}"),
+                None,
+            )
+        }
+    };
+    // shortcut: a source revision at exactly 2^53 refuses here, where JCS has no integer token
+    // for it; upgrade: when a served adoption must anchor that endpoint.
+    match jcs_sha256_hex(&canonical) {
+        SpokeResult::Ok(digest) => SpokeResult::Ok(digest),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The receipt a repeated key already holds for this destination scope and principal, or `None`
+/// when the key is fresh.
+///
+/// The lookup runs after the live grant and the request's own revision and before any destination
+/// or source read, so a replay answers the original response from the receipt alone. The dedup
+/// namespace is the caller's: another principal's receipt under the same key is invisible here.
+async fn adoption_probe(
+    transaction: &mut Transaction<'_, Sqlite>,
+    space: &SpaceId,
+    principal: &Principal,
+    request: &KnowledgeAdoptRequest,
+) -> SpokeResult<Option<KnowledgeAdoptResponse>> {
+    let key = ReceiptKey {
+        space: space.clone(),
+        requester: CallerId::new(principal.principal_id.as_str()),
+        operation: ADOPTION_OPERATION.to_owned(),
+        idempotency_key: request.idempotency_key.as_str().to_owned(),
+    };
+    let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *transaction, &key));
+    let hit = match read {
+        Ok(None) => return SpokeResult::Ok(None),
+        Ok(Some(hit)) => hit,
+        Err(error) => return SpokeResult::Reject(adoption_fault("store", error)),
+    };
+    let digest = match adoption_digest(request) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match hit {
+        ReceiptRead::Retained(receipt) => {
+            if receipt.payload_digest != digest {
+                return adoption_conflict();
+            }
+            match receipt.state {
+                ReceiptState::Committed { result, .. } => match serde_json::from_value(result) {
+                    Ok(response) => SpokeResult::Ok(Some(response)),
+                    Err(error) => SpokeResult::Reject(adoption_fault("receipt", error)),
+                },
+                // An adoption receipt is only ever written settled, so a staged or failed row is
+                // not an answer this call may replay.
+                ReceiptState::Pending => spoke_reject(
+                    SpokeRejectCode::OutcomeUncertain,
+                    "the adoption receipt under this idempotency key is still in flight",
+                    None,
+                ),
+                ReceiptState::Failed { error, .. } => SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::try_from_str(&error.code)
+                        .unwrap_or(SpokeRejectCode::InternalError),
+                    message: error.message,
+                    details: (!error.details.is_empty()).then_some(error.details),
+                }),
+            }
+        }
+        // The retained digest still names the request, so a reclaimed body is expiry, never a
+        // re-execution under the same key.
+        ReceiptRead::Evicted { payload_digest, .. } => {
+            if payload_digest != digest {
+                return adoption_conflict();
+            }
+            spoke_reject(
+                SpokeRejectCode::ReceiptExpired,
+                "the adoption receipt under this idempotency key was reclaimed",
+                None,
+            )
+        }
+    }
+}
+
+/// One key aimed at a different adoption request.
+fn adoption_conflict<T>() -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::IdempotencyConflict,
+        "idempotency_key was used for a different adoption request",
+        Some(Map::from_iter([(
+            "reason".to_owned(),
+            json!(REQUEST_DIGEST_MISMATCH),
+        )])),
     )
-    .await
+}
+
+/// One receipt timestamp in the authority's format: milliseconds and `Z`.
+fn stamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 /// The call's read half: the shared source.
@@ -382,6 +557,25 @@ fn adoption_fault(stage: &str, diagnostic: impl std::fmt::Display) -> SpokeRejec
     fixed_fault()
 }
 
+/// A settlement that may have left the copy and its receipt durable under the caller's key.
+///
+/// The stage and diagnostic stay host-side for the same reason [`adoption_fault`]'s do; the caller
+/// resolves the key instead of retrying blind.
+fn adoption_uncertain(stage: &str, diagnostic: impl std::fmt::Display) -> SpokeReject {
+    let _ = writeln!(
+        std::io::stderr(),
+        "mindcore adoption {stage} fault: {diagnostic}"
+    );
+    SpokeReject {
+        code: SpokeRejectCode::OutcomeUncertain,
+        message: "the adoption's outcome is not settled".into(),
+        details: Some(Map::from_iter([(
+            "retry_class".to_owned(),
+            json!("uncertain"),
+        )])),
+    }
+}
+
 /// The contract's own refusals travel as they are; anything else a port reports is a storage or
 /// stored-payload fault, and its text stays host-side.
 fn adoption_refusal(reject: SpokeReject) -> SpokeReject {
@@ -391,7 +585,11 @@ fn adoption_refusal(reject: SpokeReject) -> SpokeReject {
         | SpokeRejectCode::RevisionConflict
         | SpokeRejectCode::SourceRetired
         | SpokeRejectCode::AdoptionAnchorImmutable
-        | SpokeRejectCode::InvalidInput => reject,
+        | SpokeRejectCode::InvalidInput
+        // The dedup namespace's own answers: a repeated key replays, conflicts or has expired.
+        | SpokeRejectCode::IdempotencyConflict
+        | SpokeRejectCode::ReceiptExpired
+        | SpokeRejectCode::OutcomeUncertain => reject,
         _ => adoption_fault("store", reject.message),
     }
 }
@@ -848,10 +1046,10 @@ mod tests {
         }
     }
 
-    /// The first call writes the copy the anchor names, and the repeat serves that stored copy
-    /// instead of writing a second one.
+    /// The first call writes the copy the anchor names; the same key replays the answer it
+    /// recorded, and a distinct key answers the stored copy's `already_present`.
     #[tokio::test]
-    async fn an_admitted_principal_adopts_once_and_repeats_from_the_stored_anchor() {
+    async fn an_admitted_principal_adopts_once_and_repeats_that_receipt() {
         let (_dir, store, service) = service().await;
         let owner = principal(OWNER);
         let admitted = scope(DESTINATION_MIND);
@@ -882,8 +1080,42 @@ mod tests {
             "repeat",
         );
         let repeat = serde_json::to_value(&repeat).expect("response serializes");
-        assert_eq!(repeat["outcome"], "already_present");
-        assert_eq!(repeat["entry"]["revision"], created["entry"]["revision"]);
+        assert_eq!(
+            repeat, created,
+            "the same key replays the answer its receipt recorded"
+        );
+
+        let mut distinct = request("ke_source", 1);
+        distinct.idempotency_key = "ke_source-1-again".parse().expect("an idempotency key");
+        let already = ok(
+            service
+                .adopt_knowledge_entry(&owner, &admitted, &distinct)
+                .await,
+            "a distinct key over the stored copy",
+        );
+        let already = serde_json::to_value(&already).expect("response serializes");
+        assert_eq!(already["outcome"], "already_present");
+        assert_eq!(already["entry"]["revision"], created["entry"]["revision"]);
+
+        let changed = refused(
+            service
+                .adopt_knowledge_entry(&owner, &admitted, &{
+                    let mut changed = request("ke_source", 1);
+                    changed.destination_entry_id =
+                        Some("ke_elsewhere".parse().expect("a destination id"));
+                    changed
+                })
+                .await,
+            "one key aimed at a different request",
+        );
+        assert_eq!(changed.code, SpokeRejectCode::IdempotencyConflict);
+        assert_eq!(
+            changed
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason")),
+            Some(&json!(REQUEST_DIGEST_MISMATCH))
+        );
 
         let stale = refused(
             service

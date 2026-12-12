@@ -24,6 +24,12 @@ use crate::reads::{
     RecallInput, RecordsListInput,
 };
 use crate::services::host_services;
+use crate::write::{
+    AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest, AdoptWriteResult,
+    CaptureWriteRequest, CaptureWriteResult, DocumentWriteRequest, EnsureSubjectInput,
+    KnowledgePutWriteResult, ReviewWriteRequest, ReviewWriteResult, SubjectInfo, WriteReceipt,
+    WriteReceiptQuery,
+};
 
 /// How the host opens an owning client: one authority root, one tenant and the
 /// caller identity every call of that client runs under.
@@ -526,10 +532,106 @@ impl MindHandle {
         crate::reads::records_list(&mind, space_id, principal_id, input).await
     }
 
+    /// Registers one subject in this Mind's space.
+    ///
+    /// `subjectId` names the subject; an existing one answers its current status and revision with
+    /// `created: false`.
+    pub async fn ensure_subject(
+        this: Instance<Self>,
+        input: EnsureSubjectInput,
+    ) -> Result<SubjectInfo, JsError> {
+        let mind = Self::live(&this)?;
+        crate::write::ensure_subject(&mind, input).await
+    }
+
+    /// Captures one subject's text under a required caller key.
+    ///
+    /// The answer names the candidates the capture classified and the receipt it settled under
+    /// `idempotencyKey`. The same key carrying the same request replays that receipt
+    /// (`replayed: true`) and classifies nothing new; the same key carrying another request
+    /// refuses `IDEMPOTENCY_CONFLICT`.
+    pub async fn capture(
+        this: Instance<Self>,
+        input: CaptureWriteRequest,
+    ) -> Result<CaptureWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::capture(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Settles one pending candidate under a required caller key.
+    ///
+    /// A repeated key replays the decision's original outcome and record ids without creating a
+    /// second record; another request under the same key refuses `IDEMPOTENCY_CONFLICT`.
+    pub async fn review(
+        this: Instance<Self>,
+        input: ReviewWriteRequest,
+    ) -> Result<ReviewWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::review(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Captures and settles one subject's text under a required caller key.
+    ///
+    /// Absorb shares the capture receipt, so a key that captured and then absorbs replays that
+    /// one record set under either call.
+    pub async fn absorb(
+        this: Instance<Self>,
+        input: AbsorbWriteRequest,
+    ) -> Result<AbsorbWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::absorb(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Copies one shared entry into this Mind under a required caller key.
+    ///
+    /// A repeated key replays the original adoption answer; a distinct key aimed at a copy that
+    /// already exists answers `already_present` instead of writing a second one.
+    pub async fn adopt(
+        this: Instance<Self>,
+        input: AdoptWriteRequest,
+    ) -> Result<AdoptWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::adopt(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Writes one `spec.` document through the document gate under a required caller key.
+    ///
+    /// A repeated key replays the published version and its receipt; different bytes under the
+    /// same key refuse `IDEMPOTENCY_CONFLICT`.
+    pub async fn write_document(
+        this: Instance<Self>,
+        input: DocumentWriteRequest,
+    ) -> Result<KnowledgePutWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::write_document(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Resolves one receipt under this handle's own principal and Mind.
+    ///
+    /// A key this principal never used, or one another principal used, answers
+    /// `state: "unknown"` without disclosing whether it exists or which digest it binds. A
+    /// supplied `requestDigest` that disagrees with the receipt refuses
+    /// `IDEMPOTENCY_CONFLICT` with `details.reason = "REQUEST_DIGEST_MISMATCH"`.
+    pub async fn write_receipt(
+        this: Instance<Self>,
+        query: WriteReceiptQuery,
+    ) -> Result<WriteReceipt, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::write::write_receipt(&mind, &principal_id, &mind_id, query).await
+    }
+
     /// Closes only this handle: sibling handles and the client stay usable.
     pub fn close(&mut self) {
         self.closed = true;
         self.mind = None;
+    }
+
+    /// The live Mind and the identity every write of this handle is attributed to.
+    fn writer(this: &Instance<Self>) -> Result<(Arc<Mind>, String, String), JsError> {
+        let mind = Self::live(this)?;
+        let (principal_id, mind_id) =
+            this.with(|handle| (handle.principal_id.clone(), handle.info.id.clone()));
+        Ok((mind, principal_id, mind_id))
     }
 
     /// The live Mind `this` reads through: a disposed, closed or client-closed handle refuses

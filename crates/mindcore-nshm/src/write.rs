@@ -1,0 +1,1048 @@
+//! The writes a Mind handle answers with: one caller key, one durable receipt, one provenance.
+//!
+//! Every write here requires an `idempotencyKey` (`1` to `128` bytes, no control characters) and
+//! answers the receipt the authority settled under it. A repeated key replays the answer its
+//! receipt already holds (`replayed: true`) and creates nothing; the same key carrying a different
+//! request answers `IDEMPOTENCY_CONFLICT`, and a settlement the authority cannot classify stays
+//! `OUTCOME_UNCERTAIN` instead of being reported as committed.
+//!
+//! The receipts come from the two stores the authority already keeps: `memory_receipts` for the
+//! Memory writes and adoptions, `write_intents` for document writes. Nothing here persists a
+//! receipt of its own, and every lookup runs under this handle's fixed principal, so another
+//! principal's key answers `unknown` and discloses neither its existence nor its digest.
+
+use mindcore_runtime::ingest::SourceDocument;
+use mindcore_runtime::{
+    AbsorbCandidateOutcome, Capture, KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry,
+    MemoryCandidatesReviewDecision, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
+    MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome,
+};
+use nsh_core::JsonValue;
+use nsh_core::element::{JsError, JsObject, PropEnum};
+use serde_json::json;
+
+use crate::error::{MindcoreRefusal, SpokeRejectCode, invalid_input, resolve};
+use crate::reads::KnowledgeEntryView;
+use crate::types::validate_text;
+
+/// The longest caller key the authority accepts, in bytes.
+const MAX_KEY_BYTES: usize = 128;
+/// The wire name of the document gate's request-digest conflict.
+const REQUEST_DIGEST_MISMATCH: &str = "REQUEST_DIGEST_MISMATCH";
+
+/// The state one write receipt reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum WriteReceiptState {
+    /// The write settled and its artifact is durable.
+    #[prop(rename = "committed")]
+    Committed,
+    /// The batch settled with at least one target unpublished.
+    #[prop(rename = "incomplete")]
+    Incomplete,
+    /// A staged write is still in flight: it may yet publish, so a resend is not safe.
+    #[prop(rename = "in_flight")]
+    InFlight,
+    /// The authority holds no receipt for this key and principal.
+    #[prop(rename = "unknown")]
+    Unknown,
+    /// The write recorded this failure.
+    #[prop(rename = "failed")]
+    Failed,
+}
+
+/// The operation a write receipt belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum WriteOperationKind {
+    /// `capture`: candidates classified from one capture.
+    #[prop(rename = "memory.capture")]
+    MemoryCapture,
+    /// `review`: one candidate's decision and the records it produced.
+    #[prop(rename = "memory.candidates.review")]
+    MemoryCandidatesReview,
+    /// `absorb`: capture and settle in one call.
+    #[prop(rename = "memory.absorb")]
+    MemoryAbsorb,
+    /// `knowledgePut`: one ordinary Knowledge entry.
+    #[prop(rename = "knowledge.put")]
+    KnowledgePut,
+    /// `knowledgePutCarrier`: the Mind's own carrier entry.
+    #[prop(rename = "knowledge.put_carrier")]
+    KnowledgePutCarrier,
+    /// `adopt`: one shared entry copied into this Mind.
+    #[prop(rename = "knowledge.adopt")]
+    KnowledgeAdopt,
+    /// `writeDocument`: one `spec.` document through the document gate.
+    #[prop(rename = "knowledge.document.write")]
+    KnowledgeDocumentWrite,
+}
+
+impl WriteOperationKind {
+    /// The `memory_receipts` operation this kind is filed under, `None` for the document gate's
+    /// own `write_intents` store. Absorb settles the capture receipt it shares, never a second row.
+    fn memory_operation(self) -> Option<&'static str> {
+        match self {
+            Self::KnowledgeDocumentWrite => None,
+            Self::MemoryAbsorb => Some(WriteOperationKind::MemoryCapture.js_name()),
+            other => Some(other.js_name()),
+        }
+    }
+}
+
+/// One target a document write published, as its receipt reported it.
+#[derive(Debug, Clone, JsObject)]
+pub struct WriteTargetOutcome {
+    /// The collection the target sits in.
+    pub collection: String,
+    /// The entry id the target names.
+    pub entry_id: String,
+    /// Whether this target was published.
+    pub published: bool,
+    /// The version the publication assigned, when it has one.
+    #[prop(skip_none)]
+    pub version: Option<u64>,
+    /// The commit the publication wrote, when the target reports one.
+    #[prop(skip_none)]
+    pub commit: Option<String>,
+    /// Why an unpublished target stayed unpublished, when it reports a reason.
+    #[prop(skip_none)]
+    pub reason: Option<String>,
+}
+
+/// Who wrote what, as the receipt attributes it.
+#[derive(Debug, Clone, JsObject)]
+pub struct WriteProvenance {
+    /// The authenticated principal the handle is bound to.
+    pub principal_id: String,
+    /// The Mind that owns the written artifacts.
+    pub mind_id: String,
+    /// The operation the receipt belongs to.
+    pub operation: WriteOperationKind,
+    /// The candidate ids, record ids or Knowledge entry ids the write produced or updated.
+    pub artifact_ids: Vec<String>,
+    /// The revision the write assigned, when it writes one entry, carrier or adoption copy.
+    #[prop(skip_none)]
+    pub committed_revision: Option<u64>,
+    /// The RFC 3339 instant the receipt was created at, when the authority reports one.
+    #[prop(skip_none)]
+    pub created_at: Option<String>,
+    /// The RFC 3339 instant the write settled, when it is terminal.
+    #[prop(skip_none)]
+    pub completed_at: Option<String>,
+}
+
+/// One write's receipt.
+#[derive(Debug, Clone, JsObject)]
+pub struct WriteReceipt {
+    /// The `memory_receipts` receipt id, or the document gate's request id; empty for an
+    /// `unknown` lookup that matched no receipt.
+    pub receipt_id: String,
+    /// The caller key the write ran under.
+    pub idempotency_key: String,
+    /// The 64-character lowercase request digest the receipt binds, when the authority reports one.
+    #[prop(skip_none)]
+    pub request_digest: Option<String>,
+    /// The state the receipt reports.
+    pub state: WriteReceiptState,
+    /// Whether this call answered a previously persisted receipt without creating anything.
+    pub replayed: bool,
+    /// The principal, Mind, operation and artifacts the receipt reconciles.
+    pub provenance: WriteProvenance,
+    /// The per-target outcomes of a document write; empty for the Memory writes.
+    pub outcomes: Vec<WriteTargetOutcome>,
+    /// The failure a `failed` receipt recorded.
+    #[prop(skip_none)]
+    pub failure: Option<MindcoreRefusal>,
+}
+
+/// How the host asks for one receipt.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct WriteReceiptQuery {
+    /// The operation the key was used for.
+    pub operation: WriteOperationKind,
+    /// The caller key to resolve.
+    pub idempotency_key: String,
+    /// The digest the caller holds, verified against the receipt when supplied.
+    pub request_digest: Option<String>,
+}
+
+/// One capture to write: the subject's text under the caller's key.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct CaptureWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The subject the capture belongs to.
+    pub subject: String,
+    /// The captured text.
+    pub text: String,
+    /// The context the capture is placed in; absent is the shared placement.
+    pub context: Option<String>,
+    /// The kind the capture hints at.
+    pub kind_hint: Option<String>,
+    /// The wire `extensions` bag, passed through unchanged; the authority reads the capture's
+    /// `mindcore.source_id` and `mindcore.quote_span` from it.
+    pub extensions: Option<JsonValue>,
+}
+
+/// One capture's answer: the candidates it classified and its receipt.
+#[derive(Debug, Clone, JsObject)]
+pub struct CaptureWriteResult {
+    /// The candidate ids the capture classified.
+    pub candidate_ids: Vec<String>,
+    /// How many candidates the capture classified.
+    pub classified: u64,
+    /// The receipt the capture settled under the caller's key.
+    pub receipt: WriteReceipt,
+}
+
+/// One candidate decision to write.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct ReviewWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The pending candidate the decision settles.
+    pub candidate_id: String,
+    /// The SPOKE decision object, exactly as the wire carries it.
+    pub decision: JsonValue,
+}
+
+/// One decision's answer: its outcome, the records it produced and its receipt.
+#[derive(Debug, Clone, JsObject)]
+pub struct ReviewWriteResult {
+    /// The decision's outcome.
+    pub outcome: String,
+    /// The record ids the decision created or updated.
+    pub record_ids: Vec<String>,
+    /// The receipt the decision settled under the caller's key.
+    pub receipt: WriteReceipt,
+}
+
+/// One capture to absorb: the same body `capture` sends.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct AbsorbWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The subject the capture belongs to.
+    pub subject: String,
+    /// The captured text.
+    pub text: String,
+    /// The context the capture is placed in; absent is the shared placement.
+    pub context: Option<String>,
+    /// The kind the capture hints at.
+    pub kind_hint: Option<String>,
+    /// The wire `extensions` bag, passed through unchanged.
+    pub extensions: Option<JsonValue>,
+}
+
+/// One candidate's absorb outcome.
+#[derive(Debug, Clone, JsObject)]
+pub struct AbsorbCandidateView {
+    /// The reviewed candidate id.
+    pub candidate_id: String,
+    /// `settled`, `pending` or `dropped`.
+    pub state: String,
+    /// The record ids the settlement produced; empty for a candidate that settled nothing.
+    pub record_ids: Vec<String>,
+}
+
+/// One absorb's answer: its candidates and its receipt.
+#[derive(Debug, Clone, JsObject)]
+pub struct AbsorbWriteResult {
+    /// Every candidate's outcome, in the engine's order.
+    pub outcomes: Vec<AbsorbCandidateView>,
+    /// The capture receipt the absorb settled under the caller's key.
+    pub receipt: WriteReceipt,
+}
+
+/// One shared entry to adopt into this Mind.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct AdoptWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The host-owned id naming the shared source.
+    pub source_scope_id: String,
+    /// The shared entry to copy.
+    pub source_entry_id: String,
+    /// The source revision the copy anchors.
+    pub source_revision: u64,
+    /// The destination id; absent uses the resolved source id.
+    pub destination_entry_id: Option<String>,
+}
+
+/// One adoption's answer: its outcome, the copy and its receipt.
+#[derive(Debug, Clone, JsObject)]
+pub struct AdoptWriteResult {
+    /// `adopted` or `already_present`.
+    pub outcome: String,
+    /// The copy as this Mind holds it.
+    pub entry: KnowledgeEntryView,
+    /// The receipt the adoption settled under the caller's key.
+    pub receipt: WriteReceipt,
+}
+
+/// One `spec.` document to write.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct DocumentWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The document's reserved `spec.` entry id.
+    pub entry_id: String,
+    /// The document's exact UTF-8 bytes.
+    pub bytes: String,
+    /// The base revision the caller expects; absent is a create.
+    pub expected_base_revision: Option<u64>,
+}
+
+/// One entry write's answer: the stored entry and its receipt.
+#[derive(Debug, Clone, JsObject)]
+pub struct KnowledgePutWriteResult {
+    /// The entry as this Mind now holds it.
+    pub entry: KnowledgeEntryView,
+    /// The receipt the write settled under the caller's key.
+    pub receipt: WriteReceipt,
+}
+
+/// One subject to ensure.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct EnsureSubjectInput {
+    /// The subject id to register in this Mind's space.
+    pub subject_id: String,
+}
+
+/// One registered subject.
+#[derive(Debug, Clone, JsObject)]
+pub struct SubjectInfo {
+    /// The subject id.
+    pub subject_id: String,
+    /// Its open status.
+    pub status: String,
+    /// Its optimistic-concurrency revision.
+    pub revision: u64,
+    /// Whether this call created it.
+    pub created: bool,
+}
+
+/// Registers one subject in this Mind's space.
+pub(crate) async fn ensure_subject(
+    mind: &Mind,
+    input: EnsureSubjectInput,
+) -> Result<SubjectInfo, JsError> {
+    validate_text(&input.subject_id, "SUBJECT_INVALID", "the subject id")?;
+    let request: MemorySubjectsEnsureRequest = decoded(
+        serde_json::from_value(
+            json!({ "space_id": mind.row().id.as_str(), "subject_id": input.subject_id }),
+        ),
+        "the subject request",
+    )?;
+    let response = resolve(mind.ensure_subject(&request).await)?;
+    let body = printed(serde_json::to_value(&response))?;
+    let result = receipt_result(&body);
+    Ok(SubjectInfo {
+        subject_id: text(result, "subject_id")?,
+        status: text(result, "status")?,
+        revision: number(result, "revision")?.unwrap_or_default(),
+        created: result
+            .get("created")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// Captures one subject's text under the caller's key.
+pub(crate) async fn capture(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: CaptureWriteRequest,
+) -> Result<CaptureWriteResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(&input.subject, "SUBJECT_INVALID", "the subject")?;
+    let operation = WriteOperationKind::MemoryCapture;
+    let before = probe(mind, operation, &input.idempotency_key).await?;
+    let content = json!({ "text": input.text });
+    let response = resolve(
+        mind.capture(&Capture {
+            subject: &input.subject,
+            context: input.context.as_deref(),
+            content: &content,
+            occurred_at: None,
+            kind_hint: input.kind_hint.as_deref(),
+            idempotency_key: &input.idempotency_key,
+            extensions: input.extensions.as_ref(),
+        })
+        .await,
+    )?;
+    let receipt = settle(
+        mind,
+        operation,
+        principal_id,
+        mind_id,
+        &input.idempotency_key,
+        before,
+    )
+    .await?;
+    let body = printed(serde_json::to_value(&response))?;
+    let result = receipt_result(&body);
+    Ok(CaptureWriteResult {
+        candidate_ids: strings(result, "candidate_ids"),
+        classified: number(result, "classified")?.unwrap_or_default(),
+        receipt,
+    })
+}
+
+/// Settles one pending candidate under the caller's key.
+pub(crate) async fn review(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: ReviewWriteRequest,
+) -> Result<ReviewWriteResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(
+        &input.candidate_id,
+        "CANDIDATE_ID_INVALID",
+        "the candidate id",
+    )?;
+    let decision: MemoryCandidatesReviewDecision = decoded(
+        serde_json::from_value(input.decision),
+        "the review decision",
+    )?;
+    let operation = WriteOperationKind::MemoryCandidatesReview;
+    let before = probe(mind, operation, &input.idempotency_key).await?;
+    let response = resolve(
+        mind.review(&input.candidate_id, &decision, &input.idempotency_key)
+            .await,
+    )?;
+    let receipt = settle(
+        mind,
+        operation,
+        principal_id,
+        mind_id,
+        &input.idempotency_key,
+        before,
+    )
+    .await?;
+    let body = printed(serde_json::to_value(&response))?;
+    let result = receipt_result(&body);
+    Ok(ReviewWriteResult {
+        outcome: text(result, "outcome")?,
+        record_ids: strings(result, "record_ids"),
+        receipt,
+    })
+}
+
+/// Captures and settles one subject's text under the caller's key.
+pub(crate) async fn absorb(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: AbsorbWriteRequest,
+) -> Result<AbsorbWriteResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(&input.subject, "SUBJECT_INVALID", "the subject")?;
+    let operation = WriteOperationKind::MemoryAbsorb;
+    // `absorb` replays the capture receipt, so the capture operation's row is what its key holds.
+    let before = probe(mind, operation, &input.idempotency_key).await?;
+    let content = json!({ "text": input.text });
+    let outcomes = resolve(
+        mind.absorb(&Capture {
+            subject: &input.subject,
+            context: input.context.as_deref(),
+            content: &content,
+            occurred_at: None,
+            kind_hint: input.kind_hint.as_deref(),
+            idempotency_key: &input.idempotency_key,
+            extensions: input.extensions.as_ref(),
+        })
+        .await,
+    )?;
+    let receipt = settle(
+        mind,
+        operation,
+        principal_id,
+        mind_id,
+        &input.idempotency_key,
+        before,
+    )
+    .await?;
+    Ok(AbsorbWriteResult {
+        outcomes: outcomes.into_iter().map(AbsorbCandidateView::of).collect(),
+        receipt,
+    })
+}
+
+/// Copies one shared entry into this Mind under the caller's key.
+pub(crate) async fn adopt(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: AdoptWriteRequest,
+) -> Result<AdoptWriteResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(
+        &input.source_scope_id,
+        "SOURCE_SCOPE_INVALID",
+        "the source scope id",
+    )?;
+    validate_text(
+        &input.source_entry_id,
+        "ENTRY_ID_INVALID",
+        "the source entry id",
+    )?;
+    let request: KnowledgeAdoptRequest = decoded(
+        serde_json::from_value(json!({
+            "source_scope_id": input.source_scope_id,
+            "source_entry_id": input.source_entry_id,
+            "source_revision": input.source_revision,
+            "destination_scope_id": mind_id,
+            "destination_entry_id": input.destination_entry_id,
+            "idempotency_key": input.idempotency_key,
+        })),
+        "the adoption request",
+    )?;
+    let operation = WriteOperationKind::KnowledgeAdopt;
+    let before = probe(mind, operation, &input.idempotency_key).await?;
+    let response = resolve(mind.adopt(&request).await)?;
+    let (outcome, entry_id) = match &response {
+        KnowledgeAdoptResponse::Variant0 { outcome, entry, .. } => {
+            (outcome.to_string(), entry.entry_id.clone())
+        }
+        KnowledgeAdoptResponse::Variant1 { .. } => {
+            return Err(unexpected("the adoption answer is an error envelope"));
+        }
+    };
+    let entry = crate::reads::knowledge_get(mind, entry_id, None).await?;
+    let receipt = settle(
+        mind,
+        operation,
+        principal_id,
+        mind_id,
+        &input.idempotency_key,
+        before,
+    )
+    .await?;
+    Ok(AdoptWriteResult {
+        outcome,
+        entry,
+        receipt,
+    })
+}
+
+/// Writes one `spec.` document through the document gate under the caller's key.
+pub(crate) async fn write_document(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: DocumentWriteRequest,
+) -> Result<KnowledgePutWriteResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(&input.entry_id, "ENTRY_ID_INVALID", "the document id")?;
+    // A receipt this handle already holds is the replay: the gate answers that answer again.
+    let before = resolve(
+        mind.knowledge_write_receipt(&input.idempotency_key, None)
+            .await,
+    )?;
+    let replayed = !matches!(before.receipt, Receipt::Unknown);
+    let document = SourceDocument {
+        entry_id: input.entry_id,
+        bytes: input.bytes,
+    };
+    let written = resolve(
+        mind.write_document(
+            &document,
+            input.expected_base_revision,
+            &input.idempotency_key,
+        )
+        .await,
+    )?;
+    let receipt = document_receipt(
+        principal_id,
+        mind_id,
+        &input.idempotency_key,
+        &written,
+        replayed,
+    )?;
+    let entry = crate::reads::knowledge_get(mind, written.entry_id.clone(), None).await?;
+    Ok(KnowledgePutWriteResult { entry, receipt })
+}
+
+/// Resolves one receipt under this handle's own principal and Mind.
+pub(crate) async fn write_receipt(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    query: WriteReceiptQuery,
+) -> Result<WriteReceipt, JsError> {
+    validate_key(&query.idempotency_key)?;
+    let operation = query.operation;
+    match operation.memory_operation() {
+        Some(store) => {
+            let held = resolve(
+                mind.memory_write_receipt(store, &query.idempotency_key)
+                    .await,
+            )?;
+            Ok(match held {
+                Some(receipt) => {
+                    if query
+                        .request_digest
+                        .as_deref()
+                        .is_some_and(|digest| digest != receipt.request_digest)
+                    {
+                        return Err(digest_conflict());
+                    }
+                    memory_receipt(
+                        principal_id,
+                        mind_id,
+                        operation,
+                        &query.idempotency_key,
+                        receipt,
+                        false,
+                    )
+                }
+                None => unknown(
+                    principal_id,
+                    mind_id,
+                    operation,
+                    &query.idempotency_key,
+                    query.request_digest,
+                ),
+            })
+        }
+        None => {
+            let served = resolve(
+                mind.knowledge_write_receipt(
+                    &query.idempotency_key,
+                    query.request_digest.as_deref(),
+                )
+                .await,
+            )?;
+            let (state, outcomes) = match served.receipt {
+                Receipt::Committed(outcomes) => (
+                    WriteReceiptState::Committed,
+                    outcomes.into_iter().map(WriteTargetOutcome::of).collect(),
+                ),
+                Receipt::Incomplete(outcomes) => (
+                    WriteReceiptState::Incomplete,
+                    outcomes.into_iter().map(WriteTargetOutcome::of).collect(),
+                ),
+                Receipt::InFlight => (WriteReceiptState::InFlight, Vec::new()),
+                Receipt::Unknown => (WriteReceiptState::Unknown, Vec::new()),
+            };
+            let (artifact_ids, revision) = published(&outcomes);
+            Ok(WriteReceipt {
+                receipt_id: query.idempotency_key.clone(),
+                idempotency_key: query.idempotency_key,
+                request_digest: query.request_digest,
+                state,
+                replayed: false,
+                provenance: WriteProvenance {
+                    principal_id: principal_id.to_owned(),
+                    mind_id: mind_id.to_owned(),
+                    operation,
+                    artifact_ids,
+                    committed_revision: revision,
+                    created_at: None,
+                    completed_at: None,
+                },
+                outcomes,
+                failure: None,
+            })
+        }
+    }
+}
+
+/// The receipt one settled Memory write answers, replaying the row a repeated key holds.
+async fn settle(
+    mind: &Mind,
+    operation: WriteOperationKind,
+    principal_id: &str,
+    mind_id: &str,
+    idempotency_key: &str,
+    before: Option<MemoryWriteReceipt>,
+) -> Result<WriteReceipt, JsError> {
+    let replayed = before.is_some();
+    let receipt = match before {
+        Some(receipt) => receipt,
+        None => match probe(mind, operation, idempotency_key).await? {
+            Some(receipt) => receipt,
+            // The write answered but its receipt is not durable: the outcome is unresolved.
+            None => return Err(uncertain()),
+        },
+    };
+    Ok(memory_receipt(
+        principal_id,
+        mind_id,
+        operation,
+        idempotency_key,
+        receipt,
+        replayed,
+    ))
+}
+
+/// The receipt one Memory write holds under its key, as the boundary reports it.
+fn memory_receipt(
+    principal_id: &str,
+    mind_id: &str,
+    operation: WriteOperationKind,
+    idempotency_key: &str,
+    receipt: MemoryWriteReceipt,
+    replayed: bool,
+) -> WriteReceipt {
+    let (state, completed_at, artifact_ids, revision, failure) = match receipt.state {
+        MemoryWriteReceiptState::Committed {
+            completed_at,
+            result,
+        } => {
+            let (artifact_ids, revision) = published_result(operation, &result);
+            (
+                WriteReceiptState::Committed,
+                Some(completed_at),
+                artifact_ids,
+                revision,
+                None,
+            )
+        }
+        MemoryWriteReceiptState::InFlight => {
+            (WriteReceiptState::InFlight, None, Vec::new(), None, None)
+        }
+        MemoryWriteReceiptState::Failed {
+            completed_at,
+            code,
+            message,
+            details,
+        } => (
+            WriteReceiptState::Failed,
+            Some(completed_at),
+            Vec::new(),
+            None,
+            Some(MindcoreRefusal {
+                code: SpokeRejectCode::from_wire(&code).unwrap_or(SpokeRejectCode::InternalError),
+                message,
+                details: (!details.is_empty()).then_some(JsonValue::Object(details)),
+            }),
+        ),
+    };
+    WriteReceipt {
+        receipt_id: receipt.receipt_id,
+        idempotency_key: idempotency_key.to_owned(),
+        request_digest: Some(receipt.request_digest),
+        state,
+        replayed,
+        provenance: WriteProvenance {
+            principal_id: principal_id.to_owned(),
+            mind_id: mind_id.to_owned(),
+            operation,
+            artifact_ids,
+            committed_revision: revision,
+            created_at: Some(receipt.created_at),
+            completed_at,
+        },
+        outcomes: Vec::new(),
+        failure,
+    }
+}
+
+/// The receipt one document write answered with, as its entry carries it.
+fn document_receipt(
+    principal_id: &str,
+    mind_id: &str,
+    idempotency_key: &str,
+    entry: &KnowledgeEntry,
+    replayed: bool,
+) -> Result<WriteReceipt, JsError> {
+    let body = printed(serde_json::to_value(entry))?;
+    let member = body
+        .get("extensions")
+        .and_then(|extensions| extensions.get("mindcore"))
+        .and_then(|namespace| namespace.get("write_receipt"))
+        .ok_or_else(|| unexpected("the document answer carries no write receipt"))?;
+    let state = match member.get("state").and_then(JsonValue::as_str) {
+        Some("committed") => WriteReceiptState::Committed,
+        Some("incomplete") => WriteReceiptState::Incomplete,
+        _ => return Err(unexpected("the document receipt carries no terminal state")),
+    };
+    let outcomes: Vec<WriteTargetOutcome> = member
+        .get("outcomes")
+        .and_then(JsonValue::as_array)
+        .map(|outcomes| outcomes.iter().map(WriteTargetOutcome::of_value).collect())
+        .unwrap_or_default();
+    let (artifact_ids, revision) = published(&outcomes);
+    Ok(WriteReceipt {
+        receipt_id: idempotency_key.to_owned(),
+        idempotency_key: idempotency_key.to_owned(),
+        request_digest: member
+            .get("digest")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned),
+        state,
+        replayed,
+        provenance: WriteProvenance {
+            principal_id: principal_id.to_owned(),
+            mind_id: mind_id.to_owned(),
+            operation: WriteOperationKind::KnowledgeDocumentWrite,
+            artifact_ids,
+            committed_revision: revision,
+            created_at: None,
+            completed_at: None,
+        },
+        outcomes,
+        failure: None,
+    })
+}
+
+/// The receipt a fresh key that matched nothing answers.
+fn unknown(
+    principal_id: &str,
+    mind_id: &str,
+    operation: WriteOperationKind,
+    idempotency_key: &str,
+    request_digest: Option<String>,
+) -> WriteReceipt {
+    WriteReceipt {
+        receipt_id: String::new(),
+        idempotency_key: idempotency_key.to_owned(),
+        request_digest,
+        state: WriteReceiptState::Unknown,
+        replayed: false,
+        provenance: WriteProvenance {
+            principal_id: principal_id.to_owned(),
+            mind_id: mind_id.to_owned(),
+            operation,
+            artifact_ids: Vec::new(),
+            committed_revision: None,
+            created_at: None,
+            completed_at: None,
+        },
+        outcomes: Vec::new(),
+        failure: None,
+    }
+}
+
+/// The receipt this handle's principal holds for one Memory operation, or `None` when the key is
+/// fresh.
+async fn probe(
+    mind: &Mind,
+    operation: WriteOperationKind,
+    idempotency_key: &str,
+) -> Result<Option<MemoryWriteReceipt>, JsError> {
+    let store = operation
+        .memory_operation()
+        .ok_or_else(|| unexpected("a document write has no memory receipt"))?;
+    resolve(mind.memory_write_receipt(store, idempotency_key).await)
+}
+
+/// The ids one committed receipt names, and the revision it assigned.
+fn published_result(
+    operation: WriteOperationKind,
+    result: &JsonValue,
+) -> (Vec<String>, Option<u64>) {
+    match operation {
+        // Absorb settles the capture receipt, whose result names the candidates it classified.
+        WriteOperationKind::MemoryCapture | WriteOperationKind::MemoryAbsorb => {
+            (strings(result, "candidate_ids"), None)
+        }
+        WriteOperationKind::MemoryCandidatesReview => (strings(result, "record_ids"), None),
+        WriteOperationKind::KnowledgeAdopt => match result.get("entry") {
+            Some(entry) => (
+                entry
+                    .get("entry_id")
+                    .and_then(JsonValue::as_str)
+                    .map(|entry_id| vec![entry_id.to_owned()])
+                    .unwrap_or_default(),
+                entry.get("revision").and_then(JsonValue::as_u64),
+            ),
+            None => (Vec::new(), None),
+        },
+        _ => (Vec::new(), None),
+    }
+}
+
+/// The artifacts and revision a document write's outcomes name.
+fn published(outcomes: &[WriteTargetOutcome]) -> (Vec<String>, Option<u64>) {
+    let artifacts = outcomes
+        .iter()
+        .filter(|outcome| outcome.published)
+        .map(|outcome| outcome.entry_id.clone())
+        .collect();
+    let revision = outcomes.iter().find_map(|outcome| outcome.version);
+    (artifacts, revision)
+}
+
+impl AbsorbCandidateView {
+    /// The boundary shape of one absorb outcome.
+    fn of(outcome: AbsorbCandidateOutcome) -> Self {
+        match outcome {
+            AbsorbCandidateOutcome::Settled {
+                candidate_id,
+                record_ids,
+            } => Self {
+                candidate_id,
+                state: "settled".to_owned(),
+                record_ids,
+            },
+            AbsorbCandidateOutcome::Pending { candidate_id } => Self {
+                candidate_id,
+                state: "pending".to_owned(),
+                record_ids: Vec::new(),
+            },
+            AbsorbCandidateOutcome::Dropped { candidate_id } => Self {
+                candidate_id,
+                state: "dropped".to_owned(),
+                record_ids: Vec::new(),
+            },
+        }
+    }
+}
+
+impl WriteTargetOutcome {
+    /// The boundary shape of one receipt outcome.
+    fn of(outcome: ReceiptOutcome) -> Self {
+        Self {
+            collection: outcome.collection,
+            entry_id: outcome.entry_id,
+            published: outcome.published,
+            version: outcome.version,
+            commit: outcome.commit,
+            reason: outcome.reason,
+        }
+    }
+
+    /// The same shape from the wire object a document answer carries.
+    fn of_value(value: &JsonValue) -> Self {
+        Self {
+            collection: string_member(value, "collection"),
+            entry_id: string_member(value, "entry_id"),
+            published: value
+                .get("published")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            version: value.get("version").and_then(JsonValue::as_u64),
+            commit: value
+                .get("commit")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+            reason: value
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+        }
+    }
+}
+
+/// The caller key every write requires: `1` to `128` bytes and no control characters.
+pub(crate) fn validate_key(key: &str) -> Result<(), JsError> {
+    if key.is_empty() || key.len() > MAX_KEY_BYTES || key.chars().any(char::is_control) {
+        return Err(invalid_input(
+            "IDEMPOTENCY_KEY_INVALID",
+            format!(
+                "`idempotencyKey` is 1 to {MAX_KEY_BYTES} bytes and carries no control characters"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// One key aimed at a different request than the receipt it found.
+fn digest_conflict() -> JsError {
+    JsError::Error("this idempotency key already names a different request".to_owned())
+        .with_code(SpokeRejectCode::IdempotencyConflict.js_name())
+        .with(
+            "details",
+            json!({"reason": REQUEST_DIGEST_MISMATCH, "retry_class": "terminal"}),
+        )
+}
+
+/// A settlement this module cannot classify: the caller resolves the key instead of retrying.
+fn uncertain() -> JsError {
+    JsError::Error("the write's outcome is not settled".to_owned())
+        .with_code(SpokeRejectCode::OutcomeUncertain.js_name())
+        .with("details", json!({"retry_class": "uncertain"}))
+}
+
+/// A refusal for an authority answer this surface cannot project.
+fn unexpected(message: impl Into<String>) -> JsError {
+    JsError::Error(message.into())
+        .with_code(SpokeRejectCode::InternalError.js_name())
+        .with(
+            "details",
+            json!({"reason": "RESPONSE_UNEXPECTED", "retry_class": "terminal"}),
+        )
+}
+
+/// An authority value printed as the wire object its own schema prints.
+fn printed(value: Result<JsonValue, serde_json::Error>) -> Result<JsonValue, JsError> {
+    value.map_err(|error| unexpected(format!("the authority's answer does not print: {error}")))
+}
+
+/// One request decoded into the authority's own type.
+fn decoded<T>(value: Result<T, serde_json::Error>, what: &str) -> Result<T, JsError> {
+    value.map_err(|error| {
+        invalid_input(
+            "REQUEST_INVALID",
+            format!("{what} does not decode: {error}"),
+        )
+    })
+}
+
+/// The `result` member a committed receipt answer carries.
+fn receipt_result(body: &JsonValue) -> &JsonValue {
+    body.get("result").unwrap_or(&JsonValue::Null)
+}
+
+/// One required text member.
+fn text(value: &JsonValue, member: &str) -> Result<String, JsError> {
+    value
+        .get(member)
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            unexpected(format!(
+                "the authority's answer carries no textual `{member}`"
+            ))
+        })
+}
+
+/// One whole number, when the answer carries it.
+fn number(value: &JsonValue, member: &str) -> Result<Option<u64>, JsError> {
+    match value.get(member) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
+            unexpected(format!(
+                "the authority's `{member}` is not a whole non-negative number"
+            ))
+        }),
+        Some(_) => Err(unexpected(format!(
+            "the authority's `{member}` is not a whole non-negative number"
+        ))),
+    }
+}
+
+/// One array of text ids; an absent or null member is empty.
+fn strings(value: &JsonValue, member: &str) -> Vec<String> {
+    value
+        .get(member)
+        .and_then(JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One text member of a wire object, empty when absent.
+fn string_member(value: &JsonValue, member: &str) -> String {
+    value
+        .get(member)
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
