@@ -181,8 +181,9 @@ them, and `write_document_with_receipt` returns the gate's entry with its replay
 same immediate-write transaction and reads the committed row back before it commits; review resolves
 the candidate inside the staging transaction and reads the settled row back before its settlement
 commits; adoption already files its receipt in the write transaction and returns it. The document
-gate answers its own flag the same way: the call that wrote the receipt reports `false` and a
-same-key resend that staged nothing reports `true`. No answer re-probes `memory_write_receipt` or
+gate answers its own flag the same way: the call that wrote the receipt reports `false`, and only
+a same-key resend of a terminal receipt that already stood on arrival reports `true`. A resend that
+settles its own pending attempt reports `false`. No answer re-probes `memory_write_receipt` or
 `document_write_receipt` after the write is durable, so a committed write is never followed by a
 refusal for an answer the write itself produced — including a `drop` decision, a capture the
 classifier empties, a recovered in-flight settlement and an `OUTCOME_UNCERTAIN` replay.
@@ -234,8 +235,9 @@ revision exactly as for a good one, before any source or destination row is read
 `write_document` is the same gate an import reaches, for one source instead of a batch, and its
 request id is the write's idempotency key. The gate reports whether this call wrote the receipt or
 replayed one: `write_document_with_receipt` carries that flag beside the entry, a first write
-answers `false`, and a same-key resend answers `true` without staging anything — never inferred
-from a receipt lookup before the write. The source
+answers `false`, and only a same-key resend of a terminal receipt that already stood on arrival
+answers `true`. A resend that settles its own pending attempt answers `false`; the flag is never
+inferred from a receipt lookup before the write. The source
 becomes one `DocumentItem` by the same constructor the import uses — the reserved `spec.` label is
 checked first, the exact UTF-8 text travels in the canonical envelope — and then runs the split's
 single-put gate on the split the retained port already holds. It calls neither `knowledge_put` nor
@@ -601,8 +603,9 @@ host that needs it embeds the adapter or the served surface directly.
   durable staging answers `OUTCOME_UNCERTAIN`.
 - The keyed exports — `capture`, `review`, `absorb`, `adopt`, `knowledge_put`,
   `knowledge_put_carrier` and `write_document` — require a caller key of `1..=128` control-free
-  bytes, judged before any transaction opens; the same key and request replay one record with
-  `replayed: true`, and another request under that key answers `IdempotencyConflict`. An uncertain
+  bytes, judged before the write's own transaction opens (`adopt` reads the live grant first); the
+  same key and request replay one record with `replayed: true`, and another request under that key
+  answers `IdempotencyConflict`. An uncertain
   Memory settlement stays `OutcomeUncertain` and an unsettled document write answers
   `WRITE_UNSETTLED`; both resolve under the same key. `ensure_subject`, `freeze` and `unfreeze` are
   not keyed: they are naturally idempotent or unkeyed transitions and answer no receipt.
