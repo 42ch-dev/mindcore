@@ -332,7 +332,10 @@ describe('the in-process binding', () => {
         (error) => {
           assert.ok(error instanceof MindcoreError);
           assert.equal(error.code, 'INVALID_INPUT');
-          assert.deepEqual(error.details, { retry_class: 'terminal' });
+          assert.deepEqual(error.details, {
+            reason: 'IDEMPOTENCY_KEY_INVALID',
+            retry_class: 'terminal',
+          });
           return true;
         },
       );
@@ -341,7 +344,10 @@ describe('the in-process binding', () => {
         (error) => {
           assert.ok(error instanceof MindcoreError);
           assert.equal(error.code, 'INVALID_INPUT');
-          assert.deepEqual(error.details, { retry_class: 'terminal' });
+          assert.deepEqual(error.details, {
+            reason: 'IDEMPOTENCY_KEY_INVALID',
+            retry_class: 'terminal',
+          });
           return true;
         },
       );
