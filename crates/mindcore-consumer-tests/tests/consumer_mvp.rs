@@ -1429,8 +1429,10 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
             .any(|hit| hit.handle.document.entry_id == DOCUMENT),
         "the written document is searchable"
     );
-    let fact = ok(handle.knowledge_put(knowledge_row("ke_fact"), None).await);
-    assert_eq!(fact.revision, Some(1));
+    let fact = ok(handle
+        .knowledge_put(knowledge_row("ke_fact"), None, "kp-consumer-fact")
+        .await);
+    assert_eq!(fact.entry.revision, Some(1));
     let got = ok(handle.knowledge_get("ke_fact", None).await);
     assert_eq!(got.canonical_name.as_str(), "row ke_fact");
     let small = ok(handle.knowledge_list().await);
@@ -1444,13 +1446,14 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
                 serde_json::from_value(row).expect("a changed row")
             },
             Some(1),
+            "kp-consumer-update",
         )
         .await);
-    assert_eq!(updated_fact.revision, Some(2));
+    assert_eq!(updated_fact.entry.revision, Some(2));
     assert_eq!(
         refused(
             handle
-                .knowledge_put(knowledge_row("ke_fact"), Some(1))
+                .knowledge_put(knowledge_row("ke_fact"), Some(1), "kp-consumer-stale")
                 .await
         ),
         SpokeRejectCode::StoredRevisionStale
@@ -1685,7 +1688,11 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
 
     for index in 0..ROWS {
         ok(handle
-            .knowledge_put(knowledge_row(&format!("ke_{index:04}")), None)
+            .knowledge_put(
+                knowledge_row(&format!("ke_{index:04}")),
+                None,
+                &format!("kp-seed-{index:04}"),
+            )
             .await);
     }
     assert_eq!(
@@ -1727,7 +1734,9 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
     );
     let first = ok(handle.knowledge_list_page(page_limit(), None).await);
     let stale = first.next_cursor.clone().expect("the read continues");
-    ok(handle.knowledge_put(knowledge_row("ke_late"), None).await);
+    ok(handle
+        .knowledge_put(knowledge_row("ke_late"), None, "kp-late")
+        .await);
     assert_eq!(
         refused(handle.knowledge_list_page(page_limit(), Some(&stale)).await),
         SpokeRejectCode::CursorInvalid,

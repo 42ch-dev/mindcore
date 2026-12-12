@@ -511,7 +511,8 @@ export declare class MindView {
   knowledgeGet(entryId: string, revision?: number): Promise<KnowledgeEntry>;
   knowledgePut(
     entry: KnowledgeEntry,
-    expectedBaseRevision?: number | null,
+    expectedBaseRevision: number | null,
+    idempotencyKey: string,
   ): Promise<KnowledgeEntry>;
   knowledgeList(): Promise<KnowledgeEntry[]>;
   /**

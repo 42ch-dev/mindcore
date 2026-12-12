@@ -273,7 +273,11 @@ async fn the_knowledge_journey_survives_a_store_reopen() {
     // 513 ordinary rows, then the whole collection past the bounded list's contract.
     for index in 0..ROWS {
         ok(handle
-            .knowledge_put(row(&format!("ke_{index:04}")), None)
+            .knowledge_put(
+                row(&format!("ke_{index:04}")),
+                None,
+                &format!("seed-{index:04}"),
+            )
             .await);
     }
     let seen = walk(&handle).await;
@@ -369,7 +373,9 @@ async fn the_knowledge_journey_survives_a_store_reopen() {
     // restarting or skipping.
     let first = ok(reopened.knowledge_list_page(page_limit(), None).await);
     let cursor = first.next_cursor.clone().expect("the read continues");
-    ok(reopened.knowledge_put(row("ke_late"), None).await);
+    ok(reopened
+        .knowledge_put(row("ke_late"), None, "seed-late")
+        .await);
     assert_eq!(
         reject_code(
             reopened

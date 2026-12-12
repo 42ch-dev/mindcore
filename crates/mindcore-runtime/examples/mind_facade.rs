@@ -196,12 +196,12 @@ async fn main() {
     let updated = append_cognition_record(&carrier, record_one)
         .expect("one valid record appends to the carrier");
     let written = ok(
-        mind.knowledge_put_carrier(updated, Some(carrier_revision))
+        mind.knowledge_put_carrier(updated, Some(carrier_revision), "carrier-update")
             .await,
         "write the carrier",
     );
     assert_eq!(
-        written.revision,
+        written.entry.revision,
         Some(carrier_revision + 1),
         "the carrier update is one revision step"
     );

@@ -202,7 +202,10 @@ async fn seed(dir: &Path) -> MindId {
         "create the Mind",
     );
     let handle = ok(Mind::open(&store, &owner, &mind.id).await, "open the Mind");
-    ok(handle.knowledge_put(entry(), None).await, "store the entry");
+    ok(
+        handle.knowledge_put(entry(), None, "serve-entry").await,
+        "store the entry",
+    );
     publish_document(&store, &root, &mind.id).await;
     store.close().await;
     mind.id

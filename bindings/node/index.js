@@ -155,11 +155,11 @@ export class MindView {
     return settle(await binding.mindKnowledgeGet(this.#handle, entryId, revision));
   }
 
-  async knowledgePut(entry, expectedBaseRevision) {
+  async knowledgePut(entry, expectedBaseRevision, idempotencyKey) {
     if (entry?.entry_id === this.carrierEntryId) {
-      return settle(await binding.mindKnowledgePutCarrier(this.#handle, entry, expectedBaseRevision));
+      return settle(await binding.mindKnowledgePutCarrier(this.#handle, entry, expectedBaseRevision, idempotencyKey));
     }
-    return settle(await binding.mindKnowledgePut(this.#handle, entry, expectedBaseRevision));
+    return settle(await binding.mindKnowledgePut(this.#handle, entry, expectedBaseRevision, idempotencyKey));
   }
 
   async knowledgeList() {

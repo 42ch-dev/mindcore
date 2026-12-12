@@ -402,9 +402,12 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         // transaction they run in and owns none.
         // `write_document` is gate composition, not a new boundary: it shapes the source like the
         // batch item and delegates to `entry::batch::document`, opening no store or transaction.
+        // The two receipt lookups are reads: the Memory row resolves on a deferred transaction and
+        // the document receipt resolves through the retained port's own read.
         (
             "mindcore-runtime/src/mind.rs",
             "knowledge_put knowledge_put_carrier knowledge_delete_document knowledge_write_receipt \
+             memory_write_receipt document_write_receipt \
              create_record update_record promote_record delete_record write_document",
         ),
         ("mindcore-runtime/src/scoped_read.rs", "delete write_receipt write_receipt_value"),
@@ -1134,6 +1137,10 @@ fn four_write_boundaries_are_present() {
                 // The page continues the admitted-set read: it decodes the same live/non-`spec`
                 // rows the caller's disclosure covers and writes nothing.
                 "knowledge_entry_page",
+                // The pinned-snapshot reads of Q06: both open a deferred read, fold the admitted
+                // rows into the snapshot digest and write nothing.
+                "knowledge_pin",
+                "knowledge_release",
             ],
         ),
         (
@@ -1152,6 +1159,11 @@ fn four_write_boundaries_are_present() {
                 "route_recall",
                 "page_fact",
                 "snapshot_fact",
+                // The bounded context read of Q06: the plan variant pins, ranks and releases on
+                // the same reads as `recall_context`, and the pack is the pure byte rule a
+                // release applies to the streamed entries. Neither writes.
+                "recall_context_with_plan",
+                "pack_knowledge",
             ],
         ),
     ];
