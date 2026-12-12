@@ -438,6 +438,46 @@ impl SplitKnowledgePort {
         }
     }
 
+    /// One document write, answering the entry and whether this call replayed a persisted receipt.
+    ///
+    /// The label decides exactly as the typed port does: a labelled write runs on the gate, every
+    /// other put keeps the legacy store unchanged, and that store's answer is never a replay. The
+    /// flag is the gate's own, so a caller that reports it never infers it from a second lookup.
+    pub async fn put_document(
+        &self,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<(KnowledgeEntry, bool)> {
+        if entry.entry_type != DOCUMENT_TYPE {
+            return match self
+                .put_scoped_knowledge_entry_guarded(
+                    scope,
+                    entry,
+                    expected_base_revision,
+                    &mut mindcore_sqlite::NoGuard,
+                )
+                .await
+            {
+                SpokeResult::Ok(entry) => SpokeResult::Ok((entry, false)),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            };
+        }
+        // §3.2: the reserved type and the reserved prefix travel together. A half-labelled write is
+        // a caller mistake, never a silent demotion to the SQLite path. The rule is the gate's;
+        // answering it here is what keeps the refusal from opening a tenant first.
+        if let Some(reject) = gate::label_refusal(&entry.entry_id) {
+            return SpokeResult::Reject(reject);
+        }
+        let namespace = entry
+            .extensions
+            .get(&host_key())
+            .cloned()
+            .unwrap_or_default();
+        self.gated(scope, entry, expected_base_revision, &namespace)
+            .await
+    }
+
     /// One document write: §3.1's addressing, then the gate's seven steps, then its receipt.
     async fn gated(
         &self,
@@ -445,7 +485,7 @@ impl SplitKnowledgePort {
         entry: KnowledgeEntry,
         expected_base: Option<u64>,
         namespace: &Map<String, Value>,
-    ) -> SpokeResult<KnowledgeEntry> {
+    ) -> SpokeResult<(KnowledgeEntry, bool)> {
         // §3.1 before any state-changing call this face can control. `admitted` below *creates* the
         // tenant directory and opens its authority, so a mismatched ref answered after it would have
         // mutated the tenant for a request that can never be written. The ref's shape and its
@@ -539,7 +579,7 @@ impl SplitKnowledgePort {
         };
         // §2.3 step 1b and §3.4: `unknown` is a receipt-lookup state, not a put result, and the gate
         // refuses it before answering — a put that published nothing never leaves here as `Ok`.
-        let receipt = match gate::write(
+        let (receipt, replayed) = match gate::write_with_replay(
             &admitted.authority.connection,
             &store,
             &request,
@@ -547,10 +587,10 @@ impl SplitKnowledgePort {
         )
         .await
         {
-            SpokeResult::Ok(receipt) => receipt,
+            SpokeResult::Ok(answer) => answer,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        answer(entry, &request_id, &digest, receipt)
+        answer(entry, &request_id, &digest, receipt, replayed)
     }
 }
 
@@ -576,29 +616,13 @@ impl ScopedKnowledgePort for SplitKnowledgePort {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        if entry.entry_type != DOCUMENT_TYPE {
-            return self
-                .put_scoped_knowledge_entry_guarded(
-                    scope,
-                    entry,
-                    expected_base_revision,
-                    &mut mindcore_sqlite::NoGuard,
-                )
-                .await;
-        }
-        // §3.2: the reserved type and the reserved prefix travel together. A half-labelled write is
-        // a caller mistake, never a silent demotion to the SQLite path. The rule is the gate's;
-        // answering it here is what keeps the refusal from opening a tenant first.
-        if let Some(reject) = gate::label_refusal(&entry.entry_id) {
-            return SpokeResult::Reject(reject);
-        }
-        let namespace = entry
-            .extensions
-            .get(&host_key())
-            .cloned()
-            .unwrap_or_default();
-        self.gated(scope, entry, expected_base_revision, &namespace)
+        match self
+            .put_document(scope, entry, expected_base_revision)
             .await
+        {
+            SpokeResult::Ok((entry, _)) => SpokeResult::Ok(entry),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     async fn list_scoped_knowledge_entries(
@@ -762,7 +786,8 @@ fn answer(
     request_id: &str,
     digest: &str,
     receipt: Receipt,
-) -> SpokeResult<KnowledgeEntry> {
+    replayed: bool,
+) -> SpokeResult<(KnowledgeEntry, bool)> {
     entry.extensions.remove(&host_key());
     let (state, outcomes) = match receipt {
         Receipt::Committed(outcomes) => ("committed", outcomes),
@@ -790,7 +815,7 @@ fn answer(
     let mut namespace = Map::new();
     namespace.insert(RECEIPT_MEMBER.to_string(), Value::Object(member));
     entry.extensions.insert(host_key(), namespace);
-    SpokeResult::Ok(entry)
+    SpokeResult::Ok((entry, replayed))
 }
 
 fn not_authorized<T>() -> SpokeResult<T> {

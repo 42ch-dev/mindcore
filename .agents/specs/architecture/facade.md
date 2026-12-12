@@ -143,19 +143,22 @@ the composed code's, not a second vocabulary:
   its stored concurrency bound is out of range, all before any role call.
 
 Only the live-grant refusals are blanket: a handle without the authenticated composition, or one
-whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is interpreted. Every
-source-import entry point reads that grant before it interprets the run id, the methodology, the
-import or the bound.
+whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input beyond the caller key's
+own domain is interpreted, since a receipted write judges its key before it opens any transaction.
+Every source-import entry point reads that grant before it interprets the run id, the methodology,
+the import or the bound.
 
 ### Idempotent writes and receipts
 
-Every exported write takes the caller's own key: `capture`, `review` and `absorb` carry it as the
-request's `idempotency_key`, `adopt` as the adoption request's, `knowledge_put` and
-`knowledge_put_carrier` as their third argument, and `write_document` as its request id — one
-`1..=128`-byte, control-free domain, refused `InvalidInput` before any transaction opens. The key's
-identity is the handle's authenticated principal, the opened Mind, the operation and the key, so one
-principal's key in one Mind is one logical write: two principals use one key independently, and the
-same key in two Minds is two writes.
+Every receipted export takes the caller's own key: `capture`, `review` and `absorb` carry it as the
+request's `idempotency_key`, `adopt` as the adoption request's, `knowledge_put`,
+`knowledge_put_carrier` and `write_document` as their third argument or request id — one
+`1..=128`-byte, control-free domain, refused `InvalidInput` before any transaction opens, so a
+refused key writes no receipt, intent or row. The key's identity is the handle's authenticated
+principal, the opened Mind, the operation and the key, so one principal's key in one Mind is one
+logical write: two principals use one key independently, and the same key in two Minds is two
+writes. `ensure_subject`, `freeze` and `unfreeze` are deliberately outside that set: they are
+naturally idempotent or unkeyed state transitions, take no caller key and answer no `WriteReceipt`.
 
 A write answers the receipt it settled, not only its record. Inside the write's own transaction the
 gate probes its receipt store before writing — `memory_receipts` for the Memory writes and for
@@ -169,14 +172,17 @@ and a document write that published nothing and holds no receipt answers `Revisi
 `details.reason = "WRITE_UNSETTLED"`; both are resolved by repeating the same request under the same
 key, never by a blind retry, and neither is ever reported as committed.
 
-The Memory writes also answer that receipt from the write itself: `capture_with_receipt`,
+Every write answers that receipt from the write itself: `capture_with_receipt`,
 `review_with_receipt`, `absorb_with_receipt` and `adopt_with_receipt` return the response, the
-receipt and the replay flag together, and the plain `capture`/`review`/`absorb`/`adopt` delegate to
-them. Capture resolves the authorized subject and placement inside the same immediate-write
-transaction and reads the committed row back before it commits; review resolves the candidate inside
-the staging transaction and reads the settled row back before its settlement commits; adoption
-already files its receipt in the write transaction and returns it. No answer re-probes
-`memory_write_receipt` after the write is durable, so a committed write is never followed by a
+receipt and the replay flag together, the plain `capture`/`review`/`absorb`/`adopt` delegate to
+them, and `write_document_with_receipt` returns the gate's entry with its replay flag while
+`write_document` delegates to it. Capture resolves the authorized subject and placement inside the
+same immediate-write transaction and reads the committed row back before it commits; review resolves
+the candidate inside the staging transaction and reads the settled row back before its settlement
+commits; adoption already files its receipt in the write transaction and returns it. The document
+gate answers its own flag the same way: the call that wrote the receipt reports `false` and a
+same-key resend that staged nothing reports `true`. No answer re-probes `memory_write_receipt` or
+`document_write_receipt` after the write is durable, so a committed write is never followed by a
 refusal for an answer the write itself produced — including a `drop` decision, a capture the
 classifier empties, a recovered in-flight settlement and an `OUTCOME_UNCERTAIN` replay.
 
@@ -225,7 +231,10 @@ check, so a handle whose grant was revoked answers the one fixed `NOT_AUTHORIZED
 revision exactly as for a good one, before any source or destination row is read.
 
 `write_document` is the same gate an import reaches, for one source instead of a batch, and its
-request id is the write's idempotency key. The source
+request id is the write's idempotency key. The gate reports whether this call wrote the receipt or
+replayed one: `write_document_with_receipt` carries that flag beside the entry, a first write
+answers `false`, and a same-key resend answers `true` without staging anything — never inferred
+from a receipt lookup before the write. The source
 becomes one `DocumentItem` by the same constructor the import uses — the reserved `spec.` label is
 checked first, the exact UTF-8 text travels in the canonical envelope — and then runs the split's
 single-put gate on the split the retained port already holds. It calls neither `knowledge_put` nor
@@ -589,10 +598,13 @@ host that needs it embeds the adapter or the served surface directly.
   its own transaction, so a no-op promotion's receipt is durable before it answers.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
   durable staging answers `OUTCOME_UNCERTAIN`.
-- Every exported write requires a caller key of `1..=128` control-free bytes; the same key and
-  request replay one record with `replayed: true`, and another request under that key answers
-  `IdempotencyConflict`. An uncertain Memory settlement stays `OutcomeUncertain` and an unsettled
-  document write answers `WRITE_UNSETTLED`; both resolve under the same key.
+- The keyed exports — `capture`, `review`, `absorb`, `adopt`, `knowledge_put`,
+  `knowledge_put_carrier` and `write_document` — require a caller key of `1..=128` control-free
+  bytes, judged before any transaction opens; the same key and request replay one record with
+  `replayed: true`, and another request under that key answers `IdempotencyConflict`. An uncertain
+  Memory settlement stays `OutcomeUncertain` and an unsettled document write answers
+  `WRITE_UNSETTLED`; both resolve under the same key. `ensure_subject`, `freeze` and `unfreeze` are
+  not keyed: they are naturally idempotent or unkeyed transitions and answer no receipt.
 - A receipt lookup runs the handle's live admission before it reads a row: a revoked grant answers
   the fixed `NOT_AUTHORIZED`, and another principal's key — or one used under another Mind — answers
   as unknown without disclosing the record or its digest. No facade step caches a receipt or retries

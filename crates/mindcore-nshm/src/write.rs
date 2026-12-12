@@ -833,20 +833,14 @@ pub(crate) async fn write_document(
 ) -> Result<KnowledgePutWriteResult, JsError> {
     validate_key(&input.idempotency_key)?;
     validate_text(&input.entry_id, "ENTRY_ID_INVALID", "the document id")?;
-    // A receipt this handle already holds is the replay: the gate answers that answer again.
-    let before = resolve(
-        mind.document_write_receipt(&input.idempotency_key, None)
-            .await,
-    )?;
-    // Only a committed receipt is a replay: an in-flight or incomplete one re-runs the gate, which
-    // answers the same way it would on a fresh call.
-    let replayed = matches!(before.receipt, Receipt::Committed(_));
     let document = SourceDocument {
         entry_id: input.entry_id,
         bytes: input.bytes,
     };
-    let written = resolve(
-        mind.write_document(
+    // The gate's own flag: a fresh write reports `false` and a same-key resend that staged nothing
+    // reports `true`, so the answer is never attributed from a lookup before the write.
+    let (written, replayed) = resolve(
+        mind.write_document_with_receipt(
             &document,
             input.expected_base_revision,
             &input.idempotency_key,

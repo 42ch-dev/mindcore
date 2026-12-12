@@ -223,13 +223,30 @@ pub async fn write(
     request: &GateRequest<'_>,
     services: &HostServices,
 ) -> SpokeResult<Receipt> {
+    match write_with_replay(connection, store, request, services).await {
+        SpokeResult::Ok((receipt, _)) => SpokeResult::Ok(receipt),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The same write, carrying whether **this call** replayed a persisted receipt instead of writing.
+///
+/// A replay is a request id whose terminal receipt already stood when the call arrived: the gate
+/// answered it and staged nothing, so `true` is never reported for the call that wrote the row —
+/// including a retry that resumed its own in-flight attempt and settled it here.
+pub async fn write_with_replay(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+    services: &HostServices,
+) -> SpokeResult<(Receipt, bool)> {
     // A direct gate call is an assembly point too: the store it mutates and the seams it was handed
     // must name one composition, or the same write would run deadlines and Git jobs on two hosts.
     if !store.services().same_composition(services) {
         return SpokeResult::Reject(super::composition_refusal());
     }
     match steps(connection, store, request, services).await {
-        SpokeResult::Ok(Receipt::Unknown) => unsettled(),
+        SpokeResult::Ok((Receipt::Unknown, _)) => unsettled(),
         other => other,
     }
 }
@@ -555,7 +572,7 @@ async fn steps(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
     services: &HostServices,
-) -> SpokeResult<Receipt> {
+) -> SpokeResult<(Receipt, bool)> {
     // Step 1: the members this gate owns, in the order §2.3's rows name them.
     ok!(label_grammar(request));
     ok!(request_id_domain(request.request_id));
@@ -707,7 +724,7 @@ async fn steps(
                     match ok!(sweep::release(connection, store, &observed).await) {
                         Release::Released | Release::Settled | Release::NotReleased => {}
                         Release::Skipped | Release::NeedsDecision => {
-                            return SpokeResult::Ok(Receipt::InFlight);
+                            return SpokeResult::Ok((Receipt::InFlight, true));
                         }
                     }
                 }
@@ -717,7 +734,7 @@ async fn steps(
                 // process — or whose metadata row write failed — answers the same receipt and
                 // re-runs step 8 here.
                 ensure_metadata_for(connection, store, request.request_id, &answer).await;
-                return SpokeResult::Ok(answer);
+                return SpokeResult::Ok((answer, true));
             }
         }
     }
@@ -821,9 +838,13 @@ async fn steps(
             Err(reject) => return SpokeResult::Reject(reject),
         }
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
-        // so its receipt is the answer. `unknown` says no durable record proves this request
-        // published — the put boundary refuses it rather than echo the submitted entry.
-        return settle_receipt(connection, store, request, services).await;
+        // so its receipt is the answer — a replay of the row another call wrote. `unknown` says no
+        // durable record proves this request published — the put boundary refuses it rather than
+        // echo the submitted entry.
+        return match settle_receipt(connection, store, request, services).await {
+            SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, true)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        };
     };
     // Confirmed installation: ownership moves from the guard to the row's recovery path, and the
     // guards the mint job held stay with this write through its publication cleanup.
@@ -1125,7 +1146,10 @@ async fn steps(
         // A decision already exists for this operation id: the request is a replay of a decided
         // write, and an unsettled batch is completed before the receipt answers.
         Published::Batch(Err(KnowledgeError::AlreadyExists(_))) => {
-            return settle_receipt(connection, store, request, services).await
+            return match settle_receipt(connection, store, request, services).await {
+                SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, true)),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            };
         }
         Published::Batch(Err(error)) => {
             if let Some(SpokeResult::Reject(reject)) = release {
@@ -1167,7 +1191,7 @@ async fn steps(
             .await
             {
                 Ok(Ok(false)) => {}
-                Ok(Ok(true)) => return SpokeResult::Ok(Receipt::InFlight),
+                Ok(Ok(true)) => return SpokeResult::Ok((Receipt::InFlight, false)),
                 Ok(Err(error)) => return SpokeResult::Reject(store_refusal(error, "the decision")),
                 Err(reject) => return SpokeResult::Reject(reject),
             }
@@ -1242,7 +1266,7 @@ async fn steps(
     // publication fence: the row write takes the tenant's write lock, which the fence held for the
     // Git move.
     ensure_metadata_rows(connection, store, &outcomes, request.request_id).await;
-    SpokeResult::Ok(outcome_receipt(state, outcomes))
+    SpokeResult::Ok((outcome_receipt(state, outcomes), false))
 }
 
 /// Step 8 for a receipt that already carries outcomes: the publish is the first write, every replay

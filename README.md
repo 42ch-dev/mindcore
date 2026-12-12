@@ -186,12 +186,15 @@ The host's obligations, the `ServeFaces` fields and the served-operation list ar
   followed — an `InvalidInput` I/O error carried in `StoreError::Sqlx`, not a
   `StoreError::InvalidInput` variant — so its target and the link cannot be claimed as two
   databases.
-- **Idempotent writes with receipts.** Every exported write requires a caller key of `1..=128`
-  control-free bytes and answers the receipt it settled: the same key carrying the same request
+- **Idempotent writes with receipts.** The keyed writes — `capture`, `review`, `absorb`, `adopt`,
+  `knowledgePut`, `knowledgePutCarrier` and `writeDocument` — require a caller key of `1..=128`
+  control-free bytes and answer the receipt they settled: the same key carrying the same request
   re-answers the recorded outcome and receipt (`replayed: true`) instead of repeating the effect,
   another request under that key answers `IDEMPOTENCY_CONFLICT`, and a receipt is resolved only under
   the handle's own principal and Mind, after the live grant is re-read. An uncertain settlement stays
-  `OUTCOME_UNCERTAIN` and is resolved under the same key.
+  `OUTCOME_UNCERTAIN` and is resolved under the same key. `ensureSubject`, `freeze` and `unfreeze`
+  are outside that keyed set: they are naturally idempotent or unkeyed state transitions and answer
+  no receipt.
 - **Conditional revisions.** `expected_base_revision` makes every knowledge update a
   compare-and-swap, and a refusal leaves the row untouched.
 - **Provenance that resolves.** An adopted copy anchors to its source scope, entry and revision and

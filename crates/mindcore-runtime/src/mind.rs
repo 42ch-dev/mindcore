@@ -1106,6 +1106,13 @@ impl Mind {
         let Some(frame) = self.frame.as_ref() else {
             return not_authorized();
         };
+        // The caller key is judged before the adoption transaction opens, so a bad key adopts
+        // nothing; the route and destination checks above stay ahead of it.
+        if let SpokeResult::Reject(reject) =
+            validate_idempotency_key(request.idempotency_key.as_str())
+        {
+            return SpokeResult::Reject(reject);
+        }
         let service = crate::adoption::AdoptionService::new(Arc::clone(port.authorities()), route);
         match service
             .adopt_with_receipt(frame.principal(), &scope, request)
@@ -1138,6 +1145,24 @@ impl Mind {
         expected_base_revision: Option<u64>,
         request_id: &str,
     ) -> SpokeResult<KnowledgeEntry> {
+        match self
+            .write_document_with_receipt(document, expected_base_revision, request_id)
+            .await
+        {
+            SpokeResult::Ok((entry, _)) => SpokeResult::Ok(entry),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// [`Self::write_document`] carrying whether this call replayed a persisted receipt instead of
+    /// writing. The flag is the gate's own: the call that wrote the receipt reports `false`, and a
+    /// repeat that staged nothing reports `true`, so no answer is attributed from a second lookup.
+    pub async fn write_document_with_receipt(
+        &self,
+        document: &crate::ingest::SourceDocument,
+        expected_base_revision: Option<u64>,
+        request_id: &str,
+    ) -> SpokeResult<(KnowledgeEntry, bool)> {
         let Some(port) = self.knowledge_port() else {
             return not_authorized();
         };
@@ -1148,7 +1173,11 @@ impl Mind {
             SpokeResult::Ok(scope) => scope,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        // The live grant is read before any source byte is interpreted, exactly as the batch does.
+        // The caller key is judged before the grant read opens a transaction, so a bad key stages
+        // nothing; the live grant is then read before any source byte is interpreted.
+        if let SpokeResult::Reject(reject) = validate_idempotency_key(request_id) {
+            return SpokeResult::Reject(reject);
+        }
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
         }
@@ -1156,7 +1185,8 @@ impl Mind {
             SpokeResult::Ok(item) => item,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        mindcore_spoke::entry::batch::document(split, &scope, &item, request_id, None).await
+        mindcore_spoke::entry::batch::document_with_replay(split, &scope, &item, request_id, None)
+            .await
     }
 
     /// The entry in the Mind's collection that holds its current judgment, as the row named it
@@ -1257,10 +1287,16 @@ impl Mind {
     /// receipt is read from that transaction's row before it commits. A fresh write, a replay, a
     /// classification that produced no candidate and a subject-less capture all answer the same
     /// way, so no answer is followed by a lookup that could refuse it.
+    ///
+    /// The caller key is judged first: an empty, over-128-byte or control-carrying key refuses
+    /// `INVALID_INPUT` before any transaction opens, so a refused capture settles nothing.
     pub async fn capture_with_receipt(
         &self,
         capture: &Capture<'_>,
     ) -> SpokeResult<MemoryWriteOutcome<MemoryCaptureResponse>> {
+        if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
+            return SpokeResult::Reject(reject);
+        }
         let request = self.capture_request(capture);
         let key = ReceiptKey {
             space: SpaceId::new(self.row.id.as_str()),
@@ -1419,10 +1455,15 @@ impl Mind {
     /// capture transaction itself observed. The receipt is the committed row the workflow captured
     /// under — a fresh capture, a replay, and a capture that classified nothing all answer it —
     /// so no answer is followed by a lookup that could refuse it.
+    ///
+    /// The caller key is judged first, exactly as `capture` judges it, before any transaction opens.
     pub async fn absorb_with_receipt(
         &self,
         capture: &Capture<'_>,
     ) -> SpokeResult<MemoryWriteOutcome<Vec<AbsorbCandidateOutcome>>> {
+        if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
+            return SpokeResult::Reject(reject);
+        }
         let body = self.capture_request(capture);
         let request: MemoryCaptureRequest = match decode_request(&body, "memory.capture request") {
             SpokeResult::Ok(request) => request,
@@ -3325,6 +3366,9 @@ impl Mind {
         decision: &Decision,
         idempotency_key: &str,
     ) -> SpokeResult<MemoryWriteOutcome<MemoryCandidatesReviewResponse>> {
+        if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
+            return SpokeResult::Reject(reject);
+        }
         let space = SpaceId::new(self.row.id.as_str());
         let caller = principal(&self.caller);
         let adapter = self.adapter.clone();

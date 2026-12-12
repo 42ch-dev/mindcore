@@ -166,11 +166,13 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
   因此让两个进程同时使用同一个文件不受支持。store 路径上的符号链接会拒绝而不会被跟随——载体是
   `StoreError::Sqlx` 内的 `InvalidInput` I/O 错误，不是 `StoreError::InvalidInput` 变体——因此它
   的目标与链接不会被当成两个数据库。
-- **带回执的幂等写入。** 每个导出的写操作都要求调用方 key（`1..=128` 字节、不含控制字符），并
-  回答它结算的 receipt：同一 key 携带同一请求时重新返回已记录的结果与 receipt
-  （`replayed: true`），而不重复执行；同一 key 携带另一请求时回答 `IDEMPOTENCY_CONFLICT`；
-  receipt 只在句柄自身的 principal 与 Mind 下解析，且先重新读取实时授权。结果不确定时仍为
-  `OUTCOME_UNCERTAIN`，并由同一 key 解决。
+- **带回执的幂等写入。** 需要 key 的写操作——`capture`、`review`、`absorb`、`adopt`、
+  `knowledgePut`、`knowledgePutCarrier` 与 `writeDocument`——要求调用方 key（`1..=128` 字节、
+  不含控制字符），并回答它结算的 receipt：同一 key 携带同一请求时重新返回已记录的结果与
+  receipt（`replayed: true`），而不重复执行；同一 key 携带另一请求时回答
+  `IDEMPOTENCY_CONFLICT`；receipt 只在句柄自身的 principal 与 Mind 下解析，且先重新读取实时
+  授权。结果不确定时仍为 `OUTCOME_UNCERTAIN`，并由同一 key 解决。`ensureSubject`、`freeze` 与
+  `unfreeze` 不属于这一 keyed 集合：它们是天然幂等或不带 key 的状态迁移，不回答 receipt。
 - **条件修订。** `expected_base_revision` 让每次 knowledge 更新成为 compare-and-swap，拒绝不会改动
   该行。
 - **可解析的 provenance。** 被采纳的副本锚定到来源的 scope、entry 与 revision，并沿来源的

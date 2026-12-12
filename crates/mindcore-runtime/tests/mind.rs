@@ -7017,6 +7017,106 @@ async fn write_document_refuses_a_handle_without_the_authenticated_composition()
     );
 }
 
+/// The gate's own flag, not a lookup before the write: the call that wrote the receipt is not a
+/// replay, and a same-key resend that staged nothing is.
+#[tokio::test]
+async fn a_document_write_reports_the_gates_own_replay_flag() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+
+    let (first, replayed) = ok(handle
+        .write_document_with_receipt(&source("spec.notes", "Hello world\n"), None, "req-flag")
+        .await);
+    assert_eq!(first.revision, Some(1), "a create publishes version one");
+    assert!(!replayed, "the call that wrote the receipt is not a replay");
+
+    let (replay, replayed) = ok(handle
+        .write_document_with_receipt(&source("spec.notes", "Hello world\n"), None, "req-flag")
+        .await);
+    assert_eq!(replay.revision, Some(1), "the replay wrote no revision");
+    assert!(replayed, "a same-key resend that staged nothing replays");
+
+    // The legacy method keeps its answer: the entry the gate stored, receipt included.
+    let legacy = ok(handle
+        .write_document(&source("spec.notes", "Hello world\n"), None, "req-flag")
+        .await);
+    assert_eq!(legacy.revision, Some(1));
+}
+
+/// Every keyed write judges the caller key before it opens a transaction: the empty, over-long and
+/// control-carrying keys refuse `INVALID_INPUT`, and no receipt or intent row is written.
+#[tokio::test]
+async fn every_keyed_write_refuses_a_malformed_key_before_it_writes() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+    let over_long = "k".repeat(129);
+    let keys = ["", over_long.as_str(), "bad\nkey"];
+
+    let before: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM memory_receipts), (SELECT COUNT(*) FROM write_intents)",
+    )
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the receipt and intent counts");
+
+    for key in keys {
+        assert_eq!(
+            reject_code(handle.capture_with_receipt(&capture(key, "text")).await),
+            SpokeRejectCode::InvalidInput,
+            "capture {key:?}"
+        );
+        assert_eq!(
+            reject_code(handle.absorb_with_receipt(&capture(key, "text")).await),
+            SpokeRejectCode::InvalidInput,
+            "absorb {key:?}"
+        );
+        assert_eq!(
+            reject_code(
+                handle
+                    .review_with_receipt("cand_missing", &promote(), key)
+                    .await
+            ),
+            SpokeRejectCode::InvalidInput,
+            "review {key:?}"
+        );
+        assert_eq!(
+            reject_code(
+                handle
+                    .write_document(&source("spec.notes", "text\n"), None, key)
+                    .await
+            ),
+            SpokeRejectCode::InvalidInput,
+            "write_document {key:?}"
+        );
+    }
+
+    // The adopt request's own type refuses an empty or over-128-character key before the call, so
+    // the runtime judges the forms it can still carry: a control character, and a key over 128
+    // *bytes* that is inside the type's 128-character bound.
+    let wide = "😀".repeat(40);
+    for key in ["bad\nkey", wide.as_str()] {
+        let mut adoption = adopt_request("ke_shared", 1);
+        adoption.destination_scope_id = fixture.mind.parse().expect("the admitted Mind");
+        adoption.idempotency_key = key.parse().expect("an idempotency key");
+        assert_eq!(
+            reject_code(handle.adopt(&adoption).await),
+            SpokeRejectCode::InvalidInput,
+            "adopt {key:?}"
+        );
+    }
+
+    let after: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM memory_receipts), (SELECT COUNT(*) FROM write_intents)",
+    )
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the receipt and intent counts");
+    assert_eq!(
+        after, before,
+        "a refused key writes no receipt and no intent"
+    );
+}
+
 // ---- Admitted search and keyset pagination through the facade ----
 
 fn limit(value: u32) -> std::num::NonZeroU32 {
