@@ -224,8 +224,9 @@ items, one token per UTF-8 byte, a non-fitting item skipped, never cut) and its 
 ranking are unchanged; only the slot's source moves off the bounded list.
 
 `KnowledgeReadPlan { page_size, cursor }` is that read's plan. `page_size` is the release's page
-step and is `1..=512`; a size outside the bound is the caller's `InvalidInput`, answered by the
-release that would run it. `cursor` is the opaque cursor a previous `knowledge_list_page` answered;
+step and is `1..=512`; a size outside the bound is the caller's `InvalidInput`, refused before any
+ranking or release — by a binding that takes the plan, at its own boundary, or by the pin that opens
+the snapshot. `cursor` is the opaque cursor a previous `knowledge_list_page` answered;
 a plan without one starts at the first admitted row, and a plan without a size reads the maximum.
 `Mind::recall_context(&Recall, max_tokens)` keeps its signature and runs that default plan;
 `Mind::recall_context_with_plan` is the same read under an explicit one. A cursor chooses where
