@@ -16,6 +16,7 @@ entry: layout, checks, and documentation conventions. User-facing usage lives in
 | `crates/mindcore-runtime` | Facade, workflow composition and Connect surface assembly |
 | `crates/mindcore-daemon` | Unix-socket SPOKE host |
 | `crates/mindcore-binding` | Retired-in-proposal Node N-API addon; source retained |
+| `crates/mindcore-nshm` | Typed `"mindcore"` Native Shell module over the facade |
 | `crates/mindcore-reference` | Host-side rendering reference and probe |
 | `crates/mindcore-consumer-tests` | External consumer journeys |
 | `.agents/specs/` | Normative architecture and data contracts |

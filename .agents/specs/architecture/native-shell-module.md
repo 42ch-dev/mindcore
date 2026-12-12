@@ -1,0 +1,288 @@
+# Architecture: the typed Native Shell module
+
+## Scope
+
+`crates/mindcore-nshm` and `fixtures/native-shell-consumer`: the in-process Native Shell module
+through which a TypeScript application links `mindcore-runtime` and operates a Mind, and the
+headless fixture that compiles and drives it. The module registers one `"mindcore"` specifier and
+exports one owning client and the independent Mind handles it opens — the client and handle
+lifetimes, structured refusals, opaque paged reads, the context pack, the keyed write methods with
+their uniform receipt and provenance, grant administration, and the host-owned roots they run
+against.
+
+It leaves out everything the module merely projects: the Rust facade's semantics
+(`facade.md`), the validated document write entry and its receipt decider
+(`knowledge-write-entry.md`), the Node addon it does not replace yet (`native-binding.md`), the
+served Connect surface (`serving-seam.md`) and the sidecar daemon (`daemon-kernel.md`).
+
+### Non-goals
+
+- **No second facade and no second write path.** Every export calls an existing `Mind` operation or
+  an existing runtime helper; the module declares no wire shape and opens no transaction of its
+  own beyond the runtime calls it composes.
+- **No transport and no serving surface.** The module opens no listener, links neither
+  `spoke-connect` nor `libp2p`, and its manifest defines no `serving` feature.
+- **No deliberation exports.** The default build carries no reasoner-driven settlement leg. The
+  manifest's `deliberation` feature exists to forward the runtime feature and is unused by the
+  exported surface.
+- **No global registry and no ambient state.** No process-wide client table, no ambient
+  `data_dir()`, no credential read, and no creation of the host's journal root.
+- **No application.** No `apps/` tree exists; the fixture is a headless consumer proof, not a UI.
+- **No addon retirement.** `crates/mindcore-binding` and `bindings/node` remain as they are.
+
+## Current state
+
+### The registration entry
+
+`crates/mindcore-nshm/src/lib.rs` holds the single entry Native Shell requires at crate root:
+
+```rust
+#[native_module("mindcore")]
+fn native(registry: &mut Registry) {
+    registry.class::<MindcoreClient>().class::<MindHandle>();
+}
+```
+
+Native Shell generates `pub fn registry() -> Registry` for Rust-side declaration tests. There is no
+`#[module]` wrapper, no second specifier and no `[package.metadata.nsh]` section.
+
+### The client
+
+`MindcoreClient.open(options: OpenClientOptions)` validates every option before touching the
+filesystem — non-empty control-free `authorityRoot` and `principalId`, a valid `tenant` token, and
+a non-empty `journalDir` when one is given — then creates
+`<authorityRoot>/tenants/<tenant>/`, composes the tenant authorities, repository set and served
+activation over one shared `HostServices`, and opens one owning `MindStore`. It never creates the
+journal root.
+
+One owning client per physical authority database per process: a second open against the same
+database is refused by the store's owner token and mapped to a structured refusal. The client
+carries one fixed authenticated principal; `principalId`, `tenant` and `isClosed` are getters, and
+every other exported member is a method.
+
+`close()` is asynchronous, idempotent and concurrent-safe: it marks the client closed, awaits both
+connection releases (tenant authority and store), and only then drops them, so a resolved `close`
+means the file claim is gone and a cold reopen in the same process succeeds. A failed close keeps
+the state, so a retry awaits the release it never saw rather than answering success over a live
+worker. `dispose()`/`[Symbol.dispose]()` are the module's synchronous destructors: they drop the
+Rust value immediately and only request the same release, so a host that must reopen from its next
+statement awaits `close()` first. A disposed instance refuses every borrow with
+`TypeError: <Class> is disposed`; a closed-but-live client refuses with `INVALID_INPUT`
+(`HANDLE_CLOSED`).
+
+`OpenClientOptions.adoptionRoute` (`{ scopeId, sourceCollection } | null`) is the host-owned
+adoption source. When configured, both `openMind` and `openMindAs` bind it to the handle they open;
+when absent, `adopt` answers its fixed `NOT_AUTHORIZED`. An invalid or empty route is
+`INVALID_INPUT` before any authority directory is created, and the module never selects a source
+collection itself.
+
+### The handles
+
+`openMind(mindId)` and `getMind` answer `MindInfo`; `openMind` and `openMindAs` answer a
+`MindHandle`. Each handle holds its own `Mind` reference and its parent client's closed flag, with
+`mindId`, `principalId`, `carrierEntryId` and `isClosed` as getters. `info()` answers the row
+snapshot taken when the handle opened; `getMind` is the current row.
+
+`close()` on a handle is synchronous and idempotent: it drops only that handle's Mind reference and
+never the shared connection, so siblings and the client stay operational, and later business calls
+on it refuse `INVALID_INPUT` (`HANDLE_CLOSED`).
+
+`openMindAs(mindId, principalId)` opens a cell principal's own handle over the same store through
+the facade's authenticated open: the principal is validated non-empty and fixed at open, no
+existing handle's principal changes, live grants are checked at open (no grant → `NOT_FOUND`), and
+no grant is cached, so a live revocation refuses the next call on an already-open handle.
+
+### The read surface
+
+```ts
+knowledgeGet(entryId: string, revision?: number | null): Promise<KnowledgeEntryView>
+knowledgeListPage(options: KnowledgeListPageOptions): Promise<KnowledgeEntryPageView>
+cognitionRead(): Promise<CognitionView | null>
+recall(input: RecallInput): Promise<MemoryRecallPageView>
+recordsList(input: RecordsListInput): Promise<MemoryRecordsPageView>
+recallContext(input: RecallContextInput): Promise<ContextPackView>
+```
+
+- `KnowledgeListPageOptions` is `{ limit: number; cursor?: string | null }`; `limit` is `1..=512`.
+  `KnowledgeEntryPageView` is `{ entries: KnowledgeEntryView[]; nextCursor?: string | null }`.
+- `RecallInput` carries `subject`, `selection`, `maxItems` (`1..=100`), optional `maxBytes`,
+  `query` and `cursor`; `RecordsListInput` carries optional `subjectId`, `scope`,
+  `includeTombstoned`, `limit` (`1..=100`) and `cursor`. An absent `subjectId` names the handle's
+  own principal, and an absent `scope` lists every record that subject holds.
+- `RecallContextInput` is `{ recall: RecallInput; maxTokens: number; knowledge?: KnowledgeReadPlan
+  | null }`, and `KnowledgeReadPlan` is `{ pageSize?: number | null; cursor?: string | null }` with
+  `pageSize` in `1..=512` (default `512`). `ContextPackView` carries the packed `records`,
+  `knowledge` and `tokensUsed`.
+- `KnowledgeEntryView` and `MemoryRecordView` project the typed core fields and keep the open SPOKE
+  bags (`body`, `extensions`, `scope`, `content`, `provenance`, `mindState`) as `unknown`, so no
+  field is dropped.
+
+Cursors cross the boundary only as opaque `string | null`; no cursor field or parser is exported.
+The `kp1.` Knowledge codec and the Memory codec stay in the storage and provider crates, and a
+cursor bound to another Mind, another caller, another predicate or a moved snapshot answers
+`CURSOR_INVALID` rather than restarting or skipping. Knowledge paging, the pinned snapshot and the
+bounded pack are the facade's contract, not this module's: `facade.md` owns the `kp1.` binding, the
+snapshot digest, the three-phase pack and the `REVISION_CONFLICT` revalidation. The module only
+enforces its own page bounds and forwards the refusals.
+
+### The write surface
+
+`ensureSubject` is an unkeyed, naturally idempotent subject-provisioning transition and answers no
+`WriteReceipt`. The seven keyed writes — `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
+`knowledgePutCarrier` and `writeDocument` — require an `idempotencyKey` (1–128 control-free bytes)
+and answer the operation's result beside one uniform `WriteReceipt`.
+
+```ts
+capture(input: CaptureWriteRequest): Promise<CaptureWriteResult>            // { candidateIds, classified, receipt }
+review(input: ReviewWriteRequest): Promise<ReviewWriteResult>               // { outcome, recordIds, receipt }
+absorb(input: AbsorbWriteRequest): Promise<AbsorbWriteResult>               // { outcomes, receipt }
+adopt(input: AdoptWriteRequest): Promise<AdoptWriteResult>                  // { outcome, entry, receipt }
+knowledgePut(input: KnowledgePutWriteRequest): Promise<KnowledgePutWriteResult>        // { entry, receipt }
+knowledgePutCarrier(input: KnowledgePutCarrierWriteRequest): Promise<KnowledgePutWriteResult>
+writeDocument(input: DocumentWriteRequest): Promise<KnowledgePutWriteResult>
+writeReceipt(query: WriteReceiptQuery): Promise<WriteReceipt>
+issueGrant(input: GrantIssueInput): Promise<GrantIssueResult>
+listGrants(input?: GrantsListInput): Promise<GrantsListResult>
+revokeGrant(input: GrantRevokeInput): Promise<GrantRevokeResult>
+```
+
+`WriteReceipt` carries `receiptId`, `idempotencyKey`, optional `requestDigest`, `state`
+(`committed | incomplete | in_flight | unknown | failed`), `replayed`, one `WriteProvenance` and the
+per-target `outcomes`; `failure` is populated only for a `failed` receipt read back from the store.
+`WriteProvenance` names the principal, the Mind, the operation, the artifact ids, the committed
+revision and the authority timestamps. The receipts themselves are the facade's and the document
+gate's (`facade.md`, `knowledge-write-entry.md`); this module projects both stores into one shape,
+so a caller reads the same members whichever store holds the row.
+
+Replay and conflict follow the keyed write contract: the same key with the same rendered request
+replays one record and its original receipt (`replayed: true`), the same key with another request
+refuses `IDEMPOTENCY_CONFLICT` (`REQUEST_DIGEST_MISMATCH`), a commit failure is never reported as
+`committed`, and no hidden retry is added. `writeReceipt` resolves a key only under the handle's own
+principal and Mind; another principal reads `unknown` and learns neither existence nor digest.
+
+`knowledgePut` and `knowledgePutCarrier` run the validated Knowledge gate with the key as the
+gate's request identity and answer a `KnowledgePutOutcome`-shaped entry plus receipt; a `spec`-typed
+entry or a `spec.`-prefixed id is refused there rather than written as a raw row, and document bytes
+go through `writeDocument`, which reaches the document write entry. `issueGrant` and `revokeGrant`
+are keyed grant operations but answer no `WriteReceipt`; `listGrants` is a read. All three wrap the
+facade's issue/list/revoke with no grant cache of their own.
+
+### Errors
+
+Every fallible export answers `Result<T, JsError>`, so a consumer awaits typed values directly. One
+shared mapping turns a facade or gate refusal into a native `Error` carrying its `code`
+(`SpokeRejectCode::as_str()`), its `message` and, when the refusal has one, its structured
+`details`; nothing is flattened into a message string. `MindcoreClient.parseRefusal(error)` reads
+those members from a thrown value and answers `null` unless `code` is a wire refusal code, which
+keeps the refusal enums referenced by a registered signature so the generated declarations include
+them.
+
+### The declaration surface
+
+`#[derive(JsObject)]` DTOs are monomorphic, documented and map `snake_case` fields to `camelCase`;
+`#[derive(PropEnum)]` enums map to string unions that preserve the wire literals. Doc comments are
+required on every exported class, method and DTO field because the declaration generator warns on
+undocumented exports, and an undocumented boundary is a failed `nsh check`. Generated declarations
+are the only TypeScript contract: no hand-written `.d.ts` exists anywhere under the fixture.
+
+### The consumer fixture
+
+`fixtures/native-shell-consumer/` is one Native Shell application that declares exactly one
+dependency, `mindcore-nshm` as a path dependency, and whose lockfile pins that package to module
+`mindcore`. `App.tsx` and `mindcore.test.tsx` import only `"nsh"`/`"nsh/test"` and `"mindcore"`.
+
+`nsh check` generates `.nsh/types/mindcore.d.ts` and type-checks the TSX against it; `nsh test`
+runs the module headless with QuickJS. The suite walks the deterministic journey: create and open a
+Mind, `ensureSubject`, `capture` and its replay, `review`, `recall`, `knowledgePut` with its replay
+and digest conflict, more than 512 seeded rows walked through `knowledgeListPage` and packed by
+`recallContext`, an ungranted `openMindAs` refusal, an issued grant, the cell handle's own write and
+receipt, cross-principal `writeReceipt` answering `unknown`, `listGrants`, a revocation that
+refuses the already-open cell handle, and a `cognitionRead` that is `null`.
+
+### Manifest and dependency closure
+
+`crates/mindcore-nshm/Cargo.toml` declares `default = []` and a `deliberation` feature that forwards
+to `mindcore-runtime/deliberation`; it depends on `mindcore-runtime` with `default-features = false`
+and on `nsh-core` and `serde_json`. It defines no `serving` feature and adds no `.sqlx` entries. The
+crate is a workspace member, not a default member, and `publish = false`, matching the addon. It
+carries a per-crate `edition` override because `nsh-core` moves faster than the workspace, while
+`version`, `license`, `authors` and `repository` inherit from `[workspace.package]`; both manifests
+own the versions, not this page.
+
+## Invariants
+
+- One registration entry, one `"mindcore"` specifier. A second entry or specifier is the contract
+  failing to be checkable.
+- Every asynchronous instance method checks `this.is_disposed()` before borrowing state and answers
+  the class's disposed `TypeError`; borrowing a disposed instance panics, so the check is not
+  optional.
+- Exported boundary DTOs are monomorphic and documented; the declaration generator names interfaces
+  by bare struct identifier, so a generic boundary struct would collide.
+- A refusal reaches JavaScript with its code, message and details unchanged, and `parseRefusal`
+  answers a typed refusal or `null`, never a guessed code.
+- The module opens no socket, reads no ambient credential, keeps no process-wide registry and
+  creates neither the authority root itself nor the journal root.
+- One owning client per physical authority database per process; each handle has one fixed
+  principal; closing one handle never closes another's connection.
+- No grant is cached: admission is re-read live on every call, so a revocation applies to an
+  already-open handle.
+- Cursors are opaque strings only. Page bounds are `1..=512` for Knowledge and `1..=100` for
+  Memory; anything outside answers `INVALID_INPUT`, and a stale or foreign cursor answers
+  `CURSOR_INVALID` without restart or skip.
+- The seven keyed writes take a caller key and answer one receipt with provenance; grant writes
+  take keys without `WriteReceipt`, and `ensureSubject` is unkeyed. An unsettled outcome stays
+  uncertain and is never reported as committed.
+- Receipt lookup is principal- and Mind-scoped; another principal reads `unknown`.
+- The default dependency closure is persistence-only: neither `spoke-connect` nor `libp2p`, and no
+  deliberation leg. Blocking store, Git and journal work is offloaded through the shared
+  `HostServices`, never through a process-global runtime or an extra timer thread.
+- The fixture's only Mindcore import is `"mindcore"`, its `nsh.json` declares that one path
+  dependency, and its lockfile pins module `mindcore`.
+
+## Where it lives
+
+- `crates/mindcore-nshm/src/lib.rs` — the registration entry and the exported re-exports.
+- `crates/mindcore-nshm/src/types.rs` — `MindcoreClient` and `MindHandle`, the client composition,
+  the lifecycles, the getters and the `adopt`/`grant`/`writeReceipt` delegation.
+- `crates/mindcore-nshm/src/reads.rs` — the read projections and the page and plan bounds.
+- `crates/mindcore-nshm/src/write.rs` — the keyed write methods, receipt and provenance projection
+  and the principal-scoped receipt lookup.
+- `crates/mindcore-nshm/src/error.rs` — the refusal probe, the wire code enum and the shared
+  refusal mapping.
+- `crates/mindcore-nshm/src/services.rs` — the `HostServices` wiring.
+- `crates/mindcore-nshm/Cargo.toml` — the features, the runtime dependency and the edition
+  override.
+- `crates/mindcore-nshm/tests/{client_surface,declarations,paged_reads,write_contract}.rs` — the
+  lifecycle, declaration, paging and write-contract suites; the declaration test enables
+  `nsh-core`'s `declarations` feature and asserts an empty undocumented set.
+- `fixtures/native-shell-consumer/{nsh.json,nsh.lock,App.tsx,mindcore.test.tsx}` — the consumer
+  proof.
+- `.github/workflows/ci.yml` — the `nshm` job that runs `nsh check` and `nsh test` in the fixture.
+- `crates/mindcore-runtime/src/lib.rs` — the facade, receipt, workflow and DTO re-exports the module
+  consumes; `crates/mindcore-runtime/src/mind.rs` — `Mind`, `open_authenticated`,
+  `knowledge_list_page`, `recall_context` and the keyed Knowledge puts.
+- `crates/mindcore-consumer-tests/tests/serving_feature.rs` — the assertions that the module's
+  default closure links no transport and keeps deliberation off.
+- `docs/quickstart.md`, `docs/serving.md` — the user-facing Native Shell form.
+
+## Change obligations
+
+- Adding, removing or renaming an export, or changing an argument or return object, updates the
+  surface blocks, the Rust tests and the fixture against the regenerated declarations in the same
+  change.
+- A new asynchronous instance method carries the disposed check before its borrow, and the
+  declaration test's expected exported set grows with it.
+- A new or changed refusal code updates the wire code enum and `parseRefusal`'s accepted set
+  together; a code the platform does not define is not invented at this boundary.
+- A change to paging, the pinned snapshot, the write receipts or the document gate changes the
+  page that owns it (`facade.md` or `knowledge-write-entry.md`); this page is updated only where
+  the projection or the bound itself moved.
+- A change to a facade signature, the tenant composition, `open_authenticated`, the owner token or
+  the receipt store re-checks this page against the new signature in the same change.
+- A feature, dependency or edition change updates the manifest, the closure assertions in
+  `serving_feature.rs` and this page together.
+- Moving or adding a listed path updates Where it lives in the same change.
+- A change to the fixture's dependency, module pin or generated output updates its `nsh.json`,
+  `nsh.lock` and suite in the same change.
+- `native-binding.md` stays the page of the addon: a change to the addon is not made here, and a
+  retirement of it is that page's and its decision record's change.

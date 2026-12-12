@@ -211,7 +211,8 @@ never used by this principal, used by another, or reclaimed — names no subject
 operation's capabilities, whatever its subject: a caller holding only an unrelated grant is refused
 `NOT_AUTHORIZED` instead, and existence and digest stay undisclosed either way. A supplied digest
 that disagrees with the stored one is the same `IdempotencyConflict`. The Native Shell boundary
-projects both stores into one `WriteReceipt` and `WriteProvenance` shape — `principalId`, `mindId`,
+(`native-shell-module.md`) projects both stores into one `WriteReceipt` and `WriteProvenance` shape
+— `principalId`, `mindId`,
 `operation`, `artifactIds`, the committed revision and the authority's timestamps — so a caller reads
 the same fields whichever store holds the row.
 
