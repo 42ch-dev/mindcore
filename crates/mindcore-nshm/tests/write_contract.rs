@@ -9,9 +9,10 @@ use std::path::Path;
 
 use mindcore_nshm::{
     AbsorbWriteRequest, AdoptWriteRequest, CaptureWriteRequest, CaptureWriteResult,
-    DocumentWriteRequest, EnsureSubjectInput, KnowledgePutCarrierWriteRequest,
-    KnowledgePutWriteRequest, MindHandle, MindcoreClient, OpenClientOptions, ReviewWriteRequest,
-    SubjectInfo, WriteOperationKind, WriteReceipt, WriteReceiptQuery, WriteReceiptState,
+    DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput, GrantRevokeInput,
+    KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest, MindHandle, MindcoreClient,
+    OpenClientOptions, ReviewWriteRequest, SubjectInfo, WriteOperationKind, WriteReceipt,
+    WriteReceiptQuery, WriteReceiptState,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -20,16 +21,19 @@ use tempfile::TempDir;
 
 const TENANT: &str = "tenant_one";
 const OWNER: &str = "caller_one";
+const CELL: &str = "cell_one";
 const MIND: &str = "mn_q07";
+const OTHER_MIND: &str = "mn_q07_other";
 const SUBJECT: &str = "subject_one";
 const DOCUMENT: &str = "spec.notes";
 const ENTRY: &str = "ke_notes";
+const CELL_ENTRY: &str = "ke_cell_notes";
 
 /// One open client and the Mind handle it opened, over its own temporary authority root.
 struct Host {
     _dir: TempDir,
     /// Held for the handle's lifetime: dropping the client closes every handle it opened.
-    _client: Instance<MindcoreClient>,
+    client: Instance<MindcoreClient>,
     handle: Instance<MindHandle>,
 }
 
@@ -53,7 +57,7 @@ async fn host() -> Host {
         .expect("the Mind opens");
     Host {
         _dir: dir,
-        _client: client,
+        client,
         handle: Instance::new(handle),
     }
 }
@@ -144,6 +148,54 @@ fn review_input(key: &str, candidate_id: &str) -> ReviewWriteRequest {
     }
 }
 
+/// One Knowledge entry under a caller-named id.
+fn knowledge_entry_at(entry_id: &str, name: &str) -> JsonValue {
+    json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "character",
+        "canonical_name": name,
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{entry_id}"),
+            "extensions": {"mindcore": {}},
+        },
+    })
+}
+
+/// One ordinary Knowledge entry under a caller-named id.
+fn knowledge_input_at(
+    key: &str,
+    entry_id: &str,
+    name: &str,
+    base: Option<u64>,
+) -> KnowledgePutWriteRequest {
+    KnowledgePutWriteRequest {
+        idempotency_key: key.to_owned(),
+        entry: knowledge_entry_at(entry_id, name),
+        expected_base_revision: base,
+    }
+}
+
+/// One grant issuance for one principal, as the host asks for it.
+fn grant_input(principal: &str, capabilities: &[&str], key: &str) -> GrantIssueInput {
+    GrantIssueInput {
+        principal_id: principal.to_owned(),
+        capabilities: capabilities
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
+        context_ids: None,
+        shared_access: None,
+        subject_id: None,
+        expires_at: None,
+        idempotency_key: key.to_owned(),
+    }
+}
+
 /// One registered subject, as every capture below needs it.
 async fn registered(host: &Host) -> SubjectInfo {
     MindHandle::ensure_subject(
@@ -163,10 +215,14 @@ async fn capture(host: &Host, key: &str, text: &str) -> CaptureWriteResult {
         .expect("the capture settles")
 }
 
-/// One receipt lookup through the handle.
-async fn receipt(host: &Host, operation: WriteOperationKind, key: &str) -> WriteReceipt {
+/// One receipt lookup through a handle.
+async fn receipt(
+    handle: &Instance<MindHandle>,
+    operation: WriteOperationKind,
+    key: &str,
+) -> WriteReceipt {
     MindHandle::write_receipt(
-        host.handle.clone(),
+        handle.clone(),
         WriteReceiptQuery {
             operation,
             idempotency_key: key.to_owned(),
@@ -443,7 +499,7 @@ async fn an_absorb_replays_the_capture_receipt_it_shares() {
     );
 
     // The capture that absorb replayed is the same dedup row, so the lookup finds it too.
-    let held = receipt(&host, WriteOperationKind::MemoryCapture, "abs-1").await;
+    let held = receipt(&host.handle, WriteOperationKind::MemoryCapture, "abs-1").await;
     assert_eq!(held.state, WriteReceiptState::Committed);
     assert_eq!(held.receipt_id, first.receipt.receipt_id);
 }
@@ -490,7 +546,12 @@ async fn a_document_write_replays_one_version_and_reports_its_receipt() {
         .expect_err("one key carrying another document conflicts");
     assert_eq!(refused(conflict).0, "IDEMPOTENCY_CONFLICT");
 
-    let held = receipt(&host, WriteOperationKind::KnowledgeDocumentWrite, "doc-1").await;
+    let held = receipt(
+        &host.handle,
+        WriteOperationKind::KnowledgeDocumentWrite,
+        "doc-1",
+    )
+    .await;
     assert_eq!(held.state, WriteReceiptState::Committed);
     assert_eq!(held.receipt_id, "doc-1");
     assert_eq!(held.provenance.artifact_ids, vec![DOCUMENT.to_owned()]);
@@ -549,7 +610,7 @@ async fn a_repeated_knowledge_key_replays_one_entry_and_reports_its_provenance()
         "the replayed receipt names the revision it settled"
     );
 
-    let held = receipt(&host, WriteOperationKind::KnowledgePut, "kp-1").await;
+    let held = receipt(&host.handle, WriteOperationKind::KnowledgePut, "kp-1").await;
     assert_eq!(held.state, WriteReceiptState::Committed);
     assert_eq!(held.receipt_id, first.receipt.receipt_id);
     assert_eq!(held.provenance.artifact_ids, vec![ENTRY.to_owned()]);
@@ -651,7 +712,12 @@ async fn a_repeated_carrier_key_replays_one_revision() {
     assert_eq!(replay.entry.revision, Some(revision + 1));
     assert_eq!(replay.receipt.receipt_id, first.receipt.receipt_id);
 
-    let held = receipt(&host, WriteOperationKind::KnowledgePutCarrier, "kpc-1").await;
+    let held = receipt(
+        &host.handle,
+        WriteOperationKind::KnowledgePutCarrier,
+        "kpc-1",
+    )
+    .await;
     assert_eq!(held.state, WriteReceiptState::Committed);
     assert_eq!(held.provenance.artifact_ids, vec![carrier_id]);
 }
@@ -661,7 +727,12 @@ async fn write_receipt_reports_the_state_and_provenance_it_holds() {
     let host = host().await;
     registered(&host).await;
 
-    let unknown = receipt(&host, WriteOperationKind::MemoryCapture, "never-used").await;
+    let unknown = receipt(
+        &host.handle,
+        WriteOperationKind::MemoryCapture,
+        "never-used",
+    )
+    .await;
     assert_eq!(unknown.state, WriteReceiptState::Unknown);
     assert!(unknown.request_digest.is_none(), "no digest is disclosed");
     assert!(unknown.provenance.artifact_ids.is_empty());
@@ -669,7 +740,12 @@ async fn write_receipt_reports_the_state_and_provenance_it_holds() {
     assert_eq!(unknown.provenance.mind_id, MIND);
 
     let captured = capture(&host, "cap-provenance", "silver birch bark").await;
-    let held = receipt(&host, WriteOperationKind::MemoryCapture, "cap-provenance").await;
+    let held = receipt(
+        &host.handle,
+        WriteOperationKind::MemoryCapture,
+        "cap-provenance",
+    )
+    .await;
     assert_eq!(held.state, WriteReceiptState::Committed);
     assert_eq!(held.receipt_id, captured.receipt.receipt_id);
     assert_eq!(held.provenance.principal_id, OWNER);
@@ -707,4 +783,251 @@ async fn write_receipt_reports_the_state_and_provenance_it_holds() {
     .expect("the reused collection never settles a record");
     assert_eq!(verified.state, WriteReceiptState::Committed);
     assert_eq!(verified.request_digest, captured.receipt.request_digest);
+}
+
+#[tokio::test]
+async fn an_ungranted_cell_principal_opens_no_handle() {
+    let host = host().await;
+
+    let (code, details) = refused(
+        MindcoreClient::open_mind_as(host.client.clone(), MIND.to_owned(), String::new())
+            .await
+            .expect_err("an empty cell principal is refused"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "PRINCIPAL_ID_INVALID");
+
+    let (code, _) = refused(
+        MindcoreClient::open_mind_as(host.client.clone(), MIND.to_owned(), CELL.to_owned())
+            .await
+            .expect_err("a principal with no live grant sees no Mind"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+
+    // The refusal neither switched the owner's caller nor disturbed the one store it shares.
+    assert_eq!(host.handle.with(|handle| handle.principal_id()), OWNER);
+    MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input("kp-owner-after-refusal", "the note", None),
+    )
+    .await
+    .expect("the owner's handle still serves");
+}
+
+#[tokio::test]
+async fn a_granted_cell_writes_and_reads_its_receipt_under_its_own_principal() {
+    let host = host().await;
+    let issued = MindHandle::issue_grant(
+        host.handle.clone(),
+        grant_input(CELL, &["knowledge_read", "knowledge_write"], "g-cell-1"),
+    )
+    .await
+    .expect("the owner issues the cell grant");
+    assert_eq!(issued.revision, 1);
+
+    let cell = Instance::new(
+        MindcoreClient::open_mind_as(host.client.clone(), MIND.to_owned(), CELL.to_owned())
+            .await
+            .expect("the granted cell opens over the owner's store"),
+    );
+    assert_eq!(cell.with(|handle| handle.principal_id()), CELL);
+    assert_eq!(
+        host.handle.with(|handle| handle.principal_id()),
+        OWNER,
+        "opening a cell handle never switches the owner's identity"
+    );
+
+    let written = MindHandle::knowledge_put(
+        cell.clone(),
+        knowledge_input_at("kp-cell-1", CELL_ENTRY, "the cell note", None),
+    )
+    .await
+    .expect("the granted cell writes");
+    assert_eq!(written.receipt.provenance.principal_id, CELL);
+    assert_eq!(written.receipt.provenance.mind_id, MIND);
+    let held = MindHandle::write_receipt(
+        cell.clone(),
+        WriteReceiptQuery {
+            operation: WriteOperationKind::KnowledgePut,
+            idempotency_key: "kp-cell-1".to_owned(),
+            request_digest: None,
+        },
+    )
+    .await
+    .expect("the cell reads its own receipt");
+    assert_eq!(held.state, WriteReceiptState::Committed);
+    assert_eq!(held.receipt_id, written.receipt.receipt_id);
+
+    // Both principals share the Mind; neither sees the other's key or digest.
+    MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input("kp-owner-1", "the owner note", None),
+    )
+    .await
+    .expect("the owner writes under the same Mind");
+    for (handle, key) in [(&host.handle, "kp-cell-1"), (&cell, "kp-owner-1")] {
+        let foreign = receipt(handle, WriteOperationKind::KnowledgePut, key).await;
+        assert_eq!(foreign.state, WriteReceiptState::Unknown);
+        assert!(
+            foreign.request_digest.is_none(),
+            "another principal's digest is never disclosed"
+        );
+        assert!(foreign.provenance.artifact_ids.is_empty());
+    }
+
+    let stored = MindHandle::knowledge_get(host.handle.clone(), CELL_ENTRY.to_owned(), None)
+        .await
+        .expect("the owner reads the cell's entry in the shared Mind");
+    assert_eq!(stored.canonical_name, "the cell note");
+}
+
+#[tokio::test]
+async fn revoking_a_cell_grant_refuses_the_next_operation_on_the_open_handle() {
+    let host = host().await;
+    let issued = MindHandle::issue_grant(
+        host.handle.clone(),
+        grant_input(CELL, &["knowledge_read", "knowledge_write"], "g-cell-live"),
+    )
+    .await
+    .expect("the owner issues the cell grant");
+    let cell = Instance::new(
+        MindcoreClient::open_mind_as(host.client.clone(), MIND.to_owned(), CELL.to_owned())
+            .await
+            .expect("the granted cell opens"),
+    );
+    MindHandle::knowledge_put(
+        cell.clone(),
+        knowledge_input_at("kp-cell-live", CELL_ENTRY, "the cell note", None),
+    )
+    .await
+    .expect("the granted cell writes while the grant is live");
+
+    let listed = MindHandle::list_grants(host.handle.clone(), None)
+        .await
+        .expect("the owner lists the space's grants");
+    let row = listed
+        .grants
+        .iter()
+        .find(|grant| grant.grant_id == issued.grant_id)
+        .expect("the issued grant is listed");
+    assert_eq!(row.principal_id, CELL);
+    assert_eq!(row.revision, 1);
+    assert!(row.revoked_at.is_none());
+
+    let revoked = MindHandle::revoke_grant(
+        host.handle.clone(),
+        GrantRevokeInput {
+            grant_id: issued.grant_id.clone(),
+            expected_revision: 1,
+            idempotency_key: "grv-1".to_owned(),
+        },
+    )
+    .await
+    .expect("the owner revokes the grant");
+    assert!(revoked.revoked);
+    assert_eq!(revoked.revision, 2);
+
+    // No reopen: the same already-open handle re-reads its live grants and refuses.
+    let (code, _) = refused(
+        MindHandle::knowledge_get(cell.clone(), CELL_ENTRY.to_owned(), None)
+            .await
+            .expect_err("a revoked grant refuses the read"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+    let (code, _) = refused(
+        MindHandle::knowledge_put(
+            cell.clone(),
+            knowledge_input_at(
+                "kp-cell-after-revoke",
+                "ke_cell_late",
+                "the late note",
+                None,
+            ),
+        )
+        .await
+        .expect_err("a revoked grant refuses the write"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+
+    // The refused calls wrote nothing, and the owner still serves the shared Mind.
+    let stored = MindHandle::knowledge_get(host.handle.clone(), CELL_ENTRY.to_owned(), None)
+        .await
+        .expect("the owner still reads the entry");
+    assert_eq!(stored.canonical_name, "the cell note");
+    let (code, _) = refused(
+        MindcoreClient::open_mind_as(host.client.clone(), MIND.to_owned(), CELL.to_owned())
+            .await
+            .expect_err("the revoked grant opens no new handle"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+}
+
+#[tokio::test]
+async fn a_cell_grant_opens_only_the_mind_it_covers() {
+    let host = host().await;
+    MindcoreClient::create_mind(
+        host.client.clone(),
+        Some(mindcore_nshm::CreateMindOptions {
+            mind_id: Some(OTHER_MIND.to_owned()),
+            display_name: None,
+        }),
+    )
+    .await
+    .expect("the second Mind is created");
+    let other = Instance::new(
+        MindcoreClient::open_mind(host.client.clone(), OTHER_MIND.to_owned())
+            .await
+            .expect("the owner opens the second Mind"),
+    );
+
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        grant_input(
+            CELL,
+            &["knowledge_read", "knowledge_write"],
+            "g-cell-one-mind",
+        ),
+    )
+    .await
+    .expect("the grant issues in the first Mind");
+    let cell = Instance::new(
+        MindcoreClient::open_mind_as(host.client.clone(), MIND.to_owned(), CELL.to_owned())
+            .await
+            .expect("the cell opens the Mind it is granted"),
+    );
+    let (code, _) = refused(
+        MindcoreClient::open_mind_as(host.client.clone(), OTHER_MIND.to_owned(), CELL.to_owned())
+            .await
+            .expect_err("the grant covers one Mind only"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+
+    // Closing the cell handle leaves both owner handles serving.
+    cell.with_mut(|handle| handle.close());
+    assert!(cell.with(|handle| handle.is_closed()));
+    assert_eq!(
+        host.handle
+            .with(|handle| handle.info())
+            .expect("the first owner handle still serves")
+            .id,
+        MIND
+    );
+    assert_eq!(
+        other
+            .with(|handle| handle.info())
+            .expect("the second owner handle still serves")
+            .id,
+        OTHER_MIND
+    );
+    MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input_at(
+            "kp-after-cell-close",
+            "ke_after_close",
+            "the late note",
+            None,
+        ),
+    )
+    .await
+    .expect("the unrelated authorized write still runs");
 }

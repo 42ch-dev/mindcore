@@ -27,8 +27,10 @@ use crate::services::host_services;
 use crate::write::{
     AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest, AdoptWriteResult,
     CaptureWriteRequest, CaptureWriteResult, DocumentWriteRequest, EnsureSubjectInput,
-    KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest, KnowledgePutWriteResult,
-    ReviewWriteRequest, ReviewWriteResult, SubjectInfo, WriteReceipt, WriteReceiptQuery,
+    GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantsListInput,
+    GrantsListResult, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
+    KnowledgePutWriteResult, ReviewWriteRequest, ReviewWriteResult, SubjectInfo, WriteReceipt,
+    WriteReceiptQuery,
 };
 
 /// How the host opens an owning client: one authority root, one tenant and the
@@ -359,6 +361,46 @@ impl MindcoreClient {
         ))
     }
 
+    /// Opens an independent handle on `mind_id` for another principal, over this client's own
+    /// store and repositories.
+    ///
+    /// The cell principal is fixed for the returned handle's lifetime and this client's principal
+    /// never changes. The open is the registry's own live read: a principal with no live grant in
+    /// the Mind's space answers `NOT_FOUND`, exactly as a Mind it cannot see does. No second store
+    /// is opened and no grant is cached, so a revocation after this call refuses the next read or
+    /// write on the handle.
+    pub async fn open_mind_as(
+        this: Instance<Self>,
+        mind_id: String,
+        principal_id: String,
+    ) -> Result<MindHandle, JsError> {
+        let (state, closed) = Self::live(&this)?;
+        validate_text(&mind_id, "MIND_ID_INVALID", "the Mind id")?;
+        validate_text(
+            &principal_id,
+            "PRINCIPAL_ID_INVALID",
+            "the cell principal id",
+        )?;
+        let tenant = this.with(|client| client.tenant.clone());
+        let id = MindId::new(mind_id.clone());
+        let caller = CallerId::new(principal_id.clone());
+        // The registry read is the open's live-grant check: no live grant means no visible Mind.
+        let record = resolve(minds::get(&state.store, &caller, &id).await)?;
+        let mut mind = resolve(
+            Mind::open_authenticated(
+                &state.store,
+                host_principal(&principal_id, &tenant)?,
+                &mind_id,
+                &state.repos,
+            )
+            .await,
+        )?;
+        if let Some(journal) = &state.journal {
+            mind = mind.with_journal_publisher(journal_dir(journal.clone()));
+        }
+        Ok(MindHandle::of(record, mind, principal_id, closed))
+    }
+
     /// Closes this client and the handles it opened.
     ///
     /// Idempotent and concurrent-safe: every caller awaits the same worker exits, so any resolved
@@ -422,6 +464,17 @@ pub struct MindHandle {
     /// The owning client's flag: closing the client closes every handle it opened.
     client_closed: Arc<AtomicBool>,
     closed: bool,
+}
+
+impl std::fmt::Debug for MindHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MindHandle")
+            .field("mind_id", &self.info.id)
+            .field("principal_id", &self.principal_id)
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
 }
 
 #[class]
@@ -631,6 +684,43 @@ impl MindHandle {
     ) -> Result<KnowledgePutWriteResult, JsError> {
         let (mind, principal_id, mind_id) = Self::writer(&this)?;
         crate::write::write_document(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Issues one grant in this Mind's space under a required caller key.
+    ///
+    /// The granter's live admin coverage and the authority's non-amplification rule decide it;
+    /// `details.reason` carries the authority's refusal. The space is this handle's Mind.
+    pub async fn issue_grant(
+        this: Instance<Self>,
+        input: GrantIssueInput,
+    ) -> Result<GrantIssueResult, JsError> {
+        let (mind, _, mind_id) = Self::writer(&this)?;
+        crate::write::issue_grant(&mind, &mind_id, input).await
+    }
+
+    /// Lists one page of this Mind's grants under this handle's live grants.
+    ///
+    /// An admin caller sees every grant; any other caller sees only its own. A `principalId`
+    /// filter is applied only for an admin, so a non-admin listing another principal answers its
+    /// own grants. Nothing here caches a grant.
+    pub async fn list_grants(
+        this: Instance<Self>,
+        input: Option<GrantsListInput>,
+    ) -> Result<GrantsListResult, JsError> {
+        let (mind, _, mind_id) = Self::writer(&this)?;
+        crate::write::list_grants(&mind, &mind_id, input).await
+    }
+
+    /// Revokes one grant in this Mind's space under a required caller key.
+    ///
+    /// The next operation on any already-open handle re-reads its live grants and refuses the
+    /// revoked one with `NOT_AUTHORIZED`; no handle holds a grant across the revocation.
+    pub async fn revoke_grant(
+        this: Instance<Self>,
+        input: GrantRevokeInput,
+    ) -> Result<GrantRevokeResult, JsError> {
+        let (mind, _, mind_id) = Self::writer(&this)?;
+        crate::write::revoke_grant(&mind, &mind_id, input).await
     }
 
     /// Resolves one receipt under this handle's own principal and Mind.

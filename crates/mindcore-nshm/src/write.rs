@@ -14,7 +14,8 @@
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::{
     AbsorbCandidateOutcome, Capture, KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry,
-    MemoryCandidatesReviewDecision, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
+    MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
+    MemoryGrantsRevokeRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
     MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome,
 };
 use nsh_core::JsonValue;
@@ -352,6 +353,106 @@ pub struct SubjectInfo {
     pub created: bool,
 }
 
+/// One grant to issue in this Mind's space.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct GrantIssueInput {
+    /// The principal the grant admits.
+    pub principal_id: String,
+    /// The capabilities the grant covers.
+    pub capabilities: Vec<String>,
+    /// The placement contexts the grant is restricted to; absent covers the whole space.
+    pub context_ids: Option<Vec<String>>,
+    /// Whether the restricted contexts also cover shared rows.
+    pub shared_access: Option<bool>,
+    /// The subject the grant is restricted to.
+    pub subject_id: Option<String>,
+    /// The RFC 3339 instant the grant expires at.
+    pub expires_at: Option<String>,
+    /// The caller key the issuance is deduplicated under.
+    pub idempotency_key: String,
+}
+
+/// One issued grant: its id and the revision it starts at.
+#[derive(Debug, Clone, JsObject)]
+pub struct GrantIssueResult {
+    /// The grant id.
+    pub grant_id: String,
+    /// Its optimistic-concurrency revision, `1` for a fresh grant.
+    pub revision: u64,
+}
+
+/// One stored grant, as the space holds it.
+#[derive(Debug, Clone, JsObject)]
+pub struct GrantView {
+    /// The grant id.
+    pub grant_id: String,
+    /// The principal the grant admits.
+    pub principal_id: String,
+    /// The capabilities it covers.
+    pub capabilities: Vec<String>,
+    /// The placement contexts it is restricted to; empty covers the whole space.
+    pub context_ids: Vec<String>,
+    /// Whether the restricted contexts also cover shared rows.
+    pub shared_access: bool,
+    /// The subject it is restricted to, when it names one.
+    pub subject_id: Option<String>,
+    /// The RFC 3339 instant it expires at, when it has one.
+    pub expires_at: Option<String>,
+    /// The RFC 3339 instant it was revoked at, when it is revoked.
+    pub revoked_at: Option<String>,
+    /// Its optimistic-concurrency revision.
+    pub revision: u64,
+    /// The RFC 3339 timestamp it was issued at.
+    pub created_at: String,
+}
+
+/// How the host asks for one page of this Mind's grants.
+#[derive(Debug, Clone, Default, JsObject)]
+#[prop(exact)]
+pub struct GrantsListInput {
+    /// The principal to list; absent lists the caller's own grants unless it is an admin.
+    pub principal_id: Option<String>,
+    /// The subject to list.
+    pub subject_id: Option<String>,
+    /// Grants per page; absent reads the authority's bound.
+    pub limit: Option<u64>,
+    /// The opaque `nextCursor` of the previous page; absent starts at the first grant.
+    pub cursor: Option<String>,
+}
+
+/// One page of this Mind's grants.
+#[derive(Debug, Clone, JsObject)]
+pub struct GrantsListResult {
+    /// The page's grants, in the authority's order.
+    pub grants: Vec<GrantView>,
+    /// The opaque cursor that continues the walk; absent means the page is the last.
+    pub next_cursor: Option<String>,
+}
+
+/// One grant to revoke.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct GrantRevokeInput {
+    /// The grant id to revoke.
+    pub grant_id: String,
+    /// The revision the caller last saw; a moved one refuses `REVISION_CONFLICT`.
+    pub expected_revision: u64,
+    /// The caller key the revocation is deduplicated under.
+    pub idempotency_key: String,
+}
+
+/// One revoked grant: its id, whether this call revoked it, and its new revision.
+#[derive(Debug, Clone, JsObject)]
+pub struct GrantRevokeResult {
+    /// The grant id.
+    pub grant_id: String,
+    /// Whether the grant is revoked; a replay of an already-revoked grant stays `true`.
+    pub revoked: bool,
+    /// Its revision after the call.
+    pub revision: u64,
+}
+
 /// Registers one subject in this Mind's space.
 pub(crate) async fn ensure_subject(
     mind: &Mind,
@@ -375,6 +476,110 @@ pub(crate) async fn ensure_subject(
             .get("created")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false),
+    })
+}
+
+/// Issues one grant in this Mind's space under the caller's key.
+///
+/// The granter's live admin coverage and the authority's non-amplification rule decide it; the
+/// space is this handle's own Mind and never a caller-supplied one. Nothing here caches a grant.
+pub(crate) async fn issue_grant(
+    mind: &Mind,
+    mind_id: &str,
+    input: GrantIssueInput,
+) -> Result<GrantIssueResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(
+        &input.principal_id,
+        "PRINCIPAL_ID_INVALID",
+        "the grantee principal id",
+    )?;
+    let request: MemoryGrantsGrantRequest = decoded(
+        serde_json::from_value(json!({
+            "space_id": mind_id,
+            "principal_id": input.principal_id,
+            "capabilities": input.capabilities,
+            "context_ids": input.context_ids.unwrap_or_default(),
+            "shared_access": input.shared_access.unwrap_or(false),
+            "subject_id": input.subject_id,
+            "expires_at": input.expires_at,
+            "idempotency_key": input.idempotency_key,
+        })),
+        "the grant issuance request",
+    )?;
+    let body = printed(serde_json::to_value(resolve(
+        mind.issue_grant(&request).await,
+    )?))?;
+    let result = receipt_result(&body);
+    Ok(GrantIssueResult {
+        grant_id: text(result, "grant_id")?,
+        revision: number(result, "revision")?.unwrap_or_default(),
+    })
+}
+
+/// Lists one page of this Mind's grants, read through this handle's live grants.
+pub(crate) async fn list_grants(
+    mind: &Mind,
+    mind_id: &str,
+    input: Option<GrantsListInput>,
+) -> Result<GrantsListResult, JsError> {
+    let input = input.unwrap_or_default();
+    let request: MemoryGrantsListRequest = decoded(
+        serde_json::from_value(json!({
+            "space_id": mind_id,
+            "principal_id": input.principal_id,
+            "subject_id": input.subject_id,
+            "limit": input.limit,
+            "cursor": input.cursor,
+        })),
+        "the grant list request",
+    )?;
+    let body = printed(serde_json::to_value(resolve(
+        mind.list_grants(&request).await,
+    )?))?;
+    let grants = match body.get("grants").and_then(JsonValue::as_array) {
+        Some(rows) => rows.iter().map(GrantView::of).collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
+    Ok(GrantsListResult {
+        grants,
+        next_cursor: body
+            .get("next_cursor")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned),
+    })
+}
+
+/// Revokes one grant in this Mind's space under the caller's key.
+///
+/// The next operation on any open handle re-reads its live grants and refuses this one; nothing
+/// here caches it or keeps an already-open handle alive past the revocation.
+pub(crate) async fn revoke_grant(
+    mind: &Mind,
+    mind_id: &str,
+    input: GrantRevokeInput,
+) -> Result<GrantRevokeResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    let request: MemoryGrantsRevokeRequest = decoded(
+        serde_json::from_value(json!({
+            "space_id": mind_id,
+            "grant_id": input.grant_id,
+            "expected_revision": input.expected_revision,
+            "idempotency_key": input.idempotency_key,
+        })),
+        "the grant revocation request",
+    )?;
+    let body = printed(serde_json::to_value(resolve(
+        mind.revoke_grant(&request).await,
+    )?))?;
+    let result = receipt_result(&body);
+    Ok(GrantRevokeResult {
+        grant_id: text(result, "grant_id")?,
+        revoked: result
+            .get("revoked")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        revision: number(result, "revision")?.unwrap_or_default(),
     })
 }
 
@@ -957,6 +1162,33 @@ fn published_result(
             None => (Vec::new(), None),
         },
         _ => (Vec::new(), None),
+    }
+}
+
+impl GrantView {
+    /// The boundary shape of one wire grant row.
+    fn of(value: &JsonValue) -> Result<Self, JsError> {
+        let optional = |member: &str| {
+            value
+                .get(member)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+        };
+        Ok(Self {
+            grant_id: text(value, "grant_id")?,
+            principal_id: text(value, "principal_id")?,
+            capabilities: strings(value, "capabilities"),
+            context_ids: strings(value, "context_ids"),
+            shared_access: value
+                .get("shared_access")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            subject_id: optional("subject_id"),
+            expires_at: optional("expires_at"),
+            revoked_at: optional("revoked_at"),
+            revision: number(value, "revision")?.unwrap_or_default(),
+            created_at: text(value, "created_at")?,
+        })
     }
 }
 

@@ -192,6 +192,39 @@ fn the_write_surface_is_declared() {
 }
 
 #[test]
+fn the_principal_and_grant_surface_is_declared() {
+    let set = declarations();
+    let dts = &set.declarations;
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    for expected in [
+        "openMindAs(mindId: string, principalId: string): Promise<MindHandle>;",
+        "export interface GrantIssueInput",
+        "export interface GrantIssueResult",
+        "export interface GrantView",
+        "export interface GrantsListInput",
+        "export interface GrantsListResult",
+        "export interface GrantRevokeInput",
+        "export interface GrantRevokeResult",
+        "issueGrant(input: GrantIssueInput): Promise<GrantIssueResult>;",
+        "listGrants(input?: GrantsListInput | null): Promise<GrantsListResult>;",
+        "revokeGrant(input: GrantRevokeInput): Promise<GrantRevokeResult>;",
+        // The grant's own row keeps every stored member typed.
+        "grantId: string;",
+        "capabilities: (string)[];",
+        "contextIds: (string)[];",
+        "sharedAccess: boolean;",
+        "expiresAt?: string | null;",
+        "revokedAt?: string | null;",
+        "grants: (GrantView)[];",
+        // A revocation names the revision it expects and answers the moved one.
+        "expectedRevision: number;",
+        "revoked: boolean;",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+}
+
+#[test]
 fn every_rejection_code_is_a_wire_string() {
     let dts = declarations().declarations;
     assert!(
