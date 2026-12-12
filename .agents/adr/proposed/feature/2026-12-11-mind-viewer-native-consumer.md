@@ -8,8 +8,9 @@ Related: `2026-12-08-mind-access-as-an-nshm.md`, `2026-12-08-base-runs-on-the-ho
 
 The Mind access surface's delivery form is decided but unexercised. The proposed nshm record (`2026-12-08-mind-access-as-an-nshm.md`) names one crate, one registration entry and one TypeScript specifier as the form a Native Shell application links; its implemented sibling records the delivered subset — the `mindcore-nshm` crate, the headless consumer fixture and the persistence-only feature split — while the Node-addon retirement remains absent. Every other reachable form has a consumer: the facade has the quickstart example, the daemon has the served surface, the addon has `bindings/node`. The delivered headless fixture already proves over-512-row paging, invalid cursor refusal and two live
 Mind handles in one resident process. What remains unproven is that a TypeScript UI can complete a
-Mind through the nshm; the viewer supplies that UI consumer rather than repeating the substrate
-proofs.
+Mind through the nshm. The viewer supplies that UI consumer and verifies paging, cursor refusal,
+replay and handle independence through its own UI path; the headless fixture remains substrate
+evidence, not application-level acceptance.
 
 The first consumer also decides what the workspace's fourth surface must not become. The repository already ships an in-process facade, a sidecar daemon and a Node addon. A viewer that opens `authority.sqlite3` or the journal repository itself, re-implements a facet or a grant check, or asks for an ambient credential would be a fourth implementation whose divergences are discovered by users, not by the boundary. The same risk decides placement: a separate repository would let the viewer's toolchain, lockfile and nshm pin drift from the workspace that owns them, while a monorepo weakens the proof that an external consumer can build against the same surface with nothing but its declared dependency.
 
