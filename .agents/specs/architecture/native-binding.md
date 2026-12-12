@@ -103,7 +103,11 @@ export declare class MindView {
   get id(): string;
   get carrierEntryId(): string;
   knowledgeGet(entryId: string, revision?: number): Promise<KnowledgeEntry>;
-  knowledgePut(entry: KnowledgeEntry, expectedBaseRevision?: number | null): Promise<KnowledgeEntry>;
+  knowledgePut(
+    entry: KnowledgeEntry,
+    expectedBaseRevision: number | null,
+    idempotencyKey: string,
+  ): Promise<KnowledgeEntry>;
   knowledgeList(): Promise<KnowledgeEntry[]>;
   knowledgeView(entryId: string, layers: ViewRequestLayer[]): Promise<KnowledgeViewEntry>;
   knowledgeViewList(layers: ViewRequestLayer[]): Promise<KnowledgeViewEntry[]>;
@@ -169,7 +173,7 @@ them.
 | `client.ensureSubject(mindId, subjectId)` | `clientEnsureSubject(&MindcoreClient, mind_id: String, subject_id: String)` | `MemoryAdapter::ensure_subject` |
 | `mind.id`, `mind.carrierEntryId` | `mindViewInfo(&MindView) -> MindInfo` | `Mind::row` |
 | `mind.knowledgeGet(entryId, revision?)` | `mindKnowledgeGet(&MindView, entry_id: String, revision: Option<f64>)` | `Mind::knowledge_get` |
-| `mind.knowledgePut(entry, expected?)` | `mindKnowledgePut(&MindView, entry: Value, expected_base_revision: Option<f64>)` | `Mind::knowledge_put` |
+| `mind.knowledgePut(entry, expected, idempotencyKey)` | `mindKnowledgePut(&MindView, entry: Value, expected_base_revision: Option<f64>, idempotency_key: String)` | `Mind::knowledge_put` |
 | `mind.knowledgeList()` | `mindKnowledgeList(&MindView)` | `Mind::knowledge_list` |
 | `mind.knowledgeView(entryId, layers)` | `mindKnowledgeView(&MindView, entry_id: String, layers: Vec<String>)` | `Mind::knowledge_view` |
 | `mind.knowledgeViewList(layers)` | `mindKnowledgeViewList(&MindView, layers: Vec<String>)` | `Mind::knowledge_view_list` |

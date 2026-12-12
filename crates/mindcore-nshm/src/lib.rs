@@ -20,7 +20,8 @@ pub use reads::{
     MemoryRecordsPageView, RecallContextInput, RecallInput, RecordsListInput,
 };
 pub use types::{
-    CreateMindOptions, MindHandle, MindInfo, MindStatusKind, MindcoreClient, OpenClientOptions,
+    AdoptionRouteOptions, CreateMindOptions, MindHandle, MindInfo, MindStatusKind, MindcoreClient,
+    OpenClientOptions,
 };
 pub use write::{
     AbsorbCandidateView, AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest,

@@ -3341,6 +3341,7 @@ dependencies = [
  "mindcore-runtime",
  "nsh-core",
  "serde_json",
+ "sqlx",
  "tempfile",
  "tokio",
 ]

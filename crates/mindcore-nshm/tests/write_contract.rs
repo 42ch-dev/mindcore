@@ -5,7 +5,7 @@
 //! client, one Mind and the handle it opens. Nothing is mocked, so a replay that created a second
 //! record would be visible in the record the next read answers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mindcore_nshm::{
     AbsorbWriteRequest, AdoptWriteRequest, CaptureWriteRequest, CaptureWriteResult,
@@ -13,6 +13,9 @@ use mindcore_nshm::{
     KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest, MindHandle, MindcoreClient,
     OpenClientOptions, ReviewWriteRequest, SubjectInfo, WriteOperationKind, WriteReceipt,
     WriteReceiptQuery, WriteReceiptState,
+};
+use mindcore_runtime::{
+    KnowledgeScope, MindStore, SpokeResult, TenantAuthorities, authority_database,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -32,6 +35,8 @@ const CELL_ENTRY: &str = "ke_cell_notes";
 /// One open client and the Mind handle it opened, over its own temporary authority root.
 struct Host {
     _dir: TempDir,
+    /// The authority root the client opened: the tests' own connection reads the same database.
+    root: PathBuf,
     /// Held for the handle's lifetime: dropping the client closes every handle it opened.
     client: Instance<MindcoreClient>,
     handle: Instance<MindHandle>,
@@ -57,6 +62,7 @@ async fn host() -> Host {
         .expect("the Mind opens");
     Host {
         _dir: dir,
+        root,
         client,
         handle: Instance::new(handle),
     }
@@ -69,6 +75,7 @@ async fn open(root: &Path, journal: &Path) -> Instance<MindcoreClient> {
             tenant: TENANT.to_owned(),
             principal_id: OWNER.to_owned(),
             journal_dir: Some(journal.display().to_string()),
+            adoption_route: None,
         })
         .await
         .expect("the client opens"),
@@ -1062,4 +1069,567 @@ async fn a_cell_grant_opens_only_the_mind_it_covers() {
     )
     .await
     .expect("the unrelated authorized write still runs");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The clarified contracts: receipt-bound replay projections, the document receipt's stored digest,
+// an in-flight receipt read once it settles, operation-scoped receipt admission, and the
+// host-configured adoption route.
+
+/// The host's one shared adoption source.
+const SHARED_SCOPE: &str = "spc_shared";
+const SHARED_COLLECTION: &str = "shared_source";
+const SHARED_ENTRY: &str = "ke_shared";
+
+/// The shared entry the host wrote into its own source collection.
+fn shared_entry() -> JsonValue {
+    json!({
+        "schema_version": 1,
+        "entry_id": SHARED_ENTRY,
+        "entry_type": "location",
+        "canonical_name": "the shared gate",
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "docs/shared",
+            "extensions": {"mindcore": {}},
+        },
+    })
+}
+
+/// One connection set over the authority root, for the persisted states only a fault leaves behind.
+async fn tenant_authority(
+    root: &Path,
+) -> (
+    TenantAuthorities,
+    std::sync::Arc<mindcore_runtime::TenantDb>,
+) {
+    let authorities = match TenantAuthorities::open(root.to_path_buf()).await {
+        SpokeResult::Ok(authorities) => authorities,
+        SpokeResult::Reject(reject) => panic!("the authority cache opens: {reject:?}"),
+    };
+    let tenant = match authorities.for_tenant(TENANT).await {
+        SpokeResult::Ok(tenant) => tenant,
+        SpokeResult::Reject(reject) => panic!("the tenant resolves: {reject:?}"),
+    };
+    (authorities, tenant)
+}
+
+/// The host's shared source, written before any client claims the authority: the frozen adoption
+/// contract refuses a registered Mind's collection as a source, so the source is the host's own
+/// storage, configured the way every facade adoption configures one.
+async fn seed_shared_source(root: &Path) {
+    let (authorities, tenant) = tenant_authority(root).await;
+    let store = MindStore::open(&authority_database(&tenant))
+        .await
+        .expect("the tenant's authority store");
+    let written = store
+        .knowledge(KnowledgeScope::new(SHARED_COLLECTION))
+        .write_carrier_entry(
+            serde_json::from_value(shared_entry()).expect("a valid shared entry"),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(written, SpokeResult::Ok(_)),
+        "the shared source seeds: {written:?}"
+    );
+    store.close().await;
+    drop(authorities);
+}
+
+/// One open client with the host's adoption route configured, and the Mind handle it opened.
+async fn adoption_host() -> (
+    TempDir,
+    Instance<MindcoreClient>,
+    Instance<MindHandle>,
+    PathBuf,
+) {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    seed_shared_source(&root).await;
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).expect("the host creates its journal root");
+    let client = Instance::new(
+        MindcoreClient::open(OpenClientOptions {
+            authority_root: root.display().to_string(),
+            tenant: TENANT.to_owned(),
+            principal_id: OWNER.to_owned(),
+            journal_dir: Some(journal.display().to_string()),
+            adoption_route: Some(mindcore_nshm::AdoptionRouteOptions {
+                scope_id: SHARED_SCOPE.to_owned(),
+                source_collection: SHARED_COLLECTION.to_owned(),
+            }),
+        })
+        .await
+        .expect("the client opens over its configured route"),
+    );
+    MindcoreClient::create_mind(
+        client.clone(),
+        Some(mindcore_nshm::CreateMindOptions {
+            mind_id: Some(MIND.to_owned()),
+            display_name: None,
+        }),
+    )
+    .await
+    .expect("the Mind is created");
+    let handle = Instance::new(
+        MindcoreClient::open_mind(client.clone(), MIND.to_owned())
+            .await
+            .expect("the Mind opens"),
+    );
+    (dir, client, handle, root)
+}
+
+fn adopt_input(key: &str, revision: u64) -> AdoptWriteRequest {
+    AdoptWriteRequest {
+        idempotency_key: key.to_owned(),
+        source_scope_id: SHARED_SCOPE.to_owned(),
+        source_entry_id: SHARED_ENTRY.to_owned(),
+        source_revision: revision,
+        destination_entry_id: None,
+    }
+}
+
+/// A replay projects the entry the receipt bound: a later state read never rewrites it, whether the
+/// copy was updated or the row is gone.
+#[tokio::test]
+async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_copy() {
+    let (_dir, _client, handle, root) = adoption_host().await;
+
+    let adopted = MindHandle::adopt(handle.clone(), adopt_input("adopt-1", 1))
+        .await
+        .expect("the shared entry is adopted");
+    assert_eq!(adopted.outcome, "adopted");
+    assert_eq!(adopted.entry.entry_id, SHARED_ENTRY);
+    assert_eq!(adopted.entry.revision, Some(1));
+    assert!(
+        adopted.entry.adoption_anchor.is_some(),
+        "the copy anchors its source"
+    );
+    assert_eq!(adopted.receipt.state, WriteReceiptState::Committed);
+    assert!(!adopted.receipt.replayed);
+    assert_eq!(
+        adopted.receipt.provenance.operation,
+        WriteOperationKind::KnowledgeAdopt
+    );
+    assert_eq!(
+        adopted.receipt.provenance.artifact_ids,
+        vec![SHARED_ENTRY.to_owned()]
+    );
+    assert_eq!(adopted.receipt.provenance.committed_revision, Some(1));
+
+    let replay = MindHandle::adopt(handle.clone(), adopt_input("adopt-1", 1))
+        .await
+        .expect("the repeated key replays");
+    assert!(replay.receipt.replayed);
+    assert_eq!(replay.receipt.receipt_id, adopted.receipt.receipt_id);
+    assert_eq!(replay.entry.revision, Some(1));
+
+    let present = MindHandle::adopt(handle.clone(), adopt_input("adopt-2", 1))
+        .await
+        .expect("a distinct key reports the copy it found");
+    assert_eq!(present.outcome, "already_present");
+    assert_eq!(present.entry.revision, Some(1));
+    assert!(
+        !present.receipt.replayed,
+        "a fresh key commits its own receipt"
+    );
+
+    let conflict = MindHandle::adopt(handle.clone(), adopt_input("adopt-1", 2))
+        .await
+        .expect_err("another request under one key conflicts");
+    assert_eq!(refused(conflict).0, "IDEMPOTENCY_CONFLICT");
+
+    let collection = handle
+        .with(|handle| handle.info())
+        .expect("the handle info")
+        .knowledge_collection;
+    let (_authorities, tenant) = tenant_authority(&root).await;
+    {
+        let mut lease = tenant
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant connection");
+        // The stored payload carries the served revision, so both move: this is the state a later
+        // update of the copy leaves.
+        sqlx::query(
+            "UPDATE knowledge_entries SET revision = 9, payload = json_set(payload, '$.revision', 9) \
+             WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(&collection)
+        .bind(SHARED_ENTRY)
+        .execute(&mut *lease)
+        .await
+        .expect("advance the copy's current state");
+    }
+    let after_update = MindHandle::adopt(handle.clone(), adopt_input("adopt-1", 1))
+        .await
+        .expect("the replay still answers");
+    assert_eq!(
+        after_update.entry.revision,
+        Some(1),
+        "the receipt-bound revision, never the current one"
+    );
+
+    {
+        let mut lease = tenant
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant connection");
+        sqlx::query("DELETE FROM knowledge_entry_revisions WHERE collection = ? AND entry_id = ?")
+            .bind(&collection)
+            .bind(SHARED_ENTRY)
+            .execute(&mut *lease)
+            .await
+            .expect("remove the copy's preimages");
+        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
+            .bind(&collection)
+            .bind(SHARED_ENTRY)
+            .execute(&mut *lease)
+            .await
+            .expect("remove the copy");
+    }
+    let after_delete = MindHandle::adopt(handle.clone(), adopt_input("adopt-1", 1))
+        .await
+        .expect("a deletion does not break the replay");
+    assert_eq!(after_delete.entry.revision, Some(1));
+    assert_eq!(
+        after_delete.entry.canonical_name, adopted.entry.canonical_name,
+        "the receipt's own copy, not the collection's current state"
+    );
+}
+
+/// Without the host's route the exported method keeps its fixed refusal, and nothing is read.
+#[tokio::test]
+async fn a_client_without_an_adoption_route_keeps_the_fixed_refusal() {
+    let host = host().await;
+    let (code, details) = refused(
+        MindHandle::adopt(host.handle.clone(), adopt_input("adopt-noroute", 1))
+            .await
+            .expect_err("an unconfigured handle adopts nothing"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+    assert!(
+        details.is_null() || details.get("reason").is_none(),
+        "the refusal names no route: {details:?}"
+    );
+}
+
+/// A document replay projects the version its receipt bound, not the head a later write left.
+#[tokio::test]
+async fn a_document_write_replays_the_version_its_receipt_bound() {
+    let host = host().await;
+    let document = |key: &str, bytes: &str, base: Option<u64>| DocumentWriteRequest {
+        idempotency_key: key.to_owned(),
+        entry_id: DOCUMENT.to_owned(),
+        bytes: bytes.to_owned(),
+        expected_base_revision: base,
+    };
+
+    let first = MindHandle::write_document(
+        host.handle.clone(),
+        document("doc-bound", "silver birch bark\n", None),
+    )
+    .await
+    .expect("the document is written");
+    assert_eq!(first.entry.revision, Some(1));
+    assert_eq!(first.receipt.provenance.committed_revision, Some(1));
+
+    let second = MindHandle::write_document(
+        host.handle.clone(),
+        document("doc-bound-2", "granite under moss\n", Some(1)),
+    )
+    .await
+    .expect("a second key advances the document");
+    assert_eq!(second.entry.revision, Some(2));
+
+    let replay = MindHandle::write_document(
+        host.handle.clone(),
+        document("doc-bound", "silver birch bark\n", None),
+    )
+    .await
+    .expect("the first key replays");
+    assert!(replay.receipt.replayed);
+    assert_eq!(
+        replay.entry.revision,
+        Some(1),
+        "the receipt-bound version, never the current head"
+    );
+    assert_eq!(replay.receipt.provenance.committed_revision, Some(1));
+}
+
+/// A document receipt answers the digest its stored intent binds, and an unmatched lookup names no
+/// receipt at all.
+#[tokio::test]
+async fn a_document_receipt_answers_its_stored_digest_and_an_unknown_names_none() {
+    let host = host().await;
+    MindHandle::write_document(
+        host.handle.clone(),
+        DocumentWriteRequest {
+            idempotency_key: "doc-digest".to_owned(),
+            entry_id: DOCUMENT.to_owned(),
+            bytes: "silver birch bark\n".to_owned(),
+            expected_base_revision: None,
+        },
+    )
+    .await
+    .expect("the document is written");
+
+    let held = receipt(
+        &host.handle,
+        WriteOperationKind::KnowledgeDocumentWrite,
+        "doc-digest",
+    )
+    .await;
+    let digest = held
+        .request_digest
+        .clone()
+        .expect("a committed document receipt names its stored digest");
+    assert_eq!(digest.len(), 64);
+    assert!(
+        digest
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "the digest is 64 lowercase hex characters: {digest}"
+    );
+    assert_eq!(held.receipt_id, "doc-digest");
+
+    let missing = receipt(
+        &host.handle,
+        WriteOperationKind::KnowledgeDocumentWrite,
+        "doc-never-written",
+    )
+    .await;
+    assert_eq!(missing.state, WriteReceiptState::Unknown);
+    assert_eq!(
+        missing.receipt_id, "",
+        "an unmatched lookup names no receipt"
+    );
+    assert!(missing.request_digest.is_none());
+
+    let declared = "0".repeat(64);
+    let echoed = MindHandle::write_receipt(
+        host.handle.clone(),
+        WriteReceiptQuery {
+            operation: WriteOperationKind::KnowledgeDocumentWrite,
+            idempotency_key: "doc-never-written".to_owned(),
+            request_digest: Some(declared.clone()),
+        },
+    )
+    .await
+    .expect("an unknown lookup still answers");
+    assert_eq!(echoed.state, WriteReceiptState::Unknown);
+    assert_eq!(echoed.receipt_id, "");
+    assert_eq!(
+        echoed.request_digest.as_deref(),
+        Some(declared.as_str()),
+        "a digest the caller supplied is echoed, never dropped"
+    );
+}
+
+/// A repeat after an interrupted settlement reads the receipt the write settled, not the in-flight
+/// row the pre-probe saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_in_flight_review_receipt_is_re_read_once_the_repeat_settles_it() {
+    let host = host().await;
+    registered(&host).await;
+    let captured = capture(&host, "cap-recover", "silver birch bark").await;
+    let candidate = captured.candidate_ids[0].clone();
+    let reviewed = MindHandle::review(host.handle.clone(), review_input("rev-recover", &candidate))
+        .await
+        .expect("the decision settles");
+    assert_eq!(reviewed.receipt.state, WriteReceiptState::Committed);
+
+    // The retained state a settlement fault leaves: the receipt and its intent are durable and
+    // unsettled, which no API path can stage deliberately.
+    let (_authorities, tenant) = tenant_authority(&host.root).await;
+    {
+        let mut lease = tenant
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant connection");
+        sqlx::query(
+            "UPDATE memory_receipts SET status = 'pending', result_json = NULL, completed_at = NULL \
+             WHERE op = 'memory.candidates.review' AND idempotency_key = ?",
+        )
+        .bind("rev-recover")
+        .execute(&mut *lease)
+        .await
+        .expect("retain the review receipt");
+        sqlx::query("UPDATE memory_journal SET state = 'pending' WHERE state = 'applied'")
+            .execute(&mut *lease)
+            .await
+            .expect("restore the intent to pending");
+    }
+
+    let recovered =
+        MindHandle::review(host.handle.clone(), review_input("rev-recover", &candidate))
+            .await
+            .expect("the repeat settles the retained receipt");
+    assert_eq!(
+        recovered.receipt.state,
+        WriteReceiptState::Committed,
+        "the settled receipt, never the stale in-flight row"
+    );
+    assert!(
+        !recovered.receipt.replayed,
+        "this call settled the write, so it is no replay"
+    );
+    assert_eq!(
+        recovered.receipt.receipt_id, reviewed.receipt.receipt_id,
+        "one receipt, settled by the repeat"
+    );
+    assert_eq!(
+        recovered.receipt.provenance.artifact_ids, reviewed.receipt.provenance.artifact_ids,
+        "the settled receipt names the records the decision produced"
+    );
+    assert!(
+        recovered.receipt.provenance.completed_at.is_some(),
+        "a settled receipt carries its completion instant"
+    );
+
+    let replay = MindHandle::review(host.handle.clone(), review_input("rev-recover", &candidate))
+        .await
+        .expect("a settled key replays");
+    assert!(replay.receipt.replayed);
+    assert_eq!(replay.receipt.state, WriteReceiptState::Committed);
+}
+
+/// A receipt answers only under the capability its write path needed: an unrelated live grant in
+/// the same Mind never stands in for the revoked one.
+#[tokio::test]
+async fn a_receipt_lookup_needs_the_capability_its_write_used() {
+    let host = host().await;
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        grant_input(CELL, &["recall"], "g-cell-recall"),
+    )
+    .await
+    .expect("the unrelated grant issues");
+    let write_grant = MindHandle::issue_grant(
+        host.handle.clone(),
+        grant_input(CELL, &["knowledge_read", "knowledge_write"], "g-cell-write"),
+    )
+    .await
+    .expect("the write grant issues");
+    let cell = Instance::new(
+        MindcoreClient::open_mind_as(host.client.clone(), MIND.to_owned(), CELL.to_owned())
+            .await
+            .expect("the granted cell opens"),
+    );
+    let written = MindHandle::knowledge_put(
+        cell.clone(),
+        knowledge_input_at("kp-cell-scoped", CELL_ENTRY, "the cell note", None),
+    )
+    .await
+    .expect("the granted cell writes");
+    MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input("kp-owner-scoped", "the owner note", None),
+    )
+    .await
+    .expect("the owner writes under the same Mind");
+    assert_eq!(
+        receipt(&cell, WriteOperationKind::KnowledgePut, "kp-cell-scoped")
+            .await
+            .receipt_id,
+        written.receipt.receipt_id
+    );
+
+    MindHandle::revoke_grant(
+        host.handle.clone(),
+        GrantRevokeInput {
+            grant_id: write_grant.grant_id,
+            expected_revision: 1,
+            idempotency_key: "grv-scoped".to_owned(),
+        },
+    )
+    .await
+    .expect("the write grant is revoked");
+
+    // The recall grant is still live, so admission alone would admit this handle.
+    let (code, _) = refused(
+        MindHandle::write_receipt(
+            cell.clone(),
+            WriteReceiptQuery {
+                operation: WriteOperationKind::KnowledgePut,
+                idempotency_key: "kp-cell-scoped".to_owned(),
+                request_digest: None,
+            },
+        )
+        .await
+        .expect_err("the revoked write capability reads no receipt"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+
+    // The owner's own receipt under the same Mind still answers.
+    let owner = receipt(
+        &host.handle,
+        WriteOperationKind::KnowledgePut,
+        "kp-owner-scoped",
+    )
+    .await;
+    assert_eq!(owner.state, WriteReceiptState::Committed);
+}
+
+/// A revoked handle answers the authorization refusal before it interprets any input.
+#[tokio::test]
+async fn a_revoked_handle_answers_authorization_before_interpreting_its_input() {
+    let host = host().await;
+    let grant = MindHandle::issue_grant(
+        host.handle.clone(),
+        grant_input(CELL, &["knowledge_read", "knowledge_write"], "g-cell-order"),
+    )
+    .await
+    .expect("the cell grant issues");
+    let cell = Instance::new(
+        MindcoreClient::open_mind_as(host.client.clone(), MIND.to_owned(), CELL.to_owned())
+            .await
+            .expect("the granted cell opens"),
+    );
+    MindHandle::revoke_grant(
+        host.handle.clone(),
+        GrantRevokeInput {
+            grant_id: grant.grant_id,
+            expected_revision: 1,
+            idempotency_key: "grv-order".to_owned(),
+        },
+    )
+    .await
+    .expect("the grant is revoked");
+
+    let (code, details) = refused(
+        MindHandle::knowledge_put(
+            cell.clone(),
+            knowledge_input_at(
+                "kp-spec-after-revoke",
+                "spec.late",
+                "the late document",
+                None,
+            ),
+        )
+        .await
+        .expect_err("the reserved label is never interpreted first"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED", "{details:?}");
+
+    let (code, _) = refused(
+        MindHandle::knowledge_put_carrier(
+            cell.clone(),
+            KnowledgePutCarrierWriteRequest {
+                idempotency_key: "kp-carrier-after-revoke".to_owned(),
+                entry: knowledge_entry_at("ke_not_the_carrier", "the wrong carrier"),
+                expected_base_revision: None,
+            },
+        )
+        .await
+        .expect_err("the carrier mismatch is never interpreted first"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
 }

@@ -23,6 +23,8 @@ function ownerOptions() {
     tenant: TENANT,
     principalId: "caller_one",
     journalDir: `${authorityRoot}/tenants/${TENANT}`,
+    // The host's one shared adoption source: `adopt` is usable exactly when the client carries it.
+    adoptionRoute: { scopeId: "spc_shared", sourceCollection: "shared_source" },
   };
 }
 
@@ -82,6 +84,27 @@ test("an empty caller is refused before the authority root is touched", async ()
   expect(refusal.message).toContain("principal");
   expect(refusal.details).toEqual({ reason: "PRINCIPAL_ID_INVALID", retry_class: "terminal" });
   expect(MindcoreClient.parseRefusal(new Error("plain"))).toBeNull();
+});
+
+test("an adoption route with no source is refused before the authority root is touched", async () => {
+  const authorityRoot = "nsh.json/authority";
+  let thrown: unknown;
+  try {
+    await MindcoreClient.open({
+      authorityRoot,
+      tenant: "tenant_one",
+      principalId: "caller_one",
+      adoptionRoute: { scopeId: "spc_shared", sourceCollection: "" },
+    });
+  } catch (error) {
+    thrown = error;
+  }
+  const refusal = refusalOf(thrown);
+  expect(refusal.code).toBe("INVALID_INPUT");
+  expect(refusal.details).toEqual({
+    reason: "ADOPTION_ROUTE_INVALID",
+    retry_class: "terminal",
+  });
 });
 
 test("a refusal the authority raised without details carries none", async () => {
@@ -214,6 +237,15 @@ test("the deterministic journey writes, replays and pages past the collection bo
     expect(refusal.message).toContain("512");
   }
 
+  // A cursor is an opaque string: one outside the authority's grammar is refused, never restarted.
+  let malformed: unknown;
+  try {
+    await handle.knowledgeListPage({ limit: 2, cursor: "kp1.not-json" });
+  } catch (error) {
+    malformed = error;
+  }
+  expect(refusalOf(malformed).code).toBe("CURSOR_INVALID");
+
   // The context pack streams the same admitted rows into its Knowledge slot, page by page.
   const pack = await handle.recallContext({
     recall: recallInput,
@@ -223,6 +255,48 @@ test("the deterministic journey writes, replays and pages past the collection bo
   expect(pack.knowledge.map((row) => row.entryId)).toEqual(listed);
   expect(pack.records.map((record) => record.recordId)).toEqual(reviewed.recordIds);
   expect(pack.tokensUsed).toBeGreaterThan(0);
+
+  // The same refusals cross the pack's bounded plan.
+  let packCursor: unknown;
+  try {
+    await handle.recallContext({
+      recall: recallInput,
+      maxTokens: 2_000_000,
+      knowledge: { pageSize: 2, cursor: "kp1.not-json" },
+    });
+  } catch (error) {
+    packCursor = error;
+  }
+  expect(refusalOf(packCursor).code).toBe("CURSOR_INVALID");
+
+  let packOver: unknown;
+  try {
+    await handle.recallContext({
+      recall: recallInput,
+      maxTokens: 2_000_000,
+      knowledge: { pageSize: 513 },
+    });
+  } catch (error) {
+    packOver = error;
+  }
+  const packRefusal = refusalOf(packOver);
+  expect(packRefusal.code).toBe("INVALID_INPUT");
+  expect(packRefusal.message).toContain("512");
+
+  // The client carries the host's one adoption source, so `adopt` reaches the authority: the source
+  // entry is absent, which is the authority's own answer rather than the unconfigured refusal.
+  let absentSource: unknown;
+  try {
+    await handle.adopt({
+      idempotencyKey: "adopt-absent",
+      sourceScopeId: "spc_shared",
+      sourceEntryId: "ke_absent",
+      sourceRevision: 1,
+    });
+  } catch (error) {
+    absentSource = error;
+  }
+  expect(refusalOf(absentSource).code).toBe("NOT_FOUND");
 
   // A cell principal opens its own granted handle over the owner's one store.
   let ungranted: unknown;
@@ -343,6 +417,20 @@ test("two Minds live independently and the client reopens after close", async ()
   expect(one.mindId).toBe("mind_one");
   expect(one.principalId).toBe("caller_one");
   expect(two.mindId).toBe("mind_two");
+
+  // Without an `adoptionRoute` the exported method keeps its fixed refusal.
+  let unconfigured: unknown;
+  try {
+    await two.adopt({
+      idempotencyKey: "adopt-unconfigured",
+      sourceScopeId: "spc_shared",
+      sourceEntryId: "ke_absent",
+      sourceRevision: 1,
+    });
+  } catch (error) {
+    unconfigured = error;
+  }
+  expect(refusalOf(unconfigured).code).toBe("NOT_AUTHORIZED");
 
   // Closing one handle drops only its own Mind: the sibling and the client still serve.
   one.close();

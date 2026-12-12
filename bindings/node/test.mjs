@@ -281,7 +281,10 @@ describe('the in-process binding', () => {
     const carrier = await mind.knowledgeGet(mind.carrierEntryId);
     const baseRevision = carrier.revision;
     const written = withRecord(carrier, mind.carrierEntryId, mind.id, recordId);
-    assert.equal((await mind.knowledgePut(written, baseRevision)).revision, baseRevision + 1);
+    assert.equal(
+      (await mind.knowledgePut(written, baseRevision, 'kp-carrier-1')).revision,
+      baseRevision + 1,
+    );
     assert.equal((await mind.knowledgeGet(mind.carrierEntryId)).revision, baseRevision + 1);
     assert.equal((await mind.knowledgeList()).length, 1);
 
@@ -297,9 +300,10 @@ describe('the in-process binding', () => {
       { id: mind.id, status: 'active', displayName: 'Wren' },
     );
 
-    // Replaying the write is the first refusal: the store answers the revision it holds.
+    // Replaying the write is the first refusal: the store answers the revision it holds. The key is
+    // distinct, so this is the store's stale-base answer rather than the first write's replay.
     await assert.rejects(
-      () => mind.knowledgePut(written, baseRevision),
+      () => mind.knowledgePut(written, baseRevision, 'kp-carrier-stale'),
       (error) => {
         assert.ok(error instanceof MindcoreError);
         assert.equal(error.code, 'STORED_REVISION_STALE');
@@ -313,7 +317,7 @@ describe('the in-process binding', () => {
 
     // A nullish entry falls through to the binding's structured refusal, not a TypeError.
     await assert.rejects(
-      () => mind.knowledgePut(null, undefined),
+      () => mind.knowledgePut(null, undefined, 'kp-carrier-null'),
       (error) => {
         assert.ok(error instanceof MindcoreError);
         assert.equal(error.code, 'INVALID_INPUT');

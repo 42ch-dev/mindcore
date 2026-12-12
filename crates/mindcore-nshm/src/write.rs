@@ -738,15 +738,17 @@ pub(crate) async fn adopt(
     let operation = WriteOperationKind::KnowledgeAdopt;
     let before = probe(mind, operation, &input.idempotency_key).await?;
     let response = resolve(mind.adopt(&request).await)?;
-    let (outcome, entry_id) = match &response {
-        KnowledgeAdoptResponse::Variant0 { outcome, entry, .. } => {
-            (outcome.to_string(), entry.entry_id.clone())
-        }
+    let (outcome, entry) = match response {
+        KnowledgeAdoptResponse::Variant0 { outcome, entry, .. } => (outcome.to_string(), entry),
         KnowledgeAdoptResponse::Variant1 { .. } => {
             return Err(unexpected("the adoption answer is an error envelope"));
         }
     };
-    let entry = crate::reads::knowledge_get(mind, entry_id, None).await?;
+    // The answer's own entry is the one the receipt bound, so a replay after a later update or a
+    // deletion still projects the committed copy instead of the current state.
+    let entry: KnowledgeEntry = serde_json::from_value(printed(serde_json::to_value(&entry))?)
+        .map_err(|error| unexpected(format!("the adopted entry does not decode: {error}")))?;
+    let entry = KnowledgeEntryView::of(entry)?;
     let receipt = settle(
         mind,
         operation,
@@ -848,7 +850,9 @@ pub(crate) async fn write_document(
         mind.document_write_receipt(&input.idempotency_key, None)
             .await,
     )?;
-    let replayed = !matches!(before.receipt, Receipt::Unknown);
+    // Only a committed receipt is a replay: an in-flight or incomplete one re-runs the gate, which
+    // answers the same way it would on a fresh call.
+    let replayed = matches!(before.receipt, Receipt::Committed(_));
     let document = SourceDocument {
         entry_id: input.entry_id,
         bytes: input.bytes,
@@ -868,7 +872,9 @@ pub(crate) async fn write_document(
         &written,
         replayed,
     )?;
-    let entry = crate::reads::knowledge_get(mind, written.entry_id.clone(), None).await?;
+    // The gate answers the version this call's receipt bound: a replay after a later revision or a
+    // delete still projects the committed one.
+    let entry = KnowledgeEntryView::of(written)?;
     Ok(KnowledgePutWriteResult { entry, receipt })
 }
 
@@ -935,10 +941,17 @@ pub(crate) async fn write_receipt(
                 Receipt::Unknown => (WriteReceiptState::Unknown, Vec::new()),
             };
             let (artifact_ids, revision) = published(&outcomes);
+            // An `unknown` lookup matched no receipt, so it names none; a stored intent answers the
+            // digest this handle's write bound, even when the query omitted its own.
+            let receipt_id = match state {
+                WriteReceiptState::Unknown => String::new(),
+                _ => query.idempotency_key.clone(),
+            };
+            let request_digest = served.request_digest.or(query.request_digest);
             Ok(WriteReceipt {
-                receipt_id: query.idempotency_key.clone(),
+                receipt_id,
                 idempotency_key: query.idempotency_key,
-                request_digest: query.request_digest,
+                request_digest,
                 state,
                 replayed: false,
                 provenance: WriteProvenance {
@@ -966,10 +979,15 @@ async fn settle(
     idempotency_key: &str,
     before: Option<MemoryWriteReceipt>,
 ) -> Result<WriteReceipt, JsError> {
-    let replayed = before.is_some();
+    // Only a committed pre-probe is a replay. A pending or in-flight row is the write this call
+    // recovers: the module re-reads the settled receipt rather than reporting the stale row.
+    let replayed = matches!(
+        &before,
+        Some(receipt) if matches!(receipt.state, MemoryWriteReceiptState::Committed { .. })
+    );
     let receipt = match before {
-        Some(receipt) => receipt,
-        None => match probe(mind, operation, idempotency_key).await? {
+        Some(receipt) if replayed => receipt,
+        _ => match probe(mind, operation, idempotency_key).await? {
             Some(receipt) => receipt,
             // The write answered but its receipt is not durable: the outcome is unresolved.
             None => return Err(uncertain()),

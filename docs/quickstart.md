@@ -877,6 +877,12 @@ requestDigest? })` reads one back under the handle's own principal and Mind — 
 never used, or another principal's, answers `unknown` without disclosing the record or its digest —
 and every receipt lookup re-reads the live grants, so a revoked grant refuses it too.
 
+`adopt` copies one shared entry only when the client was opened with the host's own
+`adoptionRoute: { scopeId, sourceCollection } | null`: `openMind` and `openMindAs` both bind it, the
+request names the source entry and revision, and the route supplies the source scope, so no call
+selects or overrides a source. A client opened without one keeps the fixed `NOT_AUTHORIZED`, and an
+invalid or empty route is `INVALID_INPUT` before the authority root is touched.
+
 `ensureSubject` provisions a subject, and `createMind` and `openMind` open the owner's handles.
 `openMindAs(mindId, principalId)` opens a cell principal's own handle over the same store, with a
 principal fixed at open and no caller switching: without a live grant it rejects `NOT_FOUND`, and

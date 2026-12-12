@@ -306,6 +306,7 @@ fn options(root: &Path, principal: &str) -> OpenClientOptions {
         tenant: TENANT.to_owned(),
         principal_id: principal.to_owned(),
         journal_dir: None,
+        adoption_route: None,
     }
 }
 

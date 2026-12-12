@@ -42,6 +42,10 @@ Its writes are the facade's, keyed and receipted: `capture`, `review`, `absorb`,
 `128` control-free bytes, run the same validated admission and gate the Rust handle runs, and answer
 one receipt whose `state`, `replayed`, `requestDigest` and per-target `outcomes` travel beside one
 `provenance` naming the principal, Mind, operation, artifact ids, committed revision and timestamps.
+`adopt` is exported exactly as far as the host configured it: `OpenClientOptions.adoptionRoute`
+(`{ scopeId, sourceCollection }`) is the one shared source both `openMind` and `openMindAs` bind, a
+client opened without it answers the fixed `NOT_AUTHORIZED`, and an invalid or empty route is
+`INVALID_INPUT` before any authority directory is created.
 A repeated key carrying the same request replays one record and the receipt it holds
 (`replayed: true`), another request under that key rejects `IDEMPOTENCY_CONFLICT`, and `writeReceipt`
 resolves a key only under the handle's own principal and Mind — another principal reads `unknown`

@@ -8,8 +8,9 @@ use std::task::{Context, Waker};
 
 use mindcore_runtime::minds::{CreateMind, Mind as MindRecord, MindStatus};
 use mindcore_runtime::{
-    CallerId, Mind, MindId, MindStore, Principal, SpokeResult, TenantAuthorities, TenantDb,
-    TenantRepos, activation, is_tenant_token, journal_dir, minds, tenant_database,
+    AdoptionRoute, CallerId, KnowledgeScope, Mind, MindId, MindStore, Principal, SpokeResult,
+    TenantAuthorities, TenantDb, TenantRepos, activation, is_tenant_token, journal_dir, minds,
+    tenant_database,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
@@ -46,6 +47,41 @@ pub struct OpenClientOptions {
     pub principal_id: String,
     /// The host-owned durable journal root the staged writes need; the module never creates it.
     pub journal_dir: Option<String>,
+    /// The host's own shared adoption source. Present, every handle the client opens adopts from
+    /// it; absent, `adopt` keeps its fixed `NOT_AUTHORIZED`. The module never invents a source and
+    /// no adoption request selects one.
+    pub adoption_route: Option<AdoptionRouteOptions>,
+}
+
+/// The host's one shared adoption source: the id its copies carry on the wire and the collection
+/// they are read from.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct AdoptionRouteOptions {
+    /// The host-owned source scope id, recorded in every adopted copy's anchor.
+    pub scope_id: String,
+    /// The collection the shared entries live in; never a registered Mind's own collection.
+    pub source_collection: String,
+}
+
+impl AdoptionRouteOptions {
+    /// The route every handle of the client binds, once its inputs are the host's valid ones.
+    fn into_route(self) -> Result<AdoptionRoute, JsError> {
+        validate_text(
+            &self.scope_id,
+            "ADOPTION_ROUTE_INVALID",
+            "the adoption source scope id",
+        )?;
+        validate_text(
+            &self.source_collection,
+            "ADOPTION_ROUTE_INVALID",
+            "the adoption source collection",
+        )?;
+        Ok(AdoptionRoute {
+            scope_id: self.scope_id,
+            source: KnowledgeScope::new(self.source_collection),
+        })
+    }
 }
 
 /// How the host asks for one new Mind.
@@ -114,6 +150,8 @@ struct ClientState {
     principal: Principal,
     caller: CallerId,
     journal: Option<PathBuf>,
+    /// The host's configured adoption source, bound to every handle this client opens.
+    adoption: Option<AdoptionRoute>,
 }
 
 /// An owning client: one authority database, one tenant and one fixed
@@ -179,6 +217,7 @@ impl MindcoreClient {
             tenant,
             principal_id,
             journal_dir: journal,
+            adoption_route,
         } = options;
         validate_text(
             &authority_root,
@@ -198,6 +237,9 @@ impl MindcoreClient {
             }
             None => None,
         };
+        let adoption = adoption_route
+            .map(AdoptionRouteOptions::into_route)
+            .transpose()?;
         let principal = host_principal(&principal_id, &tenant)?;
         let caller = CallerId::new(principal_id.clone());
 
@@ -252,6 +294,7 @@ impl MindcoreClient {
                 principal,
                 caller,
                 journal,
+                adoption,
             })),
         })
     }
@@ -353,6 +396,9 @@ impl MindcoreClient {
         if let Some(journal) = &state.journal {
             mind = mind.with_journal_publisher(journal_dir(journal.clone()));
         }
+        if let Some(route) = &state.adoption {
+            mind = mind.with_adoption_route(route.clone());
+        }
         Ok(MindHandle::of(
             record,
             mind,
@@ -397,6 +443,9 @@ impl MindcoreClient {
         )?;
         if let Some(journal) = &state.journal {
             mind = mind.with_journal_publisher(journal_dir(journal.clone()));
+        }
+        if let Some(route) = &state.adoption {
+            mind = mind.with_adoption_route(route.clone());
         }
         Ok(MindHandle::of(record, mind, principal_id, closed))
     }
@@ -637,8 +686,11 @@ impl MindHandle {
 
     /// Copies one shared entry into this Mind under a required caller key.
     ///
-    /// A repeated key replays the original adoption answer; a distinct key aimed at a copy that
-    /// already exists answers `already_present` instead of writing a second one.
+    /// It needs the client's own `adoptionRoute`: the request names the source entry, and the
+    /// source scope and collection are the host's configuration, so a client opened without one
+    /// answers the fixed `NOT_AUTHORIZED` before reading anything. A repeated key replays the
+    /// original adoption answer; a distinct key aimed at a copy that already exists answers
+    /// `already_present` instead of writing a second one.
     pub async fn adopt(
         this: Instance<Self>,
         input: AdoptWriteRequest,

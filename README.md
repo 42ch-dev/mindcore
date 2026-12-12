@@ -235,7 +235,9 @@ version policy behind it is [SemVer](docs/semver.md).
   `openMindAs` included. Every write is keyed: `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
   `knowledgePutCarrier` and `writeDocument` require an `idempotencyKey` and answer one receipt with
   its provenance, `writeReceipt` resolves a key only under the handle's own principal and Mind, and
-  `issueGrant`, `listGrants` and `revokeGrant` are exported. `MindcoreClient.parseRefusal` preserves a
+  `issueGrant`, `listGrants` and `revokeGrant` are exported. `adopt` copies from the host's own
+  `adoptionRoute` (`{ scopeId, sourceCollection }`) bound at open and refuses `NOT_AUTHORIZED` without
+  one, so no request ever selects a source. `MindcoreClient.parseRefusal` preserves a
   refusal's `code` and `details`, and the default closure links neither `deliberation` nor the serving
   transport. The headless fixture in `fixtures/native-shell-consumer/` compiles it against the
   declarations Native Shell generates and drives the complete journey — the keyed writes and their
