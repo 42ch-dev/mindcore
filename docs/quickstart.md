@@ -375,11 +375,21 @@ live `recall` grant, and an unsettled intent anywhere in the Mind withholds the 
 `MindProviders`. `recall_context` packs the recall page and the Mind's knowledge into a
 `ContextPack` under a token budget. Ranking follows the providers bound: without an embedder it
 keeps the existing lexical ranking; an embedder alone still vector-ranks the page and only skips
-the reasoner's rerank permutation; with both, the reasoner reranks. Its knowledge side goes
-through the bounded 512-row list: a caller admitted to read Knowledge gets `InternalError` instead
-of a pack once the Mind holds more than 512 live knowledge rows, while a caller without that
-admission still receives the pack with an empty knowledge slot, and pagination does not compose
-into the workflow yet (tracked as `I-000314`). `absorb` runs one capture through the injected
+the reasoner's rerank permutation; with both, the reasoner reranks. Its knowledge side does not go
+through the bounded `knowledge_list`: the snapshot pins the caller's admitted Knowledge set as one
+digest over the collection, the disclosure predicate, every admitted `(entry_id, revision)` pair
+and the covering `knowledge_read` grant revisions — the first 16 bytes of a BLAKE3 digest, written
+as 32 lowercase hex characters — and retains no entry, so a caller without knowledge admission
+still receives the pack with an empty knowledge slot and a larger collection no longer refuses the
+pack. The release then re-reads the Memory page, streams the admitted Knowledge sequence in
+`1..=512`-row keyset pages into the bytes the records left, verifies the digest and answers the
+pack; it retains one page of decoded entries plus the budget's entries, so what it holds is bounded
+by the page and the budget rather than by the collection. `recall_context` itself runs the default
+plan (page 512 from the first row); `recall_context_with_plan` takes a `KnowledgeReadPlan` whose
+`page_size` is `1..=512` — anything else is `InvalidInput` — and whose `cursor` is the opaque
+cursor a `knowledge_list_page` answered, so a page and a pack continue each other. An invalid,
+foreign or moved cursor answers `CursorInvalid`, and a bare handle, which has no admitted
+viewpoint, answers `NotAuthorized` for a cursor. `absorb` runs one capture through the injected
 reasoner and optional lens and answers `Settled`, `Pending` or `Dropped` for each candidate;
 without a reasoner every fresh candidate stays `Pending` and that decision is durable, so a later
 replay reports it. `absorb` commits its capture before any provider or policy work, so it promises
@@ -388,7 +398,9 @@ the durable capture to replay. Revalidation differs by workflow: `recall_context
 `RevisionConflict` when the page or knowledge set it planned over moved, while `absorb` rechecks
 the revisions its decision cites and its settlement's own admission/CAS — a change to an uncited
 record does not refuse it, and a cited record that lost admission refuses it with that admission's
-code.
+code. For `recall_context` that revalidation covers both slots: a Memory page that moved, or an
+admitted Knowledge row or covering `knowledge_read` grant that moved while providers ran, answers
+`RevisionConflict` rather than a partial or stale pack.
 
 ## 8. Import sources, produce a Mind and resume an interrupted run
 
@@ -761,7 +773,9 @@ together with the collection's snapshot and the live grants that covered the rea
 handle that read the page. A second handle opened on the same Mind and scope continues it, while a
 cursor presented under another Mind, collection or caller, or after a row, the predicate, a grant's
 revision or a covering grant's expiry moved the bound set, answers `CursorInvalid` rather than
-restarting or skipping.
+restarting or skipping. A page and a context pack continue each other: `next_cursor` is exactly
+what `recall_context_with_plan` takes as its plan's `cursor`, and a pack answers no cursor of its
+own because its Knowledge slot is budget-cut rather than paged.
 
 ```rust
 use std::num::NonZeroU32;
@@ -792,10 +806,10 @@ The whole consumer MVP — registry, source corpus and persisted report, lifecyc
 freeze, adoption, search, `recall_context`/`absorb` and the existing consumption calls — runs as
 one journey after a cold reopen in
 [`crates/mindcore-consumer-tests/tests/consumer_mvp.rs`](../crates/mindcore-consumer-tests/tests/consumer_mvp.rs).
-`recall_context` runs before that journey's 513-row phase because it reads knowledge through the
-bounded 512-row list: a caller admitted to read Knowledge gets `InternalError` beyond 512 live
-knowledge rows, a recall-only caller instead gets the pack with an empty knowledge slot, and
-pagination is not composed into it (`I-000314`).
+`recall_context` runs after that journey's 513-row phase and packs the same admitted rows the page
+walked, so the workflow shares the page's set without inheriting the bounded list's ceiling; the
+Memory page and the Knowledge snapshot it planned over are revalidated together on release, and the
+bounded `knowledge_list` keeps its own 512-row refusal.
 
 ## The Native Shell form
 
@@ -830,11 +844,27 @@ captured when the handle opened; `await client.getMind(mindId)` reads the curren
 default closure is persistence-only: it links neither the reasoner-driven `deliberation` feature
 nor the serving transport.
 
+A handle also answers typed reads: `knowledgeGet`, `knowledgeListPage`, `cognitionRead`, `recall`,
+`recallContext` and `recordsList`. Their cursors are opaque `string | null` values whose grammar
+and bindings stay the authority's, so a malformed, foreign or moved cursor rejects `CURSOR_INVALID`
+and a page limit outside `1..=512` rejects `INVALID_INPUT`; open bags cross as `unknown`, so no
+stored field is dropped or reinterpreted at the boundary. `knowledgeListPage` is the paged path past
+the bounded list, and `recallContext({ recall, maxTokens, knowledge?: { pageSize?, cursor? } })` is
+the context pack: its `knowledge.cursor` continues a `knowledgeListPage`, and its plan's
+`pageSize` is the release's `1..=512` page step. `recordsList` defaults to the handle's own
+authenticated principal as the subject.
+
 The headless fixture in
 [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the consumer proof:
-`nsh check` type-checks it against the generated declarations and `nsh test` runs the lifecycle
-headless. Both resolve the Native Shell CLI and the crate versions the repository's machine-owned
-manifests and CI workflow configure.
+`nsh check` type-checks it against the generated declarations and `nsh test` runs it headless. It
+covers the lifecycle, the page and plan bound refusals, a cursor outside the authority's grammar
+and a real `recallContext` pack over the Mind's carrier row. It seeds no Knowledge rows of its own,
+because the write surface that would let it do so is deferred to Q07 with the write exports; the
+pack past 512 rows is proven by the Rust handle and consumer regressions that drive the same code —
+[`crates/mindcore-nshm/tests/paged_reads.rs`](../crates/mindcore-nshm/tests/paged_reads.rs) and
+[`crates/mindcore-consumer-tests/tests/consumer_mvp.rs`](../crates/mindcore-consumer-tests/tests/consumer_mvp.rs).
+Both fixture commands resolve the Native Shell CLI and the crate versions the repository's
+machine-owned manifests and CI workflow configure.
 
 ## Run the full story
 
