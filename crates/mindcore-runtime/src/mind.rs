@@ -308,6 +308,21 @@ fn principal(caller: &CallerId) -> Principal {
     .expect("a caller id is a valid principal")
 }
 
+/// The live space capabilities one receipted Memory operation's write path requires, or `None` for
+/// an operation name this surface never filed. A receipt carries the operation's `result` body, so
+/// answering one needs exactly the coverage its write needed: another live grant in the same Mind
+/// never stands in for the revoked one.
+fn receipt_capabilities(operation: &str) -> Option<&'static [&'static str]> {
+    match operation {
+        "memory.capture" => Some(&["capture"]),
+        "memory.candidates.review" => Some(&["review", "records_write"]),
+        KNOWLEDGE_PUT_OPERATION | KNOWLEDGE_PUT_CARRIER_OPERATION => Some(&["knowledge_write"]),
+        // Filed by the adoption transaction under the port's own pair.
+        "knowledge.adopt" => Some(&crate::adoption::ADOPTION_CAPABILITIES),
+        _ => None,
+    }
+}
+
 /// The caller key every gated Knowledge write requires: `1` to [`MAX_KEY_BYTES`] bytes with no
 /// control characters.
 fn validate_idempotency_key(key: &str) -> SpokeResult<()> {
@@ -1888,11 +1903,43 @@ impl Mind {
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
             return SpokeResult::Reject(reject);
         }
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge write transaction could not begin: {error}"
+                ))
+            }
+        };
+        // Live admission precedes every input interpretation, so a revoked handle answers the
+        // capability refusal whatever the request carries and no input error stands in for it.
+        if let Err(error) = self
+            .adapter
+            .require_space_grants(
+                &mut guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                &["knowledge_write"],
+            )
+            .await
+        {
+            let _ = guard.rollback().await;
+            return match error {
+                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                other => retryable_internal(format!("knowledge admission failed: {other}")),
+            };
+        }
         if let Some(reject) = document_label_refusal(&entry) {
+            let _ = guard.rollback().await;
             return SpokeResult::Reject(reject);
         }
         if carrier_update {
             if entry.entry_id != self.row.carrier_entry_id {
+                let _ = guard.rollback().await;
                 return reject(
                     SpokeRejectCode::InvalidInput,
                     format!(
@@ -1903,6 +1950,7 @@ impl Mind {
                 );
             }
             if entry.source_anchor.is_some() {
+                let _ = guard.rollback().await;
                 return reject(
                     SpokeRejectCode::InvalidInput,
                     "carrier update must keep source_anchor unset",
@@ -1922,36 +1970,11 @@ impl Mind {
             expected_base_revision,
         ) {
             SpokeResult::Ok(digest) => digest,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let mut lease = match self.connection.acquire().await {
-            Ok(lease) => lease,
-            Err(_) => return retryable_internal("mind storage is unavailable"),
-        };
-        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
-            Ok(guard) => guard,
-            Err(error) => {
-                return retryable_internal(format!(
-                    "knowledge write transaction could not begin: {error}"
-                ))
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
             }
         };
-        if let Err(error) = self
-            .adapter
-            .require_space_grants(
-                &mut guard,
-                &principal(&self.caller),
-                self.row.id.as_str(),
-                &["knowledge_write"],
-            )
-            .await
-        {
-            let _ = guard.rollback().await;
-            return match error {
-                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
-                other => retryable_internal(format!("knowledge admission failed: {other}")),
-            };
-        }
         // The receipt is probed before any row or anchor read, so a replay answers the original
         // answer without re-running the write's checks.
         match knowledge_put_replay(
@@ -2427,17 +2450,29 @@ impl Mind {
     /// The lookup is the dedup namespace's own: this Mind as the space, the authenticated caller as
     /// the requester, and the operation and key exactly as the caller names them. Another
     /// principal's receipt under the same key is invisible here, and a receipt body the retention
-    /// sweep reclaimed reads as absent rather than as a second answer. It runs after the handle's
-    /// live Mind admission, so a revoked grant refuses `NOT_AUTHORIZED` before any receipt row is
-    /// read.
+    /// sweep reclaimed reads as absent rather than as a second answer.
+    ///
+    /// The live Mind admission, the operation's own capability coverage and the receipt read share
+    /// one deferred transaction, so a grant revoked before it refuses before any row is read and no
+    /// receipt answers under coverage its write path no longer holds. A name this surface never
+    /// filed is the caller's own input mistake, refused `INVALID_INPUT`.
     pub async fn memory_write_receipt(
         &self,
         operation: &str,
         idempotency_key: &str,
     ) -> SpokeResult<Option<MemoryWriteReceipt>> {
-        if let SpokeResult::Reject(reject) = self.admit_live_mind().await {
-            return SpokeResult::Reject(reject);
+        // A handle without the authenticated composition reads no receipt: it has no admitted
+        // scope to attribute one to, exactly as its other served reads answer.
+        if self.frame.is_none() {
+            return not_authorized();
         }
+        let Some(capabilities) = receipt_capabilities(operation) else {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                format!("{operation} is not a receipted memory operation"),
+                "terminal",
+            );
+        };
         let key = ReceiptKey {
             space: SpaceId::new(self.row.id.as_str()),
             requester: self.caller.clone(),
@@ -2456,6 +2491,35 @@ impl Mind {
                 ))
             }
         };
+        match mindcore_spoke::admitted_mind_in(
+            &mut guard,
+            self.caller.as_str(),
+            self.row.id.as_str(),
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        }
+        if let Err(error) = self
+            .adapter
+            .require_space_grants(
+                &mut guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                capabilities,
+            )
+            .await
+        {
+            let _ = guard.rollback().await;
+            return match error {
+                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                other => retryable_internal(format!("the receipt admission failed: {other}")),
+            };
+        }
         let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key));
         let _ = guard.rollback().await;
         match read {

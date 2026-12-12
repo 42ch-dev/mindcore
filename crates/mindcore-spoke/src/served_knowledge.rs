@@ -2753,6 +2753,7 @@ impl MindKnowledgePort {
                 return SpokeResult::Ok(ServedWriteReceipt {
                     receipt: Receipt::Unknown,
                     written: false,
+                    request_digest: None,
                 })
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -2767,9 +2768,11 @@ impl MindKnowledgePort {
         match crate::entry::receipt::receipt_of(&admitted.authority.connection, &store, &intent)
             .await
         {
-            SpokeResult::Ok((receipt, written)) => {
-                SpokeResult::Ok(ServedWriteReceipt { receipt, written })
-            }
+            SpokeResult::Ok((receipt, written)) => SpokeResult::Ok(ServedWriteReceipt {
+                receipt,
+                written,
+                request_digest: Some(intent.request_digest),
+            }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
@@ -2981,11 +2984,14 @@ impl MindKnowledgePort {
     }
 }
 
-/// One write-receipt lookup's answer: the decider's state, and whether this call wrote it.
+/// One write-receipt lookup's answer: the decider's state, whether this call wrote it, and the
+/// stored request digest the intent binds — the caller's request identity, present exactly when the
+/// intent exists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServedWriteReceipt {
     pub receipt: Receipt,
     pub written: bool,
+    pub request_digest: Option<String>,
 }
 
 /// The tombstone projection a delete answers for a live target.

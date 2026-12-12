@@ -50,7 +50,8 @@ pub use served_knowledge::{
 pub use served_review::{AnchorTarget, Findings, MindReviewDecisions, Reanchored};
 pub use transfer::OPERATIONS as TRANSFER_OPERATIONS;
 pub use workflows::{
-    admitted_carrier_entry, admitted_mind, admitted_mind_at, AdmittedMind, MemoryWorkflowBinding,
+    admitted_carrier_entry, admitted_mind, admitted_mind_at, admitted_mind_in, AdmittedMind,
+    MemoryWorkflowBinding,
 };
 
 /// Decode one rendered request body through the adapter's own wire admission, for a caller
