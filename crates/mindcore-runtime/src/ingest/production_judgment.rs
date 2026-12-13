@@ -662,9 +662,10 @@ impl<'a> Session<'a> {
             .iter()
             .find(|document| document.document_id == document_id && document.version == version)
         {
-            let date = self.access_record(document)?.and_then(|record| record.date);
-            self.prior_dates.insert(key, date.clone());
-            return Ok(date);
+            if let Some(date) = self.access_record(document)?.and_then(|record| record.date) {
+                self.prior_dates.insert(key, Some(date.clone()));
+                return Ok(Some(date));
+            }
         }
         let (space, _, _) = self.key_parts();
         let (_, bytes) = self.pin_bytes(document_id, version).await?;
