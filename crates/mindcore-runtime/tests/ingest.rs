@@ -737,7 +737,7 @@ async fn a_source_display_path_must_be_relative_and_bounded() {
             }],
         )
         .await);
-    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(imported.result.receipt.state, BatchState::Committed);
     assert_eq!(
         ok(fixture.handle.read_source(&identity.entry_id, 1).await)
             .path
