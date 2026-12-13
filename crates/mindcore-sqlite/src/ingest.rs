@@ -9,6 +9,8 @@
 //! The tables carry no tenant column — the database file is the tenant — so every function takes
 //! the tenant's one connection and nothing else selects rows.
 
+use std::collections::BTreeSet;
+
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -568,6 +570,96 @@ pub async fn runs(
         });
     }
     SpokeResult::Ok(runs)
+}
+
+/// One requested source a projection must match: the document id and the full digest of the bytes
+/// whose identity that id names.
+#[derive(Clone, Copy, Debug)]
+pub struct SourcePin<'a> {
+    pub document_id: &'a str,
+    pub digest: &'a str,
+}
+
+/// The requested sources that a finished run of `methodology_version` settled in full.
+///
+/// A source counts only when one terminal run pinned exactly these bytes — the manifest names the
+/// document at the version the run's chunks carry, with this full digest — and every chunk of that
+/// pinned document in the run is `committed` or `rejected` with no retryable proposal left. A run
+/// that pinned other bytes, holds no chunk for the source, is still unfinished, or belongs to
+/// another methodology leaves the source out, so a merely present or matched-but-unsettled source
+/// is never reported analyzed. One statement answers the whole batch.
+///
+/// **No disclosure filter.** This is an internal journal read: it sees every requester's terminal
+/// run in the space and returns only document ids, never a run id, a requester or a chunk. A caller
+/// must pass only document ids the calling principal may currently see (the runtime projection
+/// consults the document disclosure record first), so a hidden candidate never reaches this read.
+/// For such a visible document the answer is deliberately document-level: another requester's
+/// finished run does satisfy the settled bit, and this function never exposes who ran it.
+pub async fn analyzed_sources(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    methodology_version: &str,
+    sources: &[SourcePin<'_>],
+) -> SpokeResult<BTreeSet<String>> {
+    if sources.is_empty() {
+        return SpokeResult::Ok(BTreeSet::new());
+    }
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let mut builder = QueryBuilder::<Sqlite>::new("WITH requested(document_id, digest) AS (");
+    builder.push_values(sources.iter(), |mut row, source| {
+        row.push_bind(source.document_id).push_bind(source.digest);
+    });
+    builder.push(
+        ") SELECT DISTINCT c.document_id \
+         FROM requested q \
+         JOIN ingest_runs r ON r.space_id = ",
+    );
+    builder.push_bind(space_id);
+    builder.push(" AND r.state IN (");
+    let mut states = builder.separated(", ");
+    for state in [STATE_COMPLETED, STATE_FAILED, STATE_PARTIAL] {
+        states.push_bind(state);
+    }
+    states.push_unseparated(")");
+    builder.push(
+        " JOIN ingest_chunks c \
+             ON c.space_id = r.space_id \
+            AND c.requester = r.requester \
+            AND c.run_id = r.run_id \
+            AND c.document_id = q.document_id \
+          WHERE json_extract(r.manifest_json, '$.methodology_version') = ",
+    );
+    builder.push_bind(methodology_version);
+    builder.push(
+        " AND EXISTS ( \
+              SELECT 1 FROM json_each(r.manifest_json, '$.sources') s \
+               WHERE json_extract(s.value, '$.document_id') = q.document_id \
+                 AND json_extract(s.value, '$.version') = c.document_version \
+                 AND json_extract(s.value, '$.digest') = q.digest) \
+          GROUP BY c.space_id, c.requester, c.run_id, c.document_id, c.document_version \
+         HAVING SUM(CASE WHEN c.state IN (",
+    );
+    let mut settled = builder.separated(", ");
+    for state in [STATE_COMMITTED, STATE_REJECTED] {
+        settled.push_bind(state);
+    }
+    settled.push_unseparated(")");
+    builder.push(
+        " AND NOT EXISTS ( \
+              SELECT 1 FROM ingest_proposals p \
+               WHERE p.space_id = c.space_id AND p.requester = c.requester \
+                 AND p.run_id = c.run_id AND p.chunk_id = c.chunk_id AND p.retryable = 1) \
+            THEN 0 ELSE 1 END) = 0",
+    );
+    let rows: Result<Vec<(String,)>, sqlx::Error> =
+        builder.build_query_as().fetch_all(&mut *lease).await;
+    match rows {
+        Ok(rows) => SpokeResult::Ok(rows.into_iter().map(|(id,)| id).collect()),
+        Err(_) => storage(),
+    }
 }
 
 /// One run as this requester journaled it, or `None` when this requester has no such run.

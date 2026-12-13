@@ -1543,6 +1543,46 @@ mod documents {
         assert_eq!(reason(&reject), Some("REQUEST_DIGEST_MISMATCH"));
     }
 
+    /// The gate's own admission verdict: the call that published is fresh, and the identical resend
+    /// that answers the retained terminal receipt is a replay. The legacy tuple entry point keeps
+    /// answering the same receipt and digest.
+    #[tokio::test]
+    async fn the_batch_reports_whether_the_gate_published_or_replayed() {
+        use mindcore_spoke::entry::batch::{
+            documents_with_admission, documents_with_request_digest,
+        };
+
+        let fixture = open().await;
+        let items = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let batch = identity("docs-admission");
+        let (fresh, fresh_digest, replayed) =
+            match documents_with_admission(&fixture.split, &scope(), &batch, &items, None).await {
+                SpokeResult::Ok(bound) => bound,
+                SpokeResult::Reject(reject) => panic!("the batch: {reject:?}"),
+            };
+        assert_eq!(fresh.state, BatchState::Committed);
+        assert!(!replayed, "the call that published is not a replay");
+
+        let (replayed_receipt, replayed_digest, replayed_flag) =
+            match documents_with_admission(&fixture.split, &scope(), &batch, &items, None).await {
+                SpokeResult::Ok(bound) => bound,
+                SpokeResult::Reject(reject) => panic!("the replay: {reject:?}"),
+            };
+        assert_eq!(replayed_receipt, fresh, "the retained receipt answers");
+        assert_eq!(replayed_digest, fresh_digest);
+        assert!(replayed_flag, "the identical resend is a replay");
+
+        let (legacy, legacy_digest) =
+            match documents_with_request_digest(&fixture.split, &scope(), &batch, &items, None)
+                .await
+            {
+                SpokeResult::Ok(bound) => bound,
+                SpokeResult::Reject(reject) => panic!("the legacy replay: {reject:?}"),
+            };
+        assert_eq!(legacy, fresh);
+        assert_eq!(legacy_digest, fresh_digest);
+    }
+
     #[tokio::test]
     async fn an_empty_documents_batch_is_refused() {
         let fixture = open().await;
