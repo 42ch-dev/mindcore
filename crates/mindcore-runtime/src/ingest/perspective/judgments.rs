@@ -17,7 +17,7 @@ use mindcore_sqlite::ingest::RunKey;
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::KnowledgeEntry;
 
-use crate::ingest::methodology::{match_reviewer, reviewer_schema, ReviewAction};
+use crate::ingest::methodology::{match_reviewer, reviewer_schema_for, ReviewAction};
 use crate::mind::Mind;
 
 use super::documents::{clip, AdmittedItem, ItemFamily, PinnedDocument, MAX_FACT_TEXT_BYTES};
@@ -27,23 +27,24 @@ use super::{
 };
 
 /// The most items settled in this run one synthesis batch may read.
-pub const MAX_BATCH_ITEMS: usize = 256;
+pub(crate) const MAX_BATCH_ITEMS: usize = 256;
 
 /// The most current judgments one synthesis batch may read.
-pub const MAX_CURRENT_JUDGMENTS: usize = 128;
+pub(crate) const MAX_CURRENT_JUDGMENTS: usize = 128;
 
 /// The most judgments one synthesis reply may carry.
-pub const MAX_JUDGMENTS_PER_BATCH: usize = 32;
+pub(crate) const MAX_JUDGMENTS_PER_BATCH: usize = 32;
 
 /// The most settled items one judgment may cite.
-pub const MAX_JUDGMENT_EVIDENCE: usize = 8;
+pub(crate) const MAX_JUDGMENT_EVIDENCE: usize = 8;
 
 /// The placeholder kind a judgment has: a revise may replace only the statement, never this.
 const JUDGMENT_KIND: &str = "judgment";
 
 /// The fixed skeleton of the judgments leg's synthesis call; the run's bound host receives it
 /// verbatim. The library locates every judgment's date itself, so the reply never names an offset.
-pub const SYNTHESIS_PROMPT: &str = "Produce the judgments this perspective now holds from the \
+pub(crate) const SYNTHESIS_PROMPT: &str =
+    "Produce the judgments this perspective now holds from the \
      items it settled in this run and the judgments it already holds. Read batch_items, the items \
      settled in this run with their facts and each fact's document date, and current_judgments, \
      the judgments the perspective currently holds. Return one judgments array. target names the \
@@ -58,15 +59,16 @@ pub const SYNTHESIS_PROMPT: &str = "Produce the judgments this perspective now h
 
 /// The fixed skeleton of the judgments leg's reviewer call. The reviewer decides the synthesis
 /// judgments and never supplies evidence, a date or a superseded judgment of its own.
-pub const JUDGMENT_REVIEW_PROMPT: &str = "Review the judgments one synthesis batch produced for \
-     this perspective. Read batch_items, current_judgments, document_date values and judgments. \
-     Return exactly one decision for every judgment index, zero through the last index, each index \
-     once. accept keeps the judgment as synthesized. reject refuses it: reason says why the batch \
-     items or the current judgments do not support it. revise replaces the judgment's statement \
-     when the evidence supports a truer sentence: content.text is the replacement and must be \
-     non-empty; a judgment carries no kind, so never supply one. accept and reject carry no \
-     replacement. Every decision carries a reason. The target, the date, the superseded judgment \
-     and the evidence belong to the synthesis: never supply, widen, move or replace one.";
+pub(crate) const JUDGMENT_REVIEW_PROMPT: &str = "Review the judgments one synthesis batch produced \
+     for this perspective. Read batch_items, current_judgments, document_date values and judgments. \
+     Return one decisions array with exactly one decision for every judgment index; when \
+     judgments is empty, return an empty decisions array. accept keeps the judgment as \
+     synthesized. reject refuses it: reason says why the batch items or the current judgments do \
+     not support it. revise replaces the judgment's statement when the evidence supports a truer \
+     sentence: content.text is the replacement and must be non-empty; a judgment carries no kind, \
+     so never supply one. accept and reject carry no replacement. Every decision carries a reason. \
+     The target, the date, the superseded judgment and the evidence belong to the synthesis: \
+     never supply, widen, move or replace one.";
 
 /// One validated receipt date of a document a judgment's evidence cites.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,9 +78,7 @@ pub(crate) struct JudgmentDate {
     date: AccessQuote,
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) reads these.
 impl JudgmentDate {
-    #[allow(dead_code)] // the judgments driver (Task 7) constructs dates.
     pub(crate) fn new(document_id: &str, version: u64, date: AccessQuote) -> Self {
         Self {
             document_id: document_id.to_owned(),
@@ -109,13 +109,11 @@ pub(crate) struct JudgmentItem {
     dates: Vec<JudgmentDate>,
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) reads these.
 impl JudgmentItem {
     /// Build the judgment input for one settled item.
     ///
     /// Every date must name a document version one of the item's facts cites, and its span must
     /// resolve inside the pinned bytes with the text the receipt carried.
-    #[allow(dead_code)] // the judgments driver (Task 7) admits items.
     pub(crate) fn new(
         item: AdmittedItem,
         dates: Vec<JudgmentDate>,
@@ -183,9 +181,7 @@ pub(crate) struct CurrentJudgment {
     fact_texts: Vec<String>,
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) reads these.
 impl CurrentJudgment {
-    #[allow(dead_code)] // the judgments driver (Task 7) reads current records.
     pub(crate) fn new(
         id: &str,
         target: &str,
@@ -235,7 +231,6 @@ pub(crate) struct JudgmentBatch<'a, 'p> {
 
 /// One synthesis judgment whose target, citation and date resolved before review.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // the judgments driver (Task 7) reads these.
 pub(crate) struct ValidatedJudgment {
     index: u32,
     target: String,
@@ -268,7 +263,6 @@ struct DatePointer {
     span: AccessQuote,
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) reads these.
 impl ValidatedJudgment {
     pub(crate) fn index(&self) -> u32 {
         self.index
@@ -309,7 +303,6 @@ impl ValidatedJudgment {
 /// One reviewed judgment: the synthesis judgment, unchanged, plus the decision's outcome and the
 /// revision eligibility decided on the final statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // the judgments driver (Task 7) reads these.
 pub(crate) struct ReviewedJudgment {
     judgment: ValidatedJudgment,
     action: ReviewAction,
@@ -319,7 +312,6 @@ pub(crate) struct ReviewedJudgment {
     reason: String,
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) reads these.
 impl ReviewedJudgment {
     pub(crate) fn judgment(&self) -> &ValidatedJudgment {
         &self.judgment
@@ -365,7 +357,7 @@ pub(crate) struct SettledJudgment {
 }
 
 /// Output schema handed to the judgments leg's synthesis; the library validates the reply itself.
-pub fn judgment_schema() -> &'static Value {
+pub(crate) fn judgment_schema() -> &'static Value {
     static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
         json!({
             "type": "object",
@@ -401,8 +393,8 @@ pub fn judgment_schema() -> &'static Value {
 
 /// Output schema handed to the judgments leg's reviewer: the shared decision vocabulary, with no
 /// member that could supply or move a judgment's evidence.
-pub fn judgment_review_schema() -> &'static Value {
-    reviewer_schema()
+pub(crate) fn judgment_review_schema() -> &'static Value {
+    reviewer_schema_for(false)
 }
 
 /// The most recent bound the payloads accept: a larger batch refuses rather than truncating,
@@ -425,7 +417,6 @@ fn bounded_batch(batch: &JudgmentBatch<'_, '_>) -> Result<(), SpokeReject> {
 
 /// The one payload the judgments leg's synthesis reads. An input over either bound refuses; it is
 /// never silently truncated, so the driver always sees the same batch the model did.
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 pub(crate) fn synthesis_payload(
     perspective: &Perspective,
     source_note: Option<&str>,
@@ -436,7 +427,6 @@ pub(crate) fn synthesis_payload(
 
 /// The one payload the judgments leg's reviewer reads: the same bounded input and the validated
 /// judgments.
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 pub(crate) fn synthesis_review_payload(
     perspective: &Perspective,
     source_note: Option<&str>,
@@ -496,7 +486,6 @@ fn payload(
 /// settled in this run; and the date is written inside a cited fact span or a cited document's
 /// validated receipt date. A judgment that repeats the current statement for its target is
 /// unchanged: it is accepted and appends nothing.
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 pub(crate) fn validate_judgment_output(
     value: &Value,
     batch: &JudgmentBatch<'_, '_>,
@@ -505,7 +494,6 @@ pub(crate) fn validate_judgment_output(
 }
 
 /// Validate one judgments reviewer reply against the exact judgments the synthesis produced.
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 pub(crate) fn validate_judgment_review(
     value: &Value,
     judgments: &[ValidatedJudgment],
@@ -520,7 +508,6 @@ pub(crate) fn validate_judgment_review(
 /// back: identical input returns it, divergent input is `IDEMPOTENCY_CONFLICT`. A stale carrier
 /// revision re-reads the carrier and retries once under the same key; earlier records are never
 /// rewritten.
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 pub(crate) async fn settle_judgments(
     mind: &Mind,
     key: RunKey<'_>,
@@ -578,7 +565,7 @@ pub(crate) async fn settle_judgments(
             let next = match append_cognition_record(&carrier, record) {
                 Ok(next) => next,
                 Err(error) => {
-                    return SpokeResult::Reject(refused(format!(
+                    return SpokeResult::Reject(internal_reject(format!(
                         "the judgment record is invalid: {error}"
                     )))
                 }
@@ -682,7 +669,6 @@ fn matches_review(stored: &SettledJudgment, judgment: &ReviewedJudgment) -> bool
 /// The Mind's current judgments, projected in carrier order with the last record of each target
 /// winning. A current judgment whose evidence is not admitted fails closed: the reviewer must never
 /// judge support against a quietly missing fact.
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 pub(crate) fn current_judgments(
     carrier: &KnowledgeEntry,
     admitted: &[JudgmentItem],
@@ -767,14 +753,12 @@ pub(crate) fn current_judgments(
 /// The reply the judgments leg's synthesis answers.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)] // the closed output shape the judgments driver (Task 7) decodes.
 struct JudgmentsOutput {
     judgments: Vec<JudgmentOutput>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)] // the closed output shape the judgments driver (Task 7) decodes.
 struct JudgmentOutput {
     target: String,
     statement: String,
@@ -786,7 +770,6 @@ struct JudgmentOutput {
 /// A required member that may still be JSON null. A missing member is refused, so the reply always
 /// carries the schema's member.
 #[derive(Debug)]
-#[allow(dead_code)] // the closed output shape the judgments driver (Task 7) decodes.
 struct NullableString(Option<String>);
 
 impl<'de> Deserialize<'de> for NullableString {
@@ -831,7 +814,6 @@ impl<'de> Deserialize<'de> for NullableString {
     }
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 fn validated_judgments(
     value: &Value,
     batch: &JudgmentBatch<'_, '_>,
@@ -950,7 +932,6 @@ fn validated_judgments(
     Ok(validated)
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 fn reviewed_judgments(
     value: &Value,
     judgments: &[ValidatedJudgment],
@@ -958,17 +939,12 @@ fn reviewed_judgments(
     let outcomes = match_reviewer(
         value,
         judgments.len(),
+        false,
         |_| JUDGMENT_KIND,
         |index| &judgments[index].statement,
     )?;
     let mut reviewed = Vec::with_capacity(judgments.len());
     for (judgment, outcome) in judgments.iter().cloned().zip(outcomes) {
-        if outcome.action == ReviewAction::Revise && outcome.kind != JUDGMENT_KIND {
-            return Err(refused(format!(
-                "the revise of judgment {} carries a kind a judgment does not declare",
-                judgment.index
-            )));
-        }
         let statement = outcome.text;
         let unchanged = judgment
             .current
@@ -1016,7 +992,6 @@ fn reviewed_judgments(
 /// Locate a judgment's `as_of` inside a cited item's fact spans or a cited document's validated
 /// receipt date, never at a partial number. The returned pointer names the document version and
 /// digest the date was cut from, so the stored provenance can be byte-verified.
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 fn judgment_date_span(
     cited: &[&JudgmentItem],
     as_of: &str,
@@ -1102,7 +1077,6 @@ fn judgment_date_span(
     ))
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 fn judgment_identity(
     key: RunKey<'_>,
     batch_ordinal: u32,
@@ -1119,7 +1093,6 @@ fn judgment_identity(
     Ok(format!("cog_{}", &digest[..32]))
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 fn judgment_record(
     mind: &Mind,
     key: RunKey<'_>,
@@ -1188,12 +1161,10 @@ fn judgment_record(
     }))
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 fn reference(kind: &str, id: &str) -> Value {
     json!({ "kind": kind, "namespace": "mindcore", "id": id })
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 fn judgment_item_value(item: &JudgmentItem) -> Value {
     let document_date = item.item.facts().first().and_then(|fact| {
         item.dates()
@@ -1216,7 +1187,6 @@ fn judgment_item_value(item: &JudgmentItem) -> Value {
     })
 }
 
-#[allow(dead_code)] // the judgments driver (Task 7) calls this.
 fn current_judgment_value(judgment: &CurrentJudgment) -> Value {
     json!({
         "id": &judgment.id,
