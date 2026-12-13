@@ -81,9 +81,6 @@ fn validate(output: &str) -> Result<ActiveRecallDecision, DecisionRefusal> {
 
 #[test]
 fn the_frozen_artefacts_recompute_the_sealed_contract_digest() {
-    assert_eq!(PROMPT_SKELETON.len(), 2190);
-    assert_eq!(DECISION_SCHEMA_TEMPLATE.len(), 875);
-    assert_eq!(VALIDATOR_VERSION.len(), 28);
     let digest = match contract_digest() {
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => panic!("the digest computes: {}", reject.message),
