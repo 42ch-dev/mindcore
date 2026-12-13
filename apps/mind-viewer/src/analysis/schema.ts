@@ -120,7 +120,10 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
 
   const minimum = rule.minimum;
   if (minimum !== undefined) {
-    if (typeof minimum !== "number" || typeof value !== "number" || value < minimum) {
+    if (typeof minimum !== "number") {
+      return "the reply schema's bound is unreadable";
+    }
+    if (typeof value === "number" && value < minimum) {
       return "the reply is below the schema's minimum";
     }
   }
