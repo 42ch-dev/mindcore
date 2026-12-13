@@ -537,8 +537,12 @@ async fn production_open(authority: &mindcore_sqlite::TenantDb, space_id: &str) 
 }
 
 /// The journaled run as its canonical manifest, refusing a methodology or chunking scheme this
-/// build does not serve instead of reinterpreting another contract's bytes. A run of another
-/// methodology is the driver's `INVALID_INPUT`, never a corrupt-manifest error.
+/// build does not serve instead of reinterpreting another contract's bytes.
+///
+/// The error classes follow the cause: another methodology or chunking scheme is a foreign
+/// contract the driver reports as `INVALID_INPUT`, while a row this build's own contract could
+/// not have written — undecodable, nameless or pinning no sources — is a corrupt journal row and
+/// answers `InternalError`.
 fn production_manifest(value: Value) -> SpokeResult<ProductionManifest> {
     match value.get("methodology_version").and_then(Value::as_str) {
         Some(PERSPECTIVE_METHODOLOGY_VERSION) => {}
@@ -560,9 +564,9 @@ fn production_manifest(value: Value) -> SpokeResult<ProductionManifest> {
         ));
     }
     // This layer refuses to start a run over no sources, so a perspective manifest without one is
-    // an incomplete journal row, not a run with no work.
+    // a corrupt journal row, not a run with no work and not a caller fault.
     if manifest.sources.is_empty() {
-        return invalid("the journaled production manifest pins no source documents");
+        return internal("the journaled production manifest pins no source documents");
     }
     SpokeResult::Ok(manifest)
 }

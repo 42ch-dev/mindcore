@@ -770,6 +770,17 @@ async fn an_explicit_policy_without_a_bound_handle_is_refused_before_the_journal
     let recovered = ok(reopened.recover_production("run.unbound").await);
     assert_eq!(recovered.manifest, started.manifest);
     assert_eq!(fixture.count("ingest_runs").await, 1);
+
+    // The mirror direction: a restart on a handle rebound with a policy must not adopt one the
+    // run never bound, so recovery refuses instead of changing the run's effective policy.
+    let rebound = fixture.reopen_with(providers(auto)).await;
+    let rebound_refusal = refused(rebound.recover_production("run.unbound").await);
+    assert_eq!(rebound_refusal.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        rebound_refusal.message.contains("settlement policy"),
+        "{} does not name the policy drift",
+        rebound_refusal.message
+    );
 }
 
 /// An explicit policy that matches the handle's binding starts, and an independently opened
@@ -844,7 +855,7 @@ async fn an_incomplete_perspective_row_fails_closed() {
         journal::StartOutcome::Created(_)
     ));
     let rejection = refused(fixture.handle.recover_production("run.sourceless").await);
-    assert_eq!(rejection.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(rejection.code, SpokeRejectCode::InternalError);
     assert!(
         rejection.message.contains("pins no source"),
         "{} does not name the missing sources",
