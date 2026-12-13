@@ -4167,6 +4167,36 @@ async fn disclosed_head_on(
     SpokeResult::Ok(Some(version.max(0) as u64))
 }
 
+/// One collection's live document count as `principal` currently sees it.
+///
+/// Each committed document has one metadata row independent of its ranked projection. Stream
+/// those rows without loading source text and apply the same disclosure rule as source admission:
+/// an undecodable entry proves no visibility. A failed storage read refuses the whole count.
+pub async fn document_count_in(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    principal: &str,
+) -> SpokeResult<u64> {
+    let mut rows = sqlx::query_scalar::<_, String>(
+        "SELECT payload FROM knowledge_entries \
+         WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+           AND json_extract(payload, '$.entry_type') = ?",
+    )
+    .bind(collection)
+    .bind(DOCUMENT_ENTRY_TYPE)
+    .fetch(&mut **transaction);
+    let mut count = 0;
+    while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+        let Ok(payload) = row else {
+            return storage_unavailable();
+        };
+        if disclosed_to(Some(&payload), false, principal) {
+            count += 1;
+        }
+    }
+    SpokeResult::Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     /// Holds the store's one connection for the fixture statements that run on it.

@@ -58,8 +58,8 @@ mod production_step;
 mod production_step_tests;
 pub use production_step::{
     DocumentProgress, DocumentProgressState, IngestRole, IngestRunSummary, IngestStatusView,
-    IngestStep, ProductionPinsStart, ProductionStart, RoleReply, RoleRequest, RunContributions,
-    SourcePin,
+    IngestStep, ProductionImportStart, ProductionPinsStart, ProductionStart, RoleReply,
+    RoleRequest, RunContributions, SourcePin,
 };
 #[cfg(test)]
 mod production_tests;
@@ -385,7 +385,7 @@ impl Mind {
             .map(DeclaredSource::of_document)
             .collect();
         match self
-            .import_declared(&import.batch_id, import.correction_round, &sources)
+            .import_declared(&import.batch_id, import.correction_round, &sources, &[])
             .await
         {
             SpokeResult::Ok((result, _)) => SpokeResult::Ok(result),
@@ -410,13 +410,19 @@ impl Mind {
         // digest, the identity the store and the replay rule both use.
         let mut seen = BTreeSet::new();
         let mut sources = Vec::with_capacity(documents.len());
+        // A duplicate the content dedupe leaves out is still a declaration the caller made: the
+        // import checks every declared path, so an invalid one on an alias refuses instead of
+        // being dropped with the alias.
+        let mut aliases: Vec<Option<&str>> = Vec::new();
         for document in documents {
             let source = DeclaredSource::of_input(document);
             if seen.insert(source.digest.clone()) {
                 sources.push(source);
+            } else {
+                aliases.push(source.path);
             }
         }
-        match self.import_declared(batch_id, 0, &sources).await {
+        match self.import_declared(batch_id, 0, &sources, &aliases).await {
             SpokeResult::Ok((result, replayed)) => {
                 SpokeResult::Ok(SourceImportResult { result, replayed })
             }
@@ -568,6 +574,62 @@ impl Mind {
         SpokeResult::Ok(present)
     }
 
+    /// How many documents this caller may currently see in this Mind's registered collection,
+    /// without an analysis and without listing or reading one.
+    ///
+    /// This is the answer that tells a Mind holding no material from a Mind whose material is
+    /// imported but not yet analyzed: [`Self::knowledge_list`] lists ordinary knowledge only, and
+    /// no run, receipt or history carries it before a first run. The scope and disclosure boundary
+    /// are [`Self::read_source`]'s — the caller's live `knowledge_read` grant is read before any
+    /// row, the answer is limited to this Mind's registered collection, and each document is
+    /// counted only through its own disclosure record. One committed row is one document: a
+    /// version, a replay or a path alias counts once, and an ordinary knowledge entry is not a
+    /// document. One aggregate, so no source body is loaded and nothing is written.
+    ///
+    /// A handle opened without the authenticated composition, or one whose last covering grant is
+    /// gone, refuses `NOT_AUTHORIZED` — an unreadable set is never answered as an empty one.
+    pub async fn document_count(&self) -> SpokeResult<u64> {
+        let Some(port) = self.knowledge_port() else {
+            return refuse();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let (authority, principal) = match port.read_context(&scope).await {
+            SpokeResult::Ok(context) => context,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let collection = self.row().knowledge.collection.as_str();
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return crate::mind::retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return crate::mind::retryable_internal(format!(
+                    "the document count transaction could not begin: {error}"
+                ))
+            }
+        };
+        let collections =
+            match mindcore_sqlite::admitted_collections_in(&mut guard, &scope.scope_id).await {
+                SpokeResult::Ok(collections) => collections,
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
+        let counted = if collections.iter().any(|admitted| admitted == collection) {
+            mindcore_sqlite::document_count_in(&mut guard, collection, &principal).await
+        } else {
+            SpokeResult::Ok(0)
+        };
+        let _ = guard.rollback().await;
+        counted
+    }
+
     /// One import over sources the gate's items already describe: the current encoding, the
     /// recorded-digest probe and the legacy re-encoding it may need, then one decision point.
     async fn import_declared(
@@ -575,6 +637,7 @@ impl Mind {
         batch_id: &str,
         correction_round: u32,
         sources: &[DeclaredSource<'_>],
+        aliases: &[Option<&str>],
     ) -> SpokeResult<(DocumentImportResult, bool)> {
         let Some(port) = self.knowledge_port() else {
             return refuse();
@@ -590,6 +653,13 @@ impl Mind {
         // caller gets the one fixed refusal for valid and malformed input alike.
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
+        }
+        // A duplicate the content dedupe left out is a declaration too: its display path is the
+        // caller's own claim, refused here before any item is declared or written.
+        for path in aliases {
+            if let SpokeResult::Reject(reject) = validate_source_path(*path) {
+                return SpokeResult::Reject(reject);
+            }
         }
         let mut items = match declared_items(sources, EnvelopeFormat::Current) {
             SpokeResult::Ok(items) => items,
@@ -3867,14 +3937,8 @@ fn validate_source_id(entry_id: &str, suffix: &str) -> SpokeResult<()> {
 /// when the new contract carried one, rides in `source_anchor.extensions.mindcore.path`; without
 /// it the anchor is exactly the one an existing import declared.
 fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntry> {
-    if let Some(path) = path {
-        if let Err(reason) = mindcore_base::knowledge::validate_display_path(path) {
-            return spoke_reject(
-                SpokeRejectCode::InvalidInput,
-                format!("the source display path is invalid: {reason}"),
-                None,
-            );
-        }
+    if let SpokeResult::Reject(reject) = validate_source_path(path) {
+        return SpokeResult::Reject(reject);
     }
     let mut namespace = Map::new();
     if let Some(path) = path {
@@ -3904,6 +3968,21 @@ fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntr
             None,
         ),
     }
+}
+
+/// The display path a source declares, refused when the public contract cannot promise it. Every
+/// declared path rides through this one rule, a pathless source trivially.
+fn validate_source_path(path: Option<&str>) -> SpokeResult<()> {
+    if let Some(path) = path {
+        if let Err(reason) = mindcore_base::knowledge::validate_display_path(path) {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                format!("the source display path is invalid: {reason}"),
+                None,
+            );
+        }
+    }
+    SpokeResult::Ok(())
 }
 
 /// The source-anchor extension namespace and the member that carries a document's display path.

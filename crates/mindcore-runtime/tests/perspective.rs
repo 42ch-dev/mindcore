@@ -2270,3 +2270,498 @@ async fn the_public_production_session_drives_a_run_from_outside_the_crate() {
     let view = ok(handle.ingest_status_view("run.public").await);
     assert_eq!(view.state, "completed");
 }
+
+#[tokio::test]
+async fn invalid_access_without_a_quote_is_uncertain_on_reopen() {
+    retry_invalid_access(json!([]), "at least one receipt quote").await;
+}
+
+#[tokio::test]
+async fn invalid_access_with_an_absent_quote_is_uncertain_on_reopen() {
+    retry_invalid_access(json!(["北坡结实一般。"]), "does not occur").await;
+}
+
+#[tokio::test]
+async fn invalid_access_with_a_repeated_quote_is_uncertain_on_reopen() {
+    retry_invalid_access(json!(["观测"]), "occurs more than once").await;
+}
+
+async fn retry_invalid_access(anchors: Value, reason: &str) {
+    use mindcore_runtime::ingest::{
+        DocumentProgressState::{Pending, Settled, Uncertain},
+        IngestRole, IngestStep, ProductionStart, RoleReply, SourceDocumentInput,
+    };
+
+    let fixture = DriverFixture::open().await;
+    let handle = fixture.handle().await;
+    let sources = [PUBLIC_DOC, MEMO_DOC].map(|bytes| SourceDocumentInput {
+        bytes: bytes.to_owned(),
+        path: None,
+    });
+    let import = ok(handle.import_source_documents("batch.n4", &sources).await).result;
+    ok(handle
+        .start_production(&ProductionStart {
+            run_id: RUN.to_owned(),
+            import,
+            source_note: None,
+        })
+        .await);
+    let first = ok(handle.ingest_step(RUN).await);
+    let IngestStep::Needs(access) = &first else {
+        panic!("expected an access request");
+    };
+    assert_eq!(access.role, IngestRole::Access);
+    let invalid = RoleReply::Output(json!({
+        "access": "learned", "anchors": anchors, "date_quote": null,
+    }));
+    assert_eq!(
+        refused(handle.ingest_answer(RUN, "wrong_call", &invalid).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    let before = ok(handle.ingest_status_view(RUN).await);
+    assert!(before.documents.iter().all(|doc| doc.state == Pending));
+    assert_invalid(
+        handle.ingest_answer(RUN, &access.call_id, &invalid).await,
+        reason,
+    );
+    drop(handle);
+
+    let handle = fixture.handle().await;
+    let status = ok(handle.ingest_status_view(RUN).await);
+    assert_eq!(status.settled_documents, 0);
+    assert_eq!(status.documents[0].state, Uncertain);
+    assert_eq!(status.documents[1].state, Pending);
+    assert_eq!(ok(handle.ingest_step(RUN).await), first);
+    let contributions = ok(handle.run_contributions(RUN).await);
+    assert!(contributions.memory_record_ids.is_empty());
+    assert!(contributions.knowledge_entry_ids.is_empty());
+
+    let first_id = &access.call_id;
+    let mut step = ok(handle
+        .ingest_answer(RUN, first_id, &public_reply(access))
+        .await);
+    assert_eq!(
+        refused(handle.ingest_answer(RUN, first_id, &invalid).await).code,
+        SpokeRejectCode::IdempotencyConflict
+    );
+    let pending = ok(handle.ingest_status_view(RUN).await);
+    assert_eq!(pending.documents[0].state, Pending);
+    for role in [IngestRole::Extractor, IngestRole::Reviewer] {
+        let IngestStep::Needs(request) = step else {
+            panic!("expected {role:?}");
+        };
+        assert_eq!(request.role, role);
+        step = ok(handle
+            .ingest_answer(RUN, &request.call_id, &public_reply(&request))
+            .await);
+    }
+    let IngestStep::Needs(second) = &step else {
+        panic!("the second document is still pending");
+    };
+    assert_eq!(second.role, IngestRole::Access);
+    let settled = ok(handle.run_contributions(RUN).await);
+    assert_eq!(settled.memory_record_ids.len(), 1);
+    let missing = RoleReply::Output(json!({
+        "access": "learned", "anchors": [], "date_quote": null,
+    }));
+    assert_invalid(
+        handle.ingest_answer(RUN, &second.call_id, &missing).await,
+        "at least one receipt quote",
+    );
+    let status = ok(handle.ingest_status_view(RUN).await);
+    assert_eq!(status.settled_documents, 1);
+    assert_eq!(status.documents[0].state, Settled);
+    assert_eq!(status.documents[1].state, Uncertain);
+    assert_eq!(ok(handle.ingest_step(RUN).await), step);
+    let finished = drive_public(&handle, RUN, memo_reply).await.expect("retry");
+    assert_eq!(finished.settled_documents, 2);
+    let final_ids = ok(handle.run_contributions(RUN).await);
+    assert_eq!(final_ids.memory_record_ids, settled.memory_record_ids);
+    assert_eq!(final_ids.knowledge_entry_ids.len(), 1);
+}
+
+/// The memo document: one knowledge claim whose date is written in its receipt quote.
+const MEMO_DOC: &str = "# 备忘 · 11 月 28 日\n补给船 11 月 28 日到站。\n";
+
+/// The scripted host for the memo document: a dated receipt and one knowledge claim.
+fn memo_reply(
+    request: &mindcore_runtime::ingest::RoleRequest,
+) -> mindcore_runtime::ingest::RoleReply {
+    use mindcore_runtime::ingest::{IngestRole, RoleReply};
+    if request.role == IngestRole::Extractor {
+        return RoleReply::Output(json!({ "claims": [{
+            "family": "knowledge",
+            "kind": "observation",
+            "text": "补给船 11 月 28 日到站。",
+            "as_of": "11 月 28 日",
+            "facts": ["补给船 11 月 28 日到站。"],
+            "prior": [],
+        }] }));
+    }
+    if request.role == IngestRole::Access {
+        return RoleReply::Output(json!({
+            "access": "experienced",
+            "anchors": ["补给船 11 月 28 日到站。"],
+            "date_quote": "备忘 · 11 月 28 日",
+        }));
+    }
+    public_reply(request)
+}
+
+/// The scripted host for the observation document: the same receipt, one knowledge claim.
+fn knowledge_reply(
+    request: &mindcore_runtime::ingest::RoleRequest,
+) -> mindcore_runtime::ingest::RoleReply {
+    use mindcore_runtime::ingest::{IngestRole, RoleReply};
+    if request.role == IngestRole::Extractor {
+        return RoleReply::Output(json!({ "claims": [{
+            "family": "knowledge",
+            "kind": "observation",
+            "text": "华山松结实良好。",
+            "as_of": "10 月 22 日",
+            "facts": ["观测：华山松结实良好。"],
+            "prior": [],
+        }] }));
+    }
+    public_reply(request)
+}
+
+/// Drive one public run, answering every call from `reply`; a refusal the run raises answers `Err`.
+async fn drive_public(
+    handle: &mindcore_runtime::Mind,
+    run_id: &str,
+    mut reply: impl FnMut(&mindcore_runtime::ingest::RoleRequest) -> mindcore_runtime::ingest::RoleReply,
+) -> Result<mindcore_runtime::ingest::IngestStatusView, SpokeReject> {
+    use mindcore_runtime::ingest::IngestStep;
+    for _ in 0..40 {
+        match handle.ingest_step(run_id).await {
+            SpokeResult::Reject(reject) => return Err(reject),
+            SpokeResult::Ok(IngestStep::Finished(status)) => return Ok(status),
+            SpokeResult::Ok(IngestStep::Needs(request)) => {
+                let reply = reply(&request);
+                if let SpokeResult::Reject(reject) =
+                    handle.ingest_answer(run_id, &request.call_id, &reply).await
+                {
+                    return Err(reject);
+                }
+            }
+        }
+    }
+    panic!("the public run did not finish inside the scripted bound");
+}
+
+impl DriverFixture {
+    /// A second authorized caller of this Mind: its grant copies the owner's capabilities.
+    async fn peer(&self, peer: &str) -> mindcore_runtime::Mind {
+        let mut lease = self
+            .store
+            .connection()
+            .acquire()
+            .await
+            .expect("the authority connection");
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, \
+              context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
+             SELECT ?, space_id, subject_id, ?, capabilities_json, context_ids_json, \
+                    shared_access, expires_at, revoked_at, revision, created_at \
+             FROM memory_grants WHERE space_id = ? AND principal_id = ?",
+        )
+        .bind(format!("grt_{peer}"))
+        .bind(peer)
+        .bind(&self.mind)
+        .bind(REQUESTER)
+        .execute(&mut *lease)
+        .await
+        .expect("the peer's grant");
+        drop(lease);
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": peer,
+            "extensions": {"mindcore": {"tenant": TENANT}},
+        }))
+        .expect("the peer principal");
+        ok(mindcore_runtime::Mind::open_authenticated(
+            &self.store,
+            principal,
+            &self.mind,
+            &self.repos,
+        )
+        .await)
+        .with_journal_publisher(mindcore_runtime::journal_dir(self.journal.clone()))
+    }
+}
+
+const PEER: &str = "caller_peer";
+
+#[tokio::test]
+async fn a_prior_receipt_date_resolves_for_another_writer_after_a_later_none_decision() {
+    cite_prior_receipt(false).await;
+}
+
+#[tokio::test]
+async fn a_prior_receipt_still_dates_a_judgment_when_this_run_rates_the_same_pin_none() {
+    cite_prior_receipt(true).await;
+}
+
+async fn cite_prior_receipt(reselect: bool) {
+    use mindcore_runtime::ingest::{
+        source_identity, DocumentProgressState, IngestRole, ProductionPinsStart, ProductionStart,
+        RoleReply, SourceDocumentInput, SourcePin,
+    };
+    let fixture = DriverFixture::open().await;
+    let owner = fixture.handle().await;
+    let peer = fixture.peer(PEER).await;
+
+    // Another writer decides the observation document and judges the fact it settled.
+    let peer_import = ok(peer
+        .import_source_documents(
+            "batch.peer",
+            &[SourceDocumentInput {
+                bytes: PUBLIC_DOC.to_owned(),
+                path: None,
+            }],
+        )
+        .await)
+    .result;
+    ok(peer
+        .start_production(&ProductionStart {
+            run_id: "run.peer".to_owned(),
+            import: peer_import,
+            source_note: None,
+        })
+        .await);
+    let mut cited = None;
+    let status = drive_public(&peer, "run.peer", |request| {
+        if request.role != IngestRole::Synthesis {
+            return knowledge_reply(request);
+        }
+        let payload: Value = serde_json::from_str(&request.payload).expect("a JSON payload");
+        let id = payload["batch_items"][0]["id"]
+            .as_str()
+            .expect("the peer settled one item");
+        cited = Some(id.to_owned());
+        RoleReply::Output(json!({ "judgments": [{
+            "target": "stands",
+            "statement": "华山松结实良好。",
+            "as_of": "10 月 22 日",
+            "supersedes": null,
+            "evidence": [id],
+        }] }))
+    })
+    .await
+    .expect("the peer's run completes");
+    assert_eq!(status.state, "completed");
+    let cited = cited.expect("the peer judged its settled item");
+
+    // The owner rates the same version `none` on a later run: the dated receipt of the earlier
+    // run, taken by another writer, must survive both facts.
+    let identity = source_identity(PUBLIC_DOC);
+    let prior = SourcePin {
+        entry_id: identity.entry_id,
+        version: 1,
+        digest: identity.digest,
+    };
+    let none = RoleReply::Output(json!({
+        "access": "none",
+        "anchors": [],
+        "date_quote": null,
+    }));
+    ok(owner
+        .start_production_pins(&ProductionPinsStart {
+            run_id: "run.none".to_owned(),
+            sources: vec![prior.clone()],
+            source_note: None,
+        })
+        .await);
+    let status = drive_public(&owner, "run.none", |request| {
+        if request.document_id.is_some() {
+            assert_eq!(request.role, IngestRole::Access);
+            return none.clone();
+        }
+        public_reply(request)
+    })
+    .await
+    .expect("the none run completes");
+    assert_eq!(status.state, "completed");
+
+    // A later run of the owner's cites the peer's item on its receipt date alone: the date is
+    // written in the receipt quote and nowhere in the cited fact.
+    let memo_import = ok(owner
+        .import_source_documents(
+            "batch.cite",
+            &[SourceDocumentInput {
+                bytes: MEMO_DOC.to_owned(),
+                path: None,
+            }],
+        )
+        .await)
+    .result;
+    if reselect {
+        let memo = &memo_import.documents[0];
+        ok(owner
+            .start_production_pins(&ProductionPinsStart {
+                run_id: "run.cite".to_owned(),
+                sources: vec![
+                    prior.clone(),
+                    SourcePin {
+                        entry_id: memo.entry_id.clone(),
+                        version: memo.version,
+                        digest: memo.digest.clone(),
+                    },
+                ],
+                source_note: None,
+            })
+            .await);
+    } else {
+        ok(owner
+            .start_production(&ProductionStart {
+                run_id: "run.cite".to_owned(),
+                import: memo_import,
+                source_note: None,
+            })
+            .await);
+    }
+    let status = drive_public(&owner, "run.cite", |request| {
+        if request.document_id.as_deref() == Some(prior.entry_id.as_str()) {
+            assert_eq!(
+                request.role,
+                IngestRole::Access,
+                "none permits no extraction"
+            );
+            return none.clone();
+        }
+        if request.role != IngestRole::Synthesis {
+            return memo_reply(request);
+        }
+        let payload: Value = serde_json::from_str(&request.payload).expect("a JSON payload");
+        assert_eq!(payload["current_judgments"][0]["evidence"], json!([cited]));
+        assert_eq!(payload["batch_items"].as_array().expect("items").len(), 1);
+        assert_eq!(
+            payload["batch_items"][0]["facts"][0]["document_date"],
+            "备忘 · 11 月 28 日"
+        );
+        let fresh = payload["batch_items"][0]["id"]
+            .as_str()
+            .expect("the run settled one item");
+        RoleReply::Output(json!({ "judgments": [{
+            "target": "supply",
+            "statement": "补给船在封冻前到站。",
+            "as_of": "10 月 22 日",
+            "supersedes": null,
+            "evidence": [fresh, cited],
+        }] }))
+    })
+    .await
+    .expect("the citing run completes");
+    assert_eq!(status.state, "completed");
+    if reselect {
+        let old = &status.documents[0];
+        assert_eq!(old.document_id, prior.entry_id);
+        assert_eq!(old.version, prior.version);
+        assert_eq!(old.state, DocumentProgressState::NothingToInfer);
+        assert_eq!(status.settled_documents, 1);
+    }
+    let contributions = ok(owner.run_contributions("run.cite").await);
+    assert_eq!(
+        contributions.cognition_append_seqs.len(),
+        1,
+        "the dated judgment settled"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_settled_anchor_refuses_the_run_instead_of_citing_it() {
+    use mindcore_runtime::ingest::{IngestRole, ProductionStart, SourceDocumentInput};
+    let fixture = DriverFixture::open().await;
+    let owner = fixture.handle().await;
+
+    // The owner settles a knowledge fact and judges it, so a current judgment cites it.
+    let first_import = ok(owner
+        .import_source_documents(
+            "batch.anchor",
+            &[SourceDocumentInput {
+                bytes: PUBLIC_DOC.to_owned(),
+                path: None,
+            }],
+        )
+        .await)
+    .result;
+    ok(owner
+        .start_production(&ProductionStart {
+            run_id: "run.anchor".to_owned(),
+            import: first_import,
+            source_note: None,
+        })
+        .await);
+    let mut settled = None;
+    let status = drive_public(&owner, "run.anchor", |request| {
+        use mindcore_runtime::ingest::RoleReply;
+        if request.role != IngestRole::Synthesis {
+            return knowledge_reply(request);
+        }
+        let payload: Value = serde_json::from_str(&request.payload).expect("a JSON payload");
+        let id = payload["batch_items"][0]["id"]
+            .as_str()
+            .expect("the owner settled one item");
+        settled = Some(id.to_owned());
+        RoleReply::Output(json!({ "judgments": [{
+            "target": "stands",
+            "statement": "华山松结实良好。",
+            "as_of": "10 月 22 日",
+            "supersedes": null,
+            "evidence": [id],
+        }] }))
+    })
+    .await
+    .expect("the settling run completes");
+    assert_eq!(status.state, "completed");
+    let settled = settled.expect("the owner judged its settled item");
+
+    // An authorized writer keeps the entry's summary and replaces its source anchor with the
+    // document's receipt quote and a later date: the same text now names other evidence.
+    let mut entry = ok(owner.knowledge_get(&settled, None).await);
+    let anchor = entry
+        .source_anchor
+        .take()
+        .expect("the entry carries an anchor");
+    let mut anchor = serde_json::to_value(&anchor).expect("the anchor prints");
+    let quote = PUBLIC_DOC
+        .find("观测记录 · 10 月 22 日")
+        .expect("the quote occurs");
+    let span = &mut anchor["extensions"]["mindcore"]["quote_span"];
+    span["as_of"] = json!("11 月 28 日");
+    span["facts"][0]["byteStart"] = json!(quote);
+    span["facts"][0]["byteEnd"] = json!(quote + "观测记录 · 10 月 22 日".len());
+    let revision = entry.revision;
+    entry.source_anchor = Some(serde_json::from_value(anchor).expect("the anchor reads back"));
+    ok(owner.knowledge_put(entry, revision, "tamper.anchor").await);
+
+    // A later run whose current judgment cites the substituted artifact refuses, rather than
+    // reading the replaced anchor as prior evidence.
+    let second_import = ok(owner
+        .import_source_documents(
+            "batch.replaced",
+            &[SourceDocumentInput {
+                bytes: MEMO_DOC.to_owned(),
+                path: None,
+            }],
+        )
+        .await)
+    .result;
+    ok(owner
+        .start_production(&ProductionStart {
+            run_id: "run.replaced".to_owned(),
+            import: second_import,
+            source_note: None,
+        })
+        .await);
+    let refusal = drive_public(&owner, "run.replaced", memo_reply)
+        .await
+        .expect_err("a substituted anchor is not prior evidence");
+    assert_eq!(refusal.code, SpokeRejectCode::InternalError, "{refusal:?}");
+    assert!(
+        refusal.message.contains(&settled),
+        "{} names the artifact it cannot read back",
+        refusal.message
+    );
+}

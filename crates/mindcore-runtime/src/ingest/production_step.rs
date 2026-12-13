@@ -22,8 +22,8 @@ use mindcore_sqlite::TenantDb;
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 
 use crate::ingest::perspective::{
-    access_payload, access_schema, access_window, claim_review_schema, claim_schema,
-    documents_payload, documents_review_payload, record_access, settle_claims,
+    access_payload, access_schema, access_window, checkpoint_validated_access, claim_review_schema,
+    claim_schema, documents_payload, documents_review_payload, settle_claims,
     validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
     AccessQuote, AccessRecord, AdmittedItem, DocumentLeg, Perspective, PinnedDocument,
     ReviewedFactClaim, ValidatedFactClaim, ACCESS_PROMPT, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT,
@@ -58,6 +58,31 @@ pub struct ProductionPinsStart {
     pub run_id: String,
     pub sources: Vec<SourcePin>,
     pub source_note: Option<String>,
+}
+
+/// What one start over a generated import's public identity asks for: a caller-chosen run id, the
+/// document gate identity its import result answered, the ordered committed documents and the
+/// batch's optional descriptive note. The identity is resolved through the real receipt; no
+/// receipt travels here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductionImportStart {
+    pub run_id: String,
+    pub request_id: String,
+    pub request_digest: String,
+    pub sources: Vec<SourcePin>,
+    pub source_note: Option<String>,
+}
+
+/// The internal pins one public ordered selection resolves to.
+fn ordered_pins(sources: &[SourcePin]) -> Vec<ProductionPin<'_>> {
+    sources
+        .iter()
+        .map(|source| ProductionPin {
+            document_id: source.entry_id.as_str(),
+            version: source.version,
+            digest: source.digest.as_str(),
+        })
+        .collect()
 }
 
 /// One role the host answers for a production run.
@@ -240,19 +265,38 @@ impl Mind {
         &self,
         request: &ProductionPinsStart,
     ) -> SpokeResult<IngestStatusView> {
-        let pins: Vec<ProductionPin<'_>> = request
-            .sources
-            .iter()
-            .map(|source| ProductionPin {
-                document_id: source.entry_id.as_str(),
-                version: source.version,
-                digest: source.digest.as_str(),
-            })
-            .collect();
+        let pins = ordered_pins(&request.sources);
         let started = self
             .start_production_run(&StartProduction {
                 run_id: &request.run_id,
                 sources: ProductionSources::Pins(&pins),
+                source_note: request.source_note.as_deref(),
+                settlement_policy: None,
+            })
+            .await;
+        self.started_status(started).await
+    }
+
+    /// Start one production run from the public identity a generated import answered.
+    ///
+    /// The request names the gate identity and the ordered documents its result committed; the
+    /// real receipt is resolved through this caller's own admission and must name exactly those
+    /// documents, in that order, at those versions. A changed digest, another caller's or Mind's
+    /// request id, or a reordered, substituted or missing document refuses before the journal, and
+    /// the same ordered input journals the same canonical manifest as the full result start.
+    pub async fn start_production_import(
+        &self,
+        request: &ProductionImportStart,
+    ) -> SpokeResult<IngestStatusView> {
+        let pins = ordered_pins(&request.sources);
+        let started = self
+            .start_production_run(&StartProduction {
+                run_id: &request.run_id,
+                sources: ProductionSources::ImportIdentity {
+                    request_id: &request.request_id,
+                    request_digest: &request.request_digest,
+                    pins: &pins,
+                },
                 source_note: request.source_note.as_deref(),
                 settlement_policy: None,
             })
@@ -390,6 +434,24 @@ pub(super) fn invalid_reject(message: impl Into<String>) -> SpokeReject {
         SpokeResult::Reject(reject) => reject,
         SpokeResult::Ok(_) => unreachable!("invalid always refuses"),
     }
+}
+
+/// Whether a settlement refusal refuses the call itself instead of failing one claim: a revoked
+/// grant or a frozen space answers every write of the run the same way, and a refusal marked
+/// retryable failed before it wrote anything, so neither may become a permanent document failure.
+fn settlement_refusal(reject: &SpokeReject) -> bool {
+    if matches!(
+        reject.code,
+        SpokeRejectCode::NotAuthorized | SpokeRejectCode::SpaceFrozen
+    ) {
+        return true;
+    }
+    reject
+        .details
+        .as_ref()
+        .and_then(|details| details.get("retry_class"))
+        .and_then(Value::as_str)
+        == Some("retryable")
 }
 
 /// One internal refusal in `Result` form.
@@ -730,7 +792,9 @@ impl<'a> Session<'a> {
     }
 
     /// Whether one chunk has no work left: nothing to infer, or every claim settled and no
-    /// retryable settlement remains. A role that failed without a checkpoint is not done.
+    /// retryable settlement remains. A role that failed without a checkpoint is not done, and a
+    /// chunk still `pending` after its claims committed — a crash between the proposal and the
+    /// chunk state update — re-enters settlement so it can finish instead of wedging the run.
     fn chunk_done(&self, chunk: &IngestChunk) -> bool {
         if chunk.state == STATE_REJECTED {
             return true;
@@ -742,11 +806,7 @@ impl<'a> Session<'a> {
             .proposals
             .iter()
             .any(|proposal| proposal.chunk_id == chunk.chunk_id && proposal.retryable);
-        !retryable
-            && matches!(
-                chunk.state.as_str(),
-                STATE_COMMITTED | STATE_FAILED | STATE_PENDING
-            )
+        !retryable && matches!(chunk.state.as_str(), STATE_COMMITTED | STATE_FAILED)
     }
 
     /// The access call one undecided document needs.
@@ -958,34 +1018,18 @@ impl<'a> Session<'a> {
         call_id: &str,
         reply: &RoleReply,
     ) -> Result<Option<IngestStep>, SpokeReject> {
-        let RoleReply::Output(value) = reply else {
-            return Ok(None);
+        let value = match reply {
+            RoleReply::Output(value) => Some(value),
+            RoleReply::Failed(_) => None,
         };
         for document in 0..self.documents.len() {
             let document_id = self.documents[document].document_id.clone();
             if self.call_id("access", Some(&document_id), None, None)? == call_id {
-                if !self.access.contains_key(&document_id) {
+                let Some(checkpoint) = self.access.get(&document_id) else {
                     return Ok(None);
-                }
-                let digest = self.documents[document].digest.clone();
-                let bytes = Arc::clone(&self.documents[document].bytes);
-                let (space, requester, run_id) = self.key_parts();
-                lift(
-                    record_access(
-                        &self.authority.connection,
-                        RunKey {
-                            space_id: &space,
-                            requester: &requester,
-                            run_id: &run_id,
-                        },
-                        &document_id,
-                        &digest,
-                        bytes.as_str(),
-                        value,
-                    )
-                    .await,
-                )?;
-                return Ok(Some(self.next().await?));
+                };
+                let stored = checkpoint.digest.clone();
+                return self.replayed(&stored, value).await;
             }
             for index in 0..self.documents[document].chunks.len() {
                 let chunk = self.documents[document].chunks[index].clone();
@@ -1042,8 +1086,15 @@ impl<'a> Session<'a> {
     pub(super) async fn replayed(
         &mut self,
         stored: &str,
-        value: &Value,
+        value: Option<&Value>,
     ) -> Result<Option<IngestStep>, SpokeReject> {
+        let Some(value) = value else {
+            return Err(SpokeReject {
+                code: SpokeRejectCode::IdempotencyConflict,
+                message: "the call already holds a journaled answer".to_owned(),
+                details: None,
+            });
+        };
         if lift(jcs_sha256_hex(value))? != stored {
             return Err(SpokeReject {
                 code: SpokeRejectCode::IdempotencyConflict,
@@ -1069,25 +1120,21 @@ impl<'a> Session<'a> {
         match request.role {
             IngestRole::Access => {
                 let document = self.document_of(request)?;
-                let (document_id, digest, bytes) = {
-                    let plan = &self.documents[document];
-                    (
-                        plan.document_id.clone(),
-                        plan.digest.clone(),
-                        Arc::clone(&plan.bytes),
-                    )
+                let plan = &self.documents[document];
+                let record = match validate_access_output(value, &plan.bytes) {
+                    SpokeResult::Ok(record) => record,
+                    SpokeResult::Reject(reject) => {
+                        self.failed(request, "invalid access reply").await?;
+                        return Err(reject);
+                    }
                 };
-                lift(
-                    record_access(
-                        &self.authority.connection,
-                        key,
-                        &document_id,
-                        &digest,
-                        bytes.as_str(),
-                        value,
-                    )
-                    .await,
-                )?;
+                checkpoint_validated_access(
+                    &self.authority.connection,
+                    key,
+                    &plan.document_id,
+                    &record,
+                )
+                .await?;
                 self.reload_access().await?;
                 let chunks = self.documents[document].chunks.clone();
                 for chunk in chunks {
@@ -1467,6 +1514,12 @@ impl<'a> Session<'a> {
                                 Vec::new(),
                             )
                         }
+                        // A revoked grant, a frozen space or a refusal that failed before it
+                        // wrote anything refuses the call itself; it is not this claim's
+                        // permanent failure and leaves no journal disposition behind.
+                        SpokeResult::Reject(reject) if settlement_refusal(&reject) => {
+                            return Err(reject)
+                        }
                         SpokeResult::Reject(reject) => (
                             STATE_FAILED.to_owned(),
                             Some(reject.message),
@@ -1484,6 +1537,9 @@ impl<'a> Session<'a> {
                 claim_index: claim.claim().index(),
                 kind: claim.kind().to_owned(),
                 text: claim.text().to_owned(),
+                // Settlement writes exactly the evidence it journals here, so a later read can
+                // prove the durable record still carries it instead of trusting that record's
+                // mutable anchor, which any authorized writer may replace afterwards.
                 anchor: json!({
                     "document_id": fact.document_id,
                     "version": fact.version,
@@ -1491,6 +1547,8 @@ impl<'a> Session<'a> {
                     "byte_start": fact.byte_start,
                     "byte_end": fact.byte_end,
                     "digest": fact.digest,
+                    "as_of": claim.claim().as_of(),
+                    "facts": claim.claim().facts(),
                 }),
                 extractor_digest: extractor_digest.clone(),
                 reviewer_digest: Some(reviewer_digest.clone()),
@@ -1529,6 +1587,10 @@ impl<'a> Session<'a> {
             }
         }
         self.reload_proposals().await?;
+        if settled_any {
+            // A later chunk's role call must see the items this settlement just made citable.
+            self.cited = None;
+        }
         let state = if retryable {
             STATE_PENDING
         } else if failed {

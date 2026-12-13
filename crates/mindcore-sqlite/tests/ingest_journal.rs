@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mindcore_sqlite::ingest::{
-    self, AccessCheckpoint, IngestChunk, RunKey, SourcePin, StartOutcome,
+    self, AccessCheckpoint, ChunkCheckpoint, IngestChunk, RunKey, SourcePin, StartOutcome,
     PERSPECTIVE_METHODOLOGY_VERSION, STATE_COMMITTED, STATE_COMPLETED, STATE_FAILED, STATE_PARTIAL,
 };
 use mindcore_sqlite::MindStore;
@@ -1574,6 +1574,492 @@ async fn analyzed_sources_requires_a_finished_same_pin_run_with_every_chunk_sett
         analyzed(&connection, &[("spec.a", &a), ("spec.b", &b)]).await,
         std::collections::BTreeSet::from(["spec.a".to_owned()]),
         "the projection is durable across a reopen"
+    );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn half_an_access_checkpoint_is_corrupt_to_the_bulk_read_and_is_never_overwritten() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let manifest = json!({"request_id": "b.half-access"});
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-half-access",
+        &manifest,
+        &"a".repeat(64),
+        perspective_chunks(),
+    )
+    .await);
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-half-access",
+    };
+    let decision = json!({"access": "experienced", "anchors": ["第一段"], "date_quote": null});
+    let decision_json = decision.to_string();
+    let digest = "d".repeat(64);
+    ok(ingest::checkpoint_access(&connection, key, "spec.doc_a", &decision_json, &digest).await);
+    let decided = ok(ingest::access_checkpoints(&connection, key).await);
+    assert_eq!(
+        decided.len(),
+        1,
+        "the undecided document stays out of the bulk read"
+    );
+
+    // A decision without its digest is corrupt: the bulk read refuses instead of reporting an
+    // undecided document, and asking again cannot repair the row by overwriting the surviving half.
+    let corrupted = sqlx::query(
+        "UPDATE ingest_chunks SET access_digest = NULL \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+           AND access_json IS NOT NULL",
+    )
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-access")
+    .bind("spec.doc_a")
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("corrupt the checkpoint");
+    assert_eq!(corrupted.rows_affected(), 1);
+    assert_eq!(
+        rejected(ingest::access_checkpoints(&connection, key).await),
+        SpokeRejectCode::InternalError,
+        "a decision without its digest is corrupt to the bulk read, not an undecided document"
+    );
+    assert_eq!(
+        rejected(
+            ingest::checkpoint_access(&connection, key, "spec.doc_a", &decision_json, &digest)
+                .await
+        ),
+        SpokeRejectCode::InternalError,
+        "the surviving half of a corrupt decision is not overwritten"
+    );
+    let kept: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT access_json, access_digest FROM ingest_chunks \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+           AND access_json IS NOT NULL ORDER BY ordinal LIMIT 1",
+    )
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-access")
+    .bind("spec.doc_a")
+    .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("the corrupted row");
+    assert_eq!(
+        kept,
+        (Some(decision_json.clone()), None),
+        "a refused write leaves the corrupt row exactly as it was"
+    );
+
+    // The orphan digest is equally corrupt, and the write guard refuses it the same way.
+    let corrupted = sqlx::query(
+        "UPDATE ingest_chunks SET access_json = NULL, access_digest = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+           AND ordinal = (SELECT MIN(ordinal) FROM ingest_chunks \
+                          WHERE space_id = ? AND requester = ? AND run_id = ? \
+                            AND document_id = ?)",
+    )
+    .bind(&digest)
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-access")
+    .bind("spec.doc_a")
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-access")
+    .bind("spec.doc_a")
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("corrupt the checkpoint");
+    assert_eq!(corrupted.rows_affected(), 1);
+    assert_eq!(
+        rejected(ingest::access_checkpoints(&connection, key).await),
+        SpokeRejectCode::InternalError,
+        "a digest without its decision is corrupt to the bulk read, not an undecided document"
+    );
+    assert_eq!(
+        rejected(
+            ingest::checkpoint_access(&connection, key, "spec.doc_a", &decision_json, &digest)
+                .await
+        ),
+        SpokeRejectCode::InternalError,
+        "the orphan digest is not overwritten"
+    );
+    let kept: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT access_json, access_digest FROM ingest_chunks \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+           AND access_digest IS NOT NULL ORDER BY ordinal LIMIT 1",
+    )
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-access")
+    .bind("spec.doc_a")
+    .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("the corrupted row");
+    assert_eq!(
+        kept,
+        (None, Some(digest.clone())),
+        "a refused write leaves the orphan digest exactly as it was"
+    );
+
+    // Repairing the missing half restores the decision to the bulk read.
+    let repaired = sqlx::query(
+        "UPDATE ingest_chunks SET access_json = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+           AND access_json IS NULL AND access_digest IS NOT NULL",
+    )
+    .bind(&decision_json)
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-access")
+    .bind("spec.doc_a")
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("repair the checkpoint");
+    assert_eq!(repaired.rows_affected(), 1);
+    assert_eq!(
+        ok(ingest::access_checkpoints(&connection, key).await),
+        decided,
+        "a paired row reads exactly as it did before the corruption"
+    );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn chunk_retries_require_the_same_source_and_exact_reply_without_a_write() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-retry",
+    };
+    let chunks = start_perspective(
+        &connection,
+        key.run_id,
+        &[("spec.doc", 7, &"a".repeat(64))],
+        vec![chunk_of("spec.doc", 7, 0)],
+    )
+    .await;
+    let id = &chunks[0].chunk_id;
+    let claims = r#"{"claims":[]}"#;
+    let review = r#"{"decisions":[]}"#;
+    let first = "e".repeat(64);
+    let second = "f".repeat(64);
+    ok(ingest::checkpoint_extractor(&connection, key, id, claims, &first).await);
+    ok(ingest::checkpoint_reviewer(&connection, key, id, review, &second).await);
+    ok(ingest::set_chunk_state(
+        &connection,
+        key,
+        id,
+        STATE_FAILED,
+        Some("settlement failed"),
+    )
+    .await);
+    let advanced = ok(ingest::status(&connection, SPACE, REQUESTER, key.run_id).await);
+    store.close().await;
+
+    let store = MindStore::open(&path).await.expect("reopen the store");
+    let connection = store.connection();
+    let other_version = chunk_of("spec.doc", 8, 0);
+    for (scope, chunk) in [
+        (
+            RunKey {
+                space_id: "other",
+                ..key
+            },
+            id,
+        ),
+        (
+            RunKey {
+                requester: "other",
+                ..key
+            },
+            id,
+        ),
+        (
+            RunKey {
+                run_id: "other",
+                ..key
+            },
+            id,
+        ),
+        (key, &other_version.chunk_id),
+    ] {
+        assert_eq!(
+            rejected(ingest::checkpoint_extractor(&connection, scope, chunk, claims, &first).await),
+            SpokeRejectCode::InternalError
+        );
+        assert_eq!(
+            rejected(ingest::checkpoint_reviewer(&connection, scope, chunk, review, &second).await),
+            SpokeRejectCode::InternalError
+        );
+    }
+
+    // Even a conditional UPDATE matching zero rows is forbidden on this connection.
+    sqlx::query("PRAGMA query_only = ON")
+        .execute(&mut *connection.acquire().await.expect("the store's connection"))
+        .await
+        .expect("make the journal read-only");
+    ok(ingest::checkpoint_extractor(&connection, key, id, claims, &first).await);
+    ok(ingest::checkpoint_reviewer(&connection, key, id, review, &second).await);
+    for (output, digest) in [(r#"{"claims": []}"#, &first), (claims, &second)] {
+        assert_eq!(
+            rejected(ingest::checkpoint_extractor(&connection, key, id, output, digest).await),
+            SpokeRejectCode::IdempotencyConflict
+        );
+    }
+    for (output, digest) in [(r#"{"decisions": []}"#, &second), (review, &first)] {
+        assert_eq!(
+            rejected(ingest::checkpoint_reviewer(&connection, key, id, output, digest).await),
+            SpokeRejectCode::IdempotencyConflict
+        );
+    }
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, key.run_id).await),
+        advanced,
+        "replay preserves the pinned source, checkpoint digests, state and failure reason"
+    );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn half_a_chunk_checkpoint_is_corrupt_to_the_bulk_read_and_is_never_overwritten() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let manifest = json!({"request_id": "b.half-chunks"});
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-half-chunks",
+        &manifest,
+        &"a".repeat(64),
+        perspective_chunks(),
+    )
+    .await);
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-half-chunks",
+    };
+    let extractor = json!({"claims": []}).to_string();
+    let reviewer = json!({"decisions": []}).to_string();
+    let extractor_digest = "e".repeat(64);
+    let reviewer_digest = "f".repeat(64);
+    ok(ingest::checkpoint_extractor(
+        &connection,
+        key,
+        "chunk_00000000",
+        &extractor,
+        &extractor_digest,
+    )
+    .await);
+    ok(ingest::checkpoint_reviewer(
+        &connection,
+        key,
+        "chunk_00000000",
+        &reviewer,
+        &reviewer_digest,
+    )
+    .await);
+
+    let read = ok(ingest::checkpoints(&connection, key).await);
+    assert_eq!(read.len(), 3, "every journaled chunk has a row");
+    assert_eq!(
+        read[0],
+        ChunkCheckpoint {
+            chunk_id: "chunk_00000000".to_owned(),
+            extractor_output: Some(extractor.clone()),
+            reviewer_output: Some(reviewer.clone()),
+        }
+    );
+    assert_eq!(
+        (
+            read[1].extractor_output.as_ref(),
+            read[1].reviewer_output.as_ref()
+        ),
+        (None, None),
+        "an untouched chunk is a legitimate empty row"
+    );
+
+    // A chunk that already carries both replies refuses another one and keeps the first.
+    assert_eq!(
+        rejected(
+            ingest::checkpoint_extractor(
+                &connection,
+                key,
+                "chunk_00000000",
+                &json!({"claims": [{"text": "again"}]}).to_string(),
+                &"1".repeat(64),
+            )
+            .await
+        ),
+        SpokeRejectCode::IdempotencyConflict,
+        "a durable extractor reply is not overwritten"
+    );
+    assert_eq!(
+        rejected(
+            ingest::checkpoint_reviewer(
+                &connection,
+                key,
+                "chunk_00000000",
+                &json!({"decisions": [{"action": "accept"}]}).to_string(),
+                &"2".repeat(64),
+            )
+            .await
+        ),
+        SpokeRejectCode::IdempotencyConflict,
+        "a durable reviewer reply is not overwritten"
+    );
+    let stored: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT extractor_output_json, extractor_digest, reviewer_output_json, reviewer_digest \
+         FROM ingest_chunks WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+    )
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-chunks")
+    .bind("chunk_00000000")
+    .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("the checkpoint row");
+    assert_eq!(
+        stored,
+        (
+            Some(extractor.clone()),
+            Some(extractor_digest.clone()),
+            Some(reviewer.clone()),
+            Some(reviewer_digest.clone())
+        ),
+        "refused writes leave the journaled replies intact"
+    );
+
+    // The checkpoint survives an interrupted driver and a reopened store.
+    store.close().await;
+    let store = MindStore::open(&path).await.expect("reopen the store");
+    let connection = store.connection();
+    assert_eq!(
+        ok(ingest::checkpoints(&connection, key).await),
+        read,
+        "a resumed driver reads the same paired replies"
+    );
+
+    // A reply without its digest is corrupt to the bulk read and to the next write.
+    let corrupted = sqlx::query(
+        "UPDATE ingest_chunks SET extractor_digest = NULL \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+    )
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-chunks")
+    .bind("chunk_00000000")
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("corrupt the checkpoint");
+    assert_eq!(corrupted.rows_affected(), 1);
+    assert_eq!(
+        rejected(ingest::checkpoints(&connection, key).await),
+        SpokeRejectCode::InternalError,
+        "an extractor reply without its digest is corrupt, not an unwritten chunk"
+    );
+    assert_eq!(
+        rejected(
+            ingest::checkpoint_extractor(
+                &connection,
+                key,
+                "chunk_00000000",
+                &extractor,
+                &extractor_digest,
+            )
+            .await
+        ),
+        SpokeRejectCode::InternalError,
+        "the surviving extractor reply is not overwritten"
+    );
+    let kept: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT extractor_output_json, extractor_digest FROM ingest_chunks \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+    )
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-chunks")
+    .bind("chunk_00000000")
+    .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("the corrupted row");
+    assert_eq!(
+        kept,
+        (Some(extractor.clone()), None),
+        "a refused write leaves the extractor half exactly as it was"
+    );
+
+    // The other half is equally corrupt, and the reviewer write refuses it the same way.
+    let corrupted = sqlx::query(
+        "UPDATE ingest_chunks SET extractor_digest = ?, reviewer_digest = NULL \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+    )
+    .bind(&extractor_digest)
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-chunks")
+    .bind("chunk_00000000")
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("corrupt the checkpoint");
+    assert_eq!(corrupted.rows_affected(), 1);
+    assert_eq!(
+        rejected(ingest::checkpoints(&connection, key).await),
+        SpokeRejectCode::InternalError,
+        "a reviewer reply without its digest is corrupt, not an unwritten chunk"
+    );
+    assert_eq!(
+        rejected(
+            ingest::checkpoint_reviewer(
+                &connection,
+                key,
+                "chunk_00000000",
+                &reviewer,
+                &reviewer_digest,
+            )
+            .await
+        ),
+        SpokeRejectCode::InternalError,
+        "the surviving reviewer reply is not overwritten"
+    );
+    let kept: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT reviewer_output_json, reviewer_digest FROM ingest_chunks \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+    )
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-half-chunks")
+    .bind("chunk_00000000")
+    .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("the corrupted row");
+    assert_eq!(
+        kept,
+        (Some(reviewer.clone()), None),
+        "a refused write leaves the reviewer half exactly as it was"
     );
     store.close().await;
 }

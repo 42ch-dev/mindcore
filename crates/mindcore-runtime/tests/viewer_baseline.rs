@@ -17,8 +17,9 @@
 //!
 //! The temporary eligibility oracle is retired. The fixture's own `cases` are no longer parsed:
 //! their scripts live here, so the N4 and N5 probes answer the view and the repeated quote the
-//! fixture names. Its §5.3 leak quotes also have no consumer; the fixture currently holds no item or
-//! judgment of a withheld view that copies one, so nothing is left unenforced in the corpus.
+//! fixture names. Its §5.3 leak quotes also have no consumer and the fixture holds no item or
+//! judgment of a withheld view that copies one, so the corpus carries no current violation; the
+//! §5.3 leak-quote check itself is not enforced here.
 //!
 //! The byte and annotation integrity of the fixture itself stays a test: the files keep their
 //! pinned lengths and hashes, every span cuts its passage on character boundaries, and a changed
@@ -30,10 +31,12 @@ mod corpus;
 use serde_json::{json, Value};
 
 use mindcore_runtime::ingest::{
-    DocumentProgressState, IngestRole, IngestStep, ProductionStart, RoleReply, SourceDocumentInput,
+    DocumentProgressState, IngestRole, IngestStep, ProductionPinsStart, ProductionStart, RoleReply,
+    SourceDocumentInput, SourcePin,
 };
 use mindcore_runtime::{Mind, SpokeRejectCode};
 use mindcore_sqlite::ingest::{PERSPECTIVE_METHODOLOGY_VERSION, STATE_COMPLETED};
+use spoke_operations::SpokeResult;
 
 use corpus::{ok, progress, target_of, Case, Corpus, Harness, Item, Judgment};
 
@@ -472,6 +475,25 @@ async fn a_malformed_access_decision_is_refused_and_asked_again() {
         .refusals
         .iter()
         .all(|reject| reject.code == SpokeRejectCode::InvalidInput));
+    // Each malformed answer is refused by its own rule, so a reply the fixture names as a missing
+    // quote, an absent quote and a repeated quote never collapses into one unexplained refusal.
+    assert!(
+        case.refusals[0]
+            .message
+            .contains("at least one receipt quote"),
+        "{}",
+        case.refusals[0].message
+    );
+    assert!(
+        case.refusals[1].message.contains("does not occur"),
+        "{}",
+        case.refusals[1].message
+    );
+    assert!(
+        case.refusals[2].message.contains("occurs more than once"),
+        "{}",
+        case.refusals[2].message
+    );
     let calls = &case.observed;
     let accepted = calls
         .iter()
@@ -533,6 +555,17 @@ async fn a_claim_outside_its_window_is_refused() {
         .refusals
         .iter()
         .all(|reject| reject.code == SpokeRejectCode::InvalidInput));
+    // The absent quote and the repeated quote are different defects of the same reply.
+    assert!(
+        case.refusals[0].message.contains("does not occur"),
+        "{}",
+        case.refusals[0].message
+    );
+    assert!(
+        case.refusals[1].message.contains("occurs more than once"),
+        "{}",
+        case.refusals[1].message
+    );
     for id in ["xt-m3", "xt-m8", "xt-k3"] {
         assert_annotated_item(&corpus, &handle, &b_subject, corpus.item(id), &case).await;
     }
@@ -582,6 +615,12 @@ async fn a_judgment_date_must_be_written_in_its_evidence() {
     assert_eq!(status.state, STATE_COMPLETED);
     assert_eq!(case.refusals.len(), 1, "{:?}", case.refusals);
     assert_eq!(case.refusals[0].code, SpokeRejectCode::InvalidInput);
+    // The refusal names the date rule, not a citation or schema defect of the same reply.
+    assert!(
+        case.refusals[0].message.contains("as_of"),
+        "{}",
+        case.refusals[0].message
+    );
     let xt_c1 = judgment_record(&handle, corpus.judgment("xt-c1")).await;
     assert_eq!(
         xt_c1["extensions"]["mindcore"]["as_of"].as_str(),
@@ -862,6 +901,127 @@ async fn the_same_bytes_under_another_path_are_one_analyzed_document() {
         Some("日志/观测日志-10月20日.md"),
         "the first admitted path is the one the document keeps"
     );
+
+    // A duplicate's invalid display path is the caller's answer, never an alias dropped with the
+    // bytes: the batch refuses before it declares, and no document is stored.
+    let invalid_alias = [
+        SourceDocumentInput {
+            bytes: corpus.bytes("D5"),
+            path: Some("站务/图书角登记.md".to_owned()),
+        },
+        SourceDocumentInput {
+            bytes: corpus.bytes("D5"),
+            path: Some("../escape.md".to_owned()),
+        },
+    ];
+    let refused = match handle
+        .import_source_documents("batch.b7.invalid", &invalid_alias)
+        .await
+    {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("the invalid alias path was accepted"),
+    };
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+    assert!(
+        refused
+            .message
+            .contains("the source display path is invalid"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        matches!(
+            handle.read_source_at(&corpus.entry("D5"), None).await,
+            SpokeResult::Reject(_)
+        ),
+        "the refused batch stored no document"
+    );
+}
+
+/// B7 overlap: an ordered selection mixing an already analyzed document with one this Mind has
+/// never read reports each source's disposition in declared order, and the run over the unread
+/// source leaves the earlier analysis and its evidence in place.
+#[tokio::test]
+async fn an_overlapping_selection_analyzes_only_its_unread_source() {
+    let corpus = corpus::load();
+    let harness = Harness::open(&corpus).await;
+    let (a, a_subject) = harness.mind("A").await;
+    let handle = harness.reopen(&a).await;
+
+    // D1 is imported and read: a finished run settles it in full.
+    let seeded = harness
+        .import(&handle, "batch.overlap.seed", &corpus, &["D1"])
+        .await;
+    let mut seed_case = Case::new(&corpus, "A", &seeded, &["D1"]);
+    seed_case
+        .run(&harness, &a, "run.overlap.seed", &seeded)
+        .await;
+    assert!(!seed_case.items.is_empty(), "the seed run settled D1");
+
+    // A later batch overlaps in declared order: the same content under another path, then a
+    // document this Mind has never read.
+    let overlapping = [
+        SourceDocumentInput {
+            bytes: corpus.bytes("D1"),
+            path: Some("副本/观测日志-10月20日.md".to_owned()),
+        },
+        SourceDocumentInput {
+            bytes: corpus.bytes("D8"),
+            path: Some(corpus.document("D8").path.clone()),
+        },
+    ];
+    let before = ok(handle.source_identities(&overlapping).await);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].entry_id, corpus.entry("D1"));
+    assert_eq!(before[1].entry_id, corpus.entry("D8"));
+    assert!(
+        before[0].present && before[0].analyzed,
+        "the earlier document is already analyzed"
+    );
+    assert!(
+        !before[1].present && !before[1].analyzed,
+        "the fresh document is unread"
+    );
+
+    // The host imports only what this Mind does not hold, then pins the unread source alone: the
+    // ordered pins branch is the mixed selection's route over already present material.
+    let fresh = ok(handle
+        .import_source_documents("batch.overlap.fresh", &[overlapping[1].clone()])
+        .await)
+    .result;
+    assert_eq!(fresh.documents.len(), 1);
+    let pins: Vec<SourcePin> = fresh
+        .documents
+        .iter()
+        .map(|document| SourcePin {
+            entry_id: document.entry_id.clone(),
+            version: document.version,
+            digest: document.digest.clone(),
+        })
+        .collect();
+    let started = ok(handle
+        .start_production_pins(&ProductionPinsStart {
+            run_id: "run.overlap.fresh".to_owned(),
+            sources: pins,
+            source_note: None,
+        })
+        .await);
+    assert_eq!(started.total_documents, 1);
+
+    let mut case = Case::new(&corpus, "A", &fresh, &["D8"]);
+    let status = case.run(&harness, &a, "run.overlap.fresh", &fresh).await;
+    assert_eq!(progress(&status, &corpus, "D8"), SETTLED);
+
+    // Both sources now answer analyzed, in the batch's own declared order.
+    let after = ok(handle.source_identities(&overlapping).await);
+    assert!(after[0].present && after[0].analyzed);
+    assert!(after[1].present && after[1].analyzed);
+
+    // The earlier analysis is untouched: every item the seed run settled still reads back under
+    // its own record id with its annotated passage.
+    for id in seed_case.items.keys().cloned().collect::<Vec<_>>() {
+        assert_annotated_item(&corpus, &handle, &a_subject, corpus.item(&id), &seed_case).await;
+    }
 }
 
 /// B9 and §5.5: a failed answer leaves the document uncertain, the same call is asked again, no
@@ -872,6 +1032,16 @@ async fn an_uncertain_document_settles_once_on_retry() {
     let harness = Harness::open(&corpus).await;
     let (a, a_subject) = harness.mind("A").await;
     let handle = harness.reopen(&a).await;
+    // The November revision needs cy-c1 and its two October sources.
+    let october = ["D1", "D3"];
+    let seed = harness
+        .import(&handle, "batch.b9.october", &corpus, &october)
+        .await;
+    Case::new(&corpus, "A", &seed, &october)
+        .with_judgments(&["cy-c1"])
+        .run(&harness, &a, "run.b9.october", &seed)
+        .await;
+
     let november = corpus.document_ids("november");
     let import = harness
         .import(&handle, "batch.b9", &corpus, &november)
@@ -906,30 +1076,31 @@ async fn an_uncertain_document_settles_once_on_retry() {
         IngestStep::Finished(_) => panic!("a failed answer is not terminal"),
     };
     assert_eq!(asked_again.call_id, first.call_id);
+    assert_eq!(asked_again.role, IngestRole::Access);
+    assert_eq!(asked_again.document_id, first.document_id);
     let status = ok(handle.ingest_status_view("run.b9").await);
+    assert_eq!(status.settled_documents, 0);
     assert_eq!(
         progress(&status, &corpus, "D8"),
         DocumentProgressState::Uncertain
     );
-    assert!(
-        !case
-            .calls(IngestRole::Extractor)
-            .any(|call| call.document.as_deref() == Some(corpus.entry("D8").as_str())),
-        "an uncertain document's claims never run"
-    );
+    let cy_k3 = corpus.item("cy-k3");
+    assert!(ok(handle.knowledge_list().await)
+        .iter()
+        .all(|entry| entry.body.summary.as_deref() != Some(cy_k3.text.as_str())));
     // Continue: the same call is answered correctly and the document settles once.
     let status = case.run(&harness, &a, "run.b9", &import).await;
     assert_eq!(status.state, STATE_COMPLETED);
     assert_eq!(progress(&status, &corpus, "D8"), SETTLED);
-    assert_annotated_item(&corpus, &handle, &a_subject, corpus.item("cy-k3"), &case).await;
+    assert_annotated_item(&corpus, &handle, &a_subject, cy_k3, &case).await;
     let contributions = ok(handle.run_contributions("run.b9").await);
+    assert_eq!(contributions.revised_cognition_append_seqs.len(), 1);
     assert_eq!(
         contributions.knowledge_entry_ids.len(),
         2,
         "cy-k3 and cy-k4, once each"
     );
     let entries = ok(handle.knowledge_list().await);
-    let cy_k3 = corpus.item("cy-k3");
     assert_eq!(
         entries
             .iter()

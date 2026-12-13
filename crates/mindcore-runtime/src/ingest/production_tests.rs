@@ -269,15 +269,19 @@ impl Reasoner for UnusedReasoner {
     }
 }
 
-struct UnusedPolicy;
+/// A hook that holds every settlement. The production driver never evaluates it, so a handle that
+/// binds it must refuse the run instead of settling behind the host's restriction.
+struct HoldingPolicy;
 
 #[async_trait::async_trait]
-impl PolicyHook for UnusedPolicy {
+impl PolicyHook for HoldingPolicy {
     async fn evaluate_settlement(
         &self,
         _draft: SettlementDraft<'_>,
     ) -> Result<PolicyDecision, SpiError> {
-        Ok(PolicyDecision::AutoSettle)
+        Ok(PolicyDecision::RequireHumanReview {
+            reason: "every settlement needs a human".to_owned(),
+        })
     }
 }
 
@@ -297,7 +301,7 @@ fn providers(policy: PolicyDescriptor) -> IngestProviders {
         },
         policy: PolicyBinding {
             descriptor: policy,
-            hook: Arc::new(UnusedPolicy),
+            hook: Arc::new(HoldingPolicy),
         },
     }
 }
@@ -534,7 +538,7 @@ fn chunks_of_selection(
 
 /// A caller retrying an admitted run with the same ordered selection answers that run after a
 /// newer fresh partition rule lands: the replay adopts the row's recorded, validated strategy for
-/// both the receipt and the ordered-pins branch. Another note or selection under the same id still
+/// all three source selections. Another note or selection under the same id still
 /// conflicts, and a recorded strategy this build does not serve is never adopted.
 #[tokio::test]
 async fn an_older_admitted_run_replays_under_its_recorded_strategy() {
@@ -577,6 +581,22 @@ async fn an_older_admitted_run_replays_under_its_recorded_strategy() {
         legacy.len() as i64,
         "a replay rewrites no chunk"
     );
+
+    // A reopened host holds the gate identity and ordered pins, not the full import result.
+    let by_identity = ok(fixture
+        .reopen()
+        .await
+        .start_production_run(&start(
+            "run.replay.old",
+            ProductionSources::ImportIdentity {
+                request_id: &imported.request_id,
+                request_digest: &imported.request_digest,
+                pins: &pins(&imported),
+            },
+            Some("October batch"),
+        ))
+        .await);
+    assert_eq!(by_identity, replayed);
 
     // The ordered-pins branch resolves the same selection to the same run.
     let by_pins = ok(fixture
@@ -1022,75 +1042,79 @@ async fn missing_setup_and_a_frozen_space_refuse_before_any_source_read() {
     assert_eq!(fixture.count("ingest_runs").await, 1);
 }
 
-/// A supplied settlement policy that contradicts the handle's bound one is refused before the
-/// journal; the bound policy is the one the run records when the driver supplies none; and a
-/// reopen that no longer binds the run's policy refuses recovery instead of silently dropping it.
+/// A handle that binds a settlement policy is refused before the journal: this driver settles
+/// without asking the policy hook, so recording the descriptor and settling anyway would silently
+/// override the host's restriction. The refusal ignores the declared mode, so a permissive-looking
+/// descriptor buys nothing. The same selection on an unbound handle starts, and only that run
+/// recovers: the bound handle refuses the reopen exactly as it refused the start.
 #[tokio::test]
-async fn a_bound_settlement_policy_is_never_silently_overridden() {
+async fn a_bound_settlement_policy_is_refused_instead_of_recorded_and_bypassed() {
     let fixture = Fixture::open().await;
     let imported = fixture
         .import("batch.policy", &[source(DOC_A, "a.md")])
         .await;
-    let bound = PolicyDescriptor {
+    let binding = PolicyDescriptor {
         policy_id: "policy.host".to_owned(),
         mode: "require_review".to_owned(),
     };
-    let auto = PolicyDescriptor {
+    let permissive = PolicyDescriptor {
         policy_id: "policy.default".to_owned(),
         mode: "auto_settle".to_owned(),
     };
-    let handle = fixture.reopen_with(providers(bound.clone())).await;
-    let contradicted = refused(
-        handle
-            .start_production_run(&StartProduction {
-                run_id: "run.policy",
-                sources: ProductionSources::Import(&imported),
-                source_note: None,
-                settlement_policy: Some(&auto),
-            })
-            .await,
-    );
-    assert_eq!(contradicted.code, SpokeRejectCode::InvalidInput);
-    assert!(
-        contradicted.message.contains("settlement policy"),
-        "{} does not name the policy",
-        contradicted.message
-    );
-    assert_eq!(fixture.count("ingest_runs").await, 0);
+    let restrictive = fixture.reopen_with(providers(binding.clone())).await;
+    let auto = fixture.reopen_with(providers(permissive.clone())).await;
+    for (handle, policy) in [(&restrictive, &binding), (&auto, &permissive)] {
+        for supplied in [None, Some(&binding)] {
+            let refused_start = refused(
+                handle
+                    .start_production_run(&StartProduction {
+                        run_id: "run.policy",
+                        sources: ProductionSources::Import(&imported),
+                        source_note: None,
+                        settlement_policy: supplied,
+                    })
+                    .await,
+            );
+            assert_eq!(refused_start.code, SpokeRejectCode::InvalidInput);
+            assert!(
+                refused_start
+                    .message
+                    .contains("cannot enforce the settlement policy"),
+                "{} does not name the unenforceable policy",
+                refused_start.message
+            );
+            assert!(
+                refused_start.message.contains(policy.policy_id.as_str()),
+                "{} does not name the bound policy",
+                refused_start.message
+            );
+            assert_eq!(fixture.count("ingest_runs").await, 0);
+        }
+    }
 
-    let started = ok(handle
-        .start_production_run(&StartProduction {
-            run_id: "run.policy",
-            sources: ProductionSources::Import(&imported),
-            source_note: None,
-            settlement_policy: Some(&bound),
-        })
-        .await);
-    assert_eq!(
-        started.manifest.settlement_policy,
-        Some(bound.clone()),
-        "the supplied binding policy is recorded"
-    );
-    let defaulted = ok(handle
+    let started = ok(fixture
+        .handle
         .start_production_run(&start(
             "run.policy",
             ProductionSources::Import(&imported),
             None,
         ))
         .await);
-    assert_eq!(defaulted.manifest, started.manifest);
+    assert_eq!(started.manifest.settlement_policy, None);
     assert_eq!(fixture.count("ingest_runs").await, 1);
 
-    let plain = fixture.reopen().await;
-    let recovery = refused(plain.recover_production("run.policy").await);
+    let recovery = refused(restrictive.recover_production("run.policy").await);
     assert_eq!(recovery.code, SpokeRejectCode::InvalidInput);
     assert!(
-        recovery.message.contains("settlement policy"),
-        "{} does not name the policy",
+        recovery
+            .message
+            .contains("cannot enforce the settlement policy"),
+        "{} does not name the unenforceable policy",
         recovery.message
     );
-    let recovered = ok(handle.recover_production("run.policy").await);
-    assert_eq!(recovered.manifest.settlement_policy, Some(bound));
+    let plain = fixture.reopen().await;
+    let recovered = ok(plain.recover_production("run.policy").await);
+    assert_eq!(recovered.manifest, started.manifest);
 }
 
 /// The canonical manifest this layer would journal for one import, so a test can seed a row that
@@ -1187,43 +1211,84 @@ async fn an_explicit_policy_without_a_bound_handle_is_refused_before_the_journal
     assert_eq!(fixture.count("ingest_runs").await, 1);
 
     // The mirror direction: a restart on a handle rebound with a policy must not adopt one the
-    // run never bound, so recovery refuses instead of changing the run's effective policy.
+    // run never bound, so recovery refuses on the unenforceable hook instead of changing the run's
+    // effective policy.
     let rebound = fixture.reopen_with(providers(auto)).await;
     let rebound_refusal = refused(rebound.recover_production("run.unbound").await);
     assert_eq!(rebound_refusal.code, SpokeRejectCode::InvalidInput);
     assert!(
-        rebound_refusal.message.contains("settlement policy"),
-        "{} does not name the policy drift",
+        rebound_refusal
+            .message
+            .contains("cannot enforce the settlement policy"),
+        "{} does not name the unenforceable policy",
         rebound_refusal.message
     );
 }
 
-/// An explicit policy that matches the handle's binding starts, and an independently opened
-/// handle binding the same policy reopens the same run.
+/// A row that recorded a settlement policy is never adopted by this build: the driver cannot
+/// enforce the hook the descriptor names, so recovery refuses on an unbound handle and on a handle
+/// binding that same policy, and the descriptor is never dropped to make the run recoverable.
 #[tokio::test]
-async fn an_explicit_matching_policy_starts_and_reopens_under_a_fresh_bound_handle() {
+async fn a_recorded_settlement_policy_is_refused_rather_than_dropped() {
     let fixture = Fixture::open().await;
     let imported = fixture
         .import("batch.compatible", &[source(DOC_A, "a.md")])
         .await;
-    let bound = PolicyDescriptor {
+    let recorded = PolicyDescriptor {
         policy_id: "policy.host".to_owned(),
         mode: "require_review".to_owned(),
     };
-    let start_handle = fixture.reopen_with(providers(bound.clone())).await;
-    let started = ok(start_handle
-        .start_production_run(&StartProduction {
-            run_id: "run.compatible",
-            sources: ProductionSources::Import(&imported),
-            source_note: None,
-            settlement_policy: Some(&bound),
-        })
-        .await);
-    assert_eq!(started.manifest.settlement_policy, Some(bound.clone()));
-    let reopen_handle = fixture.reopen_with(providers(bound)).await;
-    let recovered = ok(reopen_handle.recover_production("run.compatible").await);
-    assert_eq!(recovered.manifest, started.manifest);
-    assert_eq!(recovered.chunks, started.chunks);
+    let mut manifest = manifest_over(&fixture, &imported);
+    manifest.settlement_policy = Some(recorded.clone());
+    assert!(matches!(
+        seed(
+            &fixture,
+            "run.compatible",
+            &manifest,
+            chunks_of(
+                imported.documents[0].entry_id.as_str(),
+                DOC_A,
+                CHUNK_VERSION,
+            ),
+        )
+        .await,
+        journal::StartOutcome::Created(_)
+    ));
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+
+    let plain = fixture.reopen().await;
+    let unbound = refused(plain.recover_production("run.compatible").await);
+    assert_eq!(unbound.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        unbound.message.contains("records a settlement policy"),
+        "{} does not name the recorded policy",
+        unbound.message
+    );
+
+    let rebound = fixture.reopen_with(providers(recorded.clone())).await;
+    let bound = refused(rebound.recover_production("run.compatible").await);
+    assert_eq!(bound.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        bound
+            .message
+            .contains("cannot enforce the settlement policy"),
+        "{} does not name the unenforceable policy",
+        bound.message
+    );
+
+    // A start that would journal the same descriptor is refused too, so no new row appears.
+    let refused_start = refused(
+        rebound
+            .start_production_run(&StartProduction {
+                run_id: "run.compatible",
+                sources: ProductionSources::Import(&imported),
+                source_note: None,
+                settlement_policy: Some(&recorded),
+            })
+            .await,
+    );
+    assert_eq!(refused_start.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(fixture.count("ingest_runs").await, 1);
 }
 
 /// A journaled perspective row that does not carry the chunks its manifest pins, and one that
