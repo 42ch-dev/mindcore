@@ -13,6 +13,7 @@ use mindcore_sqlite::minds::{
     self, primary_subject_of, read_profile, save_profile, CreateMind, Mind, MindProfile,
     MindStatus, ProfileInput, CARRIER_ENTRY_ID, MIND_ALREADY_EXISTS,
     MIND_CARRIER_CANNOT_BE_SUPERSEDED, MIND_COLLECTION_OCCUPIED, MIND_ID_INVALID,
+    PROFILE_SUBJECT_OCCUPIED,
 };
 use mindcore_sqlite::{
     write_entry, ConnectionHandle, ConnectionLease, MindStore, SqliteMemoryRepository,
@@ -1171,6 +1172,11 @@ async fn a_saved_profile_reads_back_identically_after_reopen() {
     let saved = ok(save(&store, "wren", &profile_input("Wren")).await);
     assert_eq!(saved.name, "Wren");
     assert_eq!(saved.digest.len(), 64, "the digest is one SHA-256 hex");
+    assert_eq!(
+        saved.subject_id,
+        primary_subject_of(&MindId::new("wren")),
+        "the saved definition names the primary Subject a run binds"
+    );
     assert_eq!(ok(read(&store, "wren").await), Some(saved.clone()));
 
     let subject = primary_subject_of(&MindId::new("wren"));
@@ -1240,4 +1246,158 @@ async fn a_refused_save_leaves_no_row_and_a_blank_mind_reads_none() {
     let connection = store.connection();
     assert_eq!(count(&connection, "mind_profiles").await, 0);
     assert_eq!(count(&connection, "memory_subjects").await, 0);
+}
+
+/// `status` of the primary Subject a pre-registered row carries, as the store holds it.
+async fn subject_status(store: &MindStore, space_id: &str, subject_id: &str) -> Option<String> {
+    let mut lease = hold(store).await;
+    sqlx::query_scalar("SELECT status FROM memory_subjects WHERE space_id = ? AND subject_id = ?")
+        .bind(space_id)
+        .bind(subject_id)
+        .fetch_optional(&mut *lease)
+        .await
+        .expect("read the subject row")
+}
+
+async fn freeze(store: &MindStore, space_id: &str) {
+    sqlx::query(
+        "UPDATE memory_spaces SET status = 'frozen', revision = revision + 1 WHERE space_id = ?",
+    )
+    .bind(space_id)
+    .execute(&mut *hold(store).await)
+    .await
+    .expect("freeze the space");
+}
+
+/// A first save passes the freeze gate every fresh write passes; a saved definition still
+/// replays and reads on the frozen Mind.
+#[tokio::test]
+async fn a_frozen_mind_refuses_a_first_profile_but_replays_a_saved_one() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open_store(&path).await;
+    ok(store
+        .create_mind(&request(Some("wren"), "caller_wren"))
+        .await);
+    let saved = ok(save(&store, "wren", &profile_input("Wren")).await);
+    freeze(&store, "wren").await;
+
+    assert_eq!(
+        ok(save(&store, "wren", &profile_input(" Wren ")).await),
+        saved,
+        "a replay is not a fresh write and still answers on a frozen Mind"
+    );
+    assert_eq!(ok(read(&store, "wren").await), Some(saved));
+
+    ok(store
+        .create_mind(&request(Some("frost"), "caller_wren"))
+        .await);
+    freeze(&store, "frost").await;
+    let refused = reject(save(&store, "frost", &profile_input("Frost")).await);
+    assert_eq!(refused.code, SpokeRejectCode::SpaceFrozen);
+    assert_eq!(ok(read(&store, "frost").await), None);
+    assert_eq!(
+        count(&store.connection(), "mind_profiles").await,
+        1,
+        "only the saved Mind's row exists"
+    );
+}
+
+/// A Subject registered under the derived id before the profile bound it belongs to another
+/// binding: the first save refuses atomically instead of adopting, reviving or fencing it.
+#[tokio::test]
+async fn a_registered_subject_under_the_primary_id_is_not_adopted() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open_store(&path).await;
+
+    for (id, status) in [
+        ("held_active", "active"),
+        ("held_fenced", "fenced"),
+        ("held_archived", "archived"),
+    ] {
+        ok(store.create_mind(&request(Some(id), "caller_wren")).await);
+        let subject = primary_subject_of(&MindId::new(id));
+        sqlx::query(
+            "INSERT INTO memory_subjects (space_id, subject_id, status, revision, created_at) \
+             VALUES (?, ?, ?, 1, ?)",
+        )
+        .bind(id)
+        .bind(&subject)
+        .bind(status)
+        .bind(TIME)
+        .execute(&mut *hold(&store).await)
+        .await
+        .expect("pre-register the subject");
+
+        let refused = reject(save(&store, id, &profile_input("Held")).await);
+        assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(
+            refused
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(|reason| reason.as_str()),
+            Some(PROFILE_SUBJECT_OCCUPIED)
+        );
+        assert_eq!(
+            ok(read(&store, id).await),
+            None,
+            "no profile row was written"
+        );
+        assert_eq!(
+            subject_status(&store, id, &subject).await.as_deref(),
+            Some(status),
+            "the pre-registered Subject is untouched"
+        );
+    }
+    assert_eq!(
+        count(&store.connection(), "mind_profiles").await,
+        0,
+        "every refusal rolled back"
+    );
+}
+
+/// A stored row whose digest does not match its bytes, or whose Subject is not the one derived
+/// from the Mind, is refused rather than served as a perspective definition.
+#[tokio::test]
+async fn a_profile_row_that_disagrees_with_its_bytes_or_subject_is_not_served() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open_store(&path).await;
+    ok(store
+        .create_mind(&request(Some("wren"), "caller_wren"))
+        .await);
+    let saved = ok(save(&store, "wren", &profile_input("Wren")).await);
+
+    sqlx::query("UPDATE mind_profiles SET profile_digest = ? WHERE space_id = 'wren'")
+        .bind("0".repeat(64))
+        .execute(&mut *hold(&store).await)
+        .await
+        .expect("corrupt the digest");
+    assert_eq!(
+        reject(read(&store, "wren").await).code,
+        SpokeRejectCode::InternalError
+    );
+
+    sqlx::query("UPDATE mind_profiles SET profile_digest = ? WHERE space_id = 'wren'")
+        .bind(&saved.digest)
+        .execute(&mut *hold(&store).await)
+        .await
+        .expect("restore the digest");
+    assert_eq!(
+        ok(read(&store, "wren").await),
+        Some(saved.clone()),
+        "the row serves again once the digest matches"
+    );
+
+    sqlx::query("UPDATE mind_profiles SET subject_id = ? WHERE space_id = 'wren'")
+        .bind("subj_other")
+        .execute(&mut *hold(&store).await)
+        .await
+        .expect("move the stored subject");
+    assert_eq!(
+        reject(read(&store, "wren").await).code,
+        SpokeRejectCode::InternalError
+    );
 }

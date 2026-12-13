@@ -248,3 +248,50 @@ async fn save_profile_refuses_a_reader_without_admin() {
         SpokeRejectCode::NotFound
     );
 }
+
+async fn freeze(store: &MindStore, space_id: &str) {
+    let mut lease = store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection");
+    sqlx::query(
+        "UPDATE memory_spaces SET status = 'frozen', revision = revision + 1 WHERE space_id = ?",
+    )
+    .bind(space_id)
+    .execute(&mut *lease)
+    .await
+    .expect("freeze the space");
+}
+
+/// The entry point passes the fresh-write freeze gate on its own transaction: a frozen Mind takes
+/// no first profile, while its saved definition still replays and reads.
+#[tokio::test]
+async fn a_frozen_mind_refuses_a_first_profile_and_keeps_a_saved_one() {
+    let fixture = Fixture::open().await;
+    let owner = CallerId::new(OWNER);
+    let saved_mind = ok(minds::create(&fixture.store, &request(OWNER)).await);
+    let saved = ok(minds::save_profile(&fixture.store, &owner, &saved_mind.id, &profile()).await);
+    freeze(&fixture.store, saved_mind.id.as_str()).await;
+
+    assert_eq!(
+        ok(minds::save_profile(&fixture.store, &owner, &saved_mind.id, &profile()).await),
+        saved,
+        "a replay is not a fresh write and still answers on a frozen Mind"
+    );
+    assert_eq!(
+        ok(minds::profile(&fixture.store, &owner, &saved_mind.id).await),
+        Some(saved)
+    );
+
+    let fresh = ok(minds::create(&fixture.store, &request(OWNER)).await);
+    freeze(&fixture.store, fresh.id.as_str()).await;
+    assert_eq!(
+        reject_code(minds::save_profile(&fixture.store, &owner, &fresh.id, &profile()).await),
+        SpokeRejectCode::SpaceFrozen
+    );
+    assert_eq!(
+        ok(minds::profile(&fixture.store, &owner, &fresh.id).await),
+        None
+    );
+}

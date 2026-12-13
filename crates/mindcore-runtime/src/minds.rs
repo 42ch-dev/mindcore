@@ -34,7 +34,9 @@ pub async fn get(store: &MindStore, caller: &CallerId, id: &MindId) -> SpokeResu
 /// Save `id`'s definition once, in one immediate-write transaction, under `caller`'s space-wide
 /// live `admin` grant, and provision the one primary Subject the production contract binds to it.
 /// The same content replays the stored definition; other content answers `IDEMPOTENCY_CONFLICT`
-/// and rewrites nothing. A Mind the caller cannot see is the registry's `NotFound`.
+/// and rewrites nothing. A first save observes the Mind's freeze state (`SPACE_FROZEN`) and never
+/// adopts a Subject another binding already registered under the derived id. A Mind the caller
+/// cannot see is the registry's `NotFound`.
 pub async fn save_profile(
     store: &MindStore,
     caller: &CallerId,
