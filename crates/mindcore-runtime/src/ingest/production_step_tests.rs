@@ -25,7 +25,9 @@ use crate::ingest::production_step::{
 };
 use crate::ingest::SourceDocumentInput;
 use crate::minds::{self, CreateMind, ProfileInput};
-use crate::{MemoryRecordsDeleteRequest, Mind, TenantAuthorities, TenantRepos};
+use crate::{
+    MemoryRecordsDeleteRequest, MemoryRecordsGetRequest, Mind, TenantAuthorities, TenantRepos,
+};
 
 const OWNER: &str = "caller_driver";
 const TENANT: &str = "acme";
@@ -1335,6 +1337,120 @@ async fn contributions_keep_the_committed_origin_and_refuse_a_missing_one() {
         .await;
     assert_eq!(
         refused(handle.run_contributions("run.contributions").await).code,
+        SpokeRejectCode::NotAuthorized
+    );
+}
+
+#[tokio::test]
+async fn a_non_admin_writer_keeps_its_committed_id_after_a_permitted_delete() {
+    let fixture = Fixture::open().await;
+    let writer = fixture.peer("caller_writer").await;
+    // The owner's grant without `admin`: the writer settles and deletes its own record, but the
+    // record read hides a tombstone from it, so that read cannot tell a deletion from absence.
+    sqlx::query("UPDATE memory_grants SET capabilities_json = ? WHERE grant_id = ?")
+        .bind(r#"["recall","capture","review","records_write","knowledge_read","knowledge_write"]"#)
+        .bind("grt_caller_writer")
+        .execute(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+        .await
+        .expect("the writer's restricted grant");
+
+    // The writer imports its own sources: a receipt answers only the requester that wrote it.
+    let import = ok(writer
+        .import_source_documents(
+            "batch.nonadmin",
+            &[SourceDocumentInput {
+                bytes: DOC_A.to_owned(),
+                path: None,
+            }],
+        )
+        .await)
+    .result;
+    ok(writer
+        .start_production(&ProductionStart {
+            run_id: "run.nonadmin".to_owned(),
+            import: import.clone(),
+            source_note: None,
+        })
+        .await);
+    let mut finished = None;
+    for _ in 0..200 {
+        match ok(writer.ingest_step("run.nonadmin").await) {
+            IngestStep::Finished(status) => {
+                finished = Some(status);
+                break;
+            }
+            IngestStep::Needs(request) => {
+                let reply = scripted(&request);
+                ok(writer
+                    .ingest_answer("run.nonadmin", &request.call_id, &reply)
+                    .await);
+            }
+        }
+    }
+    assert_eq!(
+        finished.expect("the run finishes").state,
+        journal::STATE_COMPLETED
+    );
+
+    let record_id: String = sqlx::query_scalar(
+        "SELECT json_extract(record_ids_json, '$[0]') FROM ingest_proposals \
+         WHERE space_id = ? AND requester = 'caller_writer' AND outcome = 'committed'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+    .await
+    .expect("the writer's committed origin");
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM memory_records WHERE record_id = ?")
+            .bind(&record_id)
+            .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+            .await
+            .expect("the committed record's revision");
+    let delete: MemoryRecordsDeleteRequest = serde_json::from_value(json!({
+        "space_id": fixture.mind.as_str(),
+        "record_id": record_id.as_str(),
+        "expected_revision": revision,
+        "idempotency_key": "del-nonadmin",
+    }))
+    .expect("a record deletion request");
+    ok(writer.delete_record(&delete).await);
+
+    // The caller holds no subject admin, so the record read still hides the tombstone.
+    let get: MemoryRecordsGetRequest = serde_json::from_value(json!({
+        "space_id": fixture.mind.as_str(),
+        "record_id": record_id.as_str(),
+    }))
+    .expect("a record read request");
+    assert_eq!(
+        refused(writer.get_record(&get).await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // Its own completed run still reports the committed id, recovered from the store's marker
+    // rather than from a record read the writer is not admitted to.
+    let contributions = ok(writer.run_contributions("run.nonadmin").await);
+    assert_eq!(contributions.memory_record_ids.len(), 1);
+    assert_eq!(contributions.memory_record_ids[0], record_id);
+
+    // A physically gone row is still an unverifiable origin, not a permitted deletion.
+    sqlx::query("DELETE FROM memory_records WHERE record_id = ?")
+        .bind(&record_id)
+        .execute(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+        .await
+        .expect("delete the committed record");
+    assert_eq!(
+        refused(writer.run_contributions("run.nonadmin").await).code,
+        SpokeRejectCode::InternalError
+    );
+
+    // A revoked writer is the fixed denial before any contribution row is read.
+    sqlx::query("UPDATE memory_grants SET revoked_at = '2026-12-01T00:00:00Z' WHERE grant_id = ?")
+        .bind("grt_caller_writer")
+        .execute(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+        .await
+        .expect("revoke the writer's grant");
+    assert_eq!(
+        refused(writer.run_contributions("run.nonadmin").await).code,
         SpokeRejectCode::NotAuthorized
     );
 }

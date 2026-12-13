@@ -554,17 +554,26 @@ impl<'a> Session<'a> {
                     ItemFamily::Memory => memory.push(item.item_id().to_owned()),
                     ItemFamily::Knowledge => knowledge.push(item.item_id().to_owned()),
                 },
-                // A later legitimate delete keeps the committed identity in the list; any other
-                // unreadable origin would silently shorten it, so the run refuses instead.
-                SpokeResult::Ok(None) => match AdmittedItem::tombstoned(self.mind, item_id).await {
-                    SpokeResult::Ok(true) => memory.push(item_id.clone()),
-                    SpokeResult::Ok(false) => {
-                        return Err(internal_reject(format!(
-                            "the journal committed {item_id}, which this Mind cannot read back"
-                        )))
+                // The store's own marker decides, not a record read the caller may not be
+                // admitted to: a permitted delete keeps the committed id in the list, while a
+                // gone or unverifiable origin would silently shorten it and the run refuses.
+                SpokeResult::Ok(None) => {
+                    match journal::record_tombstone(
+                        &self.authority.connection,
+                        &self.space_id,
+                        item_id,
+                    )
+                    .await
+                    {
+                        SpokeResult::Ok(Some(true)) => memory.push(item_id.clone()),
+                        SpokeResult::Ok(_) => {
+                            return Err(internal_reject(format!(
+                                "the journal committed {item_id}, which this Mind cannot read back"
+                            )))
+                        }
+                        SpokeResult::Reject(reject) => return Err(reject),
                     }
-                    SpokeResult::Reject(reject) => return Err(reject),
-                },
+                }
                 SpokeResult::Reject(reject) => return Err(reject),
             }
         }
