@@ -36,7 +36,16 @@ pub const STATE_PENDING: &str = "pending";
 pub const STATE_FAILED: &str = "failed";
 /// Every chunk and every proposal of the run reached a terminal outcome.
 pub const STATE_COMPLETED: &str = "completed";
-/// The run ended with work that is still open or uncertain.
+/// The attempt ended without full terminal accounting.
+///
+/// Under the exclusive perspective contract this state is terminal for the attempt: it releases
+/// the guard, ranks with the finished runs and is never resumed under the same run id. The
+/// exclusive driver must not journal it while a retryable proposal or an unsynthesized judgment
+/// remains; such a run stays nonterminal and is resumed under its id, and a later attempt over
+/// closed work journals a new run id and reuses the documents an earlier attempt settled.
+///
+/// A v1 run keeps its v1 semantics: `partial` is the ended state of a pass that may still leave
+/// held, uncertain or unfinished work, and `resume_ingest` may continue that same run id.
 pub const STATE_PARTIAL: &str = "partial";
 
 /// `details.reason` of the refusal [`start_exclusive`] answers while another run of its
@@ -192,6 +201,13 @@ pub async fn start(
 /// methodology that is not the new contract's keeps its former behavior through [`start`]. An
 /// abandoned run of this methodology has no live owner to release it, so a trusted store owner
 /// settles it offline through [`abandon_run_offline`]; no ordinary caller releases a run.
+///
+/// Under this exclusive contract only an unfinished run holds the slot: `completed`, `failed` and
+/// `partial` are all terminal. `partial` closes the attempt, so the driver must never finish a run
+/// that way while a retryable proposal or an unsynthesized judgment remains. Such a run stays
+/// nonterminal and resumable under this id; only work whose attempt genuinely ended is retried by
+/// journaling a new run. The v1 driver keeps its own `resume_ingest` path and never takes this
+/// slot.
 pub async fn start_exclusive(
     connection: &ConnectionHandle,
     space_id: &str,
@@ -399,6 +415,9 @@ async fn start_run(
 
 /// Whether any requester has a run of `methodology_version` on this Mind that is not terminal.
 ///
+/// `completed`, `failed` and `partial` are terminal for this guard. A run finished as `partial`
+/// never holds the exclusive slot, so it does not count as unfinished work here. A v1 `partial`
+/// run may still be resumed by the v1 driver under the same id; that path does not use this probe.
 /// The answer is one boolean: no other run's identifier crosses this boundary, and a Mind whose
 /// runs all finished answers exactly what a Mind that never hosted one answers.
 pub async fn has_unfinished_run(
@@ -417,7 +436,9 @@ pub async fn has_unfinished_run(
 }
 
 /// Whether a run of this methodology on the Mind has not reached a terminal state; shared by
-/// [`has_unfinished_run`] and the guard inside [`start_exclusive`].
+/// [`has_unfinished_run`] and the guard inside [`start_exclusive`]. `partial` is terminal for the
+/// exclusive guard even though the held or refused work it names stays in the journal; the v1
+/// driver's own resume path does not read this probe.
 async fn unfinished_run(
     connection: &mut SqliteConnection,
     space_id: &str,
@@ -458,10 +479,21 @@ type RunSummaryRow = (String, String, String, i64, i64);
 /// This requester's runs on one Mind, at most [`RUN_LIST_LIMIT`].
 ///
 /// The listing is scoped to the Mind and the requester: another requester's run, even under the
-/// same run id, never appears. The unfinished run whose own manifest names `methodology_version`
-/// comes first, so the one run a mixed v1/v2 Mind must resume stays listed even when newer runs of
-/// either state outnumber the bound; every other run follows newest first. The order and the bound
-/// choose the runs before any document count is computed, so an out-of-window run costs nothing.
+/// same run id, never appears. Under the exclusive perspective contract the unfinished run whose
+/// own manifest names `methodology_version` comes first, so the exclusive run a mixed v1/v2 Mind
+/// must resume stays listed even when newer runs of either state outnumber the bound; every other
+/// run follows newest first. The order and the bound choose the runs before any document count is
+/// computed, so an out-of-window run costs nothing.
+///
+/// Only a nonterminal run of `methodology_version` is a resume candidate under that contract.
+/// `completed`, `failed` and `partial` are terminal for the rank and merely follow newest first,
+/// so a closed attempt may fall past the bound while its manifest and counts stay readable in the
+/// journal. The exclusive driver must therefore never finish a run as `partial` while a retryable
+/// proposal or unsynthesized work remains: it stays nonterminal and is the protected entry.
+///
+/// A v1 run keeps its v1 semantics. A v1 `partial` run with held, uncertain or unfinished work can
+/// still be resumed by `resume_ingest` under the same id, but it ranks with the terminal runs and
+/// may fall past this bound; this listing never promised otherwise for the v1 half.
 /// A document counts as settled when each of its chunks reached `committed` or `rejected` and no
 /// proposal of those chunks is retryable.
 pub async fn runs(
@@ -556,6 +588,13 @@ pub struct SourcePin<'a> {
 /// that pinned other bytes, holds no chunk for the source, is still unfinished, or belongs to
 /// another methodology leaves the source out, so a merely present or matched-but-unsettled source
 /// is never reported analyzed. One statement answers the whole batch.
+///
+/// **No disclosure filter.** This is an internal journal read: it sees every requester's terminal
+/// run in the space and returns only document ids, never a run id, a requester or a chunk. A caller
+/// must pass only document ids the calling principal may currently see (the runtime projection
+/// consults the document disclosure record first), so a hidden candidate never reaches this read.
+/// For such a visible document the answer is deliberately document-level: another requester's
+/// finished run does satisfy the settled bit, and this function never exposes who ran it.
 pub async fn analyzed_sources(
     connection: &ConnectionHandle,
     space_id: &str,
@@ -1367,6 +1406,171 @@ fn proposal_of(columns: ProposalColumns) -> Option<ProposalRow> {
     })
 }
 
+/// The most committed-fact candidates one candidate page answers.
+pub const SETTLED_FACT_PAGE: i64 = 32;
+
+/// One candidate committed fact of this Mind's perspective journal: the settled artifact's id and
+/// the text settlement wrote. The run, the requester and every other row member stay in the
+/// store, so a reader never learns whose writer settled it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettledFact {
+    pub record_id: String,
+    pub text: String,
+}
+
+/// Where the next candidate page resumes: the newest row the previous page answered.
+///
+/// The cursor is opaque and only the candidate read interprets it. Its hidden members are the
+/// sort key `(updated_at, requester, run_id, proposal_id)`: a proposal id is unique only inside one
+/// writer's run (`PRIMARY KEY (space_id, requester, run_id, proposal_id)`), so two writers or two
+/// runs can hold the same id at the same instant and the cursor must name the whole row.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SettledFactCursor {
+    updated_at: String,
+    requester: String,
+    run_id: String,
+    proposal_id: String,
+}
+
+/// The predicates every candidate read shares: this Mind's committed, non-retryable perspective
+/// proposals that name a settled artifact.
+macro_rules! committed_facts {
+    () => {
+        "FROM ingest_proposals p \
+         JOIN ingest_runs r ON r.space_id = p.space_id AND r.requester = p.requester \
+                           AND r.run_id = p.run_id \
+         WHERE p.space_id = ? \
+           AND p.outcome = 'committed' AND p.retryable = 0 \
+           AND (p.action IS NULL OR p.action <> 'reject') \
+           AND json_type(p.record_ids_json, '$[0]') = 'text' \
+           AND json_extract(r.manifest_json, '$.methodology_version') = ?"
+    };
+}
+
+/// The newest page of committed facts, continued strictly after the previous page's newest row.
+///
+/// The sort key is the complete row identity plus the settlement write time, so equal instants
+/// and equal proposal ids across writers or runs still answer each row exactly once.
+const SETTLED_FACTS_PAGE: &str = concat!(
+    "SELECT json_extract(p.record_ids_json, '$[0]') AS record_id, p.text AS text, \
+            p.updated_at AS updated_at, p.requester AS requester, p.run_id AS run_id, \
+            p.proposal_id AS proposal_id ",
+    committed_facts!(),
+    " AND (? IS NULL OR (p.updated_at, p.requester, p.run_id, p.proposal_id) < (?, ?, ?, ?)) \
+     ORDER BY p.updated_at DESC, p.requester DESC, p.run_id DESC, p.proposal_id DESC LIMIT ?"
+);
+
+/// One committed fact by its settled artifact's id, the newest settlement of it first.
+const SETTLED_FACT_BY_ID: &str = concat!(
+    "SELECT json_extract(p.record_ids_json, '$[0]') AS record_id, p.text AS text, \
+            p.updated_at AS updated_at, p.requester AS requester, p.run_id AS run_id, \
+            p.proposal_id AS proposal_id ",
+    committed_facts!(),
+    " AND json_extract(p.record_ids_json, '$[0]') = ? \
+     ORDER BY p.updated_at DESC, p.requester DESC, p.run_id DESC, p.proposal_id DESC LIMIT 1"
+);
+
+/// One bounded page of this Mind's committed facts, newest settlement first.
+///
+/// The page is space-wide: the artifacts another writer settled in this Mind are candidates here
+/// too, because the caller's own live read of each artifact decides whether it can be admitted.
+/// Ordering is each proposal's own settlement write time, then the row identity, so ties — even a
+/// repeated proposal id across writers or runs — are deterministic. A page never materialises the
+/// whole journal: the cursor continues strictly after the newest row the previous page answered,
+/// and the run list, the run ids and the requesters never leave this function.
+pub async fn settled_facts(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    after: Option<&SettledFactCursor>,
+) -> SpokeResult<(Vec<SettledFact>, Option<SettledFactCursor>)> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let cursor = after.map(|cursor| {
+        (
+            cursor.updated_at.as_str(),
+            cursor.requester.as_str(),
+            cursor.run_id.as_str(),
+            cursor.proposal_id.as_str(),
+        )
+    });
+    let rows: Result<Vec<SettledFactColumns>, sqlx::Error> = sqlx::query_as(SETTLED_FACTS_PAGE)
+        .bind(space_id)
+        .bind(PERSPECTIVE_METHODOLOGY_VERSION)
+        .bind(cursor.map(|cursor| cursor.0))
+        .bind(cursor.map(|cursor| cursor.0))
+        .bind(cursor.map(|cursor| cursor.1))
+        .bind(cursor.map(|cursor| cursor.2))
+        .bind(cursor.map(|cursor| cursor.3))
+        .bind(SETTLED_FACT_PAGE)
+        .fetch_all(&mut *lease)
+        .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return storage(),
+    };
+    let next = if rows.len() as i64 == SETTLED_FACT_PAGE {
+        rows.last().map(|row| SettledFactCursor {
+            updated_at: row.updated_at.clone(),
+            requester: row.requester.clone(),
+            run_id: row.run_id.clone(),
+            proposal_id: row.proposal_id.clone(),
+        })
+    } else {
+        None
+    };
+    SpokeResult::Ok((
+        rows.into_iter()
+            .map(|row| SettledFact {
+                record_id: row.record_id,
+                text: row.text,
+            })
+            .collect(),
+        next,
+    ))
+}
+
+/// One committed fact of this Mind by the settled artifact's id, whatever run or writer settled it.
+///
+/// Another Mind's artifact, a pending, retryable or rejected proposal and a row of another
+/// methodology answer `None`, exactly like an id nothing settled.
+pub async fn settled_fact(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    record_id: &str,
+) -> SpokeResult<Option<SettledFact>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let row: Result<Option<SettledFactColumns>, sqlx::Error> = sqlx::query_as(SETTLED_FACT_BY_ID)
+        .bind(space_id)
+        .bind(PERSPECTIVE_METHODOLOGY_VERSION)
+        .bind(record_id)
+        .fetch_optional(&mut *lease)
+        .await;
+    match row {
+        Ok(Some(row)) => SpokeResult::Ok(Some(SettledFact {
+            record_id: row.record_id,
+            text: row.text,
+        })),
+        Ok(None) => SpokeResult::Ok(None),
+        Err(_) => storage(),
+    }
+}
+
+/// The candidate columns both reads select.
+#[derive(sqlx::FromRow)]
+struct SettledFactColumns {
+    record_id: String,
+    text: String,
+    updated_at: String,
+    requester: String,
+    run_id: String,
+    proposal_id: String,
+}
+
 /// Persist the complete report in the same statement that marks the run terminal.
 pub async fn finish(
     connection: &ConnectionHandle,
@@ -1414,6 +1618,11 @@ pub async fn finish(
 /// finished or absent run, another requester's run under the same id and a run journaled under
 /// another methodology match no row and answer one refusal, so a stale replacement is never
 /// touched and nothing about a foreign run is revealed.
+///
+/// `completed`, `failed` and `partial` are terminal for this release: a run finished as `partial`
+/// already closed its exclusive attempt, so this release never revives or reopens it. It settles
+/// only the run that still holds the exclusive slot; a v1 `partial` run is not this contract's
+/// target and keeps its v1 resume path.
 pub async fn abandon_run_offline(
     connection: &ConnectionHandle,
     key: RunKey<'_>,

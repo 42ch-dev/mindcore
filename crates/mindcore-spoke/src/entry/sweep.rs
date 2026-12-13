@@ -583,6 +583,10 @@ pub(crate) enum Settlement {
 /// call it — and the two differ only in patience: a caller that owes an answer waits, a background
 /// pass waits [`SETTLEMENT_FENCE_WAIT`] and then answers [`Settlement::Busy`] instead of queueing
 /// behind a writer or counting a failure. Only a fence that cannot be opened at all is an error.
+///
+/// `metadata` is the declarations the caller still holds. The gate's replay passes them; the
+/// background pass has none, so a publication it settles records no display path and only the
+/// owner's replay can fill it. The receipt itself is still written.
 pub(crate) async fn settle_tenant(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
@@ -740,7 +744,9 @@ fn decided_i2_plan(
 /// Transaction I2 for one decided batch, executed by the settlement worker after its fence.
 ///
 /// The worker already owns the tenant's connection, so I2 runs on that lease instead of
-/// reacquiring the handle it is holding.
+/// reacquiring the handle it is holding. Only the declarations `metadata` carries are written: a
+/// background settlement passes none, so a crash-recovered publication keeps no display path
+/// until the owner's replay fills it.
 fn settle_decided(
     store: &GitDocumentStore,
     lease: &mut mindcore_sqlite::ConnectionLease,
@@ -796,17 +802,32 @@ fn settle_decided(
 /// A `None` attempt never reached the store, so R1/R2 are skipped and R3 alone releases the row. An
 /// attempt this store never issued has no marker and no staging set, so nothing can publish and R3
 /// is the whole release.
+///
+/// The release holds no declaration — the intent row names no anchor — so a publication it settles
+/// records no display path; only the owner's replay fills it.
 pub async fn release(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
     observed: &WriteIntent,
 ) -> SpokeResult<Release> {
-    release_holding(connection, store, observed, None, FenceWait::Wait, None).await
+    release_holding(
+        connection,
+        store,
+        observed,
+        None,
+        FenceWait::Wait,
+        None,
+        &[],
+    )
+    .await
 }
 
 /// The background pass's release: it waits for the tenant exclusion with the same bounded patience
 /// a settlement uses, and answers [`Release::Skipped`] when it cannot have it, so one held writer
 /// never stalls a sweep or its shutdown.
+///
+/// It holds no declaration, so a publication it settles records no display path; only the owner's
+/// replay fills it.
 pub(crate) async fn release_background(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
@@ -820,6 +841,7 @@ pub(crate) async fn release_background(
         None,
         FenceWait::Skip,
         Some(deadline),
+        &[],
     )
     .await
 }
@@ -829,6 +851,11 @@ pub(crate) async fn release_background(
 /// A publication that refused after it installed its attempt still holds the exclusion and the
 /// registration: re-acquiring the exclusion here would deadlock the tenant against itself, and
 /// dropping it first would open the rollback-to-I3 window the exclusion exists for.
+///
+/// `metadata` carries the declarations the caller still holds: a release that settles a proven
+/// publication writes their rows in the receipt's own transaction, so the path is durable in this
+/// recovery cycle. A sweep has no declaration to pass — the intent row names no anchor — and its
+/// settlement leaves the row to the owner's replay, which fills it from the request it re-sends.
 pub(crate) async fn release_holding(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
@@ -836,6 +863,7 @@ pub(crate) async fn release_holding(
     held: Option<mindcore_knowledge::store::StoreOwnership>,
     wait: FenceWait,
     deadline: Option<std::time::Instant>,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<Release> {
     if let Some(answer) = ReleaseCleanup::terminal(observed) {
         return SpokeResult::Ok(answer);
@@ -911,8 +939,9 @@ pub(crate) async fn release_holding(
     // ownership for their whole duration: a caller that disappears cannot release the exclusion
     // or the connection while the cleanup still owes SQL.
     let observed = observed.clone();
+    let metadata = metadata.to_vec();
     match super::git_job(store, move |store| {
-        release_with_ownership(store, &mut { lease }, &observed, ownership, &[])
+        release_with_ownership(store, &mut { lease }, &observed, ownership, &metadata)
     })
     .await
     {

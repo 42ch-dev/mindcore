@@ -3372,7 +3372,7 @@ pub async fn write_document_metadata_row_in(
 /// The row's own revision is the compare-and-swap base: a row that moved under the read answers
 /// stale instead of overwriting the fields that moved with it. `false` answers a row that already
 /// carries an anchor — the first admitted declaration is the one the document keeps.
-pub async fn fill_source_anchor_in(
+pub(crate) async fn fill_source_anchor_in(
     conn: &mut SqliteConnection,
     collection: &str,
     entry_id: &str,

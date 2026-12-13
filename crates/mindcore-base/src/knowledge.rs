@@ -106,6 +106,44 @@ pub fn carries_source_anchor(entry: &KnowledgeEntry) -> bool {
     })
 }
 
+/// The public display path's byte bound (`integration.md` §4): a relative, `/`-separated display
+/// path is at most this many bytes.
+pub const DISPLAY_PATH_BYTES: usize = 1_024;
+
+/// The public source display path the contract promises, or the reason it is not one.
+///
+/// The value is display metadata only — never a filesystem path, never resolved and never used for
+/// IO. It is relative and `/`-separated, at most [`DISPLAY_PATH_BYTES`] bytes, with no control
+/// character, no empty, `.` or `..` segment, no backslash and no root or drive prefix. Both the
+/// public import that declares it and the receipt-bound write that carries it apply this one rule.
+pub fn validate_display_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("the display path is empty");
+    }
+    if path.len() > DISPLAY_PATH_BYTES {
+        return Err("the display path is more than 1,024 bytes");
+    }
+    if path.chars().any(char::is_control) {
+        return Err("the display path carries a control character");
+    }
+    if path.contains('\\') {
+        return Err("the display path carries a backslash");
+    }
+    if path.starts_with('/') {
+        return Err("the display path is absolute");
+    }
+    if path.as_bytes().get(1) == Some(&b':') {
+        return Err("the display path names a drive");
+    }
+    if path
+        .split('/')
+        .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        return Err("the display path carries an empty, current or parent segment");
+    }
+    Ok(())
+}
+
 /// Whether a public Fact put of `entry` must be refused for want of its source anchor, judged
 /// against the stored row.
 ///
