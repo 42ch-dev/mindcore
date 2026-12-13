@@ -318,6 +318,7 @@ async function settle(
     }
     seen.add(candidate.path);
     if (kept.length >= MAX_DOCUMENTS) {
+      truncated = true;
       excluded.push(exclusion(candidate.path, candidate.bytes, "entries"));
       continue;
     }
