@@ -7,15 +7,12 @@
 //! most 4,096 bytes each, cut on lines where that keeps the text and on UTF-8 scalar boundaries
 //! where a long paragraph would otherwise be dropped.
 //!
-//! Every access decision is journaled once per document and run after validation; a decision other
-//! than `none` first needs at least one quoted receipt that occurs exactly once in the pinned
-//! document, and `none` carries no quote. The module compares no dates and matches no perspective
-//! name or alias in text: it checks where a quote is written, and whether the quoted material
-//! belongs to the perspective stays the reviewer's question. No provider is called here, so a
-//! refused decision leaves the document undecided and the documents leg never starts for it.
-//!
-//! The documents leg lives in the sibling `documents` module and is re-exported here at its
-//! original paths; its tests live in the private `documents_tests` module.
+//! Every validated decision is journaled once per document; a decision other than `none` is run
+//! only after at least one quoted receipt occurs exactly once in the pinned document, and `none`
+//! carries no quote. The module compares no dates and matches no perspective name or alias in
+//! text: it checks where a quote is written, and whether the quoted material belongs to the
+//! perspective stays the reviewer's question. No provider is called here, so a refused decision
+//! leaves the document undecided and the document leg never starts for it.
 
 use std::sync::LazyLock;
 
