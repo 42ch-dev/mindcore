@@ -7,8 +7,10 @@
 use std::path::Path;
 
 use mindcore_nshm::{
-    CreateMindOptions, MindHandle, MindStatusKind, MindcoreClient, OpenClientOptions, ProfileInput,
-    RefusalProbe, SpokeRejectCode,
+    CreateMindOptions, DocumentImportRequest, GrantIssueInput, GrantRevokeInput, MindHandle,
+    MindStatusKind, MindcoreClient, OpenClientOptions, PassageRequest, ProfileInput, RefusalProbe,
+    SourceDocumentInput, SourceIdentityQuery, SpokeRejectCode, WriteOperationKind,
+    WriteReceiptState,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -205,6 +207,43 @@ async fn a_profile_is_saved_once_read_by_its_owner_and_refused_elsewhere() {
             .is_none()
     );
 
+    // The same bounds, at their inclusive edge, are accepted and read back.
+    create(&client, "mind_bounds").await;
+    let term = "长".repeat(200);
+    let bounded = MindcoreClient::save_profile(
+        client.clone(),
+        "mind_bounds".to_owned(),
+        ProfileInput {
+            name: "限界".to_owned(),
+            tags: vec![term.clone(); 16],
+            description: Some("简".repeat(2_000)),
+            aliases: vec![term; 32],
+        },
+    )
+    .await
+    .expect("a definition at every bound is accepted");
+    assert_eq!(bounded.tags.len(), 16);
+    assert_eq!(bounded.aliases.len(), 32);
+    assert_eq!(bounded.tags[0].chars().count(), 200);
+    assert_eq!(
+        bounded
+            .description
+            .as_deref()
+            .map(str::chars)
+            .map(Iterator::count),
+        Some(2_000)
+    );
+    let bounded_handle = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_bounds".to_owned())
+            .await
+            .expect("the bounded Mind opens"),
+    );
+    let bounded_read = MindHandle::profile(bounded_handle)
+        .await
+        .expect("the bounded definition reads")
+        .expect("the bounded definition is there");
+    assert_eq!(bounded_read.profile_digest, bounded.profile_digest);
+
     // The saved definition reads back through the handle exactly as the authority stored it.
     let saved = MindcoreClient::save_profile(
         client.clone(),
@@ -325,6 +364,488 @@ async fn a_profile_is_saved_once_read_by_its_owner_and_refused_elsewhere() {
     MindcoreClient::close(stranger)
         .await
         .expect("the stranger's client closes");
+}
+
+/// The station log every source test imports, its pathless companion and the declared path.
+const PLAIN: &str = "# 站务记录\n\n10 月 22 日，白湖科考站在站务会议上记下了松树的结实情况。\n";
+const WEATHER: &str = "观测记录 · 10 月 20 日：晴，-6℃。\n";
+const SOURCE_PATH: &str = "notes/station.md";
+
+/// One source as the host hands it over.
+fn source(bytes: &str, path: Option<&str>) -> SourceDocumentInput {
+    SourceDocumentInput {
+        bytes: bytes.to_owned(),
+        path: path.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn source_identity_import_and_reads_follow_the_authority() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+    create(&client, "mind_sources").await;
+    create(&client, "mind_bystander").await;
+    let handle = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_sources".to_owned())
+            .await
+            .expect("the handle opens"),
+    );
+    let bystander = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_bystander".to_owned())
+            .await
+            .expect("the other handle opens"),
+    );
+    let batch = || SourceIdentityQuery {
+        documents: vec![source(PLAIN, Some(SOURCE_PATH)), source(WEATHER, None)],
+    };
+
+    // Unseen: the identity comes from the bytes alone, and neither disposition is guessed.
+    let unseen = MindHandle::source_identities(handle.clone(), batch())
+        .await
+        .expect("the identity query answers");
+    assert_eq!(unseen.len(), 2);
+    let main = &unseen[0];
+    assert!(!main.present, "a new batch is not present yet");
+    assert!(!main.analyzed, "nothing has analyzed it yet");
+    assert!(main.entry_id.starts_with("spec."));
+    assert_eq!(main.digest.len(), 64);
+    assert_eq!(main.entry_id, format!("spec.{}", &main.digest[..32]));
+    assert_ne!(unseen[1].digest, main.digest);
+
+    // A fresh import commits both documents, and each path is the durable read, not an echo.
+    let fresh = MindHandle::import_documents(
+        handle.clone(),
+        DocumentImportRequest {
+            batch_id: "batch-one".to_owned(),
+            documents: vec![source(PLAIN, Some(SOURCE_PATH)), source(WEATHER, None)],
+        },
+    )
+    .await
+    .expect("the batch imports");
+    assert_eq!(fresh.receipt.state, WriteReceiptState::Committed);
+    assert!(
+        !fresh.receipt.replayed,
+        "a first publication is not a replay"
+    );
+    assert_eq!(fresh.receipt.idempotency_key, "batch-one");
+    assert_eq!(fresh.receipt.receipt_id, fresh.request_id);
+    assert_eq!(
+        fresh.receipt.request_digest.as_deref(),
+        Some(fresh.request_digest.as_str())
+    );
+    assert_eq!(
+        fresh.receipt.provenance.operation,
+        WriteOperationKind::KnowledgeDocumentWrite
+    );
+    assert_eq!(
+        fresh.receipt.provenance.artifact_ids,
+        vec![main.entry_id.clone(), unseen[1].entry_id.clone()]
+    );
+    assert_eq!(fresh.receipt.outcomes.len(), 2);
+    assert!(
+        fresh
+            .receipt
+            .outcomes
+            .iter()
+            .all(|outcome| outcome.published)
+    );
+    assert_eq!(fresh.request_digest.len(), 64);
+    assert_eq!(fresh.documents.len(), 2);
+    assert_eq!(fresh.documents[0].entry_id, main.entry_id);
+    assert_eq!(fresh.documents[0].digest, main.digest);
+    assert_eq!(fresh.documents[0].version, 1);
+    assert_eq!(
+        fresh.documents[0].path.as_deref(),
+        Some(SOURCE_PATH),
+        "the declared path rides the durable read"
+    );
+    assert_eq!(
+        fresh.documents[1].path, None,
+        "a pathless document answers no path"
+    );
+
+    // Present but not analyzed: presence never stands in for analysis.
+    let present = MindHandle::source_identities(handle.clone(), batch())
+        .await
+        .expect("the identity query answers again");
+    assert!(present[0].present);
+    assert!(!present[0].analyzed, "no finished run settled it");
+    assert!(present[1].present);
+
+    // The same batch replays the retained receipt; the verdict is the gate's own.
+    let replay = MindHandle::import_documents(
+        handle.clone(),
+        DocumentImportRequest {
+            batch_id: "batch-one".to_owned(),
+            documents: vec![source(PLAIN, Some(SOURCE_PATH)), source(WEATHER, None)],
+        },
+    )
+    .await
+    .expect("the same batch replays");
+    assert!(replay.receipt.replayed, "the retained receipt replays");
+    assert_eq!(replay.request_id, fresh.request_id);
+    assert_eq!(replay.request_digest, fresh.request_digest);
+    assert_eq!(replay.receipt.receipt_id, fresh.receipt.receipt_id);
+    assert_eq!(replay.documents[0].path, fresh.documents[0].path);
+
+    // Changed content under the same key conflicts; another batch cannot replace the document.
+    let (code, _, _) = refusal(
+        MindHandle::import_documents(
+            handle.clone(),
+            DocumentImportRequest {
+                batch_id: "batch-one".to_owned(),
+                documents: vec![source("# 别的记录\n", Some(SOURCE_PATH))],
+            },
+        )
+        .await
+        .expect_err("a changed request under the key is refused"),
+    );
+    assert_eq!(code, "IDEMPOTENCY_CONFLICT");
+    let (code, _, _) = refusal(
+        MindHandle::import_documents(
+            handle.clone(),
+            DocumentImportRequest {
+                batch_id: "batch-two".to_owned(),
+                documents: vec![source(PLAIN, Some(SOURCE_PATH))],
+            },
+        )
+        .await
+        .expect_err("an occupied document is refused"),
+    );
+    assert_eq!(code, "KNOWLEDGE_ENTRY_ALREADY_EXISTS");
+
+    // A named version and the current head answer the same first version.
+    let named = MindHandle::read_source(handle.clone(), main.entry_id.clone(), Some(1))
+        .await
+        .expect("the named version reads");
+    assert_eq!(named.version, 1);
+    assert_eq!(named.bytes, PLAIN);
+    assert_eq!(named.path.as_deref(), Some(SOURCE_PATH));
+    let current = MindHandle::read_source(handle.clone(), main.entry_id.clone(), None)
+        .await
+        .expect("the current head reads");
+    assert_eq!(current.version, 1);
+    assert_eq!(current.bytes, PLAIN);
+    assert_eq!(current.path.as_deref(), Some(SOURCE_PATH));
+
+    // One passage is cut from the pinned bytes, with the document's own path.
+    let head_end = PLAIN.find('\n').expect("the first line ends") as u64;
+    let passage = MindHandle::source_passage(
+        handle.clone(),
+        PassageRequest {
+            entry_id: main.entry_id.clone(),
+            version: 1,
+            byte_start: 0,
+            byte_end: head_end,
+        },
+    )
+    .await
+    .expect("the passage cuts");
+    assert_eq!(passage.text, "# 站务记录");
+    assert_eq!(passage.path.as_deref(), Some(SOURCE_PATH));
+
+    // Every span that is not inside the pinned bytes on character boundaries is refused.
+    let inside = PLAIN.find('站').expect("the log names the station") as u64;
+    for (byte_start, byte_end) in [
+        (0, 0),
+        (2, 1),
+        (0, PLAIN.len() as u64 + 1),
+        (inside + 1, inside + 3),
+    ] {
+        let (code, message, details) = refusal(
+            MindHandle::source_passage(
+                handle.clone(),
+                PassageRequest {
+                    entry_id: main.entry_id.clone(),
+                    version: 1,
+                    byte_start,
+                    byte_end,
+                },
+            )
+            .await
+            .expect_err("a span outside the pinned characters is refused"),
+        );
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(details["reason"], "PASSAGE_INVALID", "{message}");
+    }
+
+    // Another Mind never sees this one's sources, and an absent document is one absence.
+    let elsewhere = MindHandle::source_identities(bystander.clone(), batch())
+        .await
+        .expect("the other Mind answers its own view");
+    assert!(
+        elsewhere
+            .iter()
+            .all(|identity| !identity.present && !identity.analyzed)
+    );
+    let (code, _, _) = refusal(
+        MindHandle::read_source(bystander.clone(), main.entry_id.clone(), None)
+            .await
+            .expect_err("another Mind cannot read the source"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+    let (code, _, _) = refusal(
+        MindHandle::source_passage(
+            bystander.clone(),
+            PassageRequest {
+                entry_id: main.entry_id.clone(),
+                version: 1,
+                byte_start: 0,
+                byte_end: 1,
+            },
+        )
+        .await
+        .expect_err("another Mind cannot cut a passage"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+    let (code, _, _) = refusal(
+        MindHandle::read_source(handle.clone(), "spec.absent".to_owned(), None)
+            .await
+            .expect_err("an absent document is refused"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+
+    // The bytes, the path and the retained receipt all survive a cold reopen.
+    MindcoreClient::close(client.clone())
+        .await
+        .expect("the client closes");
+    let reopened = open(&root).await;
+    let handle = Instance::new(
+        MindcoreClient::open_mind(reopened.clone(), "mind_sources".to_owned())
+            .await
+            .expect("the handle reopens"),
+    );
+    let durable = MindHandle::read_source(handle.clone(), main.entry_id.clone(), None)
+        .await
+        .expect("the reopened read answers");
+    assert_eq!(durable.version, 1);
+    assert_eq!(durable.bytes, PLAIN);
+    assert_eq!(
+        durable.path.as_deref(),
+        Some(SOURCE_PATH),
+        "the path is durable, not a request echo"
+    );
+    let after = MindHandle::import_documents(
+        handle.clone(),
+        DocumentImportRequest {
+            batch_id: "batch-one".to_owned(),
+            documents: vec![source(PLAIN, Some(SOURCE_PATH)), source(WEATHER, None)],
+        },
+    )
+    .await
+    .expect("the batch re-reads after reopen");
+    assert!(
+        after.receipt.replayed,
+        "the retained receipt still stands after a cold reopen"
+    );
+    MindcoreClient::close(reopened)
+        .await
+        .expect("the client closes");
+}
+
+#[tokio::test]
+async fn source_bounds_and_live_revocation_refuse_before_any_read() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+    create(&client, "mind_guard").await;
+    let handle = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_guard".to_owned())
+            .await
+            .expect("the handle opens"),
+    );
+
+    // A batch over the module's own bound is refused before the authority reads a source.
+    let too_many: Vec<SourceDocumentInput> = (0..2_001)
+        .map(|index| source(&format!("note {index}\n"), None))
+        .collect();
+    let (code, _, details) = refusal(
+        MindHandle::source_identities(
+            handle.clone(),
+            SourceIdentityQuery {
+                documents: too_many,
+            },
+        )
+        .await
+        .expect_err("a batch over 2,000 is refused"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "SOURCE_INPUT_INVALID");
+    for path in [
+        "/etc/passwd".to_owned(),
+        "notes/../escape.md".to_owned(),
+        "notes/\u{7}name.md".to_owned(),
+        "a".repeat(1_025),
+    ] {
+        let (code, _, details) = refusal(
+            MindHandle::source_identities(
+                handle.clone(),
+                SourceIdentityQuery {
+                    documents: vec![source("a note\n", Some(&path))],
+                },
+            )
+            .await
+            .expect_err("a path outside the display bounds is refused"),
+        );
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(details["reason"], "SOURCE_PATH_INVALID");
+    }
+
+    // The inclusive path bound is accepted, and the document keeps that exact path.
+    let longest = "a".repeat(1_024);
+    let admitted = MindHandle::import_documents(
+        handle.clone(),
+        DocumentImportRequest {
+            batch_id: "batch-longest".to_owned(),
+            documents: vec![source("the long path\n", Some(&longest))],
+        },
+    )
+    .await
+    .expect("a 1,024-byte path is accepted");
+    assert_eq!(
+        admitted.documents[0].path.as_deref(),
+        Some(longest.as_str())
+    );
+
+    // A malformed batch key refuses before any byte is staged.
+    for key in [String::new(), "a".repeat(129), "batch\u{7}one".to_owned()] {
+        let (code, _, details) = refusal(
+            MindHandle::import_documents(
+                handle.clone(),
+                DocumentImportRequest {
+                    batch_id: key,
+                    documents: vec![source("a keyed note\n", None)],
+                },
+            )
+            .await
+            .expect_err("a malformed batch key is refused"),
+        );
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(details["reason"], "IDEMPOTENCY_KEY_INVALID");
+    }
+
+    // A caller with no grant cannot even open the Mind.
+    let (code, _, _) = refusal(
+        MindcoreClient::open_mind_as(
+            client.clone(),
+            "mind_guard".to_owned(),
+            "caller_two".to_owned(),
+        )
+        .await
+        .expect_err("a caller without a grant cannot open the Mind"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+
+    // A live grant reads and writes sources; its revocation refuses the next operation on the
+    // already-open handle, and the same handle's profile read no longer sees the Mind at all.
+    let issued = MindHandle::issue_grant(
+        handle.clone(),
+        GrantIssueInput {
+            principal_id: "cell_one".to_owned(),
+            capabilities: vec!["knowledge_read".to_owned(), "knowledge_write".to_owned()],
+            context_ids: None,
+            shared_access: None,
+            subject_id: None,
+            expires_at: None,
+            idempotency_key: "g-source-cell".to_owned(),
+        },
+    )
+    .await
+    .expect("the owner issues the cell grant");
+    let cell = Instance::new(
+        MindcoreClient::open_mind_as(
+            client.clone(),
+            "mind_guard".to_owned(),
+            "cell_one".to_owned(),
+        )
+        .await
+        .expect("the granted cell opens"),
+    );
+    let cell_document = MindHandle::import_documents(
+        cell.clone(),
+        DocumentImportRequest {
+            batch_id: "batch-cell".to_owned(),
+            documents: vec![source("the cell note\n", None)],
+        },
+    )
+    .await
+    .expect("the cell imports while its grant is live");
+    assert_eq!(cell_document.documents.len(), 1);
+    let live = MindHandle::source_identities(
+        cell.clone(),
+        SourceIdentityQuery {
+            documents: vec![source("the cell note\n", None)],
+        },
+    )
+    .await
+    .expect("the cell identifies while its grant is live");
+    assert!(live[0].present);
+
+    let revoked = MindHandle::revoke_grant(
+        handle.clone(),
+        GrantRevokeInput {
+            grant_id: issued.grant_id,
+            expected_revision: 1,
+            idempotency_key: "g-source-revoke".to_owned(),
+        },
+    )
+    .await
+    .expect("the owner revokes the grant");
+    assert!(revoked.revoked);
+    let (code, _, _) = refusal(
+        MindHandle::import_documents(
+            cell.clone(),
+            DocumentImportRequest {
+                batch_id: "batch-cell-late".to_owned(),
+                documents: vec![source("a late note\n", None)],
+            },
+        )
+        .await
+        .expect_err("a revoked grant refuses the import"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+    let (code, _, _) = refusal(
+        MindHandle::source_identities(
+            cell.clone(),
+            SourceIdentityQuery {
+                documents: vec![source("the cell note\n", None)],
+            },
+        )
+        .await
+        .expect_err("a revoked grant refuses identities"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+    let (code, _, _) = refusal(
+        MindHandle::read_source(
+            cell.clone(),
+            cell_document.documents[0].entry_id.clone(),
+            None,
+        )
+        .await
+        .expect_err("a revoked grant refuses the current read"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+    let (code, _, _) = refusal(
+        MindHandle::source_passage(
+            cell.clone(),
+            PassageRequest {
+                entry_id: cell_document.documents[0].entry_id.clone(),
+                version: 1,
+                byte_start: 0,
+                byte_end: 1,
+            },
+        )
+        .await
+        .expect_err("a revoked grant refuses a passage"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+    let (code, _, _) = refusal(
+        MindHandle::profile(cell)
+            .await
+            .expect_err("a revoked caller no longer sees the Mind"),
+    );
+    assert_eq!(code, "NOT_FOUND");
 }
 
 #[tokio::test]

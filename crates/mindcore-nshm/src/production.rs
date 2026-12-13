@@ -1,16 +1,29 @@
-//! The Mind's saved definition: one write when the host finishes setup, one read afterwards.
+//! The Mind's saved definition and its sources: the one profile write, and the source identity,
+//! import and versioned reads the new contract opens.
 //!
 //! The bounds integration contract §4 assigns to this module are enforced here, before any byte
-//! reaches the authority: at most 16 tags and 32 aliases of at most 200 characters each, and a
-//! description of at most 2,000 characters. The name's trimmed emptiness, the one-save rule and
-//! every refusal they raise stay the authority's.
+//! reaches the authority: at most 16 tags and 32 aliases of at most 200 characters each, a
+//! description of at most 2,000 characters, and at most 2,000 sources per query or import with a
+//! relative display path of at most 1,024 bytes. Every disposition the answers carry — `present`,
+//! `analyzed`, `replayed` and the current version — is the authority's own; nothing here infers
+//! storage state, and no name, id, key or version is guessed.
 
+use std::path::Path;
+
+use mindcore_runtime::ingest::{
+    SourceDocumentInput as RuntimeSourceDocument, SourceIdentityView as RuntimeSourceIdentity,
+};
 use mindcore_runtime::minds::{MindProfile, ProfileInput as RuntimeProfileInput};
-use mindcore_runtime::{CallerId, MindId, MindStore, minds};
-use nsh_core::element::{JsError, JsObject};
+use mindcore_runtime::{BatchReceipt, BatchState, CallerId, Mind, MindId, MindStore, minds};
+use nsh_core::JsonValue;
+use nsh_core::element::{JsError, JsObject, PropEnum};
+use serde_json::json;
 
-use crate::error::{invalid_input, resolve};
+use crate::error::{SpokeRejectCode, invalid_input, resolve};
 use crate::types::validate_text;
+use crate::write::{
+    WriteOperationKind, WriteProvenance, WriteReceipt, WriteReceiptState, WriteTargetOutcome,
+};
 
 /// The most tags one definition may carry.
 const MAX_TAGS: usize = 16;
@@ -20,6 +33,12 @@ const MAX_ALIASES: usize = 32;
 const MAX_TERM_CHARS: usize = 200;
 /// The most characters one description may carry.
 const MAX_DESCRIPTION_CHARS: usize = 2_000;
+/// The most sources one identity query or one import may carry.
+const MAX_DOCUMENTS: usize = 2_000;
+/// The most bytes one display path may carry.
+const MAX_PATH_BYTES: usize = 1_024;
+/// The most bytes one import's caller key may carry.
+const MAX_BATCH_BYTES: usize = 128;
 
 /// How the host saves one Mind's definition.
 #[derive(Debug, Clone, JsObject)]
@@ -146,4 +165,378 @@ pub(crate) async fn profile(
     let caller = CallerId::new(principal_id.to_owned());
     let saved = resolve(minds::profile(store, &caller, &MindId::new(mind_id.to_owned())).await)?;
     Ok(saved.map(ProfileView::of))
+}
+
+/// One source as the host supplies it: the exact UTF-8 text and an optional relative display path.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct SourceDocumentInput {
+    /// The exact UTF-8 source text.
+    pub bytes: String,
+    /// The relative display path the document declared, when it has one.
+    pub path: Option<String>,
+}
+
+/// The batch whose content identities the host asks for.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct SourceIdentityQuery {
+    /// The sources to identify, in the order their answers are wanted.
+    pub documents: Vec<SourceDocumentInput>,
+}
+
+/// One source's content identity and the two dispositions a caller acts on.
+#[derive(Debug, Clone, JsObject)]
+pub struct SourceIdentity {
+    /// The document gate's reserved id for these bytes.
+    pub entry_id: String,
+    /// The lowercase BLAKE3 of the exact source bytes.
+    pub digest: String,
+    /// Whether this Mind already holds a live document for that content.
+    pub present: bool,
+    /// Whether a finished perspective run settled every chunk of that pinned document.
+    pub analyzed: bool,
+}
+
+/// One batch of sources to import.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct DocumentImportRequest {
+    /// The caller key the batch is filed under.
+    pub batch_id: String,
+    /// The sources to admit, in declared order.
+    pub documents: Vec<SourceDocumentInput>,
+}
+
+/// One document an import committed.
+#[derive(Debug, Clone, JsObject)]
+pub struct AdmittedDocument {
+    /// The document gate's reserved id for these bytes.
+    pub entry_id: String,
+    /// The version the publication assigned.
+    pub version: u64,
+    /// The lowercase BLAKE3 of the exact admitted bytes.
+    pub digest: String,
+    /// The first relative display path the document declared, or null for a pathless document.
+    pub path: Option<String>,
+}
+
+/// What one import answered: the gate's operation identity and receipt, and the documents it
+/// committed in declared order.
+#[derive(Debug, Clone, JsObject)]
+pub struct DocumentImportResult {
+    /// The document gate request the sources came from.
+    pub request_id: String,
+    /// The request digest the gate bound.
+    pub request_digest: String,
+    /// The receipt the gate settled, including whether this call replayed a retained one.
+    pub receipt: WriteReceipt,
+    /// The committed documents in declared order, each with its durable display path.
+    pub documents: Vec<AdmittedDocument>,
+}
+
+/// One pinned source version as JS reads it.
+#[derive(Debug, Clone, JsObject)]
+pub struct SourceDocumentView {
+    /// The document gate's reserved id.
+    pub entry_id: String,
+    /// The pinned version this answer restored.
+    pub version: u64,
+    /// The exact UTF-8 bytes that version carries.
+    pub bytes: String,
+    /// The display path the document declared, or null for a pathless document.
+    pub path: Option<String>,
+}
+
+/// One passage to cut from a pinned source version.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct PassageRequest {
+    /// The document gate's reserved id.
+    pub entry_id: String,
+    /// The pinned version the passage is cut from.
+    pub version: u64,
+    /// The passage's first byte, in UTF-8 bytes of the pinned version.
+    pub byte_start: u64,
+    /// The passage's end, exclusive, in UTF-8 bytes of the pinned version.
+    pub byte_end: u64,
+}
+
+/// One passage as JS reads it: the exact source text and the document's display path.
+#[derive(Debug, Clone, JsObject)]
+pub struct PassageView {
+    /// The display path the document declared, or null for a pathless document.
+    pub path: Option<String>,
+    /// The exact text the requested byte span covers.
+    pub text: String,
+}
+
+/// The authority's own source input for one host-supplied document.
+fn runtime_document(document: &SourceDocumentInput) -> RuntimeSourceDocument {
+    RuntimeSourceDocument {
+        bytes: document.bytes.clone(),
+        path: document.path.clone(),
+    }
+}
+
+impl SourceIdentity {
+    /// The boundary shape of one authority identity.
+    fn of(identity: RuntimeSourceIdentity) -> Self {
+        Self {
+            entry_id: identity.entry_id,
+            digest: identity.digest,
+            present: identity.present,
+            analyzed: identity.analyzed,
+        }
+    }
+}
+
+/// The identity and the two dispositions of one batch, in declared order.
+pub(crate) async fn source_identities(
+    mind: &Mind,
+    input: SourceIdentityQuery,
+) -> Result<Vec<SourceIdentity>, JsError> {
+    validate_documents(&input.documents)?;
+    let documents: Vec<RuntimeSourceDocument> =
+        input.documents.iter().map(runtime_document).collect();
+    let identities = resolve(mind.source_identities(&documents).await)?;
+    Ok(identities.into_iter().map(SourceIdentity::of).collect())
+}
+
+/// One path-carrying import under the caller's own batch key.
+///
+/// `replayed` is the gate's own fresh-versus-retained verdict, and `documents[].path` is read back
+/// from each committed document's durable metadata, never echoed from the request.
+pub(crate) async fn import_documents(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: DocumentImportRequest,
+) -> Result<DocumentImportResult, JsError> {
+    validate_batch_key(&input.batch_id)?;
+    validate_documents(&input.documents)?;
+    let documents: Vec<RuntimeSourceDocument> =
+        input.documents.iter().map(runtime_document).collect();
+    let imported = resolve(
+        mind.import_source_documents(&input.batch_id, &documents)
+            .await,
+    )?;
+    let outcomes = import_outcomes(serialized(&imported.result.receipt)?);
+    let artifact_ids: Vec<String> = outcomes
+        .iter()
+        .filter(|outcome| outcome.published)
+        .map(|outcome| outcome.entry_id.clone())
+        .collect();
+    let mut admitted = Vec::with_capacity(imported.result.documents.len());
+    for document in &imported.result.documents {
+        let source = resolve(
+            mind.read_source_at(&document.entry_id, Some(document.version))
+                .await,
+        )?;
+        admitted.push(AdmittedDocument {
+            entry_id: document.entry_id.clone(),
+            version: document.version,
+            digest: document.digest.clone(),
+            path: source.path,
+        });
+    }
+    Ok(DocumentImportResult {
+        request_id: imported.result.request_id.clone(),
+        request_digest: imported.result.request_digest.clone(),
+        receipt: WriteReceipt {
+            receipt_id: imported.result.request_id.clone(),
+            idempotency_key: input.batch_id,
+            request_digest: Some(imported.result.request_digest.clone()),
+            state: receipt_state(imported.result.receipt.state),
+            replayed: imported.replayed,
+            provenance: WriteProvenance {
+                principal_id: principal_id.to_owned(),
+                mind_id: mind_id.to_owned(),
+                operation: WriteOperationKind::KnowledgeDocumentWrite,
+                artifact_ids,
+                committed_revision: None,
+                created_at: None,
+                completed_at: None,
+            },
+            outcomes,
+            failure: None,
+        },
+        documents: admitted,
+    })
+}
+
+/// One pinned source version, or the current authorized head when the caller names no version.
+pub(crate) async fn read_source(
+    mind: &Mind,
+    entry_id: String,
+    version: Option<u64>,
+) -> Result<SourceDocumentView, JsError> {
+    let source = resolve(mind.read_source_at(&entry_id, version).await)?;
+    Ok(SourceDocumentView {
+        entry_id: source.entry_id,
+        version: source.version,
+        bytes: source.bytes,
+        path: source.path,
+    })
+}
+
+/// One passage cut from the named pinned version, on character boundaries inside its bytes.
+pub(crate) async fn source_passage(
+    mind: &Mind,
+    input: PassageRequest,
+) -> Result<PassageView, JsError> {
+    let source = resolve(
+        mind.read_source_at(&input.entry_id, Some(input.version))
+            .await,
+    )?;
+    let start = usize::try_from(input.byte_start).map_err(|_| span_refused())?;
+    let end = usize::try_from(input.byte_end).map_err(|_| span_refused())?;
+    if start >= end || end > source.bytes.len() {
+        return Err(span_refused());
+    }
+    let text = source.bytes.get(start..end).ok_or_else(span_refused)?;
+    Ok(PassageView {
+        path: source.path,
+        text: text.to_owned(),
+    })
+}
+
+/// The module's own source bounds, refused before the authority reads a field.
+fn validate_documents(documents: &[SourceDocumentInput]) -> Result<(), JsError> {
+    if documents.len() > MAX_DOCUMENTS {
+        return Err(invalid_input(
+            "SOURCE_INPUT_INVALID",
+            format!("a batch carries at most {MAX_DOCUMENTS} documents"),
+        ));
+    }
+    for document in documents {
+        if let Some(path) = &document.path {
+            validate_path(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// One relative display path: bounded, control-free, without a `..` segment and never absolute.
+fn validate_path(path: &str) -> Result<(), JsError> {
+    let refused = |reason: &str| invalid_input("SOURCE_PATH_INVALID", reason.to_owned());
+    if path.len() > MAX_PATH_BYTES {
+        return Err(refused(&format!(
+            "a path carries at most {MAX_PATH_BYTES} bytes"
+        )));
+    }
+    if path.chars().any(char::is_control) {
+        return Err(refused("a path carries no control characters"));
+    }
+    if path.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(refused("a path carries no `..` segment"));
+    }
+    if Path::new(path).is_absolute()
+        || path.starts_with('\\')
+        || path.as_bytes().get(1) == Some(&b':')
+    {
+        return Err(refused("a path is relative, never absolute"));
+    }
+    Ok(())
+}
+
+/// The batch key every import requires: `1` to `128` bytes and no control characters.
+fn validate_batch_key(key: &str) -> Result<(), JsError> {
+    if key.is_empty() || key.len() > MAX_BATCH_BYTES || key.chars().any(char::is_control) {
+        return Err(invalid_input(
+            "IDEMPOTENCY_KEY_INVALID",
+            format!("`batchId` is 1 to {MAX_BATCH_BYTES} bytes and carries no control characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// The pinned bytes a passage span cannot name: outside the bytes or off a character boundary.
+fn span_refused() -> JsError {
+    invalid_input(
+        "PASSAGE_INVALID",
+        "a passage needs byteStart < byteEnd inside the pinned bytes, on UTF-8 boundaries",
+    )
+}
+
+/// The receipt as the wire object the authority prints.
+fn serialized(receipt: &BatchReceipt) -> Result<JsonValue, JsError> {
+    serde_json::to_value(receipt).map_err(|error| {
+        JsError::Error(format!("the import receipt does not print: {error}"))
+            .with_code(SpokeRejectCode::InternalError.js_name())
+            .with(
+                "details",
+                json!({"reason": "RESPONSE_UNEXPECTED", "retry_class": "terminal"}),
+            )
+    })
+}
+
+/// The receipt state a settled batch reports, as the shared receipt vocabulary spells it.
+fn receipt_state(state: BatchState) -> WriteReceiptState {
+    match state {
+        BatchState::Committed => WriteReceiptState::Committed,
+        BatchState::InFlight => WriteReceiptState::InFlight,
+        BatchState::Incomplete => WriteReceiptState::Incomplete,
+        BatchState::Unknown => WriteReceiptState::Unknown,
+    }
+}
+
+/// Every target the import's receipt classifies: the published documents, then the ones that
+/// stayed unpublished with the authority's reason.
+fn import_outcomes(receipt: JsonValue) -> Vec<WriteTargetOutcome> {
+    let mut outcomes = Vec::new();
+    let committed = receipt
+        .get("committed")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten();
+    for item in committed {
+        let identity = item.get("identity").unwrap_or(&JsonValue::Null);
+        outcomes.push(WriteTargetOutcome {
+            collection: member(identity, "collection"),
+            entry_id: member(identity, "entry_id"),
+            published: true,
+            version: identity.get("version").and_then(JsonValue::as_u64),
+            commit: identity
+                .get("commit")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+            reason: None,
+        });
+    }
+    let unsettled = receipt
+        .get("incomplete")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .chain(
+            receipt
+                .get("skipped")
+                .and_then(JsonValue::as_array)
+                .into_iter()
+                .flatten(),
+        );
+    for item in unsettled {
+        outcomes.push(WriteTargetOutcome {
+            collection: String::new(),
+            entry_id: member(item, "item_id"),
+            published: false,
+            version: None,
+            commit: None,
+            reason: item
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+        });
+    }
+    outcomes
+}
+
+/// One text member of a wire object, empty when absent.
+fn member(value: &JsonValue, name: &str) -> String {
+    value
+        .get(name)
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
