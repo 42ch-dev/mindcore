@@ -34,8 +34,28 @@ pub const STATE_PENDING: &str = "pending";
 pub const STATE_FAILED: &str = "failed";
 /// Every chunk and every proposal of the run reached a terminal outcome.
 pub const STATE_COMPLETED: &str = "completed";
-/// The run ended with work that is still open or uncertain.
+/// The attempt ended without full terminal accounting.
+///
+/// Under the exclusive perspective contract this state is terminal for the attempt: it releases
+/// the guard, ranks with the finished runs and is never resumed under the same run id. The
+/// exclusive driver must not journal it while a retryable proposal or an unsynthesized judgment
+/// remains; such a run stays nonterminal and is resumed under its id, and a later attempt over
+/// closed work journals a new run id and reuses the documents an earlier attempt settled.
+///
+/// A v1 run keeps its v1 semantics: `partial` is the ended state of a pass that may still leave
+/// held, uncertain or unfinished work, and `resume_ingest` may continue that same run id.
 pub const STATE_PARTIAL: &str = "partial";
+
+/// `details.reason` of the refusal [`start_exclusive`] answers while another run of its
+/// methodology is unfinished on the Mind.
+pub const RUN_IN_PROGRESS: &str = "RUN_IN_PROGRESS";
+
+/// The perspective methodology whose run holds the Mind's only unfinished slot.
+///
+/// The driver that journals these runs reuses this constant instead of repeating the literal, so
+/// storage keeps one policy: [`start`] refuses this methodology and [`abandon_run_offline`] is the
+/// only operation that may end its abandoned run without a live owner.
+pub const PERSPECTIVE_METHODOLOGY_VERSION: &str = "mindcore-perspective-v2";
 
 /// One deterministic source chunk: a byte span of one pinned document version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,12 +176,79 @@ pub async fn start(
     manifest_digest: &str,
     chunks: Vec<IngestChunk>,
 ) -> SpokeResult<StartOutcome> {
-    if run_id.is_empty() || run_id.len() > 128 {
+    start_run(
+        connection,
+        RunKey {
+            space_id,
+            requester,
+            run_id,
+        },
+        manifest,
+        manifest_digest,
+        chunks,
+        None,
+    )
+    .await
+}
+
+/// Journal one run that is the only unfinished run of its manifest's methodology on this Mind.
+///
+/// The refusal and the run row are decided in the same immediate-write transaction, so two
+/// callers cannot both observe an idle Mind and journal a run. The guarded methodology is the one
+/// the manifest names, never a second argument that could disagree with the journaled row; a
+/// methodology that is not the new contract's keeps its former behavior through [`start`]. An
+/// abandoned run of this methodology has no live owner to release it, so a trusted store owner
+/// settles it offline through [`abandon_run_offline`]; no ordinary caller releases a run.
+///
+/// Under this exclusive contract only an unfinished run holds the slot: `completed`, `failed` and
+/// `partial` are all terminal. `partial` closes the attempt, so the driver must never finish a run
+/// that way while a retryable proposal or an unsynthesized judgment remains. Such a run stays
+/// nonterminal and resumable under this id; only work whose attempt genuinely ended is retried by
+/// journaling a new run. The v1 driver keeps its own `resume_ingest` path and never takes this
+/// slot.
+pub async fn start_exclusive(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    requester: &str,
+    run_id: &str,
+    manifest: &Value,
+    manifest_digest: &str,
+    chunks: Vec<IngestChunk>,
+) -> SpokeResult<StartOutcome> {
+    let Some(methodology) = manifest.get("methodology_version").and_then(Value::as_str) else {
+        return invalid("the manifest names no methodology to hold exclusively");
+    };
+    start_run(
+        connection,
+        RunKey {
+            space_id,
+            requester,
+            run_id,
+        },
+        manifest,
+        manifest_digest,
+        chunks,
+        Some(methodology),
+    )
+    .await
+}
+
+/// The journal write [`start`] and [`start_exclusive`] share, with the optional methodology guard
+/// resolved inside the write transaction.
+async fn start_run(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+    manifest: &Value,
+    manifest_digest: &str,
+    chunks: Vec<IngestChunk>,
+    exclusive_methodology: Option<&str>,
+) -> SpokeResult<StartOutcome> {
+    if key.run_id.is_empty() || key.run_id.len() > 128 {
         return invalid("the run id must be 1 to 128 bytes");
     }
     // The replay read: no transaction, so a repeated start answers from the journal without ever
     // reserving the writer slot the next new run needs.
-    match status(connection, space_id, requester, run_id).await {
+    match status(connection, key.space_id, key.requester, key.run_id).await {
         SpokeResult::Ok(Some(run)) => {
             return if run.manifest_digest == manifest_digest {
                 SpokeResult::Ok(StartOutcome::Existing(run))
@@ -172,6 +259,20 @@ pub async fn start(
         SpokeResult::Ok(None) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
+    // The guard belongs to the journaled methodology, not to the entry point or an argument: the
+    // plain entry never journals the perspective methodology unguarded, and a guard that names
+    // another methodology cannot leave the perspective row outside it.
+    let manifest_methodology = manifest.get("methodology_version").and_then(Value::as_str);
+    let exclusive_methodology = match exclusive_methodology {
+        Some(methodology) if manifest_methodology != Some(methodology) => {
+            return invalid("the manifest names a different methodology than the guard");
+        }
+        Some(methodology) => Some(methodology),
+        None if manifest_methodology == Some(PERSPECTIVE_METHODOLOGY_VERSION) => {
+            return invalid("the perspective methodology starts only through its exclusive entry");
+        }
+        None => None,
+    };
     // The span fits are checked once, before the transaction, so the insert loop binds plain
     // integers and never copies a chunk's strings.
     let mut spans: Vec<(i64, i64, i64)> = Vec::with_capacity(chunks.len());
@@ -203,9 +304,9 @@ pub async fn start(
         "SELECT manifest_digest FROM ingest_runs \
          WHERE space_id = ? AND requester = ? AND run_id = ?",
     )
-    .bind(space_id)
-    .bind(requester)
-    .bind(run_id)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
     .fetch_optional(&mut *lease)
     .await;
     let journaled = match journaled {
@@ -219,7 +320,7 @@ pub async fn start(
             }
             return SpokeResult::Ok(StartOutcome::Conflict);
         }
-        let run = match read_run(&mut lease, space_id, requester, run_id).await {
+        let run = match read_run(&mut lease, key.space_id, key.requester, key.run_id).await {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -232,15 +333,30 @@ pub async fn start(
             None => storage(),
         };
     }
+    if let Some(methodology) = exclusive_methodology {
+        match unfinished_run(&mut lease, key.space_id, methodology).await {
+            Ok(false) => {}
+            Ok(true) => {
+                if lease.rollback_transaction().await.is_err() {
+                    return storage();
+                }
+                return invalid_with_reason(
+                    "another run of this methodology is unfinished on this Mind",
+                    RUN_IN_PROGRESS,
+                );
+            }
+            Err(_) => return storage(),
+        }
+    }
     let written = sqlx::query(
         "INSERT INTO ingest_runs \
          (space_id, requester, run_id, manifest_json, manifest_digest, state, report_json, \
           created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
     )
-    .bind(space_id)
-    .bind(requester)
-    .bind(run_id)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
     .bind(&manifest_json)
     .bind(manifest_digest)
     .bind(STATE_DECLARED)
@@ -263,9 +379,9 @@ pub async fn start(
         insert.push_values(
             rows.iter().zip(spans),
             |mut row, (chunk, (version, start, end))| {
-                row.push_bind(space_id)
-                    .push_bind(requester)
-                    .push_bind(run_id)
+                row.push_bind(key.space_id)
+                    .push_bind(key.requester)
+                    .push_bind(key.run_id)
                     .push_bind(i64::from(chunk.ordinal))
                     .push_bind(&chunk.document_id)
                     .push_bind(*version)
@@ -286,13 +402,172 @@ pub async fn start(
         return storage();
     }
     SpokeResult::Ok(StartOutcome::Created(IngestRun {
-        run_id: run_id.to_owned(),
+        run_id: key.run_id.to_owned(),
         manifest: manifest.clone(),
         manifest_digest: manifest_digest.to_owned(),
         state: STATE_DECLARED.to_owned(),
         report: None,
         chunks,
     }))
+}
+
+/// Whether any requester has a run of `methodology_version` on this Mind that is not terminal.
+///
+/// `completed`, `failed` and `partial` are terminal for this guard. A run finished as `partial`
+/// never holds the exclusive slot, so it does not count as unfinished work here. A v1 `partial`
+/// run may still be resumed by the v1 driver under the same id; that path does not use this probe.
+/// The answer is one boolean: no other run's identifier crosses this boundary, and a Mind whose
+/// runs all finished answers exactly what a Mind that never hosted one answers.
+pub async fn has_unfinished_run(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    methodology_version: &str,
+) -> SpokeResult<bool> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    match unfinished_run(&mut lease, space_id, methodology_version).await {
+        Ok(unfinished) => SpokeResult::Ok(unfinished),
+        Err(_) => storage(),
+    }
+}
+
+/// Whether a run of this methodology on the Mind has not reached a terminal state; shared by
+/// [`has_unfinished_run`] and the guard inside [`start_exclusive`]. `partial` is terminal for the
+/// exclusive guard even though the held or refused work it names stays in the journal; the v1
+/// driver's own resume path does not read this probe.
+async fn unfinished_run(
+    connection: &mut SqliteConnection,
+    space_id: &str,
+    methodology_version: &str,
+) -> Result<bool, sqlx::Error> {
+    let hit: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM ingest_runs \
+         WHERE space_id = ? AND state NOT IN (?, ?, ?) \
+           AND json_extract(manifest_json, '$.methodology_version') = ? LIMIT 1",
+    )
+    .bind(space_id)
+    .bind(STATE_COMPLETED)
+    .bind(STATE_FAILED)
+    .bind(STATE_PARTIAL)
+    .bind(methodology_version)
+    .fetch_optional(connection)
+    .await?;
+    Ok(hit.is_some())
+}
+
+/// One run of one requester as the run listing reads it, without its chunks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSummary {
+    pub run_id: String,
+    pub state: String,
+    /// The manifest written once with the run; the caller decodes its typed members.
+    pub manifest: Value,
+    pub total_documents: u32,
+    pub settled_documents: u32,
+}
+
+/// How many runs one listing answers.
+pub const RUN_LIST_LIMIT: i64 = 50;
+
+/// The listing columns per run: id, state, manifest and the two document counts.
+type RunSummaryRow = (String, String, String, i64, i64);
+
+/// This requester's runs on one Mind, at most [`RUN_LIST_LIMIT`].
+///
+/// The listing is scoped to the Mind and the requester: another requester's run, even under the
+/// same run id, never appears. Under the exclusive perspective contract the unfinished run whose
+/// own manifest names `methodology_version` comes first, so the exclusive run a mixed v1/v2 Mind
+/// must resume stays listed even when newer runs of either state outnumber the bound; every other
+/// run follows newest first. The order and the bound choose the runs before any document count is
+/// computed, so an out-of-window run costs nothing.
+///
+/// Only a nonterminal run of `methodology_version` is a resume candidate under that contract.
+/// `completed`, `failed` and `partial` are terminal for the rank and merely follow newest first,
+/// so a closed attempt may fall past the bound while its manifest and counts stay readable in the
+/// journal. The exclusive driver must therefore never finish a run as `partial` while a retryable
+/// proposal or unsynthesized work remains: it stays nonterminal and is the protected entry.
+///
+/// A v1 run keeps its v1 semantics. A v1 `partial` run with held, uncertain or unfinished work can
+/// still be resumed by `resume_ingest` under the same id, but it ranks with the terminal runs and
+/// may fall past this bound; this listing never promised otherwise for the v1 half.
+/// A document counts as settled when each of its chunks reached `committed` or `rejected` and no
+/// proposal of those chunks is retryable.
+pub async fn runs(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    requester: &str,
+    methodology_version: &str,
+) -> SpokeResult<Vec<RunSummary>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let rows: Result<Vec<RunSummaryRow>, sqlx::Error> = sqlx::query_as(
+        "SELECT b.run_id, b.state, b.manifest_json, \
+           (SELECT COUNT(DISTINCT c.document_id) FROM ingest_chunks c \
+            WHERE c.space_id = b.space_id AND c.requester = b.requester \
+              AND c.run_id = b.run_id), \
+           (SELECT COUNT(*) FROM ( \
+              SELECT c.document_id FROM ingest_chunks c \
+              WHERE c.space_id = b.space_id AND c.requester = b.requester \
+                AND c.run_id = b.run_id \
+              GROUP BY c.document_id \
+              HAVING SUM(CASE WHEN c.state IN (?, ?) \
+                              AND NOT EXISTS ( \
+                                  SELECT 1 FROM ingest_proposals p \
+                                  WHERE p.space_id = c.space_id AND p.requester = c.requester \
+                                    AND p.run_id = c.run_id AND p.chunk_id = c.chunk_id \
+                                    AND p.retryable = 1) \
+                         THEN 0 ELSE 1 END) = 0)) \
+         FROM ( \
+           SELECT r.run_id, r.state, r.manifest_json, r.space_id, r.requester, r.created_at, \
+                  CASE \
+                    WHEN r.state NOT IN (?, ?, ?) \
+                      AND json_extract(r.manifest_json, '$.methodology_version') = ? THEN 0 \
+                    ELSE 1 \
+                  END AS rank \
+           FROM ingest_runs r \
+           WHERE r.space_id = ? AND r.requester = ? \
+           ORDER BY rank, r.created_at DESC, r.run_id DESC \
+           LIMIT ? \
+         ) b \
+         ORDER BY b.rank, b.created_at DESC, b.run_id DESC",
+    )
+    .bind(STATE_COMMITTED)
+    .bind(STATE_REJECTED)
+    .bind(STATE_COMPLETED)
+    .bind(STATE_FAILED)
+    .bind(STATE_PARTIAL)
+    .bind(methodology_version)
+    .bind(space_id)
+    .bind(requester)
+    .bind(RUN_LIST_LIMIT)
+    .fetch_all(&mut *lease)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return storage(),
+    };
+    let mut runs = Vec::with_capacity(rows.len());
+    for (run_id, state, manifest_json, total, settled) in rows {
+        let (Ok(total), Ok(settled)) = (u32::try_from(total), u32::try_from(settled)) else {
+            return storage();
+        };
+        let manifest: Value = match serde_json::from_str(&manifest_json) {
+            Ok(manifest) => manifest,
+            Err(_) => return storage(),
+        };
+        runs.push(RunSummary {
+            run_id,
+            state,
+            manifest,
+            total_documents: total,
+            settled_documents: settled,
+        });
+    }
+    SpokeResult::Ok(runs)
 }
 
 /// One run as this requester journaled it, or `None` when this requester has no such run.
@@ -587,6 +862,295 @@ pub async fn checkpoints(
     }
 }
 
+/// The point read's one row: pinned version, decision and its digest.
+type AccessPointRow = (i64, Option<String>, Option<String>);
+
+/// One document's journaled access decision: the receipt and date anchors, on the document's first
+/// chunk of the run, with the version they were decided against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessCheckpoint {
+    pub document_id: String,
+    /// The version the run pinned for this document.
+    pub version: u64,
+    /// The validated access reply, exactly as it was checkpointed.
+    pub output: String,
+    /// Lowercase JCS SHA-256 of `output`.
+    pub digest: String,
+}
+
+/// One journaled judgment batch: the digest of the inputs it answered and its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchCheckpoint {
+    pub ordinal: u32,
+    /// Lowercase JCS SHA-256 of the batch's pinned inputs.
+    pub input_digest: String,
+    /// The validated synthesis reply, exactly as it was checkpointed.
+    pub output: String,
+    /// Lowercase JCS SHA-256 of `output`.
+    pub output_digest: String,
+}
+
+/// Journal one document's validated access decision on its first chunk, once per run.
+///
+/// The decision is document-wide, so it is bound to the first chunk in the run's ordinal order: the
+/// same row carries the pinned version the receipt and date anchors were read from. A replay under
+/// the same digest answers [`SpokeResult::Ok`] without writing; another reply is refused with
+/// `IDEMPOTENCY_CONFLICT` and the journal keeps the first one. The write is scoped to the Mind, the
+/// requester and the run, so another requester's run id finds no chunk and refuses exactly as an
+/// unseen id does.
+pub async fn checkpoint_access(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+    document_id: &str,
+    output_json: &str,
+    digest: &str,
+) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "UPDATE ingest_chunks SET access_json = ?, access_digest = ?, updated_at = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+           AND access_json IS NULL \
+           AND ordinal = (SELECT MIN(ordinal) FROM ingest_chunks \
+                          WHERE space_id = ? AND requester = ? AND run_id = ? \
+                            AND document_id = ?)",
+    )
+    .bind(output_json)
+    .bind(digest)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(document_id)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(document_id)
+    .execute(&mut *lease)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        Ok(_) => {
+            // Either the document is already decided or this run has no chunk for it; the scoped
+            // read answers both and never sees another requester's row.
+            let existing: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+                "SELECT access_json, access_digest FROM ingest_chunks \
+                 WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+                   AND access_json IS NOT NULL \
+                 ORDER BY ordinal LIMIT 1",
+            )
+            .bind(key.space_id)
+            .bind(key.requester)
+            .bind(key.run_id)
+            .bind(document_id)
+            .fetch_optional(&mut *lease)
+            .await;
+            match existing {
+                Ok(Some((_, journaled))) if journaled == digest => SpokeResult::Ok(()),
+                Ok(Some(_)) => conflict("the document's access decision is already journaled"),
+                Ok(None) => invalid("the run has no chunk for this document"),
+                Err(_) => storage(),
+            }
+        }
+        Err(_) => storage(),
+    }
+}
+
+/// The access decision of every decided document of the run, in first-chunk ordinal order.
+pub async fn access_checkpoints(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+) -> SpokeResult<Vec<AccessCheckpoint>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let rows: Result<Vec<(String, i64, String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT document_id, document_version, access_json, access_digest FROM ingest_chunks \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND access_json IS NOT NULL \
+         ORDER BY ordinal",
+    )
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .fetch_all(&mut *lease)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return storage(),
+    };
+    let mut decisions = Vec::with_capacity(rows.len());
+    for (document_id, version, output, digest) in rows {
+        let Ok(version) = u64::try_from(version) else {
+            return storage();
+        };
+        decisions.push(AccessCheckpoint {
+            document_id,
+            version,
+            output,
+            digest,
+        });
+    }
+    SpokeResult::Ok(decisions)
+}
+
+/// One document's access decision as this run journaled it, or `None` when the run has not
+/// decided that document.
+///
+/// The read is scoped to the Mind, the requester and the run, so a document this run never pinned
+/// and another requester's run id answer `None` exactly as an undecided document does. The
+/// decision and its digest are written together on the document's first chunk; a first chunk that
+/// carries only one of them is a corrupt checkpoint and answers the fixed internal failure rather
+/// than the empty answer that would ask the caller to decide it again.
+pub async fn access_checkpoint(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+    document_id: &str,
+) -> SpokeResult<Option<AccessCheckpoint>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let row: Result<Option<AccessPointRow>, sqlx::Error> = sqlx::query_as(
+        "SELECT document_version, access_json, access_digest FROM ingest_chunks \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+         ORDER BY ordinal LIMIT 1",
+    )
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(document_id)
+    .fetch_optional(&mut *lease)
+    .await;
+    match row {
+        Ok(None) | Ok(Some((_, None, None))) => SpokeResult::Ok(None),
+        Ok(Some((version, Some(output), Some(digest)))) => {
+            let Ok(version) = u64::try_from(version) else {
+                return storage();
+            };
+            SpokeResult::Ok(Some(AccessCheckpoint {
+                document_id: document_id.to_owned(),
+                version,
+                output,
+                digest,
+            }))
+        }
+        Ok(Some(_)) | Err(_) => storage(),
+    }
+}
+
+/// Journal one answered judgment batch under its run ordinal, once per run.
+///
+/// The row pins the batch by its input digest as well as by its ordinal, so a resume reuses an
+/// answer only for the batch that produced it. An identical replay answers [`SpokeResult::Ok`]
+/// without writing; another input or output digest under the same ordinal is refused with
+/// `IDEMPOTENCY_CONFLICT`, and a run this requester did not journal is `INVALID_INPUT` — the same
+/// answer an unseen run id gets.
+pub async fn checkpoint_batch(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+    ordinal: u32,
+    input_digest: &str,
+    output_json: &str,
+    output_digest: &str,
+) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "INSERT INTO ingest_batches \
+         (space_id, requester, run_id, ordinal, input_digest, output_json, output_digest, \
+          created_at) \
+         SELECT ?, ?, ?, ?, ?, ?, ?, ? \
+         WHERE EXISTS (SELECT 1 FROM ingest_runs \
+                       WHERE space_id = ? AND requester = ? AND run_id = ?) \
+         ON CONFLICT (space_id, requester, run_id, ordinal) DO NOTHING",
+    )
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(i64::from(ordinal))
+    .bind(input_digest)
+    .bind(output_json)
+    .bind(output_digest)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .execute(&mut *lease)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        Ok(_) => {
+            let existing: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+                "SELECT input_digest, output_digest FROM ingest_batches \
+                 WHERE space_id = ? AND requester = ? AND run_id = ? AND ordinal = ?",
+            )
+            .bind(key.space_id)
+            .bind(key.requester)
+            .bind(key.run_id)
+            .bind(i64::from(ordinal))
+            .fetch_optional(&mut *lease)
+            .await;
+            match existing {
+                Ok(Some((inputs, outputs)))
+                    if inputs == input_digest && outputs == output_digest =>
+                {
+                    SpokeResult::Ok(())
+                }
+                Ok(Some(_)) => {
+                    conflict("the judgment batch under this ordinal was answered differently")
+                }
+                Ok(None) => invalid("the run is not journaled for this requester"),
+                Err(_) => storage(),
+            }
+        }
+        Err(_) => storage(),
+    }
+}
+
+/// Every answered batch of the run, in ordinal order.
+pub async fn batch_checkpoints(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+) -> SpokeResult<Vec<BatchCheckpoint>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let rows: Result<Vec<(i64, String, String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT ordinal, input_digest, output_json, output_digest FROM ingest_batches \
+         WHERE space_id = ? AND requester = ? AND run_id = ? ORDER BY ordinal",
+    )
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .fetch_all(&mut *lease)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return storage(),
+    };
+    let mut batches = Vec::with_capacity(rows.len());
+    for (ordinal, input_digest, output, output_digest) in rows {
+        let Ok(ordinal) = u32::try_from(ordinal) else {
+            return storage();
+        };
+        batches.push(BatchCheckpoint {
+            ordinal,
+            input_digest,
+            output,
+            output_digest,
+        });
+    }
+    SpokeResult::Ok(batches)
+}
+
 /// Write one proposal's outcome under its stable identity, replacing this pass's earlier reading
 /// of the same proposal and leaving ``created_at`` as first written.
 pub async fn record_proposal(
@@ -783,6 +1347,62 @@ pub async fn finish(
     }
 }
 
+/// Offline store-owner recovery for the one unfinished perspective run of a Mind.
+///
+/// **Offline maintenance only.** The caller must be the database's single owner with no live
+/// worker: the owning session has exited and this maintenance process opened the store in its
+/// place. Nothing here proves liveness, expires a run, seizes a run from a live session or grants
+/// any caller permission; it is reachable only from this storage boundary, never from the Viewer
+/// or the Native Shell surface.
+///
+/// The row is marked `failed` only while it is unfinished and only when its own manifest names
+/// [`PERSPECTIVE_METHODOLOGY_VERSION`]. Its manifest, chunks, proposals and batch checkpoints stay,
+/// so prior history is retained; only the terminal state and a fixed report are written. A
+/// finished or absent run, another requester's run under the same id and a run journaled under
+/// another methodology match no row and answer one refusal, so a stale replacement is never
+/// touched and nothing about a foreign run is revealed.
+///
+/// `completed`, `failed` and `partial` are terminal for this release: a run finished as `partial`
+/// already closed its exclusive attempt, so this release never revives or reopens it. It settles
+/// only the run that still holds the exclusive slot; a v1 `partial` run is not this contract's
+/// target and keeps its v1 resume path.
+pub async fn abandon_run_offline(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let Ok(report_json) = serde_json::to_string(&serde_json::json!({"abandoned": true})) else {
+        return storage();
+    };
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "UPDATE ingest_runs SET state = ?, report_json = ?, updated_at = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? \
+           AND state NOT IN (?, ?, ?) \
+           AND json_extract(manifest_json, '$.methodology_version') = ?",
+    )
+    .bind(STATE_FAILED)
+    .bind(&report_json)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(STATE_COMPLETED)
+    .bind(STATE_FAILED)
+    .bind(STATE_PARTIAL)
+    .bind(PERSPECTIVE_METHODOLOGY_VERSION)
+    .execute(&mut *lease)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        Ok(_) => invalid("no unfinished perspective run matches this identity"),
+        Err(_) => storage(),
+    }
+}
+
 fn storage<T>() -> SpokeResult<T> {
     spoke_reject(
         SpokeRejectCode::InternalError,
@@ -791,6 +1411,16 @@ fn storage<T>() -> SpokeResult<T> {
     )
 }
 
+fn conflict<T>(message: &str) -> SpokeResult<T> {
+    spoke_reject(SpokeRejectCode::IdempotencyConflict, message, None)
+}
+
 fn invalid<T>(message: &str) -> SpokeResult<T> {
     spoke_reject(SpokeRejectCode::InvalidInput, message, None)
+}
+
+fn invalid_with_reason<T>(message: &str, reason: &str) -> SpokeResult<T> {
+    let mut details = serde_json::Map::new();
+    details.insert("reason".to_string(), Value::from(reason));
+    spoke_reject(SpokeRejectCode::InvalidInput, message, Some(details))
 }

@@ -8,10 +8,10 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mindcore_sqlite::ingest::{self, IngestChunk, StartOutcome};
+use mindcore_sqlite::ingest::{self, AccessCheckpoint, IngestChunk, RunKey, StartOutcome};
 use mindcore_sqlite::MindStore;
 use serde_json::json;
-use spoke_operations::SpokeResult;
+use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use tempfile::TempDir;
 
 const SPACE: &str = "spc_ingest_journal";
@@ -19,6 +19,14 @@ const REQUESTER: &str = "p_journal";
 const STATE_DECLARED: &str = "declared";
 
 static STATEMENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// The statement counter is process-wide, so the tests in this binary take turns: one test's writes
+/// must never land in another test's window.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
+}
 
 /// Counts the driver's per-statement `sqlx::query` events, the only statement-level signal sqlx
 /// exposes.
@@ -46,11 +54,56 @@ impl tracing::Subscriber for StatementCounter {
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
+fn rejected<T>(result: SpokeResult<T>) -> SpokeRejectCode {
+    match result {
+        SpokeResult::Reject(reject) => reject.code,
+        SpokeResult::Ok(_) => panic!("expected a refusal"),
+    }
+}
+
+/// Two documents of one run: `spec.doc_a` in chunks 0 and 1, `spec.doc_b` in chunk 2.
+fn perspective_chunks() -> Vec<IngestChunk> {
+    [("spec.doc_a", 0), ("spec.doc_a", 1), ("spec.doc_b", 2)]
+        .into_iter()
+        .map(|(document_id, ordinal)| {
+            let start = u64::from(ordinal) * 10;
+            IngestChunk {
+                chunk_id: format!("chunk_{ordinal:08}"),
+                document_id: document_id.to_owned(),
+                version: 1,
+                ordinal,
+                start,
+                end: start + 10,
+                digest: "a".repeat(64),
+                state: STATE_DECLARED.to_owned(),
+                extractor_digest: None,
+                reviewer_digest: None,
+                reason: None,
+            }
+        })
+        .collect()
+}
+
 fn ok<T>(result: SpokeResult<T>) -> T {
     match result {
         SpokeResult::Ok(value) => value,
         SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
     }
+}
+
+fn refused<T>(result: SpokeResult<T>) -> SpokeReject {
+    match result {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("expected a refusal"),
+    }
+}
+
+fn reason(refusal: &SpokeReject) -> Option<&str> {
+    refusal
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(|reason| reason.as_str())
 }
 
 /// `count` chunks of one pinned document, in ordinal order.
@@ -76,7 +129,263 @@ fn chunks(count: usize) -> Vec<IngestChunk> {
 }
 
 #[tokio::test]
+async fn an_access_decision_is_journaled_once_on_the_first_chunk_and_survives_a_reopen() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let manifest = json!({"request_id": "b.perspective"});
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-perspective",
+        &manifest,
+        &"b".repeat(64),
+        perspective_chunks(),
+    )
+    .await);
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-perspective",
+    };
+    let decision = json!({"access": "experienced", "anchors": ["第一段"], "date_quote": null});
+    let decision_json = decision.to_string();
+    let digest = "d".repeat(64);
+
+    ok(ingest::checkpoint_access(&connection, key, "spec.doc_a", &decision_json, &digest).await);
+    // The decision is document-wide, so it lands on the first chunk only.
+    let landed: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT ordinal, access_json FROM ingest_chunks WHERE run_id = 'run-perspective' \
+         ORDER BY ordinal",
+    )
+    .fetch_all(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("the chunk rows");
+    assert_eq!(landed[0].1.as_deref(), Some(decision_json.as_str()));
+    assert_eq!(
+        landed[1].1, None,
+        "a later chunk of the same document carries no decision"
+    );
+    assert_eq!(landed[2].1, None, "an undecided document carries none");
+
+    let decisions = ok(ingest::access_checkpoints(&connection, key).await);
+    assert_eq!(decisions.len(), 1, "one decided document");
+    assert_eq!(decisions[0].document_id, "spec.doc_a");
+    assert_eq!(decisions[0].version, 1);
+    assert_eq!(decisions[0].output, decision_json);
+    assert_eq!(decisions[0].digest, digest);
+
+    // The same reply replays without a write: the row keeps the timestamp the first write set.
+    let written_at: String = sqlx::query_scalar(
+        "SELECT updated_at FROM ingest_chunks WHERE run_id = 'run-perspective' AND ordinal = 0",
+    )
+    .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("the decision's timestamp");
+    ok(ingest::checkpoint_access(&connection, key, "spec.doc_a", &decision_json, &digest).await);
+    let replayed_at: String = sqlx::query_scalar(
+        "SELECT updated_at FROM ingest_chunks WHERE run_id = 'run-perspective' AND ordinal = 0",
+    )
+    .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("the replay's timestamp");
+    assert_eq!(
+        replayed_at, written_at,
+        "an identical replay rewrites nothing"
+    );
+
+    // Another reply under the same document refuses and leaves the first decision in place.
+    let other = json!({"access": "none", "anchors": [], "date_quote": null}).to_string();
+    assert_eq!(
+        rejected(
+            ingest::checkpoint_access(&connection, key, "spec.doc_a", &other, &"e".repeat(64))
+                .await
+        ),
+        SpokeRejectCode::IdempotencyConflict
+    );
+    assert_eq!(
+        ok(ingest::access_checkpoints(&connection, key).await),
+        decisions,
+        "a refused reply changes no row"
+    );
+
+    // Another requester's run id answers the same not-found as an unseen document.
+    let stranger = RunKey {
+        space_id: SPACE,
+        requester: "p_stranger",
+        run_id: "run-perspective",
+    };
+    assert_eq!(
+        rejected(
+            ingest::checkpoint_access(&connection, stranger, "spec.doc_a", &decision_json, &digest)
+                .await
+        ),
+        SpokeRejectCode::InvalidInput
+    );
+    assert!(
+        ok(ingest::access_checkpoints(&connection, stranger).await).is_empty(),
+        "another requester reads no decision"
+    );
+    assert_eq!(
+        rejected(
+            ingest::checkpoint_access(
+                &connection,
+                key,
+                "spec.doc_missing",
+                &decision_json,
+                &digest
+            )
+            .await
+        ),
+        SpokeRejectCode::InvalidInput,
+        "a document this run never pinned is refused like an unseen one"
+    );
+
+    // The decision is durable: a store reopened before the next call still answers it.
+    store.close().await;
+    let store = MindStore::open(&path).await.expect("reopen the store");
+    let connection = store.connection();
+    assert_eq!(
+        ok(ingest::access_checkpoints(&connection, key).await),
+        decisions,
+        "the decision survives reopening"
+    );
+    ok(ingest::checkpoint_access(&connection, key, "spec.doc_a", &decision_json, &digest).await);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn judgment_batches_are_ordered_pinned_and_refuse_a_second_answer() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let manifest = json!({"request_id": "b.perspective"});
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-batches",
+        &manifest,
+        &"b".repeat(64),
+        perspective_chunks(),
+    )
+    .await);
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-batches",
+    };
+    let (i0, o0, od0) = (
+        "1".repeat(64),
+        json!({"judgments": []}).to_string(),
+        "2".repeat(64),
+    );
+    let (i1, o1, od1) = (
+        "3".repeat(64),
+        json!({"judgments": [{"target": "cy-c1"}]}).to_string(),
+        "4".repeat(64),
+    );
+
+    // Ordinal 1 is written first: the read orders by ordinal, not by insertion.
+    ok(ingest::checkpoint_batch(&connection, key, 1, &i1, &o1, &od1).await);
+    ok(ingest::checkpoint_batch(&connection, key, 0, &i0, &o0, &od0).await);
+    let batches = ok(ingest::batch_checkpoints(&connection, key).await);
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].ordinal, 0);
+    assert_eq!(batches[0].input_digest, i0);
+    assert_eq!(batches[0].output, o0);
+    assert_eq!(batches[0].output_digest, od0);
+    assert_eq!(batches[1].ordinal, 1, "batches read in ordinal order");
+
+    // An identical replay writes nothing.
+    let written_at: String = sqlx::query_scalar(
+        "SELECT created_at FROM ingest_batches WHERE run_id = 'run-batches' AND ordinal = 0",
+    )
+    .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("the batch's timestamp");
+    ok(ingest::checkpoint_batch(&connection, key, 0, &i0, &o0, &od0).await);
+    let replayed_at: String = sqlx::query_scalar(
+        "SELECT created_at FROM ingest_batches WHERE run_id = 'run-batches' AND ordinal = 0",
+    )
+    .fetch_one(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("the replay's timestamp");
+    assert_eq!(
+        replayed_at, written_at,
+        "an identical replay rewrites nothing"
+    );
+
+    // Another answer under the same ordinal, and another input pin, both refuse.
+    assert_eq!(
+        rejected(
+            ingest::checkpoint_batch(
+                &connection,
+                key,
+                0,
+                &i0,
+                &json!({"judgments": [{"target": "other"}]}).to_string(),
+                &"5".repeat(64)
+            )
+            .await
+        ),
+        SpokeRejectCode::IdempotencyConflict
+    );
+    assert_eq!(
+        rejected(ingest::checkpoint_batch(&connection, key, 0, &"6".repeat(64), &o0, &od0).await),
+        SpokeRejectCode::IdempotencyConflict
+    );
+    assert_eq!(
+        ok(ingest::batch_checkpoints(&connection, key).await),
+        batches,
+        "a refused batch changes no row"
+    );
+
+    // Another requester's run id is refused and reads nothing; so is an unseen run id.
+    let stranger = RunKey {
+        space_id: SPACE,
+        requester: "p_stranger",
+        run_id: "run-batches",
+    };
+    assert_eq!(
+        rejected(ingest::checkpoint_batch(&connection, stranger, 0, &i0, &o0, &od0).await),
+        SpokeRejectCode::InvalidInput
+    );
+    assert!(
+        ok(ingest::batch_checkpoints(&connection, stranger).await).is_empty(),
+        "another requester reads no batch"
+    );
+    let unseen = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-unseen",
+    };
+    assert_eq!(
+        rejected(ingest::checkpoint_batch(&connection, unseen, 0, &i0, &o0, &od0).await),
+        SpokeRejectCode::InvalidInput
+    );
+
+    // The batches are durable and still replay after reopening.
+    store.close().await;
+    let store = MindStore::open(&path).await.expect("reopen the store");
+    let connection = store.connection();
+    assert_eq!(
+        ok(ingest::batch_checkpoints(&connection, key).await),
+        batches,
+        "the batches survive reopening"
+    );
+    ok(ingest::checkpoint_batch(&connection, key, 0, &i0, &o0, &od0).await);
+    store.close().await;
+}
+
+#[tokio::test]
 async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
+    let _serial = serial().await;
     tracing::subscriber::set_global_default(StatementCounter).expect("install statement counter");
     let dir = TempDir::new().expect("temporary directory");
     let path = dir.path().join("authority.sqlite3");
@@ -185,4 +494,729 @@ async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
         .await
         .expect("the run rows");
     assert_eq!(runs, 1, "only the first run exists");
+}
+
+#[tokio::test]
+async fn a_run_listing_is_bounded_ordered_and_answers_only_its_requesters() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let manifest = json!({"request_id": "b.list", "methodology_version": ingest::PERSPECTIVE_METHODOLOGY_VERSION});
+    ok(ingest::start_exclusive(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-docs",
+        &manifest,
+        &"a".repeat(64),
+        perspective_chunks(),
+    )
+    .await);
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-docs",
+    };
+    ok(ingest::set_chunk_state(&connection, key, "chunk_00000000", "committed", None).await);
+    ok(ingest::set_chunk_state(
+        &connection,
+        key,
+        "chunk_00000001",
+        "rejected",
+        Some("nothing to record"),
+    )
+    .await);
+
+    // The same run id under another requester and another Mind is not this requester's listing.
+    let foreign = json!({"request_id": "b.foreign"});
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        "p_stranger",
+        "run-docs",
+        &foreign,
+        &"b".repeat(64),
+        Vec::new(),
+    )
+    .await);
+    ok(ingest::start(
+        &connection,
+        "spc_other",
+        REQUESTER,
+        "run-docs",
+        &foreign,
+        &"c".repeat(64),
+        Vec::new(),
+    )
+    .await);
+
+    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER, "mindcore-source-memory-v1").await);
+    assert_eq!(listed.len(), 1, "only this requester's runs on this Mind");
+    assert_eq!(listed[0].run_id, "run-docs");
+    assert_eq!(listed[0].state, STATE_DECLARED);
+    assert_eq!(listed[0].manifest, manifest);
+    assert_eq!(listed[0].total_documents, 2);
+    assert_eq!(
+        listed[0].settled_documents, 1,
+        "two committed-or-rejected chunks settle one document; the declared one does not"
+    );
+
+    // The bound keeps the newest runs: the older run-docs falls off once it is exceeded.
+    for index in 0..ingest::RUN_LIST_LIMIT {
+        let run_id = format!("run-fill-{index:04}");
+        ok(ingest::start(
+            &connection,
+            SPACE,
+            REQUESTER,
+            &run_id,
+            &json!({"request_id": run_id}),
+            &"d".repeat(64),
+            Vec::new(),
+        )
+        .await);
+    }
+    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER, "mindcore-source-memory-v1").await);
+    assert_eq!(
+        listed.len(),
+        usize::try_from(ingest::RUN_LIST_LIMIT).expect("the limit fits a length")
+    );
+    assert_eq!(
+        listed[0].run_id,
+        format!("run-fill-{:04}", ingest::RUN_LIST_LIMIT - 1),
+        "the newest run comes first"
+    );
+    assert!(
+        !listed.iter().any(|run| run.run_id == "run-docs"),
+        "the oldest run is past the listing bound"
+    );
+    // The order and the bound are stable across reads and survive reopening.
+    assert_eq!(
+        ok(ingest::runs(&connection, SPACE, REQUESTER, "mindcore-source-memory-v1").await),
+        listed
+    );
+    store.close().await;
+    let store = MindStore::open(&path).await.expect("reopen the store");
+    let connection = store.connection();
+    assert_eq!(
+        ok(ingest::runs(&connection, SPACE, REQUESTER, "mindcore-source-memory-v1").await),
+        listed
+    );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn an_unfinished_run_stays_listed_behind_newer_v1_pressure() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let perspective = "mindcore-perspective-v2";
+    let active = json!({"request_id": "b.active", "methodology_version": perspective});
+    ok(ingest::start_exclusive(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-active",
+        &active,
+        &"a".repeat(64),
+        perspective_chunks(),
+    )
+    .await);
+    // The still-supported v1 entry point can journal more newer runs of either state than the
+    // listing bound: the unfinished perspective run must stay discoverable above both.
+    let pressure = ingest::RUN_LIST_LIMIT + 1;
+    let v1 = json!({"request_id": "b.fill", "methodology_version": "mindcore-source-memory-v1"});
+    for index in 0..pressure {
+        let run_id = format!("run-v1-finished-{index:04}");
+        ok(ingest::start(
+            &connection,
+            SPACE,
+            REQUESTER,
+            &run_id,
+            &v1,
+            &"b".repeat(64),
+            Vec::new(),
+        )
+        .await);
+        ok(ingest::finish(
+            &connection,
+            RunKey {
+                space_id: SPACE,
+                requester: REQUESTER,
+                run_id: &run_id,
+            },
+            "completed",
+            &json!({"run_id": run_id}),
+        )
+        .await);
+    }
+    for index in 0..pressure {
+        let run_id = format!("run-v1-open-{index:04}");
+        ok(ingest::start(
+            &connection,
+            SPACE,
+            REQUESTER,
+            &run_id,
+            &v1,
+            &"c".repeat(64),
+            Vec::new(),
+        )
+        .await);
+    }
+
+    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER, perspective).await);
+    assert_eq!(
+        listed.len(),
+        usize::try_from(ingest::RUN_LIST_LIMIT).expect("the limit fits a length")
+    );
+    assert_eq!(
+        listed[0].run_id, "run-active",
+        "the unfinished perspective run stays listed ahead of more than the bound of newer v1 runs in either state"
+    );
+    assert_eq!(listed[0].state, STATE_DECLARED);
+    assert_eq!(
+        listed[1].run_id,
+        format!("run-v1-open-{:04}", pressure - 1),
+        "the other runs stay newest first"
+    );
+    assert!(
+        listed[1..].iter().all(|run| run.state == STATE_DECLARED),
+        "the newest window is filled by the newer unfinished v1 runs"
+    );
+    // The order and the bound survive reopening.
+    store.close().await;
+    let store = MindStore::open(&path).await.expect("reopen the store");
+    let connection = store.connection();
+    assert_eq!(
+        ok(ingest::runs(&connection, SPACE, REQUESTER, perspective).await),
+        listed
+    );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn one_documents_access_decision_is_read_by_point_and_a_corrupt_one_is_not_empty() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let manifest = json!({"request_id": "b.point"});
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-point",
+        &manifest,
+        &"a".repeat(64),
+        perspective_chunks(),
+    )
+    .await);
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-point",
+    };
+    let decision = json!({"access": "experienced", "anchors": ["第一段"], "date_quote": null});
+    let decision_json = decision.to_string();
+    let digest = "d".repeat(64);
+    ok(ingest::checkpoint_access(&connection, key, "spec.doc_a", &decision_json, &digest).await);
+
+    let decided = AccessCheckpoint {
+        document_id: "spec.doc_a".to_owned(),
+        version: 1,
+        output: decision_json.clone(),
+        digest: digest.clone(),
+    };
+    assert_eq!(
+        ok(ingest::access_checkpoint(&connection, key, "spec.doc_a").await),
+        Some(decided.clone()),
+        "the point read answers the document's decision and its pinned version"
+    );
+    // A pinned but undecided document, an unseen document, another requester's run and another
+    // Mind all read as no answer; none of them exposes a checkpoint.
+    assert_eq!(
+        ok(ingest::access_checkpoint(&connection, key, "spec.doc_b").await),
+        None,
+        "a pinned but undecided document is no answer"
+    );
+    assert_eq!(
+        ok(ingest::access_checkpoint(&connection, key, "spec.doc_missing").await),
+        None,
+        "a document this run never pinned is no answer"
+    );
+    let stranger = RunKey {
+        space_id: SPACE,
+        requester: "p_stranger",
+        run_id: "run-point",
+    };
+    assert_eq!(
+        ok(ingest::access_checkpoint(&connection, stranger, "spec.doc_a").await),
+        None,
+        "another requester reads no decision"
+    );
+    let other_mind = RunKey {
+        space_id: "spc_other",
+        requester: REQUESTER,
+        run_id: "run-point",
+    };
+    assert_eq!(
+        ok(ingest::access_checkpoint(&connection, other_mind, "spec.doc_a").await),
+        None,
+        "another Mind reads no decision"
+    );
+
+    // The decision is durable: a reopened store answers it identically.
+    store.close().await;
+    let store = MindStore::open(&path).await.expect("reopen the store");
+    let connection = store.connection();
+    assert_eq!(
+        ok(ingest::access_checkpoint(&connection, key, "spec.doc_a").await),
+        Some(decided),
+        "the decision survives reopening"
+    );
+
+    // A decision whose digest was lost is a corrupt checkpoint, not an undecided document: asking
+    // again could overwrite what is already journaled, so the read refuses instead of answering
+    // `None`.
+    let corrupted = sqlx::query(
+        "UPDATE ingest_chunks SET access_digest = NULL \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+           AND access_json IS NOT NULL",
+    )
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-point")
+    .bind("spec.doc_a")
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("corrupt the checkpoint");
+    assert_eq!(corrupted.rows_affected(), 1);
+    assert_eq!(
+        rejected(ingest::access_checkpoint(&connection, key, "spec.doc_a").await),
+        SpokeRejectCode::InternalError,
+        "a decision without its digest is corrupt, not empty"
+    );
+    // The other half is equally corrupt: an orphan digest must not read as an undecided document
+    // whose next decision would overwrite the pinned record.
+    let corrupted = sqlx::query(
+        "UPDATE ingest_chunks SET access_json = NULL, access_digest = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+           AND ordinal = (SELECT MIN(ordinal) FROM ingest_chunks \
+                          WHERE space_id = ? AND requester = ? AND run_id = ? \
+                            AND document_id = ?)",
+    )
+    .bind(&digest)
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-point")
+    .bind("spec.doc_a")
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-point")
+    .bind("spec.doc_a")
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("corrupt the checkpoint");
+    assert_eq!(corrupted.rows_affected(), 1);
+    assert_eq!(
+        rejected(ingest::access_checkpoint(&connection, key, "spec.doc_a").await),
+        SpokeRejectCode::InternalError,
+        "a digest without its decision is corrupt, not empty"
+    );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn one_unfinished_perspective_run_refuses_without_naming_its_identifier() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let perspective = "mindcore-perspective-v2";
+    let v2 = json!({"request_id": "b.v2", "methodology_version": perspective});
+    let v1 = json!({"request_id": "b.v1", "methodology_version": "mindcore-source-memory-v1"});
+
+    assert!(
+        !ok(ingest::has_unfinished_run(&connection, SPACE, perspective).await),
+        "a Mind that hosted no run has no unfinished perspective run"
+    );
+    // A guard needs a manifest that names its methodology; nothing is journaled without one.
+    assert_eq!(
+        refused(
+            ingest::start_exclusive(
+                &connection,
+                SPACE,
+                REQUESTER,
+                "run-untyped",
+                &json!({"request_id": "b.none"}),
+                &"a".repeat(64),
+                Vec::new(),
+            )
+            .await
+        )
+        .code,
+        SpokeRejectCode::InvalidInput
+    );
+
+    // A v1 run on the same Mind is not the perspective run.
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-v1",
+        &v1,
+        &"a".repeat(64),
+        Vec::new(),
+    )
+    .await);
+    // The plain entry point refuses the perspective methodology and writes nothing, while the
+    // alternate (v1) methodology above keeps working through it.
+    let refusal = refused(
+        ingest::start(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-v2-plain",
+            &v2,
+            &"a".repeat(64),
+            Vec::new(),
+        )
+        .await,
+    );
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-v2-plain").await).is_none(),
+        "the refused plain start wrote no run"
+    );
+    assert!(!ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+
+    // The first perspective run journals under the guard.
+    assert!(matches!(
+        ok(ingest::start_exclusive(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-v2",
+            &v2,
+            &"b".repeat(64),
+            Vec::new(),
+        )
+        .await),
+        StartOutcome::Created(_)
+    ));
+    assert!(ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+    assert!(
+        !ok(ingest::has_unfinished_run(&connection, "spc_other", perspective).await),
+        "another Mind is unaffected"
+    );
+    // Its own replay answers the journaled run, never the guard.
+    assert!(matches!(
+        ok(ingest::start_exclusive(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-v2",
+            &v2,
+            &"b".repeat(64),
+            Vec::new(),
+        )
+        .await),
+        StartOutcome::Existing(_)
+    ));
+
+    // Another requester cannot journal one while it is unfinished, and the refusal names no run.
+    let refusal = refused(
+        ingest::start_exclusive(
+            &connection,
+            SPACE,
+            "p_stranger",
+            "run-other",
+            &v2,
+            &"c".repeat(64),
+            Vec::new(),
+        )
+        .await,
+    );
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(reason(&refusal), Some(ingest::RUN_IN_PROGRESS));
+    assert!(
+        !format!("{refusal:?}").contains("run-v2"),
+        "no unfinished run's identifier crosses this boundary"
+    );
+    assert!(
+        ok(ingest::status(&connection, SPACE, "p_stranger", "run-other").await).is_none(),
+        "the refused start wrote no run"
+    );
+
+    // The older entry point keeps its behavior: a v1 run journals while the perspective run is open.
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        "p_stranger",
+        "run-v1-b",
+        &v1,
+        &"d".repeat(64),
+        Vec::new(),
+    )
+    .await);
+
+    // Finishing the run releases the guard; a second perspective run is then admitted.
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-v2",
+    };
+    ok(ingest::finish(&connection, key, "completed", &json!({"run_id": "run-v2"})).await);
+    assert!(!ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+    assert!(matches!(
+        ok(ingest::start_exclusive(
+            &connection,
+            SPACE,
+            "p_stranger",
+            "run-other",
+            &v2,
+            &"c".repeat(64),
+            Vec::new(),
+        )
+        .await),
+        StartOutcome::Created(_)
+    ));
+    // The guard is the space's, not the requester's: the new op cannot start a third run.
+    let refusal = refused(
+        ingest::start_exclusive(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-third",
+            &v2,
+            &"e".repeat(64),
+            Vec::new(),
+        )
+        .await,
+    );
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(reason(&refusal), Some(ingest::RUN_IN_PROGRESS));
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-third").await),
+        None
+    );
+
+    // Every terminal state releases the guard, not only `completed`: a run that ends partial or
+    // failed left no work open, so the Mind can accept the next perspective run.
+    let other_key = RunKey {
+        space_id: SPACE,
+        requester: "p_stranger",
+        run_id: "run-other",
+    };
+    ok(ingest::finish(
+        &connection,
+        other_key,
+        "partial",
+        &json!({"run_id": "run-other"}),
+    )
+    .await);
+    assert!(!ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+    assert!(matches!(
+        ok(ingest::start_exclusive(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-after-partial",
+            &v2,
+            &"f".repeat(64),
+            Vec::new(),
+        )
+        .await),
+        StartOutcome::Created(_)
+    ));
+    let after_partial = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-after-partial",
+    };
+    ok(ingest::finish(
+        &connection,
+        after_partial,
+        "failed",
+        &json!({"run_id": "run-after-partial"}),
+    )
+    .await);
+    assert!(!ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+    assert!(matches!(
+        ok(ingest::start_exclusive(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-after-failed",
+            &v2,
+            &"a1".repeat(32),
+            Vec::new(),
+        )
+        .await),
+        StartOutcome::Created(_)
+    ));
+    store.close().await;
+}
+
+#[tokio::test]
+async fn the_store_owner_settles_an_abandoned_perspective_run_offline() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let perspective = ingest::PERSPECTIVE_METHODOLOGY_VERSION;
+    let v2 = json!({"request_id": "b.abandon", "methodology_version": perspective});
+    let v1 = json!({"request_id": "b.v1", "methodology_version": "mindcore-source-memory-v1"});
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-v1-old",
+        &v1,
+        &"a".repeat(64),
+        Vec::new(),
+    )
+    .await);
+    ok(ingest::start_exclusive(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-lost",
+        &v2,
+        &"b".repeat(64),
+        perspective_chunks(),
+    )
+    .await);
+    let lost = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-lost",
+    };
+
+    // Another requester's key matches no row: the refusal is the absent-run refusal and the
+    // perspective run keeps its state.
+    let stranger = RunKey {
+        space_id: SPACE,
+        requester: "p_stranger",
+        run_id: "run-lost",
+    };
+    assert_eq!(
+        refused(ingest::abandon_run_offline(&connection, stranger).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-lost").await).map(|run| run.state),
+        Some(STATE_DECLARED.to_owned())
+    );
+    // A v1 run is never a target of the perspective release.
+    let v1_key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-v1-old",
+    };
+    assert_eq!(
+        refused(ingest::abandon_run_offline(&connection, v1_key).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-v1-old").await).map(|run| run.state),
+        Some(STATE_DECLARED.to_owned())
+    );
+
+    // The offline owner settles the abandoned run and its facts stay.
+    ok(ingest::abandon_run_offline(&connection, lost).await);
+    let settled = ok(ingest::status(&connection, SPACE, REQUESTER, "run-lost").await)
+        .expect("the settled run");
+    assert_eq!(settled.state, "failed");
+    assert_eq!(settled.report, Some(json!({"abandoned": true})));
+    assert_eq!(settled.manifest, v2);
+    assert_eq!(settled.chunks.len(), 3, "the chunks are retained");
+    assert!(!ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+
+    // A terminal target is untouched by a second call.
+    assert_eq!(
+        refused(ingest::abandon_run_offline(&connection, lost).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-lost").await),
+        Some(settled.clone())
+    );
+
+    // The Mind admits the next perspective run; a stale call for the settled identity leaves it
+    // and its state alone.
+    let next = json!({"request_id": "b.next", "methodology_version": perspective});
+    assert!(matches!(
+        ok(ingest::start_exclusive(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-next",
+            &next,
+            &"c".repeat(64),
+            Vec::new(),
+        )
+        .await),
+        StartOutcome::Created(_)
+    ));
+    assert_eq!(
+        refused(ingest::abandon_run_offline(&connection, lost).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-next").await).map(|run| run.state),
+        Some(STATE_DECLARED.to_owned())
+    );
+    assert!(ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+
+    // Prior history persists: the abandoned run stays readable in the bounded listing.
+    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER, perspective).await);
+    let old = listed
+        .iter()
+        .find(|run| run.run_id == "run-lost")
+        .expect("the abandoned run stays listed");
+    assert_eq!(old.state, "failed");
+    assert_eq!(old.total_documents, 2);
+    store.close().await;
 }
