@@ -15,9 +15,10 @@ use mindcore_runtime::ingest::perspective::{
     access_payload, access_schema, access_window, claim_review_schema, claim_schema,
     documents_payload, documents_review_payload, is_supported, journaled_access, record_access,
     validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
-    AccessQuote, AccessRecord, DocumentLeg, Perspective, PinnedDocument, ACCESS_WINDOW_BYTES,
-    CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK, MAX_DATE_QUOTE_BYTES,
-    MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS, METHODOLOGY_VERSION,
+    AccessQuote, AccessRecord, DocumentLeg, Perspective, PinnedDocument, ACCESS_PROMPT,
+    ACCESS_WINDOW_BYTES, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK,
+    MAX_DATE_QUOTE_BYTES, MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS,
+    METHODOLOGY_VERSION,
 };
 use mindcore_runtime::minds::ProfileInput;
 use mindcore_sqlite::ingest::{
@@ -465,6 +466,23 @@ fn the_access_call_sends_one_closed_payload_through_the_bounded_window() {
     assert_eq!(
         schema["properties"]["anchors"]["maxItems"],
         json!(MAX_RECEIPT_ANCHORS)
+    );
+    assert_eq!(
+        schema["properties"]["date_quote"]["maxLength"],
+        json!(MAX_DATE_QUOTE_BYTES)
+    );
+    // The prompt mirrors the same bounds and the one unique receipt date rule.
+    assert!(
+        ACCESS_PROMPT.contains("one to 8 quotations"),
+        "{ACCESS_PROMPT}"
+    );
+    assert!(
+        ACCESS_PROMPT.contains("at most 240 bytes"),
+        "{ACCESS_PROMPT}"
+    );
+    assert!(
+        ACCESS_PROMPT.contains("occurs exactly once in the whole document"),
+        "{ACCESS_PROMPT}"
     );
 }
 
@@ -1144,8 +1162,35 @@ fn the_documents_call_sends_the_receipt_and_the_chunk() {
             "the reviewer schema declares {forbidden}"
         );
     }
-    assert!(DOCUMENTS_PROMPT.contains("as_of"));
-    assert!(DOCUMENTS_PROMPT.contains("prior"));
+    // The prompts mirror the claim, fact, prior and date bounds and rules the validators apply.
+    assert!(
+        DOCUMENTS_PROMPT.contains("at most 32 claims"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("one to 8 quotations"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("at most 8 ids"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("inside one of the facts you quote"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("document.date_quote"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("part of a longer number"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        !DOCUMENTS_PROMPT.contains("or from chunk_text"),
+        "the prompt must not advertise a date its validator refuses"
+    );
     assert!(CLAIM_REVIEW_PROMPT.contains("facts"));
 }
 
@@ -1879,5 +1924,23 @@ fn a_matching_quote_can_equal_its_source_and_empty_quotes_refuse() {
             &[],
         ),
         "no as_of date",
+    );
+}
+
+#[test]
+fn a_receipt_date_must_occur_exactly_once() {
+    let document = "记录 · 10 月 20 日\n\n再记 · 10 月 20 日\n";
+    let reject = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["记录"],
+            "date_quote": "10 月 20 日",
+        }),
+        document,
+    ));
+    assert!(
+        reject.message.contains("more than once"),
+        "{}",
+        reject.message
     );
 }
