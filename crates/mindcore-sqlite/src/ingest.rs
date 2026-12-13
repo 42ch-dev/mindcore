@@ -818,6 +818,9 @@ pub async fn begin(connection: &ConnectionHandle, key: RunKey<'_>) -> SpokeResul
 }
 
 /// Journal one chunk's validated extractor reply before its review starts.
+///
+/// The write lands only while the chunk carries neither half of its checkpoint, so a corrupt row
+/// that lost one half is refused instead of overwritten by a later reply.
 pub async fn checkpoint_extractor(
     connection: &ConnectionHandle,
     key: RunKey<'_>,
@@ -833,7 +836,8 @@ pub async fn checkpoint_extractor(
     let written = sqlx::query(
         "UPDATE ingest_chunks SET extractor_output_json = ?, extractor_digest = ?, \
          state = ?, reason = NULL, updated_at = ? \
-         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ? \
+           AND extractor_output_json IS NULL AND extractor_digest IS NULL",
     )
     .bind(output_json)
     .bind(digest)
@@ -852,6 +856,9 @@ pub async fn checkpoint_extractor(
 }
 
 /// Journal one chunk's validated reviewer reply before settlement starts.
+///
+/// The write lands only while the chunk carries neither half of its checkpoint, so a corrupt row
+/// that lost one half is refused instead of overwritten by a later reply.
 pub async fn checkpoint_reviewer(
     connection: &ConnectionHandle,
     key: RunKey<'_>,
@@ -867,7 +874,8 @@ pub async fn checkpoint_reviewer(
     let written = sqlx::query(
         "UPDATE ingest_chunks SET reviewer_output_json = ?, reviewer_digest = ?, \
          state = ?, reason = NULL, updated_at = ? \
-         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ? \
+           AND reviewer_output_json IS NULL AND reviewer_digest IS NULL",
     )
     .bind(output_json)
     .bind(digest)
@@ -918,9 +926,18 @@ pub async fn set_chunk_state(
 }
 
 /// The checkpoint columns `checkpoints` selects, in ordinal order.
-type CheckpointRow = (String, Option<String>, Option<String>);
+type CheckpointRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 /// Both role replies of every chunk in the run, in ordinal order.
+///
+/// A chunk that carries one half of either reply without the other is corrupt and answers the
+/// fixed internal failure instead of an absent reply a resume would ask again.
 pub async fn checkpoints(
     connection: &ConnectionHandle,
     key: RunKey<'_>,
@@ -930,7 +947,8 @@ pub async fn checkpoints(
         Err(_) => return storage(),
     };
     let rows: Result<Vec<CheckpointRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT chunk_id, extractor_output_json, reviewer_output_json FROM ingest_chunks \
+        "SELECT chunk_id, extractor_output_json, extractor_digest, reviewer_output_json, \
+             reviewer_digest FROM ingest_chunks \
          WHERE space_id = ? AND requester = ? AND run_id = ? ORDER BY ordinal",
     )
     .bind(key.space_id)
@@ -938,24 +956,34 @@ pub async fn checkpoints(
     .bind(key.run_id)
     .fetch_all(&mut *lease)
     .await;
-    match rows {
-        Ok(rows) => SpokeResult::Ok(
-            rows.into_iter()
-                .map(
-                    |(chunk_id, extractor_output, reviewer_output)| ChunkCheckpoint {
-                        chunk_id,
-                        extractor_output,
-                        reviewer_output,
-                    },
-                )
-                .collect(),
-        ),
-        Err(_) => storage(),
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return storage(),
+    };
+    let mut checkpoints = Vec::with_capacity(rows.len());
+    for (chunk_id, extractor_output, extractor_digest, reviewer_output, reviewer_digest) in rows {
+        if extractor_output.is_some() != extractor_digest.is_some()
+            || reviewer_output.is_some() != reviewer_digest.is_some()
+        {
+            return storage();
+        }
+        checkpoints.push(ChunkCheckpoint {
+            chunk_id,
+            extractor_output,
+            reviewer_output,
+        });
     }
+    SpokeResult::Ok(checkpoints)
 }
 
 /// The point read's one row: pinned version, decision and its digest.
 type AccessPointRow = (i64, Option<String>, Option<String>);
+
+/// The write's conflict read: a decided row's two halves.
+type AccessHalves = (Option<String>, Option<String>);
+
+/// The bulk access read's one row: document, pinned version, decision and its digest.
+type AccessBulkRow = (String, i64, Option<String>, Option<String>);
 
 /// One document's journaled access decision: the receipt and date anchors, on the document's first
 /// chunk of the run, with the version they were decided against.
@@ -987,9 +1015,10 @@ pub struct BatchCheckpoint {
 /// The decision is document-wide, so it is bound to the first chunk in the run's ordinal order: the
 /// same row carries the pinned version the receipt and date anchors were read from. A replay under
 /// the same digest answers [`SpokeResult::Ok`] without writing; another reply is refused with
-/// `IDEMPOTENCY_CONFLICT` and the journal keeps the first one. The write is scoped to the Mind, the
-/// requester and the run, so another requester's run id finds no chunk and refuses exactly as an
-/// unseen id does.
+/// `IDEMPOTENCY_CONFLICT` and the journal keeps the first one. The write lands only while neither
+/// half of the decision is journaled, so a corrupt row that lost one half is refused instead of
+/// overwritten. The write is scoped to the Mind, the requester and the run, so another requester's
+/// run id finds no chunk and refuses exactly as an unseen id does.
 pub async fn checkpoint_access(
     connection: &ConnectionHandle,
     key: RunKey<'_>,
@@ -1005,7 +1034,7 @@ pub async fn checkpoint_access(
     let written = sqlx::query(
         "UPDATE ingest_chunks SET access_json = ?, access_digest = ?, updated_at = ? \
          WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
-           AND access_json IS NULL \
+           AND access_json IS NULL AND access_digest IS NULL \
            AND ordinal = (SELECT MIN(ordinal) FROM ingest_chunks \
                           WHERE space_id = ? AND requester = ? AND run_id = ? \
                             AND document_id = ?)",
@@ -1028,11 +1057,11 @@ pub async fn checkpoint_access(
         Ok(_) => {
             // Either the document is already decided or this run has no chunk for it; the scoped
             // read answers both and never sees another requester's row.
-            let existing: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+            let existing: Result<Option<AccessHalves>, sqlx::Error> = sqlx::query_as(
                 "SELECT access_json, access_digest FROM ingest_chunks \
-                 WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
-                   AND access_json IS NOT NULL \
-                 ORDER BY ordinal LIMIT 1",
+                     WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+                       AND (access_json IS NOT NULL OR access_digest IS NOT NULL) \
+                     ORDER BY ordinal LIMIT 1",
             )
             .bind(key.space_id)
             .bind(key.requester)
@@ -1041,8 +1070,11 @@ pub async fn checkpoint_access(
             .fetch_optional(&mut *lease)
             .await;
             match existing {
-                Ok(Some((_, journaled))) if journaled == digest => SpokeResult::Ok(()),
-                Ok(Some(_)) => conflict("the document's access decision is already journaled"),
+                Ok(Some((Some(_), Some(journaled)))) if journaled == digest => SpokeResult::Ok(()),
+                Ok(Some((Some(_), Some(_)))) => {
+                    conflict("the document's access decision is already journaled")
+                }
+                Ok(Some(_)) => storage(),
                 Ok(None) => invalid("the run has no chunk for this document"),
                 Err(_) => storage(),
             }
@@ -1052,6 +1084,9 @@ pub async fn checkpoint_access(
 }
 
 /// The access decision of every decided document of the run, in first-chunk ordinal order.
+///
+/// A row that carries one half of a decision without the other is corrupt and answers the fixed
+/// internal failure instead of an undecided document whose next decision would overwrite it.
 pub async fn access_checkpoints(
     connection: &ConnectionHandle,
     key: RunKey<'_>,
@@ -1060,9 +1095,10 @@ pub async fn access_checkpoints(
         Ok(lease) => lease,
         Err(_) => return storage(),
     };
-    let rows: Result<Vec<(String, i64, String, String)>, sqlx::Error> = sqlx::query_as(
+    let rows: Result<Vec<AccessBulkRow>, sqlx::Error> = sqlx::query_as(
         "SELECT document_id, document_version, access_json, access_digest FROM ingest_chunks \
-         WHERE space_id = ? AND requester = ? AND run_id = ? AND access_json IS NOT NULL \
+         WHERE space_id = ? AND requester = ? AND run_id = ? \
+           AND (access_json IS NOT NULL OR access_digest IS NOT NULL) \
          ORDER BY ordinal",
     )
     .bind(key.space_id)
@@ -1076,6 +1112,9 @@ pub async fn access_checkpoints(
     };
     let mut decisions = Vec::with_capacity(rows.len());
     for (document_id, version, output, digest) in rows {
+        let (Some(output), Some(digest)) = (output, digest) else {
+            return storage();
+        };
         let Ok(version) = u64::try_from(version) else {
             return storage();
         };
