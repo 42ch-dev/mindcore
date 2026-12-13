@@ -23,6 +23,7 @@ import type {
   StartIngestRequest,
 } from "mindcore";
 
+import { DestinationChanged } from "../reasoning/prelude";
 import {
   batchDigest,
   bindConsent,
@@ -137,12 +138,12 @@ export async function driveRun(options: DriveOptions): Promise<RunOutcome> {
   }
 }
 
-/** The destination one process reports, or `null` when it cannot be verified. */
-async function processDestination(host: TurnHost): Promise<HostDestination | null> {
+/** A verified change can be invisible after sanitizing the base URL to a host. */
+async function processDestination(host: TurnHost): Promise<HostDestination | "destination_changed" | null> {
   try {
     return sanitizeDestination(await host.prepare());
-  } catch {
-    return null;
+  } catch (error) {
+    return error instanceof DestinationChanged ? "destination_changed" : null;
   }
 }
 
@@ -179,6 +180,9 @@ async function drive(options: DriveOptions): Promise<RunOutcome> {
     }
   }
   const destination = await processDestination(host);
+  if (destination === "destination_changed") {
+    return { kind: "needs_consent", reason: "the destination changed", status };
+  }
   if (!destination) {
     return status ? { kind: "unknown_destination", status } : { kind: "unknown_destination" };
   }
@@ -303,11 +307,13 @@ async function advance(
     // The destination must still be the one the consent named, read from the
     // process itself before this send.
     const destination = await processDestination(host);
-    const changed = destination !== null && !sameDestination(destination, binding.destination);
-    const answered = destination && !changed
+    const changedBeforePrompt = destination === "destination_changed" ||
+      (destination !== null && !sameDestination(destination, binding.destination));
+    const answered = destination && !changedBeforePrompt
       ? await answerRequest(host, request, options.deadlineMs)
       : null;
-    if (!answered || answered.kind === "unknown_destination") {
+    if (answered?.kind !== "reply") {
+      const changed = changedBeforePrompt || answered?.kind === "destination_changed";
       const reason = changed ? "the destination changed" : "the destination could not be verified";
       await mind.ingestAnswer({ runId, callId: request.callId, reply: roleFailure(reason) });
       const status = await mind.ingestStatus(runId);
