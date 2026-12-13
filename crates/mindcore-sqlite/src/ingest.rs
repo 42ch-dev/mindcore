@@ -1296,10 +1296,15 @@ pub struct SettledFact {
 
 /// Where the next candidate page resumes: the newest row the previous page answered.
 ///
-/// It names neither a run nor a requester, and only the candidate read interprets it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The cursor is opaque and only the candidate read interprets it. Its hidden members are the
+/// sort key `(updated_at, requester, run_id, proposal_id)`: a proposal id is unique only inside one
+/// writer's run (`PRIMARY KEY (space_id, requester, run_id, proposal_id)`), so two writers or two
+/// runs can hold the same id at the same instant and the cursor must name the whole row.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SettledFactCursor {
     updated_at: String,
+    requester: String,
+    run_id: String,
     proposal_id: String,
 }
 
@@ -1319,31 +1324,36 @@ macro_rules! committed_facts {
 }
 
 /// The newest page of committed facts, continued strictly after the previous page's newest row.
+///
+/// The sort key is the complete row identity plus the settlement write time, so equal instants
+/// and equal proposal ids across writers or runs still answer each row exactly once.
 const SETTLED_FACTS_PAGE: &str = concat!(
     "SELECT json_extract(p.record_ids_json, '$[0]') AS record_id, p.text AS text, \
-            p.updated_at AS updated_at, p.proposal_id AS proposal_id ",
+            p.updated_at AS updated_at, p.requester AS requester, p.run_id AS run_id, \
+            p.proposal_id AS proposal_id ",
     committed_facts!(),
-    " AND (? IS NULL OR p.updated_at < ? OR (p.updated_at = ? AND p.proposal_id < ?)) \
-     ORDER BY p.updated_at DESC, p.proposal_id DESC LIMIT ?"
+    " AND (? IS NULL OR (p.updated_at, p.requester, p.run_id, p.proposal_id) < (?, ?, ?, ?)) \
+     ORDER BY p.updated_at DESC, p.requester DESC, p.run_id DESC, p.proposal_id DESC LIMIT ?"
 );
 
 /// One committed fact by its settled artifact's id, the newest settlement of it first.
 const SETTLED_FACT_BY_ID: &str = concat!(
     "SELECT json_extract(p.record_ids_json, '$[0]') AS record_id, p.text AS text, \
-            p.updated_at AS updated_at, p.proposal_id AS proposal_id ",
+            p.updated_at AS updated_at, p.requester AS requester, p.run_id AS run_id, \
+            p.proposal_id AS proposal_id ",
     committed_facts!(),
     " AND json_extract(p.record_ids_json, '$[0]') = ? \
-     ORDER BY p.updated_at DESC, p.proposal_id DESC LIMIT 1"
+     ORDER BY p.updated_at DESC, p.requester DESC, p.run_id DESC, p.proposal_id DESC LIMIT 1"
 );
 
 /// One bounded page of this Mind's committed facts, newest settlement first.
 ///
 /// The page is space-wide: the artifacts another writer settled in this Mind are candidates here
 /// too, because the caller's own live read of each artifact decides whether it can be admitted.
-/// Ordering is each proposal's own settlement write time, then its id, so ties are deterministic.
-/// A page never materialises the whole journal: the cursor continues strictly after the newest
-/// row the previous page answered, and the run list, the run ids and the requesters never leave
-/// this function.
+/// Ordering is each proposal's own settlement write time, then the row identity, so ties — even a
+/// repeated proposal id across writers or runs — are deterministic. A page never materialises the
+/// whole journal: the cursor continues strictly after the newest row the previous page answered,
+/// and the run list, the run ids and the requesters never leave this function.
 pub async fn settled_facts(
     connection: &ConnectionHandle,
     space_id: &str,
@@ -1353,20 +1363,22 @@ pub async fn settled_facts(
         Ok(lease) => lease,
         Err(_) => return storage(),
     };
-    let (updated_at, proposal_id) = match after {
-        Some(cursor) => (
-            Some(cursor.updated_at.as_str()),
-            Some(cursor.proposal_id.as_str()),
-        ),
-        None => (None, None),
-    };
+    let cursor = after.map(|cursor| {
+        (
+            cursor.updated_at.as_str(),
+            cursor.requester.as_str(),
+            cursor.run_id.as_str(),
+            cursor.proposal_id.as_str(),
+        )
+    });
     let rows: Result<Vec<SettledFactColumns>, sqlx::Error> = sqlx::query_as(SETTLED_FACTS_PAGE)
         .bind(space_id)
         .bind(PERSPECTIVE_METHODOLOGY_VERSION)
-        .bind(updated_at)
-        .bind(updated_at)
-        .bind(updated_at)
-        .bind(proposal_id)
+        .bind(cursor.map(|cursor| cursor.0))
+        .bind(cursor.map(|cursor| cursor.0))
+        .bind(cursor.map(|cursor| cursor.1))
+        .bind(cursor.map(|cursor| cursor.2))
+        .bind(cursor.map(|cursor| cursor.3))
         .bind(SETTLED_FACT_PAGE)
         .fetch_all(&mut *lease)
         .await;
@@ -1377,6 +1389,8 @@ pub async fn settled_facts(
     let next = if rows.len() as i64 == SETTLED_FACT_PAGE {
         rows.last().map(|row| SettledFactCursor {
             updated_at: row.updated_at.clone(),
+            requester: row.requester.clone(),
+            run_id: row.run_id.clone(),
             proposal_id: row.proposal_id.clone(),
         })
     } else {
@@ -1428,6 +1442,8 @@ struct SettledFactColumns {
     record_id: String,
     text: String,
     updated_at: String,
+    requester: String,
+    run_id: String,
     proposal_id: String,
 }
 
