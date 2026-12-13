@@ -1,11 +1,16 @@
-//! The approved viewer baseline and the product behavior it describes. The eleven documents keep
-//! the bytes the annotated corpus pins; every span cuts its passage; each document carries one
+//! Temporary fixture-contract validation for the approved viewer baseline. The eleven documents
+//! keep the bytes the annotated corpus pins; every span cuts its passage; each document carries one
 //! access decision per perspective with its receipt quote and date span; every item's date is
 //! written where its receipt allows it; every judgment cites settled items of its own perspective
 //! and names what it supersedes; §5.3 private passages stay out of the perspectives they exclude;
-//! the scripted replies of P1–P5 and N1–N8 keep their expected outcome; and the annotated
-//! individual and collective definitions save, reopen and bind their own primary Subject through
-//! the runtime's profile APIs. No model, provider or prompt is involved.
+//! and the scripted replies of P1–P5 and N1–N8 keep their expected outcome.
+//!
+//! These checks validate the fixture contract only. The annotation is the pre-agreed input for the
+//! viewer tasks, and this file proves it is internally consistent with its pinned bytes; it is not
+//! an access or inference compliance test, and no shipped code implements these rules yet. The
+//! production consumers in the next layers must carry the behavioral cases. The separate profile
+//! test at the end is product-backed: it runs the real store and runtime profile APIs, and no
+//! model, provider or prompt is involved.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -162,8 +167,15 @@ struct Case {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CaseVariant {
     why: String,
+    #[serde(default)]
+    anchors: Vec<String>,
+    #[serde(default)]
+    raw_anchor: Option<String>,
+    #[serde(default)]
+    raw_fact: Option<String>,
     #[serde(default)]
     cites: Vec<String>,
     #[serde(default)]
@@ -172,8 +184,10 @@ struct CaseVariant {
     document: Option<String>,
 }
 
-/// The annotation and the bytes it names, indexed once.
-struct Corpus<'a> {
+/// Temporary fixture-contract validation, not product behavior: the annotation and the bytes it
+/// names, indexed once so the fixture's own consistency can be checked. A real consumer in the
+/// next layers replaces this check.
+struct FixtureContract<'a> {
     annotation: &'a Annotation,
     view_ids: BTreeSet<&'a str>,
     view_by_id: BTreeMap<&'a str, &'a View>,
@@ -184,7 +198,7 @@ struct Corpus<'a> {
     judgment_by_id: BTreeMap<&'a str, &'a Judgment>,
 }
 
-impl<'a> Corpus<'a> {
+impl<'a> FixtureContract<'a> {
     fn load(annotation: &'a Annotation, root: &Path) -> Result<Self, String> {
         let mut view_by_id = BTreeMap::new();
         for view in &annotation.views {
@@ -356,7 +370,7 @@ impl<'a> Corpus<'a> {
             }
         }
 
-        Ok(Corpus {
+        Ok(FixtureContract {
             annotation,
             view_ids,
             view_by_id,
@@ -368,7 +382,8 @@ impl<'a> Corpus<'a> {
         })
     }
 
-    fn check(&self) -> Result<(), String> {
+    /// Validate the fixture contract (temporary until a real consumer exists).
+    fn check_fixture_contract(&self) -> Result<(), String> {
         self.check_perspectives()?;
         self.check_private_passages()?;
         self.check_cases()
@@ -780,6 +795,32 @@ impl<'a> Corpus<'a> {
                         }
                     } else if case.variants.is_empty() {
                         return Err(format!("case {} carries no refused variants", case.id));
+                    } else {
+                        // N4's malformed inputs are pinned to this document: absent is zero
+                        // occurrences and twice is exactly two, never the mere presence of a field.
+                        let text = self.text(&document.id)?;
+                        for variant in &case.variants {
+                            let pinned = match variant.why.as_str() {
+                                "quote_missing" => {
+                                    variant.anchors.is_empty() && variant.raw_anchor.is_none()
+                                }
+                                "quote_absent" => {
+                                    variant.raw_anchor.as_deref().is_some_and(|raw| {
+                                        !raw.is_empty() && occurrences(text, raw) == 0
+                                    })
+                                }
+                                "quote_twice" => variant.raw_anchor.as_deref().is_some_and(|raw| {
+                                    !raw.is_empty() && occurrences(text, raw) == 2
+                                }),
+                                _ => false,
+                            };
+                            if !pinned {
+                                return Err(format!(
+                                    "case {}: receipt variant {:?} is not pinned to {}",
+                                    case.id, variant.why, document.id
+                                ));
+                            }
+                        }
                     }
                 }
                 "claim" => {
@@ -811,6 +852,26 @@ impl<'a> Corpus<'a> {
                                 "case {}: the receipted claim does not name its malformed input",
                                 case.id
                             ));
+                        }
+                        // N5's malformed inputs are pinned to this document: absent is zero
+                        // occurrences and twice is exactly two.
+                        let text = self.text(&document.id)?;
+                        for variant in &case.variants {
+                            let pinned = match variant.why.as_str() {
+                                "fact_absent" => variant.raw_fact.as_deref().is_some_and(|raw| {
+                                    !raw.is_empty() && occurrences(text, raw) == 0
+                                }),
+                                "fact_twice" => variant.raw_fact.as_deref().is_some_and(|raw| {
+                                    !raw.is_empty() && occurrences(text, raw) == 2
+                                }),
+                                _ => false,
+                            };
+                            if !pinned {
+                                return Err(format!(
+                                    "case {}: fact variant {:?} is not pinned to {}",
+                                    case.id, variant.why, document.id
+                                ));
+                            }
                         }
                     } else {
                         let no_receipt = sheet.decision == "none"
@@ -1049,7 +1110,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn load_fixture() -> (Annotation, PathBuf) {
+fn load_fixture_contract() -> (Annotation, PathBuf) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(FIXTURE);
@@ -1100,11 +1161,14 @@ fn create(name: &str) -> CreateMind {
     }
 }
 
+/// Temporary fixture-contract validation, not product behavior.
 #[test]
-fn pinned_baseline_matches_its_annotation() {
-    let (annotation, root) = load_fixture();
-    if let Err(error) = Corpus::load(&annotation, &root).and_then(|corpus| corpus.check()) {
-        panic!("the pinned baseline is inconsistent: {error}");
+fn temporary_fixture_contract_matches_its_annotation() {
+    let (annotation, root) = load_fixture_contract();
+    if let Err(error) = FixtureContract::load(&annotation, &root)
+        .and_then(|fixture| fixture.check_fixture_contract())
+    {
+        panic!("the fixture contract is inconsistent: {error}");
     }
 }
 
@@ -1113,7 +1177,7 @@ fn pinned_baseline_matches_its_annotation() {
 /// from its own Mind, and both survive a reopen. No provider is involved.
 #[tokio::test]
 async fn annotated_definitions_save_reopen_and_bind_isolated_subjects() {
-    let (annotation, _root) = load_fixture();
+    let (annotation, _root) = load_fixture_contract();
     let individual = view_of(&annotation, "A");
     let collective = view_of(&annotation, "C");
     assert_eq!(individual.kind, "individual");
@@ -1190,9 +1254,10 @@ async fn annotated_definitions_save_reopen_and_bind_isolated_subjects() {
     reopened.close().await;
 }
 
+/// Temporary fixture-contract drift, not product behavior: each mutation must be refused.
 #[test]
-fn drifting_annotations_are_refused() {
-    let (annotation, root) = load_fixture();
+fn temporary_fixture_contract_drift_is_refused() {
+    let (annotation, root) = load_fixture_contract();
 
     // A span that cuts a multi-byte character is not a passage.
     let mut changed = annotation.clone();
@@ -1279,6 +1344,26 @@ fn drifting_annotations_are_refused() {
         .bytes = 1;
     expect_refusal(&changed, &root, "declares 1 bytes");
 
+    // N4/N5's malformed inputs are pinned by occurrence count, not by field presence: a raw
+    // anchor that occurs once is neither absent nor twice.
+    let mut changed = annotation.clone();
+    variant_mut(case_mut(&mut changed, "N4"), "quote_absent").raw_anchor =
+        Some("会议决定".to_owned());
+    expect_refusal(&changed, &root, "is not pinned to");
+
+    let mut changed = annotation.clone();
+    variant_mut(case_mut(&mut changed, "N4"), "quote_twice").raw_anchor =
+        Some("会议决定".to_owned());
+    expect_refusal(&changed, &root, "is not pinned to");
+
+    let mut changed = annotation.clone();
+    variant_mut(case_mut(&mut changed, "N5"), "fact_absent").raw_fact = Some("会议决定".to_owned());
+    expect_refusal(&changed, &root, "is not pinned to");
+
+    let mut changed = annotation.clone();
+    variant_mut(case_mut(&mut changed, "N5"), "fact_twice").raw_fact = Some("会议决定".to_owned());
+    expect_refusal(&changed, &root, "is not pinned to");
+
     let mut changed = annotation.clone();
     case_mut(&mut changed, "N4").expect = "maybe".to_owned();
     expect_refusal(&changed, &root, "accept, refuse or unchanged");
@@ -1329,8 +1414,8 @@ fn variant_mut<'a>(case: &'a mut Case, why: &str) -> &'a mut CaseVariant {
 }
 
 fn expect_refusal(annotation: &Annotation, root: &Path, needle: &str) {
-    let error = Corpus::load(annotation, root)
-        .and_then(|corpus| corpus.check())
+    let error = FixtureContract::load(annotation, root)
+        .and_then(|fixture| fixture.check_fixture_contract())
         .expect_err("a malformed annotation must be refused");
     assert!(
         error.contains(needle),
