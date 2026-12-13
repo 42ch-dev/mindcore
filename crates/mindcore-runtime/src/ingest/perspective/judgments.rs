@@ -292,7 +292,6 @@ pub(crate) struct ReviewedJudgment {
     statement: String,
     supersedes: Option<String>,
     unchanged: bool,
-    reason: String,
 }
 
 impl ReviewedJudgment {
@@ -1017,7 +1016,6 @@ fn reviewed_judgments(
             statement,
             supersedes,
             unchanged,
-            reason: outcome.reason,
         });
     }
     Ok(reviewed)

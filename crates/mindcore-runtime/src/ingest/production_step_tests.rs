@@ -1581,3 +1581,45 @@ async fn a_retryable_settlement_is_retried_before_the_run_finishes() {
         "the run finishes only after the retry"
     );
 }
+
+#[tokio::test]
+async fn contributions_keep_the_committed_origin_and_refuse_a_missing_one() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.contributions", &[DOC_A]).await;
+    let handle = fixture.start("run.contributions", &import).await;
+    let (handle, status) = drive(&fixture, handle, "run.contributions").await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+
+    // The journal's committed origin is the contribution identity, not a re-derived id.
+    let record_id: String = sqlx::query_scalar(
+        "SELECT json_extract(record_ids_json, '$[0]') FROM ingest_proposals \
+         WHERE space_id = ? AND outcome = 'committed'",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+    .await
+    .expect("the committed origin");
+    let contributions = ok(handle.run_contributions("run.contributions").await);
+    assert_eq!(contributions.memory_record_ids.len(), 1);
+    assert_eq!(contributions.memory_record_ids[0], record_id);
+
+    // A missing committed origin refuses instead of answering a shorter list.
+    sqlx::query("DELETE FROM memory_records WHERE record_id = ?")
+        .bind(&record_id)
+        .execute(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+        .await
+        .expect("delete the committed record");
+    assert_eq!(
+        refused(handle.run_contributions("run.contributions").await).code,
+        SpokeRejectCode::InternalError
+    );
+
+    // An ordinary live-grant refusal is the caller's fixed answer, revealing no item.
+    fixture
+        .execute("UPDATE memory_grants SET revoked_at = '2026-12-01T00:00:00Z' WHERE space_id = ?")
+        .await;
+    assert_eq!(
+        refused(handle.run_contributions("run.contributions").await).code,
+        SpokeRejectCode::NotAuthorized
+    );
+}
