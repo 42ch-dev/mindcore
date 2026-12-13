@@ -3,14 +3,17 @@
 //! access decision per perspective with its receipt quote and date span; every item's date is
 //! written where its receipt allows it; every judgment cites settled items of its own perspective
 //! and names what it supersedes; §5.3 private passages stay out of the perspectives they exclude;
-//! and the scripted replies of P1–P5 and N1–N8 keep their expected outcome.
+//! and the scripted replies of P1–P5 and N1–N8 keep the raw inputs the future driver consumes.
 //!
-//! These checks validate the fixture contract only. The annotation is the pre-agreed input for the
-//! viewer tasks, and this file proves it is internally consistent with its pinned bytes; it is not
-//! an access or inference compliance test, and no shipped code implements these rules yet. The
-//! production consumers in the next layers must carry the behavioral cases. The separate profile
-//! test at the end is product-backed: it runs the real store and runtime profile APIs, and no
-//! model, provider or prompt is involved.
+//! These checks protect the hand-annotated data, not access behavior: the annotation is the
+//! pre-agreed input, and this file proves it is internally consistent with its pinned bytes. No
+//! shipped code implements these rules yet; the consumers in the next layers must carry the
+//! behavioral cases, and the profile test below is the only product-backed one.
+//!
+//! Retirement is per portion: each retires only when the public driver covers its semantics. Once
+//! the driver owns the exact N4/N5 rejections, delete `check_pinned_inputs` and every drift case
+//! that depends on it, wrong-family included. The span, perspective, date, citation and §5.3
+//! checks are independent semantic checks; they stay until their own consumers cover them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -185,8 +188,7 @@ struct CaseVariant {
 }
 
 /// Temporary fixture-contract validation, not product behavior: the annotation and the bytes it
-/// names, indexed once so the fixture's own consistency can be checked. A real consumer in the
-/// next layers replaces this check.
+/// names, indexed once. Each portion retires only when the public driver covers its semantics.
 struct FixtureContract<'a> {
     annotation: &'a Annotation,
     view_ids: BTreeSet<&'a str>,
@@ -737,6 +739,47 @@ impl<'a> FixtureContract<'a> {
         Ok(())
     }
 
+    /// Temporary fixture-contract pin: the declared malformed input occurs exactly the count its
+    /// variant names in the case's document and family; retired when the public driver owns it.
+    fn check_pinned_inputs(&self, case: &Case, document: &Document) -> Result<(), String> {
+        let quote = case.kind == "access";
+        let text = self.text(&document.id)?;
+        for variant in &case.variants {
+            let (raw, expected) = match variant.why.as_str() {
+                "quote_absent" if quote => (variant.raw_anchor.as_deref(), 0),
+                "quote_twice" if quote => (variant.raw_anchor.as_deref(), 2),
+                "fact_absent" if !quote => (variant.raw_fact.as_deref(), 0),
+                "fact_twice" if !quote => (variant.raw_fact.as_deref(), 2),
+                "quote_missing" if quote => {
+                    if variant.anchors.is_empty() && variant.raw_anchor.is_none() {
+                        continue;
+                    }
+                    return Err(format!(
+                        "case {}: receipt variant {:?} is not pinned to {}",
+                        case.id, variant.why, document.id
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "case {}: variant {other:?} is not valid for this case kind",
+                        case.id
+                    ))
+                }
+            };
+            let pinned = match raw {
+                Some(raw) if !raw.is_empty() => occurrences(text, raw) == expected,
+                _ => false,
+            };
+            if !pinned {
+                return Err(format!(
+                    "case {}: {:?} variant is not pinned to {}",
+                    case.id, variant.why, document.id
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn check_cases(&self) -> Result<(), String> {
         let mut ids = BTreeSet::new();
         for case in &self.annotation.cases {
@@ -796,31 +839,7 @@ impl<'a> FixtureContract<'a> {
                     } else if case.variants.is_empty() {
                         return Err(format!("case {} carries no refused variants", case.id));
                     } else {
-                        // N4's malformed inputs are pinned to this document: absent is zero
-                        // occurrences and twice is exactly two, never the mere presence of a field.
-                        let text = self.text(&document.id)?;
-                        for variant in &case.variants {
-                            let pinned = match variant.why.as_str() {
-                                "quote_missing" => {
-                                    variant.anchors.is_empty() && variant.raw_anchor.is_none()
-                                }
-                                "quote_absent" => {
-                                    variant.raw_anchor.as_deref().is_some_and(|raw| {
-                                        !raw.is_empty() && occurrences(text, raw) == 0
-                                    })
-                                }
-                                "quote_twice" => variant.raw_anchor.as_deref().is_some_and(|raw| {
-                                    !raw.is_empty() && occurrences(text, raw) == 2
-                                }),
-                                _ => false,
-                            };
-                            if !pinned {
-                                return Err(format!(
-                                    "case {}: receipt variant {:?} is not pinned to {}",
-                                    case.id, variant.why, document.id
-                                ));
-                            }
-                        }
+                        self.check_pinned_inputs(case, document)?;
                     }
                 }
                 "claim" => {
@@ -853,26 +872,7 @@ impl<'a> FixtureContract<'a> {
                                 case.id
                             ));
                         }
-                        // N5's malformed inputs are pinned to this document: absent is zero
-                        // occurrences and twice is exactly two.
-                        let text = self.text(&document.id)?;
-                        for variant in &case.variants {
-                            let pinned = match variant.why.as_str() {
-                                "fact_absent" => variant.raw_fact.as_deref().is_some_and(|raw| {
-                                    !raw.is_empty() && occurrences(text, raw) == 0
-                                }),
-                                "fact_twice" => variant.raw_fact.as_deref().is_some_and(|raw| {
-                                    !raw.is_empty() && occurrences(text, raw) == 2
-                                }),
-                                _ => false,
-                            };
-                            if !pinned {
-                                return Err(format!(
-                                    "case {}: fact variant {:?} is not pinned to {}",
-                                    case.id, variant.why, document.id
-                                ));
-                            }
-                        }
+                        self.check_pinned_inputs(case, document)?;
                     } else {
                         let no_receipt = sheet.decision == "none"
                             || (case.reason.as_deref() == Some("receipt_absent")
@@ -1344,25 +1344,24 @@ fn temporary_fixture_contract_drift_is_refused() {
         .bytes = 1;
     expect_refusal(&changed, &root, "declares 1 bytes");
 
-    // N4/N5's malformed inputs are pinned by occurrence count, not by field presence: a raw
-    // anchor that occurs once is neither absent nor twice.
-    let mut changed = annotation.clone();
-    variant_mut(case_mut(&mut changed, "N4"), "quote_absent").raw_anchor =
-        Some("会议决定".to_owned());
-    expect_refusal(&changed, &root, "is not pinned to");
+    // The N4/N5 malformed inputs are pinned by occurrence count, not field presence: a raw value
+    // that occurs once is neither absent nor twice.
+    for why in ["quote_absent", "quote_twice"] {
+        let mut changed = annotation.clone();
+        variant_mut(case_mut(&mut changed, "N4"), why).raw_anchor = Some("会议决定".to_owned());
+        expect_refusal(&changed, &root, "is not pinned to");
+    }
+    for why in ["fact_absent", "fact_twice"] {
+        let mut changed = annotation.clone();
+        variant_mut(case_mut(&mut changed, "N5"), why).raw_fact = Some("会议决定".to_owned());
+        expect_refusal(&changed, &root, "is not pinned to");
+    }
 
+    // A wrong-family variant is refused instead of silently skipped: N5 may not pass on a
+    // quote_missing pin, and the access branch may not pass on a fact pin.
     let mut changed = annotation.clone();
-    variant_mut(case_mut(&mut changed, "N4"), "quote_twice").raw_anchor =
-        Some("会议决定".to_owned());
-    expect_refusal(&changed, &root, "is not pinned to");
-
-    let mut changed = annotation.clone();
-    variant_mut(case_mut(&mut changed, "N5"), "fact_absent").raw_fact = Some("会议决定".to_owned());
-    expect_refusal(&changed, &root, "is not pinned to");
-
-    let mut changed = annotation.clone();
-    variant_mut(case_mut(&mut changed, "N5"), "fact_twice").raw_fact = Some("会议决定".to_owned());
-    expect_refusal(&changed, &root, "is not pinned to");
+    variant_mut(case_mut(&mut changed, "N5"), "fact_absent").why = "quote_missing".to_owned();
+    expect_refusal(&changed, &root, "not valid for this case kind");
 
     let mut changed = annotation.clone();
     case_mut(&mut changed, "N4").expect = "maybe".to_owned();

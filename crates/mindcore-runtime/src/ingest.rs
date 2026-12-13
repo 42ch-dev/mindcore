@@ -384,7 +384,7 @@ impl Mind {
     /// The library derives each source's entry id and digest from its exact bytes, so equal bytes
     /// answer one document, and a path, when present, is written into the source anchor as a
     /// display location rather than into the entry id. The caller's key is the batch identity;
-    /// resending the same key and bytes replays the retained receipt.
+    /// resending the same key, bytes and declared path replays the retained receipt.
     pub async fn import_source_documents(
         &self,
         batch_id: &str,
@@ -417,17 +417,20 @@ impl Mind {
     /// The projection is caller-authorized and Mind-scoped: the caller's live `knowledge_read`
     /// grant is read before any row, the answer is limited to this Mind's registered collection
     /// and each document's own disclosure record, and a source this caller cannot see answers
-    /// `present: false` rather than an error. `analyzed` is answered only by a finished
-    /// perspective run whose manifest pinned exactly these bytes and whose every chunk of that
-    /// document settled; a merely present, partly settled or differently pinned source answers
-    /// `false`. Each half of the batch is one bounded query, never one per source.
+    /// `present: false` rather than an error. The analysis bit is answered only for a source that
+    /// is already present in that caller-scoped answer: hidden and absent content both answer
+    /// `false`/`false`, and a hidden candidate never reaches the journal read. For a document the
+    /// caller may see, `analyzed` is document-level — a finished perspective run whose manifest
+    /// pinned exactly these bytes and whose every chunk settled — and never names a run or another
+    /// requester. A merely present, partly settled or differently pinned source answers `false`.
+    /// Each half of the batch is one bounded query, never one per source. The caller's live
+    /// `knowledge_read` grant is read before the batch shape decides anything, so an empty batch
+    /// answers an authorized caller with an empty list and a revoked caller with the one fixed
+    /// refusal, exactly like every other read of this handle.
     pub async fn source_identities(
         &self,
         documents: &[SourceDocumentInput],
     ) -> SpokeResult<Vec<SourceIdentityView>> {
-        if documents.is_empty() {
-            return SpokeResult::Ok(Vec::new());
-        }
         let Some(port) = self.knowledge_port() else {
             return refuse();
         };
@@ -439,6 +442,11 @@ impl Mind {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // An empty batch is still a read: the grant above is the authority, and the empty answer
+        // runs no presence or journal query.
+        if documents.is_empty() {
+            return SpokeResult::Ok(Vec::new());
+        }
         let identities: Vec<SourceIdentity> = documents
             .iter()
             .map(|document| source_identity(&document.bytes))
@@ -450,32 +458,45 @@ impl Mind {
             SpokeResult::Ok(present) => present,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // The disclosure boundary is enforced before the journal read: only a source this caller
+        // can currently see may reveal its settled analysis, and a hidden or absent candidate
+        // costs no journal work and can never answer `analyzed: true`.
         let pins: Vec<ingest::SourcePin<'_>> = identities
             .iter()
+            .filter(|identity| present.contains(&identity.entry_id))
             .map(|identity| ingest::SourcePin {
                 document_id: identity.entry_id.as_str(),
                 digest: identity.digest.as_str(),
             })
             .collect();
-        let analyzed = match ingest::analyzed_sources(
-            &authority.connection,
-            &scope.scope_id,
-            ingest::PERSPECTIVE_METHODOLOGY_VERSION,
-            &pins,
-        )
-        .await
-        {
-            SpokeResult::Ok(analyzed) => analyzed,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        let analyzed: BTreeSet<String> = if pins.is_empty() {
+            BTreeSet::new()
+        } else {
+            match ingest::analyzed_sources(
+                &authority.connection,
+                &scope.scope_id,
+                ingest::PERSPECTIVE_METHODOLOGY_VERSION,
+                &pins,
+            )
+            .await
+            {
+                SpokeResult::Ok(analyzed) => analyzed,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
         };
         SpokeResult::Ok(
             identities
                 .into_iter()
-                .map(|identity| SourceIdentityView {
-                    present: present.contains(&identity.entry_id),
-                    analyzed: analyzed.contains(&identity.entry_id),
-                    entry_id: identity.entry_id,
-                    digest: identity.digest,
+                .map(|identity| {
+                    let present = present.contains(&identity.entry_id);
+                    SourceIdentityView {
+                        // Defense in depth: the filtered query already answers nothing for a
+                        // hidden source, and the composed bit repeats the gate.
+                        analyzed: present && analyzed.contains(&identity.entry_id),
+                        present,
+                        entry_id: identity.entry_id,
+                        digest: identity.digest,
+                    }
                 })
                 .collect(),
         )

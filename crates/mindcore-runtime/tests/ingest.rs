@@ -87,6 +87,9 @@ struct Fixture {
     root: PathBuf,
     /// The journal medium every handle publishes settlements into.
     journal: PathBuf,
+    /// The authority root's cache: a test that reproduces a crash window mutates the tenant's own
+    /// rows through the connection the gate holds.
+    authorities: Arc<TenantAuthorities>,
     repos: Arc<TenantRepos>,
     principal: Principal,
     mind: String,
@@ -137,6 +140,7 @@ async fn fixture_with(providers: IngestProviders) -> Fixture {
         store_path,
         root,
         journal,
+        authorities,
         repos,
         principal,
         mind: created.id.as_str().to_owned(),
@@ -633,6 +637,97 @@ async fn a_batch_of_distinct_documents_keeps_every_path_without_step_eight_or_re
     assert_eq!(two.path.as_deref(), Some("notes/second.md"));
 }
 
+// A released claim is the crash-after-publish state a lease expiry leaves: the decision and heads
+// are durable in Git, the receipt is unwritten, the intent is released, and the claim and metadata
+// rows are gone. The same import, resent, settles from that proof, restores the claim, and answers
+// both exact byte payloads and paths after a cold reopen.
+#[tokio::test]
+async fn a_released_claim_repairs_the_same_import_and_keeps_both_paths() {
+    const FIRST: &str = "Released claim first\nThe decision is durable before the receipt.\n";
+    const SECOND: &str = "Released claim second\nThe lease expiry left no claim row.\n";
+    let fixture = fixture().await;
+    let first = source_identity(FIRST);
+    let second = source_identity(SECOND);
+    let batch_id = "source-released-claim";
+    let gate_request_id = ok(BatchIdentity {
+        batch_id: batch_id.to_owned(),
+        family: Family::Documents,
+        correction_round: 0,
+    }
+    .request_id(&fixture.mind, ""));
+    let documents = [
+        SourceDocumentInput {
+            bytes: FIRST.to_owned(),
+            path: Some("notes/first.md".to_owned()),
+        },
+        SourceDocumentInput {
+            bytes: SECOND.to_owned(),
+            path: Some("notes/second.md".to_owned()),
+        },
+    ];
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(batch_id, &documents)
+        .await);
+    assert_eq!(imported.result.receipt.state, BatchState::Committed);
+
+    // The crash state: the receipt was never written, the intent was released, and the claim and
+    // metadata rows are gone.
+    {
+        let authority = ok(fixture.authorities.for_tenant(TENANT).await);
+        let mut lease = authority
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        sqlx::query(
+            "UPDATE write_intents SET state = 'released', receipt = NULL, outcomes = NULL \
+             WHERE request_id = ?",
+        )
+        .bind(&gate_request_id)
+        .execute(&mut *lease)
+        .await
+        .expect("the released intent");
+        for entry_id in [&first.entry_id, &second.entry_id] {
+            sqlx::query("DELETE FROM knowledge_claims WHERE entry_id = ?")
+                .bind(entry_id)
+                .execute(&mut *lease)
+                .await
+                .expect("the released claim");
+            sqlx::query("DELETE FROM knowledge_entries WHERE entry_id = ?")
+                .bind(entry_id)
+                .execute(&mut *lease)
+                .await
+                .expect("the removed metadata row");
+        }
+    }
+
+    // The same import, resent, settles from the decision's proof and restores the claim.
+    let repaired = ok(fixture
+        .handle
+        .import_source_documents(batch_id, &documents)
+        .await);
+    assert_eq!(repaired.result.receipt.state, BatchState::Committed);
+
+    // Closed and reopened before any run: both paths and both exact payloads come back.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    let one = ok(reopened.read_source(&first.entry_id, 1).await);
+    assert_eq!(one.bytes, FIRST);
+    assert_eq!(one.path.as_deref(), Some("notes/first.md"));
+    let two = ok(reopened.read_source(&second.entry_id, 1).await);
+    assert_eq!(two.bytes, SECOND);
+    assert_eq!(two.path.as_deref(), Some("notes/second.md"));
+}
+
 // A metadata write that fails inside the receipt transaction refuses the import: the caller is
 // never told a path was admitted while its row is not durable. The refused batch stays repairable
 // — the same import, resent after a cold reopen, commits and answers the declared path.
@@ -880,6 +975,13 @@ async fn source_identities_report_presence_and_only_finished_settled_analysis() 
     let markdown = source_identity(MARKDOWN);
     let sources = [pathless(PLAIN), pathless(MARKDOWN)];
 
+    // An authorized empty batch is a read like any other: it answers empty, with no presence or
+    // journal work to do.
+    assert!(
+        ok(fixture.handle.source_identities(&[]).await).is_empty(),
+        "an authorized empty batch answers an empty list"
+    );
+
     // Unseen: neither content is in this Mind, and neither has been analyzed.
     let unseen = ok(fixture.handle.source_identities(&sources).await);
     assert_eq!(unseen.len(), 2);
@@ -1039,6 +1141,254 @@ async fn source_identities_report_presence_and_only_finished_settled_analysis() 
     .await);
     let stable = ok(reopened.source_identities(&sources).await);
     assert_eq!(stable, analyzed);
+}
+
+const VISITOR: &str = "caller_visitor";
+
+/// Rewrites the document metadata row's disclosure so a test can model a per-entry hidden
+/// document: an `owner-private` row is visible only to its named owner.
+async fn set_metadata_disclosure(
+    connection: &ConnectionHandle,
+    collection: &str,
+    entry_id: &str,
+    disclosure: Option<&str>,
+    owner: Option<&str>,
+) {
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
+    .await
+    .expect("the metadata payload");
+    let mut entry: Value = serde_json::from_str(&payload).expect("the metadata entry");
+    entry["disclosure"] = disclosure.map(|value| json!(value)).unwrap_or(Value::Null);
+    entry["owner"] = owner.map(|value| json!(value)).unwrap_or(Value::Null);
+    sqlx::query(
+        "UPDATE knowledge_entries SET payload = ?, updated_at = ? \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(entry.to_string())
+    .bind("2026-12-14T00:00:00Z")
+    .bind(collection)
+    .bind(entry_id)
+    .execute(&mut *connection.acquire().await.expect("conn"))
+    .await
+    .expect("the rewritten metadata row");
+}
+
+// The analysis bit is answered only for content the caller may currently see: a document hidden
+// from a principal holding the Mind's `knowledge_read` answers exactly like content that does not
+// exist, and a hidden candidate never reaches the journal read. A visible document answers the
+// document-level bit even to a non-requester, and the answer names no run or requester.
+#[tokio::test]
+async fn source_identities_never_expose_analysis_of_a_document_the_caller_cannot_see() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    let collection = fixture.handle.row().knowledge.collection.clone();
+    ok(fixture
+        .handle
+        .import_source_documents("source-hidden-analysis", &[pathless(PLAIN)])
+        .await);
+    let settled = start_perspective_run(
+        &fixture,
+        "run-hidden-analysis",
+        &[(identity.entry_id.as_str(), 1, identity.digest.as_str())],
+        vec![journal_chunk(&identity.entry_id, 1, 0)],
+    )
+    .await;
+    settle_chunks(&fixture, "run-hidden-analysis", &settled, STATE_COMMITTED).await;
+    finish_run(&fixture, "run-hidden-analysis", STATE_COMPLETED).await;
+
+    // The owner sees the exact-content document and its settled analysis.
+    let owner_view = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(owner_view[0].present);
+    assert!(owner_view[0].analyzed);
+
+    // A second real principal holds only `knowledge_read` on the same Mind.
+    sqlx::query(
+        "INSERT INTO memory_grants \
+         (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+          shared_access, expires_at, revoked_at, revision, created_at) \
+         VALUES (?, ?, NULL, ?, '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, ?)",
+    )
+    .bind("grt_hidden_analysis_visitor")
+    .bind(&fixture.mind)
+    .bind(VISITOR)
+    .bind("2026-12-14T00:00:00Z")
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the visitor's read grant");
+    let visitor_principal: Principal = serde_json::from_value(json!({
+        "principal_id": VISITOR,
+        "extensions": {"mindcore": {"tenant": TENANT}},
+    }))
+    .expect("the visitor principal");
+    let visitor = ok(Mind::open_authenticated(
+        &fixture.store,
+        visitor_principal,
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+
+    // Hidden from the visitor: false/false, identical to content this Mind never stored.
+    set_metadata_disclosure(
+        &fixture.store.connection(),
+        &collection,
+        &identity.entry_id,
+        Some("owner-private"),
+        Some(OWNER),
+    )
+    .await;
+    let hidden = ok(visitor
+        .source_identities(&[pathless(PLAIN), pathless("never imported content\n")])
+        .await);
+    assert_eq!(hidden.len(), 2);
+    assert!(
+        !hidden[0].present && !hidden[0].analyzed,
+        "a hidden document answers present=false and analyzed=false"
+    );
+    assert_eq!(
+        (hidden[0].present, hidden[0].analyzed),
+        (hidden[1].present, hidden[1].analyzed),
+        "a hidden document is indistinguishable from an unseen one"
+    );
+    assert!(
+        matches!(
+            visitor.read_source_at(&identity.entry_id, None).await,
+            SpokeResult::Reject(_)
+        ),
+        "the hidden document's bytes are not readable either"
+    );
+    // The owner still sees the same document and its analysis.
+    let owner_again = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(owner_again[0].present && owner_again[0].analyzed);
+
+    // Visible to the visitor (a non-requester): the settled bit is document-level, and the answer
+    // carries no run id, requester or chunk identity.
+    set_metadata_disclosure(
+        &fixture.store.connection(),
+        &collection,
+        &identity.entry_id,
+        None,
+        None,
+    )
+    .await;
+    let visible = ok(visitor.source_identities(&[pathless(PLAIN)]).await);
+    assert!(visible[0].present);
+    assert!(
+        visible[0].analyzed,
+        "a visible shared document keeps the requester-independent settled bit"
+    );
+    let encoded = serde_json::to_value(&visible[0]).expect("the view encodes");
+    let mut keys: Vec<&str> = encoded
+        .as_object()
+        .expect("a view object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["analyzed", "digest", "entry_id", "present"],
+        "the projection never names a run or another requester"
+    );
+
+    // A retired disclosure record hides the document again, for the owner as well.
+    sqlx::query(
+        "UPDATE knowledge_entries SET revoked_at = ? WHERE collection = ? AND entry_id = ?",
+    )
+    .bind("2026-12-14T00:00:00Z")
+    .bind(&collection)
+    .bind(&identity.entry_id)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the retired metadata row");
+    for handle in [&fixture.handle, &visitor] {
+        let retired = ok(handle.source_identities(&[pathless(PLAIN)]).await);
+        assert!(
+            !retired[0].present && !retired[0].analyzed,
+            "a retired disclosure record reveals no analysis"
+        );
+    }
+    sqlx::query(
+        "UPDATE knowledge_entries SET revoked_at = NULL WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind(&identity.entry_id)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the restored metadata row");
+
+    // The tombstone state the gate reconciles to: a deleted head carries no metadata row (the
+    // reconcile removes it), so neither caller learns its analysis even though the journal still
+    // holds the settled run. The public delete needs the scoped serving composition, which this
+    // fixture does not build; the observable post-reconcile state is the row's removal.
+    sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
+        .bind(&collection)
+        .bind(&identity.entry_id)
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the tombstone's removed metadata row");
+    for handle in [&fixture.handle, &visitor] {
+        let deleted = ok(handle.source_identities(&[pathless(PLAIN)]).await);
+        assert!(
+            !deleted[0].present && !deleted[0].analyzed,
+            "a tombstoned document reveals no analysis"
+        );
+    }
+    let pins = [journal::SourcePin {
+        document_id: identity.entry_id.as_str(),
+        digest: identity.digest.as_str(),
+    }];
+    let still_settled = ok(journal::analyzed_sources(
+        &fixture.store.connection(),
+        &fixture.mind,
+        PERSPECTIVE_METHODOLOGY_VERSION,
+        &pins,
+    )
+    .await);
+    assert!(
+        still_settled.contains(&identity.entry_id),
+        "the journal still holds the settled run; only the disclosure boundary hides it"
+    );
+}
+
+// An authorized empty batch answers empty without touching the ingest journal, while a nonempty
+// batch that has a present document does need it. Renaming the journal table proves the difference:
+// the empty answer survives, the analyzed lookup does not.
+#[tokio::test]
+async fn an_authorized_empty_identity_batch_runs_no_journal_query() {
+    let fixture = fixture().await;
+    ok(fixture
+        .handle
+        .import_source_documents("source-empty-batch", &[pathless(PLAIN)])
+        .await);
+
+    sqlx::query("ALTER TABLE ingest_runs RENAME TO ingest_runs_offline")
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the journal table is unavailable");
+
+    assert!(
+        ok(fixture.handle.source_identities(&[]).await).is_empty(),
+        "the empty batch answers without the journal"
+    );
+    assert_eq!(
+        rejected(fixture.handle.source_identities(&[pathless(PLAIN)]).await).code,
+        SpokeRejectCode::InternalError,
+        "a present document's analysis lookup does need the journal"
+    );
+
+    sqlx::query("ALTER TABLE ingest_runs_offline RENAME TO ingest_runs")
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the journal table is restored");
+    let restored = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(restored[0].present);
+    assert!(!restored[0].analyzed);
 }
 
 // A frozen Mind keeps its read semantics: the identity projection and the current read still
@@ -1388,6 +1738,11 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
         expected,
         "a denied identity batch reveals no presence or analysis"
     );
+    assert_eq!(
+        rejected(fixture.handle.source_identities(&[]).await),
+        expected,
+        "an empty batch is authorized before it answers empty"
+    );
 }
 
 #[tokio::test]
@@ -1457,6 +1812,16 @@ async fn a_handle_opened_without_the_authenticated_composition_cannot_import() {
     let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await);
     let refusal = rejected(handle.import_documents(&two_documents()).await);
     assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(
+        rejected(handle.source_identities(&[]).await).code,
+        SpokeRejectCode::NotAuthorized,
+        "an empty identity batch without the authenticated composition is refused"
+    );
+    assert_eq!(
+        rejected(handle.source_identities(&[pathless(PLAIN)]).await).code,
+        SpokeRejectCode::NotAuthorized,
+        "a nonempty identity batch without the authenticated composition is refused too"
+    );
 }
 
 #[tokio::test]

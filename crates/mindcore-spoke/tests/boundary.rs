@@ -435,7 +435,7 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         // put is this method with a no-op guard.
         (
             "mindcore-sqlite/src/knowledge.rs",
-            "append_cognition document_in_transaction fill_source_anchor_in \
+            "append_cognition document_in_transaction \
              put_scoped_knowledge_entry_guarded served write_carrier_entry write_entry write_entry_in \
              write_served_entry write_document_metadata_row_in fail_document_metadata_write_for",
         ),
@@ -1153,7 +1153,6 @@ fn four_write_boundaries_are_present() {
                 // test-only failure arm. Neither opens a boundary the receipt does not already
                 // hold.
                 "write_document_metadata_row_in",
-                "fill_source_anchor_in",
                 "fail_document_metadata_write_for",
                 "write_served_entry",
                 "put_scoped_knowledge_entry_guarded",
