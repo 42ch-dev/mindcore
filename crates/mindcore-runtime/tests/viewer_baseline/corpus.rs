@@ -25,7 +25,7 @@ use mindcore_runtime::ingest::{
 };
 use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
 use mindcore_runtime::{
-    activation, journal_dir, CallerId, Mind, MindId, MindStore, SpokeRejectCode, SpokeResult,
+    activation, journal_dir, CallerId, Mind, MindId, MindStore, SpokeReject, SpokeResult,
     TenantAuthorities, TenantRepos,
 };
 use spoke_schemas::Principal;
@@ -288,6 +288,32 @@ fn validate(annotation: &Annotation, root: &Path) -> Result<(), String> {
         }
         if !judgment_ids.insert(judgment.id.as_str()) {
             return Err(format!("duplicate judgment {}", judgment.id));
+        }
+    }
+    // Every supersession chain must name an annotated judgment and reach a root, so a missing
+    // referent or a cycle (a self-link included) is refused instead of walked. The judgment count
+    // bounds the walk.
+    for judgment in &annotation.judgments {
+        let mut current = judgment;
+        let mut steps = 0usize;
+        while let Some(previous) = &current.supersedes {
+            steps += 1;
+            if steps > annotation.judgments.len() {
+                return Err(format!(
+                    "judgment {} supersedes a chain that never reaches a root",
+                    judgment.id
+                ));
+            }
+            current = annotation
+                .judgments
+                .iter()
+                .find(|candidate| &candidate.id == previous)
+                .ok_or_else(|| {
+                    format!(
+                        "judgment {} supersedes {previous}, which is not annotated",
+                        judgment.id
+                    )
+                })?;
         }
     }
     Ok(())
@@ -606,7 +632,7 @@ pub struct Case<'a> {
     reopen_each: bool,
     faults: Vec<Fault>,
     pub observed: Vec<Observed>,
-    pub refusals: Vec<(String, SpokeRejectCode)>,
+    pub refusals: Vec<SpokeReject>,
     /// Every annotated item this Mind settled, keyed by the corpus's own item id.
     pub items: BTreeMap<String, String>,
 }
@@ -793,9 +819,7 @@ impl<'a> Case<'a> {
                     let reply = self.reply(&request);
                     match handle.ingest_answer(run_id, &request.call_id, &reply).await {
                         SpokeResult::Ok(_) => {}
-                        SpokeResult::Reject(reject) => {
-                            self.refusals.push((request.call_id.clone(), reject.code))
-                        }
+                        SpokeResult::Reject(reject) => self.refusals.push(reject),
                     }
                 }
             }
