@@ -587,6 +587,247 @@ pub async fn checkpoints(
     }
 }
 
+/// One document's journaled access decision: the receipt and date anchors, on the document's first
+/// chunk of the run, with the version they were decided against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessCheckpoint {
+    pub document_id: String,
+    /// The version the run pinned for this document.
+    pub version: u64,
+    /// The validated access reply, exactly as it was checkpointed.
+    pub output: String,
+    /// Lowercase JCS SHA-256 of `output`.
+    pub digest: String,
+}
+
+/// One journaled judgment batch: the digest of the inputs it answered and its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchCheckpoint {
+    pub ordinal: u32,
+    /// Lowercase JCS SHA-256 of the batch's pinned inputs.
+    pub input_digest: String,
+    /// The validated synthesis reply, exactly as it was checkpointed.
+    pub output: String,
+    /// Lowercase JCS SHA-256 of `output`.
+    pub output_digest: String,
+}
+
+/// Journal one document's validated access decision on its first chunk, once per run.
+///
+/// The decision is document-wide, so it is bound to the first chunk in the run's ordinal order: the
+/// same row carries the pinned version the receipt and date anchors were read from. A replay under
+/// the same digest answers [`SpokeResult::Ok`] without writing; another reply is refused with
+/// `IDEMPOTENCY_CONFLICT` and the journal keeps the first one. The write is scoped to the Mind, the
+/// requester and the run, so another requester's run id finds no chunk and refuses exactly as an
+/// unseen id does.
+pub async fn checkpoint_access(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+    document_id: &str,
+    output_json: &str,
+    digest: &str,
+) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "UPDATE ingest_chunks SET access_json = ?, access_digest = ?, updated_at = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+           AND access_json IS NULL \
+           AND ordinal = (SELECT MIN(ordinal) FROM ingest_chunks \
+                          WHERE space_id = ? AND requester = ? AND run_id = ? \
+                            AND document_id = ?)",
+    )
+    .bind(output_json)
+    .bind(digest)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(document_id)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(document_id)
+    .execute(&mut *lease)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        Ok(_) => {
+            // Either the document is already decided or this run has no chunk for it; the scoped
+            // read answers both and never sees another requester's row.
+            let existing: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+                "SELECT access_json, access_digest FROM ingest_chunks \
+                 WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+                   AND access_json IS NOT NULL \
+                 ORDER BY ordinal LIMIT 1",
+            )
+            .bind(key.space_id)
+            .bind(key.requester)
+            .bind(key.run_id)
+            .bind(document_id)
+            .fetch_optional(&mut *lease)
+            .await;
+            match existing {
+                Ok(Some((_, journaled))) if journaled == digest => SpokeResult::Ok(()),
+                Ok(Some(_)) => conflict("the document's access decision is already journaled"),
+                Ok(None) => invalid("the run has no chunk for this document"),
+                Err(_) => storage(),
+            }
+        }
+        Err(_) => storage(),
+    }
+}
+
+/// The access decision of every decided document of the run, in first-chunk ordinal order.
+pub async fn access_checkpoints(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+) -> SpokeResult<Vec<AccessCheckpoint>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let rows: Result<Vec<(String, i64, String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT document_id, document_version, access_json, access_digest FROM ingest_chunks \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND access_json IS NOT NULL \
+         ORDER BY ordinal",
+    )
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .fetch_all(&mut *lease)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return storage(),
+    };
+    let mut decisions = Vec::with_capacity(rows.len());
+    for (document_id, version, output, digest) in rows {
+        let Ok(version) = u64::try_from(version) else {
+            return storage();
+        };
+        decisions.push(AccessCheckpoint {
+            document_id,
+            version,
+            output,
+            digest,
+        });
+    }
+    SpokeResult::Ok(decisions)
+}
+
+/// Journal one answered judgment batch under its run ordinal, once per run.
+///
+/// The row pins the batch by its input digest as well as by its ordinal, so a resume reuses an
+/// answer only for the batch that produced it. An identical replay answers [`SpokeResult::Ok`]
+/// without writing; another input or output digest under the same ordinal is refused with
+/// `IDEMPOTENCY_CONFLICT`, and a run this requester did not journal is `INVALID_INPUT` — the same
+/// answer an unseen run id gets.
+pub async fn checkpoint_batch(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+    ordinal: u32,
+    input_digest: &str,
+    output_json: &str,
+    output_digest: &str,
+) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "INSERT INTO ingest_batches \
+         (space_id, requester, run_id, ordinal, input_digest, output_json, output_digest, \
+          created_at) \
+         SELECT ?, ?, ?, ?, ?, ?, ?, ? \
+         WHERE EXISTS (SELECT 1 FROM ingest_runs \
+                       WHERE space_id = ? AND requester = ? AND run_id = ?) \
+         ON CONFLICT (space_id, requester, run_id, ordinal) DO NOTHING",
+    )
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(i64::from(ordinal))
+    .bind(input_digest)
+    .bind(output_json)
+    .bind(output_digest)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .execute(&mut *lease)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        Ok(_) => {
+            let existing: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+                "SELECT input_digest, output_digest FROM ingest_batches \
+                 WHERE space_id = ? AND requester = ? AND run_id = ? AND ordinal = ?",
+            )
+            .bind(key.space_id)
+            .bind(key.requester)
+            .bind(key.run_id)
+            .bind(i64::from(ordinal))
+            .fetch_optional(&mut *lease)
+            .await;
+            match existing {
+                Ok(Some((inputs, outputs)))
+                    if inputs == input_digest && outputs == output_digest =>
+                {
+                    SpokeResult::Ok(())
+                }
+                Ok(Some(_)) => {
+                    conflict("the judgment batch under this ordinal was answered differently")
+                }
+                Ok(None) => invalid("the run is not journaled for this requester"),
+                Err(_) => storage(),
+            }
+        }
+        Err(_) => storage(),
+    }
+}
+
+/// Every answered batch of the run, in ordinal order.
+pub async fn batch_checkpoints(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+) -> SpokeResult<Vec<BatchCheckpoint>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let rows: Result<Vec<(i64, String, String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT ordinal, input_digest, output_json, output_digest FROM ingest_batches \
+         WHERE space_id = ? AND requester = ? AND run_id = ? ORDER BY ordinal",
+    )
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .fetch_all(&mut *lease)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return storage(),
+    };
+    let mut batches = Vec::with_capacity(rows.len());
+    for (ordinal, input_digest, output, output_digest) in rows {
+        let Ok(ordinal) = u32::try_from(ordinal) else {
+            return storage();
+        };
+        batches.push(BatchCheckpoint {
+            ordinal,
+            input_digest,
+            output,
+            output_digest,
+        });
+    }
+    SpokeResult::Ok(batches)
+}
+
 /// Write one proposal's outcome under its stable identity, replacing this pass's earlier reading
 /// of the same proposal and leaving ``created_at`` as first written.
 pub async fn record_proposal(
@@ -789,6 +1030,10 @@ fn storage<T>() -> SpokeResult<T> {
         "the ingest journal is unavailable",
         None,
     )
+}
+
+fn conflict<T>(message: &str) -> SpokeResult<T> {
+    spoke_reject(SpokeRejectCode::IdempotencyConflict, message, None)
 }
 
 fn invalid<T>(message: &str) -> SpokeResult<T> {
