@@ -8,7 +8,7 @@ use mindcore_spoke::entry::{activation, TenantRepos};
 use mindcore_spoke::MemoryAdapter;
 use mindcore_sqlite::ingest::{self, ProposalRow, RunKey};
 use mindcore_sqlite::{MindStore, TenantAuthorities};
-use serde_json::json;
+use serde_json::{json, Value};
 use spoke_operations::{jcs_sha256_hex, SpokeResult};
 use spoke_schemas::Principal;
 use tempfile::TempDir;
@@ -232,6 +232,7 @@ async fn journal(
     proposal: &str,
     claim_index: u32,
     text: &str,
+    fact: &str,
     history: &str,
     record_ids: Vec<String>,
 ) {
@@ -244,6 +245,7 @@ async fn journal(
         proposal,
         claim_index,
         text,
+        fact,
         history,
         record_ids,
     )
@@ -260,6 +262,7 @@ async fn journal_as(
     proposal: &str,
     claim_index: u32,
     text: &str,
+    fact: &str,
     history: &str,
     record_ids: Vec<String>,
 ) {
@@ -276,6 +279,9 @@ async fn journal_as(
             "byte_start": 0,
             "byte_end": 1,
             "digest": "0".repeat(64),
+            // The evidence settlement wrote for the claim this row journals.
+            "as_of": DATE,
+            "facts": [evidence(fact)],
         }),
         extractor_digest: "0".repeat(64),
         reviewer_digest: Some("1".repeat(64)),
@@ -344,6 +350,20 @@ fn digest() -> String {
     blake3::hash(DOCUMENT.as_bytes()).to_hex().to_string()
 }
 
+/// The evidence reference settlement writes for one quoted fact of the test document.
+fn evidence(fact: &str) -> Value {
+    let start = DOCUMENT
+        .find(fact)
+        .expect("the fact occurs in the document") as u64;
+    json!({
+        "documentId": source_identity(DOCUMENT).entry_id,
+        "version": 1,
+        "byteStart": start,
+        "byteEnd": start + fact.len() as u64,
+        "digest": digest(),
+    })
+}
+
 fn document_leg<'a>(
     digest: &'a str,
     entry: &'a str,
@@ -397,6 +417,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
         "p0002.memory",
         0,
         "华山松结实良好。",
+        FACT,
         "committed",
         vec![memory.clone()],
     )
@@ -408,6 +429,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
         "chunk.admission.knowledge",
         "p0003.knowledge",
         0,
+        SHIP,
         SHIP,
         "committed",
         vec![knowledge.clone()],
@@ -432,6 +454,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
         "chunk.admission.pending",
         "p.pending",
         0,
+        SHIP,
         SHIP,
         "pending",
         Vec::new(),
@@ -466,6 +489,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
         "p.tampered",
         0,
         "补给船在封冻前到站。",
+        FACT,
         "committed",
         vec![tampered.clone()],
     )
@@ -490,6 +514,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
         "p.rejected",
         0,
         SHIP,
+        SHIP,
         "rejected",
         vec![rejected.clone()],
     )
@@ -504,6 +529,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
         "p.missing",
         0,
         "缺失的记录。",
+        FACT,
         "committed",
         vec!["rec_missing".to_owned()],
     )
@@ -536,6 +562,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
         "chunk.foreign",
         "p.foreign",
         0,
+        SHIP,
         SHIP,
         "committed",
         vec![foreign_item.clone()],
@@ -627,6 +654,7 @@ async fn one_runs_settlements_rank_newest_first_and_the_bound_cuts_the_oldest() 
             &format!("p.{ordinal:03}"),
             0,
             text,
+            if ordinal == 10 { FACT } else { SHIP },
             "committed",
             vec![item.clone()],
         )
@@ -698,6 +726,7 @@ async fn an_old_settlement_outlives_later_empty_runs_and_another_writer_is_citab
         "p.old",
         0,
         SHIP,
+        SHIP,
         "committed",
         vec![old.clone()],
     )
@@ -746,6 +775,7 @@ async fn an_old_settlement_outlives_later_empty_runs_and_another_writer_is_citab
         "p0002.other",
         0,
         SHIP,
+        SHIP,
         "committed",
         vec![other.clone()],
     )
@@ -760,6 +790,7 @@ async fn an_old_settlement_outlives_later_empty_runs_and_another_writer_is_citab
         "p0003.hidden",
         1,
         "隐藏的记录。",
+        FACT,
         "committed",
         vec!["rec_hidden".to_owned()],
     )
@@ -780,4 +811,126 @@ async fn an_old_settlement_outlives_later_empty_runs_and_another_writer_is_citab
         ok(AdmittedItem::settled(&handle, "rec_hidden").await).is_none(),
         "an unreadable artifact never resolves"
     );
+}
+
+#[tokio::test]
+async fn a_replaced_knowledge_anchor_is_never_admitted() {
+    let fixture = Fixture::new().await;
+    let space = fixture.create_mind("Substituted").await;
+    let handle = fixture.open(&space).await;
+    import(&handle).await;
+    let identity = source_identity(DOCUMENT).entry_id;
+    let digest = digest();
+    let access = access();
+    let settled_chunk = chunk("chunk.substituted", 0);
+    journal_run(
+        &fixture,
+        &space,
+        "run_substituted",
+        vec![settled_chunk.clone()],
+    )
+    .await;
+    let leg = document_leg(&digest, &identity, &settled_chunk, &access);
+    let item = settle(
+        &handle,
+        &space,
+        "run_substituted",
+        &leg,
+        &reviewed(&leg, "knowledge", SHIP, SHIP),
+    )
+    .await;
+    journal(
+        &fixture,
+        &space,
+        "run_substituted",
+        "chunk.substituted",
+        "p.substituted",
+        0,
+        SHIP,
+        SHIP,
+        "committed",
+        vec![item.clone()],
+    )
+    .await;
+    let settled = ok(AdmittedItem::settled(&handle, &item).await).expect("the settled item reads");
+    assert_eq!(settled.as_of(), DATE);
+    assert_eq!(settled.fact_texts(), [SHIP.to_owned()]);
+
+    // An authorized writer keeps the entry's summary text and replaces its source anchor with
+    // another fact and another date: the record now names evidence settlement never wrote.
+    let mut entry = ok(handle.knowledge_get(&item, None).await);
+    let anchor = entry
+        .source_anchor
+        .take()
+        .expect("the entry carries an anchor");
+    let mut anchor = serde_json::to_value(&anchor).expect("the anchor prints");
+    anchor["extensions"]["mindcore"]["quote_span"]["as_of"] = json!("11 月 28 日");
+    anchor["extensions"]["mindcore"]["quote_span"]["facts"] = json!([evidence(FACT)]);
+    let revision = entry.revision;
+    entry.source_anchor = Some(serde_json::from_value(anchor).expect("the anchor reads back"));
+    ok(handle
+        .knowledge_put(entry, revision, "tamper.substituted")
+        .await);
+
+    assert!(
+        ok(AdmittedItem::settled(&handle, &item).await).is_none(),
+        "the durable record no longer carries the evidence settlement journaled for it"
+    );
+    assert!(
+        !item_ids(&ok(AdmittedItem::citable(&handle).await)).contains(&item.as_str()),
+        "the substituted artifact never enters the citable list"
+    );
+}
+
+#[tokio::test]
+async fn a_proposal_without_journaled_evidence_is_never_admitted() {
+    let fixture = Fixture::new().await;
+    let space = fixture.create_mind("Unprovenanced").await;
+    let handle = fixture.open(&space).await;
+    import(&handle).await;
+    let identity = source_identity(DOCUMENT).entry_id;
+    let digest = digest();
+    let access = access();
+    let settled_chunk = chunk("chunk.unprovenanced", 0);
+    journal_run(
+        &fixture,
+        &space,
+        "run_unprovenanced",
+        vec![settled_chunk.clone()],
+    )
+    .await;
+    let leg = document_leg(&digest, &identity, &settled_chunk, &access);
+    let item = settle(
+        &handle,
+        &space,
+        "run_unprovenanced",
+        &leg,
+        &reviewed(&leg, "knowledge", SHIP, SHIP),
+    )
+    .await;
+    journal(
+        &fixture,
+        &space,
+        "run_unprovenanced",
+        "chunk.unprovenanced",
+        "p.unprovenanced",
+        0,
+        SHIP,
+        SHIP,
+        "committed",
+        vec![item.clone()],
+    )
+    .await;
+    // A row written before the journal held the settlement evidence proves nothing a record's own
+    // anchor could not, so it never admits the artifact.
+    sqlx::query(
+        "UPDATE ingest_proposals SET anchor_json = json_remove(anchor_json, '$.as_of', '$.facts') \
+         WHERE space_id = ?",
+    )
+    .bind(&space)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the provenance is stripped");
+
+    assert!(ok(AdmittedItem::settled(&handle, &item).await).is_none());
 }

@@ -385,7 +385,7 @@ impl Mind {
             .map(DeclaredSource::of_document)
             .collect();
         match self
-            .import_declared(&import.batch_id, import.correction_round, &sources)
+            .import_declared(&import.batch_id, import.correction_round, &sources, &[])
             .await
         {
             SpokeResult::Ok((result, _)) => SpokeResult::Ok(result),
@@ -410,13 +410,19 @@ impl Mind {
         // digest, the identity the store and the replay rule both use.
         let mut seen = BTreeSet::new();
         let mut sources = Vec::with_capacity(documents.len());
+        // A duplicate the content dedupe leaves out is still a declaration the caller made: the
+        // import checks every declared path, so an invalid one on an alias refuses instead of
+        // being dropped with the alias.
+        let mut aliases: Vec<Option<&str>> = Vec::new();
         for document in documents {
             let source = DeclaredSource::of_input(document);
             if seen.insert(source.digest.clone()) {
                 sources.push(source);
+            } else {
+                aliases.push(source.path);
             }
         }
-        match self.import_declared(batch_id, 0, &sources).await {
+        match self.import_declared(batch_id, 0, &sources, &aliases).await {
             SpokeResult::Ok((result, replayed)) => {
                 SpokeResult::Ok(SourceImportResult { result, replayed })
             }
@@ -631,6 +637,7 @@ impl Mind {
         batch_id: &str,
         correction_round: u32,
         sources: &[DeclaredSource<'_>],
+        aliases: &[Option<&str>],
     ) -> SpokeResult<(DocumentImportResult, bool)> {
         let Some(port) = self.knowledge_port() else {
             return refuse();
@@ -646,6 +653,13 @@ impl Mind {
         // caller gets the one fixed refusal for valid and malformed input alike.
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
+        }
+        // A duplicate the content dedupe left out is a declaration too: its display path is the
+        // caller's own claim, refused here before any item is declared or written.
+        for path in aliases {
+            if let SpokeResult::Reject(reject) = validate_source_path(*path) {
+                return SpokeResult::Reject(reject);
+            }
         }
         let mut items = match declared_items(sources, EnvelopeFormat::Current) {
             SpokeResult::Ok(items) => items,
@@ -3923,14 +3937,8 @@ fn validate_source_id(entry_id: &str, suffix: &str) -> SpokeResult<()> {
 /// when the new contract carried one, rides in `source_anchor.extensions.mindcore.path`; without
 /// it the anchor is exactly the one an existing import declared.
 fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntry> {
-    if let Some(path) = path {
-        if let Err(reason) = mindcore_base::knowledge::validate_display_path(path) {
-            return spoke_reject(
-                SpokeRejectCode::InvalidInput,
-                format!("the source display path is invalid: {reason}"),
-                None,
-            );
-        }
+    if let SpokeResult::Reject(reject) = validate_source_path(path) {
+        return SpokeResult::Reject(reject);
     }
     let mut namespace = Map::new();
     if let Some(path) = path {
@@ -3960,6 +3968,21 @@ fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntr
             None,
         ),
     }
+}
+
+/// The display path a source declares, refused when the public contract cannot promise it. Every
+/// declared path rides through this one rule, a pathless source trivially.
+fn validate_source_path(path: Option<&str>) -> SpokeResult<()> {
+    if let Some(path) = path {
+        if let Err(reason) = mindcore_base::knowledge::validate_display_path(path) {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                format!("the source display path is invalid: {reason}"),
+                None,
+            );
+        }
+    }
+    SpokeResult::Ok(())
 }
 
 /// The source-anchor extension namespace and the member that carries a document's display path.

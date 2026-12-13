@@ -580,13 +580,18 @@ pub(crate) enum Settlement {
 /// The fence is the tenant's one `BEGIN IMMEDIATE`: it is taken before the pass and dropped once the
 /// heads have moved, so a settlement cannot advance a head between a guarded write's head check and
 /// its commit. This is the single settlement entry — the sweeper's pass and the gate's replay both
-/// call it — and the two differ only in patience: a caller that owes an answer waits, a background
-/// pass waits [`SETTLEMENT_FENCE_WAIT`] and then answers [`Settlement::Busy`] instead of queueing
-/// behind a writer or counting a failure. Only a fence that cannot be opened at all is an error.
+/// call it — and the two differ in patience and in ownership: a caller that owes an answer waits, a
+/// background pass waits [`SETTLEMENT_FENCE_WAIT`] and then answers [`Settlement::Busy`] instead of
+/// queueing behind a writer or counting a failure. Only a fence that cannot be opened at all is an
+/// error.
 ///
-/// `metadata` is the declarations the caller still holds. The gate's replay passes them; the
-/// background pass has none, so a publication it settles records no display path and only the
-/// owner's replay can fill it. The receipt itself is still written.
+/// The pass advances every decided batch's Git heads; transaction I2 — the receipt — is written
+/// only for the one batch `decided` names, in the settlement worker after the fence commits. The
+/// background sweeper passes `None`, so it settles no receipt of its own: a decided row whose
+/// caller is gone is completed by that owner's replay, or by the separate release cleanup when the
+/// intent is released. `metadata` is the declarations the caller still holds, so only a receipt
+/// written here records their display path; the background pass carries none and writes neither a
+/// receipt nor a metadata row.
 pub(crate) async fn settle_tenant(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,

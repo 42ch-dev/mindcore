@@ -2112,10 +2112,9 @@ fn carrier_with_records(mind: &Mind, records: Vec<Value>) -> KnowledgeEntry {
     serde_json::from_value(value).expect("the carrier parses")
 }
 
-/// A marked perspective judgment with missing projection data refuses, writes nothing and
-/// leaves the history intact.
+/// A marked perspective judgment with missing projection data refuses instead of projecting the
+/// malformed record.
 fn assert_malformed_projection(carrier: &KnowledgeEntry, admitted: &[JudgmentItem], what: &str) {
-    let records = carrier_records(carrier);
     let reject = match current_judgments(carrier, admitted) {
         SpokeResult::Reject(reject) => reject,
         SpokeResult::Ok(_) => panic!("a marked judgment with {what} fails closed"),
@@ -2130,11 +2129,6 @@ fn assert_malformed_projection(carrier: &KnowledgeEntry, admitted: &[JudgmentIte
         reject.message.contains("perspective judgment"),
         "{what}: {}",
         reject.message
-    );
-    assert_eq!(
-        carrier_records(carrier),
-        records,
-        "{what}: the projection writes nothing and keeps the history"
     );
 }
 

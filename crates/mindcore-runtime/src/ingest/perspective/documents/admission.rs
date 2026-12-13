@@ -2,9 +2,11 @@
 //!
 //! The settlement journal is the only proof that an item settled: a record that merely carries
 //! quote-span metadata is not citable until a committed proposal of this Mind's own perspective
-//! run names it. Each named item's evidence set is then read from its durable record — the memory
-//! record's anchor or the knowledge entry's source anchor — and every passage is cut from the
-//! authorized pinned version of the document it names, so no caller supplies a passage or offset.
+//! run names it. Each named item's evidence set is read from its durable record — the memory
+//! record's anchor or the knowledge entry's source anchor — and must equal the evidence the
+//! proposal journaled at settlement, so a later write can never substitute prior evidence. Every
+//! passage is cut from the authorized pinned version of the document it names, so no caller
+//! supplies a passage or offset.
 
 use serde_json::{json, Value};
 
@@ -145,6 +147,15 @@ async fn admit_one(
     if evidence.text != candidate.text {
         return Ok(None);
     }
+    // The durable record must also carry exactly the evidence settlement journaled for it. A
+    // record whose anchor names another fact, another date or another document version after
+    // settlement is a substituted artifact, not the settled item.
+    let Some((as_of, facts)) = journaled(&candidate.anchor) else {
+        return Ok(None);
+    };
+    if as_of != evidence.as_of || facts != evidence.facts {
+        return Ok(None);
+    }
     for fact in &evidence.facts {
         if pins
             .iter()
@@ -237,6 +248,17 @@ async fn memory_evidence(
         SpokeResult::Reject(reject) if absent(&reject) => Ok(None),
         SpokeResult::Reject(reject) => Err(reject),
     }
+}
+
+/// The evidence set a proposal journaled at settlement, or `None` when the row carries no complete
+/// provenance: a proposal without its facts and date proves nothing a record's anchor could not.
+fn journaled(anchor: &Value) -> Option<(String, Vec<EvidenceRef>)> {
+    let as_of = anchor.get("as_of")?.as_str()?.to_owned();
+    let facts: Vec<EvidenceRef> = serde_json::from_value(anchor.get("facts")?.clone()).ok()?;
+    if facts.is_empty() || facts.len() > MAX_FACTS_PER_CLAIM {
+        return None;
+    }
+    Some((as_of, facts))
 }
 
 /// Whether a read answers that the named artifact does not exist, as opposed to a denial.

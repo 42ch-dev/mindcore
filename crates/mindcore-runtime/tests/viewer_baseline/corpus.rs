@@ -326,8 +326,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The corpus, indexed by the ids the annotation gives it. `entries` maps a document id to the
-/// content identity the document gate derives from its exact bytes.
+/// The corpus, indexed by the ids the annotation gives it. `entry` derives a document's content
+/// identity from its exact bytes.
 pub struct Corpus {
     pub root: PathBuf,
     pub annotation: Annotation,
@@ -886,18 +886,18 @@ impl<'a> Case<'a> {
 
     /// The judgments this batch makes, resolved against the items the payload carries.
     fn judgments(&mut self, payload: &Value) -> Vec<Value> {
-        if !self.explicit.is_empty() {
-            return self.explicit.clone();
-        }
         let batch = payload["batch_items"]
             .as_array()
             .cloned()
             .unwrap_or_default();
+        self.register_items(&batch);
+        if !self.explicit.is_empty() {
+            return self.explicit.clone();
+        }
         let currents = payload["current_judgments"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        self.register_items(&batch);
         self.judgments
             .clone()
             .into_iter()

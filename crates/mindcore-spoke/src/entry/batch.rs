@@ -1210,6 +1210,15 @@ pub struct DocumentItem<'a> {
     pub bytes: Option<Vec<u8>>,
 }
 
+/// The display path an item declares, refused before the declaration row exists: the gate's own
+/// path check runs only after that row would be durable.
+fn validate_item_path(entry: &KnowledgeEntry) -> SpokeResult<()> {
+    match crate::entry::split::path_anchor(entry) {
+        SpokeResult::Ok(_) => SpokeResult::Ok(()),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
 /// One batch document write: one gate request, one decision point, per-target outcomes.
 ///
 /// The batch identity's declaration is bound before the decision point — the same record the
@@ -1286,6 +1295,9 @@ pub fn declare_document_batch(
                 EMPTY_DOCUMENT,
                 "empty document bytes are not content; omit the bytes to delete",
             );
+        }
+        if let SpokeResult::Reject(reject) = validate_item_path(&item.entry) {
+            return SpokeResult::Reject(reject);
         }
     }
     let mut declared = Vec::with_capacity(items.len());
