@@ -10,7 +10,8 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::{MemoryGrantRow, MemoryRepository, MemorySpaceRow};
 use mindcore_sqlite::minds::{
-    self, CreateMind, Mind, MindStatus, CARRIER_ENTRY_ID, MIND_ALREADY_EXISTS,
+    self, primary_subject_of, read_profile, save_profile, CreateMind, Mind, MindProfile,
+    MindStatus, ProfileInput, CARRIER_ENTRY_ID, MIND_ALREADY_EXISTS,
     MIND_CARRIER_CANNOT_BE_SUPERSEDED, MIND_COLLECTION_OCCUPIED, MIND_ID_INVALID,
 };
 use mindcore_sqlite::{
@@ -1122,4 +1123,121 @@ async fn a_mind_without_its_space_row_is_invisible_to_every_visibility_read() {
         "the served list's id read applies the same join"
     );
     tx.rollback().await.expect("rollback");
+}
+
+fn profile_input(name: &str) -> ProfileInput {
+    ProfileInput {
+        name: name.to_string(),
+        tags: vec!["station".to_string()],
+        description: Some("A research station.".to_string()),
+        aliases: vec!["White Lake".to_string()],
+    }
+}
+
+/// Runs the profile write the way the runtime does: one caller transaction the helper commits, or
+/// rolls back on a refusal.
+async fn save(store: &MindStore, id: &str, input: &ProfileInput) -> SpokeResult<MindProfile> {
+    let mut lease = hold(store).await;
+    let mut tx = lease.begin().await.expect("begin a transaction");
+    let saved = save_profile(&mut tx, &MindId::new(id), input).await;
+    match saved {
+        SpokeResult::Ok(profile) => {
+            tx.commit().await.expect("commit");
+            SpokeResult::Ok(profile)
+        }
+        SpokeResult::Reject(reject) => {
+            tx.rollback().await.expect("rollback");
+            SpokeResult::Reject(reject)
+        }
+    }
+}
+
+async fn read(store: &MindStore, id: &str) -> SpokeResult<Option<MindProfile>> {
+    let mut lease = hold(store).await;
+    read_profile(&mut *lease, &MindId::new(id)).await
+}
+
+/// The saved definition survives a reopen byte for byte, and the same transaction provisioned
+/// exactly one primary Subject.
+#[tokio::test]
+async fn a_saved_profile_reads_back_identically_after_reopen() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open_store(&path).await;
+    ok(store
+        .create_mind(&request(Some("wren"), "caller_wren"))
+        .await);
+
+    let saved = ok(save(&store, "wren", &profile_input("Wren")).await);
+    assert_eq!(saved.name, "Wren");
+    assert_eq!(saved.digest.len(), 64, "the digest is one SHA-256 hex");
+    assert_eq!(ok(read(&store, "wren").await), Some(saved.clone()));
+
+    let subject = primary_subject_of(&MindId::new("wren"));
+    let connection = store.connection();
+    let mut lease = hold_connection(&connection).await;
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM memory_subjects WHERE space_id = 'wren' AND subject_id = ?",
+    )
+    .bind(&subject)
+    .fetch_optional(&mut *lease)
+    .await
+    .expect("read the primary subject");
+    drop(lease);
+    assert_eq!(status.as_deref(), Some("active"));
+    assert_eq!(count(&connection, "mind_profiles").await, 1);
+
+    store.close().await;
+    let store = open_store(&path).await;
+    assert_eq!(
+        ok(read(&store, "wren").await),
+        Some(saved),
+        "the definition is the stored row, not a value the store remembers"
+    );
+}
+
+/// The definition is written once: the same content (whitespace aside) replays the stored row,
+/// and other content is refused without rewriting anything.
+#[tokio::test]
+async fn other_profile_content_is_refused_and_the_same_content_replays() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open_store(&path).await;
+    ok(store
+        .create_mind(&request(Some("wren"), "caller_wren"))
+        .await);
+
+    let saved = ok(save(&store, "wren", &profile_input("Wren")).await);
+    assert_eq!(
+        ok(save(&store, "wren", &profile_input("  Wren  ")).await),
+        saved,
+        "the same content replays the stored definition and its saved time"
+    );
+
+    let mut other = profile_input("Wren");
+    other.tags = vec!["station".to_string(), "collective".to_string()];
+    let refused = reject(save(&store, "wren", &other).await);
+    assert_eq!(refused.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(ok(read(&store, "wren").await), Some(saved));
+    assert_eq!(count(&store.connection(), "mind_profiles").await, 1);
+}
+
+/// A Mind without a profile reads `None`, and a refused save leaves neither the profile row nor
+/// the primary Subject behind.
+#[tokio::test]
+async fn a_refused_save_leaves_no_row_and_a_blank_mind_reads_none() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let store = open_store(&path).await;
+    ok(store
+        .create_mind(&request(Some("wren"), "caller_wren"))
+        .await);
+    assert_eq!(ok(read(&store, "wren").await), None);
+
+    let refused = reject(save(&store, "wren", &profile_input("   ")).await);
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(ok(read(&store, "wren").await), None);
+    let connection = store.connection();
+    assert_eq!(count(&connection, "mind_profiles").await, 0);
+    assert_eq!(count(&connection, "memory_subjects").await, 0);
 }

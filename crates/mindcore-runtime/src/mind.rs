@@ -277,7 +277,7 @@ fn reject<T>(code: SpokeRejectCode, message: impl Into<String>, class: &str) -> 
 }
 
 /// A failure before anything can have committed: the caller may retry the same request.
-fn retryable_internal<T>(message: impl Into<String>) -> SpokeResult<T> {
+pub(crate) fn retryable_internal<T>(message: impl Into<String>) -> SpokeResult<T> {
     reject(SpokeRejectCode::InternalError, message, "retryable")
 }
 
@@ -300,7 +300,7 @@ fn decode_request<T: serde::de::DeserializeOwned>(body: &Value, what: &str) -> S
 
 /// A failure after the staging commit: rows may be durable, so the outcome is unknown and
 /// the caller resolves it instead of retrying blind.
-fn uncertain<T>(message: impl Into<String>) -> SpokeResult<T> {
+pub(crate) fn uncertain<T>(message: impl Into<String>) -> SpokeResult<T> {
     reject(SpokeRejectCode::OutcomeUncertain, message, "uncertain")
 }
 
@@ -316,7 +316,7 @@ fn not_authorized<T>() -> SpokeResult<T> {
 
 /// The authenticated caller rendered as the adapter's wire `Principal`; the id is the
 /// authenticated identity the embedding host supplied at open, never payload-asserted.
-fn principal(caller: &CallerId) -> Principal {
+pub(crate) fn principal(caller: &CallerId) -> Principal {
     serde_json::from_value(json!({
         "principal_id": caller.as_str(),
         "extensions": {},

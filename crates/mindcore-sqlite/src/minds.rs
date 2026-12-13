@@ -8,6 +8,7 @@
 use std::future::poll_fn;
 
 use chrono::Utc;
+use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Executor, Row, Sqlite, Transaction};
@@ -16,7 +17,7 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{mint, MindId, SpaceId};
 use mindcore_base::ir::{expiry_passed, MemoryGrantRow, MemoryRepository, MemorySpaceRow};
 use mindcore_base::knowledge::KnowledgeScope;
-use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::KnowledgeEntry;
 
@@ -54,6 +55,29 @@ pub struct CreateMind {
     pub owner: CallerId,
 }
 
+/// The definition a host saves for one Mind: what the entity is and how material names it. It is
+/// descriptive only — it is never an access grant and never a role filter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileInput {
+    /// The entity's name; not empty after trimming.
+    pub name: String,
+    pub tags: Vec<String>,
+    pub description: Option<String>,
+    /// Other ways material refers to the entity.
+    pub aliases: Vec<String>,
+}
+
+/// A saved definition: the input as stored, the digest a run pins, and when it was written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MindProfile {
+    pub name: String,
+    pub tags: Vec<String>,
+    pub description: Option<String>,
+    pub aliases: Vec<String>,
+    pub digest: String,
+    pub saved_at: String,
+}
+
 /// The capabilities of the one grant row `create` writes, in the owner's order.
 pub const DEFAULT_GRANT_CAPABILITIES: [&str; 7] = [
     "recall",
@@ -84,6 +108,12 @@ pub const MIND_CARRIER_CANNOT_BE_REVOKED: &str = "MIND_CARRIER_CANNOT_BE_REVOKED
 /// The collection a Mind's entries and carrier live in: `mind:` and the Mind's id.
 pub fn knowledge_collection_of(id: &MindId) -> String {
     format!("mind:{id}")
+}
+
+/// The one primary Subject a Mind's profile provisions. Its id is derived from the Mind id, so a
+/// reopen resolves the same Subject and no second one is ever registered.
+pub fn primary_subject_of(id: &MindId) -> String {
+    format!("subj_{id}")
 }
 
 /// The one answer a failed statement gives here, mirroring the knowledge face: a driver message
@@ -261,6 +291,150 @@ pub async fn create(tx: &mut Transaction<'_, Sqlite>, request: &CreateMind) -> S
         carrier_entry_id: CARRIER_ENTRY_ID.to_string(),
         created_at,
     })
+}
+
+/// `details.reason` of the refusal a second save with other content answers.
+const PROFILE_ALREADY_SAVED: &str = "PROFILE_ALREADY_SAVED";
+
+/// The refusal a second save of other content answers: the stored definition is never rewritten.
+fn profile_conflict<T>(id: &MindId) -> SpokeResult<T> {
+    let mut details = Map::new();
+    details.insert("reason".to_string(), Value::from(PROFILE_ALREADY_SAVED));
+    spoke_reject(
+        SpokeRejectCode::IdempotencyConflict,
+        format!("mind {id} already has a different profile"),
+        Some(details),
+    )
+}
+
+/// One stored profile row decoded: the four definition fields and the digest a run pins. A row the
+/// schema allows but this read cannot use answers the fixed internal failure.
+fn profile_of(profile_json: &str, digest: String, saved_at: String) -> SpokeResult<MindProfile> {
+    match serde_json::from_str::<StoredProfile>(profile_json) {
+        Ok(stored) => SpokeResult::Ok(MindProfile {
+            name: stored.name,
+            tags: stored.tags,
+            description: stored.description,
+            aliases: stored.aliases,
+            digest,
+            saved_at,
+        }),
+        Err(_) => internal("the mind profile is not decodable"),
+    }
+}
+
+#[derive(Deserialize)]
+struct StoredProfile {
+    name: String,
+    tags: Vec<String>,
+    description: Option<String>,
+    aliases: Vec<String>,
+}
+
+/// The definition `id` saves, once: the same content replays the stored row, other content is the
+/// idempotency conflict. Writes the profile row and the one primary Subject in the caller's
+/// transaction — the caller begins, commits and rolls back — so a refusal or a failed commit
+/// leaves neither row. Authorization is the caller's: the write runs after its live `admin` check.
+pub async fn save_profile(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &MindId,
+    input: &ProfileInput,
+) -> SpokeResult<MindProfile> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return invalid_input("profile name must not be empty");
+    }
+    let value = serde_json::json!({
+        "name": name,
+        "tags": input.tags,
+        "description": input.description,
+        "aliases": input.aliases,
+    });
+    let digest = match jcs_sha256_hex(&value) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let stored: Result<Option<(String, String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT profile_json, profile_digest, created_at FROM mind_profiles WHERE space_id = ?",
+    )
+    .bind(id.as_str())
+    .fetch_optional(&mut **tx)
+    .await;
+    match stored {
+        Ok(Some((profile_json, existing, saved_at))) => {
+            if existing != digest {
+                return profile_conflict(id);
+            }
+            return profile_of(&profile_json, existing, saved_at);
+        }
+        Ok(None) => {}
+        Err(_) => return storage_unavailable(),
+    }
+    let profile_json = match serde_jcs::to_string(&value) {
+        Ok(profile_json) => profile_json,
+        Err(_) => return storage_unavailable(),
+    };
+    let saved_at = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let written = sqlx::query(
+        "INSERT INTO mind_profiles (space_id, profile_json, profile_digest, subject_id, created_at) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(id.as_str())
+    .bind(&profile_json)
+    .bind(&digest)
+    .bind(primary_subject_of(id))
+    .bind(&saved_at)
+    .execute(&mut **tx)
+    .await;
+    if written.is_err() {
+        return storage_unavailable();
+    }
+    // A row already registered under the derived id is the same primary Subject: a v1 run that
+    // named it first is reused, never duplicated.
+    let registered = sqlx::query(
+        "INSERT OR IGNORE INTO memory_subjects (space_id, subject_id, status, revision, created_at) \
+         VALUES (?, ?, 'active', 1, ?)",
+    )
+    .bind(id.as_str())
+    .bind(primary_subject_of(id))
+    .bind(&saved_at)
+    .execute(&mut **tx)
+    .await;
+    if registered.is_err() {
+        return storage_unavailable();
+    }
+    SpokeResult::Ok(MindProfile {
+        name: name.to_string(),
+        tags: input.tags.clone(),
+        description: input.description.clone(),
+        aliases: input.aliases.clone(),
+        digest,
+        saved_at,
+    })
+}
+
+/// The stored definition of `id`, or `None` while the Mind's setup is unfinished. It takes an
+/// executor, so a caller reads on its own transaction or on a bare connection alike.
+pub async fn read_profile<'e, E>(executor: E, id: &MindId) -> SpokeResult<Option<MindProfile>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let row: Result<Option<(String, String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT profile_json, profile_digest, created_at FROM mind_profiles WHERE space_id = ?",
+    )
+    .bind(id.as_str())
+    .fetch_optional(executor)
+    .await;
+    match row {
+        Ok(None) => SpokeResult::Ok(None),
+        Ok(Some((profile_json, digest, saved_at))) => {
+            match profile_of(&profile_json, digest, saved_at) {
+                SpokeResult::Ok(profile) => SpokeResult::Ok(Some(profile)),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            }
+        }
+        Err(_) => storage_unavailable(),
+    }
 }
 
 /// A driver failure of the registry write: a unique violation is the taken-id refusal, a
