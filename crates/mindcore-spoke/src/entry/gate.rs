@@ -61,10 +61,10 @@ use mindcore_spi::knowledge::{
 };
 use mindcore_spi::HostServices;
 use mindcore_sqlite::entry::{
-    read_claim, read_intent_in, record_staged_commits_on, settle_intent, AdmittedTarget,
-    ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState, IntentTarget,
-    NewIntent, ReceiptState, Settlement, StagedCommit, TargetOperation, WriteIntent,
-    CLAIM_RESERVED, LEGACY_OCCUPIED, REQUEST_ID_REQUIRED,
+    read_claim, read_intent_in, record_staged_commits_on, settle_intent_with_metadata,
+    AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState,
+    IntentTarget, MetadataRow, NewIntent, ReceiptState, Settlement, StagedCommit, TargetOperation,
+    WriteIntent, CLAIM_RESERVED, LEGACY_OCCUPIED, REQUEST_ID_REQUIRED,
 };
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 
@@ -104,7 +104,7 @@ pub const WRITE_UNSETTLED: &str = "WRITE_UNSETTLED";
 /// The same shape `receipt::gate` and `sweep::gate` use for their interleavings: armed by a test,
 /// consumed on first read, and compiled out of every non-test build. The key is the request's,
 /// so two tests cannot disarm each other.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-gates"))]
 pub(crate) mod faults {
     use std::sync::{LazyLock, Mutex};
 
@@ -117,15 +117,18 @@ pub(crate) mod faults {
 
     /// A park between step 8's head observation and its metadata mutation: the fence is held there,
     /// so a test can prove that a publish cannot land inside it.
+    #[cfg(test)]
     type Park = (
         tokio::sync::mpsc::UnboundedSender<()>,
         tokio::sync::mpsc::UnboundedReceiver<()>,
     );
+    #[cfg(test)]
     static PARKS: LazyLock<Mutex<std::collections::BTreeMap<String, Park>>> =
         LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
 
     /// Arm the next step 8 of `root`'s tenant: `arrived` fires after the head read, `release` lets it
     /// go. The key is the store's own root, so two tests in one process cannot trigger each other.
+    #[cfg(test)]
     pub(crate) fn arm_metadata_park(
         root: &str,
         arrived: tokio::sync::mpsc::UnboundedSender<()>,
@@ -139,6 +142,7 @@ pub(crate) mod faults {
 
     /// Park the calling step 8 of `root` when armed, once. A test that panics while a call is parked
     /// drops its sender, so the park returns instead of holding the process.
+    #[cfg(test)]
     pub(crate) async fn park_metadata(root: &str) {
         let taken = PARKS.lock().expect("the metadata park").remove(root);
         let Some((arrived, mut release)) = taken else {
@@ -243,6 +247,13 @@ pub async fn write(
     }
 }
 
+/// Test seam: skip step 8 for one request, so a regression can prove the declaration's metadata is
+/// durable at I2 without it. Compiled out of every build that does not opt in.
+#[cfg(any(test, feature = "test-gates"))]
+pub fn skip_step_eight_for(request_id: &str) {
+    faults::arm(&format!("gate-metadata-skip:{request_id}"));
+}
+
 /// [`write`] for a caller that still holds the declarations: each published document's metadata
 /// row keeps the source anchor its declaration carried.
 pub(crate) async fn write_declared(
@@ -336,8 +347,14 @@ struct PublishedJob<T> {
 }
 
 /// The post-commit step one publication worker runs on the lease it still holds.
-type PublishedAfterCommit<T> =
-    Box<dyn FnOnce(&mut mindcore_sqlite::ConnectionLease, &T) -> SpokeResult<()> + Send>;
+type PublishedAfterCommit<T> = Box<
+    dyn FnOnce(
+            &mut mindcore_sqlite::ConnectionLease,
+            &T,
+            &[(String, KnowledgeEntry)],
+        ) -> SpokeResult<()>
+        + Send,
+>;
 
 /// What a fence may still use of the window its acquisition was handed.
 ///
@@ -368,6 +385,9 @@ struct PublicationGuard {
     /// the host's queue is not charged, while the wait the acquisition itself did spend is: the two
     /// together never exceed the window the handle handed out.
     fence_window: std::time::Duration,
+    /// The declared metadata rows this write may yet settle, so the receipt transaction writes them
+    /// whichever path settles it — the worker's own I2 or its release cleanup.
+    metadata: Vec<(String, KnowledgeEntry)>,
 }
 
 /// Publish under the fence with worker-owned cleanup.
@@ -406,6 +426,7 @@ async fn publish_guarded<T: Send + 'static>(
             let PublicationGuard {
                 mut lease,
                 ownership,
+                metadata,
                 ..
             } = guard;
             let _ = sweep::release_owned(
@@ -414,6 +435,7 @@ async fn publish_guarded<T: Send + 'static>(
                 &abandon_observed,
                 ownership,
                 sweep::FenceWait::Wait,
+                &metadata,
             );
         },
         move |cancelled: mindcore_spi::Cancelled, guard: PublicationGuard| {
@@ -421,6 +443,7 @@ async fn publish_guarded<T: Send + 'static>(
                 mut lease,
                 ownership,
                 fence_window,
+                metadata,
             } = guard;
             #[cfg(test)]
             receipt::gate::park_armed(
@@ -505,7 +528,7 @@ async fn publish_guarded<T: Send + 'static>(
                     // caller cancellation or competing writer can enter between them.
                     let i2 = match (&answer, after_commit) {
                         (Ok(value), Some(after_commit)) if committed => {
-                            Some(after_commit(&mut lease, value))
+                            Some(after_commit(&mut lease, value, &metadata))
                         }
                         _ => None,
                     };
@@ -522,6 +545,7 @@ async fn publish_guarded<T: Send + 'static>(
                             &observed,
                             ownership,
                             sweep::FenceWait::Wait,
+                            &metadata,
                         ))
                     } else {
                         None
@@ -558,6 +582,7 @@ async fn publish_guarded<T: Send + 'static>(
                             &observed,
                             ownership,
                             sweep::FenceWait::Wait,
+                            &metadata,
                         ))
                     } else {
                         None
@@ -598,6 +623,7 @@ async fn publish_guarded<T: Send + 'static>(
                             &observed,
                             ownership,
                             sweep::FenceWait::Wait,
+                            &metadata,
                         );
                     }
                     std::panic::resume_unwind(payload);
@@ -1117,10 +1143,21 @@ async fn steps(
         let ownership = held
             .take()
             .expect("an installed attempt holds the write's ownership");
+        // The declarations' own rows, so I2 writes them with the receipt that proves the
+        // publication: a crash after that receipt cannot lose them, and the release cleanup can
+        // still settle them when the caller is gone.
+        let declared: Vec<(String, KnowledgeEntry)> = request
+            .targets
+            .iter()
+            .filter_map(|target| {
+                declared_metadata_row(&target.collection, &target.entry_id, anchors)
+            })
+            .collect();
         let guard = PublicationGuard {
             lease,
             ownership,
             fence_window: remaining_fence_window(window, started),
+            metadata: declared,
         };
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
@@ -1129,7 +1166,9 @@ async fn steps(
                 let observed = observed.clone();
                 let moves = moves.clone();
                 let candidate = candidate.clone();
-                move |lease: &mut mindcore_sqlite::ConnectionLease, version: &DocumentVersion| {
+                move |lease: &mut mindcore_sqlite::ConnectionLease,
+                      version: &DocumentVersion,
+                      declared: &[(String, KnowledgeEntry)]| {
                     let outcome = Outcome {
                         collection: candidate.document.collection.clone(),
                         entry_id: candidate.document.entry_id.clone(),
@@ -1138,7 +1177,11 @@ async fn steps(
                         commit: Some(candidate.commit.0.clone()),
                         reason: None,
                     };
-                    settle_publication_i2(lease, &observed, &[outcome], &moves)
+                    let metadata: Vec<MetadataRow<'_>> = declared
+                        .iter()
+                        .map(|(collection, entry)| MetadataRow { collection, entry })
+                        .collect();
+                    settle_publication_i2(lease, &observed, &[outcome], &moves, &metadata)
                 }
             }) as PublishedAfterCommit<DocumentVersion>);
             let done = match publish_guarded(
@@ -1282,7 +1325,7 @@ async fn steps(
     // caller; nothing here retries or masks the failure.
     if !single {
         let moves = ok!(deps::observe_dependency_moves(store, &observed).await);
-        ok!(terminal(connection, request, state, &outcomes, &moves).await);
+        ok!(terminal(connection, request, state, &outcomes, &moves, anchors).await);
     }
     if candidates.len() == 1 {
         // The discard mutates refs after I2. It runs as one registered cleanup job: the drain
@@ -1521,6 +1564,11 @@ async fn ensure_metadata_rows(
     request: &GateRequest<'_>,
     anchors: &[DeclaredAnchor],
 ) {
+    // Test seam: the write's step 8 never runs, so a regression can prove I2 alone kept the row.
+    #[cfg(any(test, feature = "test-gates"))]
+    if faults::fires(&format!("gate-metadata-skip:{}", request.request_id)) {
+        return;
+    }
     // Each published document takes the anchor its own declaration carried, matched by the
     // document both name: a declaration never lends its anchor to another target's row.
     for outcome in outcomes.iter().filter(|outcome| outcome.published) {
@@ -1541,6 +1589,37 @@ async fn ensure_metadata_rows(
         )
         .await;
     }
+}
+
+/// The metadata row one published document's declaration earns, when it declared an anchor.
+///
+/// The row is built for I2, so the declaration is durable in the transaction that makes the
+/// receipt terminal; step 8 remains the fallback for a publish whose caller did not carry one.
+fn declared_metadata_row(
+    collection: &str,
+    entry_id: &str,
+    anchors: &[DeclaredAnchor],
+) -> Option<(String, KnowledgeEntry)> {
+    let anchor = anchors
+        .iter()
+        .find(|anchor| anchor.collection == collection && anchor.entry_id == entry_id)?;
+    let mut entry = document_metadata_entry(entry_id);
+    entry.source_anchor = Some(anchor.anchor.clone());
+    Some((collection.to_owned(), entry))
+}
+
+/// The metadata rows of the published outcomes, each matched to its own declaration.
+fn declared_metadata_rows(
+    outcomes: &[Outcome],
+    anchors: &[DeclaredAnchor],
+) -> Vec<(String, KnowledgeEntry)> {
+    outcomes
+        .iter()
+        .filter(|outcome| outcome.published)
+        .filter_map(|outcome| {
+            declared_metadata_row(&outcome.collection, &outcome.entry_id, anchors)
+        })
+        .collect()
 }
 
 /// The row a published document carries: the reserved document type under its own id, with no
@@ -1789,6 +1868,7 @@ fn settle_publication_i2(
     intent: &WriteIntent,
     outcomes: &[Outcome],
     moves: &[DependencyMove],
+    metadata: &[MetadataRow<'_>],
 ) -> SpokeResult<()> {
     let state = receipt::terminal_state(outcomes);
     // The single document's own I2 site, keyed apart from the batch step-7 one: a test that arms
@@ -1800,8 +1880,8 @@ fn settle_publication_i2(
     )) {
         return internal("the receipt transaction failed");
     }
-    match mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_on(
-        lease, intent, state, outcomes, moves,
+    match mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_with_metadata_on(
+        lease, intent, state, outcomes, moves, metadata,
     )) {
         SpokeResult::Ok(_) => SpokeResult::Ok(()),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -1823,6 +1903,7 @@ async fn terminal(
     state: ReceiptState,
     outcomes: &[Outcome],
     moves: &[DependencyMove],
+    anchors: &[DeclaredAnchor],
 ) -> SpokeResult<()> {
     let published = claim_targets(outcomes, true);
     let unpublished = claim_targets(outcomes, false);
@@ -1856,7 +1937,13 @@ async fn terminal(
         .first()
         .map(|target| target.collection.as_str())
         .unwrap_or("");
-    ok!(settle_intent(
+    // The published documents' declared metadata, written with the receipt that proves them.
+    let metadata = declared_metadata_rows(outcomes, anchors);
+    let metadata_rows: Vec<MetadataRow<'_>> = metadata
+        .iter()
+        .map(|(collection, entry)| MetadataRow { collection, entry })
+        .collect();
+    ok!(settle_intent_with_metadata(
         connection,
         &Settlement {
             collection: settlement_collection,
@@ -1869,6 +1956,7 @@ async fn terminal(
             findings: &findings,
             moves,
         },
+        &metadata_rows,
     )
     .await);
     SpokeResult::Ok(())

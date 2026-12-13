@@ -3006,6 +3006,20 @@ type StoredEntryRow = (i64, String, Option<String>, Option<String>, String);
 pub async fn write_entry(
     tx: &mut Transaction<'_, Sqlite>,
     collection: &str,
+    entry: KnowledgeEntry,
+    expected_base_revision: Option<u64>,
+) -> SpokeResult<KnowledgeEntry> {
+    write_entry_in(&mut **tx, collection, entry, expected_base_revision).await
+}
+
+/// [`write_entry`] on a connection already inside its transaction.
+///
+/// Transaction I2 writes a published document's metadata row with its receipt, in the same
+/// `BEGIN IMMEDIATE` that makes the receipt terminal, so a crash after the receipt can never lose
+/// the declaration the publication committed. The invariants are `write_entry`'s own.
+pub async fn write_entry_in(
+    conn: &mut SqliteConnection,
+    collection: &str,
     mut entry: KnowledgeEntry,
     expected_base_revision: Option<u64>,
 ) -> SpokeResult<KnowledgeEntry> {
@@ -3031,12 +3045,12 @@ pub async fn write_entry(
     // has published — which is what carries the disclosure record review admission reads
     // (`tenant-authority.md` §3.3).
     if entry.entry_id.starts_with(DOCUMENT_PREFIX) {
-        let activated = match activation_marker(&mut **tx).await {
+        let activated = match activation_marker(&mut *conn).await {
             SpokeResult::Ok(activated) => activated,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if activated {
-            let claim = crate::entry::read_claim_row(tx, collection, &entry.entry_id).await;
+            let claim = crate::entry::read_claim_row(&mut *conn, collection, &entry.entry_id).await;
             let admissible = match claim {
                 SpokeResult::Ok(Some(claim))
                     if claim.state == crate::entry::ClaimState::LegacyOccupied =>
@@ -3063,7 +3077,7 @@ pub async fn write_entry(
     )
     .bind(collection)
     .bind(&entry.entry_id)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *conn)
     .await;
     let stored = match stored {
         Ok(stored) => stored,
@@ -3153,7 +3167,7 @@ pub async fn write_entry(
     )
     .bind(collection)
     .bind(&entry.entry_id)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *conn)
     .await;
     let registered = match registered {
         Ok(registered) => registered,
@@ -3196,7 +3210,7 @@ pub async fn write_entry(
     }
 
     let committed = match stored {
-        Some(_) => match read_records(&mut **tx, collection, &entry.entry_id).await {
+        Some(_) => match read_records(&mut *conn, collection, &entry.entry_id).await {
             SpokeResult::Ok(records) => records,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         },
@@ -3249,15 +3263,15 @@ pub async fn write_entry(
         .bind(&payload)
         .bind(&created_at)
         .bind(&updated_at)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await;
         if let Err(error) = written {
             return internal(format!("knowledge entry could not be written: {error}"));
         }
     }
     for (offset, record) in suffix.iter().enumerate() {
-        if let SpokeResult::Reject(reject) = insert_record(
-            tx,
+        if let SpokeResult::Reject(reject) = crate::cognition::insert_record_in(
+            &mut *conn,
             collection,
             &entry.entry_id,
             committed.len() as i64 + offset as i64 + 1,
@@ -3281,7 +3295,7 @@ pub async fn write_entry(
         .bind(&updated_at)
         .bind(collection)
         .bind(&entry.entry_id)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await
         .map(|_| ()),
         None => match head {
@@ -3293,7 +3307,7 @@ pub async fn write_entry(
             .bind(head)
             .bind(collection)
             .bind(&entry.entry_id)
-            .execute(&mut **tx)
+            .execute(conn)
             .await
             .map(|_| ()),
         },

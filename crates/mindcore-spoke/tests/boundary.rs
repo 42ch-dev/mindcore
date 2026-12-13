@@ -420,12 +420,17 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-sqlite/src/connection.rs", "commit_transaction"),
         ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),
         ("mindcore-sqlite/src/batch.rs", "admit_batch settle_item"),
-        ("mindcore-sqlite/src/entry.rs", "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row settle_intent settle_intent_row settle_intent_on"),
+        (
+            "mindcore-sqlite/src/entry.rs",
+            "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row \
+             settle_intent settle_intent_row settle_intent_on settle_intent_with_metadata \
+             settle_intent_with_metadata_on",
+        ),
         // The scoped put's one boundary, with the caller's guard inside its transaction: the ordinary
         // put is this method with a no-op guard.
         (
             "mindcore-sqlite/src/knowledge.rs",
-            "append_cognition document_in_transaction put_scoped_knowledge_entry_guarded served write_carrier_entry write_entry write_served_entry",
+            "append_cognition document_in_transaction put_scoped_knowledge_entry_guarded served write_carrier_entry write_entry write_entry_in write_served_entry",
         ),
         (
             "mindcore-spoke/src/served_knowledge.rs",
@@ -1078,6 +1083,9 @@ fn four_write_boundaries_are_present() {
                 // The fence's remaining window is a pure computation over the handle's budget: no
                 // store, no transaction, `doc(hidden)` for the fence-window regressions.
                 "remaining_fence_window",
+                // The interruption seam arms one in-process fault; it writes nothing and exists
+                // only in a build that opts into the gate's test seams.
+                "skip_step_eight_for",
             ],
         ),
         (
@@ -1131,6 +1139,9 @@ fn four_write_boundaries_are_present() {
                 "read_entry_at_revision",
                 "read_carrier_header",
                 "write_entry",
+                // The same row writer on a connection already inside its transaction: I2 writes
+                // the declaration's metadata row with the receipt, and crosses no new boundary.
+                "write_entry_in",
                 "write_served_entry",
                 "put_scoped_knowledge_entry_guarded",
                 "document_in_transaction",

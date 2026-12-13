@@ -515,6 +515,53 @@ async fn a_declared_path_survives_reopen_before_any_run_and_aliases_keep_the_fir
     );
 }
 
+// A commit whose step 8 never ran — the crash window between the receipt and the metadata row —
+// still answers the declared path after reopening, with no replay of the import. The row is
+// durable in the receipt transaction itself, so step 8 is a fallback rather than the record.
+#[tokio::test]
+async fn an_interrupted_step_eight_answers_the_declared_path_after_reopen() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    let gate_request_id = ok(BatchIdentity {
+        batch_id: "source-interrupted".to_owned(),
+        family: Family::Documents,
+        correction_round: 0,
+    }
+    .request_id(&fixture.mind, ""));
+    mindcore_spoke::entry::gate::skip_step_eight_for(&gate_request_id);
+
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(
+            "source-interrupted",
+            &[SourceDocumentInput {
+                bytes: PLAIN.to_owned(),
+                path: Some("notes/interrupted.md".to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+
+    // Closed and reopened before any run, and the import is never resent.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    let read = ok(reopened.read_source(&identity.entry_id, 1).await);
+    assert_eq!(read.bytes, PLAIN);
+    assert_eq!(
+        read.path.as_deref(),
+        Some("notes/interrupted.md"),
+        "the receipt transaction kept the declared path with no step 8 and no replay"
+    );
+}
+
 #[tokio::test]
 async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes() {
     let fixture = fixture().await;
