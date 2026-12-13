@@ -823,6 +823,29 @@ async fn drive_with(
     panic!("the run did not finish");
 }
 
+/// Drive one run with a host that answers every call from `reply`, reopening after each one.
+async fn drive_replies(
+    fixture: &Fixture,
+    mut handle: Mind,
+    run_id: &str,
+    reply: impl Fn(&RoleRequest) -> RoleReply,
+) -> (Mind, IngestStatusView) {
+    for _ in 0..200 {
+        let step = ok(handle.ingest_step(run_id).await);
+        handle = fixture.reopen().await;
+        match step {
+            IngestStep::Finished(status) => return (handle, status),
+            IngestStep::Needs(request) => {
+                ok(handle
+                    .ingest_answer(run_id, &request.call_id, &reply(&request))
+                    .await);
+                handle = fixture.reopen().await;
+            }
+        }
+    }
+    panic!("the run did not finish inside the scripted bound");
+}
+
 async fn carrier_records_of(handle: &Mind) -> Vec<Value> {
     let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
     mindcore_base::cognition::carrier_records(&carrier)
@@ -881,6 +904,115 @@ async fn a_judgment_settles_and_a_later_run_revises_it_without_rewriting_the_fir
     assert_eq!(
         records[0], first_record,
         "the earlier record stays byte-identical"
+    );
+}
+
+/// Seed one older, unrelated belief: it carries the mindcore extension and a supersede link, but
+/// its method differs (so it is not a perspective judgment) and its evidence id cannot be read back.
+async fn seed_unrelated_belief(handle: &Mind, space_id: &str, supersedes: &str) {
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let revision = carrier.revision.expect("the carrier revision");
+    let carrier_id = handle.carrier_entry_id().to_owned();
+    let reference =
+        |kind: &str, id: &str| json!({ "kind": kind, "namespace": "mindcore", "id": id });
+    let record = json!({
+        "kind": "belief",
+        "order": 1,
+        "record_id": "foreign_belief_1",
+        "holder": reference("knowledge_entry", &carrier_id),
+        "target": {
+            "carrier": reference("knowledge_entry", &carrier_id),
+            "target_id": "foreign_target",
+            "kind": "proposition",
+        },
+        "assessor": reference("principal", OWNER),
+        "assessor_role": "holder_self_report",
+        "basis": {
+            "kind": "evidence",
+            "evidence": [reference("memory_record", "missing_foreign_item")],
+        },
+        "assessment_context": { "context_id": space_id },
+        "assessed_at": "2026-12-14T00:00:00Z",
+        "effective_at": "2026-12-14T00:00:00Z",
+        "view": "current",
+        "q": {
+            "value": 0.9,
+            "assertion": "belief_attribution",
+            "method": "belief_attribution",
+            "calibration": "uncalibrated",
+        },
+        "extensions": { "mindcore": {
+            "note": "older provenance",
+            "supersedes": supersedes,
+        } },
+    });
+    let next = mindcore_base::cognition::append_cognition_record(&carrier, record)
+        .expect("the unrelated belief appends");
+    ok(handle
+        .knowledge_put_carrier(next, Some(revision), "seed_unrelated_belief")
+        .await);
+}
+
+#[tokio::test]
+async fn an_unrelated_belief_neither_suppresses_a_current_judgment_nor_has_its_evidence_resolved() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.anchor.a", &[DOC_A]).await;
+    let handle = fixture.start("run.anchor.a", &import).await;
+    let (handle, status) = drive_with(&fixture, handle, "run.anchor.a", |batch| {
+        let id = batch["batch_items"][0]["id"]
+            .as_str()
+            .expect("a batch item");
+        json!({ "judgments": [{
+            "target": "north_slope",
+            "statement": "北坡幼苗需要防鼠。",
+            "as_of": "10 月 22 日",
+            "supersedes": null,
+            "evidence": [id],
+        }] })
+    })
+    .await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    let first = carrier_records_of(&handle).await;
+    assert_eq!(first.len(), 1);
+    let first_record = first[0].clone();
+    let first_id = first_record["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_owned();
+
+    // The unrelated belief names the current record in supersedes and cites an item this Mind
+    // cannot read back. Neither may reach the batch.
+    seed_unrelated_belief(&handle, &fixture.mind, &first_id).await;
+
+    let import = fixture.import("batch.anchor.b", &[DOC_B]).await;
+    let handle = fixture.start("run.anchor.b", &import).await;
+    let (handle, status) = drive_with(&fixture, handle, "run.anchor.b", |batch| {
+        let id = batch["batch_items"][0]["id"]
+            .as_str()
+            .expect("a batch item");
+        let current = batch["current_judgments"][0]["id"]
+            .as_str()
+            .expect("the current judgment survives the unrelated belief");
+        json!({ "judgments": [{
+            "target": "north_slope",
+            "statement": "北坡幼苗需要防鼠网。",
+            "as_of": "11 月 28 日",
+            "supersedes": current,
+            "evidence": [id],
+        }] })
+    })
+    .await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    let records = carrier_records_of(&handle).await;
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[0], first_record,
+        "the earlier record stays byte-identical"
+    );
+    assert_eq!(records[1]["record_id"], json!("foreign_belief_1"));
+    assert_eq!(
+        records[2]["extensions"]["mindcore"]["supersedes"],
+        json!(first_id)
     );
 }
 
@@ -962,6 +1094,190 @@ async fn a_claim_citing_an_unsettled_item_or_quoting_a_missing_fact_is_refused()
         }
     }
     panic!("the run did not finish");
+}
+
+#[tokio::test]
+async fn a_claim_supported_by_facts_on_more_than_one_line_settles() {
+    let fixture = Fixture::open().await;
+    let note = "# 记录 · 10 月 20 日\n观测一：华山松结实良好。\n观测二：补给船 10 月 20 日到站。\n";
+    let import = fixture.import("batch.multiline", &[note]).await;
+    let handle = fixture.start("run.multiline", &import).await;
+    let (handle, status) =
+        drive_replies(&fixture, handle, "run.multiline", |request| {
+            match request.role {
+                IngestRole::Access => RoleReply::Output(json!({
+                    "access": "experienced",
+                    "anchors": ["记录 · 10 月 20 日"],
+                    "date_quote": "记录 · 10 月 20 日",
+                })),
+                IngestRole::Extractor => {
+                    let chunk = payload(request)["chunk_text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    assert!(
+                        chunk
+                            .contains("观测一：华山松结实良好。\n观测二：补给船 10 月 20 日到站。"),
+                        "the whole short note is one window: {chunk}"
+                    );
+                    RoleReply::Output(json!({ "claims": [{
+                    "family": "memory",
+                    "kind": "observation",
+                    "text": "华山松结实良好，补给船当日到站。",
+                    "as_of": "10 月 20 日",
+                    "facts": [
+                        "观测一：华山松结实良好。",
+                        "观测二：补给船 10 月 20 日到站。",
+                    ],
+                    "prior": [],
+                }] }))
+                }
+                _ => scripted(request),
+            }
+        })
+        .await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    assert_eq!(status.settled_documents, 1);
+    let contributions = ok(handle.run_contributions("run.multiline").await);
+    assert_eq!(
+        contributions.memory_record_ids.len(),
+        1,
+        "the cross-line claim settled as one record"
+    );
+}
+
+#[tokio::test]
+async fn a_claim_quoting_another_window_or_a_repeated_fact_is_refused() {
+    let fixture = Fixture::open().await;
+    // The same sentence twice in one window: a fact must occur exactly once there.
+    let repeated = "# 记录 · 10 月 20 日\n观测：华山松结实良好。\n复述：观测：华山松结实良好。\n";
+    let import = fixture.import("batch.repeated", &[repeated]).await;
+    let handle = fixture.start("run.repeated", &import).await;
+    let requested = loop {
+        match ok(handle.ingest_step("run.repeated").await) {
+            IngestStep::Needs(request) if request.role == IngestRole::Access => {
+                let reply = RoleReply::Output(json!({
+                    "access": "experienced",
+                    "anchors": ["记录 · 10 月 20 日"],
+                    "date_quote": "记录 · 10 月 20 日",
+                }));
+                ok(handle
+                    .ingest_answer("run.repeated", &request.call_id, &reply)
+                    .await);
+            }
+            IngestStep::Needs(request) => break request,
+            IngestStep::Finished(_) => panic!("the document still needs its extractor"),
+        }
+    };
+    assert_eq!(requested.role, IngestRole::Extractor);
+    let duplicated = RoleReply::Output(json!({ "claims": [{
+        "family": "memory",
+        "kind": "observation",
+        "text": "华山松结实良好。",
+        "as_of": "10 月 20 日",
+        "facts": ["观测：华山松结实良好。"],
+        "prior": [],
+    }] }));
+    let refusal = refused(
+        handle
+            .ingest_answer("run.repeated", &requested.call_id, &duplicated)
+            .await,
+    );
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        refusal.message.contains("more than once"),
+        "{} does not name the repeated fact",
+        refusal.message
+    );
+    let empty = |request: &RoleRequest| match request.role {
+        IngestRole::Extractor => RoleReply::Output(json!({ "claims": [] })),
+        _ => scripted(request),
+    };
+    let (_handle, status) = drive_replies(&fixture, handle, "run.repeated", empty).await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+
+    // A long note's fact sits in its second window: the first extractor call cannot cite it.
+    let long = format!(
+        "# 记录 · 10 月 20 日\n{}观测：华山松结实良好。\n",
+        "补记：今日无事。\n".repeat(400)
+    );
+    assert!(long.len() > 8_192, "the note spans several windows");
+    let import = fixture.import("batch.outside", &[long.as_str()]).await;
+    let handle = fixture.start("run.outside", &import).await;
+    let mut windows = 0;
+    for _ in 0..20 {
+        let step = ok(handle.ingest_step("run.outside").await);
+        match step {
+            IngestStep::Finished(status) => {
+                assert_eq!(status.state, journal::STATE_COMPLETED);
+                assert_eq!(status.settled_documents, 1);
+                let contributions = ok(handle.run_contributions("run.outside").await);
+                assert_eq!(
+                    contributions.memory_record_ids.len(),
+                    1,
+                    "the fact settled once its own window was asked"
+                );
+                assert!(windows >= 2, "the long note was cut into windows");
+                return;
+            }
+            IngestStep::Needs(request) => match request.role {
+                IngestRole::Access => {
+                    let reply = RoleReply::Output(json!({
+                        "access": "experienced",
+                        "anchors": ["记录 · 10 月 20 日"],
+                        "date_quote": "记录 · 10 月 20 日",
+                    }));
+                    ok(handle
+                        .ingest_answer("run.outside", &request.call_id, &reply)
+                        .await);
+                }
+                IngestRole::Extractor => {
+                    windows += 1;
+                    let chunk = payload(&request)["chunk_text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let claim = RoleReply::Output(json!({ "claims": [{
+                        "family": "memory",
+                        "kind": "observation",
+                        "text": "华山松结实良好。",
+                        "as_of": "10 月 20 日",
+                        "facts": ["观测：华山松结实良好。"],
+                        "prior": [],
+                    }] }));
+                    if chunk.contains("观测：") {
+                        ok(handle
+                            .ingest_answer("run.outside", &request.call_id, &claim)
+                            .await);
+                    } else {
+                        // The quote belongs to the window this call did not receive.
+                        let refusal = refused(
+                            handle
+                                .ingest_answer("run.outside", &request.call_id, &claim)
+                                .await,
+                        );
+                        assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+                        assert!(
+                            refusal.message.contains("does not occur in the chunk"),
+                            "{} does not name the foreign quote",
+                            refusal.message
+                        );
+                        let empty = RoleReply::Output(json!({ "claims": [] }));
+                        ok(handle
+                            .ingest_answer("run.outside", &request.call_id, &empty)
+                            .await);
+                    }
+                }
+                _ => {
+                    let reply = scripted(&request);
+                    ok(handle
+                        .ingest_answer("run.outside", &request.call_id, &reply)
+                        .await);
+                }
+            },
+        }
+    }
+    panic!("the long-note run did not finish");
 }
 
 #[tokio::test]
@@ -1204,17 +1520,15 @@ async fn a_corrupt_checkpoint_answers_an_error_instead_of_asking_again() {
         .execute(&mut *fixture.authority.connection.acquire().await.expect("conn"))
         .await
         .expect("repair the digest");
-    // Answer both chunks' extractor calls: the heading yields no claim, the fact line does.
-    for _ in 0..2 {
-        let extractor = match ok(handle.ingest_step("run.corrupt").await) {
-            IngestStep::Needs(request) => request,
-            IngestStep::Finished(_) => panic!("the extractor is owed"),
-        };
-        assert_eq!(extractor.role, crate::ingest::IngestRole::Extractor);
-        ok(handle
-            .ingest_answer("run.corrupt", &extractor.call_id, &scripted(&extractor))
-            .await);
-    }
+    // The note fits one window, so one extractor call answers for both its lines.
+    let extractor = match ok(handle.ingest_step("run.corrupt").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the extractor is owed"),
+    };
+    assert_eq!(extractor.role, crate::ingest::IngestRole::Extractor);
+    ok(handle
+        .ingest_answer("run.corrupt", &extractor.call_id, &scripted(&extractor))
+        .await);
     fixture
         .execute("UPDATE ingest_chunks SET extractor_digest = '0000000000000000000000000000000000000000000000000000000000000000' WHERE space_id = ?")
         .await;

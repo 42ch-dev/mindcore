@@ -22,8 +22,9 @@ use crate::ingest::production::{
     PROFILE_ABSENT,
 };
 use crate::ingest::{
-    IngestProviders, IngestSource, PolicyBinding, PolicyDescriptor, ProviderBinding,
-    RoleBindingDescriptor, SourceDocumentInput, CHUNK_VERSION,
+    chunk_sources, IngestChunk, IngestProviders, IngestSource, PolicyBinding, PolicyDescriptor,
+    ProviderBinding, RoleBindingDescriptor, SourceDocumentInput, VerifiedSource, CHUNK_VERSION,
+    PRODUCTION_CHUNK_VERSION,
 };
 use crate::minds::{self, CreateMind, ProfileInput};
 use crate::{Mind, TenantAuthorities, TenantRepos};
@@ -301,6 +302,40 @@ fn providers(policy: PolicyDescriptor) -> IngestProviders {
     }
 }
 
+/// One body's chunks under one scheme, cut exactly as the start would journal them.
+fn chunks_of(document_id: &str, document: &str, chunk_version: &str) -> Vec<IngestChunk> {
+    let sources = [VerifiedSource {
+        document_id: document_id.to_owned(),
+        version: 1,
+        digest: blake3::hash(document.as_bytes()).to_hex().to_string(),
+        bytes: document.to_owned(),
+    }];
+    ok(chunk_sources(&sources, chunk_version))
+}
+
+fn spans_of(chunks: &[IngestChunk]) -> Vec<(u64, u64)> {
+    chunks
+        .iter()
+        .map(|chunk| (chunk.start, chunk.end))
+        .collect()
+}
+
+/// The spans partition the body once, from its first byte to its last, at code-point boundaries.
+fn assert_partition(document: &str, chunks: &[IngestChunk]) {
+    let mut next = 0;
+    for chunk in chunks {
+        assert_eq!(chunk.start, next, "no gap and no overlap");
+        assert!(chunk.end > chunk.start, "a span carries bytes");
+        assert!(
+            document.is_char_boundary(chunk.start as usize)
+                && document.is_char_boundary(chunk.end as usize),
+            "a span never splits a code point"
+        );
+        next = chunk.end;
+    }
+    assert_eq!(next, document.len() as u64);
+}
+
 fn ids(manifest: &ProductionManifest) -> Vec<(&str, u64, &str)> {
     manifest
         .sources
@@ -344,7 +379,10 @@ async fn a_real_import_starts_replays_and_survives_a_reopen() {
         Some("October batch")
     );
     assert_eq!(started.manifest.settlement_policy, None);
-    assert_eq!(started.manifest.chunk_version, CHUNK_VERSION);
+    assert_eq!(
+        started.manifest.chunk_version, PRODUCTION_CHUNK_VERSION,
+        "a fresh run fixes the window scheme, not the v1 first-newline split"
+    );
     assert_eq!(
         ids(&started.manifest),
         imported
@@ -404,6 +442,382 @@ async fn a_real_import_starts_replays_and_survives_a_reopen() {
         .await);
     assert_eq!(again.run_id, "run.one");
     assert_eq!(fixture.count("ingest_runs").await, 1);
+}
+
+/// A fresh window keeps every adjacent line up to the byte target, so a short note is one citable
+/// chunk; the v1 first-newline split keeps its own boundaries and identity over the same bytes.
+#[test]
+fn a_fresh_window_keeps_whole_lines_and_the_v1_split_is_unchanged() {
+    // DOC_A is three short lines: one window, but one chunk per line under the v1 scheme.
+    assert_eq!(
+        spans_of(&chunks_of("doc.short", DOC_A, PRODUCTION_CHUNK_VERSION)),
+        [(0, 39)]
+    );
+    let legacy = chunks_of("doc.short", DOC_A, CHUNK_VERSION);
+    assert_eq!(spans_of(&legacy), [(0, 4), (4, 5), (5, 39)]);
+
+    // The scheme is part of the chunk identity: one span, two strategies, two ids.
+    let single = "# 记录\n";
+    assert_ne!(
+        chunks_of("doc.one", single, CHUNK_VERSION)[0].chunk_id,
+        chunks_of("doc.one", single, PRODUCTION_CHUNK_VERSION)[0].chunk_id,
+    );
+
+    // The exact cap is one window, and one line past it ends the window at its last newline.
+    let exact = "x".repeat(4096);
+    assert_eq!(
+        spans_of(&chunks_of("doc.cap", &exact, PRODUCTION_CHUNK_VERSION)),
+        [(0, 4096)]
+    );
+    let over = format!("{}\n{}", "x".repeat(4095), "y".repeat(96));
+    let capped = chunks_of("doc.cap", &over, PRODUCTION_CHUNK_VERSION);
+    assert_eq!(spans_of(&capped), [(0, 4096), (4096, 4192)]);
+    assert_partition(&over, &capped);
+
+    // CRLF is kept byte for byte inside its window.
+    let crlf = "甲\r\n乙\r\n";
+    let kept = chunks_of("doc.crlf", crlf, PRODUCTION_CHUNK_VERSION);
+    assert_eq!(spans_of(&kept), [(0, 10)]);
+    assert_eq!(&crlf[kept[0].start as usize..kept[0].end as usize], crlf);
+
+    // A line longer than a whole window is cut at the last code point boundary at or before it.
+    let long = "中".repeat(2000);
+    let cut = chunks_of("doc.long", &long, PRODUCTION_CHUNK_VERSION);
+    assert_eq!(spans_of(&cut), [(0, 4095), (4095, 6000)]);
+    assert_partition(&long, &cut);
+}
+
+/// A run journaled under the earlier first-newline strategy reopens under the scheme its manifest
+/// recorded, with the spans and ids the journal already holds.
+#[tokio::test]
+async fn a_run_recorded_under_the_first_newline_strategy_reopens_under_it() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.legacy", &[source(DOC_A, "a.md")])
+        .await;
+    let document = &imported.documents[0];
+    let legacy = chunks_of(&document.entry_id, DOC_A, CHUNK_VERSION);
+    assert_eq!(spans_of(&legacy), [(0, 4), (4, 5), (5, 39)]);
+    let manifest = manifest_over(&fixture, &imported);
+    assert!(matches!(
+        seed(&fixture, "run.legacy", &manifest, legacy.clone()).await,
+        journal::StartOutcome::Created(_)
+    ));
+
+    let recovered = ok(fixture
+        .reopen()
+        .await
+        .recover_production("run.legacy")
+        .await);
+    assert_eq!(recovered.manifest.chunk_version, CHUNK_VERSION);
+    assert_eq!(recovered.chunks, legacy);
+}
+
+/// Every selected document's chunks under one scheme, in selection order and one running ordinal.
+fn chunks_of_selection(
+    documents: &[&str],
+    imported: &crate::ingest::DocumentImportResult,
+    chunk_version: &str,
+) -> Vec<IngestChunk> {
+    let sources: Vec<VerifiedSource> = documents
+        .iter()
+        .zip(&imported.documents)
+        .map(|(bytes, document)| VerifiedSource {
+            document_id: document.entry_id.clone(),
+            version: document.version,
+            digest: document.digest.clone(),
+            bytes: (*bytes).to_owned(),
+        })
+        .collect();
+    ok(chunk_sources(&sources, chunk_version))
+}
+
+/// A caller retrying an admitted run with the same ordered selection answers that run after a
+/// newer fresh partition rule lands: the replay adopts the row's recorded, validated strategy for
+/// both the receipt and the ordered-pins branch. Another note or selection under the same id still
+/// conflicts, and a recorded strategy this build does not serve is never adopted.
+#[tokio::test]
+async fn an_older_admitted_run_replays_under_its_recorded_strategy() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import(
+            "batch.replay.old",
+            &[source(DOC_A, "a.md"), source(DOC_B, "b.md")],
+        )
+        .await;
+    let legacy = chunks_of_selection(&[DOC_A, DOC_B], &imported, CHUNK_VERSION);
+    assert_eq!(
+        spans_of(&legacy),
+        [(0, 4), (4, 5), (5, 39), (0, 4), (4, 5), (5, 47)],
+        "the row is cut one line per chunk, document-local, as the earlier build journaled it"
+    );
+    let mut manifest = manifest_over(&fixture, &imported);
+    manifest.source_note = Some("October batch".to_owned());
+    assert_eq!(manifest.chunk_version, CHUNK_VERSION);
+    assert!(matches!(
+        seed(&fixture, "run.replay.old", &manifest, legacy.clone()).await,
+        journal::StartOutcome::Created(_)
+    ));
+
+    // The receipt branch answers the admitted run and the bytes it recorded.
+    let replayed = ok(fixture
+        .handle
+        .start_production_run(&start(
+            "run.replay.old",
+            ProductionSources::Import(&imported),
+            Some("October batch"),
+        ))
+        .await);
+    assert_eq!(replayed.run_id, "run.replay.old");
+    assert_eq!(replayed.manifest, manifest);
+    assert_eq!(replayed.chunks, legacy);
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+    assert_eq!(
+        fixture.count("ingest_chunks").await,
+        legacy.len() as i64,
+        "a replay rewrites no chunk"
+    );
+
+    // The ordered-pins branch resolves the same selection to the same run.
+    let by_pins = ok(fixture
+        .handle
+        .start_production_run(&start(
+            "run.replay.old",
+            ProductionSources::Pins(&pins(&imported)),
+            Some("October batch"),
+        ))
+        .await);
+    assert_eq!(by_pins.run_id, "run.replay.old");
+    assert_eq!(by_pins.chunks, legacy);
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+
+    // Adopting the recorded strategy never accepts another request under the same id.
+    let changed_note = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.old",
+                ProductionSources::Import(&imported),
+                Some("November batch"),
+            ))
+            .await,
+    );
+    assert_eq!(changed_note.code, SpokeRejectCode::IdempotencyConflict);
+    let other = fixture
+        .import("batch.replay.other", &[source(DOC_C, "c.md")])
+        .await;
+    let changed_selection = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.old",
+                ProductionSources::Import(&other),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(changed_selection.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+}
+
+/// A recorded strategy this build does not serve answers its own refusal, never the journal's
+/// conflict, and still writes nothing.
+#[tokio::test]
+async fn an_unsupported_recorded_strategy_answers_its_own_refusal() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.replay.bad", &[source(DOC_A, "a.md")])
+        .await;
+    let mut manifest = manifest_over(&fixture, &imported);
+    manifest.chunk_version = "utf8-lines-v9".to_owned();
+    assert!(matches!(
+        seed(&fixture, "run.replay.bad", &manifest, Vec::new()).await,
+        journal::StartOutcome::Created(_)
+    ));
+    let refusal = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.bad",
+                ProductionSources::Import(&imported),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::InvalidInput,
+        "{}",
+        refusal.message
+    );
+    assert!(
+        refusal.message.contains("is not served by this runtime"),
+        "{} does not name the unserved scheme",
+        refusal.message
+    );
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+    assert_eq!(fixture.count("ingest_chunks").await, 0);
+}
+
+/// A perspective row this build cannot decode answers its own corrupt-row refusal, never the
+/// journal's conflict.
+#[tokio::test]
+async fn an_undecodable_recorded_row_answers_its_own_refusal() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.replay.corrupt", &[source(DOC_A, "a.md")])
+        .await;
+    let value = json!({
+        "methodology_version": PERSPECTIVE_METHODOLOGY_VERSION,
+        "sources": "not a list",
+    });
+    let digest = ok(jcs_sha256_hex(&value));
+    assert!(matches!(
+        ok(journal::start_exclusive(
+            &fixture.authority.connection,
+            &fixture.mind,
+            OWNER,
+            "run.replay.corrupt",
+            &value,
+            &digest,
+            Vec::new(),
+        )
+        .await),
+        journal::StartOutcome::Created(_)
+    ));
+    let refusal = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.corrupt",
+                ProductionSources::Import(&imported),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::InternalError,
+        "{}",
+        refusal.message
+    );
+    assert!(
+        refusal.message.contains("not decodable"),
+        "{} does not name the corrupt row",
+        refusal.message
+    );
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+    assert_eq!(fixture.count("ingest_chunks").await, 0);
+}
+
+/// A run id the v1 contract journaled stays a conflict for both start forms: that driver owns the
+/// id, so this start never reinterprets its row or reports a schema error for it.
+#[tokio::test]
+async fn a_v1_run_id_collision_stays_a_conflict() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.replay.v1", &[source(DOC_A, "a.md")])
+        .await;
+    let v1 = json!({
+        "request_id": "batch.replay.v1",
+        "methodology_version": "mindcore-source-memory-v1",
+        "sources": [{
+            "document_id": imported.documents[0].entry_id,
+            "version": imported.documents[0].version,
+            "digest": imported.documents[0].digest,
+        }],
+    });
+    let digest = ok(jcs_sha256_hex(&v1));
+    ok(journal::start(
+        &fixture.authority.connection,
+        &fixture.mind,
+        OWNER,
+        "run.replay.v1",
+        &v1,
+        &digest,
+        Vec::new(),
+    )
+    .await);
+
+    let by_import = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.v1",
+                ProductionSources::Import(&imported),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(by_import.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(
+        by_import.message,
+        "production run run.replay.v1 is journaled under a different manifest"
+    );
+    let selected = pins(&imported);
+    let by_pins = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.v1",
+                ProductionSources::Pins(&selected),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(by_pins.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+    assert_eq!(fixture.count("ingest_chunks").await, 0);
+}
+
+/// A row of another production methodology this build does not serve answers its own refusal,
+/// never the journal's conflict.
+#[tokio::test]
+async fn an_unserved_production_methodology_answers_its_own_refusal() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.replay.v3", &[source(DOC_A, "a.md")])
+        .await;
+    let v3 = json!({
+        "methodology_version": "mindcore-perspective-v3",
+        "sources": [],
+    });
+    let digest = ok(jcs_sha256_hex(&v3));
+    ok(journal::start(
+        &fixture.authority.connection,
+        &fixture.mind,
+        OWNER,
+        "run.replay.v3",
+        &v3,
+        &digest,
+        Vec::new(),
+    )
+    .await);
+    let refusal = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.v3",
+                ProductionSources::Import(&imported),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::InvalidInput,
+        "{}",
+        refusal.message
+    );
+    assert!(
+        refusal
+            .message
+            .contains("mindcore-perspective-v3 is not served by this runtime"),
+        "{} does not name the unserved methodology",
+        refusal.message
+    );
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+    assert_eq!(fixture.count("ingest_chunks").await, 0);
 }
 
 /// The import and the ordered pins over the same documents build one canonical manifest, so a
@@ -710,6 +1124,7 @@ async fn seed(
     fixture: &Fixture,
     run_id: &str,
     manifest: &ProductionManifest,
+    chunks: Vec<IngestChunk>,
 ) -> journal::StartOutcome {
     let value = serde_json::to_value(manifest).expect("a representable manifest");
     let digest = ok(jcs_sha256_hex(&value));
@@ -720,7 +1135,7 @@ async fn seed(
         run_id,
         &value,
         &digest,
-        Vec::new(),
+        chunks,
     )
     .await)
 }
@@ -821,7 +1236,7 @@ async fn an_incomplete_perspective_row_fails_closed() {
         .await;
     let complete = manifest_over(&fixture, &imported);
     assert!(matches!(
-        seed(&fixture, "run.incomplete.chunks", &complete).await,
+        seed(&fixture, "run.incomplete.chunks", &complete, Vec::new()).await,
         journal::StartOutcome::Created(_)
     ));
     let incomplete = refused(
@@ -851,7 +1266,7 @@ async fn an_incomplete_perspective_row_fails_closed() {
     let mut sourceless = complete.clone();
     sourceless.sources.clear();
     assert!(matches!(
-        seed(&fixture, "run.sourceless", &sourceless).await,
+        seed(&fixture, "run.sourceless", &sourceless, Vec::new()).await,
         journal::StartOutcome::Created(_)
     ));
     let rejection = refused(fixture.handle.recover_production("run.sourceless").await);
@@ -1087,12 +1502,42 @@ async fn discovery_is_caller_scoped_bounded_and_keeps_the_unfinished_run_first()
     );
 }
 
-/// The note bound is one exact boundary: the five-hundredth character is accepted, the five
-/// hundred and first is refused before the journal.
+/// The note bound is one exact boundary: the five-hundredth multibyte character is accepted and
+/// recorded verbatim, and the five hundred and first is refused before the journal. The
+/// over-bound attempt is the first start on this Mind, so its refusal cannot be the exclusive-run
+/// guard's; a later competing start under the open run shows that distinct refusal.
 #[tokio::test]
 async fn the_source_note_stops_at_its_character_bound() {
     let fixture = Fixture::open().await;
     let imported = fixture.import("batch.note", &[source(DOC_A, "a.md")]).await;
+
+    // No run is open yet: the only refusal this start can meet is the note bound.
+    let beyond = "字".repeat(MAX_SOURCE_NOTE_CHARS + 1);
+    let refused_note = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.note.long",
+                ProductionSources::Import(&imported),
+                Some(&beyond),
+            ))
+            .await,
+    );
+    assert_eq!(refused_note.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        refused_note.message.contains("source note"),
+        "{} does not name the note bound",
+        refused_note.message
+    );
+    assert_eq!(
+        reason(&refused_note),
+        None,
+        "the note refusal is not the exclusive-run refusal"
+    );
+    assert_eq!(fixture.count("ingest_runs").await, 0);
+    assert_eq!(fixture.count("ingest_chunks").await, 0);
+
+    // The exact bound, in multibyte characters, is accepted and journaled as written.
     let at_bound = "字".repeat(MAX_SOURCE_NOTE_CHARS);
     let started = ok(fixture
         .handle
@@ -1106,18 +1551,29 @@ async fn the_source_note_stops_at_its_character_bound() {
         started.manifest.source_note.as_deref(),
         Some(at_bound.as_str())
     );
-    let beyond = "字".repeat(MAX_SOURCE_NOTE_CHARS + 1);
-    let refused_note = refused(
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+
+    // A competing start under the now-open run answers the exclusive refusal instead: same code,
+    // a different message and reason, and no second row.
+    let competing = refused(
         fixture
             .handle
             .start_production_run(&start(
-                "run.note.long",
+                "run.note.second",
                 ProductionSources::Import(&imported),
-                Some(&beyond),
+                None,
             ))
             .await,
     );
-    assert_eq!(refused_note.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(competing.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(reason(&competing), Some(journal::RUN_IN_PROGRESS));
+    assert!(
+        competing
+            .message
+            .contains("another run of this methodology is unfinished"),
+        "{} does not name the exclusive refusal",
+        competing.message
+    );
     assert_eq!(fixture.count("ingest_runs").await, 1);
 }
 

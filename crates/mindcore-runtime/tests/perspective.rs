@@ -16,15 +16,17 @@ use mindcore_runtime::ingest::perspective::{
     documents_payload, documents_review_payload, is_supported, journaled_access, record_access,
     validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
     AccessQuote, AccessRecord, DocumentLeg, Perspective, PinnedDocument, ACCESS_PROMPT,
-    ACCESS_WINDOW_BYTES, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK, MAX_DATE_QUOTE_BYTES,
-    MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS, METHODOLOGY_VERSION,
+    ACCESS_WINDOW_BYTES, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK,
+    MAX_DATE_QUOTE_BYTES, MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS,
+    METHODOLOGY_VERSION,
 };
 use mindcore_runtime::minds::ProfileInput;
+use mindcore_runtime::Principal;
 use mindcore_sqlite::ingest::{
     self, access_checkpoints, IngestChunk, RunKey, StartOutcome, PERSPECTIVE_METHODOLOGY_VERSION,
     STATE_DECLARED,
 };
-use mindcore_sqlite::{ConnectionHandle, TenantAuthorities, TenantDb};
+use mindcore_sqlite::{ConnectionHandle, MindStore, TenantAuthorities, TenantDb};
 use serde_json::{json, Value};
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 use tempfile::TempDir;
@@ -2033,4 +2035,238 @@ fn a_receipt_date_must_occur_exactly_once() {
         "{}",
         reject.message
     );
+}
+
+/// One authenticated Mind over a temporary tenant, for the public production entry.
+struct DriverFixture {
+    _dir: TempDir,
+    store: MindStore,
+    repos: Arc<mindcore_runtime::TenantRepos>,
+    principal: Principal,
+    mind: String,
+    journal: PathBuf,
+}
+
+impl DriverFixture {
+    async fn open() -> Self {
+        let dir = TempDir::new().expect("a temporary authority root");
+        let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
+        let authority = ok(authorities.for_tenant(TENANT).await);
+        let repos = Arc::new(mindcore_runtime::TenantRepos::new(Arc::clone(&authorities)));
+        ok(repos.for_tenant(TENANT).await);
+        ok(mindcore_runtime::activation::activate(&authority.connection).await);
+        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+            .await
+            .expect("the authority store");
+        let caller = mindcore_base::boundary::CallerId::new(REQUESTER);
+        let created = ok(mindcore_runtime::minds::create(
+            &store,
+            &mindcore_runtime::minds::CreateMind {
+                mind_id: None,
+                display_name: Some("Public Driver".to_owned()),
+                owner: caller.clone(),
+            },
+        )
+        .await);
+        ok(mindcore_runtime::minds::save_profile(
+            &store,
+            &caller,
+            &created.id,
+            &ProfileInput {
+                name: "Wren".to_owned(),
+                tags: vec!["林务".to_owned()],
+                description: None,
+                aliases: vec![],
+            },
+        )
+        .await);
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": REQUESTER,
+            "extensions": {"mindcore": {"tenant": TENANT}},
+        }))
+        .expect("the host principal");
+        let journal = dir.path().join("journal");
+        std::fs::create_dir_all(&journal).expect("the journal medium");
+        DriverFixture {
+            _dir: dir,
+            store,
+            repos,
+            principal,
+            mind: created.id.as_str().to_owned(),
+            journal,
+        }
+    }
+
+    async fn handle(&self) -> mindcore_runtime::Mind {
+        ok(mindcore_runtime::Mind::open_authenticated(
+            &self.store,
+            self.principal.clone(),
+            &self.mind,
+            &self.repos,
+        )
+        .await)
+        .with_journal_publisher(mindcore_runtime::journal_dir(self.journal.clone()))
+    }
+}
+
+const PUBLIC_DOC: &str = "# 观测记录 · 10 月 22 日\n观测：华山松结实良好。\n";
+
+fn public_reply(
+    request: &mindcore_runtime::ingest::RoleRequest,
+) -> mindcore_runtime::ingest::RoleReply {
+    use mindcore_runtime::ingest::{IngestRole, RoleReply};
+    let payload: Value = serde_json::from_str(&request.payload).expect("a JSON payload");
+    match request.role {
+        IngestRole::Access => RoleReply::Output(json!({
+            "access": "experienced",
+            "anchors": ["观测：华山松结实良好。"],
+            "date_quote": "观测记录 · 10 月 22 日",
+        })),
+        IngestRole::Extractor => {
+            let chunk = payload["chunk_text"].as_str().unwrap_or_default();
+            if chunk.contains("观测：") {
+                RoleReply::Output(json!({ "claims": [{
+                    "family": "memory",
+                    "kind": "observation",
+                    "text": "华山松结实良好。",
+                    "as_of": "10 月 22 日",
+                    "facts": ["观测：华山松结实良好。"],
+                    "prior": [],
+                }] }))
+            } else {
+                RoleReply::Output(json!({ "claims": [] }))
+            }
+        }
+        IngestRole::Reviewer if request.document_id.is_none() => RoleReply::Output(json!({
+            "decisions": payload["judgments"]
+                .as_array()
+                .map(|judgments| judgments.iter().enumerate().map(|(index, _)| {
+                    json!({ "index": index, "action": "accept", "reason": "supported" })
+                }).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        })),
+        IngestRole::Reviewer => RoleReply::Output(json!({
+            "decisions": payload["claims"]
+                .as_array()
+                .map(|claims| claims.iter().enumerate().map(|(index, _)| {
+                    json!({ "index": index, "action": "accept", "reason": "supported" })
+                }).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        })),
+        IngestRole::Synthesis => RoleReply::Output(json!({ "judgments": [] })),
+    }
+}
+
+/// Whether a reviewer schema's decisions declare the `kind` member a revise may replace.
+fn schema_has_kind(schema: &Value) -> bool {
+    schema["properties"]["decisions"]["items"]["oneOf"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|variant| variant["properties"].get("kind").is_some())
+}
+
+#[tokio::test]
+async fn the_public_production_session_drives_a_run_from_outside_the_crate() {
+    use mindcore_runtime::ingest::{IngestRole, IngestStep, ProductionStart, SourceDocumentInput};
+    let fixture = DriverFixture::open().await;
+    let handle = fixture.handle().await;
+    let imported = ok(handle
+        .import_source_documents(
+            "batch.public",
+            &[SourceDocumentInput {
+                bytes: PUBLIC_DOC.to_owned(),
+                path: Some("notes/public.md".to_owned()),
+            }],
+        )
+        .await)
+    .result;
+    let status = ok(handle
+        .start_production(&ProductionStart {
+            run_id: "run.public".to_owned(),
+            import: imported,
+            source_note: Some("a public note".to_owned()),
+        })
+        .await);
+    assert_eq!(status.total_documents, 1);
+    assert_eq!(status.settled_documents, 0);
+
+    let mut saw_extractor = false;
+    let mut saw_reviewer = false;
+    let mut saw_synthesis = false;
+    let mut finished = None;
+    for _ in 0..30 {
+        let step = ok(handle.ingest_step("run.public").await);
+        match step {
+            IngestStep::Finished(status) => {
+                finished = Some(status);
+                break;
+            }
+            IngestStep::Needs(request) => {
+                let payload: Value =
+                    serde_json::from_str(&request.payload).expect("the payload is ordinary JSON");
+                assert_eq!(payload["methodology"], METHODOLOGY_VERSION);
+                assert!(!request.call_id.is_empty());
+                match request.role {
+                    IngestRole::Access => {
+                        assert_eq!(request.output_schema, *access_schema());
+                        assert_eq!(request.system_prompt, ACCESS_PROMPT);
+                        assert!(request.document_id.is_some());
+                    }
+                    IngestRole::Extractor => {
+                        saw_extractor = true;
+                        assert_eq!(request.output_schema, *claim_schema());
+                        assert_eq!(request.system_prompt, DOCUMENTS_PROMPT);
+                        assert_eq!(payload["leg"], "documents");
+                    }
+                    IngestRole::Reviewer if request.document_id.is_none() => {
+                        saw_reviewer = true;
+                        assert_eq!(payload["leg"], "judgments");
+                        assert_ne!(request.system_prompt, CLAIM_REVIEW_PROMPT);
+                        assert!(request.system_prompt.contains("judgments"));
+                        assert!(
+                            !schema_has_kind(&request.output_schema),
+                            "a judgment revision carries no kind"
+                        );
+                    }
+                    IngestRole::Reviewer => {
+                        saw_reviewer = true;
+                        assert_eq!(
+                            request.output_schema,
+                            *claim_review_schema(),
+                            "the documents reviewer answers the decision schema"
+                        );
+                        assert_ne!(request.output_schema, *claim_schema());
+                        assert!(
+                            schema_has_kind(&request.output_schema),
+                            "a claim revision may replace the kind"
+                        );
+                    }
+                    IngestRole::Synthesis => {
+                        saw_synthesis = true;
+                        assert_eq!(payload["leg"], "judgments");
+                        assert!(payload["batch_items"].is_array());
+                    }
+                }
+                let reply: mindcore_runtime::ingest::RoleReply = public_reply(&request);
+                ok(handle
+                    .ingest_answer("run.public", &request.call_id, &reply)
+                    .await);
+            }
+        }
+    }
+    let status = finished.expect("the public run finishes");
+    assert_eq!(status.state, "completed");
+    assert_eq!(status.settled_documents, 1);
+    assert!(saw_extractor && saw_reviewer && saw_synthesis);
+
+    let contributions = ok(handle.run_contributions("run.public").await);
+    assert_eq!(contributions.run_id, "run.public");
+    assert_eq!(contributions.memory_record_ids.len(), 1);
+    let runs = ok(handle.list_ingest_runs().await);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].run_id, "run.public");
+    assert_eq!(runs[0].methodology, METHODOLOGY_VERSION);
+    let view = ok(handle.ingest_status_view("run.public").await);
+    assert_eq!(view.state, "completed");
 }

@@ -15,11 +15,6 @@
 //! grants, the saved profile, the space's freeze state, the handle's bound settlement policy and
 //! every pin are checked first, so a refused start reads no source bytes into the run and writes
 //! nothing.
-//!
-//! The handoff surface below is staged: the per-call driver is built in its own checkout on this
-//! precursor, so exactly the exported items carry `#[allow(dead_code)]` until it lands and removes
-//! them. Private helpers are deliberately unsuppressed, so a later dead item still fails a
-//! `-D warnings` build.
 
 use std::collections::BTreeMap;
 
@@ -37,7 +32,7 @@ use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeRejectCode, SpokeResul
 
 use super::{
     chunk_sources, internal, invalid, run_not_found, validate_run_id, DocumentImportResult,
-    IngestSource, PolicyDescriptor, VerifiedSource, CHUNK_VERSION,
+    IngestSource, PolicyDescriptor, VerifiedSource, CHUNK_VERSION, PRODUCTION_CHUNK_VERSION,
 };
 use crate::Mind;
 
@@ -61,8 +56,6 @@ pub(crate) struct ProductionPin<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ProductionSources<'a> {
     Import(&'a DocumentImportResult),
-    // The reopen branch a restarted host uses; the public start always carries an import.
-    #[allow(dead_code)]
     Pins(&'a [ProductionPin<'a>]),
 }
 
@@ -128,6 +121,12 @@ impl Mind {
     /// the freeze gate; a replay of an already journaled run answers its row without one, exactly
     /// as a profile replay does. A run id already journaled under another manifest is the
     /// journal's own `IDEMPOTENCY_CONFLICT` and writes nothing.
+    ///
+    /// A replay adopts the partition strategy the journaled row recorded, once that row is
+    /// validated against this build: a caller retrying an admitted run with the same ordered
+    /// selection and note answers that run even after fresh runs partition differently. Every
+    /// other difference still conflicts, and a row this build cannot decode or serve answers its
+    /// own refusal. The v1 contract owns its own run ids, so its rows keep answering conflicts.
     pub(crate) async fn start_production_run(
         &self,
         request: &StartProduction<'_>,
@@ -182,13 +181,29 @@ impl Mind {
             SpokeResult::Ok(sources) => sources,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // A replay answers the journal's own partition: the persisted, validated scheme decides
+        // how this selection is cut, so a newer fresh rule alone never turns an old run id into a
+        // conflict. A row this build cannot decode or serve keeps its own refusal instead of being
+        // masked as one, while a v1 row owns the id and answers the conflict.
+        let chunk_version = match existing.as_ref() {
+            Some(run) => {
+                if v1_run(&run.manifest) {
+                    return conflict(run.run_id.as_str());
+                }
+                match production_manifest(run.manifest.clone()) {
+                    SpokeResult::Ok(journaled) => journaled.chunk_version,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
+            None => PRODUCTION_CHUNK_VERSION.to_owned(),
+        };
         let manifest = ProductionManifest {
             methodology_version: PERSPECTIVE_METHODOLOGY_VERSION.to_owned(),
             profile_digest: profile.digest.clone(),
             subject_id: profile.subject_id.clone(),
             source_note: request.source_note.map(str::to_owned),
             settlement_policy: policy,
-            chunk_version: CHUNK_VERSION.to_owned(),
+            chunk_version,
             sources: sources
                 .iter()
                 .map(|source| IngestSource {
@@ -209,7 +224,7 @@ impl Mind {
         if let Some(run) = existing {
             return production_replay(run, &manifest, manifest_digest, &sources, profile);
         }
-        let chunks = match chunk_sources(&sources) {
+        let chunks = match chunk_sources(&sources, PRODUCTION_CHUNK_VERSION) {
             SpokeResult::Ok(chunks) => chunks,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -295,7 +310,9 @@ impl Mind {
             SpokeResult::Ok(pinned) => pinned,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if let SpokeResult::Reject(reject) = verify_chunks(&run.chunks, &pinned) {
+        if let SpokeResult::Reject(reject) =
+            verify_chunks(&run.chunks, &pinned, &manifest.chunk_version)
+        {
             return SpokeResult::Reject(reject);
         }
         SpokeResult::Ok(ProductionRun {
@@ -530,6 +547,15 @@ pub(super) async fn production_open(
     }
 }
 
+/// Whether a journaled row is the v1 contract's: that driver owns its run ids, so this start
+/// answers the journal's conflict for them rather than that row's schema error.
+fn v1_run(value: &Value) -> bool {
+    value
+        .get("methodology_version")
+        .and_then(Value::as_str)
+        .is_some_and(|methodology| methodology == super::methodology::METHODOLOGY_VERSION)
+}
+
 /// The journaled run as its canonical manifest, refusing a methodology or chunking scheme this
 /// build does not serve instead of reinterpreting another contract's bytes.
 ///
@@ -551,7 +577,10 @@ fn production_manifest(value: Value) -> SpokeResult<ProductionManifest> {
         Ok(manifest) => manifest,
         Err(_) => return internal("the journaled production manifest is not decodable"),
     };
-    if manifest.chunk_version != CHUNK_VERSION {
+    // A run reopens under the scheme it recorded: a fresh window scheme or the first-newline
+    // strategy earlier builds journaled, never another rule over the same bytes.
+    if manifest.chunk_version != CHUNK_VERSION && manifest.chunk_version != PRODUCTION_CHUNK_VERSION
+    {
         return invalid(format!(
             "run manifest chunking {} is not served by this runtime",
             manifest.chunk_version
@@ -600,7 +629,9 @@ fn production_replay(
     if &journaled != manifest || journaled.profile_digest != profile.digest {
         return internal("the journaled production run does not hold this request's manifest");
     }
-    if let SpokeResult::Reject(reject) = verify_chunks(&run.chunks, sources) {
+    if let SpokeResult::Reject(reject) =
+        verify_chunks(&run.chunks, sources, &journaled.chunk_version)
+    {
         return SpokeResult::Reject(reject);
     }
     production_run(run, journaled, profile)
@@ -610,8 +641,12 @@ fn production_replay(
 /// produce. Regenerating the canonical list is what fails closed on an incomplete row: missing,
 /// extra, reordered or rewritten chunks, an empty chunk list over a non-empty source and any
 /// tampered identity all refuse instead of becoming a run with less work than it started with.
-fn verify_chunks(journaled: &[IngestChunk], sources: &[VerifiedSource]) -> SpokeResult<()> {
-    let expected = match chunk_sources(sources) {
+fn verify_chunks(
+    journaled: &[IngestChunk],
+    sources: &[VerifiedSource],
+    chunk_version: &str,
+) -> SpokeResult<()> {
+    let expected = match chunk_sources(sources, chunk_version) {
         SpokeResult::Ok(expected) => expected,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
