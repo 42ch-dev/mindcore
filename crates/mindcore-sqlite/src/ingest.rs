@@ -41,6 +41,13 @@ pub const STATE_PARTIAL: &str = "partial";
 /// methodology is unfinished on the Mind.
 pub const RUN_IN_PROGRESS: &str = "RUN_IN_PROGRESS";
 
+/// The perspective methodology whose run holds the Mind's only unfinished slot.
+///
+/// The driver that journals these runs reuses this constant instead of repeating the literal, so
+/// storage keeps one policy: [`start`] refuses this methodology and [`abandon_run_offline`] is the
+/// only operation that may end its abandoned run without a live owner.
+pub const PERSPECTIVE_METHODOLOGY_VERSION: &str = "mindcore-perspective-v2";
+
 /// One deterministic source chunk: a byte span of one pinned document version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestChunk {
@@ -180,7 +187,9 @@ pub async fn start(
 /// The refusal and the run row are decided in the same immediate-write transaction, so two
 /// callers cannot both observe an idle Mind and journal a run. The guarded methodology is the one
 /// the manifest names, never a second argument that could disagree with the journaled row; a
-/// methodology that is not the new contract's keeps its former behavior through [`start`].
+/// methodology that is not the new contract's keeps its former behavior through [`start`]. An
+/// abandoned run of this methodology has no live owner to release it, so a trusted store owner
+/// settles it offline through [`abandon_run_offline`]; no ordinary caller releases a run.
 pub async fn start_exclusive(
     connection: &ConnectionHandle,
     space_id: &str,
@@ -234,6 +243,20 @@ async fn start_run(
         SpokeResult::Ok(None) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
+    // The guard belongs to the journaled methodology, not to the entry point or an argument: the
+    // plain entry never journals the perspective methodology unguarded, and a guard that names
+    // another methodology cannot leave the perspective row outside it.
+    let manifest_methodology = manifest.get("methodology_version").and_then(Value::as_str);
+    let exclusive_methodology = match exclusive_methodology {
+        Some(methodology) if manifest_methodology != Some(methodology) => {
+            return invalid("the manifest names a different methodology than the guard");
+        }
+        Some(methodology) => Some(methodology),
+        None if manifest_methodology == Some(PERSPECTIVE_METHODOLOGY_VERSION) => {
+            return invalid("the perspective methodology starts only through its exclusive entry");
+        }
+        None => None,
+    };
     // The span fits are checked once, before the transaction, so the insert loop binds plain
     // integers and never copies a chunk's strings.
     let mut spans: Vec<(i64, i64, i64)> = Vec::with_capacity(chunks.len());
@@ -435,9 +458,10 @@ type RunSummaryRow = (String, String, String, i64, i64);
 /// The listing is scoped to the Mind and the requester: another requester's run, even under the
 /// same run id, never appears. The unfinished run whose own manifest names `methodology_version`
 /// comes first, so the one run a mixed v1/v2 Mind must resume stays listed even when newer runs of
-/// either state outnumber the bound; every other run follows newest first. A document counts as
-/// settled when each of its chunks reached `committed` or `rejected` and no proposal of those
-/// chunks is retryable.
+/// either state outnumber the bound; every other run follows newest first. The order and the bound
+/// choose the runs before any document count is computed, so an out-of-window run costs nothing.
+/// A document counts as settled when each of its chunks reached `committed` or `rejected` and no
+/// proposal of those chunks is retryable.
 pub async fn runs(
     connection: &ConnectionHandle,
     space_id: &str,
@@ -449,14 +473,14 @@ pub async fn runs(
         Err(_) => return storage(),
     };
     let rows: Result<Vec<RunSummaryRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT r.run_id, r.state, r.manifest_json, \
+        "SELECT b.run_id, b.state, b.manifest_json, \
            (SELECT COUNT(DISTINCT c.document_id) FROM ingest_chunks c \
-            WHERE c.space_id = r.space_id AND c.requester = r.requester \
-              AND c.run_id = r.run_id), \
+            WHERE c.space_id = b.space_id AND c.requester = b.requester \
+              AND c.run_id = b.run_id), \
            (SELECT COUNT(*) FROM ( \
               SELECT c.document_id FROM ingest_chunks c \
-              WHERE c.space_id = r.space_id AND c.requester = r.requester \
-                AND c.run_id = r.run_id \
+              WHERE c.space_id = b.space_id AND c.requester = b.requester \
+                AND c.run_id = b.run_id \
               GROUP BY c.document_id \
               HAVING SUM(CASE WHEN c.state IN (?, ?) \
                               AND NOT EXISTS ( \
@@ -465,24 +489,28 @@ pub async fn runs(
                                     AND p.run_id = c.run_id AND p.chunk_id = c.chunk_id \
                                     AND p.retryable = 1) \
                          THEN 0 ELSE 1 END) = 0)) \
-         FROM ingest_runs r \
-         WHERE r.space_id = ? AND r.requester = ? \
-         ORDER BY CASE \
+         FROM ( \
+           SELECT r.run_id, r.state, r.manifest_json, r.space_id, r.requester, r.created_at, \
+                  CASE \
                     WHEN r.state NOT IN (?, ?, ?) \
                       AND json_extract(r.manifest_json, '$.methodology_version') = ? THEN 0 \
                     ELSE 1 \
-                  END, \
-                  r.created_at DESC, r.run_id DESC \
-         LIMIT ?",
+                  END AS rank \
+           FROM ingest_runs r \
+           WHERE r.space_id = ? AND r.requester = ? \
+           ORDER BY rank, r.created_at DESC, r.run_id DESC \
+           LIMIT ? \
+         ) b \
+         ORDER BY b.rank, b.created_at DESC, b.run_id DESC",
     )
     .bind(STATE_COMMITTED)
     .bind(STATE_REJECTED)
-    .bind(space_id)
-    .bind(requester)
     .bind(STATE_COMPLETED)
     .bind(STATE_FAILED)
     .bind(STATE_PARTIAL)
     .bind(methodology_version)
+    .bind(space_id)
+    .bind(requester)
     .bind(RUN_LIST_LIMIT)
     .fetch_all(&mut *lease)
     .await;
@@ -1284,6 +1312,57 @@ pub async fn finish(
     match written {
         Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
         _ => storage(),
+    }
+}
+
+/// Offline store-owner recovery for the one unfinished perspective run of a Mind.
+///
+/// **Offline maintenance only.** The caller must be the database's single owner with no live
+/// worker: the owning session has exited and this maintenance process opened the store in its
+/// place. Nothing here proves liveness, expires a run, seizes a run from a live session or grants
+/// any caller permission; it is reachable only from this storage boundary, never from the Viewer
+/// or the Native Shell surface.
+///
+/// The row is marked `failed` only while it is unfinished and only when its own manifest names
+/// [`PERSPECTIVE_METHODOLOGY_VERSION`]. Its manifest, chunks, proposals and batch checkpoints stay,
+/// so prior history is retained; only the terminal state and a fixed report are written. A
+/// finished or absent run, another requester's run under the same id and a run journaled under
+/// another methodology match no row and answer one refusal, so a stale replacement is never
+/// touched and nothing about a foreign run is revealed.
+pub async fn abandon_run_offline(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+) -> SpokeResult<()> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let Ok(report_json) = serde_json::to_string(&serde_json::json!({"abandoned": true})) else {
+        return storage();
+    };
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let written = sqlx::query(
+        "UPDATE ingest_runs SET state = ?, report_json = ?, updated_at = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? \
+           AND state NOT IN (?, ?, ?) \
+           AND json_extract(manifest_json, '$.methodology_version') = ?",
+    )
+    .bind(STATE_FAILED)
+    .bind(&report_json)
+    .bind(&now)
+    .bind(key.space_id)
+    .bind(key.requester)
+    .bind(key.run_id)
+    .bind(STATE_COMPLETED)
+    .bind(STATE_FAILED)
+    .bind(STATE_PARTIAL)
+    .bind(PERSPECTIVE_METHODOLOGY_VERSION)
+    .execute(&mut *lease)
+    .await;
+    match written {
+        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
+        Ok(_) => invalid("no unfinished perspective run matches this identity"),
+        Err(_) => storage(),
     }
 }
 
