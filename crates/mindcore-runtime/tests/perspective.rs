@@ -16,8 +16,8 @@ use mindcore_runtime::ingest::perspective::{
     documents_payload, documents_review_payload, is_supported, journaled_access, record_access,
     validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
     AccessQuote, AccessRecord, DocumentLeg, Perspective, PinnedDocument, ACCESS_WINDOW_BYTES,
-    CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK, MAX_FACTS_PER_CLAIM,
-    MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS, METHODOLOGY_VERSION,
+    CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK, MAX_DATE_QUOTE_BYTES,
+    MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS, METHODOLOGY_VERSION,
 };
 use mindcore_runtime::minds::ProfileInput;
 use mindcore_sqlite::ingest::{
@@ -1035,7 +1035,7 @@ fn collect_members(schema: &Value, members: &mut BTreeSet<String>) {
 }
 
 #[test]
-fn the_documents_call_sends_the_receipt_the_chunk_and_the_cited_items() {
+fn the_documents_call_sends_the_receipt_and_the_chunk() {
     let corpus = Corpus::load();
     let bytes = corpus.bytes("D3");
     let digest = digest_of(&bytes);
@@ -1097,6 +1097,7 @@ fn the_documents_call_sends_the_receipt_the_chunk_and_the_cited_items() {
         None,
         path,
         &leg,
+        &cited,
         &claims,
     ))
     .expect("the payload is one JSON object");
@@ -1202,6 +1203,7 @@ fn accepting_a_claim_resolves_its_fact_and_date_to_the_annotated_bytes() {
         // date; neither receives extra document lines.
         assert!(chunk_slice.contains(text.as_str()));
         assert!(!chunk_slice.contains(date_text.as_str()), "{case_id}");
+        assert!(!chunk_slice.contains(claim.as_of()), "{case_id}");
         let perspective = corpus.perspective(view);
         let extractor: Value =
             serde_json::from_str(&documents_payload(&perspective, None, None, &leg, &[]))
@@ -1212,11 +1214,16 @@ fn accepting_a_claim_resolves_its_fact_and_date_to_the_annotated_bytes() {
             .as_str()
             .expect("a chunk text")
             .contains(date_text.as_str()));
+        assert!(!extractor["chunk_text"]
+            .as_str()
+            .expect("a chunk text")
+            .contains(claim.as_of()));
         let reviewer: Value = serde_json::from_str(&documents_review_payload(
             &perspective,
             None,
             None,
             &leg,
+            &[],
             &claims,
         ))
         .expect("the payload is JSON");
@@ -1524,6 +1531,7 @@ fn a_receipt_without_a_date_renders_null_and_dates_only_inside_a_fact() {
         None,
         None,
         &leg,
+        &[],
         &claims,
     ))
     .expect("the payload is JSON");
@@ -1627,4 +1635,79 @@ fn the_documents_reply_bounds_refuse_before_any_claim() {
         validate_claim_output(&json!({ "claims": [too_many_prior] }), &leg, &[]),
         "more than the 8",
     );
+}
+
+#[test]
+fn the_access_date_quote_is_bounded_and_visible() {
+    // Exactly 240 UTF-8 bytes is admitted.
+    let date = "日".repeat(MAX_DATE_QUOTE_BYTES / 3);
+    assert_eq!(date.len(), MAX_DATE_QUOTE_BYTES);
+    let document = format!("# 记录\n\n{date}\n");
+    let record = ok(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["# 记录"],
+            "date_quote": date,
+        }),
+        &document,
+    ));
+    assert_eq!(
+        record.date.expect("the date resolves").text.len(),
+        MAX_DATE_QUOTE_BYTES
+    );
+
+    // One byte beyond refuses; the quote is never truncated.
+    let long = format!("{date}a");
+    assert_eq!(long.len(), MAX_DATE_QUOTE_BYTES + 1);
+    let document = format!("# 记录\n\n{long}\n");
+    let reject = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["# 记录"],
+            "date_quote": long,
+        }),
+        &document,
+    ));
+    assert!(
+        reject.message.contains("more than the 240"),
+        "{}",
+        reject.message
+    );
+
+    // A date in the middle of a long document is outside the head and tail the model read.
+    let head = "# 记录 · 10 月 20 日\n";
+    let filler = "填".repeat(3_000);
+    let middle = format!("{}\n", "中".repeat(10));
+    let tail = "尾部 10 月 21 日\n";
+    let document = format!("{head}{filler}{middle}{filler}{tail}");
+    assert!(document.len() > 2 * ACCESS_WINDOW_BYTES);
+    let reject = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": [head],
+            "date_quote": "中中中中中中中中中中",
+        }),
+        &document,
+    ));
+    assert!(reject.message.contains("window"), "{}", reject.message);
+
+    // The head date and the tail date are both inside the window the model read.
+    let head_record = ok(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": [head],
+            "date_quote": "10 月 20 日",
+        }),
+        &document,
+    ));
+    assert_eq!(head_record.date.expect("the head date").text, "10 月 20 日");
+    let tail_record = ok(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": [head],
+            "date_quote": "10 月 21 日",
+        }),
+        &document,
+    ));
+    assert_eq!(tail_record.date.expect("the tail date").text, "10 月 21 日");
 }

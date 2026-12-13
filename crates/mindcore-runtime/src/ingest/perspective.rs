@@ -44,6 +44,10 @@ pub const ACCESS_WINDOW_BYTES: usize = 4_096;
 /// The most receipt quotes one access decision may carry.
 pub const MAX_RECEIPT_ANCHORS: usize = 8;
 
+/// The most UTF-8 bytes one validated receipt date quotation may carry. A longer quote refuses;
+/// it is never truncated, so a document's own text is never silently rewritten.
+pub const MAX_DATE_QUOTE_BYTES: usize = 240;
+
 /// The fixed skeleton of the access leg; the run's bound host receives it verbatim.
 pub const ACCESS_PROMPT: &str = "Decide whether the perspective may draw facts from one source \
      document. Read document_head and document_tail, which are the document's first and last \
@@ -54,8 +58,9 @@ pub const ACCESS_PROMPT: &str = "Decide whether the perspective may draw facts f
      belongs to another's perspective, only mentions the perspective, or is public text without a \
      receipt. A decision other than none carries at least one quotation in anchors: copy each one \
      byte for byte from the document, and make sure it appears exactly once in the whole document. \
-     date_quote is the exact quotation of the date the document was written or issued, or null. \
-     none carries no anchors and a null date_quote. Never infer access from a name, tag or alias \
+     date_quote is the exact quotation of the date the document was written or issued, at most \
+     240 bytes, copied from document_head or document_tail, or null. none carries no anchors and a \
+     null date_quote. Never infer access from a name, tag or alias \
      alone, only from what the document itself records. Return no member beyond access, anchors \
      and date_quote.";
 
@@ -599,34 +604,40 @@ pub fn documents_payload(
         "source_note": source_note,
         "document": document_value(path, leg),
         "chunk_text": chunk_text(leg),
-        "cited_items": cited
-            .iter()
-            .take(MAX_CITED_ITEMS)
-            .map(|item| {
-                json!({
-                    "id": item.item_id(),
-                    "family": item.family(),
-                    "text": item.text(),
-                    "as_of": item.as_of(),
-                    "facts": item
-                        .fact_texts()
-                        .iter()
-                        .map(|text| clip(text, MAX_FACT_TEXT_BYTES))
-                        .collect::<Vec<_>>(),
-                })
-            })
-            .collect::<Vec<_>>(),
+        "cited_items": cited_items(cited),
     })
     .to_string()
 }
 
-/// The one payload the documents leg's reviewer reads: the same document and chunk, and the
-/// validated claims with their fact quotations.
+/// The settled items a documents-leg payload renders, in the caller's recency order and bounded.
+fn cited_items(cited: &[AdmittedItem]) -> Vec<Value> {
+    cited
+        .iter()
+        .take(MAX_CITED_ITEMS)
+        .map(|item| {
+            json!({
+                "id": item.item_id(),
+                "family": item.family(),
+                "text": item.text(),
+                "as_of": item.as_of(),
+                "facts": item
+                    .fact_texts()
+                    .iter()
+                    .map(|text| clip(text, MAX_FACT_TEXT_BYTES))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+/// The one payload the documents leg's reviewer reads: the same document, chunk and cited items,
+/// and the validated claims with their fact quotations.
 pub fn documents_review_payload(
     perspective: &Perspective,
     source_note: Option<&str>,
     path: Option<&str>,
     leg: &DocumentLeg<'_>,
+    cited: &[AdmittedItem],
     claims: &[ValidatedFactClaim],
 ) -> String {
     json!({
@@ -636,6 +647,7 @@ pub fn documents_review_payload(
         "source_note": source_note,
         "document": document_value(path, leg),
         "chunk_text": chunk_text(leg),
+        "cited_items": cited_items(cited),
         "claims": claims
             .iter()
             .map(|claim| {
@@ -907,13 +919,13 @@ fn fact_ref(
     if quote.is_empty() {
         return Err(refused(format!("claim {index} carries an empty fact")));
     }
-    let found = occurrences(chunk_text, quote);
-    let Some(&relative) = found.first() else {
+    let mut found = occurrence_offsets(chunk_text, quote);
+    let Some(relative) = found.next() else {
         return Err(refused(format!(
             "claim {index}'s fact does not occur in the chunk"
         )));
     };
-    if found.len() > 1 {
+    if found.next().is_some() {
         return Err(refused(format!(
             "claim {index}'s fact occurs more than once in the chunk"
         )));
@@ -943,7 +955,7 @@ fn date_span(
     }
     let mut seen = false;
     let mut non_edge_seen = false;
-    for start in occurrences(document, as_of) {
+    for start in occurrence_offsets(document, as_of) {
         seen = true;
         if numeric_edge(document, start, as_of) {
             continue;
@@ -1261,7 +1273,25 @@ fn validated(value: &Value, document: &str) -> Result<AccessRecord, SpokeReject>
         anchors.push(locate(document, quote, "receipt quote")?);
     }
     let date = match output.date_quote.0.as_deref() {
-        Some(quote) => Some(locate_date(document, quote)?),
+        Some(quote) => {
+            if quote.len() > MAX_DATE_QUOTE_BYTES {
+                return Err(refused(format!(
+                    "the access date quote carries {} bytes, more than the {MAX_DATE_QUOTE_BYTES} the methodology admits",
+                    quote.len()
+                )));
+            }
+            let located = locate_date(document, quote)?;
+            if !visible(
+                document,
+                located.byte_start as usize,
+                located.byte_end as usize,
+            ) {
+                return Err(refused(
+                    "the access date quote is outside the document window the model read",
+                ));
+            }
+            Some(located)
+        }
         None => None,
     };
     Ok(AccessRecord {
@@ -1348,21 +1378,30 @@ fn pinned(document: &str, digest: &str) -> Result<(), SpokeReject> {
     Ok(())
 }
 
-/// Every byte offset `needle` occurs at, including overlapping occurrences.
+/// Every byte offset `needle` occurs at, including overlapping occurrences, lazily.
 ///
 /// `str::match_indices` yields disjoint matches only, so `白白` inside `白白白` would look like one
 /// occurrence. The byte windows count it twice; a valid UTF-8 needle can only match on a
-/// character boundary because its first byte is never a continuation byte.
-fn occurrences(haystack: &str, needle: &str) -> Vec<usize> {
-    if needle.is_empty() {
-        return Vec::new();
+/// character boundary because its first byte is never a continuation byte. The iterator allocates
+/// nothing, so a uniqueness check stops at the second match and a date scan stops at the first
+/// placement that fits.
+fn occurrence_offsets<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let bytes = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    let count = if needle.is_empty() {
+        0
+    } else {
+        bytes.len().saturating_sub(needle.len()) + 1
+    };
+    (0..count).filter(move |offset| &bytes[*offset..*offset + needle.len()] == needle)
+}
+
+/// Whether a span was inside the head or tail the model actually read.
+fn visible(document: &str, start: usize, end: usize) -> bool {
+    if document.len() <= 2 * ACCESS_WINDOW_BYTES {
+        return end <= document.len();
     }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .enumerate()
-        .filter_map(|(offset, window)| (window == needle.as_bytes()).then_some(offset))
-        .collect()
+    end <= head_end(document) || start >= tail_start(document)
 }
 
 /// Whether an occurrence at `start` is only part of a longer number, at either edge.
@@ -1391,13 +1430,13 @@ fn locate(document: &str, quote: &str, what: &str) -> Result<AccessQuote, SpokeR
     if quote.is_empty() {
         return Err(refused(format!("the access {what} is empty")));
     }
-    let found = occurrences(document, quote);
-    let Some(&start) = found.first() else {
+    let mut found = occurrence_offsets(document, quote);
+    let Some(start) = found.next() else {
         return Err(refused(format!(
             "the access {what} does not occur in the document"
         )));
     };
-    if found.len() > 1 {
+    if found.next().is_some() {
         return Err(refused(format!(
             "the access {what} occurs more than once in the document"
         )));
@@ -1569,6 +1608,25 @@ mod documents_tests {
         }
     }
 
+    fn pinned_leg<'a>(
+        document: &'a str,
+        digest: &'a str,
+        document_id: &'a str,
+        chunk: &'a IngestChunk,
+        access: &'a AccessRecord,
+    ) -> DocumentLeg<'a> {
+        DocumentLeg {
+            document: PinnedDocument {
+                document_id,
+                version: 1,
+                digest,
+                bytes: document,
+            },
+            chunk,
+            access,
+        }
+    }
+
     fn pin<'a>(document: &'a str, digest: &'a str) -> PinnedDocument<'a> {
         PinnedDocument {
             document_id: "spec.alpha",
@@ -1620,16 +1678,6 @@ mod documents_tests {
         }
         .with_journal_publisher(crate::journal_dir(dir.path()));
         (dir, store, mind)
-    }
-
-    fn accepted(claims: &[ValidatedFactClaim]) -> Vec<ReviewedFactClaim> {
-        let decisions: Vec<Value> = (0..claims.len())
-            .map(|index| json!({ "index": index, "action": "accept", "reason": "the bytes support it" }))
-            .collect();
-        match validate_claim_review(&json!({ "decisions": decisions }), claims) {
-            SpokeResult::Ok(reviewed) => reviewed,
-            SpokeResult::Reject(reject) => panic!("the review validates: {reject:?}"),
-        }
     }
 
     #[test]
@@ -1820,118 +1868,467 @@ mod documents_tests {
         assert!("长".repeat(100).starts_with(text));
     }
 
-    #[tokio::test]
-    async fn settlement_writes_both_families_and_replays() {
-        let (_dir, store, mind) = mind().await;
-        let document = DOCUMENT;
-        let digest = blake3::hash(document.as_bytes()).to_hex().to_string();
-        let chunk = whole_chunk(document);
-        let access = access(document);
-        let leg = document_leg(document, &digest, &chunk, &access);
-        let claims = match validate_claim_output(
-            &json!({ "claims": [
-                {
-                    "family": "memory",
-                    "kind": "observation",
-                    "text": "北坡的华山松结实良好。",
-                    "as_of": "10 月 20 日",
-                    "facts": ["观测：华山松结实良好。"],
-                    "prior": [],
-                },
-                {
-                    "family": "knowledge",
-                    "kind": "condition",
-                    "text": "补给船 11 月 28 日到站。",
-                    "as_of": "11 月 28 日",
-                    "facts": ["备忘：补给船 11 月 28 日到站。"],
-                    "prior": [],
-                }
-            ] }),
-            &leg,
-            &[],
-        ) {
-            SpokeResult::Ok(claims) => claims,
-            SpokeResult::Reject(reject) => panic!("the claims validate: {reject:?}"),
+    /// The tracked viewer baseline and its annotation.
+    fn fixture() -> (std::path::PathBuf, Value) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("fixtures/viewer-baseline");
+        let raw = std::fs::read_to_string(root.join("annotation.json"))
+            .expect("the annotated baseline is tracked");
+        (
+            root,
+            serde_json::from_str(&raw).expect("the annotation is JSON"),
+        )
+    }
+
+    fn document_bytes(root: &std::path::Path, annotation: &Value, document_id: &str) -> String {
+        let entry = annotation["documents"]
+            .as_array()
+            .expect("documents")
+            .iter()
+            .find(|document| document["id"] == document_id)
+            .unwrap_or_else(|| panic!("document {document_id} is annotated"));
+        std::fs::read_to_string(root.join(entry["file"].as_str().expect("a file")))
+            .expect("the pinned document")
+    }
+
+    fn span_of(annotation: &Value, document_id: &str, span_id: &str) -> (u64, u64, String) {
+        let entry = annotation["documents"]
+            .as_array()
+            .expect("documents")
+            .iter()
+            .find(|document| document["id"] == document_id)
+            .expect("the annotated document");
+        let span = entry["spans"]
+            .as_array()
+            .expect("spans")
+            .iter()
+            .find(|span| span["id"] == span_id)
+            .unwrap_or_else(|| panic!("span {span_id} is annotated"));
+        (
+            span["start"].as_u64().expect("a start"),
+            span["end"].as_u64().expect("an end"),
+            span["text"].as_str().expect("a text").to_owned(),
+        )
+    }
+
+    fn span_any(annotation: &Value, span_id: &str) -> (String, u64, u64, String) {
+        for document in annotation["documents"].as_array().expect("documents") {
+            let document_id = document["id"].as_str().expect("an id");
+            if let Some(span) = document["spans"]
+                .as_array()
+                .expect("spans")
+                .iter()
+                .find(|span| span["id"] == span_id)
+            {
+                return (
+                    document_id.to_owned(),
+                    span["start"].as_u64().expect("a start"),
+                    span["end"].as_u64().expect("an end"),
+                    span["text"].as_str().expect("a text").to_owned(),
+                );
+            }
+        }
+        panic!("span {span_id} is annotated");
+    }
+
+    fn item<'a>(annotation: &'a Value, item_id: &str) -> &'a Value {
+        annotation["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["id"] == item_id)
+            .unwrap_or_else(|| panic!("item {item_id} is annotated"))
+    }
+
+    fn strings(value: &Value) -> Vec<String> {
+        value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn source_id(document_id: &str) -> String {
+        format!("spec.{}", document_id.to_ascii_lowercase())
+    }
+
+    fn perspective_of(annotation: &Value, view_id: &str) -> Perspective {
+        let view = annotation["views"]
+            .as_array()
+            .expect("views")
+            .iter()
+            .find(|view| view["id"] == view_id)
+            .unwrap_or_else(|| panic!("view {view_id} is annotated"));
+        Perspective {
+            name: view["name"].as_str().expect("a name").to_owned(),
+            tags: strings(&view["tags"]),
+            description: view["description"].as_str().map(str::to_owned),
+            aliases: strings(&view["aliases"]),
+        }
+    }
+
+    fn fixture_access(
+        annotation: &Value,
+        document: &str,
+        document_id: &str,
+        view: &str,
+    ) -> AccessRecord {
+        let decision = &annotation["documents"]
+            .as_array()
+            .expect("documents")
+            .iter()
+            .find(|entry| entry["id"] == document_id)
+            .expect("the annotated document")["access"][view];
+        let anchors: Vec<String> = decision["quotes"]
+            .as_array()
+            .expect("quotes")
+            .iter()
+            .map(|quote| span_of(annotation, document_id, quote.as_str().expect("a span id")).2)
+            .collect();
+        let date = decision["date"]
+            .as_str()
+            .map(|span| span_of(annotation, document_id, span).2);
+        let reply = json!({
+            "access": decision["decision"],
+            "anchors": anchors,
+            "date_quote": date,
+        });
+        match validate_access_output(&reply, document) {
+            SpokeResult::Ok(record) => record,
+            SpokeResult::Reject(reject) => panic!("the annotated access validates: {reject:?}"),
+        }
+    }
+
+    fn line_chunk(
+        document: &str,
+        document_id: &str,
+        span_id: &str,
+        annotation: &Value,
+    ) -> IngestChunk {
+        let (start, end, _) = span_of(annotation, document_id, span_id);
+        let (start, end) = (start as usize, end as usize);
+        let line_start = document[..start]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+        let line_end = document[end..]
+            .find('\n')
+            .map_or(document.len(), |newline| end + newline + 1);
+        let line = &document[line_start..line_end];
+        IngestChunk {
+            chunk_id: format!("chunk.{document_id}.{line_start}"),
+            document_id: source_id(document_id),
+            version: 1,
+            ordinal: 0,
+            start: line_start as u64,
+            end: line_end as u64,
+            digest: blake3::hash(line.as_bytes()).to_hex().to_string(),
+            state: "declared".to_owned(),
+            extractor_digest: None,
+            reviewer_digest: None,
+            reason: None,
+        }
+    }
+
+    /// One annotated item as admitted evidence, its passages cut from the pinned documents.
+    fn admitted(annotation: &Value, root: &std::path::Path, item_id: &str) -> AdmittedItem {
+        let item = item(annotation, item_id);
+        let mut documents: Vec<(String, String, String)> = Vec::new();
+        let mut facts = Vec::new();
+        for span in item["facts"].as_array().expect("facts") {
+            let (document_id, start, end, _) =
+                span_any(annotation, span.as_str().expect("a span id"));
+            let entry = source_id(&document_id);
+            if !documents.iter().any(|(id, _, _)| *id == entry) {
+                let bytes = document_bytes(root, annotation, &document_id);
+                let digest = blake3::hash(bytes.as_bytes()).to_hex().to_string();
+                documents.push((entry.clone(), bytes, digest));
+            }
+            let (_, _, digest) = documents
+                .iter()
+                .find(|(id, _, _)| *id == entry)
+                .expect("the document pin");
+            facts.push(EvidenceRef {
+                document_id: entry,
+                version: 1,
+                byte_start: start,
+                byte_end: end,
+                digest: digest.clone(),
+            });
+        }
+        let pins: Vec<PinnedDocument<'_>> = documents
+            .iter()
+            .map(|(id, bytes, digest)| PinnedDocument {
+                document_id: id,
+                version: 1,
+                digest,
+                bytes,
+            })
+            .collect();
+        let family = match item["family"].as_str().expect("a family") {
+            "memory" => ItemFamily::Memory,
+            "knowledge" => ItemFamily::Knowledge,
+            other => panic!("unknown family {other}"),
         };
-        let reviewed = accepted(&claims);
+        match AdmittedItem::admit(
+            item_id,
+            family,
+            item["text"].as_str().expect("an item text"),
+            item["date"].as_str().expect("an item date"),
+            &facts,
+            &pins,
+        ) {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => panic!("the annotated item is admitted: {reject:?}"),
+        }
+    }
+
+    fn claim_of(annotation: &Value, item_id: &str, facts: &[&str], prior: &[&str]) -> Value {
+        let item = item(annotation, item_id);
+        json!({
+            "family": item["family"],
+            "kind": match item["family"].as_str().expect("a family") {
+                "memory" => "observation",
+                other => other,
+            },
+            "text": item["text"],
+            "as_of": item["date"],
+            "facts": facts
+                .iter()
+                .map(|span| span_any(annotation, span).3)
+                .collect::<Vec<_>>(),
+            "prior": prior,
+        })
+    }
+
+    fn reviewed(claims: &[ValidatedFactClaim], actions: &[&str]) -> Vec<ReviewedFactClaim> {
+        let decisions: Vec<Value> = actions
+            .iter()
+            .enumerate()
+            .map(|(index, action)| {
+                json!({
+                    "index": index,
+                    "action": action,
+                    "reason": "the reviewer's reason",
+                })
+            })
+            .collect();
+        match validate_claim_review(&json!({ "decisions": decisions }), claims) {
+            SpokeResult::Ok(reviewed) => reviewed,
+            SpokeResult::Reject(reject) => panic!("the review validates: {reject:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn annotated_settlement_keeps_rejections_unwritten_and_provenance_exact() {
+        let (_dir, store, mind) = mind().await;
+        let (root, annotation) = fixture();
+        let view = "B";
+        let perspective = perspective_of(&annotation, view);
         let key = RunKey {
             space_id: mind.row().id.as_str(),
             requester: OWNER,
-            run_id: "run_documents",
+            run_id: "run_annotated",
         };
-        let settled = match settle_claims(&mind, key, SUBJECT, &leg, &reviewed).await {
-            SpokeResult::Ok(settled) => settled,
-            SpokeResult::Reject(reject) => panic!("the claims settle: {reject:?}"),
-        };
-        assert_eq!(settled.len(), 2);
-        assert_eq!(settled[0].family, ItemFamily::Memory);
-        assert_eq!(settled[1].family, ItemFamily::Knowledge);
 
+        // D3's memory claim xt-m3 on the fact's own line, plus an admitted xt-k3.
+        let d3 = document_bytes(&root, &annotation, "D3");
+        let d3_digest = blake3::hash(d3.as_bytes()).to_hex().to_string();
+        let d3_access = fixture_access(&annotation, &d3, "D3", view);
+        let d3_chunk = line_chunk(&d3, "D3", "D3.4", &annotation);
+        let d3_gate = source_id("D3");
+        let d3_leg = pinned_leg(&d3, &d3_digest, &d3_gate, &d3_chunk, &d3_access);
+        let cited = admitted(&annotation, &root, "xt-k3");
+        let d3_date = span_of(&annotation, "D3", "D3.t").2;
+        let extractor: Value = serde_json::from_str(&documents_payload(
+            &perspective,
+            None,
+            None,
+            &d3_leg,
+            std::slice::from_ref(&cited),
+        ))
+        .expect("the payload is JSON");
+        assert_eq!(extractor["document"]["date_quote"], d3_date);
+        assert_eq!(extractor["cited_items"][0]["id"], "xt-k3");
+        assert_eq!(
+            extractor["cited_items"][0]["facts"],
+            json!([
+                span_of(&annotation, "D3", "D3.5").2,
+                span_of(&annotation, "D3", "D3.6").2
+            ])
+        );
+        let d3_claims = match validate_claim_output(
+            &json!({ "claims": [claim_of(&annotation, "xt-m3", &["D3.4"], &[])] }),
+            &d3_leg,
+            std::slice::from_ref(&cited),
+        ) {
+            SpokeResult::Ok(claims) => claims,
+            SpokeResult::Reject(reject) => panic!("the annotated claim validates: {reject:?}"),
+        };
+        let reviewer: Value = serde_json::from_str(&documents_review_payload(
+            &perspective,
+            None,
+            None,
+            &d3_leg,
+            std::slice::from_ref(&cited),
+            &d3_claims,
+        ))
+        .expect("the payload is JSON");
+        assert_eq!(reviewer["document"]["date_quote"], d3_date);
+        assert_eq!(reviewer["cited_items"][0]["id"], "xt-k3");
+        let memory = match settle_claims(
+            &mind,
+            key,
+            SUBJECT,
+            &d3_leg,
+            &reviewed(&d3_claims, &["accept"]),
+        )
+        .await
+        {
+            SpokeResult::Ok(settled) => settled,
+            SpokeResult::Reject(reject) => panic!("the memory claim settles: {reject:?}"),
+        };
+        assert_eq!(memory.len(), 1);
+        assert_eq!(memory[0].item_id, memory[0].record_ids[0]);
+
+        // The memory provenance names the pinned document, version, digest, span and empty prior.
         let provenance: String =
             sqlx::query_scalar("SELECT provenance_json FROM memory_records WHERE record_id = ?")
-                .bind(&settled[0].item_id)
+                .bind(&memory[0].item_id)
                 .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
                 .await
                 .expect("the memory record's provenance");
         let provenance: Value = serde_json::from_str(&provenance).expect("the provenance is JSON");
         let span = &provenance["anchors"][0]["extensions"]["mindcore"]["quote_span"];
-        assert_eq!(span["facts"][0]["documentId"], "spec.alpha");
+        let (fact_start, fact_end, _) = span_of(&annotation, "D3", "D3.4");
+        assert_eq!(span["facts"][0]["documentId"], source_id("D3"));
         assert_eq!(span["facts"][0]["version"], 1);
-        assert_eq!(span["as_of"], "10 月 20 日");
-        let (start, end) = (
-            span["facts"][0]["byteStart"].as_u64().expect("a start"),
-            span["facts"][0]["byteEnd"].as_u64().expect("an end"),
-        );
+        assert_eq!(span["facts"][0]["digest"], d3_digest);
         assert_eq!(
-            (start as usize, end as usize),
             (
-                passage(document, "观测：华山松结实良好。").byte_start as usize,
-                passage(document, "观测：华山松结实良好。").byte_end as usize,
-            )
+                span["facts"][0]["byteStart"].as_u64().expect("a start"),
+                span["facts"][0]["byteEnd"].as_u64().expect("an end"),
+            ),
+            (fact_start, fact_end)
         );
+        assert_eq!(span["as_of"], "10 月 22 日");
+        assert_eq!(span["prior"], json!([]));
 
-        let entry = match mind.knowledge_get(&settled[1].item_id, None).await {
+        // D2's knowledge claim xt-k1 accepted, and the same claim rejected writes nothing.
+        let d2 = document_bytes(&root, &annotation, "D2");
+        let d2_digest = blake3::hash(d2.as_bytes()).to_hex().to_string();
+        let d2_access = fixture_access(&annotation, &d2, "D2", view);
+        let d2_chunk = line_chunk(&d2, "D2", "D2.3", &annotation);
+        let d2_gate = source_id("D2");
+        let d2_leg = pinned_leg(&d2, &d2_digest, &d2_gate, &d2_chunk, &d2_access);
+        let d2_claims = match validate_claim_output(
+            &json!({ "claims": [claim_of(&annotation, "xt-k1", &["D2.3"], &[])] }),
+            &d2_leg,
+            &[],
+        ) {
+            SpokeResult::Ok(claims) => claims,
+            SpokeResult::Reject(reject) => panic!("the annotated claim validates: {reject:?}"),
+        };
+        let knowledge = match settle_claims(
+            &mind,
+            key,
+            SUBJECT,
+            &d2_leg,
+            &reviewed(&d2_claims, &["accept"]),
+        )
+        .await
+        {
+            SpokeResult::Ok(settled) => settled,
+            SpokeResult::Reject(reject) => panic!("the knowledge claim settles: {reject:?}"),
+        };
+        assert_eq!(knowledge.len(), 1);
+        assert_eq!(knowledge[0].item_id, knowledge[0].record_ids[0]);
+
+        // Zero records for a rejected claim: the same claim, rejected, settles nothing.
+        let entries_before: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge_entries WHERE entry_id LIKE 'ing_%'",
+        )
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the entry count");
+        let rejected = match settle_claims(
+            &mind,
+            key,
+            SUBJECT,
+            &d2_leg,
+            &reviewed(&d2_claims, &["reject"]),
+        )
+        .await
+        {
+            SpokeResult::Ok(settled) => settled,
+            SpokeResult::Reject(reject) => {
+                panic!("the rejected claim is not a failure: {reject:?}")
+            }
+        };
+        assert!(rejected.is_empty());
+        let entries_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge_entries WHERE entry_id LIKE 'ing_%'",
+        )
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the entry count");
+        assert_eq!(entries_after, entries_before);
+        let text = item(&annotation, "xt-k1")["text"].as_str().expect("a text");
+        let matching: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE payload LIKE ?")
+                .bind(format!("%{text}%"))
+                .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+                .await
+                .expect("the matching rows");
+        assert_eq!(matching, 1, "only the accepted entry carries the text");
+
+        // The knowledge anchor keeps its document, version, span and digest.
+        let entry = match mind.knowledge_get(&knowledge[0].item_id, None).await {
             SpokeResult::Ok(entry) => entry,
             SpokeResult::Reject(reject) => panic!("the entry reads: {reject:?}"),
         };
-        assert_eq!(
-            entry.body.summary.as_deref(),
-            Some("补给船 11 月 28 日到站。")
-        );
+        assert_eq!(entry.body.summary.as_deref(), Some(text));
         let anchor = serde_json::to_value(entry.source_anchor.expect("the entry's anchor"))
             .expect("the anchor is JSON");
-        assert_eq!(anchor["source_id"], "spec.alpha");
+        let (k_start, k_end, _) = span_of(&annotation, "D2", "D2.3");
+        assert_eq!(anchor["source_id"], source_id("D2"));
+        assert_eq!(anchor["span"]["start"].as_f64(), Some(k_start as f64));
+        assert_eq!(anchor["span"]["end"].as_f64(), Some(k_end as f64));
+        let fact = &anchor["extensions"]["mindcore"]["quote_span"]["facts"][0];
+        assert_eq!(fact["documentId"], source_id("D2"));
+        assert_eq!(fact["version"], 1);
+        assert_eq!(fact["digest"], d2_digest);
         assert_eq!(
-            anchor["extensions"]["mindcore"]["quote_span"]["as_of"],
-            "11 月 28 日"
+            (
+                fact["byteStart"].as_u64().expect("a start"),
+                fact["byteEnd"].as_u64().expect("an end"),
+            ),
+            (k_start, k_end)
         );
 
-        // A replay writes nothing new.
-        let replayed = match settle_claims(&mind, key, SUBJECT, &leg, &reviewed).await {
-            SpokeResult::Ok(replayed) => replayed,
+        // A replay writes nothing new and keeps the same record ids.
+        let replay = match settle_claims(
+            &mind,
+            key,
+            SUBJECT,
+            &d3_leg,
+            &reviewed(&d3_claims, &["accept"]),
+        )
+        .await
+        {
+            SpokeResult::Ok(settled) => settled,
             SpokeResult::Reject(reject) => panic!("the replay settles: {reject:?}"),
         };
-        assert_eq!(
-            replayed
-                .iter()
-                .map(|item| item.item_id.clone())
-                .collect::<Vec<_>>(),
-            settled
-                .iter()
-                .map(|item| item.item_id.clone())
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(replay[0].item_id, memory[0].item_id);
         let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
             .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("the record count");
         assert_eq!(records, 1);
-        assert_eq!(
-            match mind.knowledge_get(&settled[1].item_id, None).await {
-                SpokeResult::Ok(entry) => entry.revision,
-                SpokeResult::Reject(reject) => panic!("the entry reads: {reject:?}"),
-            },
-            Some(1)
-        );
     }
 }
