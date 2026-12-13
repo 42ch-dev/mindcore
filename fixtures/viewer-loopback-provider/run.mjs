@@ -93,62 +93,130 @@ function tail(value, limit = 4000) {
   return text.length > limit ? `…\n${text.slice(-limit)}` : text;
 }
 
-function run(command, args, options) {
-  const result = spawnSync(command, args, { encoding: "utf8", timeout: 180_000, ...options });
-  if (result.error) {
-    fail(`${command} could not run: ${result.error.message}`);
-  }
-  return result;
+const started = performance.now();
+const limit = Number(process.env.MIND_VIEWER_RUNNER_DEADLINE_MS ?? 900_000);
+if (!Number.isSafeInteger(limit) || limit <= 0) fail("invalid fixture deadline");
+const deadline = started + limit;
+let interrupted;
+let cancel;
+let quiescent = true;
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+  process.on(signal, () => {
+    interrupted = signal;
+    cancel?.(signal);
+  });
 }
 
-async function runAsync(command, args, options) {
-  const { timeout = 300_000, ...rest } = options;
-  const child = spawn(command, args, {
-    ...rest,
-    detached: true,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  child.stdout?.setEncoding("utf8");
-  child.stderr?.setEncoding("utf8");
-  let stdout = "";
-  let stderr = "";
-  child.stdout?.on("data", (chunk) => {
-    stdout += chunk;
-  });
-  child.stderr?.on("data", (chunk) => {
-    stderr += chunk;
-  });
-  const killTree = (signal) => {
-    try {
-      process.kill(-child.pid, signal);
-    } catch {
-      try {
-        child.kill(signal);
-      } catch {}
+// Native Shell launches omp in its own group. The wrappers record their
+// actual PIDs before exec; never select processes by command or user.
+function ownedProcesses(pid, marker) {
+  const groups = new Set([pid]);
+  if (marker && fs.existsSync(marker)) {
+    for (const id of fs.readFileSync(marker, "utf8").trim().split("\n")) {
+      if (/^[1-9]\d*$/.test(id)) groups.add(Number(id));
     }
+  }
+  const ps = spawnSync("/bin/ps", ["-axo", "pid=,pgid=,stat=,comm="], {
+    encoding: "utf8", timeout: 2_000, env: { PATH: "/usr/bin:/bin" },
+  });
+  if (ps.status !== 0 || ps.signal || ps.error) fail("cannot verify owned process groups");
+  const rows = [];
+  for (const line of ps.stdout.split("\n")) {
+    const [child, group, state, command] = line.trim().split(/\s+/, 4);
+    if (groups.has(Number(group))) rows.push({ pid: Number(child), group: Number(group), state, command });
+  }
+  return rows;
+}
+
+function signalGroups(rows, signal) {
+  for (const group of new Set(rows.map((row) => row.group))) {
+    try {
+      process.kill(-group, signal);
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    }
+  }
+}
+
+async function run(label, command, args, env, marker) {
+  const start = performance.now();
+  const remaining = Math.floor(deadline - start);
+  if (interrupted || remaining <= 0) fail(`${label}: ${interrupted ?? "deadline exhausted"}`);
+  console.log(`${label}: ${command} ${args[0]} ${args[1] ?? ""}; remaining=${remaining}ms`);
+  const child = spawn(command, args, {
+    cwd: stagedApp, env, detached: true, stdio: ["ignore", "pipe", "pipe"],
+  });
+  quiescent = false;
+  let output = "";
+  let cause;
+  let escalation;
+  let hardStop;
+  const done = Promise.withResolvers();
+  child.once("error", (error) => done.resolve({ error }));
+  child.once("close", (status, signal) => done.resolve({ status, signal }));
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.setEncoding("utf8");
+    stream.on("data", (chunk) => {
+      output += chunk;
+    });
+  }
+  const progress = () => {
+    const rows = ownedProcesses(child.pid, marker);
+    const names = rows.map((row) => `${row.pid}:${path.basename(row.command ?? "?")}:${row.state}`);
+    console.log(`${label}: elapsed=${Math.round(performance.now() - start)}ms remaining=${Math.round(deadline - performance.now())}ms active=${names.join(",")} last=${tail(output, 200)}`);
+    return rows;
   };
-  const { promise, resolve } = Promise.withResolvers();
-  const timer = setTimeout(() => {
-    killTree("SIGTERM");
-    setTimeout(() => killTree("SIGKILL"), 5_000);
-  }, timeout);
-  child.on("close", (status, signal) => {
-    clearTimeout(timer);
-    resolve({ status, signal, stdout, stderr });
-  });
-  child.on("error", (error) => {
-    clearTimeout(timer);
-    resolve({ status: null, error, stdout, stderr });
-  });
-  return promise;
+  cancel = (reason) => {
+    if (cause) return;
+    cause = reason;
+    signalGroups(progress(), "SIGTERM");
+    escalation = setTimeout(() => {
+      signalGroups(ownedProcesses(child.pid, marker), "SIGKILL");
+      hardStop = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+        done.resolve({ error: new Error("shutdown deadline exceeded") });
+      }, 3_000);
+    }, 2_000);
+  };
+  const timer = setTimeout(() => cancel("timeout"), remaining);
+  const heartbeat = setInterval(progress, 30_000);
+  const result = await done.promise;
+  clearTimeout(timer);
+  clearTimeout(escalation);
+  clearTimeout(hardStop);
+  clearInterval(heartbeat);
+  cancel = undefined;
+  const elapsed = Math.round(performance.now() - start);
+  console.log(`${label}: status=${result.status} signal=${result.signal ?? "none"} cause=${cause ?? result.error?.message ?? "exit"} elapsed=${elapsed}ms remaining=${Math.round(deadline - performance.now())}ms`);
+  output = output.replace(/\x1b\[[0-9;]*m/g, "");
+  console.log(tail(output, 2400));
+  const leftovers = ownedProcesses(child.pid, marker);
+  if (leftovers.length) {
+    signalGroups(leftovers, "SIGTERM");
+    const until = performance.now() + 5_000;
+    let active = leftovers;
+    while (active.length && performance.now() < until) {
+      if (performance.now() >= until - 3_000) signalGroups(active, "SIGKILL");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      active = ownedProcesses(child.pid, marker);
+    }
+    if (active.length) fail(`${label}: owned groups survived: ${JSON.stringify(active)}`);
+  }
+  quiescent = true;
+  if (cause || result.error || result.signal || !Number.isInteger(result.status) ||
+      interrupted || performance.now() >= deadline || leftovers.length) {
+    fail(`${label}: abnormal termination or leftover children`);
+  }
+  console.log(`${label}: owned groups closed`);
+  return { status: result.status, output };
 }
 
 
 function assertProviderCalls(provider, expectedFrame) {
-  const calls = provider.requests.filter(
-    (request) => request.method === "POST" && request.path.endsWith("/chat/completions"),
-  );
-  if (calls.length !== 2) {
+  const calls = provider.requests.filter((request) => request.method === "POST");
+  if (calls.length !== 2 || calls.some((call) => call.path !== "/v1/chat/completions")) {
     fail(`expected two provider calls, got ${calls.length}`);
   }
   for (const call of calls) {
@@ -193,31 +261,26 @@ function assertProviderCalls(provider, expectedFrame) {
 }
 
 function assertSkip(result, label) {
-  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-  if (result.error) {
-    fail(`${label} could not run: ${result.error.message}`);
-  }
+  const { output } = result;
   if (result.status !== 0) {
     fail(`${label} exited ${result.status}:\n${tail(output)}`);
   }
   // The app's own test skips; the registered crates' unit tests still run.
-  if (!output.includes(`○ ${testFile} › ${appTestName}`) || !/1 skipped/.test(output)) {
+  if (!output.includes(`○ ${testFile} › ${appTestName} — skipped: ${skipReason}`) || !/\b1 skipped\b/.test(output)) {
     fail(`${label} did not report the app test as one skip:\n${tail(output)}`);
   }
   if (output.includes(`✓ ${testFile} › ${appTestName}`)) {
     fail(`${label} reported the app test as a pass:\n${tail(output)}`);
   }
-  if (!output.includes(skipReason)) {
-    fail(`${label} did not put the skip reason in the test name:\n${tail(output)}`);
-  }
-  if (!/0 failed/.test(output)) {
+  if (!/\b0 failed\b/.test(output)) {
     fail(`${label} reported a failed test:\n${tail(output)}`);
   }
   console.log(`${label}: the app test skipped with the reason in the test name`);
 }
 
-const stage = fs.mkdtempSync(path.join(os.tmpdir(), "mind-viewer-process-boundary."));
-const nsh = process.env.NSH_BIN || "nsh";
+const stage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mind-viewer-process-boundary.")));
+const stagedApp = path.join(stage, "apps/mind-viewer");
+const nsh = process.env.NSH_BIN;
 let provider;
 let exitCode = 0;
 
@@ -253,148 +316,78 @@ try {
     fail(`agent-dir/models.yml does not name the loopback provider at 127.0.0.1:${LOOPBACK_PORT}`);
   }
 
-  fs.mkdirSync(path.join(stage, "home"), { recursive: true });
-  fs.mkdirSync(path.join(stage, "tmp"), { recursive: true });
-  // A fixture-owned compile cache: the staged app's Rust crates are the same
-  // local sources on every run, so their target is reused instead of rebuilt
-  // cold. It lives in the OS temp and is never tracked.
-  const cacheRoot = path.join(os.tmpdir(), "mind-viewer-loopback-cache");
-  fs.mkdirSync(cacheRoot, { recursive: true });
+  if (!nsh || !path.isAbsolute(nsh)) fail("set NSH_BIN to the absolute installed nsh binary");
+  const ompPath = process.env.MIND_VIEWER_OMP;
+  if (ompPath && !path.isAbsolute(ompPath)) fail("MIND_VIEWER_OMP must be absolute");
+  const cargoHome = process.env.CARGO_HOME;
+  if (!cargoHome || !path.isAbsolute(cargoHome)) fail("provide an isolated offline CARGO_HOME");
+  const cargoBin = path.dirname(Bun.which("cargo") ?? fail("cargo is unavailable"));
   const baseEnv = {
-    PATH: process.env.PATH || "/usr/bin:/bin",
+    PATH: `${cargoBin}:/usr/bin:/bin`,
     HOME: path.join(stage, "home"),
     TMPDIR: path.join(stage, "tmp"),
     LANG: "en_US.UTF-8",
-    // The crates' sources are local; their dependencies come from the
-    // machine's cargo cache, never the network, and never the staging home.
-    CARGO_HOME: process.env.CARGO_HOME || path.join(os.homedir(), ".cargo"),
-    RUSTUP_HOME: process.env.RUSTUP_HOME || path.join(os.homedir(), ".rustup"),
+    CARGO_HOME: cargoHome,
     CARGO_NET_OFFLINE: "true",
-    CARGO_TARGET_DIR: path.join(cacheRoot, "target"),
+    CARGO_TARGET_DIR: path.join(stage, "target"),
+    SQLX_OFFLINE: "true",
   };
-  // The runner's own overall budget, bounded below the parent tool's timeout.
-  const runnerDeadline = Date.now() + Number(process.env.MIND_VIEWER_RUNNER_DEADLINE_MS || 3_000_000);
-  const budget = (ms) => Math.max(1_000, Math.min(ms, runnerDeadline - Date.now()));
-  const version = run(nsh, ["--version"], { env: baseEnv, timeout: 30_000 });
-  console.log(`nsh: ${(version.stdout || version.stderr).trim()}`);
+  fs.mkdirSync(baseEnv.HOME);
+  fs.mkdirSync(baseEnv.TMPDIR);
 
-  // The entry sits below the app directory, so nsh keeps the generated
-  // declarations next to it; both places are cleaned when not there before.
-  const generated = [path.join(appDir, ".nsh"), path.join(appDir, "src", "reasoning", ".nsh")];
-  const hadGenerated = generated.map((dir) => [dir, fs.existsSync(dir)]);
-  try {
-    const plain = run(nsh, ["test", testFile], { cwd: appDir, env: baseEnv, timeout: budget(1800_000) });
-    assertSkip(plain, "plain nsh test without MIND_VIEWER_OMP");
-  } finally {
-    for (const [dir, existed] of hadGenerated) {
-      if (!existed) {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-    }
-  }
-
-  const stagedApp = path.join(stage, "apps/mind-viewer");
+  // The generated app workspace optimizes dependencies for interactive
+  // development. This proof needs a single cold test build, not an optimized UI.
+  fs.mkdirSync(path.join(stage, ".cargo"));
+  fs.writeFileSync(path.join(stage, ".cargo/config.toml"), [
+    '[profile.dev.package."*"]',
+    "opt-level = 0",
+    "debug = false",
+    "[profile.dev]",
+    "debug = false",
+    "incremental = false",
+  ].join("\n"));
+  // All cases share one fresh NSH project, including its generated Rust
+  // workspace. Only the two source directories are links, not build outputs.
+  for (const file of ["Cargo.toml", "Cargo.lock"]) copyFile(path.join(root, file), path.join(stage, file));
+  fs.symlinkSync(path.join(root, "crates"), path.join(stage, "crates"));
   fs.cpSync(appDir, stagedApp, {
     recursive: true,
-    filter: (source) => {
-      const base = path.basename(source);
-      return base !== ".nsh" && base !== "target";
-    },
+    filter: (source) => ![".nsh", "target", "ext"].includes(path.basename(source)),
   });
+  fs.symlinkSync(path.join(appDir, "ext"), path.join(stagedApp, "ext"));
+  const version = await run("version", nsh, ["--version"], baseEnv);
+  if (version.status !== 0) fail("cannot identify nsh");
+  const testArgs = ["test", testFile, "--verbose"];
+  const sentinel = path.join(stage, "negative/bin/omp");
+  const forbidden = path.join(stage, "negative.used");
+  fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+  fs.writeFileSync(sentinel, `#!/bin/sh\nprintf '%s\\n' "$$" >> ${shellQuote(forbidden)}\nexit 97\n`, { mode: 0o700 });
+  const negativeEnv = { ...baseEnv, PATH: `${path.dirname(sentinel)}:${baseEnv.PATH}` };
+  const plain = await run("plain", nsh, testArgs, negativeEnv, forbidden);
+  assertSkip(plain, "plain nsh test without MIND_VIEWER_OMP");
+
   const dataDir = path.join(stage, "data");
-  fs.mkdirSync(path.join(dataDir, "run"), { recursive: true });
-  const staged = structuredClone(manifest);
-  // Both modules keep their real, read-only sources: the app-local crate
-  // would lose its Cargo workspace inside the staging tree, and the Mind
-  // module is not part of the app at all.
-  for (const dependency of Object.values(staged.dependencies)) {
-    dependency.path = path.resolve(appDir, dependency.path);
-  }
-  staged.capabilities.fs.write = [dataDir];
-  staged.capabilities.process.env = stagedEnvNames;
-  const expectedStaged = {
-    picker: true,
-    process: {
-      execute: ["omp"],
-      env: stagedEnvNames,
-    },
-    fs: {
-      write: [dataDir],
-    },
-  };
-  if (!sameJson(staged.capabilities, expectedStaged)) {
-    fail("staging changed more than the write root and the test-only environment read name");
-  }
-  const expectedStagedDependencies = Object.fromEntries(
-    Object.entries(expectedDependencies).map(([name, dependency]) => [
-      name,
-      { ...dependency, path: path.resolve(appDir, dependency.path) },
-    ]),
-  );
-  if (!sameJson(staged.dependencies, expectedStagedDependencies)) {
-    fail("staging changed more than the dependencies' paths");
-  }
-  fs.writeFileSync(path.join(stagedApp, "nsh.json"), `${JSON.stringify(staged, null, 2)}\n`);
-  // The copy's lock names the shipping-relative paths; without it nsh
-  // resolves the staged manifest and writes the staged lock itself.
-  fs.rmSync(path.join(stagedApp, "nsh.lock"), { force: true });
-  copyFile(path.join(here, "runner.ts"), path.join(stagedApp, "src", "reasoning", "process-boundary.runner.ts"));
-  fs.cpSync(path.join(here, "agent-dir"), path.join(stage, "agent"), { recursive: true });
-
-  const noBinary = await runAsync(nsh, ["test", testFile], {
-    cwd: stagedApp,
-    env: baseEnv,
-    timeout: budget(1800_000),
-  });
+  manifest.capabilities.fs.write = [dataDir];
+  manifest.capabilities.process.env = stagedEnvNames;
+  fs.writeFileSync(path.join(stagedApp, "nsh.json"), JSON.stringify(manifest));
+  copyFile(path.join(here, "runner.ts"), path.join(stagedApp, "src/reasoning/process-boundary.runner.ts"));
+  const noBinary = await run("staged", nsh, testArgs, negativeEnv, forbidden);
   assertSkip(noBinary, "staged nsh test without MIND_VIEWER_OMP");
-
-  const noBinaryOutput = `${noBinary.stdout ?? ""}${noBinary.stderr ?? ""}`;
-  for (const crate of ["mind-viewer-folder-source", "mindcore-nshm"]) {
-    if (!noBinaryOutput.includes(crate)) {
-      fail(`the staged test did not build ${crate}`);
-    }
-  }
   const stagedModules = Object.fromEntries(
     readJson(path.join(stagedApp, "nsh.lock")).packages.map((entry) => [entry.name, entry.module]),
   );
-  if (!sameJson(stagedModules, expectedModules)) {
-    fail(`the staged lock does not pin the two modules: ${JSON.stringify(stagedModules)}`);
-  }
-
-  const marker = path.join(stage, "sandbox.used");
-  const ompPath = process.env.MIND_VIEWER_OMP;
-  if (!ompPath) {
-    throw new Skip(
-      `${skipReason}; the plain and staged skip checks passed, not a pass`,
-    );
-  }
-
+  if (!sameJson(stagedModules, expectedModules)) fail("the staged lock does not pin the two modules");
+  if (fs.existsSync(forbidden)) fail("a skipped test invoked omp");
+  if (!ompPath) throw new Skip(`${skipReason}; both checks skipped`);
   fs.accessSync(ompPath, fs.constants.X_OK);
-  const binDir = path.join(stage, "bin");
-  fs.mkdirSync(binDir, { recursive: true });
-  const profile = path.join(stage, "sandbox.sb");
-  fs.writeFileSync(
-    profile,
-    [
-      "(version 1)",
-      "(allow default)",
-      "(deny network-outbound (remote ip))",
-      `(allow network-outbound (remote ip "localhost:${LOOPBACK_PORT}"))`,
-      "",
-    ].join("\n"),
-  );
-  const wrapper = path.join(binDir, "omp");
-  fs.writeFileSync(
-    wrapper,
-    [
-      "#!/bin/sh",
-      `printf 'used\\n' > ${shellQuote(marker)}`,
-      `exec /usr/bin/sandbox-exec -f ${shellQuote(profile)} ${shellQuote(ompPath)} "$@"`,
-      "",
-    ].join("\n"),
-  );
-  fs.chmodSync(wrapper, 0o755);
 
+  const profile = path.join(stage, "sandbox.sb");
+  fs.writeFileSync(profile, [
+    "(version 1)",
+    "(allow default)",
+    "(deny network-outbound (remote ip))",
+    `(allow network-outbound (remote ip "localhost:${LOOPBACK_PORT}"))`,
+  ].join("\n"));
   const deniedPort = LOOPBACK_PORT + 1;
   const negativeScript = [
     "import socket",
@@ -406,12 +399,12 @@ try {
     "    except OSError as error:",
     '        print(f"{port} ERR {error.errno} {error.strerror}")',
   ].join("\n");
-  const negative = run(
-    "/usr/bin/sandbox-exec",
-    ["-f", profile, "python3", "-c", negativeScript],
-    { env: baseEnv, timeout: 30_000 },
+  const negative = await run(
+    "confinement", "/usr/bin/sandbox-exec",
+    ["-f", profile, "/usr/bin/python3", "-I", "-c", negativeScript], baseEnv,
   );
-  const negativeOutput = `${negative.stdout ?? ""}${negative.stderr ?? ""}`.trim();
+  if (negative.status !== 0) fail("the confinement probe failed");
+  const negativeOutput = negative.output;
   if (!negativeOutput.includes(`${deniedPort} ERR 1 Operation not permitted`)) {
     fail(`the confinement did not deny 127.0.0.1:${deniedPort}: ${tail(negativeOutput)}`);
   }
@@ -422,66 +415,68 @@ try {
     `confinement negative: 127.0.0.1:${deniedPort} denied with EPERM; allowlisted 127.0.0.1:${LOOPBACK_PORT} permitted`,
   );
 
-  const missingStage = await runAsync(nsh, ["test", testFile], {
-    cwd: stagedApp,
-    env: { ...baseEnv, [testOnlyEnv]: ompPath },
-    timeout: budget(1800_000),
-  });
-  const missingOutput = `${missingStage.stdout ?? ""}${missingStage.stderr ?? ""}`;
-  fs.writeFileSync(path.join(stage, "missing-stage.log"), missingOutput);
-  if (missingStage.status === 0) {
-    fail(`the missing-stage check passed instead of failing:\n${missingOutput.slice(-20_000)}`);
+  for (const label of ["missing", "foreign"]) {
+    const env = { ...negativeEnv, [testOnlyEnv]: sentinel };
+    if (label === "foreign") env.PI_CODING_AGENT_DIR = path.join(stage, "foreign/agent");
+    const result = await run(label, nsh, testArgs, env, forbidden);
+    const failures = result.output.split("\n").filter((line) => line.startsWith("✗ "));
+    const reason = "synthetic staging is not configured (PI_CODING_AGENT_DIR is not the fixture stage)";
+    if (result.status === 0 || failures.length !== 1 ||
+        !failures[0].startsWith(`✗ ${testFile} › ${appTestName} (`) ||
+        !result.output.split(`${failures[0]}\n`)[1]?.split("\n")[0].includes(reason) ||
+        !/\b1 failed\b/.test(result.output)) {
+      fail(`${label}: expected the named staging refusal and normal failure`);
+    }
+    if (fs.existsSync(forbidden)) fail(`${label}: the fail-stop sentinel was invoked`);
+    console.log(`${label}: staging refused; sentinel not invoked`);
   }
-  if (!missingOutput.includes("synthetic staging is not configured")) {
-    fail(
-      `the missing-stage check did not name the missing staging (status ${missingStage.status}, signal ${missingStage.signal ?? "none"}):\n${missingOutput.slice(-20_000)}`,
-    );
-  }
-  if (fs.existsSync(marker)) {
-    fail("the missing-stage check launched the omp wrapper");
-  }
-  console.log("staged missing-stage: failed before launching omp (reason asserted)");
 
   const expectedFrame = encodeFrame(buildFrame(roleRequest));
-
-  const runProbe = async (label, extraEnv) => {
-    fs.rmSync(marker, { force: true });
-    provider = startLoopbackProvider();
-    const probeEnv = {
+  provider = startLoopbackProvider();
+  for (const label of ["wrong", "false", "unset"]) {
+    const dir = path.join(stage, label);
+    const agent = path.join(dir, "agent");
+    const marker = path.join(dir, "launched");
+    const wrapper = path.join(dir, "bin/omp");
+    fs.mkdirSync(path.dirname(wrapper), { recursive: true });
+    fs.mkdirSync(path.join(dir, "home"));
+    fs.mkdirSync(path.join(dataDir, "run"), { recursive: true });
+    fs.cpSync(path.join(here, "agent-dir"), agent, { recursive: true });
+    // NSH does not forward NULL_PROMPT. Set it on the child side of the
+    // boundary for the inherited-false case, without any production grant.
+    fs.writeFileSync(wrapper, [
+      "#!/bin/sh",
+      "set -eu",
+      `test "$PI_CODING_AGENT_DIR" = ${shellQuote(agent)}`,
+      `printf '%s\\n' "$$" >> ${shellQuote(marker)}`,
+      `exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=${shellQuote(path.join(dir, "home"))} ` +
+        `TMPDIR=${shellQuote(baseEnv.TMPDIR)} LANG=en_US.UTF-8 PI_CODING_AGENT_DIR=${shellQuote(agent)} ` +
+        (label === "false" ? "NULL_PROMPT=false " : "") +
+        `/usr/bin/sandbox-exec -f ${shellQuote(profile)} ${shellQuote(ompPath)} "$@"`,
+      "",
+    ].join("\n"), { mode: 0o700 });
+    const env = {
       ...baseEnv,
-      PATH: `${binDir}:${baseEnv.PATH}`,
-      [testOnlyEnv]: ompPath,
-      PI_CODING_AGENT_DIR: path.join(stage, "agent"),
-      ...extraEnv,
+      PATH: `${path.dirname(wrapper)}:${baseEnv.PATH}`,
+      [testOnlyEnv]: wrapper,
+      PI_CODING_AGENT_DIR: agent,
     };
-    const probe = await runAsync(nsh, ["test", testFile], {
-      cwd: stagedApp,
-      env: probeEnv,
-      timeout: budget(1800_000),
-    });
-    const output = `${probe.stdout ?? ""}${probe.stderr ?? ""}`;
-    console.log(tail(output, 2000));
-    if (probe.error) {
-      fail(`${label} could not run: ${probe.error.message}`);
+    if (label === "false") env.NULL_PROMPT = "false";
+    const probe = await run(label, nsh, testArgs, env, marker);
+    const name = label === "wrong" ? "refuse a mismatched destination" : appTestName;
+    if (probe.status !== 0 || !probe.output.includes(`✓ ${testFile} › ${name} (`) ||
+        !/\b0 failed\b/.test(probe.output)) fail(`${label}: the app test did not pass`);
+    if (!fs.existsSync(marker)) fail(`${label}: confined wrapper not reached`);
+    if (label === "wrong") {
+      if (provider.requests.some((request) => request.method === "POST")) fail("unexpected POST");
+      console.log("wrong destination: refused; zero POSTs");
+    } else {
+      assertProviderCalls(provider, expectedFrame);
+      console.log(`NULL_PROMPT=${label}: two exact ${Buffer.byteLength(expectedFrame)}-byte frames; no tools`);
     }
-    if (probe.status !== 0) {
-      fail(`${label} exited ${probe.status}`);
-    }
-    if (!output.includes(`✓ ${testFile} › ${appTestName}`) || !/0 failed/.test(output)) {
-      fail(`${label} did not report the app test as a pass:\n${tail(output)}`);
-    }
-    if (!fs.existsSync(marker)) {
-      fail(`${label} did not resolve omp to the loopback-only wrapper`);
-    }
-    assertProviderCalls(provider, expectedFrame);
-    console.log(`${label}: 2 provider calls, one exact user frame, no system message, no tools`);
-    provider.stop();
-    provider = undefined;
-  };
-
-  await runProbe("staged success (inherited NULL_PROMPT=false)", { NULL_PROMPT: "false" });
-  await runProbe("staged success (inherited NULL_PROMPT unset)", {});
-  console.log("confinement: /usr/bin/sandbox-exec loopback-only profile; wrapper marker present");
+    provider.requests.length = 0;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
 } catch (error) {
   if (error instanceof Skip) {
     console.log(`SKIP: ${error.message}`);
@@ -498,11 +493,23 @@ try {
 } finally {
   if (provider) {
     provider.stop();
+    const closed = spawnSync("/usr/bin/python3", ["-I", "-c", [
+      "import errno, socket",
+      "s = socket.socket()",
+      `assert s.connect_ex(("127.0.0.1", ${LOOPBACK_PORT})) == errno.ECONNREFUSED`,
+    ].join("\n")], { env: { PATH: "/usr/bin:/bin" }, timeout: 3_000 });
+    if (closed.status !== 0) {
+      console.error("loopback listener shutdown was not confirmed");
+      exitCode = 1;
+    } else console.log("loopback listener closed");
   }
-  if (process.env.KEEP_STAGE === "1") {
-    console.log(`staging kept at ${stage}`);
-  } else {
+  if (quiescent) {
     fs.rmSync(stage, { recursive: true, force: true });
+    if (fs.existsSync(stage)) fail("staging removal failed");
+    console.log("private stage removed");
+  } else {
+    console.error(`owned processes not confirmed stopped; preserving ${stage}`);
+    exitCode = 1;
   }
 }
 

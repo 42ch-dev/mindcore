@@ -6,12 +6,12 @@
 import { Storage } from "nsh";
 import process from "process";
 import { dirname, join } from "path";
-import { discoverModelsWithoutOverlay, startOmpHost, type OmpHost } from "./process";
+import { discoverModelsWithoutOverlay, HostRefusal, startOmpHost, type OmpHost } from "./process";
 import { buildFrame, encodeFrame } from "./frame";
 
 const agentDir = process.env.PI_CODING_AGENT_DIR ?? "";
 const stageRoot = dirname(agentDir);
-const dataDir = join(stageRoot, "data");
+const dataDir = join(dirname(stageRoot), "data");
 const consent = {
   provider: "loopback",
   modelId: "synthetic-model",
@@ -29,6 +29,21 @@ const roleRequest = {
   try {
     if (agentDir.length === 0) {
       throw new Error("PI_CODING_AGENT_DIR is not configured");
+    }
+    if (process.env.MIND_VIEWER_OMP?.endsWith("/wrong/bin/omp")) {
+      host = await startOmpHost({
+        dataDir,
+        consent: { ...consent, baseUrl: `${consent.baseUrl}/not-approved` },
+        thinking: "off",
+      });
+      try {
+        await host.prompt(roleRequest, "wrong-destination");
+      } catch (error) {
+        if (!(error instanceof HostRefusal)) throw error;
+        await Storage.setItem("boundary", JSON.stringify({ refusal: error.message }));
+        return;
+      }
+      throw new Error("the host sent a prompt to an unapproved destination");
     }
     const control = await discoverModelsWithoutOverlay({ dataDir, consent, thinking: "off" });
     host = await startOmpHost({ dataDir, consent, thinking: "off" });
