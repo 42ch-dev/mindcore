@@ -559,6 +559,106 @@ fn mutated(cursor: &str, member: &str) -> String {
 }
 
 #[tokio::test]
+async fn carrier_append_accepts_a_json_round_trip_but_not_a_rewritten_judgment() {
+    let dir = TempDir::new().expect("temporary root");
+    let client = client(dir.path(), OWNER).await;
+    MindcoreClient::create_mind(
+        client.clone(),
+        Some(mindcore_nshm::CreateMindOptions {
+            mind_id: Some(MIND.to_owned()),
+            display_name: None,
+        }),
+    )
+    .await
+    .expect("create Mind");
+    let handle = open_handle(&client, MIND).await;
+    let id = handle.with(|mind| mind.carrier_entry_id());
+    let carrier = MindHandle::knowledge_get(handle.clone(), id.clone(), None)
+        .await
+        .expect("read initial carrier");
+    let put = |key: &str, revision, records: JsonValue| {
+        MindHandle::knowledge_put_carrier(
+            handle.clone(),
+            mindcore_nshm::KnowledgePutCarrierWriteRequest {
+                idempotency_key: key.to_owned(),
+                expected_base_revision: revision,
+                entry: json!({
+                    "schema_version": 1,
+                    "entry_id": id,
+                    "entry_type": carrier.entry_type,
+                    "canonical_name": carrier.canonical_name,
+                    "status": carrier.status,
+                    "body": carrier.body,
+                    "modules": {"cognition": {
+                        "records": records, "world_facts": [], "extensions": {},
+                    }},
+                    "extensions": carrier.extensions,
+                }),
+            },
+        )
+    };
+    let evidence = json!([{"kind": "memory_record", "namespace": "mindcore", "id": "rec_one"}]);
+    let mut original = judgment(
+        &id,
+        "cog_first",
+        "prop_first",
+        evidence.clone(),
+        json!({"run_id": "run.first", "batch": 0}),
+        "ingest_judgment",
+    );
+    original["q"]["value"] = json!(1.0);
+    put("first", carrier.revision, json!([original]))
+        .await
+        .expect("commit the production-shaped judgment");
+
+    let base = MindHandle::knowledge_get(handle.clone(), id.clone(), None)
+        .await
+        .expect("read committed records");
+    let mut records = base.modules["cognition"]["records"].clone();
+    assert_eq!(records[0], original);
+    // JSON.stringify emits the integral probability as 1 rather than 1.0.
+    records[0]["q"]["value"] = json!(1);
+    let next = judgment(
+        &id,
+        "cog_next",
+        "prop_next",
+        evidence,
+        json!({}),
+        "read_bound",
+    );
+    records.as_array_mut().expect("records").push(next.clone());
+    for (key, path, value) in [
+        ("probability", "/0/q/value", json!(0.9999999999999999)),
+        ("citation", "/0/basis/evidence/0/id", json!("rec_other")),
+        (
+            "forged",
+            "/0/extensions/mindcore",
+            json!({"run_id": "run.first", "batch": 0, "extra": true}),
+        ),
+    ] {
+        let mut changed = records.clone();
+        *changed.pointer_mut(path).expect("existing field") = value;
+        let error = put(key, base.revision, changed).await.expect_err(key);
+        assert_eq!(code(error), "INVALID_INPUT", "{key}");
+    }
+
+    let updated = put("append", base.revision, records)
+        .await
+        .expect("append after the JSON round trip");
+    let expected = json!([original, next]);
+    assert_eq!(updated.entry.modules["cognition"]["records"], expected);
+    let reread = MindHandle::knowledge_get(handle.clone(), id.clone(), None)
+        .await
+        .expect("read appended carrier");
+    assert_eq!(
+        reread.revision,
+        Some(base.revision.expect("base revision") + 1)
+    );
+    assert_eq!(reread.modules["cognition"]["records"], expected);
+    close_session(handle, client).await;
+}
+
+#[tokio::test]
 async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     let dir = TempDir::new().expect("temporary root");
     let root = dir.path().join("root");

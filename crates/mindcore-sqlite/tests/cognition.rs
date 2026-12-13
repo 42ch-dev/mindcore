@@ -1224,6 +1224,38 @@ async fn append_onto_a_module_without_records_is_projected() {
     store.close().await;
 }
 
+#[tokio::test]
+async fn full_put_never_rounds_a_committed_integer_to_compare_the_prefix() {
+    let temp = TempDb::new();
+    let store = MindStore::open(&temp.database_path())
+        .await
+        .expect("open store");
+    let mut original = belief("cog_large", 1.0);
+    original["extensions"]["mindcore"] = json!({"sequence": 9_007_199_254_740_993_u64});
+    let module = json!({"records": [original], "world_facts": [], "extensions": {}});
+    expect_ok(
+        seed(&store, with_module("ke_wren", None, module.clone()), None).await,
+        "commit a sequence beyond the safe integer range",
+    );
+    for rounded in [
+        json!(9_007_199_254_740_992_u64),
+        json!(9_007_199_254_740_992.0),
+    ] {
+        let mut changed = module.clone();
+        changed["records"][0]["extensions"]["mindcore"]["sequence"] = rounded;
+        let result = seed(&store, with_module("ke_wren", Some(1), changed), Some(1)).await;
+        assert!(matches!(
+            result,
+            SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::InvalidInput
+        ));
+    }
+    let port = store.knowledge(KnowledgeScope::new("wren"));
+    let held = expect_ok(read_carrier(&port, "ke_wren").await, "read original");
+    assert_eq!(held.revision, Some(1));
+    assert_eq!(module_of(&held), module);
+    store.close().await;
+}
+
 /// Full-put CAS: the committed record prefix is immutable — dropping, rewriting or
 /// reordering it is invalid input, every refusal leaves the stored carrier untouched,
 /// and a put that only appends a suffix commits the new revision.
