@@ -819,8 +819,8 @@ pub async fn begin(connection: &ConnectionHandle, key: RunKey<'_>) -> SpokeResul
 
 /// Journal one chunk's validated extractor reply before its review starts.
 ///
-/// The write lands only while the chunk carries neither half of its checkpoint, so a corrupt row
-/// that lost one half is refused instead of overwritten by a later reply.
+/// An exact output and digest replay is read-only. A different pair conflicts, and a missing
+/// chunk or incomplete checkpoint fails without overwriting the journal.
 pub async fn checkpoint_extractor(
     connection: &ConnectionHandle,
     key: RunKey<'_>,
@@ -828,37 +828,20 @@ pub async fn checkpoint_extractor(
     output_json: &str,
     digest: &str,
 ) -> SpokeResult<()> {
-    let mut lease = match connection.acquire().await {
-        Ok(lease) => lease,
-        Err(_) => return storage(),
-    };
-    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let written = sqlx::query(
-        "UPDATE ingest_chunks SET extractor_output_json = ?, extractor_digest = ?, \
-         state = ?, reason = NULL, updated_at = ? \
-         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ? \
-           AND extractor_output_json IS NULL AND extractor_digest IS NULL",
+    checkpoint_chunk(
+        connection,
+        key,
+        chunk_id,
+        ChunkRole::Extractor,
+        output_json,
+        digest,
     )
-    .bind(output_json)
-    .bind(digest)
-    .bind(STATE_EXTRACTING)
-    .bind(&now)
-    .bind(key.space_id)
-    .bind(key.requester)
-    .bind(key.run_id)
-    .bind(chunk_id)
-    .execute(&mut *lease)
-    .await;
-    match written {
-        Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
-        _ => storage(),
-    }
+    .await
 }
 
 /// Journal one chunk's validated reviewer reply before settlement starts.
 ///
-/// The write lands only while the chunk carries neither half of its checkpoint, so a corrupt row
-/// that lost one half is refused instead of overwritten by a later reply.
+/// Replay and corruption follow the same rules as [`checkpoint_extractor`].
 pub async fn checkpoint_reviewer(
     connection: &ConnectionHandle,
     key: RunKey<'_>,
@@ -866,27 +849,84 @@ pub async fn checkpoint_reviewer(
     output_json: &str,
     digest: &str,
 ) -> SpokeResult<()> {
+    checkpoint_chunk(
+        connection,
+        key,
+        chunk_id,
+        ChunkRole::Reviewer,
+        output_json,
+        digest,
+    )
+    .await
+}
+
+enum ChunkRole {
+    Extractor,
+    Reviewer,
+}
+
+async fn checkpoint_chunk(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+    chunk_id: &str,
+    role: ChunkRole,
+    output_json: &str,
+    digest: &str,
+) -> SpokeResult<()> {
+    let (read, write, state) = match role {
+        ChunkRole::Extractor => (
+            "SELECT extractor_output_json, extractor_digest FROM ingest_chunks \
+             WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+            "UPDATE ingest_chunks SET extractor_output_json = ?, extractor_digest = ?, \
+             state = ?, reason = NULL, updated_at = ? \
+             WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ? \
+               AND extractor_output_json IS NULL AND extractor_digest IS NULL",
+            STATE_EXTRACTING,
+        ),
+        ChunkRole::Reviewer => (
+            "SELECT reviewer_output_json, reviewer_digest FROM ingest_chunks \
+             WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+            "UPDATE ingest_chunks SET reviewer_output_json = ?, reviewer_digest = ?, \
+             state = ?, reason = NULL, updated_at = ? \
+             WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ? \
+               AND reviewer_output_json IS NULL AND reviewer_digest IS NULL",
+            STATE_REVIEWING,
+        ),
+    };
     let mut lease = match connection.acquire().await {
         Ok(lease) => lease,
         Err(_) => return storage(),
     };
-    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let written = sqlx::query(
-        "UPDATE ingest_chunks SET reviewer_output_json = ?, reviewer_digest = ?, \
-         state = ?, reason = NULL, updated_at = ? \
-         WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ? \
-           AND reviewer_output_json IS NULL AND reviewer_digest IS NULL",
-    )
-    .bind(output_json)
-    .bind(digest)
-    .bind(STATE_REVIEWING)
-    .bind(&now)
-    .bind(key.space_id)
-    .bind(key.requester)
-    .bind(key.run_id)
-    .bind(chunk_id)
-    .execute(&mut *lease)
-    .await;
+    let existing = sqlx::query_as::<_, (Option<String>, Option<String>)>(read)
+        .bind(key.space_id)
+        .bind(key.requester)
+        .bind(key.run_id)
+        .bind(chunk_id)
+        .fetch_one(&mut *lease)
+        .await;
+    match existing {
+        Ok((None, None)) => {}
+        Ok((Some(output), Some(stored_digest))) => {
+            return if output == output_json && stored_digest == digest {
+                SpokeResult::Ok(())
+            } else {
+                conflict("the chunk's role reply is already journaled")
+            };
+        }
+        _ => return storage(),
+    }
+
+    let written = sqlx::query(write)
+        .bind(output_json)
+        .bind(digest)
+        .bind(state)
+        .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true))
+        .bind(key.space_id)
+        .bind(key.requester)
+        .bind(key.run_id)
+        .bind(chunk_id)
+        .execute(&mut *lease)
+        .await;
     match written {
         Ok(written) if written.rows_affected() == 1 => SpokeResult::Ok(()),
         _ => storage(),
