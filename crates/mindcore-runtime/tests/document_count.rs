@@ -1,12 +1,9 @@
 //! `Mind::document_count` as a consumer reads it: the authorized number of documents a Mind holds
 //! now, before any analysis.
 //!
-//! Every case here goes through the public `mindcore-runtime` surface a host links — one activated
-//! tenant, an authenticated handle, the documented import and knowledge writes — and no raw SQL
-//! except the two arrangements the public write surface cannot make: an `owner-private` disclosure
-//! record (a document's own row is written by the gate alone) and a second principal's
-//! `knowledge_read` grant. The count is what tells a Mind holding no material from a Mind whose
-//! material is imported but not analyzed yet, so each case pins one of those two apart.
+//! Counts use the public `mindcore-runtime` surface over an activated tenant. SQL only arranges
+//! disclosure (including `owner-private`), a second principal's `knowledge_read` grant and its
+//! revocation, missing projections, retired records and corrupt metadata.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -308,6 +305,79 @@ async fn a_fresh_import_counts_as_material_before_any_run() {
         "the count is not a knowledge write"
     );
     assert_eq!(ok(host.handle.document_count().await), 2);
+}
+
+#[tokio::test]
+async fn live_documents_count_without_projected_heads_but_retired_ones_do_not() {
+    let host = host().await;
+    let imported = ok(host
+        .handle
+        .import_source_documents(
+            "count-unprojected",
+            &[
+                source(PLAIN, "notes/plain.md"),
+                source(NOTES, "notes/notes.md"),
+            ],
+        )
+        .await);
+    let collection = &host.handle.row().knowledge.collection;
+    let documents = &imported.result.documents;
+    sqlx::query("DELETE FROM documents WHERE collection = ?")
+        .bind(collection)
+        .execute(&mut *host.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("clear any projected heads");
+    assert_eq!(ok(host.handle.document_count().await), 2);
+
+    sqlx::query(
+        "UPDATE knowledge_entries SET superseded_by = ? WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&documents[1].entry_id)
+    .bind(collection)
+    .bind(&documents[0].entry_id)
+    .execute(&mut *host.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("supersede the first document");
+    assert_eq!(ok(host.handle.document_count().await), 1);
+
+    sqlx::query(
+        "UPDATE knowledge_entries SET revoked_at = ? WHERE collection = ? AND entry_id = ?",
+    )
+    .bind("2026-12-14T00:00:01Z")
+    .bind(collection)
+    .bind(&documents[1].entry_id)
+    .execute(&mut *host.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("withdraw the remaining document");
+    assert_eq!(ok(host.handle.document_count().await), 0);
+}
+
+#[tokio::test]
+async fn an_undecodable_disclosure_record_cannot_add_to_the_count() {
+    let host = host().await;
+    let sources = [
+        source(PLAIN, "notes/plain.md"),
+        source(NOTES, "notes/notes.md"),
+    ];
+    let imported = ok(host
+        .handle
+        .import_source_documents("count-corrupt", &sources)
+        .await);
+    assert_eq!(ok(host.handle.document_count().await), 2);
+    sqlx::query(
+        "UPDATE knowledge_entries SET payload = json_set(payload, '$.schema_version', 0) \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&host.handle.row().knowledge.collection)
+    .bind(&imported.result.documents[0].entry_id)
+    .execute(&mut *host.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("invalidate the required nonzero version without changing the disclosure fields");
+
+    let identities = ok(host.handle.source_identities(&sources).await);
+    assert!(!identities[0].present);
+    assert!(identities[1].present);
+    assert_eq!(ok(host.handle.document_count().await), 1);
 }
 
 // Equal bytes are one document whichever path or batch declares them: an in-batch alias adds no
