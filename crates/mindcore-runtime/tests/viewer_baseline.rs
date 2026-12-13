@@ -11,8 +11,9 @@
 //! behavioral cases, and the profile test below is the only product-backed one.
 //!
 //! Retirement is per portion: each retires only when the public driver covers its semantics. Once
-//! the driver owns the exact N4/N5 rejections, delete `check_pinned_inputs` and its four drift
-//! mutations; keep the span, perspective, date, citation and §5.3 checks for their consumers.
+//! the driver owns the exact N4/N5 rejections, delete `check_pinned_inputs` and every drift case
+//! that depends on it, wrong-family included. The span, perspective, date, citation and §5.3
+//! checks are independent semantic checks; they stay until their own consumers cover them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
