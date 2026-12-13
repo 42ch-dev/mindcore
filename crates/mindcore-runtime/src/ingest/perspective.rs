@@ -401,17 +401,29 @@ fn pinned(document: &str, digest: &str) -> Result<(), SpokeReject> {
 }
 
 /// Resolve one exact quotation to its only occurrence in the document.
+///
+/// Occurrences are counted on every character boundary, not only on the non-overlapping ones a
+/// `match_indices` walk yields: a quote that repeats inside itself ("aa" in "aaa") is two anchors,
+/// not one, and an ambiguous receipt is refused. The first occurrence fixes the deterministic byte
+/// offsets, and the scan starts one character past it so overlapping repeats are seen.
 fn locate(document: &str, quote: &str, what: &str) -> Result<AccessQuote, SpokeReject> {
     if quote.is_empty() {
         return Err(refused(format!("the access {what} is empty")));
     }
-    let mut occurrences = document.match_indices(quote);
-    let Some((start, _)) = occurrences.next() else {
+    let Some(start) = document.find(quote) else {
         return Err(refused(format!(
             "the access {what} does not occur in the document"
         )));
     };
-    if occurrences.next().is_some() {
+    // A later match always starts on a character boundary, so the smallest possible second start
+    // is the next character after the first occurrence. A multibyte first character keeps the
+    // slice on its boundary.
+    let after_first = start
+        + document[start..]
+            .chars()
+            .next()
+            .map_or(0, |first| first.len_utf8());
+    if document[after_first..].find(quote).is_some() {
         return Err(refused(format!(
             "the access {what} occurs more than once in the document"
         )));

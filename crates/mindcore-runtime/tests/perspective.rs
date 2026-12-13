@@ -648,6 +648,68 @@ async fn a_missing_absent_or_ambiguous_receipt_is_refused_and_the_document_stays
     );
 }
 
+// A quote that repeats inside itself is two anchors, not one: the count is taken on every
+// character boundary, so "aa" in "aaa" is ambiguous, while one occurrence — at the document's
+// first or last byte — resolves to the exact span.
+#[tokio::test]
+async fn an_overlapping_repeat_is_ambiguous_while_edge_quotes_resolve() {
+    let corpus = Corpus::load();
+    let overlap_journal = journal(&corpus, &["D3"]).await;
+    let overlapping = "aaa 北北北 𝄞𝄞𝄞 tail";
+    let digest = digest_of(overlapping);
+    let reply =
+        |quote: &str| json!({ "access": "experienced", "anchors": [quote], "date_quote": null });
+    for quote in ["aa", "北北", "𝄞𝄞"] {
+        assert_invalid(
+            record_access(
+                overlap_journal.connection(),
+                overlap_journal.key(),
+                &source_id("overlap"),
+                &digest,
+                overlapping,
+                &reply(quote),
+            )
+            .await,
+            "occurs more than once",
+        );
+    }
+
+    let document = corpus.bytes("D3");
+    let digest = digest_of(&document);
+    let start = "# 站务会议纪要";
+    let first = journal(&corpus, &["D3"]).await;
+    let record = ok(record_access(
+        first.connection(),
+        first.key(),
+        &source_id("D3"),
+        &digest,
+        &document,
+        &reply(start),
+    )
+    .await);
+    assert_eq!(record.anchors.len(), 1);
+    assert_eq!(record.anchors[0].byte_start, 0);
+    assert_eq!(record.anchors[0].byte_end, start.len() as u64);
+
+    let end = "白湖科考站站务会";
+    let last = journal(&corpus, &["D3"]).await;
+    let record = ok(record_access(
+        last.connection(),
+        last.key(),
+        &source_id("D3"),
+        &digest,
+        &document,
+        &reply(end),
+    )
+    .await);
+    assert_eq!(record.anchors.len(), 1);
+    assert_eq!(
+        record.anchors[0].byte_start as usize,
+        document.len() - end.len()
+    );
+    assert_eq!(record.anchors[0].byte_end as usize, document.len());
+}
+
 #[tokio::test]
 async fn contrasting_admissions_resolve_to_the_annotated_bytes() {
     let corpus = Corpus::load();
