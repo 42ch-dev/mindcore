@@ -195,6 +195,11 @@ fn the_write_surface_is_declared() {
     );
     assert_interface_fields(
         dts,
+        "WriteReceiptQuery",
+        &["operation: WriteOperationKind;"],
+    );
+    assert_interface_fields(
+        dts,
         "WriteProvenance",
         &[
             "principalId: string;",
@@ -297,6 +302,41 @@ fn the_source_surface_is_declared() {
     ] {
         assert!(dts.contains(method), "missing `{method}`");
     }
+    let documents = "documents: (SourceDocumentInput)[];";
+    assert_interface_fields(dts, "SourceDocumentInput", &["bytes: string;", PATH]);
+    assert_interface_fields(dts, "SourceIdentityQuery", &[documents]);
+    assert_interface_fields(
+        dts,
+        "SourceIdentity",
+        &[ENTRY_ID, DIGEST, "present: boolean;", "analyzed: boolean;"],
+    );
+    assert_interface_fields(
+        dts,
+        "DocumentImportRequest",
+        &["batchId: string;", documents],
+    );
+    assert_interface_fields(
+        dts,
+        "DocumentImportResult",
+        &[
+            "requestId: string;",
+            "requestDigest: string;",
+            "receipt: WriteReceipt;",
+            "documents: (AdmittedDocument)[];",
+        ],
+    );
+    assert_interface_fields(dts, "AdmittedDocument", &[ENTRY_ID, VERSION, DIGEST, PATH]);
+    assert_interface_fields(
+        dts,
+        "SourceDocumentView",
+        &[ENTRY_ID, VERSION, "bytes: string;", PATH],
+    );
+    assert_interface_fields(
+        dts,
+        "PassageRequest",
+        &[ENTRY_ID, VERSION, BYTE_START, BYTE_END],
+    );
+    assert_interface_fields(dts, "PassageView", &[PATH, "text: string;"]);
 }
 
 #[test]
@@ -315,19 +355,68 @@ fn the_run_and_evidence_surface_is_declared() {
     ] {
         assert!(dts.contains(expected), "missing `{expected}`");
     }
-}
-
-fn assert_interface_fields(dts: &str, name: &str, fields: &[&str]) {
-    let header = format!("export interface {name} {{");
-    let mut lines = dts.lines().map(str::trim);
-    assert!(lines.any(|line| line == header), "missing interface {name}");
-    let body = lines.take_while(|line| !line.starts_with('}'));
-    for &field in fields {
-        assert!(
-            body.clone().any(|line| line == field),
-            "missing `{field}` in interface {name}"
+    assert_interface_fields(
+        dts,
+        "RoleRequest",
+        &[
+            "callId: string;",
+            "documentId?: string | null;",
+            "role: IngestRole;",
+            "systemPrompt: string;",
+            "outputSchema: unknown;",
+            "payload: string;",
+        ],
+    );
+    assert_interface_fields(
+        dts,
+        "IngestStep",
+        &[
+            "kind: IngestStepKind;",
+            "request?: RoleRequest | null;",
+            "status?: IngestStatusView | null;",
+        ],
+    );
+    assert_interface_fields(
+        dts,
+        "RoleReply",
+        &[
+            "kind: RoleReplyKind;",
+            "value?: unknown | null;",
+            "detail?: string | null;",
+        ],
+    );
+    assert_interface_fields(
+        dts,
+        "IngestAnswerInput",
+        &[RUN_ID, "callId: string;", "reply: RoleReply;"],
+    );
+    assert_interface_fields(
+        dts,
+        "DocumentProgress",
+        &[
+            "documentId: string;",
+            VERSION,
+            PATH,
+            "state: DocumentProgressState;",
+        ],
+    );
+    for name in ["IngestStatusView", "IngestRunSummary"] {
+        assert_interface_fields(
+            dts,
+            name,
+            &[
+                RUN_ID,
+                "state: string;",
+                "totalDocuments: number;",
+                "settledDocuments: number;",
+            ],
         );
     }
+    assert_interface_fields(
+        dts,
+        "IngestStatusView",
+        &["documents: (DocumentProgress)[];"],
+    );
     assert_interface_fields(
         dts,
         "IngestRunSummary",
