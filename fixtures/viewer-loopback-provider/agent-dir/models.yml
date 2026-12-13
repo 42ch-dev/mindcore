@@ -1,0 +1,14 @@
+# A synthetic provider at the fixture's loopback endpoint. Keep the port in
+# step with server.mjs, runner.ts and process-boundary.test.ts.
+providers:
+  loopback:
+    baseUrl: http://127.0.0.1:43117/v1
+    api: openai-completions
+    auth: none
+    models:
+      - id: synthetic-model
+        contextWindow: 8192
+        maxTokens: 1024
+      - id: other-model
+        contextWindow: 8192
+        maxTokens: 1024

@@ -12,6 +12,9 @@ members = [
     "crates/mindcore-nshm",
     "crates/mindcore-reference",
     "crates/mindcore-consumer-tests",
+    # The Viewer's one application-owned Native Shell module; its app manifest
+    # registers it and its tests run with `-p`, as the binding crates' do.
+    "apps/mind-viewer/ext/folder-source",
 ]
 # Knowledge, binding and reference crates build explicitly with `-p`; `mindcore-knowledge` is a
 # hard dependency of the shipped runtime/spoke crates. A plain `cargo build` stays on default-members.
