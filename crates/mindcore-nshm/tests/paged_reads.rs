@@ -93,6 +93,16 @@ impl Runtime {
         }
     }
 
+    async fn create_mind(&self, id: &str) -> String {
+        let request = CreateMind {
+            mind_id: Some(MindId::new(id)),
+            display_name: None,
+            owner: CallerId::new(OWNER),
+        };
+        let mind = ok(minds::create(&self.store, &request).await);
+        mind.id.as_str().to_owned()
+    }
+
     /// Releases every connection the phase opened, so the next client may claim the database.
     async fn close(self) {
         self.store.close().await;
@@ -554,18 +564,7 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     let dir = TempDir::new().expect("temporary root");
     let root = dir.path().join("root");
     let runtime = Runtime::open(&root).await;
-    let mind = ok(minds::create(
-        &runtime.store,
-        &CreateMind {
-            mind_id: Some(MindId::new(MIND)),
-            display_name: None,
-            owner: CallerId::new(OWNER),
-        },
-    )
-    .await)
-    .id
-    .as_str()
-    .to_owned();
+    let mind = runtime.create_mind(MIND).await;
     std::fs::create_dir_all(root.join("journal")).expect("the journal root the host owns");
     let owner = ok(Mind::open(
         &runtime.store,
@@ -829,30 +828,8 @@ async fn the_profile_subject_selector_reads_the_saved_definition_subject() {
     let dir = TempDir::new().expect("temporary root");
     let root = dir.path().join("root");
     let runtime = Runtime::open(&root).await;
-    let mind = ok(minds::create(
-        &runtime.store,
-        &CreateMind {
-            mind_id: Some(MindId::new(MIND)),
-            display_name: None,
-            owner: CallerId::new(OWNER),
-        },
-    )
-    .await)
-    .id
-    .as_str()
-    .to_owned();
-    let other = ok(minds::create(
-        &runtime.store,
-        &CreateMind {
-            mind_id: Some(MindId::new(OTHER)),
-            display_name: None,
-            owner: CallerId::new(OWNER),
-        },
-    )
-    .await)
-    .id
-    .as_str()
-    .to_owned();
+    let mind = runtime.create_mind(MIND).await;
+    let other = runtime.create_mind(OTHER).await;
     std::fs::create_dir_all(root.join("journal")).expect("the journal root the host owns");
     let owner = ok(Mind::open(
         &runtime.store,
@@ -1061,18 +1038,7 @@ async fn every_authorized_append_is_retained_and_the_current_selection_is_separa
     let dir = TempDir::new().expect("temporary root");
     let root = dir.path().join("root");
     let runtime = Runtime::open(&root).await;
-    let mind = ok(minds::create(
-        &runtime.store,
-        &CreateMind {
-            mind_id: Some(MindId::new(MIND)),
-            display_name: None,
-            owner: CallerId::new(OWNER),
-        },
-    )
-    .await)
-    .id
-    .as_str()
-    .to_owned();
+    let mind = runtime.create_mind(MIND).await;
     let owner = ok(Mind::open(
         &runtime.store,
         &CallerId::new(OWNER),
