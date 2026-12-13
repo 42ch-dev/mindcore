@@ -330,8 +330,8 @@ pub(crate) async fn import_documents(
     validate_documents(&input.documents)?;
     let documents: Vec<RuntimeSourceDocument> =
         input.documents.iter().map(runtime_document).collect();
-    let imported = resolve(
-        mind.import_source_documents(&input.batch_id, &documents)
+    let (imported, paths) = resolve(
+        mind.import_source_documents_with_paths(&input.batch_id, &documents)
             .await,
     )?;
     let outcomes = import_outcomes(serialized(&imported.result.receipt)?);
@@ -340,19 +340,18 @@ pub(crate) async fn import_documents(
         .filter(|outcome| outcome.published)
         .map(|outcome| outcome.entry_id.clone())
         .collect();
-    let mut admitted = Vec::with_capacity(imported.result.documents.len());
-    for document in &imported.result.documents {
-        let source = resolve(
-            mind.read_source_at(&document.entry_id, Some(document.version))
-                .await,
-        )?;
-        admitted.push(AdmittedDocument {
-            entry_id: document.entry_id.clone(),
+    let admitted = imported
+        .result
+        .documents
+        .into_iter()
+        .zip(paths)
+        .map(|(document, path)| AdmittedDocument {
+            entry_id: document.entry_id,
             version: document.version,
-            digest: document.digest.clone(),
-            path: source.path,
-        });
-    }
+            digest: document.digest,
+            path,
+        })
+        .collect();
     Ok(DocumentImportResult {
         request_id: imported.result.request_id.clone(),
         request_digest: imported.result.request_digest.clone(),
