@@ -15,7 +15,9 @@
 //! Every refusal that is not the journal's own happens before the first row: the caller's live
 //! grants, the saved profile, the space's freeze state, the handle's bound settlement policy and
 //! every pin are checked first, so a refused start reads no source bytes into the run and writes
-//! nothing.
+//! nothing. This driver settles claims and judgments without asking a policy hook, so it journals
+//! no settlement policy: a supplied descriptor and a handle that binds one are both refused
+//! instead of being recorded and then bypassed.
 
 use std::collections::BTreeMap;
 
@@ -67,9 +69,9 @@ pub(crate) enum ProductionSources<'a> {
     Pins(&'a [ProductionPin<'a>]),
 }
 
-/// One internal start request. The host's `startProduction` resolves its own DTO into this. The
-/// settlement policy must be the handle's own bound policy when it supplies one; an unbound
-/// handle records none, so a supplied descriptor there is refused before the journal.
+/// One internal start request. The host's `startProduction` resolves its own DTO into this. This
+/// driver enforces no settlement policy, so it records none: a supplied descriptor is refused
+/// before the journal, and so is any handle that binds one.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StartProduction<'a> {
     pub run_id: &'a str,
@@ -79,8 +81,9 @@ pub(crate) struct StartProduction<'a> {
 }
 
 /// The immutable manifest one production run journals. It names the methodology, the saved
-/// profile and its subject, the batch note, the settlement policy the run binds (when one is
-/// bound), the chunking scheme and the exact ordered source versions.
+/// profile and its subject, the batch note, the settlement policy a historical row recorded (this
+/// build journals none, and recovery refuses a row that carries one), the chunking scheme and the
+/// exact ordered source versions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProductionManifest {
@@ -254,10 +257,10 @@ impl Mind {
     ///
     /// The caller's live grants are read first, then the run keyed by this caller: another
     /// requester's id answers the same not-found an unseen id does. The journaled manifest must
-    /// match its stored digest, the saved profile must still be the one it pinned, the handle's
-    /// bound settlement policy must be the one it bound, every pin must still resolve to the same
-    /// version and bytes, and every chunk must still cut from those bytes. The driver then
-    /// continues from the journal, never from a re-derived request.
+    /// match its stored digest, the saved profile must still be the one it pinned, neither the
+    /// handle nor the row may bind a settlement policy this driver cannot enforce, every pin must
+    /// still resolve to the same version and bytes, and every chunk must still cut from those
+    /// bytes. The driver then continues from the journal, never from a re-derived request.
     pub(crate) async fn recover_production(&self, run_id: &str) -> SpokeResult<ProductionRun> {
         let (_, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
@@ -300,12 +303,21 @@ impl Mind {
                 "run {run_id} pins a profile that is not this Mind's saved profile"
             ));
         }
-        let bound = self
+        if let Some(bound) = self
             .ingest_providers()
-            .map(|providers| &providers.policy.descriptor);
-        if manifest.settlement_policy.as_ref() != bound {
+            .map(|providers| &providers.policy.descriptor)
+        {
             return invalid(format!(
-                "run {run_id} binds a settlement policy this handle does not"
+                "this driver cannot enforce the settlement policy {} this handle binds",
+                bound.policy_id
+            ));
+        }
+        // A row recording a policy was journaled for a hook this driver never asks. Continuing it
+        // would settle behind that restriction, and dropping the descriptor to keep the run
+        // recoverable would rewrite the run's identity, so the recovery is refused instead.
+        if manifest.settlement_policy.is_some() {
+            return invalid(format!(
+                "run {run_id} records a settlement policy this driver cannot enforce"
             ));
         }
         let pinned = match self.production_pins(&manifest).await {
@@ -378,29 +390,31 @@ impl Mind {
         )
     }
 
-    /// The settlement policy this run fixes: the one this handle binds, recorded when the host
-    /// supplied none. A supplied policy the handle contradicts is refused, and an unbound handle
-    /// refuses any supplied policy because it holds no hook to enforce it; both refusals happen
-    /// before a row. A run this layer starts therefore always reopens under the same effective
-    /// policy, and an explicit host restriction is never silently replaced.
+    /// This run's settlement policy: none.
+    ///
+    /// `mindcore-perspective-v2` settles claims and judgments without a `PolicyHook`, so no
+    /// descriptor here is enforceable and a run that journaled one would be settled behind it. A
+    /// supplied descriptor and a hook this handle binds are therefore both refused before the
+    /// first row, whatever their declared mode: an explicit host restriction is never silently
+    /// bypassed.
     fn production_policy(
         &self,
         supplied: Option<&PolicyDescriptor>,
     ) -> SpokeResult<Option<PolicyDescriptor>> {
-        let bound = self
+        if let Some(bound) = self
             .ingest_providers()
-            .map(|providers| &providers.policy.descriptor);
-        match (supplied, bound) {
-            (Some(supplied), Some(bound)) if supplied != bound => invalid(format!(
-                "the requested settlement policy {} is not the policy {} this handle binds",
-                supplied.policy_id, bound.policy_id
-            )),
-            (Some(_), None) => invalid(
+            .map(|providers| &providers.policy.descriptor)
+        {
+            return invalid(format!(
+                "this driver cannot enforce the settlement policy {} this handle binds",
+                bound.policy_id
+            ));
+        }
+        match supplied {
+            Some(_) => invalid(
                 "this handle binds no settlement policy, so it cannot enforce the requested one",
             ),
-            (Some(supplied), Some(_)) => SpokeResult::Ok(Some(supplied.clone())),
-            (None, Some(bound)) => SpokeResult::Ok(Some(bound.clone())),
-            (None, None) => SpokeResult::Ok(None),
+            None => SpokeResult::Ok(None),
         }
     }
 
