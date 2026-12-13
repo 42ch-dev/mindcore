@@ -25,8 +25,7 @@ use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 
 mod documents;
-#[allow(unused_imports)] // the authorized driver (Task 7) calls this.
-pub(crate) use documents::settle_claims;
+pub(crate) use documents::{claim_proposal_id, settle_claims};
 pub use documents::{
     claim_review_schema, claim_schema, documents_payload, documents_review_payload,
     validate_claim_output, validate_claim_review, AdmittedItem, DocumentLeg, EvidenceRef,
@@ -35,16 +34,17 @@ pub use documents::{
     MAX_FACTS_PER_CLAIM, MAX_FACT_TEXT_BYTES, MAX_PRIOR_CITATIONS,
 };
 
-#[allow(dead_code)] // staged for the Task 7 driver; remove the allow with the driver.
 mod judgments;
-#[allow(unused_imports)] // staged for the Task 7 driver; remove the allow with the driver.
 pub(crate) use judgments::{
-    current_judgments, judgment_review_schema, judgment_schema, settle_judgments,
-    synthesis_payload, synthesis_review_payload, validate_judgment_output,
+    current_judgments_of, is_perspective_judgment, judgment_review_schema, judgment_schema,
+    settle_judgments, synthesis_payload, synthesis_review_payload, validate_judgment_output,
     validate_judgment_review, CurrentJudgment, JudgmentBatch, JudgmentDate, JudgmentItem,
-    ReviewedJudgment, SettledJudgment, ValidatedJudgment, JUDGMENT_REVIEW_PROMPT, MAX_BATCH_ITEMS,
-    MAX_CURRENT_JUDGMENTS, MAX_JUDGMENTS_PER_BATCH, MAX_JUDGMENT_EVIDENCE, SYNTHESIS_PROMPT,
+    ReviewedJudgment, ValidatedJudgment, JUDGMENT_REVIEW_PROMPT, MAX_BATCH_ITEMS,
+    MAX_CURRENT_JUDGMENTS, SYNTHESIS_PROMPT,
 };
+
+#[cfg(test)]
+pub(crate) use judgments::{current_judgments, MAX_JUDGMENTS_PER_BATCH, MAX_JUDGMENT_EVIDENCE};
 
 #[cfg(test)]
 mod judgments_tests;
@@ -52,8 +52,8 @@ mod judgments_tests;
 #[cfg(test)]
 mod documents_tests;
 
-/// The methodology this access leg belongs to.
-pub const METHODOLOGY_VERSION: &str = "mindcore-perspective-v2";
+/// The methodology this access leg belongs to, named once by the journal's own constant.
+pub use mindcore_sqlite::ingest::PERSPECTIVE_METHODOLOGY_VERSION as METHODOLOGY_VERSION;
 
 /// The most bytes one end of a split access window carries. A document no longer than twice this
 /// budget is sent whole in `head`, and `tail` is empty.
@@ -78,7 +78,8 @@ pub const ACCESS_PROMPT: &str = "Decide whether the perspective may draw facts f
      byte for byte from the document, and make sure it appears exactly once in the whole document. \
      date_quote is the exact quotation of the date the document was written or issued, at most \
      240 bytes, copied from document_head or document_tail, and it occurs exactly once in the \
-     whole document; it is null when the document carries no such date. none carries no anchors \
+     whole document; it may be neither preceded nor followed by a digit. It is null when the \
+     document carries no such date. none carries no anchors \
      and a null date_quote. Never infer access from a name, tag or alias \
      alone, only from what the document itself records. Return no member beyond access, anchors \
      and date_quote.";
@@ -227,9 +228,10 @@ pub fn access_payload(
 /// Validate one access reply against the pinned document bytes.
 ///
 /// A decision other than `none` needs at least one quote, each of which must occur exactly once in
-/// the whole document; a date quote must occur exactly once and must not begin inside a longer
-/// number (`1 月` never matches `11 月`). `none` carries no quote. Every located span is returned in
-/// document bytes, so the caller never derives an offset from what the model saw.
+/// the whole document; a date quote must occur exactly once and may be neither preceded nor
+/// followed by a digit (`1 月` never matches `11 月`, and `10 月 2` never matches inside
+/// `10 月 22 日`). `none` carries no quote. Every located span is returned in document bytes, so
+/// the caller never derives an offset from what the model saw.
 pub fn validate_access_output(value: &Value, document: &str) -> SpokeResult<AccessRecord> {
     finish(validated(value, document))
 }
@@ -471,21 +473,41 @@ fn pinned(document: &str, digest: &str) -> Result<(), SpokeReject> {
 
 /// Every byte offset `needle` occurs at, including overlapping occurrences, lazily.
 ///
-/// `str::match_indices` yields disjoint matches only, so `白白` inside `白白白` would look like one
-/// occurrence. The byte windows count it twice; a valid UTF-8 needle can only match on a
-/// character boundary because its first byte is never a continuation byte. The iterator allocates
-/// nothing, so a uniqueness check stops at the second match and a date scan stops at the first
-/// placement that fits. An empty needle, or one longer than the haystack, has zero occurrences: a
-/// model-supplied quotation longer than the bytes it is searched in is refused, never a panic.
-fn occurrence_offsets<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
-    let bytes = haystack.as_bytes();
-    let needle = needle.as_bytes();
-    let count = if needle.is_empty() || needle.len() > bytes.len() {
-        0
-    } else {
-        bytes.len() - needle.len() + 1
-    };
-    (0..count).filter(move |offset| &bytes[*offset..*offset + needle.len()] == needle)
+/// `str::find` uses the standard optimized searcher; after a hit the scan resumes one Unicode
+/// scalar past the match start, so a self-overlapping repeat (`白白` inside `白白白`) is seen
+/// twice while a disjoint match is seen once. The iterator allocates nothing, so a uniqueness
+/// check stops at the second hit and a date scan stops at the first placement that fits. An empty
+/// needle, or one longer than the haystack, has zero occurrences: a model-supplied quotation
+/// longer than the bytes it is searched in is refused, never a panic.
+fn occurrence_offsets<'a>(haystack: &'a str, needle: &'a str) -> Occurrences<'a> {
+    Occurrences {
+        haystack,
+        needle,
+        next: 0,
+    }
+}
+
+/// The lazy overlapping-occurrence iterator behind [`occurrence_offsets`].
+struct Occurrences<'a> {
+    haystack: &'a str,
+    needle: &'a str,
+    /// The next byte offset to search from; always a character boundary at or before the end.
+    next: usize,
+}
+
+impl Iterator for Occurrences<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.needle.is_empty() {
+            return None;
+        }
+        let start = self.next + self.haystack.get(self.next..)?.find(self.needle)?;
+        // The match is non-empty, so its first character exists and keeps the next search on a
+        // character boundary; advancing one scalar sees an overlapping repeat.
+        self.next = start + self.haystack[start..].chars().next()?.len_utf8();
+        Some(start)
+    }
 }
 
 /// Whether a span was inside the head or tail the model actually read.

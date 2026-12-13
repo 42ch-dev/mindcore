@@ -211,12 +211,14 @@ impl SplitKnowledgePort {
                 }
                 Some(bytes) => bytes.to_vec(),
             };
-            if let Some(anchor) = path_anchor(target.entry) {
-                declared.push(gate::DeclaredAnchor {
+            match path_anchor(target.entry) {
+                SpokeResult::Ok(Some(anchor)) => declared.push(gate::DeclaredAnchor {
                     collection: addressed.collection.clone(),
                     entry_id: addressed.entry_id.clone(),
                     anchor,
-                });
+                }),
+                SpokeResult::Ok(None) => {}
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
             written.push(gate::Target {
                 collection: addressed.collection,
@@ -578,12 +580,14 @@ impl SplitKnowledgePort {
         let lease = (Utc::now() + Duration::seconds(LEASE_SECONDS))
             .to_rfc3339_opts(SecondsFormat::Nanos, true);
         let mut declared = Vec::new();
-        if let Some(anchor) = path_anchor(&entry) {
-            declared.push(gate::DeclaredAnchor {
+        match path_anchor(&entry) {
+            SpokeResult::Ok(Some(anchor)) => declared.push(gate::DeclaredAnchor {
                 collection: target.collection.clone(),
                 entry_id: target.entry_id.clone(),
                 anchor,
-            });
+            }),
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
         let request = GateRequest {
             principal_id: &admitted.principal,
@@ -748,11 +752,34 @@ fn addressed(
 
 /// The anchor a declaration carries when it names the new contract's display path, so a v1 or
 /// pathless write keeps its metadata row exactly as an import before the path contract left it.
-fn path_anchor(entry: &KnowledgeEntry) -> Option<SourceAnchor> {
-    let anchor = entry.source_anchor.as_ref()?;
-    let namespace = anchor.extensions.0.get(&host_key())?;
-    namespace.get(PATH_MEMBER)?;
-    Some(anchor.clone())
+///
+/// The member is the display path only when it is a string inside the public bound: a non-string
+/// member or an invalid path is a caller mistake, never metadata written and silently unanswered.
+pub(crate) fn path_anchor(entry: &KnowledgeEntry) -> SpokeResult<Option<SourceAnchor>> {
+    let Some(anchor) = entry.source_anchor.as_ref() else {
+        return SpokeResult::Ok(None);
+    };
+    let Some(namespace) = anchor.extensions.0.get(&host_key()) else {
+        return SpokeResult::Ok(None);
+    };
+    let Some(member) = namespace.get(PATH_MEMBER) else {
+        return SpokeResult::Ok(None);
+    };
+    let Some(path) = member.as_str() else {
+        return spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            "the source anchor path must be a string",
+            None,
+        );
+    };
+    if let Err(reason) = mindcore_base::knowledge::validate_display_path(path) {
+        return spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            format!("the source anchor path is invalid: {reason}"),
+            None,
+        );
+    }
+    SpokeResult::Ok(Some(anchor.clone()))
 }
 
 /// Omission is the only delete signal: the gate turns the empty candidate into the canonical empty

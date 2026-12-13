@@ -4,6 +4,7 @@
 import { expect, test } from "nsh/test";
 import { deflateRawSync } from "zlib";
 
+import { previewZip } from "./preview";
 import {
   ZIP_LIMITS,
   ZipError,
@@ -110,7 +111,6 @@ function buildZip(specs: readonly MemberSpec[], options: ArchiveOptions = {}): U
     const crc = spec.crc ?? oracleCrc(data);
     const flags = spec.flags ?? 0;
     const method = spec.method ?? 0;
-    const mode = spec.mode ?? 0o100644;
     offsets.push(local.length);
     put(local, [
       ...le32(0x04034b50),
@@ -444,12 +444,49 @@ test("a cancelled picker is no error, and a too-large pick is refused", async ()
   expect(picked?.name).toBe("notes.zip");
   expect(sameBytes(picked?.bytes ?? null, source)).toBe(true);
 
+  let thrown: unknown = null;
   try {
     await pickedArchive([{ file: null, name: "huge.zip", size: 1_000_000, status: "tooLarge" }]);
   } catch (error) {
-    expect(error instanceof ZipError).toBe(true);
-    expect((error as ZipError).code).toBe("archive_too_large");
+    thrown = error;
   }
+  expect(thrown instanceof ZipError).toBe(true);
+  expect((thrown as ZipError).code).toBe("archive_too_large");
+});
+
+test("a member the caller's own policy refuses is listed, never inflated", () => {
+  const archive = buildZip([
+    // Its CRC is wrong, so an inflate would answer `corrupt` instead.
+    { name: "报告.pdf", data: bytes("%PDF-1.7"), crc: 0x12345678 },
+    { name: "记录.md", data: bytes("ok") },
+  ]);
+  const listing = readZip(archive, { select: (path) => path.endsWith(".md") });
+  expect(reasonOf(listing, "报告.pdf")).toBe("not_selected");
+  expect(entryOf(listing, "报告.pdf").bytes).toBe(null);
+  expect(entryOf(listing, "记录.md").kind).toBe("file");
+  expect(entryOf(listing, "记录.md").reason).toBe(null);
+});
+
+test("a deflated member with the UTF-8 name flag reads through the preview path", async () => {
+  // The acceptance fixture is deflated and carries bit 11 on both header copies;
+  // this is the same shape, small enough to build here.
+  const archive = buildZip([
+    { name: "10-21 观测记录.md", data: bytes(TEXT), method: 8, flags: 0x0800 },
+    { name: "10-25 巡检报告.pdf", data: bytes("%PDF-1.7"), method: 8, flags: 0x0800 },
+  ]);
+  const preview = await previewZip({ name: "folder.zip", bytes: archive }, async ({ documents }) =>
+    documents.map((document) => ({
+      digest: document.bytes,
+      present: false,
+      analyzed: false,
+    })),
+  );
+  expect(preview.documents.map((document) => [document.path, document.text])).toEqual([
+    ["10-21 观测记录.md", TEXT],
+  ]);
+  expect(preview.excluded.map((item) => [item.path, item.reason])).toEqual([
+    ["10-25 巡检报告.pdf", "not_text"],
+  ]);
 });
 
 test("a refused bound is answered before the picker opens", async () => {

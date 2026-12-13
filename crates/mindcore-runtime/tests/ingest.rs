@@ -637,6 +637,131 @@ async fn a_batch_of_distinct_documents_keeps_every_path_without_step_eight_or_re
     assert_eq!(two.path.as_deref(), Some("notes/second.md"));
 }
 
+// The public display path is relative and bounded: a value the contract cannot promise is refused
+// before any byte is stored, and the pathless form stays byte-identical.
+#[tokio::test]
+async fn a_source_display_path_must_be_relative_and_bounded() {
+    let fixture = fixture().await;
+    let invalid = [
+        "",
+        "/notes/plain.md",
+        "C:/notes/plain.md",
+        "C:\\notes\\plain.md",
+        "\\\\server\\share\\plain.md",
+        "../plain.md",
+        "notes/../plain.md",
+        "./plain.md",
+        "notes/./plain.md",
+        "notes//plain.md",
+        "notes/",
+        "notes\\plain.md",
+        "notes/plain\0.md",
+        "notes/plain\t.md",
+    ];
+    for (index, path) in invalid.iter().enumerate() {
+        let bytes = format!("Display path case {index}\n");
+        let identity = source_identity(&bytes);
+        let refused = rejected(
+            fixture
+                .handle
+                .import_source_documents(
+                    &format!("source-bad-path-{index}"),
+                    &[SourceDocumentInput {
+                        bytes,
+                        path: Some((*path).to_owned()),
+                    }],
+                )
+                .await,
+        );
+        assert_eq!(
+            refused.code,
+            SpokeRejectCode::InvalidInput,
+            "case {index} {path:?}: {refused:?}"
+        );
+        assert!(
+            refused
+                .message
+                .contains("the source display path is invalid"),
+            "case {index} {path:?} is refused by the import guard: {}",
+            refused.message
+        );
+        assert!(
+            matches!(
+                fixture.handle.read_source(&identity.entry_id, 1).await,
+                SpokeResult::Reject(_)
+            ),
+            "case {index} stored no document"
+        );
+    }
+
+    // One byte over the 1,024-byte bound.
+    let long = format!("{}/plain.md", "a".repeat(1_020));
+    let bytes = "Display path over the bound\n";
+    let identity = source_identity(bytes);
+    let refused = rejected(
+        fixture
+            .handle
+            .import_source_documents(
+                "source-long-path",
+                &[SourceDocumentInput {
+                    bytes: bytes.to_owned(),
+                    path: Some(long),
+                }],
+            )
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+    assert!(
+        refused
+            .message
+            .contains("the source display path is invalid"),
+        "{}",
+        refused.message
+    );
+    assert!(matches!(
+        fixture.handle.read_source(&identity.entry_id, 1).await,
+        SpokeResult::Reject(_)
+    ));
+
+    // A relative multibyte nested path is a display path, and absence stays pathless.
+    let nested = "资料/2024 年/会议纪要.md";
+    let bytes = "Nested display path\n";
+    let identity = source_identity(bytes);
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(
+            "source-nested-path",
+            &[SourceDocumentInput {
+                bytes: bytes.to_owned(),
+                path: Some(nested.to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(imported.result.receipt.state, BatchState::Committed);
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some(nested)
+    );
+    let pathless = "Pathless display\n";
+    let identity = source_identity(pathless);
+    ok(fixture
+        .handle
+        .import_source_documents(
+            "source-pathless-form",
+            &[SourceDocumentInput {
+                bytes: pathless.to_owned(),
+                path: None,
+            }],
+        )
+        .await);
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await).path,
+        None
+    );
+}
+
 // A released claim is the crash-after-publish state a lease expiry leaves: the decision and heads
 // are durable in Git, the receipt is unwritten, the intent is released, and the claim and metadata
 // rows are gone. The same import, resent, settles from that proof, restores the claim, and answers

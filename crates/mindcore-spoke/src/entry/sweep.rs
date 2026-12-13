@@ -580,9 +580,18 @@ pub(crate) enum Settlement {
 /// The fence is the tenant's one `BEGIN IMMEDIATE`: it is taken before the pass and dropped once the
 /// heads have moved, so a settlement cannot advance a head between a guarded write's head check and
 /// its commit. This is the single settlement entry — the sweeper's pass and the gate's replay both
-/// call it — and the two differ only in patience: a caller that owes an answer waits, a background
-/// pass waits [`SETTLEMENT_FENCE_WAIT`] and then answers [`Settlement::Busy`] instead of queueing
-/// behind a writer or counting a failure. Only a fence that cannot be opened at all is an error.
+/// call it — and the two differ in patience and in ownership: a caller that owes an answer waits, a
+/// background pass waits [`SETTLEMENT_FENCE_WAIT`] and then answers [`Settlement::Busy`] instead of
+/// queueing behind a writer or counting a failure. Only a fence that cannot be opened at all is an
+/// error.
+///
+/// The pass advances every decided batch's Git heads; transaction I2 — the receipt — is written
+/// only for the one batch `decided` names, in the settlement worker after the fence commits. The
+/// background sweeper passes `None`, so it settles no receipt of its own: a decided row whose
+/// caller is gone is completed by that owner's replay, or by the separate release cleanup when the
+/// intent is released. `metadata` is the declarations the caller still holds, so only a receipt
+/// written here records their display path; the background pass carries none and writes neither a
+/// receipt nor a metadata row.
 pub(crate) async fn settle_tenant(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
@@ -740,7 +749,9 @@ fn decided_i2_plan(
 /// Transaction I2 for one decided batch, executed by the settlement worker after its fence.
 ///
 /// The worker already owns the tenant's connection, so I2 runs on that lease instead of
-/// reacquiring the handle it is holding.
+/// reacquiring the handle it is holding. Only the declarations `metadata` carries are written: a
+/// background settlement passes none, so a crash-recovered publication keeps no display path
+/// until the owner's replay fills it.
 fn settle_decided(
     store: &GitDocumentStore,
     lease: &mut mindcore_sqlite::ConnectionLease,
@@ -796,6 +807,9 @@ fn settle_decided(
 /// A `None` attempt never reached the store, so R1/R2 are skipped and R3 alone releases the row. An
 /// attempt this store never issued has no marker and no staging set, so nothing can publish and R3
 /// is the whole release.
+///
+/// The release holds no declaration — the intent row names no anchor — so a publication it settles
+/// records no display path; only the owner's replay fills it.
 pub async fn release(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
@@ -816,6 +830,9 @@ pub async fn release(
 /// The background pass's release: it waits for the tenant exclusion with the same bounded patience
 /// a settlement uses, and answers [`Release::Skipped`] when it cannot have it, so one held writer
 /// never stalls a sweep or its shutdown.
+///
+/// It holds no declaration, so a publication it settles records no display path; only the owner's
+/// replay fills it.
 pub(crate) async fn release_background(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,

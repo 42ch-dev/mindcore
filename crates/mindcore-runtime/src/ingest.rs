@@ -50,6 +50,20 @@ pub use mindcore_sqlite::ingest::IngestChunk;
 pub mod methodology;
 pub mod perspective;
 
+mod production;
+mod production_judgment;
+mod production_report;
+mod production_step;
+#[cfg(test)]
+mod production_step_tests;
+pub use production_step::{
+    DocumentProgress, DocumentProgressState, IngestRole, IngestRunSummary, IngestStatusView,
+    IngestStep, ProductionImportStart, ProductionPinsStart, ProductionStart, RoleReply,
+    RoleRequest, RunContributions, SourcePin,
+};
+#[cfg(test)]
+mod production_tests;
+
 /// One UTF-8 source document to admit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceDocument {
@@ -371,7 +385,7 @@ impl Mind {
             .map(DeclaredSource::of_document)
             .collect();
         match self
-            .import_declared(&import.batch_id, import.correction_round, &sources)
+            .import_declared(&import.batch_id, import.correction_round, &sources, &[])
             .await
         {
             SpokeResult::Ok((result, _)) => SpokeResult::Ok(result),
@@ -396,13 +410,19 @@ impl Mind {
         // digest, the identity the store and the replay rule both use.
         let mut seen = BTreeSet::new();
         let mut sources = Vec::with_capacity(documents.len());
+        // A duplicate the content dedupe leaves out is still a declaration the caller made: the
+        // import checks every declared path, so an invalid one on an alias refuses instead of
+        // being dropped with the alias.
+        let mut aliases: Vec<Option<&str>> = Vec::new();
         for document in documents {
             let source = DeclaredSource::of_input(document);
             if seen.insert(source.digest.clone()) {
                 sources.push(source);
+            } else {
+                aliases.push(source.path);
             }
         }
-        match self.import_declared(batch_id, 0, &sources).await {
+        match self.import_declared(batch_id, 0, &sources, &aliases).await {
             SpokeResult::Ok((result, replayed)) => {
                 SpokeResult::Ok(SourceImportResult { result, replayed })
             }
@@ -554,6 +574,62 @@ impl Mind {
         SpokeResult::Ok(present)
     }
 
+    /// How many documents this caller may currently see in this Mind's registered collection,
+    /// without an analysis and without listing or reading one.
+    ///
+    /// This is the answer that tells a Mind holding no material from a Mind whose material is
+    /// imported but not yet analyzed: [`Self::knowledge_list`] lists ordinary knowledge only, and
+    /// no run, receipt or history carries it before a first run. The scope and disclosure boundary
+    /// are [`Self::read_source`]'s — the caller's live `knowledge_read` grant is read before any
+    /// row, the answer is limited to this Mind's registered collection, and each document is
+    /// counted only through its own disclosure record. One committed row is one document: a
+    /// version, a replay or a path alias counts once, and an ordinary knowledge entry is not a
+    /// document. One aggregate, so no source body is loaded and nothing is written.
+    ///
+    /// A handle opened without the authenticated composition, or one whose last covering grant is
+    /// gone, refuses `NOT_AUTHORIZED` — an unreadable set is never answered as an empty one.
+    pub async fn document_count(&self) -> SpokeResult<u64> {
+        let Some(port) = self.knowledge_port() else {
+            return refuse();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let (authority, principal) = match port.read_context(&scope).await {
+            SpokeResult::Ok(context) => context,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let collection = self.row().knowledge.collection.as_str();
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return crate::mind::retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return crate::mind::retryable_internal(format!(
+                    "the document count transaction could not begin: {error}"
+                ))
+            }
+        };
+        let collections =
+            match mindcore_sqlite::admitted_collections_in(&mut guard, &scope.scope_id).await {
+                SpokeResult::Ok(collections) => collections,
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
+        let counted = if collections.iter().any(|admitted| admitted == collection) {
+            mindcore_sqlite::document_count_in(&mut guard, collection, &principal).await
+        } else {
+            SpokeResult::Ok(0)
+        };
+        let _ = guard.rollback().await;
+        counted
+    }
+
     /// One import over sources the gate's items already describe: the current encoding, the
     /// recorded-digest probe and the legacy re-encoding it may need, then one decision point.
     async fn import_declared(
@@ -561,6 +637,7 @@ impl Mind {
         batch_id: &str,
         correction_round: u32,
         sources: &[DeclaredSource<'_>],
+        aliases: &[Option<&str>],
     ) -> SpokeResult<(DocumentImportResult, bool)> {
         let Some(port) = self.knowledge_port() else {
             return refuse();
@@ -576,6 +653,13 @@ impl Mind {
         // caller gets the one fixed refusal for valid and malformed input alike.
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
+        }
+        // A duplicate the content dedupe left out is a declaration too: its display path is the
+        // caller's own claim, refused here before any item is declared or written.
+        for path in aliases {
+            if let SpokeResult::Reject(reject) = validate_source_path(*path) {
+                return SpokeResult::Reject(reject);
+            }
         }
         let mut items = match declared_items(sources, EnvelopeFormat::Current) {
             SpokeResult::Ok(items) => items,
@@ -848,7 +932,7 @@ impl Mind {
             SpokeResult::Ok(digest) => digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let chunks = match chunk_sources(&sources) {
+        let chunks = match chunk_sources(&sources, CHUNK_VERSION) {
             SpokeResult::Ok(chunks) => chunks,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -2955,20 +3039,20 @@ enum RoleCall<'a> {
 }
 
 /// One completed role call: its chunk ordinal, the claims a reviewer decided, and the reply.
-type RoleReply = (u32, Vec<ValidatedClaim>, Result<Value, SpiError>);
+type PhaseReply = (u32, Vec<ValidatedClaim>, Result<Value, SpiError>);
 
 /// One completed role call as its thread hands it back: `Err(())` is a panic the seam mapped to
 /// the phase's join failure.
-type RoleOutcome = Result<RoleReply, ()>;
+type RoleOutcome = Result<PhaseReply, ()>;
 
 /// The answers one phase has not taken yet, with the phase's waiter parked on them.
 #[derive(Default)]
 struct RoleReplies {
-    state: Mutex<RoleReplyState>,
+    state: Mutex<PhaseReplyState>,
 }
 
 #[derive(Default)]
-struct RoleReplyState {
+struct PhaseReplyState {
     done: VecDeque<RoleOutcome>,
     waiters: Vec<Waker>,
 }
@@ -3188,7 +3272,7 @@ impl<'a> RoleCalls<'a> {
     }
 
     /// The next completed reply, after filling the free slots of the bounded set.
-    async fn next(&mut self) -> Option<SpokeResult<RoleReply>> {
+    async fn next(&mut self) -> Option<SpokeResult<PhaseReply>> {
         while self.in_flight < self.bound {
             let Some(call) = self.pending.next() else {
                 break;
@@ -3269,7 +3353,7 @@ fn drive_role_call(
     ordinal: u32,
     claims: Vec<ValidatedClaim>,
     cancellation: &Arc<RoleCancellation>,
-) -> Result<Option<RoleReply>, ()> {
+) -> Result<Option<PhaseReply>, ()> {
     // The phase may have been dropped before this call started: never submit work nobody reads.
     if cancellation.cancelled() {
         return Ok(None);
@@ -3301,7 +3385,7 @@ fn drive_role_call(
         .complete_erased(task)
         .map_err(|_| ())?;
     answer
-        .downcast::<Option<RoleReply>>()
+        .downcast::<Option<PhaseReply>>()
         .map(|outcome| *outcome)
         .map_err(|_| ())
 }
@@ -3358,10 +3442,10 @@ impl Drop for PollAdmission<'_> {
 /// The mark is checked before the provider is polled; when the provider is pending the wake
 /// registration and the cancelled check are one critical section, and the registration is removed
 /// when the call answers. `None` is the cancelled outcome both drivers hand back.
-fn poll_cancellable<F: Future<Output = RoleReply>>(
+fn poll_cancellable<F: Future<Output = PhaseReply>>(
     work: F,
     cancellation: Arc<RoleCancellation>,
-) -> impl Future<Output = Option<RoleReply>> {
+) -> impl Future<Output = Option<PhaseReply>> {
     let mut work = Box::pin(work);
     let mut call = CallRegistration::default();
     poll_fn(move |cx| {
@@ -3853,6 +3937,9 @@ fn validate_source_id(entry_id: &str, suffix: &str) -> SpokeResult<()> {
 /// when the new contract carried one, rides in `source_anchor.extensions.mindcore.path`; without
 /// it the anchor is exactly the one an existing import declared.
 fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntry> {
+    if let SpokeResult::Reject(reject) = validate_source_path(path) {
+        return SpokeResult::Reject(reject);
+    }
     let mut namespace = Map::new();
     if let Some(path) = path {
         namespace.insert(PATH_MEMBER.to_owned(), Value::String(path.to_owned()));
@@ -3883,6 +3970,21 @@ fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntr
     }
 }
 
+/// The display path a source declares, refused when the public contract cannot promise it. Every
+/// declared path rides through this one rule, a pathless source trivially.
+fn validate_source_path(path: Option<&str>) -> SpokeResult<()> {
+    if let Some(path) = path {
+        if let Err(reason) = mindcore_base::knowledge::validate_display_path(path) {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                format!("the source display path is invalid: {reason}"),
+                None,
+            );
+        }
+    }
+    SpokeResult::Ok(())
+}
+
 /// The source-anchor extension namespace and the member that carries a document's display path.
 const PATH_ANCHOR_NAMESPACE: &str = "mindcore";
 const PATH_MEMBER: &str = "path";
@@ -3897,7 +3999,11 @@ fn declared_path(entry: &KnowledgeEntry) -> Option<String> {
         .extensions
         .0
         .get(&path_anchor_key())?;
-    namespace.get(PATH_MEMBER)?.as_str().map(str::to_owned)
+    let path = namespace.get(PATH_MEMBER)?.as_str()?;
+    // A row written before the bound existed is not a display path the contract can answer.
+    mindcore_base::knowledge::validate_display_path(path)
+        .is_ok()
+        .then(|| path.to_owned())
 }
 
 fn path_anchor_key() -> spoke_schemas::knowledge_entry::ExtensionKey {
@@ -3958,8 +4064,14 @@ struct VerifiedSource {
     bytes: String,
 }
 
-/// The chunking scheme the run's spans and identities are fixed under.
+/// The chunking scheme the v1 run's spans and identities are fixed under.
 pub const CHUNK_VERSION: &str = "utf8-lines-v1";
+
+/// The chunking scheme a fresh production run fixes: adjacent complete lines gathered greedily up
+/// to the byte target, so evidence that spans lines in a short document stays citable within one
+/// chunk instead of being split at its first newline. Its partition differs from [`CHUNK_VERSION`],
+/// so it has its own identity and never reinterprets a v1 run's stored spans.
+pub(crate) const PRODUCTION_CHUNK_VERSION: &str = "utf8-window-v1";
 
 /// The byte target a chunk is cut at when a line crosses it.
 const CHUNK_TARGET: usize = 4096;
@@ -3989,12 +4101,17 @@ fn manifest_of(request: &StartIngest, sources: &[VerifiedSource]) -> IngestManif
     }
 }
 
-/// Every source's chunks, in declared document order and one running ordinal.
-fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
+/// Every source's chunks under one recorded scheme, in declared document order and one running
+/// ordinal. A scheme this build does not serve is refused rather than reproduced by another rule.
+fn chunk_sources(sources: &[VerifiedSource], chunk_version: &str) -> SpokeResult<Vec<IngestChunk>> {
     let mut chunks = Vec::new();
     for source in sources {
         let bytes = source.bytes.as_bytes();
-        for (start, end) in spans(&source.bytes) {
+        let spans = match spans(chunk_version, &source.bytes) {
+            SpokeResult::Ok(spans) => spans,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        for (start, end) in spans {
             let Ok(ordinal) = u32::try_from(chunks.len()) else {
                 return invalid("the run needs more chunks than the journal can order");
             };
@@ -4006,6 +4123,7 @@ fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
                 start,
                 end,
                 &digest,
+                chunk_version,
             ) {
                 SpokeResult::Ok(chunk_id) => chunk_id,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -4028,12 +4146,19 @@ fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
     SpokeResult::Ok(chunks)
 }
 
-/// The half-open byte spans of one source body under [`CHUNK_VERSION`].
-///
-/// The first newline in the window ends a chunk and stays in it; a line whose newline falls beyond
-/// the target is cut at the last code-point boundary at or before it, so no span splits a UTF-8
-/// code point and the spans cover `0..bytes.len()` with no gap or overlap.
-fn spans(bytes: &str) -> Vec<(usize, usize)> {
+/// The half-open byte spans of one source body under one recorded scheme.
+fn spans(chunk_version: &str, bytes: &str) -> SpokeResult<Vec<(usize, usize)>> {
+    match chunk_version {
+        CHUNK_VERSION => SpokeResult::Ok(line_spans(bytes)),
+        PRODUCTION_CHUNK_VERSION => SpokeResult::Ok(window_spans(bytes)),
+        other => invalid(format!("chunking {other} is not served by this runtime")),
+    }
+}
+
+/// The v1 spans: the first newline in the window ends a chunk and stays in it; a line whose
+/// newline falls beyond the target is cut at the last code-point boundary at or before it, so no
+/// span splits a UTF-8 code point and the spans cover `0..bytes.len()` with no gap or overlap.
+fn line_spans(bytes: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut start = 0;
     while start < bytes.len() {
@@ -4059,6 +4184,40 @@ fn spans(bytes: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// The production spans: the largest run of adjacent complete lines that fits the target, the
+/// whole body once what remains fits, and a line longer than a whole window cut at the last
+/// code-point boundary at or before the target. Every line break, CRLF included, stays inside its
+/// chunk and every byte is kept, so the spans still cover `0..bytes.len()` with no gap or overlap.
+fn window_spans(bytes: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let limit = (start + CHUNK_TARGET).min(bytes.len());
+        let end = if limit == bytes.len() {
+            limit
+        } else {
+            match bytes.as_bytes()[start..limit]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+            {
+                // Complete lines only: the partial line past the last newline waits for the next
+                // window rather than being cut into mid-line.
+                Some(offset) => start + offset + 1,
+                None => {
+                    let mut end = limit;
+                    while !bytes.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    end
+                }
+            }
+        };
+        spans.push((start, end));
+        start = end;
+    }
+    spans
+}
+
 /// The versioned chunk identity: `chunk_` plus the JCS SHA-256 of the span's coordinates.
 fn chunk_identity(
     document_id: &str,
@@ -4067,6 +4226,7 @@ fn chunk_identity(
     start: usize,
     end: usize,
     digest: &str,
+    chunk_version: &str,
 ) -> SpokeResult<String> {
     match jcs_sha256_hex(&json!({
         "document_id": document_id,
@@ -4075,7 +4235,7 @@ fn chunk_identity(
         "start": start,
         "end": end,
         "digest": digest,
-        "chunk_version": CHUNK_VERSION,
+        "chunk_version": chunk_version,
     })) {
         SpokeResult::Ok(digest) => SpokeResult::Ok(format!("chunk_{digest}")),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -4904,9 +5064,9 @@ mod role_call_tests {
     }
 
     impl Future for SecondPoll {
-        type Output = RoleReply;
+        type Output = PhaseReply;
 
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<RoleReply> {
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<PhaseReply> {
             let seen = self.polls.fetch_add(1, Ordering::SeqCst);
             if seen == 0 {
                 cx.waker().wake_by_ref();
@@ -4948,9 +5108,9 @@ mod role_call_tests {
         }
 
         impl Future for Parked {
-            type Output = RoleReply;
+            type Output = PhaseReply;
 
-            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<PhaseReply> {
                 self.polls.fetch_add(1, Ordering::SeqCst);
                 let _ = self.started.send(());
                 Poll::Pending
@@ -5012,9 +5172,9 @@ mod role_call_tests {
     }
 
     impl Future for ThirdPoll {
-        type Output = RoleReply;
+        type Output = PhaseReply;
 
-        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<PhaseReply> {
             let seen = self.polls.fetch_add(1, Ordering::SeqCst);
             if seen < 2 {
                 return Poll::Pending;
@@ -5103,9 +5263,9 @@ mod role_call_tests {
         }
 
         impl Future for CountingPending {
-            type Output = RoleReply;
+            type Output = PhaseReply;
 
-            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<PhaseReply> {
                 self.polls.fetch_add(1, Ordering::SeqCst);
                 Poll::Pending
             }
