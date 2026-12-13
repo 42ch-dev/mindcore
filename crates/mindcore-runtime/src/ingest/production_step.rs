@@ -1528,6 +1528,9 @@ impl<'a> Session<'a> {
                 claim_index: claim.claim().index(),
                 kind: claim.kind().to_owned(),
                 text: claim.text().to_owned(),
+                // Settlement writes exactly the evidence it journals here, so a later read can
+                // prove the durable record still carries it instead of trusting that record's
+                // mutable anchor, which any authorized writer may replace afterwards.
                 anchor: json!({
                     "document_id": fact.document_id,
                     "version": fact.version,
@@ -1535,6 +1538,8 @@ impl<'a> Session<'a> {
                     "byte_start": fact.byte_start,
                     "byte_end": fact.byte_end,
                     "digest": fact.digest,
+                    "as_of": claim.claim().as_of(),
+                    "facts": claim.claim().facts(),
                 }),
                 extractor_digest: extractor_digest.clone(),
                 reviewer_digest: Some(reviewer_digest.clone()),

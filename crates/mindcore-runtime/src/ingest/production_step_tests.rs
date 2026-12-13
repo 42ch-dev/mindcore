@@ -725,6 +725,8 @@ async fn more_than_one_batch_of_settled_items_takes_several_synthesis_calls() {
                     "byte_start": 0,
                     "byte_end": 4,
                     "digest": digest,
+                    "as_of": settled[0].as_of.clone(),
+                    "facts": &settled[0].facts,
                 }),
                 extractor_digest: "0".repeat(64),
                 reviewer_digest: Some("1".repeat(64)),
