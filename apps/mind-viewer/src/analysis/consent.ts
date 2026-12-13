@@ -125,12 +125,10 @@ export interface ConsentSubject {
  * model together: the host is where the material goes and the provider and
  * model are who reads it.
  */
-export function consentSentence(binding: ConsentBinding, subject: ConsentSubject): string {
-  const { host, provider, id } = binding.destination;
-  const material =
-    subject.sourceNote == null
-      ? `这 ${subject.documents} 份文档和「${subject.name}」的定义`
-      : `这 ${subject.documents} 份文档、「${subject.name}」的定义和本批备注`;
-  const original = subject.sourceNote === undefined ? "本批原有备注（如有）也会发送。" : "";
-  return `同意后，${material}将发送到 ${host} 上的 ${provider} / ${id}。${original}`;
+export function consentSentence(
+  { host, provider, id }: Pick<HostDestination, "host" | "provider" | "id">,
+  { documents, name, sourceNote }: ConsentSubject,
+): string {
+  const note = sourceNote === undefined ? "、本批原有备注（如有）" : sourceNote === null ? "" : "、本批备注";
+  return `同意后，这 ${documents} 份文档、「${name}」的定义${note}和相关的过往事实、判断及其证据（如有）将发送到 ${host} 上的 ${provider} / ${id}。`;
 }
