@@ -8,10 +8,10 @@ use tempfile::TempDir;
 
 const DOCUMENT: &str =
     "# 观测记录 · 10 月 20 日\n\n观测：华山松结实良好。\n备忘：补给船 11 月 28 日到站。\n";
-const OWNER: &str = "caller_documents";
+pub(super) const OWNER: &str = "caller_documents";
 const SUBJECT: &str = "subj_documents";
 
-fn passage(document: &str, text: &str) -> AccessQuote {
+pub(super) fn passage(document: &str, text: &str) -> AccessQuote {
     let start = document.find(text).expect("the passage is in the document");
     AccessQuote {
         text: text.to_owned(),
@@ -36,7 +36,7 @@ fn whole_chunk(document: &str) -> IngestChunk {
     }
 }
 
-fn access(document: &str) -> AccessRecord {
+pub(super) fn access(document: &str) -> AccessRecord {
     AccessRecord {
         access: AccessDecision::Experienced,
         anchors: vec![passage(document, "观测：华山松结实良好。")],
@@ -44,7 +44,7 @@ fn access(document: &str) -> AccessRecord {
     }
 }
 
-fn fact(document: &str, text: &str) -> EvidenceRef {
+pub(super) fn fact(document: &str, text: &str) -> EvidenceRef {
     let quote = passage(document, text);
     EvidenceRef {
         document_id: "spec.alpha".to_owned(),
@@ -96,7 +96,7 @@ fn pin<'a>(document: &'a str, digest: &'a str) -> PinnedDocument<'a> {
     }
 }
 
-async fn mind() -> (TempDir, MindStore, Mind) {
+pub(super) async fn mind() -> (TempDir, MindStore, Mind) {
     let dir = TempDir::new().expect("a temporary root");
     let store = MindStore::open(&dir.path().join("minds.db"))
         .await
@@ -333,7 +333,7 @@ fn the_payload_renders_the_date_quote_and_bounds_the_cited_items() {
 }
 
 /// The tracked viewer baseline and its annotation.
-fn fixture() -> (std::path::PathBuf, Value) {
+pub(super) fn fixture() -> (std::path::PathBuf, Value) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("fixtures/viewer-baseline");
@@ -345,7 +345,11 @@ fn fixture() -> (std::path::PathBuf, Value) {
     )
 }
 
-fn document_bytes(root: &std::path::Path, annotation: &Value, document_id: &str) -> String {
+pub(super) fn document_bytes(
+    root: &std::path::Path,
+    annotation: &Value,
+    document_id: &str,
+) -> String {
     let entry = annotation["documents"]
         .as_array()
         .expect("documents")
@@ -356,7 +360,7 @@ fn document_bytes(root: &std::path::Path, annotation: &Value, document_id: &str)
         .expect("the pinned document")
 }
 
-fn span_of(annotation: &Value, document_id: &str, span_id: &str) -> (u64, u64, String) {
+pub(super) fn span_of(annotation: &Value, document_id: &str, span_id: &str) -> (u64, u64, String) {
     let entry = annotation["documents"]
         .as_array()
         .expect("documents")
@@ -396,7 +400,7 @@ fn span_any(annotation: &Value, span_id: &str) -> (String, u64, u64, String) {
     panic!("span {span_id} is annotated");
 }
 
-fn item<'a>(annotation: &'a Value, item_id: &str) -> &'a Value {
+pub(super) fn item<'a>(annotation: &'a Value, item_id: &str) -> &'a Value {
     annotation["items"]
         .as_array()
         .expect("items")
@@ -418,11 +422,11 @@ fn strings(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn source_id(document_id: &str) -> String {
+pub(super) fn source_id(document_id: &str) -> String {
     format!("spec.{}", document_id.to_ascii_lowercase())
 }
 
-fn perspective_of(annotation: &Value, view_id: &str) -> Perspective {
+pub(super) fn perspective_of(annotation: &Value, view_id: &str) -> Perspective {
     let view = annotation["views"]
         .as_array()
         .expect("views")
@@ -437,7 +441,7 @@ fn perspective_of(annotation: &Value, view_id: &str) -> Perspective {
     }
 }
 
-fn fixture_access(
+pub(super) fn fixture_access(
     annotation: &Value,
     document: &str,
     document_id: &str,
@@ -495,7 +499,7 @@ fn line_chunk(document: &str, document_id: &str, span_id: &str, annotation: &Val
 }
 
 /// One annotated item as admitted evidence, its passages cut from the pinned documents.
-fn admitted(annotation: &Value, root: &std::path::Path, item_id: &str) -> AdmittedItem {
+pub(super) fn admitted(annotation: &Value, root: &std::path::Path, item_id: &str) -> AdmittedItem {
     let item = item(annotation, item_id);
     let mut documents: Vec<(String, String, String)> = Vec::new();
     let mut facts = Vec::new();
@@ -564,7 +568,7 @@ fn claim_of(annotation: &Value, item_id: &str, facts: &[&str], prior: &[&str]) -
     })
 }
 
-fn reviewed(claims: &[ValidatedFactClaim], actions: &[&str]) -> Vec<ReviewedFactClaim> {
+pub(super) fn reviewed(claims: &[ValidatedFactClaim], actions: &[&str]) -> Vec<ReviewedFactClaim> {
     let decisions: Vec<Value> = actions
         .iter()
         .enumerate()

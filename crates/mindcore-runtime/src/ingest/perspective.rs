@@ -14,8 +14,9 @@
 //! belongs to the perspective stays the reviewer's question. No provider is called here, so a
 //! refused decision leaves the document undecided and the documents leg never starts for it.
 //!
-//! The documents leg lives in the sibling `documents` module and is re-exported here at its
-//! original paths; its tests live in the private `documents_tests` module.
+//! The documents and judgments legs live in the sibling `documents` and `judgments` modules and are
+//! re-exported here at their original paths; their tests live in the private `documents_tests` and
+//! `judgments_tests` modules.
 
 use std::sync::LazyLock;
 
@@ -37,6 +38,21 @@ pub use documents::{
     CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CITED_ITEMS, MAX_CLAIMS_PER_CHUNK,
     MAX_FACTS_PER_CLAIM, MAX_FACT_TEXT_BYTES, MAX_PRIOR_CITATIONS,
 };
+
+mod judgments;
+#[allow(unused_imports)] // the authorized driver (Task 7) and the crate tests call these.
+pub(crate) use judgments::{
+    current_judgments, settle_judgments, synthesis_payload, synthesis_review_payload,
+    validate_judgment_output, validate_judgment_review, CurrentJudgment, JudgmentBatch,
+    JudgmentDate, JudgmentItem, ReviewedJudgment, SettledJudgment, ValidatedJudgment,
+};
+pub use judgments::{
+    judgment_review_schema, judgment_schema, JUDGMENT_REVIEW_PROMPT, MAX_BATCH_ITEMS,
+    MAX_CURRENT_JUDGMENTS, MAX_JUDGMENTS_PER_BATCH, MAX_JUDGMENT_EVIDENCE, SYNTHESIS_PROMPT,
+};
+
+#[cfg(test)]
+mod judgments_tests;
 
 #[cfg(test)]
 mod documents_tests;
