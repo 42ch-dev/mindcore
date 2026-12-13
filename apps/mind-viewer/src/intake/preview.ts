@@ -261,6 +261,7 @@ function zipReason(entry: ZipEntry): ExclusionReason {
     case "size":
     case "total":
     case "entries":
+    case "depth":
     case "link":
       return reason;
     case "name_not_utf8":
