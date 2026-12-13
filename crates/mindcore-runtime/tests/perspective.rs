@@ -13,12 +13,13 @@ use std::sync::Arc;
 use mindcore_runtime::ingest::methodology::ReviewAction;
 use mindcore_runtime::ingest::perspective::{
     access_payload, access_schema, access_window, claim_review_schema, claim_schema,
-    documents_payload, documents_review_payload, is_supported, journaled_access, record_access,
-    validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
-    AccessQuote, AccessRecord, DocumentLeg, Perspective, PinnedDocument, ACCESS_PROMPT,
-    ACCESS_WINDOW_BYTES, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK,
-    MAX_DATE_QUOTE_BYTES, MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS,
-    METHODOLOGY_VERSION,
+    documents_payload, documents_review_payload, is_supported, journaled_access,
+    judgment_review_schema, judgment_schema, record_access, validate_access_output,
+    validate_claim_output, validate_claim_review, AccessDecision, AccessQuote, AccessRecord,
+    DocumentLeg, Perspective, PinnedDocument, ACCESS_PROMPT, ACCESS_WINDOW_BYTES,
+    CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, JUDGMENT_REVIEW_PROMPT, MAX_CLAIMS_PER_CHUNK,
+    MAX_DATE_QUOTE_BYTES, MAX_FACTS_PER_CLAIM, MAX_JUDGMENTS_PER_BATCH, MAX_JUDGMENT_EVIDENCE,
+    MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS, METHODOLOGY_VERSION, SYNTHESIS_PROMPT,
 };
 use mindcore_runtime::minds::ProfileInput;
 use mindcore_sqlite::ingest::{
@@ -1943,4 +1944,38 @@ fn a_receipt_date_must_occur_exactly_once() {
         "{}",
         reject.message
     );
+}
+
+#[test]
+fn the_judgments_call_declares_closed_schemas_and_names_its_members() {
+    let schema = judgment_schema();
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["judgments"]["maxItems"],
+        json!(MAX_JUDGMENTS_PER_BATCH)
+    );
+    let judgment = &schema["properties"]["judgments"]["items"];
+    assert_eq!(judgment["additionalProperties"], false);
+    assert_eq!(
+        judgment["required"],
+        json!(["target", "statement", "as_of", "supersedes", "evidence"])
+    );
+    assert_eq!(
+        judgment["properties"]["evidence"]["maxItems"],
+        json!(MAX_JUDGMENT_EVIDENCE)
+    );
+    let reviewer = judgment_review_schema();
+    let mut members = BTreeSet::new();
+    collect_members(reviewer, &mut members);
+    for forbidden in ["target", "statement", "as_of", "supersedes", "evidence"] {
+        assert!(
+            !members.contains(forbidden),
+            "the reviewer schema declares {forbidden}"
+        );
+    }
+    assert!(SYNTHESIS_PROMPT.contains("current_judgments"));
+    assert!(SYNTHESIS_PROMPT.contains("supersedes"));
+    assert!(SYNTHESIS_PROMPT.contains("evidence"));
+    assert!(JUDGMENT_REVIEW_PROMPT.contains("statement"));
+    assert!(JUDGMENT_REVIEW_PROMPT.contains("no kind"));
 }

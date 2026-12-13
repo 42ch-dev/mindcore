@@ -35,6 +35,21 @@ pub use documents::{
     MAX_FACTS_PER_CLAIM, MAX_FACT_TEXT_BYTES, MAX_PRIOR_CITATIONS,
 };
 
+mod judgments;
+#[allow(unused_imports)] // the authorized driver (Task 7) and the crate tests call these.
+pub(crate) use judgments::{
+    current_judgments, settle_judgments, synthesis_payload, synthesis_review_payload,
+    validate_judgment_output, validate_judgment_review, CurrentJudgment, JudgmentBatch,
+    JudgmentDate, JudgmentItem, ReviewedJudgment, SettledJudgment, ValidatedJudgment,
+};
+pub use judgments::{
+    judgment_review_schema, judgment_schema, JUDGMENT_REVIEW_PROMPT, MAX_BATCH_ITEMS,
+    MAX_CURRENT_JUDGMENTS, MAX_JUDGMENTS_PER_BATCH, MAX_JUDGMENT_EVIDENCE, SYNTHESIS_PROMPT,
+};
+
+#[cfg(test)]
+mod judgments_tests;
+
 #[cfg(test)]
 mod documents_tests;
 
