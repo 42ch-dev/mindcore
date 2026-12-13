@@ -44,7 +44,6 @@ impl AdmittedItem {
     /// whose record is gone, whose evidence does not match the journaled text, or whose pin no
     /// longer matches a document version named by its evidence never enters the list and does not
     /// consume the bound.
-    #[allow(dead_code)]
     pub(crate) async fn citable(mind: &Mind) -> SpokeResult<Vec<AdmittedItem>> {
         match collect(mind, None).await {
             Ok(items) => SpokeResult::Ok(items),
@@ -57,7 +56,6 @@ impl AdmittedItem {
     /// The id must be one a committed proposal of this Mind's own perspective run names; any other
     /// id — a model claim, an unsettled record, another Mind's item — answers `None` instead of a
     /// passage cut from metadata that only looks like a settlement.
-    #[allow(dead_code)]
     pub(crate) async fn settled(mind: &Mind, item_id: &str) -> SpokeResult<Option<AdmittedItem>> {
         if item_id.trim().is_empty() {
             return SpokeResult::Reject(refused("a requested settled fact carries no id"));

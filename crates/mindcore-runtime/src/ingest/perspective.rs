@@ -25,8 +25,7 @@ use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 
 mod documents;
-#[allow(unused_imports)] // the authorized driver (Task 7) calls this.
-pub(crate) use documents::settle_claims;
+pub(crate) use documents::{claim_proposal_id, settle_claims};
 pub use documents::{
     claim_review_schema, claim_schema, documents_payload, documents_review_payload,
     validate_claim_output, validate_claim_review, AdmittedItem, DocumentLeg, EvidenceRef,
@@ -35,16 +34,17 @@ pub use documents::{
     MAX_FACTS_PER_CLAIM, MAX_FACT_TEXT_BYTES, MAX_PRIOR_CITATIONS,
 };
 
-#[allow(dead_code)] // staged for the Task 7 driver; remove the allow with the driver.
 mod judgments;
-#[allow(unused_imports)] // staged for the Task 7 driver; remove the allow with the driver.
 pub(crate) use judgments::{
-    current_judgments, judgment_review_schema, judgment_schema, settle_judgments,
+    current_judgments_of, judgment_review_schema, judgment_schema, settle_judgments,
     synthesis_payload, synthesis_review_payload, validate_judgment_output,
     validate_judgment_review, CurrentJudgment, JudgmentBatch, JudgmentDate, JudgmentItem,
-    ReviewedJudgment, SettledJudgment, ValidatedJudgment, JUDGMENT_REVIEW_PROMPT, MAX_BATCH_ITEMS,
-    MAX_CURRENT_JUDGMENTS, MAX_JUDGMENTS_PER_BATCH, MAX_JUDGMENT_EVIDENCE, SYNTHESIS_PROMPT,
+    ReviewedJudgment, ValidatedJudgment, JUDGMENT_REVIEW_PROMPT, MAX_BATCH_ITEMS,
+    MAX_CURRENT_JUDGMENTS, SYNTHESIS_PROMPT,
 };
+
+#[cfg(test)]
+pub(crate) use judgments::{current_judgments, MAX_JUDGMENTS_PER_BATCH, MAX_JUDGMENT_EVIDENCE};
 
 #[cfg(test)]
 mod judgments_tests;

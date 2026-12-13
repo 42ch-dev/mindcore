@@ -1,4 +1,3 @@
-#![allow(dead_code)] // Task 7's driver consumes this handoff; remove the allow with it.
 //! The `mindcore-perspective-v2` production run's start, reopen and caller-scoped discovery.
 //!
 //! This module is the internal half of the step driver Task 7 exposes as `startProduction`,
@@ -57,6 +56,8 @@ pub(crate) struct ProductionPin<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ProductionSources<'a> {
     Import(&'a DocumentImportResult),
+    // The reopen branch a restarted host uses; the public start always carries an import.
+    #[allow(dead_code)]
     Pins(&'a [ProductionPin<'a>]),
 }
 
@@ -121,7 +122,7 @@ impl Mind {
     /// the freeze gate; a replay of an already journaled run answers its row without one, exactly
     /// as a profile replay does. A run id already journaled under another manifest is the
     /// journal's own `IDEMPOTENCY_CONFLICT` and writes nothing.
-    pub(crate) async fn start_production(
+    pub(crate) async fn start_production_run(
         &self,
         request: &StartProduction<'_>,
     ) -> SpokeResult<ProductionRun> {
@@ -489,7 +490,10 @@ async fn production_profile(
 
 /// The fresh-write gate: the space's live state is read before the run's first row, so a frozen
 /// Mind takes no new run.
-async fn production_open(authority: &mindcore_sqlite::TenantDb, space_id: &str) -> SpokeResult<()> {
+pub(super) async fn production_open(
+    authority: &mindcore_sqlite::TenantDb,
+    space_id: &str,
+) -> SpokeResult<()> {
     let mut lease = match authority.connection.acquire().await {
         Ok(lease) => lease,
         Err(error) => return internal(format!("the space state read could not begin: {error}")),

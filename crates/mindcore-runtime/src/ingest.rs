@@ -51,10 +51,15 @@ pub mod methodology;
 pub mod perspective;
 
 mod production;
-#[allow(unused_imports)] // Task 7's driver consumes this handoff.
-pub(crate) use production::{
-    ProductionManifest, ProductionPin, ProductionRun, ProductionRunSummary, ProductionSources,
-    StartProduction, MAX_SOURCE_NOTE_CHARS, PROFILE_ABSENT,
+mod production_judgment;
+mod production_report;
+mod production_step;
+#[cfg(test)]
+mod production_step_tests;
+#[cfg(test)]
+pub use production_step::{
+    DocumentProgress, DocumentProgressState, IngestRole, IngestRunSummary, IngestStatusView,
+    IngestStep, ProductionStart, RoleReply, RoleRequest, RunContributions,
 };
 #[cfg(test)]
 mod production_tests;
@@ -2943,20 +2948,20 @@ enum RoleCall<'a> {
 }
 
 /// One completed role call: its chunk ordinal, the claims a reviewer decided, and the reply.
-type RoleReply = (u32, Vec<ValidatedClaim>, Result<Value, SpiError>);
+type PhaseReply = (u32, Vec<ValidatedClaim>, Result<Value, SpiError>);
 
 /// One completed role call as its thread hands it back: `Err(())` is a panic the seam mapped to
 /// the phase's join failure.
-type RoleOutcome = Result<RoleReply, ()>;
+type RoleOutcome = Result<PhaseReply, ()>;
 
 /// The answers one phase has not taken yet, with the phase's waiter parked on them.
 #[derive(Default)]
 struct RoleReplies {
-    state: Mutex<RoleReplyState>,
+    state: Mutex<PhaseReplyState>,
 }
 
 #[derive(Default)]
-struct RoleReplyState {
+struct PhaseReplyState {
     done: VecDeque<RoleOutcome>,
     waiters: Vec<Waker>,
 }
@@ -3176,7 +3181,7 @@ impl<'a> RoleCalls<'a> {
     }
 
     /// The next completed reply, after filling the free slots of the bounded set.
-    async fn next(&mut self) -> Option<SpokeResult<RoleReply>> {
+    async fn next(&mut self) -> Option<SpokeResult<PhaseReply>> {
         while self.in_flight < self.bound {
             let Some(call) = self.pending.next() else {
                 break;
@@ -3257,7 +3262,7 @@ fn drive_role_call(
     ordinal: u32,
     claims: Vec<ValidatedClaim>,
     cancellation: &Arc<RoleCancellation>,
-) -> Result<Option<RoleReply>, ()> {
+) -> Result<Option<PhaseReply>, ()> {
     // The phase may have been dropped before this call started: never submit work nobody reads.
     if cancellation.cancelled() {
         return Ok(None);
@@ -3289,7 +3294,7 @@ fn drive_role_call(
         .complete_erased(task)
         .map_err(|_| ())?;
     answer
-        .downcast::<Option<RoleReply>>()
+        .downcast::<Option<PhaseReply>>()
         .map(|outcome| *outcome)
         .map_err(|_| ())
 }
@@ -3346,10 +3351,10 @@ impl Drop for PollAdmission<'_> {
 /// The mark is checked before the provider is polled; when the provider is pending the wake
 /// registration and the cancelled check are one critical section, and the registration is removed
 /// when the call answers. `None` is the cancelled outcome both drivers hand back.
-fn poll_cancellable<F: Future<Output = RoleReply>>(
+fn poll_cancellable<F: Future<Output = PhaseReply>>(
     work: F,
     cancellation: Arc<RoleCancellation>,
-) -> impl Future<Output = Option<RoleReply>> {
+) -> impl Future<Output = Option<PhaseReply>> {
     let mut work = Box::pin(work);
     let mut call = CallRegistration::default();
     poll_fn(move |cx| {
@@ -4892,9 +4897,9 @@ mod role_call_tests {
     }
 
     impl Future for SecondPoll {
-        type Output = RoleReply;
+        type Output = PhaseReply;
 
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<RoleReply> {
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<PhaseReply> {
             let seen = self.polls.fetch_add(1, Ordering::SeqCst);
             if seen == 0 {
                 cx.waker().wake_by_ref();
@@ -4936,9 +4941,9 @@ mod role_call_tests {
         }
 
         impl Future for Parked {
-            type Output = RoleReply;
+            type Output = PhaseReply;
 
-            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<PhaseReply> {
                 self.polls.fetch_add(1, Ordering::SeqCst);
                 let _ = self.started.send(());
                 Poll::Pending
@@ -5000,9 +5005,9 @@ mod role_call_tests {
     }
 
     impl Future for ThirdPoll {
-        type Output = RoleReply;
+        type Output = PhaseReply;
 
-        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<PhaseReply> {
             let seen = self.polls.fetch_add(1, Ordering::SeqCst);
             if seen < 2 {
                 return Poll::Pending;
@@ -5091,9 +5096,9 @@ mod role_call_tests {
         }
 
         impl Future for CountingPending {
-            type Output = RoleReply;
+            type Output = PhaseReply;
 
-            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<PhaseReply> {
                 self.polls.fetch_add(1, Ordering::SeqCst);
                 Poll::Pending
             }
