@@ -26,13 +26,20 @@ fn version() -> WireVersion {
 /// Validate one rebuilt body against the pinned response type without rewriting
 /// its member presence: the caller's wire bytes stay exactly as built.
 pub(crate) fn checked<T: DeserializeOwned>(body: Value) -> AResult<Value> {
-    serde_json::from_value::<T>(body.clone()).map_err(|error| {
+    typed::<T>(body.clone())?;
+    Ok(body)
+}
+
+/// One rebuilt body validated against the pinned response type and answered typed: the same check
+/// [`checked`] makes, for a read that answers several bodies and so cannot hand back one
+/// `MemoryStage`.
+pub(crate) fn typed<T: DeserializeOwned>(body: Value) -> AResult<T> {
+    serde_json::from_value(body).map_err(|error| {
         Reject::terminal(
             spoke_operations::SpokeRejectCode::InternalError,
             format!("response projection does not match its schema: {error}"),
         )
-    })?;
-    Ok(body)
+    })
 }
 
 /// §6.2 space projection.

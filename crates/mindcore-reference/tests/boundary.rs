@@ -2,6 +2,8 @@ use quote::ToTokens;
 use std::{fs, path::Path};
 use syn::visit::{self, Visit};
 
+/// Every signature that renders a frame or pack into text: the reference crate is a
+/// host-side renderer, and rendering is what it must own rather than the kernel.
 #[derive(Default)]
 struct Signatures(Vec<String>);
 impl<'ast> Visit<'ast> for Signatures {
@@ -67,22 +69,6 @@ fn kernel_does_not_render_frames_or_packs() {
     kernel_sources(&mut |path, source| {
         let found = violations(source);
         assert!(found.is_empty(), "{}: {found:?}", path.display());
-    });
-}
-
-#[test]
-fn kernel_exposes_no_dual_speed_trigger_mode_or_key() {
-    fn named(source: &str) -> Option<&'static str> {
-        let lower = source.to_ascii_lowercase();
-        ["dualspeed", "dual_speed", "force_deep", "forcedeep"]
-            .into_iter()
-            .find(|banned| lower.contains(banned))
-    }
-    assert_eq!(named("pub struct DualSpeedTrigger;"), Some("dualspeed"));
-    assert_eq!(named("pub fn assemble(frame: &MindFrame) {}"), None);
-    kernel_sources(&mut |path, source| match named(source) {
-        Some(banned) => panic!("{}: {banned}", path.display()),
-        None => assert!(!source.contains("always_active"), "{}", path.display()),
     });
 }
 

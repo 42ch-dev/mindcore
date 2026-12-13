@@ -6,7 +6,7 @@
 //! and report [`MemoryStage::JournalPending`]; the caller commits, publishes and
 //! then settles. Captures own no projection, so they commit their receipt here.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Number, Value};
 use spoke_operations::{
     validate_memory_candidates_list, validate_memory_candidates_review, validate_memory_capture,
@@ -17,7 +17,7 @@ use spoke_schemas::{
     MemoryCandidatesDismissRequest, MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest,
     MemoryCandidatesGetResponse, MemoryCandidatesListRequest, MemoryCandidatesListResponse,
     MemoryCandidatesReviewRequest, MemoryCandidatesReviewResponse, MemoryCaptureRequest,
-    MemoryCaptureResponse, MemoryProfileGetRequest, MemoryProfileGetResponse,
+    MemoryCaptureResponse, MemoryGrant, MemoryProfileGetRequest, MemoryProfileGetResponse,
     MemoryProfileUpdateRequest, MemoryProfileUpdateResponse, MemoryRecallRequest,
     MemoryRecallResponse, MemoryReceiptsGetRequest, MemoryReceiptsGetResponse,
     MemoryRecordsCreateRequest, MemoryRecordsCreateResponse, MemoryRecordsDeleteRequest,
@@ -799,24 +799,88 @@ impl MemoryAdapter {
         let principal_id = principal_id(principal);
         let space = SpaceId::new(request.space_id.to_string());
         let record_id = request.record_id.to_string();
-        let rows = admission::admit_mind(tx, principal_id, &space).await?;
         let now = Utc::now();
+        let rows = admission::admit_mind_at(tx, principal_id, &space, now).await?;
         let wire_grants = admission::live_wire_grants(&rows, now)?;
-        let Some(head) =
-            admission::record_head(&self.repository, tx, &space, record_id.as_str()).await?
+        let Some(body) = self
+            .admitted_record(tx, principal_id, &space, &wire_grants, now, &record_id)
+            .await?
         else {
             return Err(Reject::not_found(format!("record {record_id}")));
+        };
+        Self::ready::<MemoryRecordsGetResponse>(body)
+    }
+
+    /// Read several named records through the caller's one transaction under one admission.
+    ///
+    /// The Mind admission and the caller's live grants are read once for the whole set, and each
+    /// id then makes its own record decision — an absent, unreadable or tombstoned-without-admin
+    /// id is simply `None` in its slot, the fixed answer [`Self::get_record`] conceals behind
+    /// `NOT_FOUND`, while any other refusal fails the batch. Read-only; nothing is written.
+    pub async fn get_records(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        record_ids: &[String],
+    ) -> SpokeResult<Vec<Option<MemoryRecordsGetResponse>>> {
+        settle(
+            self.get_records_body(tx, principal, space_id, record_ids)
+                .await,
+        )
+    }
+
+    async fn get_records_body(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        record_ids: &[String],
+    ) -> AResult<Vec<Option<MemoryRecordsGetResponse>>> {
+        let principal_id = principal_id(principal);
+        let space = SpaceId::new(space_id.to_string());
+        let now = Utc::now();
+        let rows = admission::admit_mind_at(tx, principal_id, &space, now).await?;
+        let wire_grants = admission::live_wire_grants(&rows, now)?;
+        let mut answers = Vec::with_capacity(record_ids.len());
+        for record_id in record_ids {
+            let body = self
+                .admitted_record(tx, principal_id, &space, &wire_grants, now, record_id)
+                .await?;
+            answers.push(match body {
+                Some(body) => Some(project::typed::<MemoryRecordsGetResponse>(body)?),
+                None => None,
+            });
+        }
+        Ok(answers)
+    }
+
+    /// One record's body under an admission the caller already read: the same head, scope,
+    /// tombstone and withholding decisions [`Self::get_record`] makes, or `None` where that read
+    /// conceals the record behind `NOT_FOUND`.
+    async fn admitted_record(
+        &self,
+        tx: &mut Tx<'_>,
+        principal_id: &str,
+        space: &SpaceId,
+        wire_grants: &[MemoryGrant],
+        now: DateTime<Utc>,
+        record_id: &str,
+    ) -> AResult<Option<Value>> {
+        let Some(head) = admission::record_head(&self.repository, tx, space, record_id).await?
+        else {
+            return Ok(None);
         };
         let subject_id = head.subject_id.as_str();
         let scope = Scope::from(&head.scope);
         let reads = admission::covered(
-            &wire_grants,
+            wire_grants,
             principal_id,
             space.as_str(),
             now,
             &scope.requirement("records_read", subject_id),
         ) || admission::covered(
-            &wire_grants,
+            wire_grants,
             principal_id,
             space.as_str(),
             now,
@@ -824,22 +888,20 @@ impl MemoryAdapter {
         );
         let tombstoned = head.tombstoned;
         let admin = admission::covered(
-            &wire_grants,
+            wire_grants,
             principal_id,
             space.as_str(),
             now,
             &admission::subject_requirement("admin", subject_id),
         );
         if !reads || (tombstoned && !admin) {
-            return Err(Reject::not_found(format!("record {record_id}")));
+            return Ok(None);
         }
-        self.withhold_if_unsettled(tx, &space, subject_id).await?;
-        let Some(record) =
-            admission::record(&self.repository, tx, &space, record_id.as_str()).await?
-        else {
-            return Err(Reject::not_found(format!("record {record_id}")));
+        self.withhold_if_unsettled(tx, space, subject_id).await?;
+        let Some(record) = admission::record(&self.repository, tx, space, record_id).await? else {
+            return Ok(None);
         };
-        Self::ready::<MemoryRecordsGetResponse>(json!({ "record": project::record_body(&record) }))
+        Ok(Some(json!({ "record": project::record_body(&record) })))
     }
 
     pub async fn list_records(
