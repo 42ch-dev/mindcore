@@ -16,8 +16,9 @@ use mindcore_runtime::ingest::perspective::{
     documents_payload, documents_review_payload, is_supported, journaled_access, record_access,
     validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
     AccessQuote, AccessRecord, DocumentLeg, Perspective, PinnedDocument, ACCESS_PROMPT,
-    ACCESS_WINDOW_BYTES, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK, MAX_DATE_QUOTE_BYTES,
-    MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS, METHODOLOGY_VERSION,
+    ACCESS_WINDOW_BYTES, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK,
+    MAX_DATE_QUOTE_BYTES, MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS,
+    METHODOLOGY_VERSION,
 };
 use mindcore_runtime::minds::ProfileInput;
 use mindcore_runtime::Principal;

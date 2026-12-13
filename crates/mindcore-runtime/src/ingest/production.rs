@@ -37,7 +37,7 @@ use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeRejectCode, SpokeResul
 
 use super::{
     chunk_sources, internal, invalid, run_not_found, validate_run_id, DocumentImportResult,
-    IngestSource, PolicyDescriptor, VerifiedSource, CHUNK_VERSION,
+    IngestSource, PolicyDescriptor, VerifiedSource, CHUNK_VERSION, PRODUCTION_CHUNK_VERSION,
 };
 use crate::Mind;
 
@@ -188,7 +188,7 @@ impl Mind {
             subject_id: profile.subject_id.clone(),
             source_note: request.source_note.map(str::to_owned),
             settlement_policy: policy,
-            chunk_version: CHUNK_VERSION.to_owned(),
+            chunk_version: PRODUCTION_CHUNK_VERSION.to_owned(),
             sources: sources
                 .iter()
                 .map(|source| IngestSource {
@@ -209,7 +209,7 @@ impl Mind {
         if let Some(run) = existing {
             return production_replay(run, &manifest, manifest_digest, &sources, profile);
         }
-        let chunks = match chunk_sources(&sources) {
+        let chunks = match chunk_sources(&sources, PRODUCTION_CHUNK_VERSION) {
             SpokeResult::Ok(chunks) => chunks,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -295,7 +295,9 @@ impl Mind {
             SpokeResult::Ok(pinned) => pinned,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if let SpokeResult::Reject(reject) = verify_chunks(&run.chunks, &pinned) {
+        if let SpokeResult::Reject(reject) =
+            verify_chunks(&run.chunks, &pinned, &manifest.chunk_version)
+        {
             return SpokeResult::Reject(reject);
         }
         SpokeResult::Ok(ProductionRun {
@@ -551,7 +553,10 @@ fn production_manifest(value: Value) -> SpokeResult<ProductionManifest> {
         Ok(manifest) => manifest,
         Err(_) => return internal("the journaled production manifest is not decodable"),
     };
-    if manifest.chunk_version != CHUNK_VERSION {
+    // A run reopens under the scheme it recorded: a fresh window scheme or the first-newline
+    // strategy earlier builds journaled, never another rule over the same bytes.
+    if manifest.chunk_version != CHUNK_VERSION && manifest.chunk_version != PRODUCTION_CHUNK_VERSION
+    {
         return invalid(format!(
             "run manifest chunking {} is not served by this runtime",
             manifest.chunk_version
@@ -600,7 +605,9 @@ fn production_replay(
     if &journaled != manifest || journaled.profile_digest != profile.digest {
         return internal("the journaled production run does not hold this request's manifest");
     }
-    if let SpokeResult::Reject(reject) = verify_chunks(&run.chunks, sources) {
+    if let SpokeResult::Reject(reject) =
+        verify_chunks(&run.chunks, sources, &journaled.chunk_version)
+    {
         return SpokeResult::Reject(reject);
     }
     production_run(run, journaled, profile)
@@ -610,8 +617,12 @@ fn production_replay(
 /// produce. Regenerating the canonical list is what fails closed on an incomplete row: missing,
 /// extra, reordered or rewritten chunks, an empty chunk list over a non-empty source and any
 /// tampered identity all refuse instead of becoming a run with less work than it started with.
-fn verify_chunks(journaled: &[IngestChunk], sources: &[VerifiedSource]) -> SpokeResult<()> {
-    let expected = match chunk_sources(sources) {
+fn verify_chunks(
+    journaled: &[IngestChunk],
+    sources: &[VerifiedSource],
+    chunk_version: &str,
+) -> SpokeResult<()> {
+    let expected = match chunk_sources(sources, chunk_version) {
         SpokeResult::Ok(expected) => expected,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };

@@ -22,8 +22,9 @@ use crate::ingest::production::{
     PROFILE_ABSENT,
 };
 use crate::ingest::{
-    IngestProviders, IngestSource, PolicyBinding, PolicyDescriptor, ProviderBinding,
-    RoleBindingDescriptor, SourceDocumentInput, CHUNK_VERSION,
+    chunk_sources, IngestChunk, IngestProviders, IngestSource, PolicyBinding, PolicyDescriptor,
+    ProviderBinding, RoleBindingDescriptor, SourceDocumentInput, VerifiedSource, CHUNK_VERSION,
+    PRODUCTION_CHUNK_VERSION,
 };
 use crate::minds::{self, CreateMind, ProfileInput};
 use crate::{Mind, TenantAuthorities, TenantRepos};
@@ -301,6 +302,40 @@ fn providers(policy: PolicyDescriptor) -> IngestProviders {
     }
 }
 
+/// One body's chunks under one scheme, cut exactly as the start would journal them.
+fn chunks_of(document_id: &str, document: &str, chunk_version: &str) -> Vec<IngestChunk> {
+    let sources = [VerifiedSource {
+        document_id: document_id.to_owned(),
+        version: 1,
+        digest: blake3::hash(document.as_bytes()).to_hex().to_string(),
+        bytes: document.to_owned(),
+    }];
+    ok(chunk_sources(&sources, chunk_version))
+}
+
+fn spans_of(chunks: &[IngestChunk]) -> Vec<(u64, u64)> {
+    chunks
+        .iter()
+        .map(|chunk| (chunk.start, chunk.end))
+        .collect()
+}
+
+/// The spans partition the body once, from its first byte to its last, at code-point boundaries.
+fn assert_partition(document: &str, chunks: &[IngestChunk]) {
+    let mut next = 0;
+    for chunk in chunks {
+        assert_eq!(chunk.start, next, "no gap and no overlap");
+        assert!(chunk.end > chunk.start, "a span carries bytes");
+        assert!(
+            document.is_char_boundary(chunk.start as usize)
+                && document.is_char_boundary(chunk.end as usize),
+            "a span never splits a code point"
+        );
+        next = chunk.end;
+    }
+    assert_eq!(next, document.len() as u64);
+}
+
 fn ids(manifest: &ProductionManifest) -> Vec<(&str, u64, &str)> {
     manifest
         .sources
@@ -344,7 +379,10 @@ async fn a_real_import_starts_replays_and_survives_a_reopen() {
         Some("October batch")
     );
     assert_eq!(started.manifest.settlement_policy, None);
-    assert_eq!(started.manifest.chunk_version, CHUNK_VERSION);
+    assert_eq!(
+        started.manifest.chunk_version, PRODUCTION_CHUNK_VERSION,
+        "a fresh run fixes the window scheme, not the v1 first-newline split"
+    );
     assert_eq!(
         ids(&started.manifest),
         imported
@@ -404,6 +442,75 @@ async fn a_real_import_starts_replays_and_survives_a_reopen() {
         .await);
     assert_eq!(again.run_id, "run.one");
     assert_eq!(fixture.count("ingest_runs").await, 1);
+}
+
+/// A fresh window keeps every adjacent line up to the byte target, so a short note is one citable
+/// chunk; the v1 first-newline split keeps its own boundaries and identity over the same bytes.
+#[test]
+fn a_fresh_window_keeps_whole_lines_and_the_v1_split_is_unchanged() {
+    // DOC_A is three short lines: one window, but one chunk per line under the v1 scheme.
+    assert_eq!(
+        spans_of(&chunks_of("doc.short", DOC_A, PRODUCTION_CHUNK_VERSION)),
+        [(0, 39)]
+    );
+    let legacy = chunks_of("doc.short", DOC_A, CHUNK_VERSION);
+    assert_eq!(spans_of(&legacy), [(0, 4), (4, 5), (5, 39)]);
+
+    // The scheme is part of the chunk identity: one span, two strategies, two ids.
+    let single = "# 记录\n";
+    assert_ne!(
+        chunks_of("doc.one", single, CHUNK_VERSION)[0].chunk_id,
+        chunks_of("doc.one", single, PRODUCTION_CHUNK_VERSION)[0].chunk_id,
+    );
+
+    // The exact cap is one window, and one line past it ends the window at its last newline.
+    let exact = "x".repeat(4096);
+    assert_eq!(
+        spans_of(&chunks_of("doc.cap", &exact, PRODUCTION_CHUNK_VERSION)),
+        [(0, 4096)]
+    );
+    let over = format!("{}\n{}", "x".repeat(4095), "y".repeat(96));
+    let capped = chunks_of("doc.cap", &over, PRODUCTION_CHUNK_VERSION);
+    assert_eq!(spans_of(&capped), [(0, 4096), (4096, 4192)]);
+    assert_partition(&over, &capped);
+
+    // CRLF is kept byte for byte inside its window.
+    let crlf = "甲\r\n乙\r\n";
+    let kept = chunks_of("doc.crlf", crlf, PRODUCTION_CHUNK_VERSION);
+    assert_eq!(spans_of(&kept), [(0, 10)]);
+    assert_eq!(&crlf[kept[0].start as usize..kept[0].end as usize], crlf);
+
+    // A line longer than a whole window is cut at the last code point boundary at or before it.
+    let long = "中".repeat(2000);
+    let cut = chunks_of("doc.long", &long, PRODUCTION_CHUNK_VERSION);
+    assert_eq!(spans_of(&cut), [(0, 4095), (4095, 6000)]);
+    assert_partition(&long, &cut);
+}
+
+/// A run journaled under the earlier first-newline strategy reopens under the scheme its manifest
+/// recorded, with the spans and ids the journal already holds.
+#[tokio::test]
+async fn a_run_recorded_under_the_first_newline_strategy_reopens_under_it() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.legacy", &[source(DOC_A, "a.md")])
+        .await;
+    let document = &imported.documents[0];
+    let legacy = chunks_of(&document.entry_id, DOC_A, CHUNK_VERSION);
+    assert_eq!(spans_of(&legacy), [(0, 4), (4, 5), (5, 39)]);
+    let manifest = manifest_over(&fixture, &imported);
+    assert!(matches!(
+        seed(&fixture, "run.legacy", &manifest, legacy.clone()).await,
+        journal::StartOutcome::Created(_)
+    ));
+
+    let recovered = ok(fixture
+        .reopen()
+        .await
+        .recover_production("run.legacy")
+        .await);
+    assert_eq!(recovered.manifest.chunk_version, CHUNK_VERSION);
+    assert_eq!(recovered.chunks, legacy);
 }
 
 /// The import and the ordered pins over the same documents build one canonical manifest, so a
@@ -710,6 +817,7 @@ async fn seed(
     fixture: &Fixture,
     run_id: &str,
     manifest: &ProductionManifest,
+    chunks: Vec<IngestChunk>,
 ) -> journal::StartOutcome {
     let value = serde_json::to_value(manifest).expect("a representable manifest");
     let digest = ok(jcs_sha256_hex(&value));
@@ -720,7 +828,7 @@ async fn seed(
         run_id,
         &value,
         &digest,
-        Vec::new(),
+        chunks,
     )
     .await)
 }
@@ -821,7 +929,7 @@ async fn an_incomplete_perspective_row_fails_closed() {
         .await;
     let complete = manifest_over(&fixture, &imported);
     assert!(matches!(
-        seed(&fixture, "run.incomplete.chunks", &complete).await,
+        seed(&fixture, "run.incomplete.chunks", &complete, Vec::new()).await,
         journal::StartOutcome::Created(_)
     ));
     let incomplete = refused(
@@ -851,7 +959,7 @@ async fn an_incomplete_perspective_row_fails_closed() {
     let mut sourceless = complete.clone();
     sourceless.sources.clear();
     assert!(matches!(
-        seed(&fixture, "run.sourceless", &sourceless).await,
+        seed(&fixture, "run.sourceless", &sourceless, Vec::new()).await,
         journal::StartOutcome::Created(_)
     ));
     let rejection = refused(fixture.handle.recover_production("run.sourceless").await);
