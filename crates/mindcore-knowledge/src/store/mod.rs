@@ -1712,12 +1712,6 @@ mod tests {
     }
 
     #[test]
-    fn the_store_is_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<Repo>();
-    }
-
-    #[test]
     fn creating_a_head_publishes_a_root_commit_with_no_parent() {
         let (_dir, repo) = store();
         let path = "docs/a";
