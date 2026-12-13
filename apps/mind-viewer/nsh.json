@@ -3,7 +3,7 @@
   "id": "sh.mindcore.mind-viewer",
   "version": "0.0.1",
   "build": 1,
-  "entry": "src/reasoning/process-boundary.test.ts",
+  "entry": "src/intake/zip.ts",
   "capabilities": {
     "picker": true,
     "process": {
