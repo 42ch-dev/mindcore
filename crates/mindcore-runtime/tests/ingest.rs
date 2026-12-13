@@ -975,6 +975,13 @@ async fn source_identities_report_presence_and_only_finished_settled_analysis() 
     let markdown = source_identity(MARKDOWN);
     let sources = [pathless(PLAIN), pathless(MARKDOWN)];
 
+    // An authorized empty batch is a read like any other: it answers empty, with no presence or
+    // journal work to do.
+    assert!(
+        ok(fixture.handle.source_identities(&[]).await).is_empty(),
+        "an authorized empty batch answers an empty list"
+    );
+
     // Unseen: neither content is in this Mind, and neither has been analyzed.
     let unseen = ok(fixture.handle.source_identities(&sources).await);
     assert_eq!(unseen.len(), 2);
@@ -1349,6 +1356,41 @@ async fn source_identities_never_expose_analysis_of_a_document_the_caller_cannot
     );
 }
 
+// An authorized empty batch answers empty without touching the ingest journal, while a nonempty
+// batch that has a present document does need it. Renaming the journal table proves the difference:
+// the empty answer survives, the analyzed lookup does not.
+#[tokio::test]
+async fn an_authorized_empty_identity_batch_runs_no_journal_query() {
+    let fixture = fixture().await;
+    ok(fixture
+        .handle
+        .import_source_documents("source-empty-batch", &[pathless(PLAIN)])
+        .await);
+
+    sqlx::query("ALTER TABLE ingest_runs RENAME TO ingest_runs_offline")
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the journal table is unavailable");
+
+    assert!(
+        ok(fixture.handle.source_identities(&[]).await).is_empty(),
+        "the empty batch answers without the journal"
+    );
+    assert_eq!(
+        rejected(fixture.handle.source_identities(&[pathless(PLAIN)]).await).code,
+        SpokeRejectCode::InternalError,
+        "a present document's analysis lookup does need the journal"
+    );
+
+    sqlx::query("ALTER TABLE ingest_runs_offline RENAME TO ingest_runs")
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the journal table is restored");
+    let restored = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(restored[0].present);
+    assert!(!restored[0].analyzed);
+}
+
 // A frozen Mind keeps its read semantics: the identity projection and the current read still
 // answer, because freezing gates mutations rather than the reads that describe them.
 #[tokio::test]
@@ -1696,6 +1738,11 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
         expected,
         "a denied identity batch reveals no presence or analysis"
     );
+    assert_eq!(
+        rejected(fixture.handle.source_identities(&[]).await),
+        expected,
+        "an empty batch is authorized before it answers empty"
+    );
 }
 
 #[tokio::test]
@@ -1765,6 +1812,16 @@ async fn a_handle_opened_without_the_authenticated_composition_cannot_import() {
     let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await);
     let refusal = rejected(handle.import_documents(&two_documents()).await);
     assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(
+        rejected(handle.source_identities(&[]).await).code,
+        SpokeRejectCode::NotAuthorized,
+        "an empty identity batch without the authenticated composition is refused"
+    );
+    assert_eq!(
+        rejected(handle.source_identities(&[pathless(PLAIN)]).await).code,
+        SpokeRejectCode::NotAuthorized,
+        "a nonempty identity batch without the authenticated composition is refused too"
+    );
 }
 
 #[tokio::test]
