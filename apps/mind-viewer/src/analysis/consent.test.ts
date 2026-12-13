@@ -53,17 +53,16 @@ test("a consent that covers nothing is refused", () => {
   });
 });
 
-test("the sentence names host, provider and model together, and the material sent", () => {
-  const binding = bindConsent(DESTINATION, batchDigest([document("a.md", "aa")], "十月记录"), "profile");
-  expect(
-    consentSentence(binding, { documents: 7, name: "白湖科考站", sourceNote: "十月记录" }),
-  ).toBe(
-    "同意后，这 7 份文档、「白湖科考站」的定义和本批备注将发送到 127.0.0.1:43117 上的 loopback / synthetic-model。",
-  );
-  // Without a note the sentence names none, so it never claims material that is not sent.
-  expect(consentSentence(binding, { documents: 1, name: "白湖", sourceNote: null })).toBe(
-    "同意后，这 1 份文档和「白湖」的定义将发送到 127.0.0.1:43117 上的 loopback / synthetic-model。",
-  );
+test("preview discloses prior context and the destination using only display fields", () => {
+  const { host, provider, id } = DESTINATION;
+  for (const sourceNote of ["十月记录", null]) {
+    const sentence = consentSentence({ host, provider, id }, { documents: 7, name: "白湖科考站", sourceNote });
+    for (const part of ["7 份文档", "「白湖科考站」的定义", "过往事实", "判断", "证据", host, provider, id]) {
+      expect(sentence.includes(part)).toBe(true);
+    }
+    expect(sentence.includes("备注")).toBe(sourceNote !== null);
+    expect(sentence.includes("十月记录")).toBe(false);
+  }
 });
 
 test("a changed host, batch or definition no longer matches the consent", () => {

@@ -251,6 +251,13 @@ test("no destination: nothing is imported, nothing is sent and no consent is ask
   }
 }, 120_000);
 
+function expectPriorDisclosure(sentence: string) {
+  for (const part of ["相关", "过往事实", "判断", "证据"]) {
+    expect(sentence.includes(part)).toBe(true);
+  }
+  expect(sentence.split("。").length).toBe(2);
+}
+
 test("关闭: the consent names the destination, and nothing is imported or sent", async () => {
   const { client, mind } = await opened();
   try {
@@ -271,6 +278,7 @@ test("关闭: the consent names the destination, and nothing is imported or sent
     expect(outcome).toEqual({ kind: "declined" });
     expect(asked.length).toBe(1);
     expect(asked[0].documents).toBe(1);
+    expectPriorDisclosure(asked[0].sentence);
     for (const material of ["白湖科考站", "本批备注", "first.invalid", "loopback", "synthetic-model"]) {
       expect(asked[0].sentence.includes(material)).toBe(true);
     }
@@ -287,6 +295,105 @@ test("关闭: the consent names the destination, and nothing is imported or sent
     await client.close();
   }
 }, 120_000);
+
+test("a new destination receives prior facts, judgments and evidence only after batch approval", async () => {
+  const { client, mind } = await opened();
+  try {
+    const fact = "北岸冰厚十二厘米。";
+    const memory = "白湖北岸已有厚冰。";
+    const statement = "北岸不宜通航。";
+    const date = "10 月 21 日";
+    const october = await agreed(mind, [{ path: "十月.md", text: `${date} 白湖科考站：${fact}` }]);
+    const first = scriptedHost({
+      prepared: () => DESTINATION,
+      answer: (request) => {
+        switch (shapeOf(request)) {
+          case "access":
+            return JSON.stringify({ access: "own_record", anchors: ["白湖科考站"], date_quote: date });
+          case "claims":
+            return JSON.stringify({
+              claims: [{ family: "memory", kind: "observation", text: memory, as_of: date, facts: [fact], prior: [] }],
+            });
+          case "judgments":
+            return JSON.stringify({
+              judgments: [{
+                target: "北岸航行", statement, as_of: date, supersedes: null,
+                evidence: [JSON.parse(request.payload).batch_items[0].id],
+              }],
+            });
+          default:
+            return '{"decisions":[{"index":0,"action":"accept","reason":"supported"}]}';
+        }
+      },
+    });
+    const settled = await driveRun({
+      mind, host: first, runId: "run_october",
+      plan: { kind: "fresh", documents: october, sourceNote: null },
+      approve: ({ sentence }) => {
+        expectPriorDisclosure(sentence);
+        expect(first.frames.length).toBe(0);
+        return true;
+      },
+    });
+    expect(settled.kind).toBe("finished");
+
+    const november = await agreed(mind, [{ path: "十一月.md", text: "白湖科考站：今日降雪。" }]);
+    const spy = spied(mind);
+    const payloads: string[] = [];
+    spy.mind.ingestAnswer = async (input) => {
+      const step = await mind.ingestAnswer(input);
+      if (step.request) payloads.push(step.request.payload);
+      return step;
+    };
+    for (const accepted of [false, true]) {
+      const host = scriptedHost({
+        prepared: () => ELSEWHERE,
+        answer: (request) => shapeOf(request) === "access"
+          ? '{"access":"own_record","anchors":["白湖科考站"],"date_quote":null}'
+          : scriptedReply(request),
+      });
+      let approvals = 0;
+      const result = await driveRun({
+        mind: spy.mind, host, runId: "run_november",
+        plan: { kind: "fresh", documents: november, sourceNote: "十一月记录" },
+        approve: ({ sentence }) => {
+          approvals++;
+          expectPriorDisclosure(sentence);
+          expect(sentence.includes("本批备注")).toBe(true);
+          expect(sentence.includes("second.invalid")).toBe(true);
+          expect(sentence.includes("private-")).toBe(false);
+          expect(host.frames.length).toBe(0);
+          expect(spy.imports.length).toBe(0);
+          return accepted;
+        },
+      });
+      expect(approvals).toBe(1);
+      if (!accepted) {
+        expect(result.kind).toBe("declined");
+        expect(host.frames.length).toBe(0);
+        expect(spy.imports.length).toBe(0);
+        expect((await mind.listIngestRuns()).length).toBe(1);
+        continue;
+      }
+
+      expect(result.kind).toBe("finished");
+      // The access call comes from startIngest; each later payload comes from ingestAnswer.
+      expect(host.frames.slice(1).map((frame) => frame.payload)).toEqual(payloads);
+      const claims = host.frames.find((frame) => shapeOf(frame) === "claims");
+      const synthesis = host.frames.find((frame) => shapeOf(frame) === "judgments");
+      const item = JSON.parse(claims!.payload).cited_items[0];
+      const judgment = JSON.parse(synthesis!.payload).current_judgments[0];
+      expect(item.text).toBe(memory);
+      expect(item.facts).toEqual([fact]);
+      expect(judgment.statement).toBe(statement);
+      expect(judgment.facts).toEqual([fact]);
+      expect(judgment.evidence).toEqual([item.id]);
+    }
+  } finally {
+    mind.close();
+    await client.close();
+  }
+}, 180_000);
 
 test("approval cannot be reused for a changed note, path, content, order or selection", async () => {
   const { client, mind } = await opened();
@@ -585,6 +692,7 @@ test("after reopening, a new destination needs consent for the original note and
     });
     expect(sentences.length).toBe(2);
     for (const sentence of sentences) {
+      expectPriorDisclosure(sentence);
       expect(sentence.includes("second.invalid")).toBe(true);
       expect(sentence.includes("原有备注（如有）")).toBe(true);
       expect(sentence.includes("private-")).toBe(false);

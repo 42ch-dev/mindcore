@@ -187,7 +187,7 @@ async function drive(options: DriveOptions): Promise<RunOutcome> {
   const documents = status?.documents.length ?? eligible.length;
   const accepted = await options.approve({
     binding: { ...binding, destination: { ...destination } },
-    sentence: consentSentence(binding, { documents, name: profile.name, sourceNote }),
+    sentence: consentSentence(destination, { documents, name: profile.name, sourceNote }),
     documents,
   });
   if (!accepted) return { kind: "declined" };
