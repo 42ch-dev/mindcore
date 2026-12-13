@@ -248,6 +248,51 @@ fn the_profile_surface_is_declared() {
 }
 
 #[test]
+fn the_source_surface_is_declared() {
+    let set = declarations();
+    let dts = &set.declarations;
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    for expected in [
+        "export interface SourceDocumentInput",
+        "export interface SourceIdentityQuery",
+        "export interface SourceIdentity",
+        "export interface DocumentImportRequest",
+        "export interface DocumentImportResult",
+        "export interface AdmittedDocument",
+        "export interface SourceDocumentView",
+        "export interface PassageRequest",
+        "export interface PassageView",
+        // The four source methods answer the same generated module.
+        "sourceIdentities(input: SourceIdentityQuery): Promise<(SourceIdentity)[]>;",
+        "importDocuments(input: DocumentImportRequest): Promise<DocumentImportResult>;",
+        "readSource(entryId: string, version?: number | null): Promise<SourceDocumentView>;",
+        "sourcePassage(input: PassageRequest): Promise<PassageView>;",
+        // The dispositions are the authority's own booleans, never a status string.
+        "present: boolean;",
+        "analyzed: boolean;",
+        // The import's receipt is the shared write vocabulary, replay verdict included.
+        "receipt: WriteReceipt;",
+        "replayed: boolean;",
+        // Documents and paths stay paired on import and on both reads.
+        "documents: (SourceDocumentInput)[];",
+        "documents: (AdmittedDocument)[];",
+        "requestId: string;",
+        "requestDigest: string;",
+        "entryId: string;",
+        "version: number;",
+        "digest: string;",
+        "bytes: string;",
+        "path?: string | null;",
+        // A passage names the pinned version and a UTF-8 byte span, and answers text.
+        "byteStart: number;",
+        "byteEnd: number;",
+        "text: string;",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+}
+
+#[test]
 fn every_rejection_code_is_a_wire_string() {
     let dts = declarations().declarations;
     assert!(

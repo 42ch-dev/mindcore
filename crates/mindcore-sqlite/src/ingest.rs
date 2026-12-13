@@ -9,6 +9,8 @@
 //! The tables carry no tenant column — the database file is the tenant — so every function takes
 //! the tenant's one connection and nothing else selects rows.
 
+use std::collections::BTreeSet;
+
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,7 +36,16 @@ pub const STATE_PENDING: &str = "pending";
 pub const STATE_FAILED: &str = "failed";
 /// Every chunk and every proposal of the run reached a terminal outcome.
 pub const STATE_COMPLETED: &str = "completed";
-/// The run ended with work that is still open or uncertain.
+/// The attempt ended without full terminal accounting.
+///
+/// Under the exclusive perspective contract this state is terminal for the attempt: it releases
+/// the guard, ranks with the finished runs and is never resumed under the same run id. The
+/// exclusive driver must not journal it while a retryable proposal or an unsynthesized judgment
+/// remains; such a run stays nonterminal and is resumed under its id, and a later attempt over
+/// closed work journals a new run id and reuses the documents an earlier attempt settled.
+///
+/// A v1 run keeps its v1 semantics: `partial` is the ended state of a pass that may still leave
+/// held, uncertain or unfinished work, and `resume_ingest` may continue that same run id.
 pub const STATE_PARTIAL: &str = "partial";
 
 /// `details.reason` of the refusal [`start_exclusive`] answers while another run of its
@@ -190,6 +201,13 @@ pub async fn start(
 /// methodology that is not the new contract's keeps its former behavior through [`start`]. An
 /// abandoned run of this methodology has no live owner to release it, so a trusted store owner
 /// settles it offline through [`abandon_run_offline`]; no ordinary caller releases a run.
+///
+/// Under this exclusive contract only an unfinished run holds the slot: `completed`, `failed` and
+/// `partial` are all terminal. `partial` closes the attempt, so the driver must never finish a run
+/// that way while a retryable proposal or an unsynthesized judgment remains. Such a run stays
+/// nonterminal and resumable under this id; only work whose attempt genuinely ended is retried by
+/// journaling a new run. The v1 driver keeps its own `resume_ingest` path and never takes this
+/// slot.
 pub async fn start_exclusive(
     connection: &ConnectionHandle,
     space_id: &str,
@@ -397,6 +415,9 @@ async fn start_run(
 
 /// Whether any requester has a run of `methodology_version` on this Mind that is not terminal.
 ///
+/// `completed`, `failed` and `partial` are terminal for this guard. A run finished as `partial`
+/// never holds the exclusive slot, so it does not count as unfinished work here. A v1 `partial`
+/// run may still be resumed by the v1 driver under the same id; that path does not use this probe.
 /// The answer is one boolean: no other run's identifier crosses this boundary, and a Mind whose
 /// runs all finished answers exactly what a Mind that never hosted one answers.
 pub async fn has_unfinished_run(
@@ -415,7 +436,9 @@ pub async fn has_unfinished_run(
 }
 
 /// Whether a run of this methodology on the Mind has not reached a terminal state; shared by
-/// [`has_unfinished_run`] and the guard inside [`start_exclusive`].
+/// [`has_unfinished_run`] and the guard inside [`start_exclusive`]. `partial` is terminal for the
+/// exclusive guard even though the held or refused work it names stays in the journal; the v1
+/// driver's own resume path does not read this probe.
 async fn unfinished_run(
     connection: &mut SqliteConnection,
     space_id: &str,
@@ -456,10 +479,21 @@ type RunSummaryRow = (String, String, String, i64, i64);
 /// This requester's runs on one Mind, at most [`RUN_LIST_LIMIT`].
 ///
 /// The listing is scoped to the Mind and the requester: another requester's run, even under the
-/// same run id, never appears. The unfinished run whose own manifest names `methodology_version`
-/// comes first, so the one run a mixed v1/v2 Mind must resume stays listed even when newer runs of
-/// either state outnumber the bound; every other run follows newest first. The order and the bound
-/// choose the runs before any document count is computed, so an out-of-window run costs nothing.
+/// same run id, never appears. Under the exclusive perspective contract the unfinished run whose
+/// own manifest names `methodology_version` comes first, so the exclusive run a mixed v1/v2 Mind
+/// must resume stays listed even when newer runs of either state outnumber the bound; every other
+/// run follows newest first. The order and the bound choose the runs before any document count is
+/// computed, so an out-of-window run costs nothing.
+///
+/// Only a nonterminal run of `methodology_version` is a resume candidate under that contract.
+/// `completed`, `failed` and `partial` are terminal for the rank and merely follow newest first,
+/// so a closed attempt may fall past the bound while its manifest and counts stay readable in the
+/// journal. The exclusive driver must therefore never finish a run as `partial` while a retryable
+/// proposal or unsynthesized work remains: it stays nonterminal and is the protected entry.
+///
+/// A v1 run keeps its v1 semantics. A v1 `partial` run with held, uncertain or unfinished work can
+/// still be resumed by `resume_ingest` under the same id, but it ranks with the terminal runs and
+/// may fall past this bound; this listing never promised otherwise for the v1 half.
 /// A document counts as settled when each of its chunks reached `committed` or `rejected` and no
 /// proposal of those chunks is retryable.
 pub async fn runs(
@@ -536,6 +570,96 @@ pub async fn runs(
         });
     }
     SpokeResult::Ok(runs)
+}
+
+/// One requested source a projection must match: the document id and the full digest of the bytes
+/// whose identity that id names.
+#[derive(Clone, Copy, Debug)]
+pub struct SourcePin<'a> {
+    pub document_id: &'a str,
+    pub digest: &'a str,
+}
+
+/// The requested sources that a finished run of `methodology_version` settled in full.
+///
+/// A source counts only when one terminal run pinned exactly these bytes — the manifest names the
+/// document at the version the run's chunks carry, with this full digest — and every chunk of that
+/// pinned document in the run is `committed` or `rejected` with no retryable proposal left. A run
+/// that pinned other bytes, holds no chunk for the source, is still unfinished, or belongs to
+/// another methodology leaves the source out, so a merely present or matched-but-unsettled source
+/// is never reported analyzed. One statement answers the whole batch.
+///
+/// **No disclosure filter.** This is an internal journal read: it sees every requester's terminal
+/// run in the space and returns only document ids, never a run id, a requester or a chunk. A caller
+/// must pass only document ids the calling principal may currently see (the runtime projection
+/// consults the document disclosure record first), so a hidden candidate never reaches this read.
+/// For such a visible document the answer is deliberately document-level: another requester's
+/// finished run does satisfy the settled bit, and this function never exposes who ran it.
+pub async fn analyzed_sources(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    methodology_version: &str,
+    sources: &[SourcePin<'_>],
+) -> SpokeResult<BTreeSet<String>> {
+    if sources.is_empty() {
+        return SpokeResult::Ok(BTreeSet::new());
+    }
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let mut builder = QueryBuilder::<Sqlite>::new("WITH requested(document_id, digest) AS (");
+    builder.push_values(sources.iter(), |mut row, source| {
+        row.push_bind(source.document_id).push_bind(source.digest);
+    });
+    builder.push(
+        ") SELECT DISTINCT c.document_id \
+         FROM requested q \
+         JOIN ingest_runs r ON r.space_id = ",
+    );
+    builder.push_bind(space_id);
+    builder.push(" AND r.state IN (");
+    let mut states = builder.separated(", ");
+    for state in [STATE_COMPLETED, STATE_FAILED, STATE_PARTIAL] {
+        states.push_bind(state);
+    }
+    states.push_unseparated(")");
+    builder.push(
+        " JOIN ingest_chunks c \
+             ON c.space_id = r.space_id \
+            AND c.requester = r.requester \
+            AND c.run_id = r.run_id \
+            AND c.document_id = q.document_id \
+          WHERE json_extract(r.manifest_json, '$.methodology_version') = ",
+    );
+    builder.push_bind(methodology_version);
+    builder.push(
+        " AND EXISTS ( \
+              SELECT 1 FROM json_each(r.manifest_json, '$.sources') s \
+               WHERE json_extract(s.value, '$.document_id') = q.document_id \
+                 AND json_extract(s.value, '$.version') = c.document_version \
+                 AND json_extract(s.value, '$.digest') = q.digest) \
+          GROUP BY c.space_id, c.requester, c.run_id, c.document_id, c.document_version \
+         HAVING SUM(CASE WHEN c.state IN (",
+    );
+    let mut settled = builder.separated(", ");
+    for state in [STATE_COMMITTED, STATE_REJECTED] {
+        settled.push_bind(state);
+    }
+    settled.push_unseparated(")");
+    builder.push(
+        " AND NOT EXISTS ( \
+              SELECT 1 FROM ingest_proposals p \
+               WHERE p.space_id = c.space_id AND p.requester = c.requester \
+                 AND p.run_id = c.run_id AND p.chunk_id = c.chunk_id AND p.retryable = 1) \
+            THEN 0 ELSE 1 END) = 0",
+    );
+    let rows: Result<Vec<(String,)>, sqlx::Error> =
+        builder.build_query_as().fetch_all(&mut *lease).await;
+    match rows {
+        Ok(rows) => SpokeResult::Ok(rows.into_iter().map(|(id,)| id).collect()),
+        Err(_) => storage(),
+    }
 }
 
 /// One run as this requester journaled it, or `None` when this requester has no such run.
@@ -1329,6 +1453,11 @@ pub async fn finish(
 /// finished or absent run, another requester's run under the same id and a run journaled under
 /// another methodology match no row and answer one refusal, so a stale replacement is never
 /// touched and nothing about a foreign run is revealed.
+///
+/// `completed`, `failed` and `partial` are terminal for this release: a run finished as `partial`
+/// already closed its exclusive attempt, so this release never revives or reopens it. It settles
+/// only the run that still holds the exclusive slot; a v1 `partial` run is not this contract's
+/// target and keeps its v1 resume path.
 pub async fn abandon_run_offline(
     connection: &ConnectionHandle,
     key: RunKey<'_>,

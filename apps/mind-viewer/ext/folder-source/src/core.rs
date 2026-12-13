@@ -98,7 +98,7 @@ pub enum Reason {
     Entries,
     /// A file larger than the per-file bound.
     Size,
-    /// A file that would pass the total bound the listing fixed.
+    /// A file the byte budget could not fit, applied in the listing's own order.
     Total,
     /// A directory entry that is no regular file: a socket, a device, a fifo.
     NotFile,
@@ -139,7 +139,8 @@ pub struct Entry {
 /// What one walk of the selection answered.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
-    /// The entries, sorted by [`Entry::path`] so folder and ZIP intake agree.
+    /// The entries, sorted by [`Entry::path`] so folder and ZIP intake agree;
+    /// the byte budget is applied in this order.
     pub entries: Vec<Entry>,
     /// Whether the entry bound stopped the walk before the folder ended.
     pub truncated: bool,
@@ -179,11 +180,22 @@ impl Failure {
         }
     }
 
-    /// The listed entry is gone, is no longer a regular file, or was replaced.
+    /// The listed entry's identity, size or kind no longer matches the listing.
+    ///
+    /// This is not byte identity: a file rewritten in place to the same size
+    /// still passes, so a caller checks the content it receives.
     fn changed(name: &str) -> Self {
         Self {
             code: "ENTRY_CHANGED",
-            message: format!("`{name}` is no longer the file the listing answered"),
+            message: format!("`{name}` no longer matches the entry the listing answered"),
+        }
+    }
+
+    /// The selection was closed, or closed while the call was running.
+    pub fn closed() -> Self {
+        Self {
+            code: "HANDLE_CLOSED",
+            message: "the folder selection is closed".to_owned(),
         }
     }
 
@@ -231,36 +243,49 @@ impl Folder {
 
     /// Walks the whole folder within the pick's limits and answers every entry.
     ///
-    /// A second call replaces what the first answered, so a name this listing
-    /// no longer holds is no longer readable.
-    pub fn list(&mut self) -> Result<Listing, Failure> {
+    /// `stop` is polled before every entry: once it answers `true` the walk
+    /// answers [`Failure::closed`] and the previous listing stays readable.
+    /// A second complete call replaces what the first answered, so a name this
+    /// listing no longer holds is no longer readable.
+    pub fn list(&mut self, stop: &(dyn Fn() -> bool + Sync)) -> Result<Listing, Failure> {
         let mut walk = Walk {
             limits: self.limits,
             entries: Vec::new(),
+            stats: BTreeMap::new(),
             answered: BTreeMap::new(),
-            total: 0,
-            truncated: false,
         };
-        if let Err(error) = walk.directory(&self.root, "", 0) {
-            return Err(Failure {
+        let end = walk
+            .directory(&self.root, "", 0, stop)
+            .map_err(|error| Failure {
                 code: "LIST_FAILED",
                 message: format!("cannot list the folder: {error}"),
-            });
+            })?;
+        if end == WalkEnd::Cancelled {
+            return Err(Failure::closed());
         }
+        // The order is fixed before the byte budget is applied, so the same
+        // folder answers the same files however its entries are enumerated.
         walk.entries
             .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        walk.settle();
         self.answered = walk.answered;
         Ok(Listing {
             entries: walk.entries,
-            truncated: walk.truncated,
+            truncated: end == WalkEnd::Truncated,
         })
     }
 
     /// The bytes of one file the last listing answered.
     ///
-    /// The name is a listed handle, never a path: an unseen, absolute, parent
-    /// or linked name is refused, and the file is opened again without
-    /// following a link from the handle the pick opened.
+    /// The name is a listed handle, never a path: an unseen, absolute or parent
+    /// name is refused, and the entry is opened again without following a link
+    /// from the handle the pick opened, with `O_NONBLOCK` so a name swapped for
+    /// a FIFO cannot stall the call.
+    ///
+    /// The entry is refused unless it is still a regular file of the listed
+    /// identity and size. That is metadata, not byte identity: a file rewritten
+    /// in place to the same size is answered with its current bytes, and the
+    /// caller that imports those bytes checks their content.
     pub fn read(&self, name: &str) -> Result<Vec<u8>, Failure> {
         if !is_entry_name(name) {
             return Err(Failure::invalid(
@@ -272,7 +297,8 @@ impl Folder {
         };
         let file = open_below(&self.root, name).map_err(|_| Failure::changed(name))?;
         let opened = fstat(&file).map_err(|_| Failure::changed(name))?;
-        if opened.st_dev != listed.st_dev
+        if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+            || opened.st_dev != listed.st_dev
             || opened.st_ino != listed.st_ino
             || opened.st_size != listed.st_size
         {
@@ -288,21 +314,47 @@ impl Folder {
     }
 }
 
-/// One walk in progress: what it answered so far and the bytes it committed.
+/// How one directory's walk ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkEnd {
+    /// Every entry within the bounds was answered.
+    Complete,
+    /// The entry bound stopped the walk.
+    Truncated,
+    /// `stop` asked to stop.
+    Cancelled,
+}
+
+/// One walk in progress: what it answered so far and the metadata `read` must
+/// find again.
 struct Walk {
     limits: Limits,
     entries: Vec<Entry>,
+    stats: BTreeMap<String, Stat>,
     answered: BTreeMap<String, Stat>,
-    total: u64,
-    truncated: bool,
 }
 
 impl Walk {
     /// Answers `dir`'s entries, `relative` being its path below the selection
-    /// and `depth` its level. `false` means the entry bound stopped the walk.
-    fn directory(&mut self, dir: &OwnedFd, relative: &str, depth: u32) -> IoResult<bool> {
+    /// and `depth` its level.
+    ///
+    /// An error from the directory stream itself is the caller's to answer as
+    /// an `unreadable` directory.
+    fn directory(
+        &mut self,
+        dir: &OwnedFd,
+        relative: &str,
+        depth: u32,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> IoResult<WalkEnd> {
+        if stop() {
+            return Ok(WalkEnd::Cancelled);
+        }
         let mut reader = Dir::read_from(dir)?;
         for item in reader.by_ref() {
+            if stop() {
+                return Ok(WalkEnd::Cancelled);
+            }
             let item = item?;
             let raw = item.file_name().to_bytes();
             if raw == b"." || raw == b".." {
@@ -315,7 +367,7 @@ impl Walk {
                     // listed as excluded under its lossy spelling.
                     let shown = String::from_utf8_lossy(raw);
                     if !self.exclude(join(relative, &shown), 0, Reason::NotUtf8) {
-                        return Ok(false);
+                        return Ok(WalkEnd::Truncated);
                     }
                     continue;
                 }
@@ -324,7 +376,7 @@ impl Walk {
                 Ok(stat) => stat,
                 Err(_) => {
                     if !self.exclude(path, 0, Reason::Unreadable) {
-                        return Ok(false);
+                        return Ok(WalkEnd::Truncated);
                     }
                     continue;
                 }
@@ -332,7 +384,7 @@ impl Walk {
             let kind = FileType::from_raw_mode(stat.st_mode);
             if kind == FileType::Symlink {
                 if !self.exclude(path, 0, Reason::Link) {
-                    return Ok(false);
+                    return Ok(WalkEnd::Truncated);
                 }
                 continue;
             }
@@ -341,7 +393,7 @@ impl Walk {
                     // Its contents would pass the bound: one entry stands for
                     // the whole subtree instead of walking it.
                     if !self.exclude(path, 0, Reason::Depth) {
-                        return Ok(false);
+                        return Ok(WalkEnd::Truncated);
                     }
                     continue;
                 }
@@ -354,7 +406,7 @@ impl Walk {
                     Ok(child) => child,
                     Err(_) => {
                         if !self.exclude(path, 0, Reason::Unreadable) {
-                            return Ok(false);
+                            return Ok(WalkEnd::Truncated);
                         }
                         continue;
                     }
@@ -366,18 +418,38 @@ impl Walk {
                     .unwrap_or(false);
                 if !same {
                     if !self.exclude(path, 0, Reason::Unreadable) {
-                        return Ok(false);
+                        return Ok(WalkEnd::Truncated);
                     }
                     continue;
                 }
-                if !self.directory(&child, &path, depth + 1)? {
-                    return Ok(false);
+                let end = match self.directory(&child, &path, depth + 1, stop) {
+                    Ok(end) => end,
+                    Err(_) => {
+                        // The directory could not be read after it opened:
+                        // answering nothing would hide a whole subtree.
+                        if !self.exclude(path, 0, Reason::Unreadable) {
+                            return Ok(WalkEnd::Truncated);
+                        }
+                        continue;
+                    }
+                };
+                if end != WalkEnd::Complete {
+                    return Ok(end);
+                }
+                // The name must still resolve to the directory that was read:
+                // one removed or replaced while it was read would otherwise
+                // answer an empty or partial subtree as if it were whole.
+                let still = statat(dir, item.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+                    .map(|now| now.st_dev == stat.st_dev && now.st_ino == stat.st_ino)
+                    .unwrap_or(false);
+                if !still && !self.exclude(path, 0, Reason::Unreadable) {
+                    return Ok(WalkEnd::Truncated);
                 }
                 continue;
             }
             if kind != FileType::RegularFile {
                 if !self.exclude(path, 0, Reason::NotFile) {
-                    return Ok(false);
+                    return Ok(WalkEnd::Truncated);
                 }
                 continue;
             }
@@ -386,21 +458,34 @@ impl Walk {
             let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
             if size > self.limits.max_file_bytes {
                 if !self.exclude(path, size, Reason::Size) {
-                    return Ok(false);
+                    return Ok(WalkEnd::Truncated);
                 }
                 continue;
             }
-            if self.total.saturating_add(size) > self.limits.max_total_bytes {
-                if !self.exclude(path, size, Reason::Total) {
-                    return Ok(false);
-                }
-                continue;
-            }
-            if !self.include(path.clone(), size, stat) {
-                return Ok(false);
+            if !self.include(path, size, stat) {
+                return Ok(WalkEnd::Truncated);
             }
         }
-        Ok(true)
+        Ok(WalkEnd::Complete)
+    }
+
+    /// Applies the byte budget in the listing's own order: the files it commits
+    /// become the ones `read` answers, the rest are excluded `total`.
+    fn settle(&mut self) {
+        let mut total = 0u64;
+        for entry in &mut self.entries {
+            if entry.reason.is_some() {
+                continue;
+            }
+            if total.saturating_add(entry.bytes) > self.limits.max_total_bytes {
+                entry.reason = Some(Reason::Total);
+                continue;
+            }
+            total += entry.bytes;
+            if let Some(stat) = self.stats.remove(&entry.path) {
+                self.answered.insert(entry.path.clone(), stat);
+            }
+        }
     }
 
     /// Answers `path` as an excluded entry; `false` once the bound stopped the walk.
@@ -412,7 +497,7 @@ impl Walk {
         })
     }
 
-    /// Answers `path` as a file and remembers what `read` must find again.
+    /// Answers `path` as a file; the byte budget is applied later, in order.
     fn include(&mut self, path: String, bytes: u64, stat: Stat) -> bool {
         if !self.push(Entry {
             path: path.clone(),
@@ -421,15 +506,13 @@ impl Walk {
         }) {
             return false;
         }
-        self.answered.insert(path, stat);
-        self.total += bytes;
+        self.stats.insert(path, stat);
         true
     }
 
     /// Adds one entry, or the one entry-bound marker that ends the walk.
     fn push(&mut self, entry: Entry) -> bool {
         if self.entries.len() >= self.limits.max_entries {
-            self.truncated = true;
             self.entries.push(Entry {
                 path: entry.path,
                 bytes: 0,
@@ -464,13 +547,19 @@ fn join(relative: &str, name: &str) -> String {
 
 /// Opens `name`'s file from `root`, one component at a time without following
 /// a link, and refuses anything that is not a directory on the way.
+///
+/// The last component is opened `O_NONBLOCK`: a name swapped for a FIFO
+/// opens at once and is then refused as no regular file, instead of
+/// waiting for a writer that never comes.
 fn open_below(root: &OwnedFd, name: &str) -> IoResult<OwnedFd> {
     let mut current = root.try_clone()?;
     let mut parts = name.split('/').peekable();
     while let Some(part) = parts.next() {
         let last = parts.peek().is_none();
         let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        if !last {
+        if last {
+            flags |= OFlags::NONBLOCK;
+        } else {
             flags |= OFlags::DIRECTORY;
         }
         let component = CString::new(part)
@@ -493,6 +582,11 @@ mod tests {
     /// Limits wide enough for a case that tests one bound on its own.
     fn limits() -> Limits {
         Limits::new(None, None, None, None).expect("the defaults are within the caps")
+    }
+
+    /// A walk that is never asked to stop.
+    fn keep_going() -> impl Fn() -> bool + Sync {
+        || false
     }
 
     fn folder(dir: &TempDir) -> Folder {
@@ -525,7 +619,7 @@ mod tests {
         symlink(dir.path().join("kept.md"), dir.path().join("file-link.md")).expect("a file link");
 
         let mut source = folder(&dir);
-        let listing = source.list().expect("the listing answers");
+        let listing = source.list(&keep_going()).expect("the listing answers");
         assert_eq!(reason(&listing, "folder-link"), Some(Reason::Link));
         assert_eq!(reason(&listing, "file-link.md"), Some(Reason::Link));
         assert!(listing
@@ -545,7 +639,7 @@ mod tests {
         let dir = TempDir::new().expect("a temporary folder");
         write(dir.path(), "kept.md", b"kept");
         let mut source = folder(&dir);
-        source.list().expect("the listing answers");
+        source.list(&keep_going()).expect("the listing answers");
 
         for name in [
             "../kept.md",
@@ -574,7 +668,7 @@ mod tests {
             Limits::new(Some(1), None, None, None).expect("depth 1 is within the cap"),
         )
         .expect("the folder opens");
-        let listing = flat.list().expect("the listing answers");
+        let listing = flat.list(&keep_going()).expect("the listing answers");
         assert_eq!(reason(&listing, "top.md"), None);
         assert_eq!(reason(&listing, "one"), Some(Reason::Depth));
         assert!(listing
@@ -587,7 +681,7 @@ mod tests {
             Limits::new(Some(2), None, None, None).expect("depth 2 is within the cap"),
         )
         .expect("the folder opens");
-        let listing = two.list().expect("the listing answers");
+        let listing = two.list(&keep_going()).expect("the listing answers");
         assert_eq!(reason(&listing, "one/deep.md"), None);
         assert_eq!(reason(&listing, "one/two"), Some(Reason::Depth));
         assert!(listing
@@ -608,7 +702,7 @@ mod tests {
             Limits::new(None, None, Some(4), None).expect("4 bytes is within the cap"),
         )
         .expect("the folder opens");
-        let listing = source.list().expect("the listing answers");
+        let listing = source.list(&keep_going()).expect("the listing answers");
         let big = listing
             .entries
             .iter()
@@ -635,7 +729,7 @@ mod tests {
             Limits::new(None, None, None, Some(15)).expect("15 bytes is within the cap"),
         )
         .expect("the folder opens");
-        let listing = source.list().expect("the listing answers");
+        let listing = source.list(&keep_going()).expect("the listing answers");
         let included: u64 = listing
             .entries
             .iter()
@@ -668,7 +762,7 @@ mod tests {
             Limits::new(None, Some(2), None, None).expect("2 entries is within the cap"),
         )
         .expect("the folder opens");
-        let listing = source.list().expect("the listing answers");
+        let listing = source.list(&keep_going()).expect("the listing answers");
         assert!(listing.truncated);
         assert_eq!(listing.entries.len(), 3, "{:?}", listing.entries);
         assert_eq!(
@@ -688,7 +782,7 @@ mod tests {
         write(dir.path(), "笔记/白湖 观测.md", content);
 
         let mut source = folder(&dir);
-        let listing = source.list().expect("the listing answers");
+        let listing = source.list(&keep_going()).expect("the listing answers");
         let name = "笔记/白湖 观测.md";
         assert_eq!(reason(&listing, name), None);
 
@@ -701,7 +795,7 @@ mod tests {
         let dir = TempDir::new().expect("a temporary folder");
         write(dir.path(), "kept.md", b"kept");
         let mut source = folder(&dir);
-        source.list().expect("the listing answers");
+        source.list(&keep_going()).expect("the listing answers");
 
         let failure = source
             .read("ghost.md")
@@ -717,7 +811,7 @@ mod tests {
         write(elsewhere.path(), "kept.md", b"out-of-scope bytes");
 
         let mut source = folder(&dir);
-        let listing = source.list().expect("the listing answers");
+        let listing = source.list(&keep_going()).expect("the listing answers");
         assert_eq!(reason(&listing, "docs/kept.md"), None);
         assert_eq!(
             source
@@ -749,17 +843,214 @@ mod tests {
     }
 
     #[test]
-    fn a_file_rewritten_after_the_listing_is_refused() {
+    fn a_file_rewritten_to_another_size_is_refused_on_its_metadata() {
         let dir = TempDir::new().expect("a temporary folder");
         write(dir.path(), "kept.md", b"first");
         let mut source = folder(&dir);
-        source.list().expect("the listing answers");
+        source.list(&keep_going()).expect("the listing answers");
 
         write(dir.path(), "kept.md", b"second, longer");
         let failure = source
             .read("kept.md")
             .expect_err("the listing's size no longer holds");
         assert_eq!(failure.code, "ENTRY_CHANGED");
+    }
+
+    #[test]
+    fn a_listing_told_to_stop_answers_closed_and_keeps_the_last_one() {
+        let dir = TempDir::new().expect("a temporary folder");
+        write(dir.path(), "a.md", b"a");
+        write(dir.path(), "b.md", b"b");
+        let mut source = folder(&dir);
+        source
+            .list(&keep_going())
+            .expect("the first listing answers");
+
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1;
+        let failure = source
+            .list(&stop)
+            .expect_err("a stopped walk answers closed");
+        assert_eq!(failure.code, "HANDLE_CLOSED");
+        assert_eq!(
+            source.read("a.md").expect("the first listing still holds"),
+            b"a".as_slice()
+        );
+    }
+
+    #[test]
+    fn a_name_swapped_for_a_fifo_is_refused_without_waiting() {
+        let dir = TempDir::new().expect("a temporary folder");
+        write(dir.path(), "kept.md", b"kept");
+        let mut source = folder(&dir);
+        source.list(&keep_going()).expect("the listing answers");
+
+        // `O_NONBLOCK` on the last component is what keeps this open from
+        // waiting for a writer that never comes; the kind check refuses it.
+        std::fs::remove_file(dir.path().join("kept.md")).expect("the file goes");
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("kept.md"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "mkfifo failed");
+        let failure = source
+            .read("kept.md")
+            .expect_err("a fifo is no regular file");
+        assert_eq!(failure.code, "ENTRY_CHANGED");
+    }
+
+    #[test]
+    fn a_same_size_rewrite_is_served_with_the_current_bytes() {
+        // The listing's check is identity and size, never the bytes: a rewrite
+        // that keeps both is answered with the current content, so the preview
+        // that imports these bytes owns checking them.
+        let dir = TempDir::new().expect("a temporary folder");
+        write(dir.path(), "kept.md", b"first");
+        let mut source = folder(&dir);
+        source.list(&keep_going()).expect("the listing answers");
+
+        write(dir.path(), "kept.md", b"other");
+        assert_eq!(
+            source.read("kept.md").expect("the listed file reads"),
+            b"other".as_slice()
+        );
+    }
+
+    #[test]
+    fn a_socket_is_not_a_file() {
+        let dir = TempDir::new().expect("a temporary folder");
+        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("feed.sock"))
+            .expect("the socket binds");
+        let mut source = folder(&dir);
+        let listing = source.list(&keep_going()).expect("the listing answers");
+        assert_eq!(reason(&listing, "feed.sock"), Some(Reason::NotFile));
+        let failure = source
+            .read("feed.sock")
+            .expect_err("a socket is no file to read");
+        assert_eq!(failure.code, "ENTRY_NOT_LISTED");
+    }
+
+    #[test]
+    fn a_name_that_is_no_utf8_is_excluded() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = TempDir::new().expect("a temporary folder");
+        let name = std::ffi::OsStr::from_bytes(b"bad-\xff.md");
+        if let Err(error) = std::fs::write(dir.path().join(name), b"bytes") {
+            // APFS and HFS+ refuse a name that is no UTF-8, so this branch is
+            // reachable on a volume that allows one (the Linux lanes), not here.
+            eprintln!("skipped: this filesystem refuses a non-UTF-8 name: {error}");
+            return;
+        }
+
+        let mut source = folder(&dir);
+        let listing = source.list(&keep_going()).expect("the listing answers");
+        let entry = listing
+            .entries
+            .iter()
+            .find(|entry| entry.reason == Some(Reason::NotUtf8))
+            .expect("the invalid name is listed");
+        assert_eq!(entry.path, "bad-\u{fffd}.md");
+        let failure = source
+            .read(&entry.path)
+            .expect_err("a lossy spelling is no handle");
+        assert_eq!(failure.code, "ENTRY_NOT_LISTED");
+    }
+
+    #[test]
+    fn an_unreadable_directory_is_answered_not_silently_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().expect("a temporary folder");
+        write(dir.path(), "open/kept.md", b"kept");
+        write(dir.path(), "shut/hidden.md", b"hidden");
+        let shut = dir.path().join("shut");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000))
+            .expect("the folder closes");
+
+        let mut source = folder(&dir);
+        let listing = source.list(&keep_going()).expect("the listing answers");
+        assert_eq!(reason(&listing, "shut"), Some(Reason::Unreadable));
+        assert!(listing
+            .entries
+            .iter()
+            .all(|entry| !entry.path.starts_with("shut/")));
+        assert_eq!(reason(&listing, "open/kept.md"), None);
+
+        // The temporary folder is removed by its own drop.
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700))
+            .expect("the folder opens again");
+    }
+
+    #[test]
+    fn a_directory_that_vanished_is_marked_not_answered_empty() {
+        let dir = TempDir::new().expect("a temporary folder");
+        std::fs::create_dir(dir.path().join("gone")).expect("the folder makes");
+        let gone = dir.path().join("gone");
+        let mut source = folder(&dir);
+
+        // The walk polls before every entry, so the second poll happens inside
+        // `gone` with its handle already open: removing it there is the exact
+        // window in which an empty answer would be a lie.
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || {
+            if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                std::fs::remove_dir(&gone).expect("the empty folder goes");
+            }
+            false
+        };
+        let listing = source.list(&stop).expect("the listing answers");
+        assert_eq!(reason(&listing, "gone"), Some(Reason::Unreadable));
+        assert!(listing
+            .entries
+            .iter()
+            .all(|entry| !entry.path.starts_with("gone/")));
+    }
+
+    #[test]
+    fn a_second_listing_answers_the_same_entries() {
+        let dir = TempDir::new().expect("a temporary folder");
+        write(dir.path(), "a.md", b"a");
+        write(dir.path(), "b.md", b"b");
+        write(dir.path(), "sub/c.md", b"c");
+        let mut source = folder(&dir);
+
+        let first = source
+            .list(&keep_going())
+            .expect("the first listing answers");
+        let second = source
+            .list(&keep_going())
+            .expect("the second listing answers");
+        assert_eq!(first, second);
+        assert!(!second.entries.is_empty());
+        assert_eq!(
+            source.read("sub/c.md").expect("the second listing reads"),
+            b"c".as_slice()
+        );
+    }
+
+    #[test]
+    fn the_total_budget_follows_the_listing_order() {
+        let dir = TempDir::new().expect("a temporary folder");
+        // Written in the reverse of the order the listing answers.
+        write(dir.path(), "c.md", &[b'c'; 10]);
+        write(dir.path(), "b.md", &[b'b'; 10]);
+        write(dir.path(), "a.md", &[b'a'; 10]);
+
+        let mut source = Folder::open(
+            dir.path(),
+            Limits::new(None, None, None, Some(25)).expect("25 bytes is within the cap"),
+        )
+        .expect("the folder opens");
+        let listing = source.list(&keep_going()).expect("the listing answers");
+        let included: Vec<&str> = listing
+            .entries
+            .iter()
+            .filter(|entry| entry.reason.is_none())
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(included, ["a.md", "b.md"]);
+        assert_eq!(reason(&listing, "c.md"), Some(Reason::Total));
     }
 
     #[test]

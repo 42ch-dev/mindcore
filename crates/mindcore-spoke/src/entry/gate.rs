@@ -255,7 +255,9 @@ pub fn skip_step_eight_for(request_id: &str) {
 }
 
 /// [`write`] for a caller that still holds the declarations: each published document's metadata
-/// row keeps the source anchor its declaration carried.
+/// row keeps the source anchor its declaration carried. Kept for the gate's own tests; the
+/// production paths take [`write_declared_with_replay`] so the replay verdict is not discarded.
+#[cfg(test)]
 pub(crate) async fn write_declared(
     connection: &mindcore_sqlite::ConnectionHandle,
     store: &GitDocumentStore,
@@ -647,6 +649,10 @@ async fn steps(
     ok!(request_id_domain(request.request_id));
     ok!(attribution_grammar(request));
     ok!(activation::require_activated(connection).await);
+    // The declarations' own metadata rows, so every settlement that can prove this request's
+    // publication writes them: the publication worker's I2, the batch settlement, and the release
+    // cleanup a refusal or a retry runs while this call still holds the declaration.
+    let declared_rows = declared_metadata_for(&request.targets, anchors);
 
     // One write is one Mind's operation: the intent key is scoped by the collection the targets
     // name, so another Mind reusing this caller's request id is a different write, not a conflict.
@@ -790,7 +796,17 @@ async fn steps(
                     let _registration = store
                         .mutating_work_registry()
                         .map(|registry| registry.register());
-                    match ok!(sweep::release(connection, store, &observed).await) {
+                    match ok!(sweep::release_holding(
+                        connection,
+                        store,
+                        &observed,
+                        None,
+                        sweep::FenceWait::Wait,
+                        None,
+                        &declared_rows,
+                    )
+                    .await)
+                    {
                         Release::Released | Release::Settled | Release::NotReleased => {}
                         Release::Skipped | Release::NeedsDecision => {
                             // No terminal receipt stands for this request, so nothing replays.
@@ -826,7 +842,7 @@ async fn steps(
         match fence(store, target).await {
             SpokeResult::Ok(fence) => fenced.push(fence),
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         }
@@ -836,7 +852,7 @@ async fn steps(
         let resolution = match validate(store, index, target, &fenced[index]).await {
             SpokeResult::Ok(resolution) => resolution,
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -847,11 +863,11 @@ async fn steps(
     let attempt = match super::begin_attempt_owned(store).await {
         Ok(Ok(attempt)) => attempt,
         Ok(Err(error)) => {
-            ok!(unwind(connection, store, &observed, held.take()).await);
+            ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
             return SpokeResult::Reject(store_refusal(error, "the attempt"));
         }
         Err(reject) => {
-            ok!(unwind(connection, store, &observed, held.take()).await);
+            ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
             return SpokeResult::Reject(reject);
         }
     };
@@ -961,7 +977,14 @@ async fn steps(
         let mut lease = match super::acquire(connection).await {
             SpokeResult::Ok(lease) => lease,
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, Some(ownership)).await);
+                ok!(unwind(
+                    connection,
+                    store,
+                    &observed,
+                    Some(ownership),
+                    &declared_rows
+                )
+                .await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -1021,7 +1044,7 @@ async fn steps(
         {
             Ok(triple) => triple,
             Err(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -1030,7 +1053,7 @@ async fn steps(
         let candidate = match staged {
             SpokeResult::Ok(candidate) => candidate,
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -1048,12 +1071,12 @@ async fn steps(
     {
         Ok(result) => result,
         Err(reject) => {
-            ok!(unwind(connection, store, &observed, held.take()).await);
+            ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
             return SpokeResult::Reject(reject);
         }
     };
     if let SpokeResult::Reject(reject) = checked {
-        ok!(unwind(connection, store, &observed, held.take()).await);
+        ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
         return SpokeResult::Reject(reject);
     }
 
@@ -1073,7 +1096,7 @@ async fn steps(
     let operation = match operation_id_of(request) {
         SpokeResult::Ok(operation) => operation,
         SpokeResult::Reject(reject) => {
-            ok!(unwind(connection, store, &observed, held.take()).await);
+            ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
             return SpokeResult::Reject(reject);
         }
     };
@@ -1083,7 +1106,7 @@ async fn steps(
     let legacy_operation = match operation_id(request.principal_id, request.request_id) {
         Ok(operation) => operation,
         Err(error) => {
-            ok!(unwind(connection, store, &observed, held.take()).await);
+            ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
             return SpokeResult::Reject(store_refusal(error, "the legacy operation id"));
         }
     };
@@ -1092,7 +1115,7 @@ async fn steps(
         match receipt::decided_operation(&reads, operation, legacy_operation, collection).await {
             SpokeResult::Ok(operation) => operation,
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -1118,17 +1141,13 @@ async fn steps(
             // A refused observation is a pre-publication refusal like the ones above: its ordered
             // release runs while the attempt is still this frame's.
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         }
     } else {
         Vec::new()
     };
-    // The declarations' own rows, so whichever site makes the receipt terminal writes them with
-    // it: the single document's publication worker and the batch's settlement pass can both own
-    // that transaction, and neither may leave a declared path to step 8 alone.
-    let declared = declared_metadata_for(&request.targets, anchors);
     let window = connection.acquire_timeout();
     let (published, release, i2) = {
         // The lease is taken here, in the frame, under the handle's own acquisition deadline. What
@@ -1140,7 +1159,7 @@ async fn steps(
             Err(_) => {
                 // Nothing was submitted: the ownership is still this frame's, and no lease was
                 // taken, so the unwind takes it back.
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return internal("the tenant's publication fence could not be taken");
             }
         };
@@ -1150,7 +1169,7 @@ async fn steps(
             .expect("an installed attempt holds the write's ownership");
         // The worker's own I2 and its release cleanup take the same rows: a crash after the
         // receipt cannot lose them, and a caller that disappears is still covered.
-        let declared = declared.clone();
+        let declared = declared_rows.clone();
         let guard = PublicationGuard {
             lease,
             ownership,
@@ -1277,7 +1296,7 @@ async fn steps(
                 &operation,
                 services,
                 decided.as_ref(),
-                &declared,
+                &declared_rows,
             )
             .await);
             match super::git_job(store, {
@@ -1984,6 +2003,7 @@ async fn unwind(
     store: &GitDocumentStore,
     observed: &WriteIntent,
     held: Option<mindcore_knowledge::store::StoreOwnership>,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<()> {
     match sweep::release_holding(
         connection,
@@ -1992,6 +2012,7 @@ async fn unwind(
         held,
         sweep::FenceWait::Wait,
         None,
+        metadata,
     )
     .await
     {
@@ -5785,6 +5806,248 @@ mod tests {
             anchor_path(&fixture, "spec.eight").await.as_deref(),
             Some("docs/spec.eight"),
             "the retry repairs the row"
+        );
+    }
+
+    // The documented repair after a release: the decision and heads are durable in Git, while the
+    // intent was released and the claim and metadata rows are gone. The replay settles from that
+    // proof, restores the claim the reserved-prefix rule needs, and writes the declared rows. A
+    // reservation another request holds is never taken, and a direct write still meets the guard.
+    #[tokio::test]
+    async fn a_released_claim_is_restored_by_the_settlement_that_proves_the_publication() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-released-claim",
+            request_digest: &digest(73),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let declared = [
+            DeclaredAnchor {
+                collection: COLLECTION.to_string(),
+                entry_id: "spec.a".to_string(),
+                anchor: path_anchor("docs/spec.a"),
+            },
+            DeclaredAnchor {
+                collection: COLLECTION.to_string(),
+                entry_id: "spec.b".to_string(),
+                anchor: path_anchor("docs/spec.b"),
+            },
+        ];
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the batch",
+        );
+        let entries = |entry_id: &str| {
+            let connection = fixture.db.connection.clone();
+            let entry_id = entry_id.to_string();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM knowledge_entries \
+                     WHERE collection = ? AND entry_id = ?",
+                )
+                .bind(COLLECTION)
+                .bind(&entry_id)
+                .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
+                .await
+                .expect("the row count")
+            }
+        };
+
+        // The crash-after-publish state a lease expiry leaves: the decision and heads stay in Git,
+        // the receipt is unwritten, the intent is released, the claims and metadata rows are gone.
+        {
+            let mut lease = fixture.lease().await;
+            for statement in [
+                "UPDATE write_intents SET state = 'released', receipt = NULL, outcomes = NULL \
+                 WHERE principal_id = 'peer.acme' AND request_id = 'req-released-claim'",
+                "DELETE FROM knowledge_claims WHERE collection = 'mind_wren' \
+                 AND entry_id IN ('spec.a', 'spec.b')",
+                "DELETE FROM knowledge_entries WHERE collection = 'mind_wren' \
+                 AND entry_id IN ('spec.a', 'spec.b')",
+            ] {
+                sqlx::query(statement)
+                    .execute(&mut *lease)
+                    .await
+                    .expect("the crash state");
+            }
+        }
+        assert_eq!(entries("spec.a").await, 0);
+
+        // Without a settlement the reserved-prefix guard still refuses the row.
+        let (collection, entry) =
+            declared_metadata_row(COLLECTION, "spec.a", &declared).expect("the declared row");
+        let mut lease = fixture.lease().await;
+        let direct =
+            mindcore_sqlite::write_document_metadata_row_in(&mut lease, &collection, entry).await;
+        drop(lease);
+        let refused = expect_reject(direct, "a direct write with no claim");
+        assert_eq!(
+            refused.code,
+            SpokeRejectCode::InvalidInput,
+            "the reserved-prefix guard still refuses: {refused:?}"
+        );
+
+        // Another request's reservation is never taken: the replay refuses and leaves it in place.
+        {
+            let mut lease = fixture.lease().await;
+            expect_ok(
+                reserve_claim_row(
+                    &mut lease,
+                    "peer.other",
+                    "req-other",
+                    &ClaimTarget {
+                        collection: COLLECTION,
+                        entry_id: "spec.a",
+                    },
+                )
+                .await,
+                "the other reservation",
+            );
+        }
+        let contested = expect_reject(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the contested replay",
+        );
+        let other = expect_ok(
+            mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, "spec.a").await,
+            "the other claim",
+        );
+        assert_eq!(
+            other.map(|claim| (claim.state, claim.request_id)),
+            Some((ClaimState::Reserved, Some("req-other".to_string()))),
+            "the other request's reservation is untouched: {contested:?}"
+        );
+
+        // Release the other reservation: the same request's replay restores the claim and rows.
+        {
+            let mut lease = fixture.lease().await;
+            sqlx::query(
+                "DELETE FROM knowledge_claims WHERE collection = 'mind_wren' \
+                 AND entry_id = 'spec.a'",
+            )
+            .execute(&mut *lease)
+            .await
+            .expect("the released reservation");
+        }
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the repaired replay",
+        );
+        for (entry_id, path) in [("spec.a", "docs/spec.a"), ("spec.b", "docs/spec.b")] {
+            assert_eq!(
+                anchor_path(&fixture, entry_id).await.as_deref(),
+                Some(path),
+                "{entry_id} keeps its declared path"
+            );
+            let claim = expect_ok(
+                mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, entry_id)
+                    .await,
+                "the restored claim",
+            );
+            assert_eq!(
+                claim.map(|claim| claim.state),
+                Some(ClaimState::Published),
+                "{entry_id}'s claim is restored published"
+            );
+        }
+    }
+
+    // The release a retry or a refusal runs settles a publication the failed I2 left proven. It
+    // carries the declaration this call still holds, so the path is durable in that one recovery
+    // cycle — no later replay or reconciliation is needed to answer it.
+    #[tokio::test]
+    async fn a_release_settling_a_proven_publication_writes_the_declared_path() {
+        let fixture = fixture().await;
+        faults::arm("gate-i2-single:peer.acme/req-release-settle");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-release-settle",
+            request_digest: &digest(74),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let declared = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            anchor: path_anchor("docs/spec.a"),
+        }];
+        let reject = expect_reject(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the failed I2",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InternalError, "{reject:?}");
+        // The publication stands; the receipt and the declared row do not.
+        assert_eq!(head(&fixture, "spec.a").await.expect("the head").version, 1);
+        let rows = declared_metadata_for(&request.targets, &declared);
+        assert!(!rows.is_empty(), "the declaration carries a row");
+
+        let observed = row(&fixture, "req-release-settle").await;
+        let released = expect_ok(
+            super::sweep::release_holding(
+                &fixture.db.connection,
+                &fixture.store,
+                &observed,
+                None,
+                super::sweep::FenceWait::Wait,
+                None,
+                &rows,
+            )
+            .await,
+            "the release settlement",
+        );
+        assert!(matches!(released, Release::Settled), "{released:?}");
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await.as_deref(),
+            Some("docs/spec.a"),
+            "the release wrote the declaration it still held"
+        );
+        let claim = expect_ok(
+            mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, "spec.a").await,
+            "the claim",
+        );
+        assert_eq!(
+            claim.map(|claim| claim.state),
+            Some(ClaimState::Published),
+            "the release settlement published the claim"
         );
     }
 

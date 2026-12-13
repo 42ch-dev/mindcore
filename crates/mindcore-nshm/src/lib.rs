@@ -15,7 +15,11 @@ mod types;
 mod write;
 
 pub use error::{MindcoreRefusal, RefusalProbe, SpokeRejectCode};
-pub use production::{ProfileInput, ProfileView};
+pub use production::{
+    AdmittedDocument, DocumentImportRequest, DocumentImportResult, PassageRequest, PassageView,
+    ProfileInput, ProfileView, SourceDocumentInput, SourceDocumentView, SourceIdentity,
+    SourceIdentityQuery,
+};
 pub use reads::{
     CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
     KnowledgeListPageOptions, KnowledgeReadPlan, MemoryRecallPageView, MemoryRecordView,

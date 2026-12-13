@@ -15,9 +15,10 @@ use mindcore_runtime::ingest::perspective::{
     access_payload, access_schema, access_window, claim_review_schema, claim_schema,
     documents_payload, documents_review_payload, is_supported, journaled_access, record_access,
     validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
-    AccessQuote, AccessRecord, DocumentLeg, Perspective, PinnedDocument, ACCESS_WINDOW_BYTES,
-    CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK, MAX_DATE_QUOTE_BYTES,
-    MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS, METHODOLOGY_VERSION,
+    AccessQuote, AccessRecord, DocumentLeg, Perspective, PinnedDocument, ACCESS_PROMPT,
+    ACCESS_WINDOW_BYTES, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK,
+    MAX_DATE_QUOTE_BYTES, MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS,
+    METHODOLOGY_VERSION,
 };
 use mindcore_runtime::minds::ProfileInput;
 use mindcore_sqlite::ingest::{
@@ -466,6 +467,23 @@ fn the_access_call_sends_one_closed_payload_through_the_bounded_window() {
         schema["properties"]["anchors"]["maxItems"],
         json!(MAX_RECEIPT_ANCHORS)
     );
+    assert_eq!(
+        schema["properties"]["date_quote"]["maxLength"],
+        json!(MAX_DATE_QUOTE_BYTES)
+    );
+    // The prompt mirrors the same bounds and the one unique receipt date rule.
+    assert!(
+        ACCESS_PROMPT.contains("one to 8 quotations"),
+        "{ACCESS_PROMPT}"
+    );
+    assert!(
+        ACCESS_PROMPT.contains("at most 240 bytes"),
+        "{ACCESS_PROMPT}"
+    );
+    assert!(
+        ACCESS_PROMPT.contains("occurs exactly once in the whole document"),
+        "{ACCESS_PROMPT}"
+    );
 }
 
 #[test]
@@ -798,6 +816,68 @@ async fn a_missing_absent_or_ambiguous_receipt_is_refused_and_the_document_stays
         ok(access_checkpoints(journal.connection(), journal.key()).await).len(),
         1
     );
+}
+
+// A quote that repeats inside itself is two anchors, not one: the count is taken on every
+// character boundary, so "aa" in "aaa" is ambiguous, while one occurrence — at the document's
+// first or last byte — resolves to the exact span.
+#[tokio::test]
+async fn an_overlapping_repeat_is_ambiguous_while_edge_quotes_resolve() {
+    let corpus = Corpus::load();
+    let overlap_journal = journal(&corpus, &["D3"]).await;
+    let overlapping = "aaa 北北北 𝄞𝄞𝄞 tail";
+    let digest = digest_of(overlapping);
+    let reply =
+        |quote: &str| json!({ "access": "experienced", "anchors": [quote], "date_quote": null });
+    for quote in ["aa", "北北", "𝄞𝄞"] {
+        assert_invalid(
+            record_access(
+                overlap_journal.connection(),
+                overlap_journal.key(),
+                &source_id("overlap"),
+                &digest,
+                overlapping,
+                &reply(quote),
+            )
+            .await,
+            "occurs more than once",
+        );
+    }
+
+    let document = corpus.bytes("D3");
+    let digest = digest_of(&document);
+    let start = "# 站务会议纪要";
+    let first = journal(&corpus, &["D3"]).await;
+    let record = ok(record_access(
+        first.connection(),
+        first.key(),
+        &source_id("D3"),
+        &digest,
+        &document,
+        &reply(start),
+    )
+    .await);
+    assert_eq!(record.anchors.len(), 1);
+    assert_eq!(record.anchors[0].byte_start, 0);
+    assert_eq!(record.anchors[0].byte_end, start.len() as u64);
+
+    let end = "白湖科考站站务会";
+    let last = journal(&corpus, &["D3"]).await;
+    let record = ok(record_access(
+        last.connection(),
+        last.key(),
+        &source_id("D3"),
+        &digest,
+        &document,
+        &reply(end),
+    )
+    .await);
+    assert_eq!(record.anchors.len(), 1);
+    assert_eq!(
+        record.anchors[0].byte_start as usize,
+        document.len() - end.len()
+    );
+    assert_eq!(record.anchors[0].byte_end as usize, document.len());
 }
 
 #[tokio::test]
@@ -1144,8 +1224,35 @@ fn the_documents_call_sends_the_receipt_and_the_chunk() {
             "the reviewer schema declares {forbidden}"
         );
     }
-    assert!(DOCUMENTS_PROMPT.contains("as_of"));
-    assert!(DOCUMENTS_PROMPT.contains("prior"));
+    // The prompts mirror the claim, fact, prior and date bounds and rules the validators apply.
+    assert!(
+        DOCUMENTS_PROMPT.contains("at most 32 claims"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("one to 8 quotations"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("at most 8 ids"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("inside one of the facts you quote"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("document.date_quote"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("part of a longer number"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        !DOCUMENTS_PROMPT.contains("or from chunk_text"),
+        "the prompt must not advertise a date its validator refuses"
+    );
     assert!(CLAIM_REVIEW_PROMPT.contains("facts"));
 }
 
@@ -1388,13 +1495,16 @@ fn the_reviewer_decides_every_claim_once_and_cannot_replace_evidence() {
             "claims": [
                 corpus.claim("xt-m3", &["D3.4"], &[]),
                 corpus.claim("xt-k3", &["D3.5", "D3.6"], &[]),
+                corpus.claim("cy-m2", &["D3.2"], &[]),
             ]
         }),
         &leg,
         &[],
     ));
-    assert_eq!(claims.len(), 2);
+    assert_eq!(claims.len(), 3);
 
+    // The mixed reply uses the closed schema's exact shapes: accept and reject carry no
+    // replacement, and a revise carries its replacement inside `content`.
     let reviewed = ok(validate_claim_review(
         &json!({ "decisions": [
             { "index": 0, "action": "accept", "reason": "the minutes record it" },
@@ -1404,15 +1514,20 @@ fn the_reviewer_decides_every_claim_once_and_cannot_replace_evidence() {
                 "kind": "equipment",
                 "content": { "text": "柴油库存四十桶，可用到 12 月 5 日。" },
                 "reason": "the truer statement"
-            }
+            },
+            { "index": 2, "action": "reject", "reason": "the chunk does not support it" }
         ] }),
         &claims,
     ));
+    assert_eq!(reviewed.len(), 3);
     assert_eq!(reviewed[0].action(), ReviewAction::Accept);
     assert_eq!(reviewed[0].kind(), "observation");
     assert_eq!(reviewed[1].action(), ReviewAction::Revise);
     assert_eq!(reviewed[1].kind(), "equipment");
     assert_eq!(reviewed[1].text(), "柴油库存四十桶，可用到 12 月 5 日。");
+    assert_eq!(reviewed[2].action(), ReviewAction::Reject);
+    assert_eq!(reviewed[2].kind(), claims[2].kind());
+    assert_eq!(reviewed[2].text(), claims[2].text());
     // A revise never moves the facts, the date or the citations.
     assert_eq!(reviewed[1].claim().facts(), claims[1].facts());
     assert_eq!(reviewed[1].claim().as_of(), claims[1].as_of());
@@ -1421,43 +1536,67 @@ fn the_reviewer_decides_every_claim_once_and_cannot_replace_evidence() {
 
     let refusals = [
         (
-            json!({ "decisions": [{ "index": 0, "action": "accept", "reason": "ok" }] }),
-            "decisions for 2 claims",
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" }
+            ] }),
+            "decisions for 3 claims",
         ),
         (
             json!({ "decisions": [
                 { "index": 0, "action": "accept", "reason": "ok" },
-                { "index": 0, "action": "accept", "reason": "again" }
+                { "index": 0, "action": "accept", "reason": "again" },
+                { "index": 1, "action": "accept", "reason": "ok" }
             ] }),
             "more than once",
         ),
         (
             json!({ "decisions": [
                 { "index": 0, "action": "accept", "reason": "ok", "facts": ["x"] },
-                { "index": 1, "action": "accept", "reason": "ok" }
+                { "index": 1, "action": "accept", "reason": "ok" },
+                { "index": 2, "action": "accept", "reason": "ok" }
             ] }),
             "closed schema",
         ),
         (
             json!({ "decisions": [
                 { "index": 0, "action": "accept", "reason": "ok", "content": { "text": "x" } },
-                { "index": 1, "action": "accept", "reason": "ok" }
+                { "index": 1, "action": "accept", "reason": "ok" },
+                { "index": 2, "action": "accept", "reason": "ok" }
             ] }),
             "does not revise",
         ),
         (
             json!({ "decisions": [
                 { "index": 0, "action": "accept", "reason": "ok" },
-                { "index": 2, "action": "accept", "reason": "ok" }
+                { "index": 1, "action": "accept", "reason": "ok" },
+                { "index": 3, "action": "accept", "reason": "ok" }
             ] }),
             "which this chunk did not yield",
         ),
         (
             json!({ "decisions": [
                 { "index": 0, "action": "accept", "reason": "ok" },
-                { "index": 1, "action": "revise", "reason": "no text" }
+                { "index": 1, "action": "revise", "reason": "no text" },
+                { "index": 2, "action": "accept", "reason": "ok" }
             ] }),
             "no replacement text",
+        ),
+        (
+            // A bare top-level text is not a member of the closed schema.
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 1, "action": "revise", "text": "柴油库存四十桶。", "reason": "bare text" },
+                { "index": 2, "action": "accept", "reason": "ok" }
+            ] }),
+            "closed schema",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 1, "action": "revise", "content": { "text": "" }, "reason": "empty" },
+                { "index": 2, "action": "accept", "reason": "ok" }
+            ] }),
+            "empty replacement text",
         ),
     ];
     for (reply, expected) in refusals {
@@ -1879,5 +2018,23 @@ fn a_matching_quote_can_equal_its_source_and_empty_quotes_refuse() {
             &[],
         ),
         "no as_of date",
+    );
+}
+
+#[test]
+fn a_receipt_date_must_occur_exactly_once() {
+    let document = "记录 · 10 月 20 日\n\n再记 · 10 月 20 日\n";
+    let reject = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["记录"],
+            "date_quote": "10 月 20 日",
+        }),
+        document,
+    ));
+    assert!(
+        reject.message.contains("more than once"),
+        "{}",
+        reject.message
     );
 }
