@@ -1136,6 +1136,219 @@ async fn source_identities_report_presence_and_only_finished_settled_analysis() 
     assert_eq!(stable, analyzed);
 }
 
+const VISITOR: &str = "caller_visitor";
+
+/// Rewrites the document metadata row's disclosure so a test can model a per-entry hidden
+/// document: an `owner-private` row is visible only to its named owner.
+async fn set_metadata_disclosure(
+    connection: &ConnectionHandle,
+    collection: &str,
+    entry_id: &str,
+    disclosure: Option<&str>,
+    owner: Option<&str>,
+) {
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
+    .await
+    .expect("the metadata payload");
+    let mut entry: Value = serde_json::from_str(&payload).expect("the metadata entry");
+    entry["disclosure"] = disclosure.map(|value| json!(value)).unwrap_or(Value::Null);
+    entry["owner"] = owner.map(|value| json!(value)).unwrap_or(Value::Null);
+    sqlx::query(
+        "UPDATE knowledge_entries SET payload = ?, updated_at = ? \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(entry.to_string())
+    .bind("2026-12-14T00:00:00Z")
+    .bind(collection)
+    .bind(entry_id)
+    .execute(&mut *connection.acquire().await.expect("conn"))
+    .await
+    .expect("the rewritten metadata row");
+}
+
+// The analysis bit is answered only for content the caller may currently see: a document hidden
+// from a principal holding the Mind's `knowledge_read` answers exactly like content that does not
+// exist, and a hidden candidate never reaches the journal read. A visible document answers the
+// document-level bit even to a non-requester, and the answer names no run or requester.
+#[tokio::test]
+async fn source_identities_never_expose_analysis_of_a_document_the_caller_cannot_see() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    let collection = fixture.handle.row().knowledge.collection.clone();
+    ok(fixture
+        .handle
+        .import_source_documents("source-hidden-analysis", &[pathless(PLAIN)])
+        .await);
+    let settled = start_perspective_run(
+        &fixture,
+        "run-hidden-analysis",
+        &[(identity.entry_id.as_str(), 1, identity.digest.as_str())],
+        vec![journal_chunk(&identity.entry_id, 1, 0)],
+    )
+    .await;
+    settle_chunks(&fixture, "run-hidden-analysis", &settled, STATE_COMMITTED).await;
+    finish_run(&fixture, "run-hidden-analysis", STATE_COMPLETED).await;
+
+    // The owner sees the exact-content document and its settled analysis.
+    let owner_view = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(owner_view[0].present);
+    assert!(owner_view[0].analyzed);
+
+    // A second real principal holds only `knowledge_read` on the same Mind.
+    sqlx::query(
+        "INSERT INTO memory_grants \
+         (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+          shared_access, expires_at, revoked_at, revision, created_at) \
+         VALUES (?, ?, NULL, ?, '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, ?)",
+    )
+    .bind("grt_hidden_analysis_visitor")
+    .bind(&fixture.mind)
+    .bind(VISITOR)
+    .bind("2026-12-14T00:00:00Z")
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the visitor's read grant");
+    let visitor_principal: Principal = serde_json::from_value(json!({
+        "principal_id": VISITOR,
+        "extensions": {"mindcore": {"tenant": TENANT}},
+    }))
+    .expect("the visitor principal");
+    let visitor = ok(Mind::open_authenticated(
+        &fixture.store,
+        visitor_principal,
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+
+    // Hidden from the visitor: false/false, identical to content this Mind never stored.
+    set_metadata_disclosure(
+        &fixture.store.connection(),
+        &collection,
+        &identity.entry_id,
+        Some("owner-private"),
+        Some(OWNER),
+    )
+    .await;
+    let hidden = ok(visitor
+        .source_identities(&[pathless(PLAIN), pathless("never imported content\n")])
+        .await);
+    assert_eq!(hidden.len(), 2);
+    assert!(
+        !hidden[0].present && !hidden[0].analyzed,
+        "a hidden document answers present=false and analyzed=false"
+    );
+    assert_eq!(
+        (hidden[0].present, hidden[0].analyzed),
+        (hidden[1].present, hidden[1].analyzed),
+        "a hidden document is indistinguishable from an unseen one"
+    );
+    assert!(
+        matches!(
+            visitor.read_source_at(&identity.entry_id, None).await,
+            SpokeResult::Reject(_)
+        ),
+        "the hidden document's bytes are not readable either"
+    );
+    // The owner still sees the same document and its analysis.
+    let owner_again = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(owner_again[0].present && owner_again[0].analyzed);
+
+    // Visible to the visitor (a non-requester): the settled bit is document-level, and the answer
+    // carries no run id, requester or chunk identity.
+    set_metadata_disclosure(
+        &fixture.store.connection(),
+        &collection,
+        &identity.entry_id,
+        None,
+        None,
+    )
+    .await;
+    let visible = ok(visitor.source_identities(&[pathless(PLAIN)]).await);
+    assert!(visible[0].present);
+    assert!(
+        visible[0].analyzed,
+        "a visible shared document keeps the requester-independent settled bit"
+    );
+    let encoded = serde_json::to_value(&visible[0]).expect("the view encodes");
+    let mut keys: Vec<&str> = encoded
+        .as_object()
+        .expect("a view object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["analyzed", "digest", "entry_id", "present"],
+        "the projection never names a run or another requester"
+    );
+
+    // A retired disclosure record hides the document again, for the owner as well.
+    sqlx::query(
+        "UPDATE knowledge_entries SET revoked_at = ? WHERE collection = ? AND entry_id = ?",
+    )
+    .bind("2026-12-14T00:00:00Z")
+    .bind(&collection)
+    .bind(&identity.entry_id)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the retired metadata row");
+    for handle in [&fixture.handle, &visitor] {
+        let retired = ok(handle.source_identities(&[pathless(PLAIN)]).await);
+        assert!(
+            !retired[0].present && !retired[0].analyzed,
+            "a retired disclosure record reveals no analysis"
+        );
+    }
+    sqlx::query(
+        "UPDATE knowledge_entries SET revoked_at = NULL WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind(&identity.entry_id)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the restored metadata row");
+
+    // The tombstone state the gate reconciles to: a deleted head carries no metadata row (the
+    // reconcile removes it), so neither caller learns its analysis even though the journal still
+    // holds the settled run. The public delete needs the scoped serving composition, which this
+    // fixture does not build; the observable post-reconcile state is the row's removal.
+    sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
+        .bind(&collection)
+        .bind(&identity.entry_id)
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the tombstone's removed metadata row");
+    for handle in [&fixture.handle, &visitor] {
+        let deleted = ok(handle.source_identities(&[pathless(PLAIN)]).await);
+        assert!(
+            !deleted[0].present && !deleted[0].analyzed,
+            "a tombstoned document reveals no analysis"
+        );
+    }
+    let pins = [journal::SourcePin {
+        document_id: identity.entry_id.as_str(),
+        digest: identity.digest.as_str(),
+    }];
+    let still_settled = ok(journal::analyzed_sources(
+        &fixture.store.connection(),
+        &fixture.mind,
+        PERSPECTIVE_METHODOLOGY_VERSION,
+        &pins,
+    )
+    .await);
+    assert!(
+        still_settled.contains(&identity.entry_id),
+        "the journal still holds the settled run; only the disclosure boundary hides it"
+    );
+}
+
 // A frozen Mind keeps its read semantics: the identity projection and the current read still
 // answer, because freezing gates mutations rather than the reads that describe them.
 #[tokio::test]
