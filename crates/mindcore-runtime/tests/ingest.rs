@@ -669,7 +669,7 @@ async fn a_released_claim_repairs_the_same_import_and_keeps_both_paths() {
         .handle
         .import_source_documents(batch_id, &documents)
         .await);
-    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(imported.result.receipt.state, BatchState::Committed);
 
     // The crash state: the receipt was never written, the intent was released, and the claim and
     // metadata rows are gone.
@@ -707,7 +707,7 @@ async fn a_released_claim_repairs_the_same_import_and_keeps_both_paths() {
         .handle
         .import_source_documents(batch_id, &documents)
         .await);
-    assert_eq!(repaired.receipt.state, BatchState::Committed);
+    assert_eq!(repaired.result.receipt.state, BatchState::Committed);
 
     // Closed and reopened before any run: both paths and both exact payloads come back.
     drop(fixture.handle);
