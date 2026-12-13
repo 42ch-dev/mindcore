@@ -6,7 +6,7 @@
 import { Storage } from "nsh";
 import process from "process";
 import { dirname, join } from "path";
-import { startOmpHost, type OmpHost } from "./process";
+import { discoverModelsWithoutOverlay, startOmpHost, type OmpHost } from "./process";
 import { buildFrame, encodeFrame } from "./frame";
 
 const agentDir = process.env.PI_CODING_AGENT_DIR ?? "";
@@ -30,11 +30,15 @@ const roleRequest = {
     if (agentDir.length === 0) {
       throw new Error("PI_CODING_AGENT_DIR is not configured");
     }
+    const control = await discoverModelsWithoutOverlay({ dataDir, consent, thinking: "off" });
     host = await startOmpHost({ dataDir, consent, thinking: "off" });
     const frame = encodeFrame(buildFrame(roleRequest));
-    const first = await host.prompt(roleRequest, "role-1");
-    const second = await host.prompt(roleRequest, "role-2");
-    await Storage.setItem("boundary", JSON.stringify({ frame, prompts: [first, second] }));
+    const first = await host.prompt(roleRequest, "call-1");
+    const second = await host.prompt(roleRequest, "call-1");
+    await Storage.setItem(
+      "boundary",
+      JSON.stringify({ frame, control, prompts: [first, second] }),
+    );
   } catch (error) {
     await Storage.setItem("boundary", JSON.stringify({ error: String(error) }));
   } finally {

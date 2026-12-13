@@ -67,19 +67,22 @@ export function escapeAt(json: string): string {
 }
 
 /** Refuses anything omp could read as a mention or a command. */
-export function assertPromptMessage(message: string): void {
+export function assertPromptMessage(message: string, frame?: RoleFrame): void {
   if (!message.startsWith("{")) {
     throw new Error("the prompt is not one JSON document");
   }
   if (message.includes("@")) {
     throw new Error("the prompt still holds a literal @");
   }
-  JSON.parse(message);
+  const parsed: unknown = JSON.parse(message);
+  if (frame !== undefined && JSON.stringify(parsed) !== JSON.stringify(frame)) {
+    throw new Error("the prompt does not decode to the frame");
+  }
 }
 
-/** Encodes one frame for the stdin prompt field. */
+/** Encodes one frame for the stdin prompt field and proves the round trip. */
 export function encodeFrame(frame: RoleFrame): string {
   const message = escapeAt(JSON.stringify(frame));
-  assertPromptMessage(message);
+  assertPromptMessage(message, frame);
   return message;
 }

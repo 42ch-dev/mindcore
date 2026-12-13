@@ -378,7 +378,7 @@ try {
     const probe = await runAsync(nsh, ["test", testFile], {
       cwd: stagedApp,
       env: probeEnv,
-      timeout: 300_000,
+      timeout: 480_000,
     });
     const output = `${probe.stdout ?? ""}${probe.stderr ?? ""}`;
     console.log(tail(output, 2000));

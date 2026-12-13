@@ -50,6 +50,17 @@ test("refuses a missing first chunk and a repeated index", () => {
   expect(() => assembler.pushLine(chunk("dup", 0, 2, 4, "y"))).toThrow();
 });
 
+test("refuses a line past the line budget", () => {
+  const assembler = new FrameAssembler({ maxLineBytes: 4 });
+  expect(() => assembler.pushLine("12345")).toThrow("line exceeds");
+});
+
+test("refuses too many pending chunk ids", () => {
+  const assembler = new FrameAssembler({ maxPendingChunks: 1 });
+  expect(assembler.pushLine(chunk("a", 0, 2, 4, "x"))).toEqual([]);
+  expect(() => assembler.pushLine(chunk("b", 0, 2, 4, "x"))).toThrow("too many pending");
+});
+
 test("refuses a wrong byte length and a malformed line", () => {
   const assembler = new FrameAssembler();
   expect(() => assembler.pushLine(chunk("short", 0, 1, 99, "x"))).toThrow();

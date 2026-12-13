@@ -34,16 +34,30 @@ function nonNegative(value: unknown, name: string): number {
   return value;
 }
 
+export const MAX_LINE_BYTES = 1024 * 1024;
+export const MAX_PENDING_CHUNKS = 64;
+
 export class FrameAssembler {
   private readonly maxReassembledBytes: number;
+  private readonly maxLineBytes: number;
+  private readonly maxPendingChunks: number;
   private readonly pending = new Map<string, PendingChunk>();
 
-  constructor(options?: { maxReassembledBytes?: number }) {
+  constructor(options?: {
+    maxReassembledBytes?: number;
+    maxLineBytes?: number;
+    maxPendingChunks?: number;
+  }) {
     this.maxReassembledBytes = options?.maxReassembledBytes ?? MAX_REASSEMBLED_BYTES;
+    this.maxLineBytes = options?.maxLineBytes ?? MAX_LINE_BYTES;
+    this.maxPendingChunks = options?.maxPendingChunks ?? MAX_PENDING_CHUNKS;
   }
 
   /** Accepts one complete stdout line and returns every frame it completes. */
   pushLine(line: string): JsonFrame[] {
+    if (Buffer.byteLength(line, "utf8") > this.maxLineBytes) {
+      throw new FrameOverflowError("the RPC line exceeds the byte limit");
+    }
     const parsed = object(JSON.parse(line));
     if (parsed === null) {
       throw new Error("an RPC line is not a JSON object");
@@ -77,6 +91,9 @@ export class FrameAssembler {
     } else {
       if (index !== 0) {
         throw new Error("rpc_chunk does not start at index 0");
+      }
+      if (this.pending.size >= this.maxPendingChunks) {
+        throw new FrameOverflowError("too many pending RPC frames");
       }
       chunk = { count, byteLength, nextIndex: 0, chunks: [], total: 0 };
       this.pending.set(chunkId, chunk);

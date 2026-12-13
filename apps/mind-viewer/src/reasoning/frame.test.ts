@@ -47,6 +47,13 @@ test("a message that would not start with { is not a prompt", () => {
   expect(() => assertPromptMessage('{"a":"\\u0040"}')).not.toThrow();
 });
 
+test("assertPromptMessage proves the message decodes to the frame", () => {
+  const value = { a: "@", b: "\\@", c: "记忆" };
+  const message = escapeAt(JSON.stringify(value));
+  expect(() => assertPromptMessage(message, value)).not.toThrow();
+  expect(() => assertPromptMessage('{"a":"x"}', value)).toThrow("does not decode");
+});
+
 test("encodeFrame produces one exact JSON document", () => {
   const built = buildFrame({
     systemPrompt: "return the loopback fixture JSON",
