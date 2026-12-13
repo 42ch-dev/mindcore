@@ -862,7 +862,7 @@ impl Mind {
             SpokeResult::Ok(digest) => digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let chunks = match chunk_sources(&sources) {
+        let chunks = match chunk_sources(&sources, CHUNK_VERSION) {
             SpokeResult::Ok(chunks) => chunks,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -3985,8 +3985,14 @@ struct VerifiedSource {
     bytes: String,
 }
 
-/// The chunking scheme the run's spans and identities are fixed under.
+/// The chunking scheme the v1 run's spans and identities are fixed under.
 pub const CHUNK_VERSION: &str = "utf8-lines-v1";
+
+/// The chunking scheme a fresh production run fixes: adjacent complete lines gathered greedily up
+/// to the byte target, so evidence that spans lines in a short document stays citable within one
+/// chunk instead of being split at its first newline. Its partition differs from [`CHUNK_VERSION`],
+/// so it has its own identity and never reinterprets a v1 run's stored spans.
+pub(crate) const PRODUCTION_CHUNK_VERSION: &str = "utf8-window-v1";
 
 /// The byte target a chunk is cut at when a line crosses it.
 const CHUNK_TARGET: usize = 4096;
@@ -4016,12 +4022,17 @@ fn manifest_of(request: &StartIngest, sources: &[VerifiedSource]) -> IngestManif
     }
 }
 
-/// Every source's chunks, in declared document order and one running ordinal.
-fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
+/// Every source's chunks under one recorded scheme, in declared document order and one running
+/// ordinal. A scheme this build does not serve is refused rather than reproduced by another rule.
+fn chunk_sources(sources: &[VerifiedSource], chunk_version: &str) -> SpokeResult<Vec<IngestChunk>> {
     let mut chunks = Vec::new();
     for source in sources {
         let bytes = source.bytes.as_bytes();
-        for (start, end) in spans(&source.bytes) {
+        let spans = match spans(chunk_version, &source.bytes) {
+            SpokeResult::Ok(spans) => spans,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        for (start, end) in spans {
             let Ok(ordinal) = u32::try_from(chunks.len()) else {
                 return invalid("the run needs more chunks than the journal can order");
             };
@@ -4033,6 +4044,7 @@ fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
                 start,
                 end,
                 &digest,
+                chunk_version,
             ) {
                 SpokeResult::Ok(chunk_id) => chunk_id,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -4055,12 +4067,19 @@ fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
     SpokeResult::Ok(chunks)
 }
 
-/// The half-open byte spans of one source body under [`CHUNK_VERSION`].
-///
-/// The first newline in the window ends a chunk and stays in it; a line whose newline falls beyond
-/// the target is cut at the last code-point boundary at or before it, so no span splits a UTF-8
-/// code point and the spans cover `0..bytes.len()` with no gap or overlap.
-fn spans(bytes: &str) -> Vec<(usize, usize)> {
+/// The half-open byte spans of one source body under one recorded scheme.
+fn spans(chunk_version: &str, bytes: &str) -> SpokeResult<Vec<(usize, usize)>> {
+    match chunk_version {
+        CHUNK_VERSION => SpokeResult::Ok(line_spans(bytes)),
+        PRODUCTION_CHUNK_VERSION => SpokeResult::Ok(window_spans(bytes)),
+        other => invalid(format!("chunking {other} is not served by this runtime")),
+    }
+}
+
+/// The v1 spans: the first newline in the window ends a chunk and stays in it; a line whose
+/// newline falls beyond the target is cut at the last code-point boundary at or before it, so no
+/// span splits a UTF-8 code point and the spans cover `0..bytes.len()` with no gap or overlap.
+fn line_spans(bytes: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut start = 0;
     while start < bytes.len() {
@@ -4086,6 +4105,40 @@ fn spans(bytes: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// The production spans: the largest run of adjacent complete lines that fits the target, the
+/// whole body once what remains fits, and a line longer than a whole window cut at the last
+/// code-point boundary at or before the target. Every line break, CRLF included, stays inside its
+/// chunk and every byte is kept, so the spans still cover `0..bytes.len()` with no gap or overlap.
+fn window_spans(bytes: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let limit = (start + CHUNK_TARGET).min(bytes.len());
+        let end = if limit == bytes.len() {
+            limit
+        } else {
+            match bytes.as_bytes()[start..limit]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+            {
+                // Complete lines only: the partial line past the last newline waits for the next
+                // window rather than being cut into mid-line.
+                Some(offset) => start + offset + 1,
+                None => {
+                    let mut end = limit;
+                    while !bytes.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    end
+                }
+            }
+        };
+        spans.push((start, end));
+        start = end;
+    }
+    spans
+}
+
 /// The versioned chunk identity: `chunk_` plus the JCS SHA-256 of the span's coordinates.
 fn chunk_identity(
     document_id: &str,
@@ -4094,6 +4147,7 @@ fn chunk_identity(
     start: usize,
     end: usize,
     digest: &str,
+    chunk_version: &str,
 ) -> SpokeResult<String> {
     match jcs_sha256_hex(&json!({
         "document_id": document_id,
@@ -4102,7 +4156,7 @@ fn chunk_identity(
         "start": start,
         "end": end,
         "digest": digest,
-        "chunk_version": CHUNK_VERSION,
+        "chunk_version": chunk_version,
     })) {
         SpokeResult::Ok(digest) => SpokeResult::Ok(format!("chunk_{digest}")),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
