@@ -72,6 +72,10 @@ export interface BaselineCase {
   view: string;
   reason: string;
   document?: string;
+  documents?: string[];
+  none?: string[];
+  anchors?: string[];
+  seed?: string;
   claim?: string;
   span?: string;
   judgment?: string;
@@ -612,65 +616,19 @@ export function refusalReason(refusal: MindcoreRefusal): string | undefined {
   return memberText(refusal.details, "reason");
 }
 
-/** The settlement provenance one settled view carries, wherever its anchor nests it. */
-export function provenanceOf(settled: unknown): {
-  sourceId: string | null;
-  quoteSpan: Record<string, unknown>;
-} {
-  const sourceId = findText(settled, "source_id");
-  const quoteSpan = findObject(settled, "quote_span");
-  if (!quoteSpan) {
-    throw new Error(`the settled item carries no quote span: ${JSON.stringify(settled)}`);
-  }
-  return { sourceId, quoteSpan };
-}
-
-function findText(value: unknown, name: string): string | null {
-  const object = objectOf(value);
-  if (object) {
-    const found = object[name];
-    if (typeof found === "string") {
-      return found;
-    }
-    for (const nested of Object.values(object)) {
-      const text = findText(nested, name);
-      if (text !== null) {
-        return text;
-      }
-    }
-    return null;
-  }
-  for (const nested of arrayOf(value)) {
-    const text = findText(nested, name);
-    if (text !== null) {
-      return text;
-    }
-  }
-  return null;
-}
-
-function findObject(value: unknown, name: string): Record<string, unknown> | null {
-  const object = objectOf(value);
-  if (object) {
-    const found = objectOf(object[name]);
-    if (found) {
-      return found;
-    }
-    for (const nested of Object.values(object)) {
-      const hit = findObject(nested, name);
-      if (hit) {
-        return hit;
-      }
-    }
-    return null;
-  }
-  for (const nested of arrayOf(value)) {
-    const hit = findObject(nested, name);
-    if (hit) {
-      return hit;
-    }
-  }
-  return null;
+/** The settlement extension must itself carry the facts checked against the annotation. */
+function assertSettlement(
+  anchor: unknown,
+  item: BaselineItem,
+  evidence: NonNullable<KnowledgeEntryView["evidence"]>,
+): void {
+  const quote = member(anchor, "extensions", "mindcore", "quote_span");
+  const first = evidence[0];
+  expect(memberText(anchor, "source_id")).toBe(first.documentId);
+  expect(member(quote, "byte_start")).toBe(first.byteStart);
+  expect(member(quote, "byte_end")).toBe(first.byteEnd);
+  expect(member(quote, "as_of")).toBe(item.date);
+  expect(member(quote, "facts")).toEqual(evidence);
 }
 
 /** One committed judgment as `cognitionRead` answers it, found by its annotated statement. */
@@ -776,12 +734,8 @@ export async function assertKnowledgeItem(
   for (const factId of item.facts) {
     await assertPassage(handle, entryId, 1, spanOf(factId).span);
   }
-  const provenance = provenanceOf(entry.sourceAnchor ?? entry);
-  const first = spanOf(item.facts[0]).span;
-  expect(provenance.sourceId).toBe(entryId);
-  expect(provenance.quoteSpan.byte_start).toBe(first.start);
-  expect(provenance.quoteSpan.byte_end).toBe(first.end);
-  expect(provenance.quoteSpan.as_of).toBe(item.date);
+  expect(memberText(entry.sourceAnchor, "extensions", "mindcore", "source_id")).toBe(entryId);
+  assertSettlement(entry.sourceAnchor, item, evidence);
 }
 
 /**
@@ -917,12 +871,9 @@ export async function assertMemoryItem(
   for (const factId of item.facts) {
     await assertPassage(handle, entryId, 1, spanOf(factId).span);
   }
-  const provenance = provenanceOf(record.provenance);
-  const first = spanOf(item.facts[0]).span;
-  expect(provenance.sourceId).toBe(entryId);
-  expect(provenance.quoteSpan.byte_start).toBe(first.start);
-  expect(provenance.quoteSpan.byte_end).toBe(first.end);
-  expect(provenance.quoteSpan.as_of).toBe(item.date);
+  const anchors = arrayOf(member(record.provenance, "anchors"));
+  expect(anchors).toHaveLength(1);
+  assertSettlement(anchors[0], item, evidence);
 }
 
 export { BASELINE };
