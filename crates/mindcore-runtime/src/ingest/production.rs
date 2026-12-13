@@ -125,7 +125,8 @@ impl Mind {
     /// A replay adopts the partition strategy the journaled row recorded, once that row is
     /// validated against this build: a caller retrying an admitted run with the same ordered
     /// selection and note answers that run even after fresh runs partition differently. Every
-    /// other difference still conflicts, and a row this build cannot serve is never adopted.
+    /// other difference still conflicts, and a row this build cannot decode or serve answers its
+    /// own refusal. The v1 contract owns its own run ids, so its rows keep answering conflicts.
     pub(crate) async fn start_production_run(
         &self,
         request: &StartProduction<'_>,
@@ -182,13 +183,18 @@ impl Mind {
         };
         // A replay answers the journal's own partition: the persisted, validated scheme decides
         // how this selection is cut, so a newer fresh rule alone never turns an old run id into a
-        // conflict. A row this build cannot serve keeps the fresh scheme, and the journal's digest
-        // comparison then refuses it instead of adopting anything the store did not record.
+        // conflict. A row this build cannot decode or serve keeps its own refusal instead of being
+        // masked as one, while a v1 row owns the id and answers the conflict.
         let chunk_version = match existing.as_ref() {
-            Some(run) => match production_manifest(run.manifest.clone()) {
-                SpokeResult::Ok(journaled) => journaled.chunk_version,
-                SpokeResult::Reject(_) => PRODUCTION_CHUNK_VERSION.to_owned(),
-            },
+            Some(run) => {
+                if v1_run(&run.manifest) {
+                    return conflict(run.run_id.as_str());
+                }
+                match production_manifest(run.manifest.clone()) {
+                    SpokeResult::Ok(journaled) => journaled.chunk_version,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
             None => PRODUCTION_CHUNK_VERSION.to_owned(),
         };
         let manifest = ProductionManifest {
@@ -539,6 +545,15 @@ pub(super) async fn production_open(
         Ok(Some(_)) => SpokeResult::Ok(()),
         Ok(None) | Err(_) => internal("the Mind's space could not be read"),
     }
+}
+
+/// Whether a journaled row is the v1 contract's: that driver owns its run ids, so this start
+/// answers the journal's conflict for them rather than that row's schema error.
+fn v1_run(value: &Value) -> bool {
+    value
+        .get("methodology_version")
+        .and_then(Value::as_str)
+        .is_some_and(|methodology| methodology == super::methodology::METHODOLOGY_VERSION)
 }
 
 /// The journaled run as its canonical manifest, refusing a methodology or chunking scheme this
