@@ -36,7 +36,7 @@ pub(crate) async fn write_document_metadata_in(
             Some(details),
         );
     }
-    mindcore_sqlite::write_document_metadata_row_in(&mut **transaction, collection, entry).await
+    mindcore_sqlite::write_document_metadata_row_in(transaction, collection, entry).await
 }
 
 /// The same removal on a transaction the caller owns, for step 8's fenced pair.

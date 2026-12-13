@@ -46,7 +46,7 @@ pub(crate) async fn insert_record(
     append_prior_shape: Option<i64>,
 ) -> SpokeResult<()> {
     insert_record_in(
-        &mut **tx,
+        tx,
         collection,
         entry_id,
         append_seq,
