@@ -58,7 +58,8 @@ mod production_step;
 mod production_step_tests;
 pub use production_step::{
     DocumentProgress, DocumentProgressState, IngestRole, IngestRunSummary, IngestStatusView,
-    IngestStep, ProductionStart, RoleReply, RoleRequest, RunContributions,
+    IngestStep, ProductionPinsStart, ProductionStart, RoleReply, RoleRequest, RunContributions,
+    SourcePin,
 };
 #[cfg(test)]
 mod production_tests;
