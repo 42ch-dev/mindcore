@@ -20,7 +20,7 @@ impl<'a> Session<'a> {
                 document_id: document.document_id.clone(),
                 version: document.version,
                 path: document.path.clone(),
-                state: self.document_state(document),
+                state: self.document_state(document)?,
             });
         }
         let settled = documents
@@ -37,24 +37,26 @@ impl<'a> Session<'a> {
     }
 
     /// One document's state: nothing to infer, uncertain, failed, settled or still pending.
-    fn document_state(&self, document: &DocumentPlan) -> DocumentProgressState {
-        let record = match self.access_record(document) {
-            Ok(record) => record,
-            Err(_) => return DocumentProgressState::Failed,
-        };
-        let Some(record) = record else {
+    ///
+    /// A journal row that no longer resolves is refused, exactly as the step refuses it: a corrupt
+    /// receipt is not a failed document the caller could continue past.
+    fn document_state(
+        &self,
+        document: &DocumentPlan,
+    ) -> Result<DocumentProgressState, SpokeReject> {
+        let Some(record) = self.access_record(document)? else {
             let failed = document
                 .chunks
                 .iter()
                 .any(|chunk| chunk.state == journal::STATE_FAILED);
-            return if failed {
+            return Ok(if failed {
                 DocumentProgressState::Uncertain
             } else {
                 DocumentProgressState::Pending
-            };
+            });
         };
         if record.access == AccessDecision::None {
-            return DocumentProgressState::NothingToInfer;
+            return Ok(DocumentProgressState::NothingToInfer);
         }
         let mut committed = false;
         let mut failed = false;
@@ -84,46 +86,44 @@ impl<'a> Session<'a> {
             }
         }
         if uncertain {
-            return DocumentProgressState::Uncertain;
+            return Ok(DocumentProgressState::Uncertain);
         }
         if failed {
-            return DocumentProgressState::Failed;
+            return Ok(DocumentProgressState::Failed);
         }
         if pending {
-            return DocumentProgressState::Pending;
+            return Ok(DocumentProgressState::Pending);
         }
-        if committed {
+        Ok(if committed {
             DocumentProgressState::Settled
         } else {
             DocumentProgressState::NothingToInfer
-        }
+        })
     }
 
     /// The terminal report this run persists, derived only from what the journal holds.
-    fn report(&self, state: &str) -> Value {
-        let documents: Vec<Value> = self
-            .documents
-            .iter()
-            .map(|document| {
-                json!({
-                    "document_id": document.document_id,
-                    "version": document.version,
-                    "state": self.document_state(document),
-                })
-            })
-            .collect();
-        json!({
+    fn report(&self, state: &str) -> Result<Value, SpokeReject> {
+        let mut documents = Vec::with_capacity(self.documents.len());
+        let mut settled = 0usize;
+        for document in &self.documents {
+            let document_state = self.document_state(document)?;
+            if document_state == DocumentProgressState::Settled {
+                settled += 1;
+            }
+            documents.push(json!({
+                "document_id": document.document_id,
+                "version": document.version,
+                "state": document_state,
+            }));
+        }
+        Ok(json!({
             "run_id": self.run.run_id,
             "methodology": METHODOLOGY_VERSION,
             "state": state,
             "total_documents": self.documents.len(),
-            "settled_documents": self
-                .documents
-                .iter()
-                .filter(|document| self.document_state(document) == DocumentProgressState::Settled)
-                .count(),
+            "settled_documents": settled,
             "documents": documents,
-        })
+        }))
     }
 
     /// Close the run: every document is settled or nothing to infer (a deterministic failure
@@ -162,7 +162,7 @@ impl<'a> Session<'a> {
         } else {
             journal::STATE_COMPLETED
         };
-        let report = self.report(state);
+        let report = self.report(state)?;
         let (space, requester, run_id) = self.key_parts();
         match journal::finish(
             &self.authority.connection,

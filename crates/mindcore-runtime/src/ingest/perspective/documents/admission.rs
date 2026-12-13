@@ -35,10 +35,6 @@ struct SettledEvidence {
     facts: Vec<EvidenceRef>,
 }
 
-/// The staged handoff surface: the per-call driver in its own checkout is the production caller
-/// of both entry points and removes this allow when it lands. No other item in this module is
-/// suppressed, so a dead helper still fails a `-D warnings` build.
-#[allow(dead_code)]
 impl AdmittedItem {
     /// The most recently settled citable items of this Mind, memory and knowledge together.
     ///

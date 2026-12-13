@@ -741,7 +741,7 @@ async fn an_explicit_policy_without_a_bound_handle_is_refused_before_the_journal
     let rejected = refused(
         fixture
             .handle
-            .start_production(&StartProduction {
+            .start_production_run(&StartProduction {
                 run_id: "run.unbound",
                 sources: ProductionSources::Import(&imported),
                 source_note: None,
@@ -759,7 +759,7 @@ async fn an_explicit_policy_without_a_bound_handle_is_refused_before_the_journal
 
     let started = ok(fixture
         .handle
-        .start_production(&start(
+        .start_production_run(&start(
             "run.unbound",
             ProductionSources::Import(&imported),
             None,
@@ -797,7 +797,7 @@ async fn an_explicit_matching_policy_starts_and_reopens_under_a_fresh_bound_hand
     };
     let start_handle = fixture.reopen_with(providers(bound.clone())).await;
     let started = ok(start_handle
-        .start_production(&StartProduction {
+        .start_production_run(&StartProduction {
             run_id: "run.compatible",
             sources: ProductionSources::Import(&imported),
             source_note: None,

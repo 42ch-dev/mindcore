@@ -43,15 +43,12 @@ use crate::Mind;
 
 /// The most characters one batch note may carry. The note is journaled once and rendered into
 /// every payload, so it is bounded before it can enter either.
-#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 pub(crate) const MAX_SOURCE_NOTE_CHARS: usize = 500;
 
 /// `details.reason` of the refusal a Mind whose profile was never saved answers.
-#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 pub(crate) const PROFILE_ABSENT: &str = "PROFILE_ABSENT";
 
 /// One source the caller selected, already authorized and read at an exact document version.
-#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProductionPin<'a> {
     pub document_id: &'a str,
@@ -61,7 +58,6 @@ pub(crate) struct ProductionPin<'a> {
 
 /// The ordered source selection a run starts from: the import result that committed exactly these
 /// documents, or the same ordered documents as pins after a reopen.
-#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ProductionSources<'a> {
     Import(&'a DocumentImportResult),
@@ -73,7 +69,6 @@ pub(crate) enum ProductionSources<'a> {
 /// One internal start request. The host's `startProduction` resolves its own DTO into this. The
 /// settlement policy must be the handle's own bound policy when it supplies one; an unbound
 /// handle records none, so a supplied descriptor there is refused before the journal.
-#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StartProduction<'a> {
     pub run_id: &'a str,
@@ -85,7 +80,6 @@ pub(crate) struct StartProduction<'a> {
 /// The immutable manifest one production run journals. It names the methodology, the saved
 /// profile and its subject, the batch note, the settlement policy the run binds (when one is
 /// bound), the chunking scheme and the exact ordered source versions.
-#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProductionManifest {
@@ -103,7 +97,6 @@ pub(crate) struct ProductionManifest {
 /// One started or recovered run: what the driver needs to continue it and nothing a provider
 /// answered. `chunks` are the journal's own rows in ordinal order and `report` is the journal's
 /// persisted terminal report, when the run wrote one.
-#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProductionRun {
     pub run_id: String,
@@ -115,7 +108,6 @@ pub(crate) struct ProductionRun {
 }
 
 /// One run as the caller-scoped, bounded discovery answers it.
-#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProductionRunSummary {
     pub run_id: String,
@@ -249,7 +241,6 @@ impl Mind {
     /// bound settlement policy must be the one it bound, every pin must still resolve to the same
     /// version and bytes, and every chunk must still cut from those bytes. The driver then
     /// continues from the journal, never from a re-derived request.
-    #[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
     pub(crate) async fn recover_production(&self, run_id: &str) -> SpokeResult<ProductionRun> {
         let (_, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
@@ -322,7 +313,6 @@ impl Mind {
     /// newest first, and another requester's runs are never among them. Each manifest is decoded
     /// leniently, so a stored v1 run lists with its own methodology and no profile digest instead
     /// of failing the whole listing.
-    #[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
     pub(crate) async fn production_runs(&self) -> SpokeResult<Vec<ProductionRunSummary>> {
         let Some(port) = self.knowledge_port() else {
             return super::refuse();
