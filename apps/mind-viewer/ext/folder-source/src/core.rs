@@ -7,7 +7,7 @@
 //! from that handle with `O_NOFOLLOW`, so a link, a component swapped for one
 //! and a `..` or absolute name are refused here rather than narrowed later.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Result as IoResult};
@@ -87,6 +87,10 @@ fn bounded(
 }
 
 /// Why a listing kept an entry out.
+///
+/// The byte bounds are not here: a listing charges nothing, and `read` answers
+/// `TOO_LARGE` or `BUDGET_EXHAUSTED` for a file it will not hand over, after
+/// the caller has applied its own name policy to the listed paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     /// A link, at any level below the selection.
@@ -96,10 +100,6 @@ pub enum Reason {
     Depth,
     /// The entry bound: the walk stopped and `Listing::truncated` is set.
     Entries,
-    /// A file larger than the per-file bound.
-    Size,
-    /// A file the byte budget could not fit, applied in the listing's own order.
-    Total,
     /// A directory entry that is no regular file: a socket, a device, a fifo.
     NotFile,
     /// A name that is no UTF-8, so `read` could not name it.
@@ -115,8 +115,6 @@ impl Reason {
             Self::Link => "link",
             Self::Depth => "depth",
             Self::Entries => "entries",
-            Self::Size => "size",
-            Self::Total => "total",
             Self::NotFile => "not_file",
             Self::NotUtf8 => "not_utf8",
             Self::Unreadable => "unreadable",
@@ -139,8 +137,10 @@ pub struct Entry {
 /// What one walk of the selection answered.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
-    /// The entries, sorted by [`Entry::path`] so folder and ZIP intake agree;
-    /// the byte budget is applied in this order.
+    /// The entries, sorted by [`Entry::path`] so folder and ZIP intake agree.
+    ///
+    /// A listing charges no bytes: `read` answers the bounds, in the order the
+    /// caller reads, so a caller that refuses a name never pays for its body.
     pub entries: Vec<Entry>,
     /// Whether the entry bound stopped the walk before the folder ended.
     pub truncated: bool,
@@ -206,6 +206,22 @@ impl Failure {
             message: format!("cannot read `{name}`: {error}"),
         }
     }
+
+    /// The listed file is larger than the per-file bound, so it was not read.
+    fn too_large(name: &str, size: u64, cap: u64) -> Self {
+        Self {
+            code: "TOO_LARGE",
+            message: format!("`{name}` is {size} bytes, past the {cap}-byte per-file bound"),
+        }
+    }
+
+    /// Reading the listed file would pass the batch's byte bound.
+    fn budget_exhausted(name: &str, cap: u64) -> Self {
+        Self {
+            code: "BUDGET_EXHAUSTED",
+            message: format!("reading `{name}` would pass the {cap}-byte batch bound"),
+        }
+    }
 }
 
 /// One picked folder: the handle the pick opened, the limits it fixed and the
@@ -217,6 +233,11 @@ pub struct Folder {
     /// Every file the last listing answered, with the identity and size `read`
     /// verifies before it returns bytes.
     answered: BTreeMap<String, Stat>,
+    /// The files this listing's `read` has already charged, so a second read of
+    /// the same file is not charged again.
+    charged: BTreeSet<String>,
+    /// The bytes this listing's reads have charged so far.
+    total: u64,
 }
 
 impl Folder {
@@ -238,21 +259,27 @@ impl Folder {
             root,
             limits,
             answered: BTreeMap::new(),
+            charged: BTreeSet::new(),
+            total: 0,
         })
     }
 
     /// Walks the whole folder within the pick's limits and answers every entry.
     ///
+    /// No body is read and no byte is charged here: the per-file and batch
+    /// bounds are `read`'s, so a caller's name policy decides which files are
+    /// worth reading before any of them is paid for.
+    ///
     /// `stop` is polled before every entry: once it answers `true` the walk
     /// answers [`Failure::closed`] and the previous listing stays readable.
     /// A second complete call replaces what the first answered, so a name this
-    /// listing no longer holds is no longer readable.
+    /// listing no longer holds is no longer readable, and the batch's charge
+    /// starts again.
     pub fn list(&mut self, stop: &(dyn Fn() -> bool + Sync)) -> Result<Listing, Failure> {
         let mut walk = Walk {
             limits: self.limits,
             entries: Vec::new(),
             stats: BTreeMap::new(),
-            answered: BTreeMap::new(),
         };
         let end = walk
             .directory(&self.root, "", 0, stop)
@@ -263,12 +290,11 @@ impl Folder {
         if end == WalkEnd::Cancelled {
             return Err(Failure::closed());
         }
-        // The order is fixed before the byte budget is applied, so the same
-        // folder answers the same files however its entries are enumerated.
         walk.entries
             .sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        walk.settle();
-        self.answered = walk.answered;
+        self.answered = walk.stats;
+        self.charged.clear();
+        self.total = 0;
         Ok(Listing {
             entries: walk.entries,
             truncated: end == WalkEnd::Truncated,
@@ -286,7 +312,12 @@ impl Folder {
     /// identity and size. That is metadata, not byte identity: a file rewritten
     /// in place to the same size is answered with its current bytes, and the
     /// caller that imports those bytes checks their content.
-    pub fn read(&self, name: &str) -> Result<Vec<u8>, Failure> {
+    ///
+    /// The bounds are here, not in the listing: a file past the per-file bound
+    /// answers `TOO_LARGE` and one whose bytes would pass the batch's bound
+    /// answers `BUDGET_EXHAUSTED`, both before any allocation or read. Reading
+    /// the same file again answers its bytes without charging twice.
+    pub fn read(&mut self, name: &str) -> Result<Vec<u8>, Failure> {
         if !is_entry_name(name) {
             return Err(Failure::invalid(
                 "`read` takes one entry name `list` answered, never a path",
@@ -304,12 +335,26 @@ impl Folder {
         {
             return Err(Failure::changed(name));
         }
-        let size = usize::try_from(opened.st_size).map_err(|_| Failure::changed(name))?;
+        let size = u64::try_from(opened.st_size).unwrap_or(u64::MAX);
+        let charged = self.charged.contains(name);
+        if !charged {
+            if size > self.limits.max_file_bytes {
+                return Err(Failure::too_large(name, size, self.limits.max_file_bytes));
+            }
+            if self.total.saturating_add(size) > self.limits.max_total_bytes {
+                return Err(Failure::budget_exhausted(name, self.limits.max_total_bytes));
+            }
+        }
+        let length = usize::try_from(size).map_err(|_| Failure::changed(name))?;
         // Exactly the size the listing answered: one allocation, no growth.
-        let mut bytes = vec![0_u8; size];
+        let mut bytes = vec![0_u8; length];
         File::from(file)
             .read_exact(&mut bytes)
             .map_err(|error| Failure::read_failed(name, error))?;
+        if !charged {
+            self.charged.insert(name.to_owned());
+            self.total += size;
+        }
         Ok(bytes)
     }
 }
@@ -331,7 +376,6 @@ struct Walk {
     limits: Limits,
     entries: Vec<Entry>,
     stats: BTreeMap<String, Stat>,
-    answered: BTreeMap<String, Stat>,
 }
 
 impl Walk {
@@ -454,38 +498,14 @@ impl Walk {
                 continue;
             }
             // Every file reached here is within the depth bound: the walk only
-            // descends into a directory whose contents are.
+            // descends into a directory whose contents are. Its size is
+            // answered, and `read` decides what that size may cost.
             let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
-            if size > self.limits.max_file_bytes {
-                if !self.exclude(path, size, Reason::Size) {
-                    return Ok(WalkEnd::Truncated);
-                }
-                continue;
-            }
             if !self.include(path, size, stat) {
                 return Ok(WalkEnd::Truncated);
             }
         }
         Ok(WalkEnd::Complete)
-    }
-
-    /// Applies the byte budget in the listing's own order: the files it commits
-    /// become the ones `read` answers, the rest are excluded `total`.
-    fn settle(&mut self) {
-        let mut total = 0u64;
-        for entry in &mut self.entries {
-            if entry.reason.is_some() {
-                continue;
-            }
-            if total.saturating_add(entry.bytes) > self.limits.max_total_bytes {
-                entry.reason = Some(Reason::Total);
-                continue;
-            }
-            total += entry.bytes;
-            if let Some(stat) = self.stats.remove(&entry.path) {
-                self.answered.insert(entry.path.clone(), stat);
-            }
-        }
     }
 
     /// Answers `path` as an excluded entry; `false` once the bound stopped the walk.
@@ -497,7 +517,7 @@ impl Walk {
         })
     }
 
-    /// Answers `path` as a file; the byte budget is applied later, in order.
+    /// Answers `path` as a file; `read` applies the bounds when it is asked for.
     fn include(&mut self, path: String, bytes: u64, stat: Stat) -> bool {
         if !self.push(Entry {
             path: path.clone(),
@@ -601,6 +621,14 @@ mod tests {
         fs::write(path, bytes).expect("the fixture writes");
     }
 
+    fn entry_of<'a>(listing: &'a Listing, path: &str) -> &'a Entry {
+        listing
+            .entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .unwrap_or_else(|| panic!("no entry `{path}` in {:?}", listing.entries))
+    }
+
     fn reason(listing: &Listing, path: &str) -> Option<Reason> {
         listing
             .entries
@@ -691,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn the_file_size_bound_excludes_with_its_size() {
+    fn the_per_file_bound_refuses_at_read_and_lists_every_file() {
         let dir = TempDir::new().expect("a temporary folder");
         write(dir.path(), "big.md", &[b'x'; 10]);
         write(dir.path(), "third.md", b"12345");
@@ -703,23 +731,21 @@ mod tests {
         )
         .expect("the folder opens");
         let listing = source.list(&keep_going()).expect("the listing answers");
-        let big = listing
-            .entries
-            .iter()
-            .find(|entry| entry.path == "big.md")
-            .expect("big.md is listed");
-        assert_eq!(big.reason, Some(Reason::Size));
-        assert_eq!(big.bytes, 10);
-        assert_eq!(reason(&listing, "third.md"), Some(Reason::Size));
+        // The listing gates no size: the caller's name policy decides first.
+        assert_eq!(reason(&listing, "big.md"), None);
+        assert_eq!(reason(&listing, "third.md"), None);
         assert_eq!(reason(&listing, "small.md"), None);
-        let failure = source
-            .read("big.md")
-            .expect_err("an excluded file has no bytes");
-        assert_eq!(failure.code, "ENTRY_NOT_LISTED");
+        assert_eq!(entry_of(&listing, "big.md").bytes, 10);
+        assert_eq!(source.read("big.md").unwrap_err().code, "TOO_LARGE");
+        assert_eq!(source.read("third.md").unwrap_err().code, "TOO_LARGE");
+        assert_eq!(
+            source.read("small.md").expect("the small file reads"),
+            b"1234".as_slice()
+        );
     }
 
     #[test]
-    fn the_total_bound_excludes_what_no_longer_fits() {
+    fn the_batch_bound_is_charged_by_reads_in_their_order() {
         let dir = TempDir::new().expect("a temporary folder");
         write(dir.path(), "a.md", &[b'a'; 10]);
         write(dir.path(), "b.md", &[b'b'; 10]);
@@ -730,24 +756,20 @@ mod tests {
         )
         .expect("the folder opens");
         let listing = source.list(&keep_going()).expect("the listing answers");
-        let included: u64 = listing
-            .entries
-            .iter()
-            .filter(|entry| entry.reason.is_none())
-            .map(|entry| entry.bytes)
-            .sum();
-        assert_eq!(included, 10, "{:?}", listing.entries);
-        let over: Vec<&str> = listing
-            .entries
-            .iter()
-            .filter(|entry| entry.reason == Some(Reason::Total))
-            .map(|entry| entry.path.as_str())
-            .collect();
-        assert_eq!(over.len(), 1, "{over:?}");
-        let failure = source
-            .read(over[0])
-            .expect_err("an excluded file has no bytes");
-        assert_eq!(failure.code, "ENTRY_NOT_LISTED");
+        assert_eq!(reason(&listing, "a.md"), None);
+        assert_eq!(reason(&listing, "b.md"), None);
+
+        assert_eq!(
+            source.read("a.md").expect("the first read fits"),
+            [b'a'; 10].as_slice()
+        );
+        assert_eq!(source.read("b.md").unwrap_err().code, "BUDGET_EXHAUSTED");
+        // The same file again is already charged: it answers without a second charge.
+        assert_eq!(
+            source.read("a.md").expect("the charged file reads again"),
+            [b'a'; 10].as_slice()
+        );
+        assert_eq!(source.read("b.md").unwrap_err().code, "BUDGET_EXHAUSTED");
     }
 
     #[test]
@@ -1030,12 +1052,14 @@ mod tests {
     }
 
     #[test]
-    fn the_total_budget_follows_the_listing_order() {
+    fn a_file_nobody_reads_never_charges_the_notes_their_budget() {
+        // The ordinary folder: photos the name policy refuses, then notes. The
+        // photos are listed, never read, and charge nothing; the notes fit.
         let dir = TempDir::new().expect("a temporary folder");
-        // Written in the reverse of the order the listing answers.
-        write(dir.path(), "c.md", &[b'c'; 10]);
-        write(dir.path(), "b.md", &[b'b'; 10]);
-        write(dir.path(), "a.md", &[b'a'; 10]);
+        write(dir.path(), "IMG_0001.jpg", &[b'p'; 100]);
+        write(dir.path(), "IMG_0002.jpg", &[b'p'; 100]);
+        write(dir.path(), "note-a.md", &[b'n'; 10]);
+        write(dir.path(), "note-b.md", &[b'n'; 10]);
 
         let mut source = Folder::open(
             dir.path(),
@@ -1043,14 +1067,22 @@ mod tests {
         )
         .expect("the folder opens");
         let listing = source.list(&keep_going()).expect("the listing answers");
-        let included: Vec<&str> = listing
-            .entries
-            .iter()
-            .filter(|entry| entry.reason.is_none())
-            .map(|entry| entry.path.as_str())
-            .collect();
-        assert_eq!(included, ["a.md", "b.md"]);
-        assert_eq!(reason(&listing, "c.md"), Some(Reason::Total));
+        assert_eq!(listing.entries.len(), 4);
+        assert!(listing.entries.iter().all(|entry| entry.reason.is_none()));
+
+        // A refused body is not charged either: the notes still fit after it.
+        assert_eq!(
+            source.read("IMG_0001.jpg").unwrap_err().code,
+            "BUDGET_EXHAUSTED"
+        );
+        assert_eq!(
+            source.read("note-a.md").expect("the first note reads"),
+            [b'n'; 10].as_slice()
+        );
+        assert_eq!(
+            source.read("note-b.md").expect("the second note reads"),
+            [b'n'; 10].as_slice()
+        );
     }
 
     #[test]
