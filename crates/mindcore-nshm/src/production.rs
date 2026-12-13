@@ -22,12 +22,15 @@ use mindcore_runtime::ingest::{
     SourcePin as RuntimeSourcePin,
 };
 use mindcore_runtime::minds::{MindProfile, ProfileInput as RuntimeProfileInput};
-use mindcore_runtime::{BatchReceipt, BatchState, CallerId, Mind, MindId, MindStore, minds};
+use mindcore_runtime::{
+    BatchReceipt, BatchState, CallerId, Mind, MindId, MindStore, SpokeReject,
+    SpokeRejectCode as RuntimeRejectCode, SpokeResult, minds,
+};
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
 use serde_json::json;
 
-use crate::error::{SpokeRejectCode, invalid_input, resolve};
+use crate::error::{SpokeRejectCode, invalid_input, reject_to_js_error, resolve};
 use crate::types::validate_text;
 use crate::write::{
     WriteOperationKind, WriteProvenance, WriteReceipt, WriteReceiptState, WriteTargetOutcome,
@@ -566,6 +569,9 @@ pub enum ProductionKind {
     /// One of this caller's runs stopped before it finished.
     #[prop(rename = "interrupted")]
     Interrupted,
+    /// This reader lacks the supplemental read grant, so no truthful summary can be answered.
+    #[prop(rename = "unavailable")]
+    Unavailable,
 }
 
 /// One Mind's production summary: its state, its authorized document count and its newest
@@ -591,6 +597,16 @@ impl ProductionStateView {
             run: None,
         }
     }
+
+    /// The summary a reader without the supplemental read grant gets: no count, no run and no
+    /// claim about material. It is neither blank nor unfinished.
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            kind: ProductionKind::Unavailable,
+            document_count: None,
+            run: None,
+        }
+    }
 }
 
 /// One Mind's current production summary, read under the caller's own live grants.
@@ -604,9 +620,24 @@ pub(crate) async fn production_state(
     mind_id: &str,
     mind: &Mind,
 ) -> Result<ProductionStateView, JsError> {
+    // The count and the listing each read this caller's live `knowledge_read` before any row. A
+    // reader without it gets the one truthful answer a summary alone may carry: unavailable, with
+    // no count and no run. Any other refusal is the authority's and is not swallowed.
+    let documents = match mind.document_count().await {
+        SpokeResult::Ok(documents) => documents,
+        SpokeResult::Reject(reject) if without_read_grant(&reject) => {
+            return Ok(ProductionStateView::unavailable());
+        }
+        SpokeResult::Reject(reject) => return Err(reject_to_js_error(reject)),
+    };
+    let runs = match mind.list_ingest_runs().await {
+        SpokeResult::Ok(runs) => runs,
+        SpokeResult::Reject(reject) if without_read_grant(&reject) => {
+            return Ok(ProductionStateView::unavailable());
+        }
+        SpokeResult::Reject(reject) => return Err(reject_to_js_error(reject)),
+    };
     let profile = resolve(minds::profile(store, caller, &MindId::new(mind_id.to_owned())).await)?;
-    let documents = resolve(mind.document_count().await)?;
-    let runs = resolve(mind.list_ingest_runs().await)?;
     let run = runs
         .into_iter()
         .find(|run| run.methodology == perspective::METHODOLOGY_VERSION);
@@ -630,6 +661,12 @@ pub(crate) async fn production_state(
 /// three work states are not.
 fn run_is_terminal(state: &str) -> bool {
     matches!(state, "completed" | "failed" | "partial")
+}
+
+/// Whether a read answered that this caller has no live read coverage, as opposed to any other
+/// failure.
+fn without_read_grant(reject: &SpokeReject) -> bool {
+    reject.code == RuntimeRejectCode::NotAuthorized
 }
 
 /// Starts one production run from exactly one of the two branch inputs and answers the run's

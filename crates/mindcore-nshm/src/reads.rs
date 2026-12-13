@@ -209,6 +209,11 @@ pub struct ContextPackView {
 pub struct RecordsListInput {
     /// The subject listed; absent names the handle's own authenticated principal.
     pub subject_id: Option<String>,
+    /// Whether to read the saved definition's primary subject instead of the authenticated
+    /// caller. `true` resolves it through this Mind's own authorized profile read; it is mutually
+    /// exclusive with `subjectId`, and a Mind without a saved definition refuses `PROFILE_ABSENT`.
+    /// Omitted, `null` or `false` keeps the caller-default subject.
+    pub profile_subject: Option<bool>,
     /// The read selection member; absent lists every record of the subject.
     pub scope: Option<JsonValue>,
     /// Whether deleted records are listed too.
@@ -370,6 +375,8 @@ pub(crate) async fn recall_context(
 /// selection defaults to every record of that subject.
 pub(crate) async fn records_list(
     mind: &Mind,
+    store: &mindcore_runtime::MindStore,
+    caller: &mindcore_runtime::CallerId,
     space_id: String,
     principal_id: String,
     input: RecordsListInput,
@@ -378,12 +385,37 @@ pub(crate) async fn records_list(
         Some(limit) => Some(memory_page_size(limit, "limit")?.get()),
         None => None,
     };
-    let subject_id = match input.subject_id {
-        Some(subject) => {
+    let subject_id = match (input.profile_subject.unwrap_or(false), input.subject_id) {
+        (true, Some(_)) => {
+            return Err(invalid_input(
+                "SUBJECT_SELECTION_INVALID",
+                "`subjectId` and `profileSubject` are exclusive",
+            ));
+        }
+        (true, None) => {
+            let profile = resolve(
+                mindcore_runtime::minds::profile(
+                    store,
+                    caller,
+                    &mindcore_runtime::MindId::new(space_id.clone()),
+                )
+                .await,
+            )?;
+            match profile {
+                Some(profile) => profile.subject_id,
+                None => {
+                    return Err(invalid_input(
+                        "PROFILE_ABSENT",
+                        "the Mind has no saved definition to read a subject from",
+                    ));
+                }
+            }
+        }
+        (false, Some(subject)) => {
             validate_text(&subject, "SUBJECT_INVALID", "the subject id")?;
             subject
         }
-        None => principal_id,
+        (false, None) => principal_id,
     };
     let selection = input
         .scope

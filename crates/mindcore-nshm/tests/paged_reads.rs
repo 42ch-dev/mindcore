@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mindcore_nshm::{
-    ContextPackView, KnowledgeEntryPageView, KnowledgeListPageOptions, KnowledgeReadPlan,
-    MindHandle, MindcoreClient, OpenClientOptions, RecallContextInput, RecallInput,
-    RecordsListInput,
+    ContextPackView, GrantRevokeInput, KnowledgeEntryPageView, KnowledgeListPageOptions,
+    KnowledgeReadPlan, MindHandle, MindcoreClient, OpenClientOptions, RecallContextInput,
+    RecallInput, RecordsListInput,
 };
-use mindcore_runtime::minds::{self, CreateMind};
+use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
 use mindcore_runtime::{
     CallerId, KnowledgeEntry, MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest,
     MemoryRecordsCreateRequest, MemorySubjectsEnsureRequest, Mind, MindId, MindStore, SpokeResult,
@@ -140,14 +140,27 @@ fn row(entry_id: &str) -> KnowledgeEntry {
 }
 
 fn subject_ensure(space: &str) -> MemorySubjectsEnsureRequest {
-    serde_json::from_value(json!({ "space_id": space, "subject_id": SUBJECT }))
+    subject_ensure_for(space, SUBJECT)
+}
+
+fn subject_ensure_for(space: &str, subject: &str) -> MemorySubjectsEnsureRequest {
+    serde_json::from_value(json!({ "space_id": space, "subject_id": subject }))
         .expect("an ensure request")
 }
 
 fn record_create(space: &str, key: &str, text: &str) -> MemoryRecordsCreateRequest {
+    record_create_for(space, SUBJECT, key, text)
+}
+
+fn record_create_for(
+    space: &str,
+    subject: &str,
+    key: &str,
+    text: &str,
+) -> MemoryRecordsCreateRequest {
     serde_json::from_value(json!({
         "space_id": space,
-        "subject_id": SUBJECT,
+        "subject_id": subject,
         "kind": "fact",
         "content": { "text": text },
         "scope": { "visibility": "shared" },
@@ -307,6 +320,31 @@ async fn grant(mind: &Mind, space: &str, principal: &str, key: &str) -> String {
         .issue_grant(&grant_request(space, principal, key))
         .await))
     .expect("the grant answer prints");
+    answer["result"]["grant_id"]
+        .as_str()
+        .expect("the grant answer names the grant")
+        .to_owned()
+}
+
+/// Issues one grant whose capabilities the test chooses, and answers its id.
+async fn grant_capabilities(
+    mind: &Mind,
+    space: &str,
+    principal: &str,
+    capabilities: &[&str],
+    key: &str,
+) -> String {
+    let request: MemoryGrantsGrantRequest = serde_json::from_value(json!({
+        "space_id": space,
+        "principal_id": principal,
+        "capabilities": capabilities,
+        "context_ids": [],
+        "shared_access": false,
+        "idempotency_key": key,
+    }))
+    .expect("a grant issuance request");
+    let answer = serde_json::to_value(ok(mind.issue_grant(&request).await))
+        .expect("the grant answer prints");
     answer["result"]["grant_id"]
         .as_str()
         .expect("the grant answer names the grant")
@@ -703,6 +741,7 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
         handle.clone(),
         RecordsListInput {
             subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
             scope: None,
             include_tombstoned: None,
             limit: None,
@@ -733,6 +772,394 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     assert!(
         older_record.evidence.is_none(),
         "a record with no stored reference set answers null"
+    );
+
+    close_session(handle, client).await;
+}
+
+#[tokio::test]
+async fn the_profile_subject_selector_reads_the_saved_definition_subject() {
+    let dir = TempDir::new().expect("temporary root");
+    let root = dir.path().join("root");
+    let runtime = Runtime::open(&root).await;
+    let mind = ok(minds::create(
+        &runtime.store,
+        &CreateMind {
+            mind_id: Some(MindId::new(MIND)),
+            display_name: None,
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await)
+    .id
+    .as_str()
+    .to_owned();
+    let other = ok(minds::create(
+        &runtime.store,
+        &CreateMind {
+            mind_id: Some(MindId::new(OTHER)),
+            display_name: None,
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await)
+    .id
+    .as_str()
+    .to_owned();
+    std::fs::create_dir_all(root.join("journal")).expect("the journal root the host owns");
+    let owner = ok(Mind::open(
+        &runtime.store,
+        &CallerId::new(OWNER),
+        &MindId::new(mind.clone()),
+    )
+    .await)
+    .with_journal_publisher(journal_dir(root.join("journal")));
+    let profile = ok(minds::save_profile(
+        &runtime.store,
+        &CallerId::new(OWNER),
+        &MindId::new(mind.clone()),
+        &ProfileInput {
+            name: "白湖科考站".to_owned(),
+            tags: vec![],
+            description: None,
+            aliases: vec![],
+        },
+    )
+    .await);
+    let subject = profile.subject_id.clone();
+    ok(owner
+        .ensure_subject(&subject_ensure_for(&mind, &subject))
+        .await);
+    ok(owner
+        .ensure_subject(&subject_ensure_for(&mind, OWNER))
+        .await);
+    ok(owner
+        .create_record(&record_create_for(
+            &mind,
+            &subject,
+            "r-profile-1",
+            "the entity's first memory",
+        ))
+        .await);
+    ok(owner
+        .create_record(&record_create_for(
+            &mind,
+            &subject,
+            "r-profile-2",
+            "the entity's second memory",
+        ))
+        .await);
+    ok(owner
+        .create_record(&record_create_for(
+            &mind,
+            OWNER,
+            "r-caller",
+            "the caller's own memory",
+        ))
+        .await);
+    grant_capabilities(&owner, &mind, READER, &["recall"], "g-reader-profile").await;
+    runtime.close().await;
+
+    let client = client(&root, OWNER).await;
+    let handle = open_handle(&client, &mind).await;
+    let page = |profile_subject: Option<bool>,
+                subject_id: Option<&str>,
+                limit: Option<u32>,
+                cursor: Option<String>| {
+        MindHandle::records_list(
+            handle.clone(),
+            RecordsListInput {
+                subject_id: subject_id.map(str::to_owned),
+                profile_subject,
+                scope: None,
+                include_tombstoned: None,
+                limit,
+                cursor,
+            },
+        )
+    };
+
+    // The caller default stays the authenticated principal.
+    let own = page(None, None, None, None)
+        .await
+        .expect("the default page reads");
+    assert_eq!(own.records.len(), 1);
+    assert_eq!(
+        own.records[0].content["text"],
+        json!("the caller's own memory")
+    );
+
+    // The selected profile subject answers only the definition's primary subject.
+    let selected = page(Some(true), None, None, None)
+        .await
+        .expect("the profile page reads");
+    assert_eq!(selected.records.len(), 2);
+    assert!(
+        selected
+            .records
+            .iter()
+            .all(|record| record.subject_id == subject)
+    );
+    assert!(
+        selected
+            .records
+            .iter()
+            .all(|record| record.content["text"] != json!("the caller's own memory"))
+    );
+
+    // The two selectors are exclusive.
+    let (code, _, details) = refusal(
+        page(Some(true), Some(OWNER), None, None)
+            .await
+            .expect_err("both selectors are refused"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "SUBJECT_SELECTION_INVALID");
+
+    // A Mind without a definition answers PROFILE_ABSENT, never an empty page.
+    let undefined = open_handle(&client, &other).await;
+    let (code, _, details) = refusal(
+        MindHandle::records_list(
+            undefined,
+            RecordsListInput {
+                subject_id: None,
+                profile_subject: Some(true),
+                scope: None,
+                include_tombstoned: None,
+                limit: None,
+                cursor: None,
+            },
+        )
+        .await
+        .expect_err("no definition is refused"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "PROFILE_ABSENT");
+
+    // A cursor minted for the profile subject never continues the caller-default subject.
+    let cursor = page(Some(true), None, Some(1), None)
+        .await
+        .expect("the first profile page reads")
+        .next_cursor
+        .expect("the profile page continues");
+    let (code, _, _) = refusal(
+        page(None, None, Some(1), Some(cursor))
+            .await
+            .expect_err("a cross-subject cursor is refused"),
+    );
+    assert_eq!(code, "CURSOR_INVALID");
+
+    // Another principal reads the profile subject through its own authorized profile read.
+    let reader = Instance::new(
+        MindcoreClient::open_mind_as(client.clone(), mind.clone(), READER.to_owned())
+            .await
+            .expect("the reader opens"),
+    );
+    let readable = MindHandle::records_list(
+        reader.clone(),
+        RecordsListInput {
+            subject_id: None,
+            profile_subject: Some(true),
+            scope: None,
+            include_tombstoned: None,
+            limit: None,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("the reader's profile page reads");
+    assert_eq!(readable.records.len(), 2);
+
+    // Revoking that grant closes the profile read, and the refusal is not an empty page.
+    let listed = MindHandle::list_grants(handle.clone(), None)
+        .await
+        .expect("the owner lists grants");
+    let row = listed
+        .grants
+        .iter()
+        .find(|grant| grant.principal_id == READER)
+        .expect("the reader grant is listed");
+    MindHandle::revoke_grant(
+        handle.clone(),
+        GrantRevokeInput {
+            grant_id: row.grant_id.clone(),
+            expected_revision: row.revision,
+            idempotency_key: "g-reader-profile-revoke".to_owned(),
+        },
+    )
+    .await
+    .expect("the owner revokes the reader grant");
+    let (code, _, _) = refusal(
+        MindHandle::records_list(
+            reader,
+            RecordsListInput {
+                subject_id: None,
+                profile_subject: Some(true),
+                scope: None,
+                include_tombstoned: None,
+                limit: None,
+                cursor: None,
+            },
+        )
+        .await
+        .expect_err("a revoked reader cannot resolve the profile"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+
+    close_session(handle, client).await;
+}
+
+#[tokio::test]
+async fn every_authorized_append_is_retained_and_the_current_selection_is_separate() {
+    let dir = TempDir::new().expect("temporary root");
+    let root = dir.path().join("root");
+    let runtime = Runtime::open(&root).await;
+    let mind = ok(minds::create(
+        &runtime.store,
+        &CreateMind {
+            mind_id: Some(MindId::new(MIND)),
+            display_name: None,
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await)
+    .id
+    .as_str()
+    .to_owned();
+    let owner = ok(Mind::open(
+        &runtime.store,
+        &CallerId::new(OWNER),
+        &MindId::new(mind.clone()),
+    )
+    .await);
+    ok(owner
+        .knowledge_put(
+            evidence_row("ke_old", Some(json!([fact("spec.d1", 100, 120)]))),
+            None,
+            "seed-old",
+        )
+        .await);
+    ok(owner
+        .knowledge_put(
+            evidence_row("ke_new", Some(json!([fact("spec.d2", 200, 220)]))),
+            None,
+            "seed-new",
+        )
+        .await);
+    let carrier = ok(owner.knowledge_get(owner.carrier_entry_id(), None).await);
+    let revision = carrier.revision.expect("the carrier holds a revision");
+    let carrier_id = carrier.entry_id.clone();
+    let mut carrier_json = serde_json::to_value(&carrier).expect("the carrier prints");
+    carrier_json["modules"]["cognition"] = json!({
+        "records": [
+            judgment(
+                &carrier_id,
+                "cog_old",
+                "prop_nets",
+                json!([{"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_old"}]),
+                json!({
+                    "run_id": "run-old",
+                    "batch": 0,
+                    "as_of": "10 月 22 日",
+                    "statement": "the nets stayed out",
+                    "as_of_span": {
+                        "document_id": "spec.d1",
+                        "version": 1,
+                        "digest": "a".repeat(64),
+                        "byte_start": 900,
+                        "byte_end": 940,
+                    },
+                }),
+                "ingest_judgment",
+            ),
+            judgment(
+                &carrier_id,
+                "cog_new",
+                "prop_nets",
+                json!([{"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_new"}]),
+                json!({
+                    "run_id": "run-new",
+                    "batch": 0,
+                    "as_of": "11 月 21 日",
+                    "statement": "the nets came in",
+                    "as_of_span": {
+                        "document_id": "spec.d2",
+                        "version": 1,
+                        "digest": "b".repeat(64),
+                        "byte_start": 950,
+                        "byte_end": 990,
+                    },
+                    "supersedes": "cog_old",
+                }),
+                "ingest_judgment",
+            ),
+        ],
+        "world_facts": [],
+        "extensions": {},
+    });
+    let entry: KnowledgeEntry = serde_json::from_value(carrier_json).expect("the carrier entry");
+    ok(owner
+        .knowledge_put_carrier(entry, Some(revision), "carrier-supersession")
+        .await);
+    runtime.close().await;
+
+    let client = client(&root, OWNER).await;
+    let handle = open_handle(&client, &mind).await;
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read answers")
+        .expect("the carrier holds judgments");
+
+    // Every authorized append is retained, each with the public evidence of the item it cites.
+    let old = cognition
+        .records
+        .iter()
+        .find(|record| record["record_id"] == "cog_old")
+        .expect("the superseded judgment is still a record");
+    let new = cognition
+        .records
+        .iter()
+        .find(|record| record["record_id"] == "cog_new")
+        .expect("the superseding judgment is a record");
+    let old_evidence = old["evidence"]
+        .as_array()
+        .expect("the old judgment carries its facts");
+    let new_evidence = new["evidence"]
+        .as_array()
+        .expect("the new judgment carries its facts");
+    assert_eq!(old_evidence[0]["byteStart"], json!(100));
+    assert_eq!(new_evidence[0]["byteStart"], json!(200));
+    assert_ne!(
+        old_evidence, new_evidence,
+        "the two views cite different facts"
+    );
+
+    // The current selection is the separate mind state: the target's assessment chain keeps the
+    // append order, so the last assessment is the current judgment whose evidence is `cog_new`.
+    let assessments: Vec<&JsonValue> = cognition.mind_state["cognition"]["items"]
+        .as_array()
+        .expect("the mind state carries its items")
+        .iter()
+        .flat_map(|item| item["assessments"].as_array().into_iter().flatten())
+        .collect();
+    assert_eq!(
+        assessments.len(),
+        2,
+        "the current selection retains the chain of assessments"
+    );
+    assert_eq!(
+        assessments[1]["extensions"]["mindcore"]["run_id"],
+        json!("run-new"),
+        "the last assessment is the current judgment"
+    );
+    assert_eq!(
+        assessments[1]["extensions"]["mindcore"]["statement"],
+        json!("the nets came in")
+    );
+    assert_eq!(
+        assessments[0]["extensions"]["mindcore"]["run_id"],
+        json!("run-old"),
+        "the earlier judgment stays in the chain"
     );
 
     close_session(handle, client).await;
@@ -1116,6 +1543,7 @@ async fn memory_pages_walk_every_record_once() {
         handle.clone(),
         RecordsListInput {
             subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
             scope: None,
             include_tombstoned: None,
             limit: Some(2),
@@ -1139,6 +1567,7 @@ async fn memory_pages_walk_every_record_once() {
         handle.clone(),
         RecordsListInput {
             subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
             scope: None,
             include_tombstoned: None,
             limit: Some(2),
@@ -1161,6 +1590,7 @@ async fn memory_pages_walk_every_record_once() {
         handle.clone(),
         RecordsListInput {
             subject_id: None,
+            profile_subject: None,
             scope: None,
             include_tombstoned: None,
             limit: None,
@@ -1195,6 +1625,7 @@ async fn memory_pages_walk_every_record_once() {
         handle.clone(),
         RecordsListInput {
             subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
             scope: None,
             include_tombstoned: None,
             limit: Some(100),
@@ -1234,6 +1665,7 @@ async fn memory_pages_walk_every_record_once() {
                     handle.clone(),
                     RecordsListInput {
                         subject_id: Some(SUBJECT.to_owned()),
+                        profile_subject: None,
                         scope: None,
                         include_tombstoned: None,
                         limit: Some(limit),
@@ -1271,6 +1703,7 @@ async fn memory_pages_walk_every_record_once() {
                 handle.clone(),
                 RecordsListInput {
                     subject_id: Some(SUBJECT.to_owned()),
+                    profile_subject: None,
                     scope: None,
                     include_tombstoned: None,
                     limit: None,
