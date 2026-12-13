@@ -1433,13 +1433,16 @@ fn the_reviewer_decides_every_claim_once_and_cannot_replace_evidence() {
             "claims": [
                 corpus.claim("xt-m3", &["D3.4"], &[]),
                 corpus.claim("xt-k3", &["D3.5", "D3.6"], &[]),
+                corpus.claim("cy-m2", &["D3.2"], &[]),
             ]
         }),
         &leg,
         &[],
     ));
-    assert_eq!(claims.len(), 2);
+    assert_eq!(claims.len(), 3);
 
+    // The mixed reply uses the closed schema's exact shapes: accept and reject carry no
+    // replacement, and a revise carries its replacement inside `content`.
     let reviewed = ok(validate_claim_review(
         &json!({ "decisions": [
             { "index": 0, "action": "accept", "reason": "the minutes record it" },
@@ -1449,15 +1452,20 @@ fn the_reviewer_decides_every_claim_once_and_cannot_replace_evidence() {
                 "kind": "equipment",
                 "content": { "text": "柴油库存四十桶，可用到 12 月 5 日。" },
                 "reason": "the truer statement"
-            }
+            },
+            { "index": 2, "action": "reject", "reason": "the chunk does not support it" }
         ] }),
         &claims,
     ));
+    assert_eq!(reviewed.len(), 3);
     assert_eq!(reviewed[0].action(), ReviewAction::Accept);
     assert_eq!(reviewed[0].kind(), "observation");
     assert_eq!(reviewed[1].action(), ReviewAction::Revise);
     assert_eq!(reviewed[1].kind(), "equipment");
     assert_eq!(reviewed[1].text(), "柴油库存四十桶，可用到 12 月 5 日。");
+    assert_eq!(reviewed[2].action(), ReviewAction::Reject);
+    assert_eq!(reviewed[2].kind(), claims[2].kind());
+    assert_eq!(reviewed[2].text(), claims[2].text());
     // A revise never moves the facts, the date or the citations.
     assert_eq!(reviewed[1].claim().facts(), claims[1].facts());
     assert_eq!(reviewed[1].claim().as_of(), claims[1].as_of());
@@ -1466,43 +1474,67 @@ fn the_reviewer_decides_every_claim_once_and_cannot_replace_evidence() {
 
     let refusals = [
         (
-            json!({ "decisions": [{ "index": 0, "action": "accept", "reason": "ok" }] }),
-            "decisions for 2 claims",
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" }
+            ] }),
+            "decisions for 3 claims",
         ),
         (
             json!({ "decisions": [
                 { "index": 0, "action": "accept", "reason": "ok" },
-                { "index": 0, "action": "accept", "reason": "again" }
+                { "index": 0, "action": "accept", "reason": "again" },
+                { "index": 1, "action": "accept", "reason": "ok" }
             ] }),
             "more than once",
         ),
         (
             json!({ "decisions": [
                 { "index": 0, "action": "accept", "reason": "ok", "facts": ["x"] },
-                { "index": 1, "action": "accept", "reason": "ok" }
+                { "index": 1, "action": "accept", "reason": "ok" },
+                { "index": 2, "action": "accept", "reason": "ok" }
             ] }),
             "closed schema",
         ),
         (
             json!({ "decisions": [
                 { "index": 0, "action": "accept", "reason": "ok", "content": { "text": "x" } },
-                { "index": 1, "action": "accept", "reason": "ok" }
+                { "index": 1, "action": "accept", "reason": "ok" },
+                { "index": 2, "action": "accept", "reason": "ok" }
             ] }),
             "does not revise",
         ),
         (
             json!({ "decisions": [
                 { "index": 0, "action": "accept", "reason": "ok" },
-                { "index": 2, "action": "accept", "reason": "ok" }
+                { "index": 1, "action": "accept", "reason": "ok" },
+                { "index": 3, "action": "accept", "reason": "ok" }
             ] }),
             "which this chunk did not yield",
         ),
         (
             json!({ "decisions": [
                 { "index": 0, "action": "accept", "reason": "ok" },
-                { "index": 1, "action": "revise", "reason": "no text" }
+                { "index": 1, "action": "revise", "reason": "no text" },
+                { "index": 2, "action": "accept", "reason": "ok" }
             ] }),
             "no replacement text",
+        ),
+        (
+            // A bare top-level text is not a member of the closed schema.
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 1, "action": "revise", "text": "柴油库存四十桶。", "reason": "bare text" },
+                { "index": 2, "action": "accept", "reason": "ok" }
+            ] }),
+            "closed schema",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 1, "action": "revise", "content": { "text": "" }, "reason": "empty" },
+                { "index": 2, "action": "accept", "reason": "ok" }
+            ] }),
+            "empty replacement text",
         ),
     ];
     for (reply, expected) in refusals {

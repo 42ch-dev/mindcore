@@ -66,13 +66,16 @@ pub const DOCUMENTS_PROMPT: &str = "Extract the durable facts one source chunk s
 pub const CLAIM_REVIEW_PROMPT: &str = "Review the claims one extracted source chunk yielded for \
      this perspective. Read document, chunk_text, cited_items and claims. document.date_quote is \
      the receipt's proven date quotation, or null when the receipt carries none; cited_items are \
-     the settled items the extractor's prior ids name. Return exactly one decision for \
-     every claim index, zero through the last index, each index once. accept keeps the claim as \
-     extracted. reject refuses it: reason says why the chunk's bytes or the receipt's date do not \
-     support it. revise replaces the claim's kind, its text, or both when the chunk supports a \
-     truer statement: text is the replacement and must be non-empty. accept and reject carry no \
-     replacement. Every decision carries a reason. The facts, the date and the prior citations \
-     belong to the extractor: never supply, widen, move or replace one.";
+     the settled items the extractor's prior ids name. Return one decisions array with exactly one \
+     decision for every claim index, zero through the last index, each index once. Every decision \
+     carries index, action and reason, and no member beyond index, action, reason, kind and \
+     content. accept keeps the claim as extracted. reject refuses it: reason says why the chunk's \
+     bytes or the receipt's date do not support it. revise replaces the claim's text, and \
+     optionally its kind, when the chunk supports a truer statement: carry a content object whose \
+     only member is the required non-empty text replacement, and a non-empty kind member of the \
+     decision only when the kind changes. A revise carries no top-level text. accept and reject \
+     carry neither kind nor content. The facts, the date and the prior citations belong to the \
+     extractor: never supply, widen, move or replace one.";
 
 /// What family a settled claim belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
