@@ -124,7 +124,9 @@ pub struct MindInfo {
     pub carrier_entry_id: String,
     /// The RFC 3339 timestamp the authority created it at.
     pub created_at: String,
-    /// The Mind's production summary, as this client's caller reads it.
+    /// The Mind's production summary, as the principal this answer was read for reads it: the
+    /// client's caller for `created`/`listed`/`read`, the handle's own principal for an opened
+    /// handle.
     pub production: ProductionStateView,
 }
 
@@ -403,7 +405,8 @@ impl MindcoreClient {
     /// One Mind's production summary for a client-level info answer.
     ///
     /// The authenticated handle is opened for this one read and dropped before the answer, so a
-    /// listing creates no persistent handle and caches nothing.
+    /// listing creates no persistent handle and caches nothing. A caller without the supplemental
+    /// read grant answers the summary's `unavailable`, never zero or blank.
     async fn production_of(
         state: &ClientState,
         mind_id: &str,
@@ -469,7 +472,9 @@ impl MindcoreClient {
     /// never changes. The open is the registry's own live read: a principal with no live grant in
     /// the Mind's space answers `NOT_FOUND`, exactly as a Mind it cannot see does. No second store
     /// is opened and no grant is cached, so a revocation after this call refuses the next read or
-    /// write on the handle.
+    /// write on the handle. The handle's production summary is read as that cell principal: a cell
+    /// without the supplemental read grant still opens and answers `unavailable` with no count and
+    /// no run, and never the owning client's summary.
     pub async fn open_mind_as(
         this: Instance<Self>,
         mind_id: String,
@@ -502,9 +507,10 @@ impl MindcoreClient {
         if let Some(route) = &state.adoption {
             mind = mind.with_adoption_route(route.clone());
         }
-        // The cell's own operations stay scoped to the cell; the production summary describes the
-        // Mind as this owning client reads it, so a capture-only cell never loses the open.
-        let production = Self::production_of(&state, &mind_id).await?;
+        // The cell's own operations and its summary are both read as the cell principal, so a
+        // capture-only cell never loses the open and never sees the owning client's count or run.
+        let production =
+            crate::production::production_state(&state.store, &caller, &mind_id, &mind).await?;
         Ok(MindHandle::of(
             MindInfo::of(record, production),
             mind,
@@ -820,15 +826,24 @@ impl MindHandle {
     /// Lists one page of this Mind's Memory records.
     ///
     /// An absent `subjectId` names the handle's own authenticated principal as the subject, and an
-    /// absent `scope` lists every record that subject holds.
+    /// absent `scope` lists every record that subject holds. `profileSubject: true` reads the
+    /// saved definition's subject through this Mind's own authorized profile read instead; it is
+    /// mutually exclusive with `subjectId` and refuses `PROFILE_ABSENT` for a Mind whose setup is
+    /// unfinished. The page bounds, grants and cursor checks apply to the resolved subject.
     pub async fn records_list(
         this: Instance<Self>,
         input: RecordsListInput,
     ) -> Result<MemoryRecordsPageView, JsError> {
         let mind = Self::live(&this)?;
-        let (space_id, principal_id) =
-            this.with(|handle| (handle.info.id.clone(), handle.principal_id.clone()));
-        crate::reads::records_list(&mind, space_id, principal_id, input).await
+        let (space_id, principal_id, store) = this.with(|handle| {
+            (
+                handle.info.id.clone(),
+                handle.principal_id.clone(),
+                Arc::clone(&handle.store),
+            )
+        });
+        let caller = CallerId::new(principal_id.clone());
+        crate::reads::records_list(&mind, &store, &caller, space_id, principal_id, input).await
     }
 
     /// Registers one subject in this Mind's space.
