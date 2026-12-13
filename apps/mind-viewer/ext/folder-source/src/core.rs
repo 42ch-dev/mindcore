@@ -1091,7 +1091,10 @@ mod tests {
             source.read("note-b.txt").expect("the second note reads"),
             b"plain text"
         );
-        assert_eq!(source.read("tail.txt").unwrap_err().code, "BUDGET_EXHAUSTED");
+        assert_eq!(
+            source.read("tail.txt").unwrap_err().code,
+            "BUDGET_EXHAUSTED"
+        );
 
         // The module charges actual reads, even if the caller chooses a photo.
         source.list(&keep_going()).expect("a fresh listing");

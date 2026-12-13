@@ -106,7 +106,7 @@ def check(root):
         {"root": str(root / "authority"), "batches": batches}, separators=(",", ":")
     )
     result = subprocess.run(
-        ["nsh", "test", TEST], cwd=app, env=env, text=True,
+        ["nsh", "test", TEST, "--verbose"], cwd=app, env=env, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
     print(result.stdout, end="")
