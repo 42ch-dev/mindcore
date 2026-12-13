@@ -436,6 +436,24 @@ pub(super) fn invalid_reject(message: impl Into<String>) -> SpokeReject {
     }
 }
 
+/// Whether a settlement refusal refuses the call itself instead of failing one claim: a revoked
+/// grant or a frozen space answers every write of the run the same way, and a refusal marked
+/// retryable failed before it wrote anything, so neither may become a permanent document failure.
+fn settlement_refusal(reject: &SpokeReject) -> bool {
+    if matches!(
+        reject.code,
+        SpokeRejectCode::NotAuthorized | SpokeRejectCode::SpaceFrozen
+    ) {
+        return true;
+    }
+    reject
+        .details
+        .as_ref()
+        .and_then(|details| details.get("retry_class"))
+        .and_then(Value::as_str)
+        == Some("retryable")
+}
+
 /// One internal refusal in `Result` form.
 pub(super) fn internal_reject(message: impl Into<String>) -> SpokeReject {
     match internal::<()>(message) {
@@ -774,7 +792,9 @@ impl<'a> Session<'a> {
     }
 
     /// Whether one chunk has no work left: nothing to infer, or every claim settled and no
-    /// retryable settlement remains. A role that failed without a checkpoint is not done.
+    /// retryable settlement remains. A role that failed without a checkpoint is not done, and a
+    /// chunk still `pending` after its claims committed — a crash between the proposal and the
+    /// chunk state update — re-enters settlement so it can finish instead of wedging the run.
     fn chunk_done(&self, chunk: &IngestChunk) -> bool {
         if chunk.state == STATE_REJECTED {
             return true;
@@ -786,11 +806,7 @@ impl<'a> Session<'a> {
             .proposals
             .iter()
             .any(|proposal| proposal.chunk_id == chunk.chunk_id && proposal.retryable);
-        !retryable
-            && matches!(
-                chunk.state.as_str(),
-                STATE_COMMITTED | STATE_FAILED | STATE_PENDING
-            )
+        !retryable && matches!(chunk.state.as_str(), STATE_COMMITTED | STATE_FAILED)
     }
 
     /// The access call one undecided document needs.
@@ -1002,34 +1018,18 @@ impl<'a> Session<'a> {
         call_id: &str,
         reply: &RoleReply,
     ) -> Result<Option<IngestStep>, SpokeReject> {
-        let RoleReply::Output(value) = reply else {
-            return Ok(None);
+        let value = match reply {
+            RoleReply::Output(value) => Some(value),
+            RoleReply::Failed(_) => None,
         };
         for document in 0..self.documents.len() {
             let document_id = self.documents[document].document_id.clone();
             if self.call_id("access", Some(&document_id), None, None)? == call_id {
-                if !self.access.contains_key(&document_id) {
+                let Some(checkpoint) = self.access.get(&document_id) else {
                     return Ok(None);
-                }
-                let digest = self.documents[document].digest.clone();
-                let bytes = Arc::clone(&self.documents[document].bytes);
-                let (space, requester, run_id) = self.key_parts();
-                lift(
-                    record_access(
-                        &self.authority.connection,
-                        RunKey {
-                            space_id: &space,
-                            requester: &requester,
-                            run_id: &run_id,
-                        },
-                        &document_id,
-                        &digest,
-                        bytes.as_str(),
-                        value,
-                    )
-                    .await,
-                )?;
-                return Ok(Some(self.next().await?));
+                };
+                let stored = checkpoint.digest.clone();
+                return self.replayed(&stored, value).await;
             }
             for index in 0..self.documents[document].chunks.len() {
                 let chunk = self.documents[document].chunks[index].clone();
@@ -1086,8 +1086,15 @@ impl<'a> Session<'a> {
     pub(super) async fn replayed(
         &mut self,
         stored: &str,
-        value: &Value,
+        value: Option<&Value>,
     ) -> Result<Option<IngestStep>, SpokeReject> {
+        let Some(value) = value else {
+            return Err(SpokeReject {
+                code: SpokeRejectCode::IdempotencyConflict,
+                message: "the call already holds a journaled answer".to_owned(),
+                details: None,
+            });
+        };
         if lift(jcs_sha256_hex(value))? != stored {
             return Err(SpokeReject {
                 code: SpokeRejectCode::IdempotencyConflict,
@@ -1511,6 +1518,12 @@ impl<'a> Session<'a> {
                                 Vec::new(),
                             )
                         }
+                        // A revoked grant, a frozen space or a refusal that failed before it
+                        // wrote anything refuses the call itself; it is not this claim's
+                        // permanent failure and leaves no journal disposition behind.
+                        SpokeResult::Reject(reject) if settlement_refusal(&reject) => {
+                            return Err(reject)
+                        }
                         SpokeResult::Reject(reject) => (
                             STATE_FAILED.to_owned(),
                             Some(reject.message),
@@ -1573,6 +1586,10 @@ impl<'a> Session<'a> {
             }
         }
         self.reload_proposals().await?;
+        if settled_any {
+            // A later chunk's role call must see the items this settlement just made citable.
+            self.cited = None;
+        }
         let state = if retryable {
             STATE_PENDING
         } else if failed {
