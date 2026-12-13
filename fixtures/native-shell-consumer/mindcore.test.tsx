@@ -1217,7 +1217,9 @@ test(
         anchors: [],
         date_quote: null,
       }).withExplicitJudgments([repeat]);
-      quiet.fault("synthesis", null, "not a batch item or a current judgment's citation", (payload) => {
+      // Superseded citations are absent from the batch's admitted items.
+      const cause = `cites ${prior[0]}, which is not a settled item of this Mind`;
+      quiet.fault("synthesis", null, cause, (payload) => {
         const currents = payload.current_judgments;
         if (!Array.isArray(currents)) throw new Error("missing current judgments");
         expect(currents.length).toBe(1);
@@ -1962,7 +1964,7 @@ test(
           expect(payload).toEqual({
             ...common, leg,
             document: {
-              path: document.path, document_id: request.documentId, version: 1,
+              path: document.path, id: request.documentId, version: 1,
               ...decisionValue(documentId, "B"),
             },
             chunk_text: document.text, cited_items: payload.cited_items,
