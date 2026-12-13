@@ -7,7 +7,7 @@
 import type { RoleReply, RoleRequest } from "mindcore";
 
 import type { RoleFrameRequest } from "../reasoning/frame";
-import { HostRefusal, type PreparedDestination } from "../reasoning/prelude";
+import { DestinationChanged, HostRefusal, type PreparedDestination } from "../reasoning/prelude";
 import type { HostTurn } from "../reasoning/process";
 import { schemaSatisfied } from "./schema";
 
@@ -25,7 +25,9 @@ export interface TurnHost {
 export type TurnResult =
   /** The library's reply: an output the schema admits, or a failure it retries. */
   | { kind: "reply"; reply: RoleReply }
-  /** A refused preflight supplies no verified replacement. */
+  /** The final preflight verified a different destination before writing. */
+  | { kind: "destination_changed" }
+  /** No replacement could be verified. */
   | { kind: "unknown_destination" };
 
 /** The longest one role call may take before the run is interrupted; 10 minutes. */
@@ -77,6 +79,9 @@ export async function answerRequest(
       deadlineMs,
     );
   } catch (error) {
+    if (error instanceof DestinationChanged) {
+      return { kind: "destination_changed" };
+    }
     if (error instanceof HostRefusal) {
       return { kind: "unknown_destination" };
     }

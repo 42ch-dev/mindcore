@@ -9,7 +9,7 @@ import type { DocumentImportRequest, IngestAnswerInput, IngestStatusView, MindHa
 import type { AgreedDocument } from "./consent";
 import { driveRun, type RunMind } from "./driver";
 import type { RoleFrameRequest } from "../reasoning/frame";
-import { HostRefusal, type PreparedDestination } from "../reasoning/prelude";
+import { checkPrelude, HostRefusal, type PreparedDestination } from "../reasoning/prelude";
 import type { HostTurn } from "../reasoning/process";
 import type { TurnHost } from "./turn";
 
@@ -770,6 +770,87 @@ test("a missing destination between prompts records one failure and permits clos
     await client.close();
   }
 }, 120_000);
+
+for (const phase of ["initial", "prepare", "prompt"]) {
+  for (const ambiguous of [false, true]) {
+    const change = ambiguous ? "an ambiguous replacement" : "a verified path change";
+    test(`${phase}: ${change} stops before sending to the replacement`, async () => {
+      const { client, mind } = await opened();
+      try {
+        const replacement = { ...DESTINATION, baseUrl: `${DESTINATION.baseUrl}/private-route` };
+        const { provider, modelId: id, api, baseUrl } = replacement;
+        const model = { provider, id, api, baseUrl };
+        const decision = checkPrelude(
+          { model, systemPrompt: [], dumpTools: [], messageCount: 0 },
+          { models: ambiguous ? [model, { ...model, id: "other" }] : [model] },
+          DESTINATION,
+        );
+        if (decision.ok) throw new Error("the original pin must not authorize the replacement");
+
+        const documents = await agreed(mind, [
+          { path: "a.md", text: "观测" },
+          { path: "b.md", text: "公告" },
+        ]);
+        const spy = spied(mind);
+        const runId = "run_prelude";
+        const host = scriptedHost({
+          prepared: (attempt) => phase === "initial" || (phase === "prepare" && attempt === 2)
+            ? decision.refusal : DESTINATION,
+          answer: (request) => phase === "prompt" && request.payload.includes("公告")
+            ? decision.refusal : scriptedReply(request),
+        });
+        let approvals = 0;
+        const stopped = await driveRun({
+          mind: spy.mind, host, runId,
+          plan: { kind: "fresh", documents, sourceNote: null },
+          approve: () => ++approvals === 1,
+        });
+
+        expect(stopped.kind).toBe(ambiguous ? "unknown_destination" : "needs_consent");
+        expect(host.closed).toBe(true);
+        expect(JSON.stringify([stopped, spy.answers]).includes("private-route")).toBe(false);
+        if (phase === "initial") {
+          expect(approvals).toBe(0);
+          expect(spy.imports.length).toBe(0);
+          expect(spy.answers.length).toBe(0);
+          expect(host.frames.length).toBe(0);
+          expect((await mind.listIngestRuns()).length).toBe(0);
+          if (stopped.kind === "needs_consent") expect(stopped.status).toBeNull();
+          return;
+        }
+
+        expect(approvals).toBe(1);
+        expect(host.frames.map(shapeOf)).toEqual(["access"]);
+        expect(spy.answers.map(({ reply }) => reply.kind)).toEqual(["output", "failed"]);
+        if (stopped.kind === "needs_consent" || stopped.kind === "unknown_destination") {
+          expect(stopped.status?.documents.map(({ state }) => state)).toEqual(["nothing_to_infer", "uncertain"]);
+        }
+        if (ambiguous) return;
+
+        const next = scriptedHost({ prepared: () => replacement, answer: scriptedReply });
+        const resumed = await driveRun({
+          mind: spy.mind, host: next, runId, plan: { kind: "resume" },
+          approve: ({ sentence }) => {
+            expectPriorDisclosure(sentence);
+            expect(sentence.includes("first.invalid")).toBe(true);
+            expect(sentence.includes("private-route")).toBe(false);
+            expect(next.frames.length).toBe(0);
+            return ++approvals === 2;
+          },
+        });
+        expect(approvals).toBe(2);
+        expect(resumed.kind).toBe("finished");
+        expect(spy.imports.length).toBe(1);
+        expect(spy.answers[2].callId).toBe(spy.answers[1].callId);
+        expect(next.frames.map(shapeOf)).toEqual(["access", "judgments", "decisions"]);
+        expect(JSON.parse(next.frames[0].payload).document_head).toBe("公告");
+      } finally {
+        mind.close();
+        await client.close();
+      }
+    }, 180_000);
+  }
+}
 
 test("a changed destination stops the run before the next send and asks again", async () => {
   const { client, mind } = await opened();
