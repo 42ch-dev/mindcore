@@ -8,6 +8,7 @@ export const FIXED_RESPONSE = Object.freeze({ answer: "loopback-ok", echo: true 
 
 export function startLoopbackProvider() {
   const requests = [];
+  let calls = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: LOOPBACK_PORT,
@@ -30,7 +31,8 @@ export function startLoopbackProvider() {
       }
       if (url.pathname.endsWith("/chat/completions")) {
         entry.body = await request.text();
-        const text = JSON.stringify(FIXED_RESPONSE);
+        calls += 1;
+        const text = JSON.stringify({ ...FIXED_RESPONSE, call: calls });
         const chunks = [
           {
             id: "chatcmpl-synthetic",

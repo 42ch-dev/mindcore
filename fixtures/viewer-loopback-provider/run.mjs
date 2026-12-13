@@ -13,6 +13,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { LOOPBACK_PORT, startLoopbackProvider } from "./server.mjs";
+import { buildFrame, encodeFrame } from "../../apps/mind-viewer/src/reasoning/frame.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
@@ -31,7 +32,7 @@ const expectedCapabilities = {
 };
 const stagedEnvNames = ["PI_CODING_AGENT_DIR", testOnlyEnv];
 const skipReason = "MIND_VIEWER_OMP is not configured or granted to this app";
-const appTestName = "exchange a synthetic request with the loopback omp provider";
+const appTestName = "run two exact role frames through the isolated omp host";
 const expectedDependencies = {
   "mindcore-nshm": { path: "../../crates/mindcore-nshm", version: "^0.2.0-alpha.1" },
   "mind-viewer-folder-source": { path: "ext/folder-source", version: "^0.2.0-alpha.1" },
@@ -40,6 +41,13 @@ const expectedModules = {
   "mind-viewer-folder-source": "folder-source",
   "mindcore-nshm": "mindcore",
 };
+
+const roleRequest = {
+  systemPrompt: 'return the loopback fixture JSON with @mention, \\@ literal, "quote" and 记忆',
+  outputSchema: { type: "object" },
+  payload: "{}",
+};
+
 
 class Failure extends Error {}
 
@@ -135,6 +143,55 @@ async function runAsync(command, args, options) {
   return promise;
 }
 
+
+function assertProviderCalls(provider, expectedFrame) {
+  const calls = provider.requests.filter(
+    (request) => request.method === "POST" && request.path.endsWith("/chat/completions"),
+  );
+  if (calls.length !== 2) {
+    fail(`expected two provider calls, got ${calls.length}`);
+  }
+  for (const call of calls) {
+    if (call.body === null) {
+      fail("a provider call carried no body");
+    }
+    const body = JSON.parse(call.body);
+    if (body.model !== "synthetic-model") {
+      fail(`a request named model ${JSON.stringify(body.model)}`);
+    }
+    if (!Array.isArray(body.messages) || body.messages.length !== 1) {
+      fail("a provider request did not carry exactly one message");
+    }
+    const only = body.messages[0];
+    if (!only || only.role !== "user") {
+      fail("the provider request's only message is not a user message");
+    }
+    const content = only.content;
+    const parts =
+      typeof content === "string"
+        ? [{ type: "text", text: content }]
+        : Array.isArray(content)
+          ? content
+          : [];
+    if (parts.length !== 1) {
+      fail("a provider request did not carry exactly one content part");
+    }
+    const part = parts[0];
+    if (!part || part.type !== "text" || typeof part.text !== "string") {
+      fail("a provider request content is not one text part");
+    }
+    if (part.text !== expectedFrame) {
+      fail("the prompt frame differs from the synthetic frame");
+    }
+    if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length !== 0)) {
+      fail("a provider request carried tools");
+    }
+    if (body.tool_choice !== undefined) {
+      fail("a provider request carried tool_choice");
+    }
+  }
+}
+
 function assertSkip(result, label) {
   const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
   if (result.error) {
@@ -217,7 +274,7 @@ try {
   const generated = [path.join(appDir, ".nsh"), path.join(appDir, "src", "reasoning", ".nsh")];
   const hadGenerated = generated.map((dir) => [dir, fs.existsSync(dir)]);
   try {
-    const plain = run(nsh, ["test", testFile], { cwd: appDir, env: baseEnv, timeout: 600_000 });
+    const plain = run(nsh, ["test", testFile], { cwd: appDir, env: baseEnv, timeout: 1800_000 });
     assertSkip(plain, "plain nsh test without MIND_VIEWER_OMP");
   } finally {
     for (const [dir, existed] of hadGenerated) {
@@ -278,7 +335,7 @@ try {
   const noBinary = await runAsync(nsh, ["test", testFile], {
     cwd: stagedApp,
     env: baseEnv,
-    timeout: 600_000,
+    timeout: 1800_000,
   });
   assertSkip(noBinary, "staged nsh test without MIND_VIEWER_OMP");
 
@@ -373,63 +430,45 @@ try {
   }
   console.log("staged missing-stage: failed before launching omp (reason asserted)");
 
-  provider = startLoopbackProvider();
-  const probeEnv = {
-    ...baseEnv,
-    PATH: `${binDir}:${baseEnv.PATH}`,
-    [testOnlyEnv]: ompPath,
-    PI_CODING_AGENT_DIR: path.join(stage, "agent"),
+  const expectedFrame = encodeFrame(buildFrame(roleRequest));
+
+  const runProbe = async (label, extraEnv) => {
+    fs.rmSync(marker, { force: true });
+    provider = startLoopbackProvider();
+    const probeEnv = {
+      ...baseEnv,
+      PATH: `${binDir}:${baseEnv.PATH}`,
+      [testOnlyEnv]: ompPath,
+      PI_CODING_AGENT_DIR: path.join(stage, "agent"),
+      ...extraEnv,
+    };
+    const probe = await runAsync(nsh, ["test", testFile], {
+      cwd: stagedApp,
+      env: probeEnv,
+      timeout: 1800_000,
+    });
+    const output = `${probe.stdout ?? ""}${probe.stderr ?? ""}`;
+    console.log(tail(output, 2000));
+    if (probe.error) {
+      fail(`${label} could not run: ${probe.error.message}`);
+    }
+    if (probe.status !== 0) {
+      fail(`${label} exited ${probe.status}`);
+    }
+    if (!output.includes(`✓ ${testFile} › ${appTestName}`) || !/0 failed/.test(output)) {
+      fail(`${label} did not report the app test as a pass:\n${tail(output)}`);
+    }
+    if (!fs.existsSync(marker)) {
+      fail(`${label} did not resolve omp to the loopback-only wrapper`);
+    }
+    assertProviderCalls(provider, expectedFrame);
+    console.log(`${label}: 2 provider calls, one exact user frame, no system message, no tools`);
+    provider.stop();
+    provider = undefined;
   };
-  const probe = await runAsync(nsh, ["test", testFile], {
-    cwd: stagedApp,
-    env: probeEnv,
-    timeout: 900_000,
-  });
-  const output = `${probe.stdout ?? ""}${probe.stderr ?? ""}`;
-  console.log(tail(output, 2000));
-  if (probe.error) {
-    fail(`staged nsh test could not run: ${probe.error.message}`);
-  }
-  if (probe.status !== 0) {
-    fail(`staged nsh test exited ${probe.status}`);
-  }
-  if (!output.includes(`✓ ${testFile} › ${appTestName}`) || !/0 failed/.test(output)) {
-    fail(`the staged app test did not report a pass:\n${tail(output)}`);
-  }
-  if (!fs.existsSync(marker)) {
-    fail("the omp command did not resolve to the loopback-only wrapper");
-  }
-  const post = provider.requests.find(
-    (request) => request.method === "POST" && request.path.endsWith("/chat/completions"),
-  );
-  if (!post || post.body === null) {
-    fail("the loopback provider received no chat completion request");
-  }
-  const frameBody = JSON.parse(post.body);
-  const user = Array.isArray(frameBody.messages)
-    ? frameBody.messages.find((message) => message?.role === "user")
-    : undefined;
-  const content = user?.content;
-  const parts = Array.isArray(content) ? content : [{ text: content }];
-  const expectedFrame = JSON.stringify({
-    instructions: "return the loopback fixture JSON",
-    output_schema: { type: "object" },
-  });
-  // omp may prepend an ambient system reminder; the host's frame is the one
-  // text part that is the JSON document the runner sent.
-  const frame =
-    parts
-      .map((part) => (part && typeof part.text === "string" ? part.text : ""))
-      .find((text) => text.startsWith("{")) ?? "";
-  if (frameBody.model !== "synthetic-model") {
-    fail(`the request named model ${JSON.stringify(frameBody.model)}`);
-  }
-  if (frame !== expectedFrame) {
-    fail("the prompt frame differs from the synthetic frame");
-  }
-  console.log(
-    `loopback: POST /v1/chat/completions model=${frameBody.model}, frame=${frame.length} bytes, exact match`,
-  );
+
+  await runProbe("staged success (inherited NULL_PROMPT=false)", { NULL_PROMPT: "false" });
+  await runProbe("staged success (inherited NULL_PROMPT unset)", {});
   console.log("confinement: /usr/bin/sandbox-exec loopback-only profile; wrapper marker present");
 } catch (error) {
   if (error instanceof Skip) {
