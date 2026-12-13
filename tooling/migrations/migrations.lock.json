@@ -98,5 +98,9 @@
   {
     "file": "0025_mind_profiles.sql",
     "sha256": "11c5db94e35e6fa42356275cf0de632f7a3a9c68302ed1f6e993efe6e680a150"
+  },
+  {
+    "file": "0026_ingest_perspective.sql",
+    "sha256": "06b321559e98dad8c78fcbb964da3346f9dbb82232e8f6df1e7f6f1ed59bcb15"
   }
 ]

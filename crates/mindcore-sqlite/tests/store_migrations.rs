@@ -888,6 +888,125 @@ async fn an_older_store_keeps_every_row_while_it_migrates_forward() {
     store.close().await;
 }
 
+/// A journal written before `0026` keeps its run and chunk rows, gains the two nullable access
+/// columns without a value, and finds the new batch table empty.
+///
+/// Mutation: make an access column `NOT NULL` or give it a default, and the row seeded before the
+/// migration either blocks the open or is rewritten; drop the batch table from `0026` and its
+/// count fails.
+#[tokio::test]
+async fn a_database_journaled_before_perspective_checkpoints_keeps_its_rows() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+
+    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
+    let expected = embedded_versions(&embedded);
+    let previous = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version <= 25)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let mut connection = raw_connection(&path).await;
+    previous
+        .run(&mut connection)
+        .await
+        .expect("write a 0025 database");
+    sqlx::query(
+        "INSERT INTO ingest_runs \
+         (space_id, requester, run_id, manifest_json, manifest_digest, state, report_json, \
+          created_at, updated_at) \
+         VALUES ('spc_wren', 'p_wren', 'run_old', '{\"request_id\":\"b.old\"}', ?, 'declared', \
+                 NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+    )
+    .bind("a".repeat(64))
+    .execute(&mut connection)
+    .await
+    .expect("seed a journaled run");
+    sqlx::query(
+        "INSERT INTO ingest_chunks \
+         (space_id, requester, run_id, ordinal, document_id, document_version, chunk_id, \
+          byte_start, byte_end, digest, state, extractor_output_json, extractor_digest, \
+          reviewer_output_json, reviewer_digest, reason, created_at, updated_at) \
+         VALUES ('spc_wren', 'p_wren', 'run_old', 0, 'spec.old', 2, 'chunk_old', 0, 10, ?, \
+                 'committed', '{\"claims\":[]}', ?, NULL, NULL, NULL, \
+                 '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+    )
+    .bind("b".repeat(64))
+    .bind("c".repeat(64))
+    .execute(&mut connection)
+    .await
+    .expect("seed a journaled chunk");
+    // The columns `0026` left alone, so the comparison covers the old row and not the added ones.
+    let old_columns = [
+        "space_id",
+        "requester",
+        "run_id",
+        "ordinal",
+        "document_id",
+        "document_version",
+        "chunk_id",
+        "byte_start",
+        "byte_end",
+        "digest",
+        "state",
+        "extractor_output_json",
+        "extractor_digest",
+        "reviewer_output_json",
+        "reviewer_digest",
+        "reason",
+        "created_at",
+        "updated_at",
+    ];
+    let chunk_before = rows_json(&mut connection, "ingest_chunks", &old_columns, "ordinal").await;
+    connection.close().await.expect("close the raw connection");
+
+    let store = MindStore::open(&path)
+        .await
+        .expect("a 0025 database takes the appended checkpoint migration");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut *hold(&store).await)
+            .await
+            .expect("read the applied set");
+    assert_eq!(applied, expected, "every appended file applied");
+    assert_eq!(
+        rows_json(
+            &mut *hold(&store).await,
+            "ingest_chunks",
+            &old_columns,
+            "ordinal"
+        )
+        .await,
+        chunk_before,
+        "the journaled chunk is unchanged"
+    );
+    let access: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT access_json, access_digest FROM ingest_chunks WHERE run_id = 'run_old'",
+    )
+    .fetch_one(&mut *hold(&store).await)
+    .await
+    .expect("read the appended access columns");
+    assert_eq!(
+        access,
+        (None, None),
+        "an older chunk carries no access decision"
+    );
+    let batches: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_batches")
+        .fetch_one(&mut *hold(&store).await)
+        .await
+        .expect("the batch table exists");
+    assert_eq!(batches, 0, "a fresh batch table is empty");
+    store.close().await;
+}
+
 /// A migration that fails after earlier statements in the same file already ran leaves none of
 /// them behind: the file rolls back, no handle is served, and a reopen fails the same way.
 ///
