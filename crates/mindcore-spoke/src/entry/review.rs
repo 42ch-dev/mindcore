@@ -8,7 +8,6 @@
 
 use serde_json::{Map, Value};
 
-use mindcore_sqlite::write_entry;
 use spoke_operations::{SpokeRejectCode, SpokeResult};
 use spoke_schemas::KnowledgeEntry;
 
@@ -18,12 +17,13 @@ use super::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
 ///
 /// Step 8 runs it inside the publication fence's transaction: the head it was classified against and
 /// the row it writes must be one serialized step with the publish that moves that head, and a second
-/// transaction would wait on the connection the fence holds.
+/// transaction would wait on the connection the fence holds. It is the same create-or-fill write
+/// I2 uses, so a backfilled row without an anchor takes the declaration here too.
 pub(crate) async fn write_document_metadata_in(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     collection: &str,
     entry: KnowledgeEntry,
-) -> SpokeResult<KnowledgeEntry> {
+) -> SpokeResult<()> {
     if entry.entry_type != DOCUMENT_TYPE || !entry.entry_id.starts_with(DOCUMENT_PREFIX) {
         let mut details = Map::new();
         details.insert(
@@ -36,7 +36,7 @@ pub(crate) async fn write_document_metadata_in(
             Some(details),
         );
     }
-    write_entry(transaction, collection, entry, None).await
+    mindcore_sqlite::write_document_metadata_row_in(&mut **transaction, collection, entry).await
 }
 
 /// The same removal on a transaction the caller owns, for step 8's fenced pair.

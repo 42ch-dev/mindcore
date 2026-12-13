@@ -803,8 +803,9 @@ async fn steps(
                 // A replay is the repair path: a call that committed its receipt and then lost the
                 // process — or whose metadata row write failed — answers the same receipt and
                 // re-runs step 8 here. The flag is `decide`'s: only a terminal receipt that stood
-                // on arrival is a replay.
-                ensure_metadata_for(connection, store, request, &answer, anchors).await;
+                // on arrival is a replay. A declared path this call could not secure refuses the
+                // answer instead of reporting a success whose path is not durable.
+                ok!(ensure_metadata_for(connection, store, request, &answer, anchors).await);
                 return SpokeResult::Ok((answer, replayed));
             }
         }
@@ -1124,6 +1125,10 @@ async fn steps(
     } else {
         Vec::new()
     };
+    // The declarations' own rows, so whichever site makes the receipt terminal writes them with
+    // it: the single document's publication worker and the batch's settlement pass can both own
+    // that transaction, and neither may leave a declared path to step 8 alone.
+    let declared = declared_metadata_for(&request.targets, anchors);
     let window = connection.acquire_timeout();
     let (published, release, i2) = {
         // The lease is taken here, in the frame, under the handle's own acquisition deadline. What
@@ -1143,16 +1148,9 @@ async fn steps(
         let ownership = held
             .take()
             .expect("an installed attempt holds the write's ownership");
-        // The declarations' own rows, so I2 writes them with the receipt that proves the
-        // publication: a crash after that receipt cannot lose them, and the release cleanup can
-        // still settle them when the caller is gone.
-        let declared: Vec<(String, KnowledgeEntry)> = request
-            .targets
-            .iter()
-            .filter_map(|target| {
-                declared_metadata_row(&target.collection, &target.entry_id, anchors)
-            })
-            .collect();
+        // The worker's own I2 and its release cleanup take the same rows: a crash after the
+        // receipt cannot lose them, and a caller that disappears is still covered.
+        let declared = declared.clone();
         let guard = PublicationGuard {
             lease,
             ownership,
@@ -1273,7 +1271,15 @@ async fn steps(
                 SpokeResult::Ok(row) => row,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            ok!(settle_own_batch(connection, store, &operation, services, decided.as_ref()).await);
+            ok!(settle_own_batch(
+                connection,
+                store,
+                &operation,
+                services,
+                decided.as_ref(),
+                &declared,
+            )
+            .await);
             match super::git_job(store, {
                 let operation = operation.clone();
                 move |store| store.has_batch(&operation)
@@ -1355,7 +1361,7 @@ async fn steps(
     // ensures one. It runs after I2 — the claim is `published` only then — and outside the
     // publication fence: the row write takes the tenant's write lock, which the fence held for the
     // Git move.
-    ensure_metadata_rows(connection, store, &outcomes, request, anchors).await;
+    ok!(ensure_metadata_rows(connection, store, &outcomes, request, anchors).await);
     SpokeResult::Ok((outcome_receipt(state, outcomes), false))
 }
 
@@ -1367,12 +1373,12 @@ async fn ensure_metadata_for(
     request: &GateRequest<'_>,
     receipt: &Receipt,
     anchors: &[DeclaredAnchor],
-) {
+) -> SpokeResult<()> {
     match receipt {
         Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes) => {
-            ensure_metadata_rows(connection, store, outcomes, request, anchors).await;
+            ensure_metadata_rows(connection, store, outcomes, request, anchors).await
         }
-        Receipt::InFlight | Receipt::Unknown => {}
+        Receipt::InFlight | Receipt::Unknown => SpokeResult::Ok(()),
     }
 }
 
@@ -1486,8 +1492,10 @@ pub(crate) async fn reconcile_document_metadata_with(
                         SpokeResult::Reject(_)
                     )
                 } else {
-                    // A row that is already there is this document's earlier record — the
-                    // idempotent answer every pass after the first meets — never a failure.
+                    // The row writer I2 shares: a create, or the declaration's anchor filled onto
+                    // a row that is already there without one. A row that already carries a path
+                    // keeps the first admitted declaration, the idempotent answer every pass
+                    // after the first meets — never a failure.
                     match mindcore_sqlite::LocalExecutor::run(
                         super::review::write_document_metadata_in(
                             fence,
@@ -1495,28 +1503,7 @@ pub(crate) async fn reconcile_document_metadata_with(
                             metadata_entry,
                         ),
                     ) {
-                        SpokeResult::Ok(_) => false,
-                        SpokeResult::Reject(reject)
-                            if reject.code == SpokeRejectCode::KnowledgeEntryAlreadyExists =>
-                        {
-                            match source_anchor {
-                                // A row that exists without the declaration — the backfill that
-                                // won the race, or a first write that lost it — takes the anchor
-                                // here, once. A row that already carries one keeps it.
-                                Some(anchor) => matches!(
-                                    mindcore_sqlite::LocalExecutor::run(
-                                        mindcore_sqlite::fill_source_anchor_in(
-                                            &mut **fence,
-                                            &collection,
-                                            &entry_id,
-                                            anchor,
-                                        )
-                                    ),
-                                    SpokeResult::Reject(_)
-                                ),
-                                None => false,
-                            }
-                        }
+                        SpokeResult::Ok(()) => false,
                         SpokeResult::Reject(_) => true,
                     }
                 };
@@ -1554,20 +1541,22 @@ pub(crate) async fn reconcile_document_metadata_with(
 /// The row says nothing the gate decides: the claim stays `published`, the head stays where the
 /// publish put it, and the receipt is already written. A document that already has one answers
 /// `KnowledgeEntryAlreadyExists` on every publish after the first, so the first write is the only
-/// one that creates; a row that still cannot be written is the next write's to ensure, because this
-/// call's receipt is committed and is the answer it owes. A tombstone keeps none: the document is
-/// deleted, and its disclosure record would outlive it.
+/// one that creates. A row that still cannot be written is the next write's to ensure when the
+/// declaration carried no path; a declaration that did carry one is a claim about the caller's
+/// own path, so a row step 8 could not secure refuses the answer — the receipt stays committed and
+/// the retry repairs the row. A tombstone keeps none: the document is deleted, and its disclosure
+/// record would outlive it.
 async fn ensure_metadata_rows(
     connection: &mindcore_sqlite::ConnectionHandle,
     store: &GitDocumentStore,
     outcomes: &[Outcome],
     request: &GateRequest<'_>,
     anchors: &[DeclaredAnchor],
-) {
+) -> SpokeResult<()> {
     // Test seam: the write's step 8 never runs, so a regression can prove I2 alone kept the row.
     #[cfg(any(test, feature = "test-gates"))]
     if faults::fires(&format!("gate-metadata-skip:{}", request.request_id)) {
-        return;
+        return SpokeResult::Ok(());
     }
     // Each published document takes the anchor its own declaration carried, matched by the
     // document both name: a declaration never lends its anchor to another target's row.
@@ -1578,7 +1567,8 @@ async fn ensure_metadata_rows(
                 anchors.collection == outcome.collection && anchors.entry_id == outcome.entry_id
             })
             .map(|anchors| anchors.anchor.clone());
-        let _ = reconcile_document_metadata_with(
+        let declared = source_anchor.is_some();
+        let reconciled = reconcile_document_metadata_with(
             connection,
             store,
             &outcome.collection,
@@ -1588,7 +1578,18 @@ async fn ensure_metadata_rows(
             request.request_id,
         )
         .await;
+        // `Wait` never answers `Skipped`: both non-`Done` answers mean the row is still owed.
+        match reconciled {
+            Reconciled::Done => {}
+            Reconciled::Skipped | Reconciled::Failed if declared => {
+                return internal("the declared document display path could not be written")
+            }
+            // A pathless declaration owes no path: its row stays the next write's to ensure, as
+            // before, so v1 and pathless publishes inherit no new admission failure.
+            Reconciled::Skipped | Reconciled::Failed => {}
+        }
     }
+    SpokeResult::Ok(())
 }
 
 /// The metadata row one published document's declaration earns, when it declared an anchor.
@@ -1606,6 +1607,18 @@ fn declared_metadata_row(
     let mut entry = document_metadata_entry(entry_id);
     entry.source_anchor = Some(anchor.anchor.clone());
     Some((collection.to_owned(), entry))
+}
+
+/// The metadata rows a request's declarations earn, before its settlement has outcomes: the rows
+/// a batch's own I2 writes with the receipt that proves it.
+fn declared_metadata_for(
+    targets: &[Target],
+    anchors: &[DeclaredAnchor],
+) -> Vec<(String, KnowledgeEntry)> {
+    targets
+        .iter()
+        .filter_map(|target| declared_metadata_row(&target.collection, &target.entry_id, anchors))
+        .collect()
 }
 
 /// The metadata rows of the published outcomes, each matched to its own declaration.
@@ -2067,7 +2080,8 @@ async fn settle_receipt(
             }
             Err(_) => operation,
         };
-        // The replay's own row, so the settlement worker submits its I2 itself.
+        // The replay's own row, so the settlement worker submits its I2 itself — with the
+        // declarations this call still holds, exactly as the first attempt's settlement would.
         let decided = match read_intent_in(
             connection,
             collection,
@@ -2079,7 +2093,16 @@ async fn settle_receipt(
             SpokeResult::Ok(row) => row,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        ok!(settle_own_batch(connection, store, &operation, services, decided.as_ref()).await);
+        let declared = declared_metadata_for(&request.targets, anchors);
+        ok!(settle_own_batch(
+            connection,
+            store,
+            &operation,
+            services,
+            decided.as_ref(),
+            &declared,
+        )
+        .await);
     }
     // The settlement this replay may run registers itself, together with the tenant's writer
     // exclusion, inside the surviving cleanup job (`settle_tenant`/`sweep::release`); no entry is
@@ -2095,7 +2118,7 @@ async fn settle_receipt(
     .await;
     // The receipt a decided batch answers owes the same rows a fresh publish does.
     if let SpokeResult::Ok(receipt) = &answer {
-        ensure_metadata_for(connection, store, request, receipt, anchors).await;
+        ok!(ensure_metadata_for(connection, store, request, receipt, anchors).await);
     }
     answer
 }
@@ -2121,6 +2144,7 @@ async fn settle_own_batch(
     operation: &OperationId,
     services: &HostServices,
     decided: Option<&WriteIntent>,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<()> {
     // The second replay probe: a worker that did not finish keeps its own refusal. Only the
     // authoritative `Ok(false)` means "this operation owns no decision"; a refusal is never read as
@@ -2145,6 +2169,7 @@ async fn settle_own_batch(
         super::sweep::FenceWait::Wait,
         services,
         decided.map(|row| (operation.clone(), row.clone())),
+        metadata,
     )
     .await
     {
@@ -3464,7 +3489,15 @@ mod tests {
             .with_host_services(services.clone());
         let operation = operation_id(PRINCIPAL, "req-second-probe").expect("an operation id");
         let refusal = expect_reject(
-            settle_own_batch(&fixture.db.connection, &store, &operation, &services, None).await,
+            settle_own_batch(
+                &fixture.db.connection,
+                &store,
+                &operation,
+                &services,
+                None,
+                &[],
+            )
+            .await,
             "the second probe",
         );
         assert_eq!(refusal.code, SpokeRejectCode::InternalError);
@@ -5680,6 +5713,78 @@ mod tests {
             anchor_path(&fixture, "spec.a").await.as_deref(),
             Some("docs/spec.a"),
             "an anchor the row already carries is never replaced"
+        );
+    }
+
+    // A replay whose receipt was already settled without the declaration is repaired by step 8.
+    // When that write fails, the call refuses instead of answering a path it did not make durable;
+    // the receipt stands and the next replay fills the row.
+    #[tokio::test]
+    async fn a_replay_refuses_when_step_eight_cannot_write_the_declared_path() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-step-eight-only",
+            request_digest: &digest(72),
+            tool: "knowledge-port",
+            targets: vec![target(
+                "spec.eight",
+                None,
+                &document("docs/spec.eight", "part", "E."),
+            )],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        // The first publish declares no path: its row is the state a receipt settled without the
+        // declaration leaves behind, and only step 8 can repair it.
+        expect_ok(gate(&fixture, &request).await, "the create");
+        assert_eq!(anchor_path(&fixture, "spec.eight").await, None);
+
+        mindcore_sqlite::fail_document_metadata_write_for("spec.eight");
+        let declared = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.eight".to_string(),
+            anchor: path_anchor("docs/spec.eight"),
+        }];
+        let reject = expect_reject(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the failed step 8",
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "a declared path step 8 could not write refuses the answer: {reject:?}"
+        );
+        assert_eq!(
+            anchor_path(&fixture, "spec.eight").await,
+            None,
+            "the failed write left no path behind"
+        );
+
+        // The one-shot failure is spent: the next replay fills the row and answers the receipt.
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the repaired replay",
+        );
+        assert_eq!(
+            anchor_path(&fixture, "spec.eight").await.as_deref(),
+            Some("docs/spec.eight"),
+            "the retry repairs the row"
         );
     }
 

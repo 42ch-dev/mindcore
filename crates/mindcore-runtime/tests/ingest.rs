@@ -562,6 +562,62 @@ async fn an_interrupted_step_eight_answers_the_declared_path_after_reopen() {
     );
 }
 
+// The practical folder import is a batch of distinct documents. With step 8 skipped for the
+// request, every declared path must already be durable in the transaction that makes the receipt
+// terminal; a cold reopen with no replay answers both paths and both exact byte payloads.
+#[tokio::test]
+async fn a_batch_of_distinct_documents_keeps_every_path_without_step_eight_or_replay() {
+    const FIRST: &str = "First document\nIts path is one of two.\n";
+    const SECOND: &str = "Second document\nIts path is the other.\n";
+    let fixture = fixture().await;
+    let first = source_identity(FIRST);
+    let second = source_identity(SECOND);
+    let gate_request_id = ok(BatchIdentity {
+        batch_id: "source-batch-durable".to_owned(),
+        family: Family::Documents,
+        correction_round: 0,
+    }
+    .request_id(&fixture.mind, ""));
+    mindcore_spoke::entry::gate::skip_step_eight_for(&gate_request_id);
+
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(
+            "source-batch-durable",
+            &[
+                SourceDocumentInput {
+                    bytes: FIRST.to_owned(),
+                    path: Some("notes/first.md".to_owned()),
+                },
+                SourceDocumentInput {
+                    bytes: SECOND.to_owned(),
+                    path: Some("notes/second.md".to_owned()),
+                },
+            ],
+        )
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(imported.documents.len(), 2, "two distinct documents");
+
+    // Closed and reopened before any run, and the import is never resent.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    let one = ok(reopened.read_source(&first.entry_id, 1).await);
+    assert_eq!(one.bytes, FIRST);
+    assert_eq!(one.path.as_deref(), Some("notes/first.md"));
+    let two = ok(reopened.read_source(&second.entry_id, 1).await);
+    assert_eq!(two.bytes, SECOND);
+    assert_eq!(two.path.as_deref(), Some("notes/second.md"));
+}
+
 // A metadata write that fails inside the receipt transaction refuses the import: the caller is
 // never told a path was admitted while its row is not durable. The refused batch stays repairable
 // — the same import, resent after a cold reopen, commits and answers the declared path.

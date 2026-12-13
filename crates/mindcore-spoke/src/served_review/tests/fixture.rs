@@ -197,7 +197,7 @@ impl Fixture {
     }
 
     /// The same row, through the owned metadata writer, answering its refusal instead of panicking.
-    pub(crate) async fn try_seed_document(&self, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+    pub(crate) async fn try_seed_document(&self, entry_id: &str) -> SpokeResult<()> {
         crate::entry::host_fixture::write_document_metadata(
             &self.connection,
             &self.collection,

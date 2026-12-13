@@ -3019,7 +3019,7 @@ pub async fn write_entry(
 /// Transaction I2 writes a published document's metadata row with its receipt, in the same
 /// `BEGIN IMMEDIATE` that makes the receipt terminal, so a crash after the receipt can never lose
 /// the declaration the publication committed. The invariants are `write_entry`'s own.
-pub async fn write_entry_in(
+pub(crate) async fn write_entry_in(
     conn: &mut SqliteConnection,
     collection: &str,
     mut entry: KnowledgeEntry,
@@ -3325,13 +3325,14 @@ pub async fn write_entry_in(
     SpokeResult::Ok(entry)
 }
 
-/// Write one published document's metadata row inside transaction I2.
+/// Write one published document's metadata row, transaction I2's and step 8's shared writer.
 ///
-/// The row is the durable record the declaration's display path lives on, so this write is not
-/// dropped: a settlement that cannot land it answers a refusal, and a caller is never told an
-/// import succeeded whose path has no durable evidence. A row that is already there is this
-/// document's earlier record — a declaration carrying an anchor fills a row that has none, and a
-/// row that already carries a path keeps the first admitted declaration.
+/// The row is the durable record the declaration's display path lives on. A settlement that cannot
+/// land it answers a refusal, so a caller is never told an import succeeded whose path has no
+/// durable evidence; step 8's caller decides whether a reconciliation refusal is the caller's
+/// answer. A row that is already there is this document's earlier record — a declaration carrying
+/// an anchor fills a row that has none, and a row that already carries a path keeps the first
+/// admitted declaration.
 pub async fn write_document_metadata_row_in(
     conn: &mut SqliteConnection,
     collection: &str,

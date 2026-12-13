@@ -219,6 +219,7 @@ impl Sweeper {
             FenceWait::Skip,
             &self.services,
             None,
+            &[],
         )
         .await
         {
@@ -588,6 +589,7 @@ pub(crate) async fn settle_tenant(
     wait: FenceWait,
     services: &HostServices,
     decided: Option<(OperationId, WriteIntent)>,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> Result<Settlement, SpokeReject> {
     // One window covers the whole pass — the writer exclusion, the connection and the fence that
     // opens on it — so neither a held exclusion nor a writer holding SQLite's write lock can stall
@@ -643,6 +645,7 @@ pub(crate) async fn settle_tenant(
     // that disappears once the Git settlement returned cannot leave the row without its receipt.
     let i2: Arc<std::sync::Mutex<Option<SpokeResult<bool>>>> =
         Arc::new(std::sync::Mutex::new(None));
+    let declared = metadata.to_vec();
     let after_commit = decided.map(|(operation, intent)| {
         let store = store.clone();
         let slot = Arc::clone(&i2);
@@ -652,7 +655,7 @@ pub(crate) async fn settle_tenant(
                 store.repository_path(),
                 &format!("settle-i2:{}/{}", intent.principal_id, intent.request_id),
             );
-            let answer = settle_decided(&store, lease, &operation, &intent);
+            let answer = settle_decided(&store, lease, &operation, &intent, &declared);
             *slot.lock().expect("the I2 slot") = Some(answer);
         }) as super::AfterCommit
     });
@@ -743,18 +746,33 @@ fn settle_decided(
     lease: &mut mindcore_sqlite::ConnectionLease,
     operation: &OperationId,
     intent: &WriteIntent,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<bool> {
     let plan = match decided_i2_plan(store, operation, intent) {
         SpokeResult::Ok(Some(plan)) => plan,
         SpokeResult::Ok(None) => return SpokeResult::Ok(false),
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_on(
+    // Only the declarations of the documents this settlement proves published: a settlement that
+    // publishes a subset never records a row for a document it did not publish.
+    let metadata: Vec<MetadataRow<'_>> = metadata
+        .iter()
+        .filter(|(collection, entry)| {
+            plan.outcomes.iter().any(|outcome| {
+                outcome.published
+                    && &outcome.collection == collection
+                    && outcome.entry_id == entry.entry_id
+            })
+        })
+        .map(|(collection, entry)| MetadataRow { collection, entry })
+        .collect();
+    mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_with_metadata_on(
         lease,
         intent,
         plan.state,
         &plan.outcomes,
         &plan.moves,
+        &metadata,
     ))
 }
 
@@ -1445,6 +1463,7 @@ mod tests {
                     FenceWait::Wait,
                     &worker_services,
                     None,
+                    &[],
                 ));
                 loop {
                     if std::future::Future::poll(future.as_mut(), &mut cx).is_ready() {
@@ -3111,6 +3130,7 @@ mod tests {
             FenceWait::Skip,
             &services,
             None,
+            &[],
         )
         .await;
         let elapsed = began.elapsed();
@@ -3151,6 +3171,7 @@ mod tests {
                 FenceWait::Skip,
                 world.repos.services(),
                 None,
+                &[],
             ),
         )
         .await

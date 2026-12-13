@@ -719,14 +719,11 @@ async fn a_published_claim_admits_the_documents_metadata_row_and_no_other_claim_
         1,
         "the publish wrote the metadata row"
     );
-    let refused = expect_refused(
+    // The same row a second time is the idempotent answer every pass after the first meets: a
+    // matching stored row is accepted and kept, never rewritten.
+    expect_ok(
         published.try_seed_document("spec.source").await,
         "the same metadata row a second time",
-    );
-    assert_eq!(
-        refused.code,
-        SpokeRejectCode::KnowledgeEntryAlreadyExists,
-        "{refused:?}"
     );
     assert_eq!(
         published.owner_row("spec.source").await.1,
