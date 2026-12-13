@@ -98,24 +98,34 @@ export interface Preview {
 
 /** What the preview needs from a picked folder; `FolderSelection` satisfies it. */
 export interface FolderIntake {
-  /** The bounded walk of the picked folder. */
+  /** The bounded walk of the picked folder. It reads and charges nothing. */
   list(): Promise<FolderListing>;
-  /** The bytes of one file `list` answered, by its listed name. */
+  /**
+   * The bytes of one file `list` answered, by its listed name.
+   *
+   * The module answers the pick's byte bounds here: `TOO_LARGE` for a file past
+   * the per-file bound, `BUDGET_EXHAUSTED` for one whose bytes would pass the
+   * batch's, both before it reads anything.
+   */
   read(name: string): Promise<SourceBytes>;
   /** Releases the selection, however the preview ends. */
   close(): void;
 }
 
-/** The preview vocabulary of the folder module's own reasons. */
+/** The preview vocabulary of the folder module's own listing reasons. */
 const FOLDER_REASONS: Record<FolderReason, ExclusionReason> = {
   link: "link",
   depth: "depth",
   entries: "entries",
-  size: "size",
-  total: "total",
   not_file: "not_file",
   not_utf8: "not_utf8",
   unreadable: "unreadable",
+};
+
+/** The folder module's read-time refusals, in the preview's own words. */
+const READ_REFUSALS: Record<string, ExclusionReason> = {
+  TOO_LARGE: "size",
+  BUDGET_EXHAUSTED: "total",
 };
 
 /** One admitted file before the identity query answers for it. */
@@ -147,7 +157,12 @@ export async function pickedFolder(
   return selection === null ? null : previewFolder(selection, identify);
 }
 
-/** Previews one open folder selection, closing it on every path. */
+/**
+ * Previews one open folder selection, closing it on every path.
+ *
+ * The module charges the batch's bytes per read, so a file the preview's name
+ * rule refuses is never read and never spends another file's budget.
+ */
 export async function previewFolder(
   selection: FolderIntake,
   identify: Identify,
@@ -168,11 +183,14 @@ export async function previewFolder(
       try {
         source = await selection.read(entry.name);
       } catch (error) {
-        if ((error as { code?: unknown } | null)?.code === "HANDLE_CLOSED") {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === "HANDLE_CLOSED") {
           throw error;
         }
-        // The listed file changed or vanished between the walk and this read.
-        excluded.push(exclusion(entry.path, entry.bytes, "unreadable"));
+        // The byte bounds answer here, after the name rule decided this file is
+        // worth reading; anything else is a file that changed or vanished.
+        const refusal = typeof code === "string" ? READ_REFUSALS[code] : undefined;
+        excluded.push(exclusion(entry.path, entry.bytes, refusal ?? "unreadable"));
         continue;
       }
       admit(admitted, excluded, entry.path, source.bytes);
