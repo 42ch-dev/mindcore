@@ -1,5 +1,11 @@
 import { expect, test } from "nsh/test";
-import { checkPrelude, sendRolePrompt, type HostConsent } from "./prelude";
+import {
+  checkPrelude,
+  DestinationChanged,
+  HostRefusal,
+  sendRolePrompt,
+  type HostConsent,
+} from "./prelude";
 
 type Record_ = Record<string, unknown>;
 
@@ -81,6 +87,51 @@ test("a destination that differs from the consent refuses", () => {
     for (const decision of decisions) {
       expect(decision.ok).toBe(false);
     }
+  }
+});
+
+test("only an agreed single replacement requires new consent, even for a path change", () => {
+  for (const update of [
+    { provider: "other" },
+    { id: "other" },
+    { api: "other" },
+    { baseUrl: "http://127.0.0.1:43118/v1" },
+    { baseUrl: `${consent.baseUrl}/not-approved` },
+  ]) {
+    const replacement = model(update);
+    const decision = checkPrelude(state({ model: replacement }), models([replacement]), consent);
+    const writes: string[] = [];
+    try {
+      sendRolePrompt((line) => writes.push(line), decision, "p1", '{"a":1}');
+      throw new Error("sent to a changed destination");
+    } catch (error) {
+      expect(error instanceof DestinationChanged).toBe(true);
+      expect(error instanceof HostRefusal).toBe(true);
+      expect((error as Error).message).toBe("the session destination differs from the consent");
+    }
+    expect(writes).toEqual([]);
+  }
+});
+
+test("unverified replacements are close-only, not a destination to approve", () => {
+  const changed = model({ id: "other" });
+  const snapshot = state({ model: changed });
+  const decisions = [
+    checkPrelude(snapshot, undefined, consent),
+    checkPrelude(snapshot, models([]), consent),
+    checkPrelude(snapshot, models([changed, model()]), consent),
+    checkPrelude(snapshot, models(), consent),
+    checkPrelude(state(), models([changed]), consent),
+    checkPrelude({ ...snapshot, dumpTools: undefined }, models([changed]), consent),
+  ];
+  for (const update of [{ id: "" }, { provider: null }, { api: 1 }, { baseUrl: "not a URL" }]) {
+    const invalid = model(update);
+    decisions.push(checkPrelude(state({ model: invalid }), models([invalid]), consent));
+  }
+  for (const decision of decisions) {
+    if (decision.ok) throw new Error("accepted an unverified destination");
+    expect(decision.refusal instanceof HostRefusal).toBe(true);
+    expect(decision.refusal instanceof DestinationChanged).toBe(false);
   }
 });
 
