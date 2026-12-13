@@ -56,9 +56,12 @@ function parseBoundary(raw: string): BoundaryWire {
 }
 
 async function boundaryCase() {
-  if (!agentDir) {
+  // The nsh host may supply its own PI_CODING_AGENT_DIR, so the absent
+  // variable alone is not proof of the fixture staging; the staging root must
+  // be the fixture's ephemeral stage.
+  if (!agentDir || !agentDir.includes("mind-viewer-process-boundary")) {
     throw new Error(
-      "synthetic staging is not configured (PI_CODING_AGENT_DIR is not set); refusing to launch omp; run fixtures/viewer-loopback-provider/run.mjs",
+      "synthetic staging is not configured (PI_CODING_AGENT_DIR is not the fixture stage); refusing to launch omp; run fixtures/viewer-loopback-provider/run.mjs",
     );
   }
   const app = await open("./process-boundary.runner.ts", { platform: "linux" });
