@@ -1325,7 +1325,13 @@ pub async fn settle_intent_with_metadata(
 /// publication, in the same `BEGIN IMMEDIATE`: a crash after I2 can never leave a published
 /// document without the path its declaration carried. A row that cannot be written refuses the
 /// settlement, because an import is never acknowledged with a path that has no durable evidence;
-/// the replay, the next publish and the background pass still repair a row this transaction lost.
+/// the replay and the next publish still repair a row this transaction lost.
+///
+/// The rows are the caller's. A settlement that holds no declaration — the background sweep
+/// settling a publication proved only after its writer died before I2 — records no path: the
+/// intent row names no anchor and nothing here can invent one. Its receipt is still written (the
+/// publication is real), and the owner's replay of the same request fills the row from the
+/// declaration it re-sends.
 pub async fn settle_intent_with_metadata_on(
     lease: &mut ConnectionLease,
     settlement: &Settlement<'_>,
@@ -1370,6 +1376,8 @@ pub async fn settle_intent_with_metadata_on(
     // after the claim moved, so the row passes the reserved-prefix rule and no unpublished
     // declaration is ever exposed. A row that cannot be written is the settlement's own failure:
     // the receipt is not committed, so no caller is told the import succeeded without its path.
+    // Only the declarations the caller handed in are written; a background settlement passes none
+    // and records none (see the doc above).
     for row in metadata {
         ok!(
             crate::write_document_metadata_row_in(&mut *lease, row.collection, row.entry.clone(),)

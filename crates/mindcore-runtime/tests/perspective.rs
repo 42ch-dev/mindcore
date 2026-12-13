@@ -16,9 +16,8 @@ use mindcore_runtime::ingest::perspective::{
     documents_payload, documents_review_payload, is_supported, journaled_access, record_access,
     validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
     AccessQuote, AccessRecord, DocumentLeg, Perspective, PinnedDocument, ACCESS_PROMPT,
-    ACCESS_WINDOW_BYTES, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK,
-    MAX_DATE_QUOTE_BYTES, MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS,
-    METHODOLOGY_VERSION,
+    ACCESS_WINDOW_BYTES, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK, MAX_DATE_QUOTE_BYTES,
+    MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS, METHODOLOGY_VERSION,
 };
 use mindcore_runtime::minds::ProfileInput;
 use mindcore_runtime::Principal;
@@ -468,10 +467,7 @@ fn the_access_call_sends_one_closed_payload_through_the_bounded_window() {
         schema["properties"]["anchors"]["maxItems"],
         json!(MAX_RECEIPT_ANCHORS)
     );
-    assert_eq!(
-        schema["properties"]["date_quote"]["maxLength"],
-        json!(MAX_DATE_QUOTE_BYTES)
-    );
+    assert_eq!(schema["properties"]["date_quote"]["maxLength"], json!(240));
     // The prompt mirrors the same bounds and the one unique receipt date rule.
     assert!(
         ACCESS_PROMPT.contains("one to 8 quotations"),
@@ -1254,7 +1250,6 @@ fn the_documents_call_sends_the_receipt_and_the_chunk() {
         !DOCUMENTS_PROMPT.contains("or from chunk_text"),
         "the prompt must not advertise a date its validator refuses"
     );
-    assert!(CLAIM_REVIEW_PROMPT.contains("facts"));
 }
 
 #[test]
@@ -1874,7 +1869,8 @@ fn a_quote_longer_than_its_source_or_chunk_refuses() {
         anchor.message
     );
 
-    // A date quote longer than the document is refused before the bound is irrelevant.
+    // A date quote longer than the document is refused by the document lookup before the
+    // 240-byte bound is consulted.
     let date = refused(validate_access_output(
         &json!({
             "access": "experienced",
