@@ -34,12 +34,16 @@ pub const STATE_PENDING: &str = "pending";
 pub const STATE_FAILED: &str = "failed";
 /// Every chunk and every proposal of the run reached a terminal outcome.
 pub const STATE_COMPLETED: &str = "completed";
-/// The attempt ended with work that is not resumable under this run id: a settlement held for a
-/// human decision, or a deterministic failure beside work that was already done.
+/// The attempt ended without full terminal accounting.
 ///
-/// It is terminal for the exclusive guard and for the listing. Retryable proposals and
-/// not-yet-synthesized judgment must keep the run nonterminal instead; a later attempt journals a
-/// new run id and reuses the documents an earlier attempt already settled.
+/// Under the exclusive perspective contract this state is terminal for the attempt: it releases
+/// the guard, ranks with the finished runs and is never resumed under the same run id. The
+/// exclusive driver must not journal it while a retryable proposal or an unsynthesized judgment
+/// remains; such a run stays nonterminal and is resumed under its id, and a later attempt over
+/// closed work journals a new run id and reuses the documents an earlier attempt settled.
+///
+/// A v1 run keeps its v1 semantics: `partial` is the ended state of a pass that may still leave
+/// held, uncertain or unfinished work, and `resume_ingest` may continue that same run id.
 pub const STATE_PARTIAL: &str = "partial";
 
 /// `details.reason` of the refusal [`start_exclusive`] answers while another run of its
@@ -196,10 +200,12 @@ pub async fn start(
 /// abandoned run of this methodology has no live owner to release it, so a trusted store owner
 /// settles it offline through [`abandon_run_offline`]; no ordinary caller releases a run.
 ///
-/// Only an unfinished run holds this slot: `completed`, `failed` and `partial` are all terminal.
-/// `partial` closes the attempt, so the driver must never finish a run that way while a retryable
-/// proposal or an unsynthesized judgment remains. Such a run stays nonterminal and resumable under
-/// this id; only work whose attempt genuinely ended is retried by journaling a new run.
+/// Under this exclusive contract only an unfinished run holds the slot: `completed`, `failed` and
+/// `partial` are all terminal. `partial` closes the attempt, so the driver must never finish a run
+/// that way while a retryable proposal or an unsynthesized judgment remains. Such a run stays
+/// nonterminal and resumable under this id; only work whose attempt genuinely ended is retried by
+/// journaling a new run. The v1 driver keeps its own `resume_ingest` path and never takes this
+/// slot.
 pub async fn start_exclusive(
     connection: &ConnectionHandle,
     space_id: &str,
@@ -407,10 +413,11 @@ async fn start_run(
 
 /// Whether any requester has a run of `methodology_version` on this Mind that is not terminal.
 ///
-/// `completed`, `failed` and `partial` are terminal. A run finished as `partial` closed its
-/// attempt: it has no resumable task left and holds no exclusive slot, so it does not count as
-/// unfinished work. The answer is one boolean: no other run's identifier crosses this boundary,
-/// and a Mind whose runs all finished answers exactly what a Mind that never hosted one answers.
+/// `completed`, `failed` and `partial` are terminal for this guard. A run finished as `partial`
+/// never holds the exclusive slot, so it does not count as unfinished work here. A v1 `partial`
+/// run may still be resumed by the v1 driver under the same id; that path does not use this probe.
+/// The answer is one boolean: no other run's identifier crosses this boundary, and a Mind whose
+/// runs all finished answers exactly what a Mind that never hosted one answers.
 pub async fn has_unfinished_run(
     connection: &ConnectionHandle,
     space_id: &str,
@@ -427,8 +434,9 @@ pub async fn has_unfinished_run(
 }
 
 /// Whether a run of this methodology on the Mind has not reached a terminal state; shared by
-/// [`has_unfinished_run`] and the guard inside [`start_exclusive`]. `partial` is terminal: the
-/// attempt is closed even though the held or refused work it names stays in the journal.
+/// [`has_unfinished_run`] and the guard inside [`start_exclusive`]. `partial` is terminal for the
+/// exclusive guard even though the held or refused work it names stays in the journal; the v1
+/// driver's own resume path does not read this probe.
 async fn unfinished_run(
     connection: &mut SqliteConnection,
     space_id: &str,
@@ -469,15 +477,21 @@ type RunSummaryRow = (String, String, String, i64, i64);
 /// This requester's runs on one Mind, at most [`RUN_LIST_LIMIT`].
 ///
 /// The listing is scoped to the Mind and the requester: another requester's run, even under the
-/// same run id, never appears. The unfinished run whose own manifest names `methodology_version`
-/// comes first, so the one run a mixed v1/v2 Mind must resume stays listed even when newer runs of
-/// either state outnumber the bound; every other run follows newest first. The order and the bound
-/// choose the runs before any document count is computed, so an out-of-window run costs nothing.
+/// same run id, never appears. Under the exclusive perspective contract the unfinished run whose
+/// own manifest names `methodology_version` comes first, so the exclusive run a mixed v1/v2 Mind
+/// must resume stays listed even when newer runs of either state outnumber the bound; every other
+/// run follows newest first. The order and the bound choose the runs before any document count is
+/// computed, so an out-of-window run costs nothing.
 ///
-/// Only a nonterminal run is a resume candidate. `completed`, `failed` and `partial` are terminal
-/// and merely follow newest first, so a closed attempt may fall past the bound while its manifest
-/// and counts stay readable in the journal. A run with a retryable proposal or unsynthesized work
-/// must therefore never be finished as `partial`: it stays nonterminal and is the protected entry.
+/// Only a nonterminal run of `methodology_version` is a resume candidate under that contract.
+/// `completed`, `failed` and `partial` are terminal for the rank and merely follow newest first,
+/// so a closed attempt may fall past the bound while its manifest and counts stay readable in the
+/// journal. The exclusive driver must therefore never finish a run as `partial` while a retryable
+/// proposal or unsynthesized work remains: it stays nonterminal and is the protected entry.
+///
+/// A v1 run keeps its v1 semantics. A v1 `partial` run with held, uncertain or unfinished work can
+/// still be resumed by `resume_ingest` under the same id, but it ranks with the terminal runs and
+/// may fall past this bound; this listing never promised otherwise for the v1 half.
 /// A document counts as settled when each of its chunks reached `committed` or `rejected` and no
 /// proposal of those chunks is retryable.
 pub async fn runs(
@@ -1348,9 +1362,10 @@ pub async fn finish(
 /// another methodology match no row and answer one refusal, so a stale replacement is never
 /// touched and nothing about a foreign run is revealed.
 ///
-/// `completed`, `failed` and `partial` are terminal attempts: a run finished as `partial` already
-/// closed that attempt and resumable work never resides there by contract, so this release never
-/// revives or reopens it. It settles only the run that still holds the exclusive slot.
+/// `completed`, `failed` and `partial` are terminal for this release: a run finished as `partial`
+/// already closed its exclusive attempt, so this release never revives or reopens it. It settles
+/// only the run that still holds the exclusive slot; a v1 `partial` run is not this contract's
+/// target and keeps its v1 resume path.
 pub async fn abandon_run_offline(
     connection: &ConnectionHandle,
     key: RunKey<'_>,
