@@ -255,6 +255,11 @@ try {
 
   fs.mkdirSync(path.join(stage, "home"), { recursive: true });
   fs.mkdirSync(path.join(stage, "tmp"), { recursive: true });
+  // A fixture-owned compile cache: the staged app's Rust crates are the same
+  // local sources on every run, so their target is reused instead of rebuilt
+  // cold. It lives in the OS temp and is never tracked.
+  const cacheRoot = path.join(os.tmpdir(), "mind-viewer-loopback-cache");
+  fs.mkdirSync(cacheRoot, { recursive: true });
   const baseEnv = {
     PATH: process.env.PATH || "/usr/bin:/bin",
     HOME: path.join(stage, "home"),
@@ -265,7 +270,11 @@ try {
     CARGO_HOME: process.env.CARGO_HOME || path.join(os.homedir(), ".cargo"),
     RUSTUP_HOME: process.env.RUSTUP_HOME || path.join(os.homedir(), ".rustup"),
     CARGO_NET_OFFLINE: "true",
+    CARGO_TARGET_DIR: path.join(cacheRoot, "target"),
   };
+  // The runner's own overall budget, bounded below the parent tool's timeout.
+  const runnerDeadline = Date.now() + Number(process.env.MIND_VIEWER_RUNNER_DEADLINE_MS || 3_000_000);
+  const budget = (ms) => Math.max(1_000, Math.min(ms, runnerDeadline - Date.now()));
   const version = run(nsh, ["--version"], { env: baseEnv, timeout: 30_000 });
   console.log(`nsh: ${(version.stdout || version.stderr).trim()}`);
 
@@ -274,7 +283,7 @@ try {
   const generated = [path.join(appDir, ".nsh"), path.join(appDir, "src", "reasoning", ".nsh")];
   const hadGenerated = generated.map((dir) => [dir, fs.existsSync(dir)]);
   try {
-    const plain = run(nsh, ["test", testFile], { cwd: appDir, env: baseEnv, timeout: 1800_000 });
+    const plain = run(nsh, ["test", testFile], { cwd: appDir, env: baseEnv, timeout: budget(1800_000) });
     assertSkip(plain, "plain nsh test without MIND_VIEWER_OMP");
   } finally {
     for (const [dir, existed] of hadGenerated) {
@@ -335,7 +344,7 @@ try {
   const noBinary = await runAsync(nsh, ["test", testFile], {
     cwd: stagedApp,
     env: baseEnv,
-    timeout: 1800_000,
+    timeout: budget(1800_000),
   });
   assertSkip(noBinary, "staged nsh test without MIND_VIEWER_OMP");
 
@@ -416,14 +425,17 @@ try {
   const missingStage = await runAsync(nsh, ["test", testFile], {
     cwd: stagedApp,
     env: { ...baseEnv, [testOnlyEnv]: ompPath },
-    timeout: 600_000,
+    timeout: budget(1800_000),
   });
   const missingOutput = `${missingStage.stdout ?? ""}${missingStage.stderr ?? ""}`;
+  fs.writeFileSync(path.join(stage, "missing-stage.log"), missingOutput);
   if (missingStage.status === 0) {
-    fail(`the missing-stage check passed instead of failing:\n${tail(missingOutput)}`);
+    fail(`the missing-stage check passed instead of failing:\n${missingOutput.slice(-20_000)}`);
   }
-  if (!missingOutput.includes("PI_CODING_AGENT_DIR is not set")) {
-    fail(`the missing-stage check did not name the missing staging:\n${tail(missingOutput)}`);
+  if (!missingOutput.includes("synthetic staging is not configured")) {
+    fail(
+      `the missing-stage check did not name the missing staging (status ${missingStage.status}, signal ${missingStage.signal ?? "none"}):\n${missingOutput.slice(-20_000)}`,
+    );
   }
   if (fs.existsSync(marker)) {
     fail("the missing-stage check launched the omp wrapper");
@@ -445,7 +457,7 @@ try {
     const probe = await runAsync(nsh, ["test", testFile], {
       cwd: stagedApp,
       env: probeEnv,
-      timeout: 1800_000,
+      timeout: budget(1800_000),
     });
     const output = `${probe.stdout ?? ""}${probe.stderr ?? ""}`;
     console.log(tail(output, 2000));
