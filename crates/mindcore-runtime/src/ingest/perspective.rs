@@ -52,8 +52,8 @@ mod judgments_tests;
 #[cfg(test)]
 mod documents_tests;
 
-/// The methodology this access leg belongs to.
-pub const METHODOLOGY_VERSION: &str = "mindcore-perspective-v2";
+/// The methodology this access leg belongs to, named once by the journal's own constant.
+pub use mindcore_sqlite::ingest::PERSPECTIVE_METHODOLOGY_VERSION as METHODOLOGY_VERSION;
 
 /// The most bytes one end of a split access window carries. A document no longer than twice this
 /// budget is sent whole in `head`, and `tail` is empty.

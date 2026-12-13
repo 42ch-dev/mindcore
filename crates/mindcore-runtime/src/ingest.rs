@@ -50,6 +50,17 @@ pub use mindcore_sqlite::ingest::IngestChunk;
 pub mod methodology;
 pub mod perspective;
 
+mod production;
+// The staged handoff: the per-call driver in its own checkout imports these names and removes
+// this allow when it lands. No other module here is suppressed.
+#[allow(unused_imports)]
+pub(crate) use production::{
+    ProductionManifest, ProductionPin, ProductionRun, ProductionRunSummary, ProductionSources,
+    StartProduction, MAX_SOURCE_NOTE_CHARS, PROFILE_ABSENT,
+};
+#[cfg(test)]
+mod production_tests;
+
 /// One UTF-8 source document to admit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceDocument {
