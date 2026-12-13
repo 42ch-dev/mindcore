@@ -2985,6 +2985,30 @@ where
     }
 }
 
+/// A JSON round trip can spell an integral float as an integer (e.g. `1.0` as `1`).
+/// Only compare across representations inside the exact, unambiguous JS integer range.
+fn same_cognition_value(stored: &Value, submitted: &Value) -> bool {
+    match (stored, submitted) {
+        (Value::Number(a), Value::Number(b)) if a.is_f64() != b.is_f64() => {
+            let (integer, float) = if a.is_f64() { (b, a) } else { (a, b) };
+            integer.as_i64().is_some_and(|n| {
+                n.unsigned_abs() < (1_u64 << 53) && float.as_f64() == Some(n as f64)
+            })
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    b.get(key)
+                        .is_some_and(|other| same_cognition_value(value, other))
+                })
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_cognition_value(a, b))
+        }
+        _ => stored == submitted,
+    }
+}
+
 /// The stored row `write_entry` reads: revision, creation instant, liveness markers and the
 /// payload whose anchor the put must preserve.
 type StoredEntryRow = (i64, String, Option<String>, Option<String>, String);
@@ -3218,21 +3242,24 @@ pub(crate) async fn write_entry_in(
         },
         None => Vec::new(),
     };
-    if submitted_records.len() < committed.len() {
+    let prefix_len = committed.len();
+    if submitted_records.len() < prefix_len {
         return spoke_reject(
             SpokeRejectCode::InvalidInput,
             format!(
                 "knowledge entry {} drops {} committed cognition record(s)",
                 entry.entry_id,
-                committed.len() - submitted_records.len()
+                prefix_len - submitted_records.len()
             ),
             None,
         );
     }
-    for (index, (committed_record, submitted)) in
-        committed.iter().zip(submitted_records.iter()).enumerate()
+    for (index, (committed_record, submitted)) in committed
+        .into_iter()
+        .zip(&mut submitted_records)
+        .enumerate()
     {
-        if committed_record != submitted {
+        if !same_cognition_value(&committed_record, submitted) {
             return spoke_reject(
                 SpokeRejectCode::InvalidInput,
                 format!(
@@ -3242,6 +3269,8 @@ pub(crate) async fn write_entry_in(
                 None,
             );
         }
+        // Return the durable representation, including in the receipt used for replay.
+        *submitted = committed_record;
     }
 
     let payload = match encode(&entry) {
@@ -3251,7 +3280,7 @@ pub(crate) async fn write_entry_in(
     let created_at = encode_timestamp(entry.created_at.unwrap_or(now));
     let updated_at = encode_timestamp(now);
     let head = (!submitted_records.is_empty()).then_some(submitted_records.len() as i64);
-    let suffix = &submitted_records[committed.len()..];
+    let suffix = &submitted_records[prefix_len..];
 
     if stored.is_none() {
         let written = sqlx::query(
@@ -3276,7 +3305,7 @@ pub(crate) async fn write_entry_in(
             &mut *conn,
             collection,
             &entry.entry_id,
-            committed.len() as i64 + offset as i64 + 1,
+            prefix_len as i64 + offset as i64 + 1,
             record,
             None,
         )
