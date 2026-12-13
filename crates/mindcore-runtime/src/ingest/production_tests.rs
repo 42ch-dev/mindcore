@@ -513,6 +513,146 @@ async fn a_run_recorded_under_the_first_newline_strategy_reopens_under_it() {
     assert_eq!(recovered.chunks, legacy);
 }
 
+/// Every selected document's chunks under one scheme, in selection order and one running ordinal.
+fn chunks_of_selection(
+    documents: &[&str],
+    imported: &crate::ingest::DocumentImportResult,
+    chunk_version: &str,
+) -> Vec<IngestChunk> {
+    let sources: Vec<VerifiedSource> = documents
+        .iter()
+        .zip(&imported.documents)
+        .map(|(bytes, document)| VerifiedSource {
+            document_id: document.entry_id.clone(),
+            version: document.version,
+            digest: document.digest.clone(),
+            bytes: (*bytes).to_owned(),
+        })
+        .collect();
+    ok(chunk_sources(&sources, chunk_version))
+}
+
+/// A caller retrying an admitted run with the same ordered selection answers that run after a
+/// newer fresh partition rule lands: the replay adopts the row's recorded, validated strategy for
+/// both the receipt and the ordered-pins branch. Another note or selection under the same id still
+/// conflicts, and a recorded strategy this build does not serve is never adopted.
+#[tokio::test]
+async fn an_older_admitted_run_replays_under_its_recorded_strategy() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import(
+            "batch.replay.old",
+            &[source(DOC_A, "a.md"), source(DOC_B, "b.md")],
+        )
+        .await;
+    let legacy = chunks_of_selection(&[DOC_A, DOC_B], &imported, CHUNK_VERSION);
+    assert_eq!(
+        spans_of(&legacy),
+        [(0, 4), (4, 5), (5, 39), (0, 4), (4, 5), (5, 47)],
+        "the row is cut one line per chunk, document-local, as the earlier build journaled it"
+    );
+    let mut manifest = manifest_over(&fixture, &imported);
+    manifest.source_note = Some("October batch".to_owned());
+    assert_eq!(manifest.chunk_version, CHUNK_VERSION);
+    assert!(matches!(
+        seed(&fixture, "run.replay.old", &manifest, legacy.clone()).await,
+        journal::StartOutcome::Created(_)
+    ));
+
+    // The receipt branch answers the admitted run and the bytes it recorded.
+    let replayed = ok(fixture
+        .handle
+        .start_production_run(&start(
+            "run.replay.old",
+            ProductionSources::Import(&imported),
+            Some("October batch"),
+        ))
+        .await);
+    assert_eq!(replayed.run_id, "run.replay.old");
+    assert_eq!(replayed.manifest, manifest);
+    assert_eq!(replayed.chunks, legacy);
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+    assert_eq!(
+        fixture.count("ingest_chunks").await,
+        legacy.len() as i64,
+        "a replay rewrites no chunk"
+    );
+
+    // The ordered-pins branch resolves the same selection to the same run.
+    let by_pins = ok(fixture
+        .handle
+        .start_production_run(&start(
+            "run.replay.old",
+            ProductionSources::Pins(&pins(&imported)),
+            Some("October batch"),
+        ))
+        .await);
+    assert_eq!(by_pins.run_id, "run.replay.old");
+    assert_eq!(by_pins.chunks, legacy);
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+
+    // Adopting the recorded strategy never accepts another request under the same id.
+    let changed_note = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.old",
+                ProductionSources::Import(&imported),
+                Some("November batch"),
+            ))
+            .await,
+    );
+    assert_eq!(changed_note.code, SpokeRejectCode::IdempotencyConflict);
+    let other = fixture
+        .import("batch.replay.other", &[source(DOC_C, "c.md")])
+        .await;
+    let changed_selection = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.old",
+                ProductionSources::Import(&other),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(changed_selection.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+}
+
+/// A recorded strategy this build does not serve is never adopted: the start still answers the
+/// journal's conflict and writes nothing.
+#[tokio::test]
+async fn an_unsupported_recorded_strategy_is_never_adopted() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.replay.bad", &[source(DOC_A, "a.md")])
+        .await;
+    let mut manifest = manifest_over(&fixture, &imported);
+    manifest.chunk_version = "utf8-lines-v9".to_owned();
+    assert!(matches!(
+        seed(&fixture, "run.replay.bad", &manifest, Vec::new()).await,
+        journal::StartOutcome::Created(_)
+    ));
+    let refusal = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.bad",
+                ProductionSources::Import(&imported),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::IdempotencyConflict,
+        "{}",
+        refusal.message
+    );
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+}
+
 /// The import and the ordered pins over the same documents build one canonical manifest, so a
 /// host that restarted after the import resolves the same run identity; the order is part of it,
 /// and a mixed selection of a present and a freshly imported document starts as one run and
