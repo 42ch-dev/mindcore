@@ -88,9 +88,6 @@ fn the_paged_reads_are_declared() {
     ] {
         assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
     }
-    for view in ["MemoryRecordView", "KnowledgeEntryView"] {
-        assert_interface_fields(dts, view, &["evidence?: (EvidenceRef)[] | null;"]);
-    }
     // `recordsList` takes the subject and the selection it applies, both optional.
     for expected in [
         "subjectId?: string | null;",
@@ -165,53 +162,6 @@ fn the_write_surface_is_declared() {
     ] {
         assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
     }
-    for result in [
-        "CaptureWriteResult",
-        "ReviewWriteResult",
-        "AbsorbWriteResult",
-        "AdoptWriteResult",
-        "KnowledgePutWriteResult",
-    ] {
-        assert_interface_fields(dts, result, &["receipt: WriteReceipt;"]);
-    }
-    for name in ["WriteReceipt", "WriteReceiptQuery"] {
-        assert_interface_fields(
-            dts,
-            name,
-            &["idempotencyKey: string;", "requestDigest?: string | null;"],
-        );
-    }
-    assert_interface_fields(
-        dts,
-        "WriteReceipt",
-        &[
-            "receiptId: string;",
-            "state: WriteReceiptState;",
-            "replayed: boolean;",
-            "provenance: WriteProvenance;",
-            "outcomes: (WriteTargetOutcome)[];",
-            "failure?: MindcoreRefusal | null;",
-        ],
-    );
-    assert_interface_fields(
-        dts,
-        "WriteReceiptQuery",
-        &["operation: WriteOperationKind;"],
-    );
-    assert_interface_fields(
-        dts,
-        "WriteProvenance",
-        &[
-            "principalId: string;",
-            "mindId: string;",
-            "operation: WriteOperationKind;",
-            "artifactIds: (string)[];",
-            "committedRevision?: number | null;",
-            "createdAt?: string | null;",
-            "completedAt?: string | null;",
-        ],
-    );
-    assert_interface_fields(dts, "WriteTargetOutcome", &["published: boolean;"]);
 }
 
 #[test]
@@ -247,35 +197,12 @@ fn the_principal_and_grant_surface_is_declared() {
     }
 }
 
-#[test]
-fn the_profile_surface_is_declared() {
-    let set = declarations();
-    let dts = &set.declarations;
-    assert_eq!(set.undocumented, Vec::<String>::new());
-    for expected in [
-        "export interface ProfileInput",
-        "export interface ProfileView",
-        // The definition is written once by the client and read back by the handle.
-        "saveProfile(mindId: string, input: ProfileInput): Promise<ProfileView>;",
-        "profile(): Promise<ProfileView | null>;",
-        // The four fields and the two values the authority assigns.
-        "name: string;",
-        "tags: (string)[];",
-        "description?: string | null;",
-        "aliases: (string)[];",
-        "profileDigest: string;",
-        "savedAt: string;",
-    ] {
-        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
-    }
-}
-
-fn assert_interface_fields(dts: &str, name: &str, fields: &[&str]) {
+fn assert_interface_fields(dts: &str, name: &str, fields: &str) {
     let header = format!("export interface {name} {{");
     let mut lines = dts.lines().map(str::trim);
     assert!(lines.any(|line| line == header), "missing interface {name}");
     let body = lines.take_while(|line| !line.starts_with('}'));
-    for &field in fields {
+    for field in fields.split_inclusive(';').map(str::trim) {
         assert!(
             body.clone().any(|line| line == field),
             "missing `{field}` in interface {name}"
@@ -283,71 +210,23 @@ fn assert_interface_fields(dts: &str, name: &str, fields: &[&str]) {
     }
 }
 
-const ENTRY_ID: &str = "entryId: string;";
-const VERSION: &str = "version: number;";
-const DIGEST: &str = "digest: string;";
-const PATH: &str = "path?: string | null;";
-const BYTE_START: &str = "byteStart: number;";
-const BYTE_END: &str = "byteEnd: number;";
-const RUN_ID: &str = "runId: string;";
-
 #[test]
-fn the_source_surface_is_declared() {
+fn the_production_surface_is_declared() {
     let dts = &declarations().declarations;
-    for method in [
+    for expected in [
+        "saveProfile(mindId: string, input: ProfileInput): Promise<ProfileView>;",
+        "profile(): Promise<ProfileView | null>;",
         "sourceIdentities(input: SourceIdentityQuery): Promise<(SourceIdentity)[]>;",
         "importDocuments(input: DocumentImportRequest): Promise<DocumentImportResult>;",
         "readSource(entryId: string, version?: number | null): Promise<SourceDocumentView>;",
         "sourcePassage(input: PassageRequest): Promise<PassageView>;",
-    ] {
-        assert!(dts.contains(method), "missing `{method}`");
-    }
-    let documents = "documents: (SourceDocumentInput)[];";
-    assert_interface_fields(dts, "SourceDocumentInput", &["bytes: string;", PATH]);
-    assert_interface_fields(dts, "SourceIdentityQuery", &[documents]);
-    assert_interface_fields(
-        dts,
-        "SourceIdentity",
-        &[ENTRY_ID, DIGEST, "present: boolean;", "analyzed: boolean;"],
-    );
-    assert_interface_fields(
-        dts,
-        "DocumentImportRequest",
-        &["batchId: string;", documents],
-    );
-    assert_interface_fields(
-        dts,
-        "DocumentImportResult",
-        &[
-            "requestId: string;",
-            "requestDigest: string;",
-            "receipt: WriteReceipt;",
-            "documents: (AdmittedDocument)[];",
-        ],
-    );
-    assert_interface_fields(dts, "AdmittedDocument", &[ENTRY_ID, VERSION, DIGEST, PATH]);
-    assert_interface_fields(
-        dts,
-        "SourceDocumentView",
-        &[ENTRY_ID, VERSION, "bytes: string;", PATH],
-    );
-    assert_interface_fields(
-        dts,
-        "PassageRequest",
-        &[ENTRY_ID, VERSION, BYTE_START, BYTE_END],
-    );
-    assert_interface_fields(dts, "PassageView", &[PATH, "text: string;"]);
-}
-
-#[test]
-fn the_run_and_evidence_surface_is_declared() {
-    let dts = &declarations().declarations;
-    for expected in [
+        "startIngest(input: StartIngestRequest): Promise<IngestStep>;",
         "ingestStep(runId: string): Promise<IngestStep>;",
         "ingestAnswer(input: IngestAnswerInput): Promise<IngestStep>;",
         "ingestStatus(runId: string): Promise<IngestStatusView>;",
         "listIngestRuns(): Promise<(IngestRunSummary)[]>;",
         "runContributions(runId: string): Promise<RunContributions>;",
+        "export type ProductionKind = \"unfinished_setup\" | \"blank\" | \"readable\" | \"interrupted\" | \"unavailable\";",
         "export type IngestRole = \"access\" | \"extractor\" | \"reviewer\" | \"synthesis\";",
         "export type IngestStepKind = \"needs\" | \"finished\";",
         "export type RoleReplyKind = \"output\" | \"failed\";",
@@ -355,121 +234,117 @@ fn the_run_and_evidence_surface_is_declared() {
     ] {
         assert!(dts.contains(expected), "missing `{expected}`");
     }
-    assert_interface_fields(
-        dts,
-        "RoleRequest",
-        &[
-            "callId: string;",
-            "documentId?: string | null;",
-            "role: IngestRole;",
-            "systemPrompt: string;",
-            "outputSchema: unknown;",
-            "payload: string;",
-        ],
-    );
-    assert_interface_fields(
-        dts,
-        "IngestStep",
-        &[
-            "kind: IngestStepKind;",
-            "request?: RoleRequest | null;",
-            "status?: IngestStatusView | null;",
-        ],
-    );
-    assert_interface_fields(
-        dts,
-        "RoleReply",
-        &[
-            "kind: RoleReplyKind;",
-            "value?: unknown | null;",
-            "detail?: string | null;",
-        ],
-    );
-    assert_interface_fields(
-        dts,
-        "IngestAnswerInput",
-        &[RUN_ID, "callId: string;", "reply: RoleReply;"],
-    );
-    assert_interface_fields(
-        dts,
-        "DocumentProgress",
-        &[
-            "documentId: string;",
-            VERSION,
-            PATH,
-            "state: DocumentProgressState;",
-        ],
-    );
-    for name in ["IngestStatusView", "IngestRunSummary"] {
-        assert_interface_fields(
-            dts,
-            name,
-            &[
-                RUN_ID,
-                "state: string;",
-                "totalDocuments: number;",
-                "settledDocuments: number;",
-            ],
-        );
-    }
-    assert_interface_fields(
-        dts,
-        "IngestStatusView",
-        &["documents: (DocumentProgress)[];"],
-    );
-    assert_interface_fields(
-        dts,
-        "IngestRunSummary",
-        &["methodology: string;", "profileDigest?: string | null;"],
-    );
-    assert_interface_fields(
-        dts,
-        "RunContributions",
-        &[
-            RUN_ID,
-            "memoryRecordIds: (string)[];",
-            "knowledgeEntryIds: (string)[];",
-            "cognitionAppendSeqs: (number)[];",
-            "revisedCognitionAppendSeqs: (number)[];",
-        ],
-    );
-    assert_interface_fields(
-        dts,
-        "EvidenceRef",
-        &["documentId: string;", VERSION, BYTE_START, BYTE_END, DIGEST],
-    );
-}
 
-#[test]
-fn the_start_and_production_surface_is_declared() {
-    let dts = &declarations().declarations;
-    for expected in [
-        "export type ProductionKind = \"unfinished_setup\" | \"blank\" | \"readable\" | \"interrupted\" | \"unavailable\";",
-        "startIngest(input: StartIngestRequest): Promise<IngestStep>;",
+    let profile =
+        "name: string; tags: (string)[]; description?: string | null; aliases: (string)[];";
+    let pin = "entryId: string; version: number; digest: string;";
+    let source = "bytes: string; path?: string | null;";
+    let receipt = "receipt: WriteReceipt;";
+    let request_key = "idempotencyKey: string; requestDigest?: string | null;";
+    let counts = "runId: string; state: string; totalDocuments: number; settledDocuments: number;";
+    let evidence = "evidence?: (EvidenceRef)[] | null;";
+    for (name, fields) in [
+        ("ProfileInput", profile),
+        ("ProfileView", profile),
+        ("ProfileView", "profileDigest: string; savedAt: string;"),
+        ("MindInfo", "production: ProductionStateView;"),
+        (
+            "ProductionStateView",
+            "kind: ProductionKind; documentCount?: number | null; run?: IngestRunSummary | null;",
+        ),
+        ("SourceDocumentInput", source),
+        ("SourceIdentityQuery", "documents: (SourceDocumentInput)[];"),
+        (
+            "SourceIdentity",
+            "entryId: string; digest: string; present: boolean; analyzed: boolean;",
+        ),
+        (
+            "DocumentImportRequest",
+            "batchId: string; documents: (SourceDocumentInput)[];",
+        ),
+        ("DocumentImportResult", receipt),
+        (
+            "DocumentImportResult",
+            "requestId: string; requestDigest: string; documents: (AdmittedDocument)[];",
+        ),
+        ("AdmittedDocument", pin),
+        ("AdmittedDocument", "path?: string | null;"),
+        ("SourceDocumentView", "entryId: string; version: number;"),
+        ("SourceDocumentView", source),
+        (
+            "PassageRequest",
+            "entryId: string; version: number; byteStart: number; byteEnd: number;",
+        ),
+        ("PassageView", "path?: string | null; text: string;"),
+        ("SourcePin", pin),
+        (
+            "StartIngestRequest",
+            "runId: string; import?: DocumentImportResult | null;
+             sources?: (SourcePin)[] | null; sourceNote?: string | null;",
+        ),
+        (
+            "RoleRequest",
+            "callId: string; documentId?: string | null; role: IngestRole;
+             systemPrompt: string; outputSchema: unknown; payload: string;",
+        ),
+        (
+            "IngestStep",
+            "kind: IngestStepKind; request?: RoleRequest | null; status?: IngestStatusView | null;",
+        ),
+        (
+            "RoleReply",
+            "kind: RoleReplyKind; value?: unknown | null; detail?: string | null;",
+        ),
+        (
+            "IngestAnswerInput",
+            "runId: string; callId: string; reply: RoleReply;",
+        ),
+        (
+            "DocumentProgress",
+            "documentId: string; version: number; path?: string | null; state: DocumentProgressState;",
+        ),
+        ("IngestStatusView", counts),
+        ("IngestStatusView", "documents: (DocumentProgress)[];"),
+        ("IngestRunSummary", counts),
+        (
+            "IngestRunSummary",
+            "methodology: string; profileDigest?: string | null;",
+        ),
+        (
+            "RunContributions",
+            "runId: string; memoryRecordIds: (string)[]; knowledgeEntryIds: (string)[];
+             cognitionAppendSeqs: (number)[]; revisedCognitionAppendSeqs: (number)[];",
+        ),
+        ("MemoryRecordView", evidence),
+        ("KnowledgeEntryView", evidence),
+        (
+            "EvidenceRef",
+            "documentId: string; version: number; byteStart: number; byteEnd: number; digest: string;",
+        ),
+        ("CaptureWriteResult", receipt),
+        ("ReviewWriteResult", receipt),
+        ("AbsorbWriteResult", receipt),
+        ("AdoptWriteResult", receipt),
+        ("KnowledgePutWriteResult", receipt),
+        ("WriteReceiptQuery", request_key),
+        ("WriteReceiptQuery", "operation: WriteOperationKind;"),
+        ("WriteReceipt", request_key),
+        (
+            "WriteReceipt",
+            "receiptId: string; state: WriteReceiptState; replayed: boolean;
+             provenance: WriteProvenance; outcomes: (WriteTargetOutcome)[];
+             failure?: MindcoreRefusal | null;",
+        ),
+        (
+            "WriteProvenance",
+            "principalId: string; mindId: string; operation: WriteOperationKind;
+             artifactIds: (string)[]; committedRevision?: number | null;
+             createdAt?: string | null; completedAt?: string | null;",
+        ),
+        ("WriteTargetOutcome", "published: boolean;"),
     ] {
-        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+        assert_interface_fields(dts, name, fields);
     }
-    assert_interface_fields(dts, "SourcePin", &[ENTRY_ID, VERSION, DIGEST]);
-    assert_interface_fields(
-        dts,
-        "StartIngestRequest",
-        &[
-            RUN_ID,
-            "import?: DocumentImportResult | null;",
-            "sources?: (SourcePin)[] | null;",
-            "sourceNote?: string | null;",
-        ],
-    );
-    assert_interface_fields(dts, "MindInfo", &["production: ProductionStateView;"]);
-    assert_interface_fields(
-        dts,
-        "ProductionStateView",
-        &[
-            "kind: ProductionKind;",
-            "documentCount?: number | null;",
-            "run?: IngestRunSummary | null;",
-        ],
-    );
 }
 
 #[test]
