@@ -1189,6 +1189,11 @@ async fn a_corrupt_checkpoint_answers_an_error_instead_of_asking_again() {
         refused(handle.ingest_step("run.corrupt").await).code,
         SpokeRejectCode::InternalError
     );
+    assert_eq!(
+        refused(handle.ingest_status_view("run.corrupt").await).code,
+        SpokeRejectCode::InternalError,
+        "status refuses the same corrupt row the step refuses"
+    );
     // The damaged digest is repaired to the one the first answer wrote; the run then continues.
     sqlx::query("UPDATE ingest_chunks SET access_digest = ? WHERE space_id = ?")
         .bind(original)
