@@ -960,3 +960,149 @@ async fn a_claim_citing_an_unsettled_item_or_quoting_a_missing_fact_is_refused()
     }
     panic!("the run did not finish");
 }
+
+#[tokio::test]
+async fn more_than_one_hundred_twenty_eight_current_judgments_keep_the_newest() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.current", &[DOC_A]).await;
+    let mut targets: Vec<String> = Vec::new();
+    for round in 0..5 {
+        let run_id = format!("run.current.{round}");
+        let handle = fixture.start(&run_id, &import).await;
+        let (handle, status) = drive_with(&fixture, handle, &run_id, |batch| {
+            let id = batch["batch_items"][0]["id"]
+                .as_str()
+                .expect("the run's one item");
+            let judgments: Vec<Value> = (0..32)
+                .map(|index| {
+                    json!({
+                        "target": format!("target_{round}_{index}"),
+                        "statement": format!("第 {round} 轮判断 {index}。"),
+                        "as_of": "10 月 22 日",
+                        "supersedes": null,
+                        "evidence": [id],
+                    })
+                })
+                .collect();
+            json!({ "judgments": judgments })
+        })
+        .await;
+        assert_eq!(status.state, journal::STATE_COMPLETED);
+        let contributions = ok(handle.run_contributions(&run_id).await);
+        assert_eq!(contributions.cognition_append_seqs.len(), 32);
+        for index in 0..32 {
+            targets.push(format!("target_{round}_{index}"));
+        }
+    }
+    assert_eq!(targets.len(), 160);
+
+    // A sixth run reads the current judgments the synthesis payload carries.
+    let handle = fixture.start("run.current.6", &import).await;
+    let mut seen: Option<Value> = None;
+    let handle = handle;
+    for _ in 0..20 {
+        let step = ok(handle.ingest_step("run.current.6").await);
+        match step {
+            IngestStep::Finished(status) => {
+                assert_eq!(status.state, journal::STATE_COMPLETED);
+                let payload = seen.expect("the synthesis payload was read");
+                let current = payload["current_judgments"]
+                    .as_array()
+                    .expect("current judgments");
+                assert_eq!(current.len(), 128, "the newest 128 are kept");
+                assert_eq!(
+                    current[0]["target"], "target_1_0",
+                    "the oldest 32 fall outside the bound"
+                );
+                assert_eq!(
+                    current[127]["target"], "target_4_31",
+                    "the newest judgment stays last in carrier order"
+                );
+                return;
+            }
+            IngestStep::Needs(request) => {
+                if request.role == IngestRole::Synthesis {
+                    seen = Some(payload(&request));
+                    let empty = RoleReply::Output(json!({ "judgments": [] }));
+                    let next = ok(handle
+                        .ingest_answer("run.current.6", &request.call_id, &empty)
+                        .await);
+                    if let IngestStep::Needs(review) = next {
+                        let decisions = RoleReply::Output(json!({ "decisions": [] }));
+                        ok(handle
+                            .ingest_answer("run.current.6", &review.call_id, &decisions)
+                            .await);
+                    }
+                } else {
+                    let reply = scripted(&request);
+                    ok(handle
+                        .ingest_answer("run.current.6", &request.call_id, &reply)
+                        .await);
+                }
+            }
+        }
+    }
+    panic!("the run did not finish");
+}
+
+#[tokio::test]
+async fn the_public_step_exposes_the_closed_role_schemas_and_roles() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.schemas", &[DOC_A]).await;
+    let handle = fixture.start("run.schemas", &import).await;
+    let handle = handle;
+    let mut saw_extractor = false;
+    let mut saw_reviewer = false;
+    for _ in 0..20 {
+        let step = ok(handle.ingest_step("run.schemas").await);
+        match step {
+            IngestStep::Finished(_) => break,
+            IngestStep::Needs(request) => {
+                match request.role {
+                    crate::ingest::IngestRole::Access => {
+                        assert_eq!(
+                            request.output_schema,
+                            *crate::ingest::perspective::access_schema()
+                        );
+                        assert!(!request.system_prompt.is_empty());
+                    }
+                    crate::ingest::IngestRole::Extractor => {
+                        saw_extractor = true;
+                        assert_eq!(
+                            request.output_schema,
+                            *crate::ingest::perspective::claim_schema(),
+                            "the extractor answers the claim schema"
+                        );
+                        assert_eq!(
+                            request.system_prompt,
+                            crate::ingest::perspective::DOCUMENTS_PROMPT
+                        );
+                    }
+                    crate::ingest::IngestRole::Reviewer if request.document_id.is_some() => {
+                        saw_reviewer = true;
+                        assert_eq!(
+                            request.output_schema,
+                            *crate::ingest::perspective::claim_review_schema(),
+                            "the documents reviewer answers the decision schema"
+                        );
+                        assert_ne!(
+                            request.output_schema,
+                            *crate::ingest::perspective::claim_schema(),
+                            "the reviewer never answers the extractor schema"
+                        );
+                        assert_eq!(
+                            request.system_prompt,
+                            crate::ingest::perspective::CLAIM_REVIEW_PROMPT
+                        );
+                    }
+                    _ => {}
+                }
+                let reply = scripted(&request);
+                ok(handle
+                    .ingest_answer("run.schemas", &request.call_id, &reply)
+                    .await);
+            }
+        }
+    }
+    assert!(saw_extractor && saw_reviewer);
+}
