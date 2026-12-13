@@ -10,7 +10,6 @@ import { FrameAssembler, type JsonFrame } from "./frames";
 import {
   checkPrelude,
   sendRolePrompt,
-  HostRefusal,
   type HostConsent,
   type PreparedDestination,
   type PreludeDecision,
@@ -75,12 +74,67 @@ const THINKING_LEVELS: ThinkingLevel[] = [
   "max",
 ];
 
+type ReplyType = "ready" | "response" | "prompt_result";
+
+/** One startup handshake and one in-flight command. Progress never replaces a refusal. */
+export class RpcInbox {
+  private ready?: JsonFrame;
+  private response?: JsonFrame;
+  private prompt_result?: JsonFrame;
+  private id?: string;
+  private matched = false;
+  private failure?: Error;
+
+  constructor(private readonly consent: HostConsent) {}
+
+  begin(id: string): void {
+    if (this.failure) throw this.failure;
+    this.id = id;
+    this.response = this.prompt_result = undefined;
+    this.matched = false;
+  }
+
+  receive(frame: JsonFrame): void {
+    if (this.failure) return;
+    if (frame.type === "ready") {
+      this.ready ??= frame;
+    } else if (frame.type === "retry_fallback_applied") {
+      this.failure = new Error("the prompt used a fallback");
+    } else if (frame.type === "message_end") {
+      const message = object(frame.message);
+      if (message?.role !== "assistant") return;
+      const { provider, modelId } = this.consent;
+      if (message.provider !== provider || message.model !== modelId) {
+        this.failure = new Error("the assistant identity differs from the consent");
+      } else if (message.upstreamProvider !== undefined && message.upstreamProvider !== provider) {
+        this.failure = new Error("the upstream provider differs from the consent");
+      } else if (message.upstreamModel !== undefined && message.upstreamModel !== modelId) {
+        this.failure = new Error("the upstream model differs from the consent");
+      } else {
+        this.matched = true;
+      }
+    } else if (this.id !== undefined && frame.id === this.id) {
+      if (frame.type === "response") this.response ??= frame;
+      if (frame.type === "prompt_result") this.prompt_result ??= frame;
+    }
+  }
+
+  read(type: ReplyType): JsonFrame | undefined {
+    if (this.failure) throw this.failure;
+    const frame = this[type];
+    if (type === "prompt_result" && frame?.status === "completed" && !this.matched) {
+      throw new Error("the assistant identity is missing");
+    }
+    return frame;
+  }
+}
+
 class Session implements OmpHost {
   readonly pid: number;
   private readonly consent: HostConsent;
   private readonly child: ChildProcess;
   private readonly assembler = new FrameAssembler();
-  private readonly frames: JsonFrame[] = [];
+  private readonly inbox: RpcInbox;
   private readonly listeners = new Set<(frame: JsonFrame) => void>();
   private wake: (() => void) | null = null;
   private fatal: Error | null = null;
@@ -93,6 +147,7 @@ class Session implements OmpHost {
     this.child = child;
     this.pid = child.pid;
     this.consent = consent;
+    this.inbox = new RpcInbox(consent);
     child.on("stdout", (line: string) => {
       if (line.length === 0) {
         return;
@@ -100,7 +155,7 @@ class Session implements OmpHost {
       try {
         const completed = this.assembler.pushLine(line);
         for (const frame of completed) {
-          this.frames.push(frame);
+          this.inbox.receive(frame);
           if (frame.type !== "response") {
             for (const listener of this.listeners) {
               listener(frame);
@@ -129,17 +184,13 @@ class Session implements OmpHost {
     wake?.();
   }
 
-  private async waitFor(
-    predicate: (frame: JsonFrame) => boolean,
-    ms: number,
-    start = 0,
-  ): Promise<JsonFrame> {
+  private async waitFor(type: ReplyType, ms: number): Promise<JsonFrame> {
     const deadline = Date.now() + ms;
     while (Date.now() < deadline) {
       if (this.fatal) {
         throw this.fatal;
       }
-      const found = this.frames.slice(start).find(predicate);
+      const found = this.inbox.read(type);
       if (found) {
         return found;
       }
@@ -176,13 +227,9 @@ class Session implements OmpHost {
     command: Record<string, unknown>,
     ms = 10_000,
   ): Promise<Record<string, unknown>> {
-    const start = this.frames.length;
+    this.inbox.begin(id);
     this.write(`${JSON.stringify({ id, ...command })}\n`);
-    const frame = await this.waitFor(
-      (candidate) => candidate.type === "response" && candidate.id === id,
-      ms,
-      start,
-    );
+    const frame = await this.waitFor("response", ms);
     if (frame.success !== true) {
       throw new Error(`${stringValue(command.type) ?? "command"} failed`);
     }
@@ -194,7 +241,7 @@ class Session implements OmpHost {
       return this.ready;
     }
     this.ready = (async () => {
-      const ready = await this.waitFor((frame) => frame.type === "ready", 60_000);
+      const ready = await this.waitFor("ready", 60_000);
       const supported = ready.supportedProtocolVersions;
       if (Array.isArray(supported) && !supported.includes(2)) {
         throw new Error("the omp RPC protocol does not support version 2");
@@ -218,22 +265,23 @@ class Session implements OmpHost {
     }
   }
 
-  private async verify(): Promise<PreludeDecision> {
+  private async verify(): Promise<PreludeDecision & { ok: true }> {
     await this.ensureReady();
     const n = ++this.counter;
     await this.disableSessionControls(n);
     await this.request(`clear-${n}`, { type: "clear_context" });
     const state = await this.request(`state-${n}`, { type: "get_state" });
     const models = await this.request(`models-${n}`, { type: "get_available_models" });
-    return checkPrelude(state, models, this.consent);
+    const decision = checkPrelude(state, models, this.consent);
+    if (!decision.ok) {
+      this.close();
+      throw decision.refusal;
+    }
+    return decision;
   }
 
   private runExclusive<T>(work: () => Promise<T>): Promise<T> {
-    const start = () => {
-      this.frames.length = 0;
-      return work();
-    };
-    const run = this.queue.then(start, start);
+    const run = this.queue.then(work, work);
     this.queue = run.then(
       () => undefined,
       () => undefined,
@@ -242,13 +290,7 @@ class Session implements OmpHost {
   }
 
   prepare(): Promise<PreparedDestination> {
-    return this.runExclusive(async () => {
-      const decision = await this.verify();
-      if (!decision.ok) {
-        throw new HostRefusal(decision.reason);
-      }
-      return decision.value;
-    });
+    return this.runExclusive(async () => (await this.verify()).value);
   }
 
   availableModels(): Promise<string[]> {
@@ -271,12 +313,9 @@ class Session implements OmpHost {
   prompt(request: RoleFrameRequest, callId?: string): Promise<HostTurn> {
     return this.runExclusive(async () => {
       const decision = await this.verify();
-      if (!decision.ok) {
-        throw new HostRefusal(decision.reason);
-      }
       const wireId = `wire-${++this.counter}`;
       const message = encodeFrame(buildFrame(request));
-      const start = this.frames.length;
+      this.inbox.begin(wireId);
       const prepared = sendRolePrompt(
         (line) => {
           this.write(line);
@@ -285,40 +324,13 @@ class Session implements OmpHost {
         wireId,
         message,
       );
-      const response = await this.waitFor(
-        (frame) => frame.type === "response" && frame.id === wireId,
-        10_000,
-        start,
-      );
+      const response = await this.waitFor("response", 10_000);
       if (response.success !== true || object(response.data)?.agentInvoked === false) {
         throw new Error("the prompt was not accepted as a role call");
       }
-      const result = await this.waitFor(
-        (frame) => frame.type === "prompt_result" && frame.id === wireId,
-        60_000,
-        start,
-      );
+      const result = await this.waitFor("prompt_result", 60_000);
       if (result.status !== "completed" || result.sessionSettled !== true) {
         throw new Error(`the prompt ended ${stringValue(result.status) ?? "without a status"}`);
-      }
-      const assistants = this.frames
-        .slice(start)
-        .filter((frame) => frame.type === "message_end")
-        .map((frame) => object(frame.message))
-        .filter((message): message is Record<string, unknown> => message?.role === "assistant");
-      const assistant = assistants[assistants.length - 1];
-      const provider = assistant ? stringValue(assistant.provider) : undefined;
-      const modelId = assistant ? stringValue(assistant.model) : undefined;
-      if (provider !== this.consent.provider || modelId !== this.consent.modelId) {
-        throw new Error("the assistant identity differs from the consent");
-      }
-      const upstreamProvider = assistant ? stringValue(assistant.upstreamProvider) : undefined;
-      const upstreamModel = assistant ? stringValue(assistant.upstreamModel) : undefined;
-      if (upstreamProvider !== undefined && upstreamProvider !== this.consent.provider) {
-        throw new Error("the upstream provider differs from the consent");
-      }
-      if (upstreamModel !== undefined && upstreamModel !== this.consent.modelId) {
-        throw new Error("the upstream model differs from the consent");
       }
       const textData = await this.request(`text-${++this.counter}`, {
         type: "get_last_assistant_text",
@@ -330,8 +342,8 @@ class Session implements OmpHost {
       return {
         status: "completed",
         text,
-        provider,
-        modelId,
+        provider: prepared.provider,
+        modelId: prepared.modelId,
         settled: true,
         prepared,
         callId,
