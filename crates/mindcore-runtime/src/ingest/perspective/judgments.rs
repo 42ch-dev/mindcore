@@ -292,7 +292,6 @@ pub(crate) struct ReviewedJudgment {
     statement: String,
     supersedes: Option<String>,
     unchanged: bool,
-    reason: String,
 }
 
 impl ReviewedJudgment {
@@ -655,7 +654,7 @@ fn matches_review(stored: &SettledJudgment, judgment: &ReviewedJudgment) -> bool
 ///
 /// The method marker is the only reliable provenance: an older or unrelated belief may also carry
 /// an `extensions.mindcore` object, so the extension alone never marks a judgment.
-fn is_perspective_judgment(record: &Value) -> bool {
+pub(crate) fn is_perspective_judgment(record: &Value) -> bool {
     record
         .get("q")
         .and_then(|q| q.get("method"))
@@ -1017,7 +1016,6 @@ fn reviewed_judgments(
             statement,
             supersedes,
             unchanged,
-            reason: outcome.reason,
         });
     }
     Ok(reviewed)

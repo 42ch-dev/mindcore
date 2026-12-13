@@ -834,10 +834,11 @@ pub(super) fn clip(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
-/// The stable proposal identity settlement writes for one reviewed claim of a chunk.
+/// The stable settlement identity of one reviewed claim of a chunk.
 ///
-/// It is the same identity [`settle_claims`] derives, so a proposal row names exactly the artifact
-/// settlement writes and a replay never records a second copy.
+/// It is the identity [`settle_claims`] derives for a knowledge entry and for the proposal row; a
+/// memory claim's committed record id is issued by the capture and review boundary and is not this
+/// value. A proposal row still names exactly the claim a replay re-derives.
 pub(crate) fn claim_proposal_id(
     key: RunKey<'_>,
     chunk: &IngestChunk,
