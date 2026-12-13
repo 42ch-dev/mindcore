@@ -7002,6 +7002,20 @@ async fn write_document_writes_through_the_gate_and_reports_its_receipt() {
     let read = ok(handle.read_document("spec.notes", 1).await);
     assert_eq!(read.bytes, "Hello world\n", "the exact text comes back");
 
+    // A single-document write carries the same anchor an existing import declares: no path key.
+    let anchor = serde_json::to_value(
+        written
+            .source_anchor
+            .clone()
+            .expect("a document carries its source anchor"),
+    )
+    .expect("the anchor encodes");
+    assert_eq!(
+        anchor["extensions"]["mindcore"],
+        json!({}),
+        "a write without a path adds none to the anchor"
+    );
+
     // The same request id replays the receipt instead of publishing a second version.
     let replay = ok(handle
         .write_document(&source("spec.notes", "Hello world\n"), None, "req-1")

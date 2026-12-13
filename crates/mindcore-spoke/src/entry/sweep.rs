@@ -38,10 +38,12 @@ use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore, Op
 use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, KnowledgeError};
 use mindcore_spi::HostServices;
 use mindcore_sqlite::entry::{
-    expired_intents_after, read_intent_in, ClaimState, IntentState, ReceiptState, WriteIntent,
+    expired_intents_after, read_intent_in, ClaimState, IntentState, MetadataRow, ReceiptState,
+    WriteIntent,
 };
 use mindcore_sqlite::{ConnectionHandle, TenantAuthorities};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_schemas::KnowledgeEntry;
 
 use super::receipt;
 use super::{intent, TenantRepos};
@@ -217,6 +219,7 @@ impl Sweeper {
             FenceWait::Skip,
             &self.services,
             None,
+            &[],
         )
         .await
         {
@@ -580,12 +583,17 @@ pub(crate) enum Settlement {
 /// call it — and the two differ only in patience: a caller that owes an answer waits, a background
 /// pass waits [`SETTLEMENT_FENCE_WAIT`] and then answers [`Settlement::Busy`] instead of queueing
 /// behind a writer or counting a failure. Only a fence that cannot be opened at all is an error.
+///
+/// `metadata` is the declarations the caller still holds. The gate's replay passes them; the
+/// background pass has none, so a publication it settles records no display path and only the
+/// owner's replay can fill it. The receipt itself is still written.
 pub(crate) async fn settle_tenant(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
     wait: FenceWait,
     services: &HostServices,
     decided: Option<(OperationId, WriteIntent)>,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> Result<Settlement, SpokeReject> {
     // One window covers the whole pass — the writer exclusion, the connection and the fence that
     // opens on it — so neither a held exclusion nor a writer holding SQLite's write lock can stall
@@ -641,6 +649,7 @@ pub(crate) async fn settle_tenant(
     // that disappears once the Git settlement returned cannot leave the row without its receipt.
     let i2: Arc<std::sync::Mutex<Option<SpokeResult<bool>>>> =
         Arc::new(std::sync::Mutex::new(None));
+    let declared = metadata.to_vec();
     let after_commit = decided.map(|(operation, intent)| {
         let store = store.clone();
         let slot = Arc::clone(&i2);
@@ -650,7 +659,7 @@ pub(crate) async fn settle_tenant(
                 store.repository_path(),
                 &format!("settle-i2:{}/{}", intent.principal_id, intent.request_id),
             );
-            let answer = settle_decided(&store, lease, &operation, &intent);
+            let answer = settle_decided(&store, lease, &operation, &intent, &declared);
             *slot.lock().expect("the I2 slot") = Some(answer);
         }) as super::AfterCommit
     });
@@ -735,24 +744,41 @@ fn decided_i2_plan(
 /// Transaction I2 for one decided batch, executed by the settlement worker after its fence.
 ///
 /// The worker already owns the tenant's connection, so I2 runs on that lease instead of
-/// reacquiring the handle it is holding.
+/// reacquiring the handle it is holding. Only the declarations `metadata` carries are written: a
+/// background settlement passes none, so a crash-recovered publication keeps no display path
+/// until the owner's replay fills it.
 fn settle_decided(
     store: &GitDocumentStore,
     lease: &mut mindcore_sqlite::ConnectionLease,
     operation: &OperationId,
     intent: &WriteIntent,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<bool> {
     let plan = match decided_i2_plan(store, operation, intent) {
         SpokeResult::Ok(Some(plan)) => plan,
         SpokeResult::Ok(None) => return SpokeResult::Ok(false),
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_on(
+    // Only the declarations of the documents this settlement proves published: a settlement that
+    // publishes a subset never records a row for a document it did not publish.
+    let metadata: Vec<MetadataRow<'_>> = metadata
+        .iter()
+        .filter(|(collection, entry)| {
+            plan.outcomes.iter().any(|outcome| {
+                outcome.published
+                    && &outcome.collection == collection
+                    && outcome.entry_id == entry.entry_id
+            })
+        })
+        .map(|(collection, entry)| MetadataRow { collection, entry })
+        .collect();
+    mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_with_metadata_on(
         lease,
         intent,
         plan.state,
         &plan.outcomes,
         &plan.moves,
+        &metadata,
     ))
 }
 
@@ -776,17 +802,32 @@ fn settle_decided(
 /// A `None` attempt never reached the store, so R1/R2 are skipped and R3 alone releases the row. An
 /// attempt this store never issued has no marker and no staging set, so nothing can publish and R3
 /// is the whole release.
+///
+/// The release holds no declaration — the intent row names no anchor — so a publication it settles
+/// records no display path; only the owner's replay fills it.
 pub async fn release(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
     observed: &WriteIntent,
 ) -> SpokeResult<Release> {
-    release_holding(connection, store, observed, None, FenceWait::Wait, None).await
+    release_holding(
+        connection,
+        store,
+        observed,
+        None,
+        FenceWait::Wait,
+        None,
+        &[],
+    )
+    .await
 }
 
 /// The background pass's release: it waits for the tenant exclusion with the same bounded patience
 /// a settlement uses, and answers [`Release::Skipped`] when it cannot have it, so one held writer
 /// never stalls a sweep or its shutdown.
+///
+/// It holds no declaration, so a publication it settles records no display path; only the owner's
+/// replay fills it.
 pub(crate) async fn release_background(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
@@ -800,6 +841,7 @@ pub(crate) async fn release_background(
         None,
         FenceWait::Skip,
         Some(deadline),
+        &[],
     )
     .await
 }
@@ -809,6 +851,11 @@ pub(crate) async fn release_background(
 /// A publication that refused after it installed its attempt still holds the exclusion and the
 /// registration: re-acquiring the exclusion here would deadlock the tenant against itself, and
 /// dropping it first would open the rollback-to-I3 window the exclusion exists for.
+///
+/// `metadata` carries the declarations the caller still holds: a release that settles a proven
+/// publication writes their rows in the receipt's own transaction, so the path is durable in this
+/// recovery cycle. A sweep has no declaration to pass — the intent row names no anchor — and its
+/// settlement leaves the row to the owner's replay, which fills it from the request it re-sends.
 pub(crate) async fn release_holding(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
@@ -816,6 +863,7 @@ pub(crate) async fn release_holding(
     held: Option<mindcore_knowledge::store::StoreOwnership>,
     wait: FenceWait,
     deadline: Option<std::time::Instant>,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<Release> {
     if let Some(answer) = ReleaseCleanup::terminal(observed) {
         return SpokeResult::Ok(answer);
@@ -891,8 +939,9 @@ pub(crate) async fn release_holding(
     // ownership for their whole duration: a caller that disappears cannot release the exclusion
     // or the connection while the cleanup still owes SQL.
     let observed = observed.clone();
+    let metadata = metadata.to_vec();
     match super::git_job(store, move |store| {
-        release_with_ownership(store, &mut { lease }, &observed, ownership)
+        release_with_ownership(store, &mut { lease }, &observed, ownership, &metadata)
     })
     .await
     {
@@ -911,6 +960,7 @@ fn release_with_ownership(
     lease: &mut mindcore_sqlite::ConnectionLease,
     observed: &WriteIntent,
     ownership: mindcore_knowledge::store::StoreOwnership,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<Release> {
     let _ownership = ownership;
     let preparation =
@@ -918,23 +968,28 @@ fn release_with_ownership(
             SpokeResult::Ok(preparation) => preparation,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-    match ReleaseCleanup::git(store, lease, preparation) {
+    match ReleaseCleanup::git(store, lease, preparation, metadata) {
         SpokeResult::Ok(Some(answer)) => SpokeResult::Ok(answer),
         SpokeResult::Ok(None) => SpokeResult::Ok(Release::NotReleased),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }
 
-/// The same ordered cleanup for a worker that already holds the lease (a refused or panicking
+/// The ordered cleanup for a worker that already holds the lease (a refused or panicking
 /// publication, or a refused submission the host never started).
+///
+/// `metadata` carries the declarations the caller still holds: when this cleanup settles the
+/// publication, the metadata rows are written in the receipt's own transaction too, so a caller
+/// that disappeared after its commit cannot leave the declaration out of the durable record.
 pub(crate) fn release_owned(
     lease: &mut mindcore_sqlite::ConnectionLease,
     store: &GitDocumentStore,
     observed: &WriteIntent,
     ownership: mindcore_knowledge::store::StoreOwnership,
     _wait: FenceWait,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<Release> {
-    release_with_ownership(store, lease, observed, ownership)
+    release_with_ownership(store, lease, observed, ownership, metadata)
 }
 
 /// The receipt proof segment's answer, before any settlement is written.
@@ -1040,13 +1095,19 @@ impl ReleaseCleanup {
         store: &GitDocumentStore,
         lease: &mut mindcore_sqlite::ConnectionLease,
         preparation: ReleasePreparation,
+        metadata: &[(String, KnowledgeEntry)],
     ) -> SpokeResult<Option<Release>> {
         match Self::proof(store, &preparation) {
             SpokeResult::Ok(Proof::Terminal(answer)) => SpokeResult::Ok(Some(answer)),
             // I2: the proven publication settles before the guards go.
-            SpokeResult::Ok(Proof::Proven { state, outcomes }) => {
-                settle_on_worker(store, lease, &preparation.observed, state, &outcomes)
-            }
+            SpokeResult::Ok(Proof::Proven { state, outcomes }) => settle_on_worker(
+                store,
+                lease,
+                &preparation.observed,
+                state,
+                &outcomes,
+                metadata,
+            ),
             SpokeResult::Ok(Proof::Continue(Some(answer))) => SpokeResult::Ok(Some(answer)),
             // I3: the final transaction runs here too, so the surviving job — not a caller that
             // may already be gone — is the owner that finishes the cleanup.
@@ -1169,6 +1230,7 @@ fn settle_on_worker(
     observed: &WriteIntent,
     state: ReceiptState,
     outcomes: &[receipt::Outcome],
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<Option<Release>> {
     #[cfg(test)]
     super::receipt::gate::park_armed(
@@ -1179,8 +1241,21 @@ fn settle_on_worker(
         SpokeResult::Ok(moves) => moves,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    let wrote = match mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_on(
-        lease, observed, state, outcomes, &moves,
+    // Only the declarations of the documents this settlement proves published: a release that
+    // settles a subset never records a row for a document it did not publish.
+    let metadata: Vec<MetadataRow<'_>> = metadata
+        .iter()
+        .filter(|(collection, entry)| {
+            outcomes.iter().any(|outcome| {
+                outcome.published
+                    && &outcome.collection == collection
+                    && outcome.entry_id == entry.entry_id
+            })
+        })
+        .map(|(collection, entry)| MetadataRow { collection, entry })
+        .collect();
+    let wrote = match mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_with_metadata_on(
+        lease, observed, state, outcomes, &moves, &metadata,
     )) {
         SpokeResult::Ok(wrote) => wrote,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1417,6 +1492,7 @@ mod tests {
                     FenceWait::Wait,
                     &worker_services,
                     None,
+                    &[],
                 ));
                 loop {
                     if std::future::Future::poll(future.as_mut(), &mut cx).is_ready() {
@@ -3083,6 +3159,7 @@ mod tests {
             FenceWait::Skip,
             &services,
             None,
+            &[],
         )
         .await;
         let elapsed = began.elapsed();
@@ -3123,6 +3200,7 @@ mod tests {
                 FenceWait::Skip,
                 world.repos.services(),
                 None,
+                &[],
             ),
         )
         .await
@@ -3349,7 +3427,7 @@ mod tests {
 
         let settling = store.clone();
         let release = tokio::task::spawn_blocking(move || {
-            ReleaseCleanup::git(&settling, &mut lease, preparation)
+            ReleaseCleanup::git(&settling, &mut lease, preparation, &[])
         })
         .await
         .expect("the Git segment");

@@ -48,6 +48,7 @@ use self::methodology::{
 pub use mindcore_sqlite::ingest::IngestChunk;
 
 pub mod methodology;
+pub mod perspective;
 
 /// One UTF-8 source document to admit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +57,39 @@ pub struct SourceDocument {
     pub entry_id: String,
     /// The exact UTF-8 source text; `read_document` restores it byte for byte.
     pub bytes: String,
+}
+
+/// One source as the new contract takes it: its exact UTF-8 bytes and an optional relative display
+/// path, which rides in the source anchor instead of the entry id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDocumentInput {
+    pub bytes: String,
+    pub path: Option<String>,
+}
+
+/// The content identity one source's exact bytes give the document gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceIdentity {
+    /// The gate's reserved document id: [`DOCUMENT_PREFIX`] and the digest prefix below.
+    pub entry_id: String,
+    /// Lowercase BLAKE3 of the exact UTF-8 source bytes.
+    pub digest: String,
+}
+
+/// The digest hex characters an entry id carries. The store caps an entry id at 64 bytes and the
+/// reserved label takes five, so the id keeps the leading 128 bits of the digest, the prefix
+/// length this repository's other content identities use.
+const SOURCE_ENTRY_DIGEST_HEX: usize = 32;
+
+/// Derive one source's entry id and digest from its exact bytes: equal bytes answer one identity,
+/// so changed bytes are a new document and an unchanged one can only be created once.
+#[must_use]
+pub fn source_identity(bytes: &str) -> SourceIdentity {
+    let digest = blake3::hash(bytes.as_bytes()).to_hex().to_string();
+    SourceIdentity {
+        entry_id: format!("{DOCUMENT_PREFIX}{}", &digest[..SOURCE_ENTRY_DIGEST_HEX]),
+        digest,
+    }
 }
 
 /// One document batch: the caller's identity and the sources it declares.
@@ -99,6 +133,17 @@ pub struct SourceDocumentBytes {
     pub entry_id: String,
     pub version: u64,
     pub bytes: String,
+}
+
+/// One pinned source version with the display path its document declared: the read surface
+/// [`Mind::read_source`] answers, and the source of a `SourceDocumentView` projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDocumentView {
+    pub entry_id: String,
+    pub version: u64,
+    pub bytes: String,
+    /// The first admitted relative path this document declared, or `None` for a pathless document.
+    pub path: Option<String>,
 }
 
 /// One role's immutable binding: the implementation the run names, under its binding id.
@@ -300,6 +345,49 @@ impl Mind {
         &self,
         import: &DocumentImport,
     ) -> SpokeResult<DocumentImportResult> {
+        let sources: Vec<DeclaredSource<'_>> = import
+            .documents
+            .iter()
+            .map(DeclaredSource::of_document)
+            .collect();
+        self.import_declared(&import.batch_id, import.correction_round, &sources)
+            .await
+    }
+
+    /// Import the new contract's path-carrying sources through the same document gate.
+    ///
+    /// The library derives each source's entry id and digest from its exact bytes, so equal bytes
+    /// answer one document, and a path, when present, is written into the source anchor as a
+    /// display location rather than into the entry id. The caller's key is the batch identity;
+    /// resending the same key, bytes and declared path replays the retained receipt.
+    pub async fn import_source_documents(
+        &self,
+        batch_id: &str,
+        documents: &[SourceDocumentInput],
+    ) -> SpokeResult<DocumentImportResult> {
+        // Equal bytes declared twice are one document, not a batch that refuses its own duplicate
+        // item id: the first declared source is admitted, and the later copies are aliases of it,
+        // so the first declared path is the one the document keeps. Sources compare on their full
+        // digest, the identity the store and the replay rule both use.
+        let mut seen = BTreeSet::new();
+        let mut sources = Vec::with_capacity(documents.len());
+        for document in documents {
+            let source = DeclaredSource::of_input(document);
+            if seen.insert(source.digest.clone()) {
+                sources.push(source);
+            }
+        }
+        self.import_declared(batch_id, 0, &sources).await
+    }
+
+    /// One import over sources the gate's items already describe: the current encoding, the
+    /// recorded-digest probe and the legacy re-encoding it may need, then one decision point.
+    async fn import_declared(
+        &self,
+        batch_id: &str,
+        correction_round: u32,
+        sources: &[DeclaredSource<'_>],
+    ) -> SpokeResult<DocumentImportResult> {
         let Some(port) = self.knowledge_port() else {
             return refuse();
         };
@@ -315,14 +403,14 @@ impl Mind {
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
         }
-        let mut items = match document_items(import, EnvelopeFormat::Current) {
+        let mut items = match declared_items(sources, EnvelopeFormat::Current) {
             SpokeResult::Ok(items) => items,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let identity = BatchIdentity {
-            batch_id: import.batch_id.clone(),
+            batch_id: batch_id.to_owned(),
             family: Family::Documents,
-            correction_round: import.correction_round,
+            correction_round,
         };
         // The current encoding is declared once here so its digest can be compared with the
         // recorded one. The recorded-digest probe always runs; only the legacy re-encoding is
@@ -342,7 +430,7 @@ impl Mind {
         };
         if let Some(recorded) = recorded {
             if declared.request_digest() != recorded.as_str() {
-                let legacy = match document_items(import, EnvelopeFormat::Legacy) {
+                let legacy = match declared_items(sources, EnvelopeFormat::Legacy) {
                     SpokeResult::Ok(items) => items,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
@@ -368,7 +456,7 @@ impl Mind {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let documents = if receipt.state == BatchState::Committed {
-            match admitted(&receipt, &import.documents) {
+            match admitted(&receipt, sources) {
                 SpokeResult::Ok(documents) => documents,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
@@ -391,12 +479,50 @@ impl Mind {
     ///
     /// The read re-admits the caller through the existing scoped history face and restores the
     /// exact original bytes from the canonical source envelope. It accepts no collection, owner or
-    /// raw store handle.
+    /// raw store handle, and it answers exactly the version this crate always answered.
     pub async fn read_document(
         &self,
         entry_id: &str,
         version: u64,
     ) -> SpokeResult<SourceDocumentBytes> {
+        let (version, bytes) = match self.pinned_source(entry_id, version).await {
+            SpokeResult::Ok(source) => source,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        SpokeResult::Ok(SourceDocumentBytes {
+            entry_id: entry_id.to_owned(),
+            version,
+            bytes,
+        })
+    }
+
+    /// Read one pinned version of a source document with the display path its document declared.
+    ///
+    /// The path is answered from the document's own metadata row, so it survives reopening before
+    /// any run, and only when the pinned bytes are the content the entry id derives from. The read
+    /// re-admits the caller exactly as [`Self::read_document`] does: no path is answered without
+    /// the history admission the bytes already require.
+    pub async fn read_source(
+        &self,
+        entry_id: &str,
+        version: u64,
+    ) -> SpokeResult<SourceDocumentView> {
+        let (version, bytes) = match self.pinned_source(entry_id, version).await {
+            SpokeResult::Ok(source) => source,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let path = self.declared_source_path(entry_id, &bytes).await;
+        SpokeResult::Ok(SourceDocumentView {
+            entry_id: entry_id.to_owned(),
+            version,
+            bytes,
+            path,
+        })
+    }
+
+    /// The admitted pinned read both source surfaces share: the caller's admission, the disclosed
+    /// history revision and the exact original bytes.
+    async fn pinned_source(&self, entry_id: &str, version: u64) -> SpokeResult<(u64, String)> {
         let Some(port) = self.knowledge_port() else {
             return refuse();
         };
@@ -424,15 +550,31 @@ impl Mind {
             Ok(document) => document,
             Err(_) => return corrupt_envelope(),
         };
-        let bytes = match restore_source(entry_id, &document) {
-            SpokeResult::Ok(bytes) => bytes,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        match restore_source(entry_id, &document) {
+            SpokeResult::Ok(bytes) => SpokeResult::Ok((revision.version.version, bytes)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The display path this Mind recorded for one pinned version, or `None` for a pathless or
+    /// legacy document.
+    ///
+    /// The row is the document's own metadata record, written by the publish that admitted it and
+    /// create-only afterwards, so a replay, an alias or a later version cannot rewrite the first
+    /// admitted path. A pinned version answers the path only when its bytes are the content the
+    /// entry id derives from: a version whose bytes moved under a legacy id would otherwise borrow
+    /// the path of the document that id once named. The caller has already been admitted to the
+    /// document by the history read, and a row the read cannot reach answers no path rather than
+    /// failing the bytes it was admitted to.
+    async fn declared_source_path(&self, entry_id: &str, bytes: &str) -> Option<String> {
+        if source_identity(bytes).entry_id != entry_id {
+            return None;
+        }
+        let entry = match self.knowledge_get(entry_id, None).await {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(_) => return None,
         };
-        SpokeResult::Ok(SourceDocumentBytes {
-            entry_id: entry_id.to_owned(),
-            version: revision.version.version,
-            bytes,
-        })
+        declared_path(&entry)
     }
 
     /// Start one production run over documents an import already committed.
@@ -3356,16 +3498,48 @@ fn corrupt_envelope<T>() -> SpokeResult<T> {
     )
 }
 
-/// The batch's declared items: one envelope per source, with the label rule checked before the
-/// gate's declaration so a half-labelled id refuses without pinning the identity. The caller's
-/// live grant has already been read, so this parse never runs for a revoked caller.
-fn document_items(
-    import: &DocumentImport,
+/// One source an import declares: the entry the gate will see, the digest of its exact bytes and
+/// the optional display path the new contract carries beside them.
+struct DeclaredSource<'a> {
+    entry_id: String,
+    digest: String,
+    bytes: &'a str,
+    path: Option<&'a str>,
+}
+
+impl<'a> DeclaredSource<'a> {
+    /// An existing [`SourceDocument`]: the caller names the entry and carries no path.
+    fn of_document(source: &'a SourceDocument) -> Self {
+        Self {
+            entry_id: source.entry_id.clone(),
+            digest: blake3::hash(source.bytes.as_bytes()).to_hex().to_string(),
+            bytes: &source.bytes,
+            path: None,
+        }
+    }
+
+    /// A new-contract [`SourceDocumentInput`]: the library derives the entry and keeps the path.
+    fn of_input(document: &'a SourceDocumentInput) -> Self {
+        let identity = source_identity(&document.bytes);
+        Self {
+            entry_id: identity.entry_id,
+            digest: identity.digest,
+            bytes: &document.bytes,
+            path: document.path.as_deref(),
+        }
+    }
+}
+
+/// The declared items of either source shape, in declared order: the label rule is checked before
+/// the gate's declaration so a half-labelled id refuses without pinning the identity. The
+/// caller's live grant has already been read, so this parse never runs for a revoked caller.
+fn declared_items(
+    sources: &[DeclaredSource<'_>],
     format: EnvelopeFormat,
 ) -> SpokeResult<Vec<DocumentItem<'static>>> {
-    let mut items = Vec::with_capacity(import.documents.len());
-    for source in &import.documents {
-        match source_item_in(source, None, format) {
+    let mut items = Vec::with_capacity(sources.len());
+    for source in sources {
+        match source_item_in(&source.entry_id, source.bytes, source.path, None, format) {
             SpokeResult::Ok(item) => items.push(item),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
@@ -3380,15 +3554,23 @@ pub(crate) fn source_item(
     source: &SourceDocument,
     base: Option<u64>,
 ) -> SpokeResult<DocumentItem<'static>> {
-    source_item_in(source, base, EnvelopeFormat::Current)
+    source_item_in(
+        &source.entry_id,
+        &source.bytes,
+        None,
+        base,
+        EnvelopeFormat::Current,
+    )
 }
 
 fn source_item_in(
-    source: &SourceDocument,
+    entry_id: &str,
+    bytes: &str,
+    path: Option<&str>,
     base: Option<u64>,
     format: EnvelopeFormat,
 ) -> SpokeResult<DocumentItem<'static>> {
-    let Some(suffix) = source.entry_id.strip_prefix(DOCUMENT_PREFIX) else {
+    let Some(suffix) = entry_id.strip_prefix(DOCUMENT_PREFIX) else {
         return SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
             message: format!("a {DOCUMENT_TYPE} entry id must start with {DOCUMENT_PREFIX}"),
@@ -3398,21 +3580,20 @@ fn source_item_in(
             )])),
         });
     };
-    if let SpokeResult::Reject(reject) = validate_source_id(&source.entry_id, suffix) {
+    if let SpokeResult::Reject(reject) = validate_source_id(entry_id, suffix) {
         return SpokeResult::Reject(reject);
     }
-    let entry = match source_entry(&source.entry_id) {
+    let entry = match source_entry(entry_id, path) {
         SpokeResult::Ok(entry) => entry,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     SpokeResult::Ok(DocumentItem {
-        item_id: source.entry_id.clone(),
+        item_id: entry_id.to_owned(),
         entry,
         collection: None,
         base,
         bytes: Some(
-            source_envelope_versioned(format.version(), &source.entry_id, source.bytes.as_bytes())
-                .into_bytes(),
+            source_envelope_versioned(format.version(), entry_id, bytes.as_bytes()).into_bytes(),
         ),
     })
 }
@@ -3447,8 +3628,26 @@ fn validate_source_id(entry_id: &str, suffix: &str) -> SpokeResult<()> {
     SpokeResult::Ok(())
 }
 
-/// The document entry the gate projects: a confirmed document with its own source anchor.
-fn source_entry(entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+/// The document entry the gate projects: a confirmed document with its own source anchor. A path,
+/// when the new contract carried one, rides in `source_anchor.extensions.mindcore.path`; without
+/// it the anchor is exactly the one an existing import declared.
+fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntry> {
+    if let Some(path) = path {
+        if let Err(reason) = mindcore_base::knowledge::validate_display_path(path) {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                format!("the source display path is invalid: {reason}"),
+                None,
+            );
+        }
+    }
+    let mut namespace = Map::new();
+    if let Some(path) = path {
+        namespace.insert(PATH_MEMBER.to_owned(), Value::String(path.to_owned()));
+    }
+    let mut anchor_extensions = Map::new();
+    anchor_extensions.insert(PATH_ANCHOR_NAMESPACE.to_owned(), Value::Object(namespace));
+    let anchor_extensions = Value::Object(anchor_extensions);
     match serde_json::from_value(json!({
         "schema_version": 1,
         "entry_id": entry_id,
@@ -3460,7 +3659,7 @@ fn source_entry(entry_id: &str) -> SpokeResult<KnowledgeEntry> {
         "source_anchor": {
             "schema_version": 1,
             "source_id": format!("docs/{entry_id}"),
-            "extensions": {"mindcore": {}},
+            "extensions": anchor_extensions,
         },
     })) {
         Ok(entry) => SpokeResult::Ok(entry),
@@ -3472,10 +3671,37 @@ fn source_entry(entry_id: &str) -> SpokeResult<KnowledgeEntry> {
     }
 }
 
+/// The source-anchor extension namespace and the member that carries a document's display path.
+const PATH_ANCHOR_NAMESPACE: &str = "mindcore";
+const PATH_MEMBER: &str = "path";
+
+/// The display path a document's declared source anchor carries, when it carries one. The typed
+/// access keeps the extension namespace and member one definition, so a future rename cannot leave
+/// the read answering nothing.
+fn declared_path(entry: &KnowledgeEntry) -> Option<String> {
+    let namespace = entry
+        .source_anchor
+        .as_ref()?
+        .extensions
+        .0
+        .get(&path_anchor_key())?;
+    let path = namespace.get(PATH_MEMBER)?.as_str()?;
+    // A row written before the bound existed is not a display path the contract can answer.
+    mindcore_base::knowledge::validate_display_path(path)
+        .is_ok()
+        .then(|| path.to_owned())
+}
+
+fn path_anchor_key() -> spoke_schemas::knowledge_entry::ExtensionKey {
+    PATH_ANCHOR_NAMESPACE
+        .try_into()
+        .expect("the source anchor namespace matches the extension grammar")
+}
+
 /// The committed documents in declared order, projected from the gate's own outcomes.
 fn admitted(
     receipt: &BatchReceipt,
-    sources: &[SourceDocument],
+    sources: &[DeclaredSource<'_>],
 ) -> SpokeResult<Vec<AdmittedDocument>> {
     let mut documents = Vec::with_capacity(receipt.committed.len());
     for committed in &receipt.committed {
@@ -3510,7 +3736,7 @@ fn admitted(
             entry_id: entry_id.clone(),
             version: *version,
             commit: commit.clone(),
-            digest: blake3::hash(source.bytes.as_bytes()).to_hex().to_string(),
+            digest: source.digest.clone(),
         });
     }
     SpokeResult::Ok(documents)
@@ -4304,7 +4530,13 @@ mod legacy_replay_tests {
             correction_round: 0,
         };
         // The earlier build's own write: the version 1 envelope through the same gate.
-        let legacy_items = match document_items(&import(), EnvelopeFormat::Legacy) {
+        let original = import();
+        let sources: Vec<DeclaredSource<'_>> = original
+            .documents
+            .iter()
+            .map(DeclaredSource::of_document)
+            .collect();
+        let legacy_items = match declared_items(&sources, EnvelopeFormat::Legacy) {
             SpokeResult::Ok(items) => items,
             SpokeResult::Reject(reject) => panic!("the legacy items were refused: {reject:?}"),
         };
@@ -4329,7 +4561,7 @@ mod legacy_replay_tests {
             SpokeResult::Ok(handle) => handle,
             SpokeResult::Reject(reject) => panic!("the reopened handle did not open: {reject:?}"),
         };
-        let replay = match reopened.import_documents(&import()).await {
+        let replay = match reopened.import_documents(&original).await {
             SpokeResult::Ok(replay) => replay,
             SpokeResult::Reject(reject) => panic!("the same input did not replay: {reject:?}"),
         };
@@ -5190,6 +5422,31 @@ mod role_call_tests {
             cancellation.parked(),
             0,
             "the mark drained the registration"
+        );
+    }
+}
+
+#[cfg(test)]
+mod source_anchor_tests {
+    use super::*;
+
+    fn entry(entry_id: &str, path: Option<&str>) -> Value {
+        match source_entry(entry_id, path) {
+            SpokeResult::Ok(entry) => serde_json::to_value(entry).expect("the entry encodes"),
+            SpokeResult::Reject(reject) => panic!("the source entry was refused: {reject:?}"),
+        }
+    }
+
+    #[test]
+    fn a_path_rides_in_the_anchor_and_an_absent_path_adds_none() {
+        assert_eq!(
+            entry("spec.notes", Some("notes/a.md"))["source_anchor"]["extensions"]["mindcore"],
+            json!({"path": "notes/a.md"})
+        );
+        assert_eq!(
+            entry("spec.notes", None)["source_anchor"]["extensions"]["mindcore"],
+            json!({}),
+            "the anchor an existing import declared has no path key"
         );
     }
 }

@@ -17,11 +17,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use mindcore_base::boundary::CallerId;
+use mindcore_base::ids::MindId;
 use mindcore_runtime::ingest::methodology::Methodology;
 use mindcore_runtime::ingest::{
-    methodology, DocumentImport, DocumentImportResult, IngestManifest, IngestProviders,
-    IngestSource, PolicyBinding, PolicyDescriptor, ProposalOutcome, ProviderBinding,
-    RoleBindingDescriptor, SourceDocument, StartIngest, CHUNK_VERSION,
+    methodology, source_identity, AdmittedDocument, DocumentImport, DocumentImportResult,
+    IngestManifest, IngestProviders, IngestSource, PolicyBinding, PolicyDescriptor,
+    ProposalOutcome, ProviderBinding, RoleBindingDescriptor, SourceDocument, SourceDocumentBytes,
+    SourceDocumentInput, StartIngest, CHUNK_VERSION,
 };
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
@@ -81,6 +83,9 @@ struct Fixture {
     root: PathBuf,
     /// The journal medium every handle publishes settlements into.
     journal: PathBuf,
+    /// The authority root's cache: a test that reproduces a crash window mutates the tenant's own
+    /// rows through the connection the gate holds.
+    authorities: Arc<TenantAuthorities>,
     repos: Arc<TenantRepos>,
     principal: Principal,
     mind: String,
@@ -131,6 +136,7 @@ async fn fixture_with(providers: IngestProviders) -> Fixture {
         store_path,
         root,
         journal,
+        authorities,
         repos,
         principal,
         mind: created.id.as_str().to_owned(),
@@ -299,6 +305,716 @@ fn two_documents() -> DocumentImport {
     }
 }
 
+fn pathless(bytes: &str) -> SourceDocumentInput {
+    SourceDocumentInput {
+        bytes: bytes.to_owned(),
+        path: None,
+    }
+}
+
+#[test]
+fn equal_bytes_answer_one_source_identity() {
+    let identity = source_identity(PLAIN);
+    assert_eq!(
+        identity,
+        source_identity(PLAIN),
+        "equal bytes answer one entry id and digest"
+    );
+    assert_eq!(
+        identity.digest,
+        blake3::hash(PLAIN.as_bytes()).to_hex().to_string(),
+        "the digest is over the exact source bytes"
+    );
+    assert_eq!(
+        identity.entry_id,
+        format!("spec.{}", &identity.digest[..32]),
+        "the entry id is the reserved label and the content digest's leading 128 bits"
+    );
+    assert!(
+        identity.entry_id.len() <= 64,
+        "the store caps an entry id at 64 bytes"
+    );
+    assert_ne!(
+        source_identity(MARKDOWN).entry_id,
+        identity.entry_id,
+        "changed bytes are a new document"
+    );
+}
+
+#[tokio::test]
+async fn a_path_rides_in_the_anchor_and_a_pathless_import_keeps_the_existing_identity() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+
+    // The existing contract, unchanged: the caller names the derived id and sends no path.
+    let existing = ok(fixture
+        .handle
+        .import_documents(&DocumentImport {
+            batch_id: "source-identity".to_owned(),
+            correction_round: 0,
+            documents: vec![SourceDocument {
+                entry_id: identity.entry_id.clone(),
+                bytes: PLAIN.to_owned(),
+            }],
+        })
+        .await);
+
+    // The new contract without a path: the same request identity, receipt and document.
+    let pathless_import = ok(fixture
+        .handle
+        .import_source_documents("source-identity", &[pathless(PLAIN)])
+        .await);
+    assert_eq!(pathless_import.request_id, existing.request_id);
+    assert_eq!(
+        pathless_import.request_digest, existing.request_digest,
+        "an absent path moves no declared digest"
+    );
+    assert_eq!(pathless_import.documents, existing.documents);
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await).path,
+        None,
+        "an absent path answers no path"
+    );
+
+    // The same key and bytes through the new contract replay the retained receipt.
+    let replay = ok(fixture
+        .handle
+        .import_source_documents("source-identity", &[pathless(PLAIN)])
+        .await);
+    assert_eq!(replay.receipt, pathless_import.receipt);
+    assert_eq!(replay.request_digest, pathless_import.request_digest);
+    assert_eq!(replay.documents, pathless_import.documents);
+
+    // A carried path is a display location on the anchor, not part of the entry id.
+    let carried = source_identity(MARKDOWN);
+    let written = ok(fixture
+        .handle
+        .import_source_documents(
+            "source-path",
+            &[SourceDocumentInput {
+                bytes: MARKDOWN.to_owned(),
+                path: Some("notes/plain.md".to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(written.receipt.state, BatchState::Committed);
+    assert_eq!(written.documents.len(), 1);
+    assert_eq!(written.documents[0].entry_id, carried.entry_id);
+    assert_eq!(written.documents[0].digest, carried.digest);
+    let pinned = ok(fixture.handle.read_source(&carried.entry_id, 1).await);
+    assert_eq!(
+        pinned.bytes, MARKDOWN,
+        "the path never enters the pinned bytes"
+    );
+    assert_eq!(
+        pinned.path.as_deref(),
+        Some("notes/plain.md"),
+        "the admitted path is readable back, not only echoed in the response"
+    );
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await).path,
+        None,
+        "a document imported without a path answers none"
+    );
+
+    // The path is part of the declared request: another path under the same key conflicts.
+    assert_eq!(
+        rejected(
+            fixture
+                .handle
+                .import_source_documents(
+                    "source-path",
+                    &[SourceDocumentInput {
+                        bytes: MARKDOWN.to_owned(),
+                        path: Some("notes/other.md".to_owned()),
+                    }],
+                )
+                .await
+        )
+        .code,
+        SpokeRejectCode::IdempotencyConflict
+    );
+}
+
+#[tokio::test]
+async fn a_declared_path_survives_reopen_before_any_run_and_aliases_keep_the_first() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    let aliases = [
+        SourceDocumentInput {
+            bytes: PLAIN.to_owned(),
+            path: Some("notes/first.md".to_owned()),
+        },
+        SourceDocumentInput {
+            bytes: PLAIN.to_owned(),
+            path: Some("notes/copy.md".to_owned()),
+        },
+    ];
+
+    // Equal bytes declared twice in one batch are one document; the first path is the admitted one.
+    let imported = ok(fixture
+        .handle
+        .import_source_documents("source-alias", &aliases)
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(imported.documents.len(), 1, "same content is one document");
+    assert_eq!(imported.documents[0].entry_id, identity.entry_id);
+
+    // The read answers the path from the Mind's own record, with the same exact bytes.
+    let read = ok(fixture.handle.read_source(&identity.entry_id, 1).await);
+    assert_eq!(read.version, 1);
+    assert_eq!(read.bytes, PLAIN);
+    assert_eq!(
+        read.path.as_deref(),
+        Some("notes/first.md"),
+        "the first declared path is the admitted one"
+    );
+
+    // The same identity and bytes replay the retained receipt and rewrite nothing.
+    let replay = ok(fixture
+        .handle
+        .import_source_documents("source-alias", &aliases)
+        .await);
+    assert_eq!(replay.receipt, imported.receipt);
+    assert_eq!(replay.documents, imported.documents);
+
+    // Closed and reopened before any run: the same path and bytes come back.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    let after = ok(reopened.read_source(&identity.entry_id, 1).await);
+    assert_eq!(after.version, 1);
+    assert_eq!(after.bytes, PLAIN);
+    assert_eq!(after.path.as_deref(), Some("notes/first.md"));
+
+    // Another batch cannot replace the document, so it cannot replace its path either.
+    assert_eq!(
+        rejected(
+            reopened
+                .import_source_documents(
+                    "source-alias-late",
+                    &[SourceDocumentInput {
+                        bytes: PLAIN.to_owned(),
+                        path: Some("notes/late.md".to_owned()),
+                    }],
+                )
+                .await,
+        )
+        .code,
+        SpokeRejectCode::KnowledgeEntryAlreadyExists
+    );
+    assert_eq!(
+        ok(reopened.read_source(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some("notes/first.md"),
+        "a refused alias leaves the first path in place"
+    );
+}
+
+// A commit whose step 8 never ran — the crash window between the receipt and the metadata row —
+// still answers the declared path after reopening, with no replay of the import. The row is
+// durable in the receipt transaction itself, so step 8 is a fallback rather than the record.
+#[tokio::test]
+async fn an_interrupted_step_eight_answers_the_declared_path_after_reopen() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    let gate_request_id = ok(BatchIdentity {
+        batch_id: "source-interrupted".to_owned(),
+        family: Family::Documents,
+        correction_round: 0,
+    }
+    .request_id(&fixture.mind, ""));
+    mindcore_spoke::entry::gate::skip_step_eight_for(&gate_request_id);
+
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(
+            "source-interrupted",
+            &[SourceDocumentInput {
+                bytes: PLAIN.to_owned(),
+                path: Some("notes/interrupted.md".to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+
+    // Closed and reopened before any run, and the import is never resent.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    let read = ok(reopened.read_source(&identity.entry_id, 1).await);
+    assert_eq!(read.bytes, PLAIN);
+    assert_eq!(
+        read.path.as_deref(),
+        Some("notes/interrupted.md"),
+        "the receipt transaction kept the declared path with no step 8 and no replay"
+    );
+}
+
+// The practical folder import is a batch of distinct documents. With step 8 skipped for the
+// request, every declared path must already be durable in the transaction that makes the receipt
+// terminal; a cold reopen with no replay answers both paths and both exact byte payloads.
+#[tokio::test]
+async fn a_batch_of_distinct_documents_keeps_every_path_without_step_eight_or_replay() {
+    const FIRST: &str = "First document\nIts path is one of two.\n";
+    const SECOND: &str = "Second document\nIts path is the other.\n";
+    let fixture = fixture().await;
+    let first = source_identity(FIRST);
+    let second = source_identity(SECOND);
+    let gate_request_id = ok(BatchIdentity {
+        batch_id: "source-batch-durable".to_owned(),
+        family: Family::Documents,
+        correction_round: 0,
+    }
+    .request_id(&fixture.mind, ""));
+    mindcore_spoke::entry::gate::skip_step_eight_for(&gate_request_id);
+
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(
+            "source-batch-durable",
+            &[
+                SourceDocumentInput {
+                    bytes: FIRST.to_owned(),
+                    path: Some("notes/first.md".to_owned()),
+                },
+                SourceDocumentInput {
+                    bytes: SECOND.to_owned(),
+                    path: Some("notes/second.md".to_owned()),
+                },
+            ],
+        )
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(imported.documents.len(), 2, "two distinct documents");
+
+    // Closed and reopened before any run, and the import is never resent.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    let one = ok(reopened.read_source(&first.entry_id, 1).await);
+    assert_eq!(one.bytes, FIRST);
+    assert_eq!(one.path.as_deref(), Some("notes/first.md"));
+    let two = ok(reopened.read_source(&second.entry_id, 1).await);
+    assert_eq!(two.bytes, SECOND);
+    assert_eq!(two.path.as_deref(), Some("notes/second.md"));
+}
+
+// The public display path is relative and bounded: a value the contract cannot promise is refused
+// before any byte is stored, and the pathless form stays byte-identical.
+#[tokio::test]
+async fn a_source_display_path_must_be_relative_and_bounded() {
+    let fixture = fixture().await;
+    let invalid = [
+        "",
+        "/notes/plain.md",
+        "C:/notes/plain.md",
+        "C:\\notes\\plain.md",
+        "\\\\server\\share\\plain.md",
+        "../plain.md",
+        "notes/../plain.md",
+        "./plain.md",
+        "notes/./plain.md",
+        "notes//plain.md",
+        "notes/",
+        "notes\\plain.md",
+        "notes/plain\0.md",
+        "notes/plain\t.md",
+    ];
+    for (index, path) in invalid.iter().enumerate() {
+        let bytes = format!("Display path case {index}\n");
+        let identity = source_identity(&bytes);
+        let refused = rejected(
+            fixture
+                .handle
+                .import_source_documents(
+                    &format!("source-bad-path-{index}"),
+                    &[SourceDocumentInput {
+                        bytes,
+                        path: Some((*path).to_owned()),
+                    }],
+                )
+                .await,
+        );
+        assert_eq!(
+            refused.code,
+            SpokeRejectCode::InvalidInput,
+            "case {index} {path:?}: {refused:?}"
+        );
+        assert!(
+            refused
+                .message
+                .contains("the source display path is invalid"),
+            "case {index} {path:?} is refused by the import guard: {}",
+            refused.message
+        );
+        assert!(
+            matches!(
+                fixture.handle.read_source(&identity.entry_id, 1).await,
+                SpokeResult::Reject(_)
+            ),
+            "case {index} stored no document"
+        );
+    }
+
+    // One byte over the 1,024-byte bound.
+    let long = format!("{}/plain.md", "a".repeat(1_020));
+    let bytes = "Display path over the bound\n";
+    let identity = source_identity(bytes);
+    let refused = rejected(
+        fixture
+            .handle
+            .import_source_documents(
+                "source-long-path",
+                &[SourceDocumentInput {
+                    bytes: bytes.to_owned(),
+                    path: Some(long),
+                }],
+            )
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+    assert!(
+        refused
+            .message
+            .contains("the source display path is invalid"),
+        "{}",
+        refused.message
+    );
+    assert!(matches!(
+        fixture.handle.read_source(&identity.entry_id, 1).await,
+        SpokeResult::Reject(_)
+    ));
+
+    // A relative multibyte nested path is a display path, and absence stays pathless.
+    let nested = "资料/2024 年/会议纪要.md";
+    let bytes = "Nested display path\n";
+    let identity = source_identity(bytes);
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(
+            "source-nested-path",
+            &[SourceDocumentInput {
+                bytes: bytes.to_owned(),
+                path: Some(nested.to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some(nested)
+    );
+    let pathless = "Pathless display\n";
+    let identity = source_identity(pathless);
+    ok(fixture
+        .handle
+        .import_source_documents(
+            "source-pathless-form",
+            &[SourceDocumentInput {
+                bytes: pathless.to_owned(),
+                path: None,
+            }],
+        )
+        .await);
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await).path,
+        None
+    );
+}
+
+// A released claim is the crash-after-publish state a lease expiry leaves: the decision and heads
+// are durable in Git, the receipt is unwritten, the intent is released, and the claim and metadata
+// rows are gone. The same import, resent, settles from that proof, restores the claim, and answers
+// both exact byte payloads and paths after a cold reopen.
+#[tokio::test]
+async fn a_released_claim_repairs_the_same_import_and_keeps_both_paths() {
+    const FIRST: &str = "Released claim first\nThe decision is durable before the receipt.\n";
+    const SECOND: &str = "Released claim second\nThe lease expiry left no claim row.\n";
+    let fixture = fixture().await;
+    let first = source_identity(FIRST);
+    let second = source_identity(SECOND);
+    let batch_id = "source-released-claim";
+    let gate_request_id = ok(BatchIdentity {
+        batch_id: batch_id.to_owned(),
+        family: Family::Documents,
+        correction_round: 0,
+    }
+    .request_id(&fixture.mind, ""));
+    let documents = [
+        SourceDocumentInput {
+            bytes: FIRST.to_owned(),
+            path: Some("notes/first.md".to_owned()),
+        },
+        SourceDocumentInput {
+            bytes: SECOND.to_owned(),
+            path: Some("notes/second.md".to_owned()),
+        },
+    ];
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(batch_id, &documents)
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+
+    // The crash state: the receipt was never written, the intent was released, and the claim and
+    // metadata rows are gone.
+    {
+        let authority = ok(fixture.authorities.for_tenant(TENANT).await);
+        let mut lease = authority
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        sqlx::query(
+            "UPDATE write_intents SET state = 'released', receipt = NULL, outcomes = NULL \
+             WHERE request_id = ?",
+        )
+        .bind(&gate_request_id)
+        .execute(&mut *lease)
+        .await
+        .expect("the released intent");
+        for entry_id in [&first.entry_id, &second.entry_id] {
+            sqlx::query("DELETE FROM knowledge_claims WHERE entry_id = ?")
+                .bind(entry_id)
+                .execute(&mut *lease)
+                .await
+                .expect("the released claim");
+            sqlx::query("DELETE FROM knowledge_entries WHERE entry_id = ?")
+                .bind(entry_id)
+                .execute(&mut *lease)
+                .await
+                .expect("the removed metadata row");
+        }
+    }
+
+    // The same import, resent, settles from the decision's proof and restores the claim.
+    let repaired = ok(fixture
+        .handle
+        .import_source_documents(batch_id, &documents)
+        .await);
+    assert_eq!(repaired.receipt.state, BatchState::Committed);
+
+    // Closed and reopened before any run: both paths and both exact payloads come back.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    let one = ok(reopened.read_source(&first.entry_id, 1).await);
+    assert_eq!(one.bytes, FIRST);
+    assert_eq!(one.path.as_deref(), Some("notes/first.md"));
+    let two = ok(reopened.read_source(&second.entry_id, 1).await);
+    assert_eq!(two.bytes, SECOND);
+    assert_eq!(two.path.as_deref(), Some("notes/second.md"));
+}
+
+// A metadata write that fails inside the receipt transaction refuses the import: the caller is
+// never told a path was admitted while its row is not durable. The refused batch stays repairable
+// — the same import, resent after a cold reopen, commits and answers the declared path.
+#[tokio::test]
+async fn a_failed_i2_metadata_write_is_not_acknowledged_and_the_replay_keeps_the_path() {
+    const DURABLE: &str = "Durability window\nA path is only durable with its row.\n";
+    let fixture = fixture().await;
+    let identity = source_identity(DURABLE);
+    mindcore_sqlite::fail_document_metadata_write_for(&identity.entry_id);
+
+    let refused = rejected(
+        fixture
+            .handle
+            .import_source_documents(
+                "source-durability",
+                &[SourceDocumentInput {
+                    bytes: DURABLE.to_owned(),
+                    path: Some("notes/durability.md".to_owned()),
+                }],
+            )
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InternalError, "{refused:?}");
+
+    // Closed and reopened: the refused import acknowledged nothing and left no path to read.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    assert!(
+        matches!(
+            reopened.read_source(&identity.entry_id, 1).await,
+            SpokeResult::Reject(_)
+        ),
+        "an import refused in I2 is not a readable document"
+    );
+
+    // The same import, resent, repairs the settlement and commits the declared path.
+    let imported = ok(reopened
+        .import_source_documents(
+            "source-durability",
+            &[SourceDocumentInput {
+                bytes: DURABLE.to_owned(),
+                path: Some("notes/durability.md".to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(
+        ok(reopened.read_source(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some("notes/durability.md")
+    );
+}
+
+#[tokio::test]
+async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    ok(fixture
+        .handle
+        .import_source_documents(
+            "source-hidden",
+            &[SourceDocumentInput {
+                bytes: PLAIN.to_owned(),
+                path: Some("notes/plain.md".to_owned()),
+            }],
+        )
+        .await);
+
+    // The matching version answers its path.
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some("notes/plain.md")
+    );
+
+    // A version the document does not have reveals nothing.
+    assert!(matches!(
+        fixture.handle.read_source(&identity.entry_id, 2).await,
+        SpokeResult::Reject(_)
+    ));
+
+    // Bytes moved under the same id are no longer the document the path was admitted for.
+    let drifted_bytes = format!("{PLAIN}drift\n");
+    ok(fixture
+        .handle
+        .write_document(
+            &SourceDocument {
+                entry_id: identity.entry_id.clone(),
+                bytes: drifted_bytes.clone(),
+            },
+            Some(1),
+            "req-drift",
+        )
+        .await);
+    let drifted = ok(fixture.handle.read_source(&identity.entry_id, 2).await);
+    assert_eq!(drifted.bytes, drifted_bytes);
+    assert_eq!(
+        drifted.path, None,
+        "a version whose bytes moved answers no path"
+    );
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some("notes/plain.md"),
+        "the version the path was admitted for keeps it"
+    );
+
+    // Another Mind holds no record of the document, so the path cannot be reached there.
+    let other = ok(minds::create(
+        &fixture.store,
+        &CreateMind {
+            mind_id: Some(MindId::new("mind-other")),
+            display_name: Some("Other".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let other_handle = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        other.id.as_str(),
+        &fixture.repos,
+    )
+    .await);
+    assert!(
+        matches!(
+            other_handle.read_source(&identity.entry_id, 1).await,
+            SpokeResult::Reject(_)
+        ),
+        "another Mind cannot read the document or its path"
+    );
+}
+
+// The v1 result structs keep the fields and the encoding they always had: a caller's own literal
+// with the members this crate has always declared compiles, and a read or import answer carries no
+// display member of its own.
+#[test]
+fn the_v1_public_struct_literals_keep_their_shape() {
+    let document = AdmittedDocument {
+        entry_id: "spec.notes".to_owned(),
+        version: 1,
+        commit: "0".repeat(40),
+        digest: "a".repeat(64),
+    };
+    assert_eq!(
+        serde_json::to_value(&document).expect("the admitted document encodes"),
+        json!({
+            "entry_id": "spec.notes",
+            "version": 1,
+            "commit": "0".repeat(40),
+            "digest": "a".repeat(64),
+        }),
+        "the admitted document answers exactly its v1 members"
+    );
+    let bytes = SourceDocumentBytes {
+        entry_id: "spec.notes".to_owned(),
+        version: 1,
+        bytes: "Hello\n".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_value(&bytes).expect("the pinned bytes encode"),
+        json!({"entry_id": "spec.notes", "version": 1, "bytes": "Hello\n"}),
+        "the pinned-bytes answer is exactly its v1 members"
+    );
+}
+
 #[tokio::test]
 async fn imports_plain_text_and_metadata_free_markdown_byte_exactly_after_reopen() {
     let fixture = fixture().await;
@@ -431,6 +1147,23 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
     let fixture = fixture().await;
     let import = two_documents();
     ok(fixture.handle.import_documents(&import).await);
+    let hidden = source_identity(MARKDOWN);
+    ok(fixture
+        .handle
+        .import_source_documents(
+            "source-revoked-path",
+            &[SourceDocumentInput {
+                bytes: MARKDOWN.to_owned(),
+                path: Some("notes/revoked.md".to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(
+        ok(fixture.handle.read_source(&hidden.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some("notes/revoked.md")
+    );
 
     // The Mind's owner grant is the only live grant; revoking it is the host's revocation.
     let revoked = sqlx::query(
@@ -472,6 +1205,11 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
     assert_eq!(
         rejected(fixture.handle.read_document("doc.alpha", 1).await),
         expected
+    );
+    assert_eq!(
+        rejected(fixture.handle.read_source(&hidden.entry_id, 1).await),
+        expected,
+        "a denied read reveals no path"
     );
 }
 

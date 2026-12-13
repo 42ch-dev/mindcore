@@ -14,6 +14,8 @@ default = ["deliberation"]
 deliberation = ["mindcore-spi/deliberation"]
 # The served memory and history faces: the only items that implement Connect roles.
 serving = ["mindcore-sqlite/serving", "dep:spoke-connect", "spoke-connect/remote-adapter"]
+# The gate's one-shot fault seams: enabled by a dependent crate's regressions, never by a host.
+test-gates = []
 
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
