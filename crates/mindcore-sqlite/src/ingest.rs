@@ -1399,6 +1399,171 @@ fn proposal_of(columns: ProposalColumns) -> Option<ProposalRow> {
     })
 }
 
+/// The most committed-fact candidates one candidate page answers.
+pub const SETTLED_FACT_PAGE: i64 = 32;
+
+/// One candidate committed fact of this Mind's perspective journal: the settled artifact's id and
+/// the text settlement wrote. The run, the requester and every other row member stay in the
+/// store, so a reader never learns whose writer settled it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettledFact {
+    pub record_id: String,
+    pub text: String,
+}
+
+/// Where the next candidate page resumes: the newest row the previous page answered.
+///
+/// The cursor is opaque and only the candidate read interprets it. Its hidden members are the
+/// sort key `(updated_at, requester, run_id, proposal_id)`: a proposal id is unique only inside one
+/// writer's run (`PRIMARY KEY (space_id, requester, run_id, proposal_id)`), so two writers or two
+/// runs can hold the same id at the same instant and the cursor must name the whole row.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SettledFactCursor {
+    updated_at: String,
+    requester: String,
+    run_id: String,
+    proposal_id: String,
+}
+
+/// The predicates every candidate read shares: this Mind's committed, non-retryable perspective
+/// proposals that name a settled artifact.
+macro_rules! committed_facts {
+    () => {
+        "FROM ingest_proposals p \
+         JOIN ingest_runs r ON r.space_id = p.space_id AND r.requester = p.requester \
+                           AND r.run_id = p.run_id \
+         WHERE p.space_id = ? \
+           AND p.outcome = 'committed' AND p.retryable = 0 \
+           AND (p.action IS NULL OR p.action <> 'reject') \
+           AND json_type(p.record_ids_json, '$[0]') = 'text' \
+           AND json_extract(r.manifest_json, '$.methodology_version') = ?"
+    };
+}
+
+/// The newest page of committed facts, continued strictly after the previous page's newest row.
+///
+/// The sort key is the complete row identity plus the settlement write time, so equal instants
+/// and equal proposal ids across writers or runs still answer each row exactly once.
+const SETTLED_FACTS_PAGE: &str = concat!(
+    "SELECT json_extract(p.record_ids_json, '$[0]') AS record_id, p.text AS text, \
+            p.updated_at AS updated_at, p.requester AS requester, p.run_id AS run_id, \
+            p.proposal_id AS proposal_id ",
+    committed_facts!(),
+    " AND (? IS NULL OR (p.updated_at, p.requester, p.run_id, p.proposal_id) < (?, ?, ?, ?)) \
+     ORDER BY p.updated_at DESC, p.requester DESC, p.run_id DESC, p.proposal_id DESC LIMIT ?"
+);
+
+/// One committed fact by its settled artifact's id, the newest settlement of it first.
+const SETTLED_FACT_BY_ID: &str = concat!(
+    "SELECT json_extract(p.record_ids_json, '$[0]') AS record_id, p.text AS text, \
+            p.updated_at AS updated_at, p.requester AS requester, p.run_id AS run_id, \
+            p.proposal_id AS proposal_id ",
+    committed_facts!(),
+    " AND json_extract(p.record_ids_json, '$[0]') = ? \
+     ORDER BY p.updated_at DESC, p.requester DESC, p.run_id DESC, p.proposal_id DESC LIMIT 1"
+);
+
+/// One bounded page of this Mind's committed facts, newest settlement first.
+///
+/// The page is space-wide: the artifacts another writer settled in this Mind are candidates here
+/// too, because the caller's own live read of each artifact decides whether it can be admitted.
+/// Ordering is each proposal's own settlement write time, then the row identity, so ties — even a
+/// repeated proposal id across writers or runs — are deterministic. A page never materialises the
+/// whole journal: the cursor continues strictly after the newest row the previous page answered,
+/// and the run list, the run ids and the requesters never leave this function.
+pub async fn settled_facts(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    after: Option<&SettledFactCursor>,
+) -> SpokeResult<(Vec<SettledFact>, Option<SettledFactCursor>)> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let cursor = after.map(|cursor| {
+        (
+            cursor.updated_at.as_str(),
+            cursor.requester.as_str(),
+            cursor.run_id.as_str(),
+            cursor.proposal_id.as_str(),
+        )
+    });
+    let rows: Result<Vec<SettledFactColumns>, sqlx::Error> = sqlx::query_as(SETTLED_FACTS_PAGE)
+        .bind(space_id)
+        .bind(PERSPECTIVE_METHODOLOGY_VERSION)
+        .bind(cursor.map(|cursor| cursor.0))
+        .bind(cursor.map(|cursor| cursor.0))
+        .bind(cursor.map(|cursor| cursor.1))
+        .bind(cursor.map(|cursor| cursor.2))
+        .bind(cursor.map(|cursor| cursor.3))
+        .bind(SETTLED_FACT_PAGE)
+        .fetch_all(&mut *lease)
+        .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return storage(),
+    };
+    let next = if rows.len() as i64 == SETTLED_FACT_PAGE {
+        rows.last().map(|row| SettledFactCursor {
+            updated_at: row.updated_at.clone(),
+            requester: row.requester.clone(),
+            run_id: row.run_id.clone(),
+            proposal_id: row.proposal_id.clone(),
+        })
+    } else {
+        None
+    };
+    SpokeResult::Ok((
+        rows.into_iter()
+            .map(|row| SettledFact {
+                record_id: row.record_id,
+                text: row.text,
+            })
+            .collect(),
+        next,
+    ))
+}
+
+/// One committed fact of this Mind by the settled artifact's id, whatever run or writer settled it.
+///
+/// Another Mind's artifact, a pending, retryable or rejected proposal and a row of another
+/// methodology answer `None`, exactly like an id nothing settled.
+pub async fn settled_fact(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    record_id: &str,
+) -> SpokeResult<Option<SettledFact>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let row: Result<Option<SettledFactColumns>, sqlx::Error> = sqlx::query_as(SETTLED_FACT_BY_ID)
+        .bind(space_id)
+        .bind(PERSPECTIVE_METHODOLOGY_VERSION)
+        .bind(record_id)
+        .fetch_optional(&mut *lease)
+        .await;
+    match row {
+        Ok(Some(row)) => SpokeResult::Ok(Some(SettledFact {
+            record_id: row.record_id,
+            text: row.text,
+        })),
+        Ok(None) => SpokeResult::Ok(None),
+        Err(_) => storage(),
+    }
+}
+
+/// The candidate columns both reads select.
+#[derive(sqlx::FromRow)]
+struct SettledFactColumns {
+    record_id: String,
+    text: String,
+    updated_at: String,
+    requester: String,
+    run_id: String,
+    proposal_id: String,
+}
+
 /// Persist the complete report in the same statement that marks the run terminal.
 pub async fn finish(
     connection: &ConnectionHandle,
