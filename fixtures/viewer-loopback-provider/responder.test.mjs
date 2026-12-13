@@ -3,6 +3,7 @@
 // test loads, and every server check takes an ephemeral port: the fixed echo
 // proof keeps 127.0.0.1:43117 to itself.
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -257,6 +258,39 @@ function post(port, body) {
 }
 
 describe("the annotated corpus", () => {
+  test("rejects empty access spans before scanning and still rejects repeated quotes", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "viewer-annotation."));
+    try {
+      fs.cpSync(ANNOTATION_ROOT, root, { recursive: true });
+      const source = path.join(root, "annotation.json");
+      const copy = JSON.parse(fs.readFileSync(source, "utf8"));
+      const document = copy.documents.find(({ id }) => id === "D1");
+      const span = document.spans.find(({ id }) => id === document.access.A.quotes[0]);
+      span.end = span.start;
+      span.text = "";
+      fs.writeFileSync(source, JSON.stringify(copy));
+
+      // A synchronous empty-string search can stall the test runner's own timeout.
+      const result = spawnSync(
+        process.execPath,
+        ["-e", 'import { loadCorpus } from "./responder.mjs"; loadCorpus(process.argv[1]);', root],
+        { cwd: import.meta.dirname, encoding: "utf8", timeout: 2_000 },
+      );
+      if (result.error) throw result.error;
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`span ${span.id} is empty`);
+
+      const bytes = fs.readFileSync(path.join(root, document.file));
+      span.text = "北坡";
+      span.start = bytes.indexOf(span.text);
+      span.end = span.start + Buffer.byteLength(span.text);
+      fs.writeFileSync(source, JSON.stringify(copy));
+      expect(() => loadCorpus(root)).toThrow(/does not occur exactly once/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("loads from the pinned bytes and refuses a drifted copy", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "viewer-annotation."));
     try {
