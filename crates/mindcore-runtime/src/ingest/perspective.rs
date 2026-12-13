@@ -276,8 +276,9 @@ pub const DOCUMENTS_PROMPT: &str = "Extract the durable facts one source chunk s
 /// The fixed skeleton of the documents leg's reviewer call. The reviewer decides the extractor's
 /// claims and never supplies a fact, a date or a citation of its own.
 pub const CLAIM_REVIEW_PROMPT: &str = "Review the claims one extracted source chunk yielded for \
-     this perspective. Read document, chunk_text and claims. document.date_quote is the receipt's \
-     proven date quotation, or null when the receipt carries none. Return exactly one decision for \
+     this perspective. Read document, chunk_text, cited_items and claims. document.date_quote is \
+     the receipt's proven date quotation, or null when the receipt carries none; cited_items are \
+     the settled items the extractor's prior ids name. Return exactly one decision for \
      every claim index, zero through the last index, each index once. accept keeps the claim as \
      extracted. reject refuses it: reason says why the chunk's bytes or the receipt's date do not \
      support it. revise replaces the claim's kind, its text, or both when the chunk supports a \
@@ -1384,14 +1385,15 @@ fn pinned(document: &str, digest: &str) -> Result<(), SpokeReject> {
 /// occurrence. The byte windows count it twice; a valid UTF-8 needle can only match on a
 /// character boundary because its first byte is never a continuation byte. The iterator allocates
 /// nothing, so a uniqueness check stops at the second match and a date scan stops at the first
-/// placement that fits.
+/// placement that fits. An empty needle, or one longer than the haystack, has zero occurrences: a
+/// model-supplied quotation longer than the bytes it is searched in is refused, never a panic.
 fn occurrence_offsets<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
     let bytes = haystack.as_bytes();
     let needle = needle.as_bytes();
-    let count = if needle.is_empty() {
+    let count = if needle.is_empty() || needle.len() > bytes.len() {
         0
     } else {
-        bytes.len().saturating_sub(needle.len()) + 1
+        bytes.len() - needle.len() + 1
     };
     (0..count).filter(move |offset| &bytes[*offset..*offset + needle.len()] == needle)
 }
@@ -2194,7 +2196,7 @@ mod documents_tests {
             SpokeResult::Reject(reject) => panic!("the memory claim settles: {reject:?}"),
         };
         assert_eq!(memory.len(), 1);
-        assert_eq!(memory[0].item_id, memory[0].record_ids[0]);
+        assert_eq!(memory[0].record_ids.len(), 1);
 
         // The memory provenance names the pinned document, version, digest, span and empty prior.
         let provenance: String =
@@ -2247,9 +2249,15 @@ mod documents_tests {
             SpokeResult::Reject(reject) => panic!("the knowledge claim settles: {reject:?}"),
         };
         assert_eq!(knowledge.len(), 1);
-        assert_eq!(knowledge[0].item_id, knowledge[0].record_ids[0]);
+        assert_eq!(knowledge[0].record_ids.len(), 1);
 
-        // Zero records for a rejected claim: the same claim, rejected, settles nothing.
+        // Zero records for a rejected claim under a fresh run identity: a write would be a new
+        // entry, so the unchanged count proves the rejection branch wrote nothing.
+        let reject_key = RunKey {
+            space_id: mind.row().id.as_str(),
+            requester: OWNER,
+            run_id: "run_annotated_reject",
+        };
         let entries_before: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM knowledge_entries WHERE entry_id LIKE 'ing_%'",
         )
@@ -2258,7 +2266,7 @@ mod documents_tests {
         .expect("the entry count");
         let rejected = match settle_claims(
             &mind,
-            key,
+            reject_key,
             SUBJECT,
             &d2_leg,
             &reviewed(&d2_claims, &["reject"]),
@@ -2278,6 +2286,30 @@ mod documents_tests {
         .await
         .expect("the entry count");
         assert_eq!(entries_after, entries_before);
+
+        // An idempotent replay of the same rejection creates nothing either.
+        let replayed_reject = match settle_claims(
+            &mind,
+            reject_key,
+            SUBJECT,
+            &d2_leg,
+            &reviewed(&d2_claims, &["reject"]),
+        )
+        .await
+        {
+            SpokeResult::Ok(settled) => settled,
+            SpokeResult::Reject(reject) => {
+                panic!("the replayed rejection is no failure: {reject:?}")
+            }
+        };
+        assert!(replayed_reject.is_empty());
+        let entries_after_replayed_reject: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge_entries WHERE entry_id LIKE 'ing_%'",
+        )
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the entry count");
+        assert_eq!(entries_after_replayed_reject, entries_before);
         let text = item(&annotation, "xt-k1")["text"].as_str().expect("a text");
         let matching: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE payload LIKE ?")
@@ -2324,11 +2356,38 @@ mod documents_tests {
             SpokeResult::Ok(settled) => settled,
             SpokeResult::Reject(reject) => panic!("the replay settles: {reject:?}"),
         };
-        assert_eq!(replay[0].item_id, memory[0].item_id);
+        assert_eq!(replay[0].record_ids, memory[0].record_ids);
         let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
             .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
             .await
             .expect("the record count");
         assert_eq!(records, 1);
+
+        // A knowledge replay keeps the entry and its revision, and writes no second row.
+        let knowledge_replay = match settle_claims(
+            &mind,
+            key,
+            SUBJECT,
+            &d2_leg,
+            &reviewed(&d2_claims, &["accept"]),
+        )
+        .await
+        {
+            SpokeResult::Ok(settled) => settled,
+            SpokeResult::Reject(reject) => panic!("the knowledge replay settles: {reject:?}"),
+        };
+        assert_eq!(knowledge_replay[0].record_ids, knowledge[0].record_ids);
+        let entry = match mind.knowledge_get(&knowledge[0].item_id, None).await {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(reject) => panic!("the entry reads: {reject:?}"),
+        };
+        assert_eq!(entry.revision, Some(1));
+        let entries_after_replay: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge_entries WHERE entry_id LIKE 'ing_%'",
+        )
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the entry count");
+        assert_eq!(entries_after_replay, entries_before);
     }
 }

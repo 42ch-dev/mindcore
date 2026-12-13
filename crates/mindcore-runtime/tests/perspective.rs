@@ -1711,3 +1711,170 @@ fn the_access_date_quote_is_bounded_and_visible() {
     ));
     assert_eq!(tail_record.date.expect("the tail date").text, "10 月 21 日");
 }
+
+#[test]
+fn a_quote_longer_than_its_source_or_chunk_refuses() {
+    // An anchor longer than the document is refused, never a panic.
+    let document = "记录\n";
+    let oversized = format!("{document}x");
+    let anchor = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": [oversized.clone()],
+            "date_quote": null,
+        }),
+        document,
+    ));
+    assert!(
+        anchor.message.contains("does not occur in the document"),
+        "{}",
+        anchor.message
+    );
+
+    // A date quote longer than the document is refused before the bound is irrelevant.
+    let date = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["记录"],
+            "date_quote": oversized.clone(),
+        }),
+        document,
+    ));
+    assert!(
+        date.message.contains("does not occur in the document"),
+        "{}",
+        date.message
+    );
+
+    // A fact longer than the chunk and an as_of longer than the document are both refused.
+    let digest = digest_of(document);
+    let chunk = whole_chunk(document, "spec.alpha");
+    let access = AccessRecord {
+        access: AccessDecision::Experienced,
+        anchors: vec![quote_of(document, "记录")],
+        date: None,
+    };
+    let leg = document_leg(document, &chunk, &access, "spec.alpha", &digest);
+    let fact = refused(validate_claim_output(
+        &json!({ "claims": [{
+            "family": "memory",
+            "kind": "observation",
+            "text": "一条声称",
+            "as_of": "记录",
+            "facts": [oversized.clone()],
+            "prior": [],
+        }] }),
+        &leg,
+        &[],
+    ));
+    assert!(
+        fact.message.contains("does not occur in the chunk"),
+        "{}",
+        fact.message
+    );
+    let as_of = refused(validate_claim_output(
+        &json!({ "claims": [{
+            "family": "memory",
+            "kind": "observation",
+            "text": "一条声称",
+            "as_of": oversized,
+            "facts": ["记录"],
+            "prior": [],
+        }] }),
+        &leg,
+        &[],
+    ));
+    assert!(
+        as_of.message.contains("does not occur in the document"),
+        "{}",
+        as_of.message
+    );
+}
+
+#[test]
+fn a_matching_quote_can_equal_its_source_and_empty_quotes_refuse() {
+    let document = "白白白";
+    let digest = digest_of(document);
+    let chunk = whole_chunk(document, "spec.alpha");
+    let access = AccessRecord {
+        access: AccessDecision::Experienced,
+        anchors: vec![quote_of(document, document)],
+        date: None,
+    };
+    let leg = document_leg(document, &chunk, &access, "spec.alpha", &digest);
+    let claims = ok(validate_claim_output(
+        &json!({ "claims": [{
+            "family": "memory",
+            "kind": "observation",
+            "text": "一条声称",
+            "as_of": "白白白",
+            "facts": ["白白白"],
+            "prior": [],
+        }] }),
+        &leg,
+        &[],
+    ));
+    assert_eq!(
+        (
+            claims[0].facts()[0].byte_start,
+            claims[0].facts()[0].byte_end
+        ),
+        (0, 9)
+    );
+    assert_eq!(claims[0].as_of_span().byte_start, 0);
+    assert_eq!(claims[0].as_of_span().byte_end, 9);
+
+    // Empty quotations refuse before any match is attempted.
+    assert_invalid(
+        validate_access_output(
+            &json!({
+                "access": "experienced",
+                "anchors": [""],
+                "date_quote": null,
+            }),
+            document,
+        ),
+        "is empty",
+    );
+    assert_invalid(
+        validate_access_output(
+            &json!({
+                "access": "experienced",
+                "anchors": ["白白白"],
+                "date_quote": "",
+            }),
+            document,
+        ),
+        "is empty",
+    );
+    assert_invalid(
+        validate_claim_output(
+            &json!({ "claims": [{
+                "family": "memory",
+                "kind": "observation",
+                "text": "一条声称",
+                "as_of": "白白白",
+                "facts": [""],
+                "prior": [],
+            }] }),
+            &leg,
+            &[],
+        ),
+        "empty fact",
+    );
+    assert_invalid(
+        validate_claim_output(
+            &json!({ "claims": [{
+                "family": "memory",
+                "kind": "observation",
+                "text": "一条声称",
+                "as_of": "",
+                "facts": ["白白白"],
+                "prior": [],
+            }] }),
+            &leg,
+            &[],
+        ),
+        "no as_of date",
+    );
+}
