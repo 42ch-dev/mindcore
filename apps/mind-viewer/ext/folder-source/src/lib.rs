@@ -12,7 +12,8 @@
 //! extracts nothing, and reaches no file outside the folder whose handle the
 //! pick opened.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use nsh_core::element::{
     class, native_module, pick_paths, Instance, JsError, JsObject, PropEnum, Registry,
@@ -122,7 +123,11 @@ pub struct FolderListing {
 pub struct SourceBytes {
     /// The entry name `read` took.
     pub name: String,
-    /// The file's bytes exactly as the file holds them.
+    /// The file's bytes as the file holds them now.
+    ///
+    /// The listing's identity and size are checked, never the content: a rewrite
+    /// that keeps both is answered with the new bytes, so the preview that
+    /// imports them checks what it received.
     pub bytes: Vec<u8>,
 }
 
@@ -158,16 +163,27 @@ impl FolderSource {
         };
         let folder = core::Folder::open(&path, limits).map_err(throw)?;
         Ok(Some(Instance::new(FolderSelection {
-            folder: Arc::new(Mutex::new(Some(folder))),
+            state: Arc::new(Selection {
+                folder: Mutex::new(Some(folder)),
+                closed: AtomicBool::new(false),
+            }),
         })))
     }
+}
+
+/// What one selection holds: the handle while it is open, and the flag `close`
+/// raises so a scan already running stops at its next entry.
+#[derive(Debug)]
+struct Selection {
+    folder: Mutex<Option<core::Folder>>,
+    closed: AtomicBool,
 }
 
 /// One picked folder: the capability every later call runs over, and the only
 /// way the application reaches the bytes below it.
 #[class]
 pub struct FolderSelection {
-    folder: Arc<Mutex<Option<core::Folder>>>,
+    state: Arc<Selection>,
 }
 
 #[class]
@@ -177,10 +193,20 @@ impl FolderSelection {
     /// Each excluded entry carries the reason it was kept out; a directory past
     /// the depth bound stands for its whole subtree in one entry.
     pub async fn list(this: Instance<Self>) -> Result<FolderListing, JsError> {
-        let folder = live(&this)?;
+        let state = live(&this)?;
         detach(move || {
-            let mut guard = folder.lock().unwrap_or_else(|poison| poison.into_inner());
-            let listing = guard.as_mut().ok_or_else(closed)?.list()?;
+            if state.closed.load(Ordering::SeqCst) {
+                return Err(core::Failure::closed());
+            }
+            let stop = || state.closed.load(Ordering::SeqCst);
+            let mut folder = state
+                .folder
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let listing = folder
+                .as_mut()
+                .ok_or_else(core::Failure::closed)?
+                .list(&stop)?;
             Ok(FolderListing {
                 entries: listing.entries.into_iter().map(entry).collect(),
                 truncated: listing.truncated,
@@ -192,28 +218,60 @@ impl FolderSelection {
     /// The bytes of one file `list` answered.
     ///
     /// The name is a listed handle, never a path: an unseen name, an absolute
-    /// name, a `..` segment, a link or a file that changed since the listing is
-    /// refused rather than answered.
+    /// name, a `..` segment, a link, or an entry that is no longer the listed
+    /// regular file of that size is refused rather than answered. That is
+    /// metadata, not byte identity, so the caller checks the content.
     pub async fn read(this: Instance<Self>, entry: String) -> Result<SourceBytes, JsError> {
-        let folder = live(&this)?;
+        let state = live(&this)?;
         detach(move || {
-            let guard = folder.lock().unwrap_or_else(|poison| poison.into_inner());
-            let bytes = guard.as_ref().ok_or_else(closed)?.read(&entry)?;
+            if state.closed.load(Ordering::SeqCst) {
+                return Err(core::Failure::closed());
+            }
+            let folder = state
+                .folder
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let bytes = folder
+                .as_ref()
+                .ok_or_else(core::Failure::closed)?
+                .read(&entry)?;
             Ok(SourceBytes { name: entry, bytes })
         })
         .await
     }
 
-    /// Releases the selection.
+    /// Releases the selection without waiting for a scan already in flight.
     ///
     /// A closed selection, or one whose object was disposed, refuses every
-    /// later call with `HANDLE_CLOSED`; the directory handle is closed here.
+    /// later call with `HANDLE_CLOSED`. A scan that is running stops at its next
+    /// entry and releases the directory handle when it does, so this call never
+    /// holds the engine thread behind it.
     pub fn close(&mut self) {
-        let mut folder = self
-            .folder
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let _ = folder.take();
+        release(&self.state);
+    }
+}
+
+/// Raises the closed flag and releases the handle; a scan holding the selection
+/// gives it up at its next entry, on a thread that can wait for it.
+fn release(state: &Arc<Selection>) {
+    state.closed.store(true, Ordering::SeqCst);
+    match state.folder.try_lock() {
+        Ok(mut folder) => {
+            let _ = folder.take();
+        }
+        Err(TryLockError::Poisoned(poisoned)) => {
+            let _ = poisoned.into_inner().take();
+        }
+        Err(TryLockError::WouldBlock) => {
+            let state = Arc::clone(state);
+            std::thread::spawn(move || {
+                let mut folder = state
+                    .folder
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let _ = folder.take();
+            });
+        }
     }
 }
 
@@ -232,11 +290,11 @@ fn entry(entry: core::Entry) -> FolderEntry {
 }
 
 /// The selection `this` holds, refusing a disposed instance without borrowing it.
-fn live(this: &Instance<FolderSelection>) -> Result<Arc<Mutex<Option<core::Folder>>>, JsError> {
+fn live(this: &Instance<FolderSelection>) -> Result<Arc<Selection>, JsError> {
     if this.is_disposed() {
         return Err(JsError::Type("FolderSelection is disposed".to_owned()));
     }
-    Ok(this.with(|selection| Arc::clone(&selection.folder)))
+    Ok(this.with(|selection| Arc::clone(&selection.state)))
 }
 
 /// Runs one selection step off the engine thread and answers its refusal as
@@ -266,14 +324,6 @@ where
         .map_err(throw)
 }
 
-/// A closed or disposed selection's refusal.
-fn closed() -> core::Failure {
-    core::Failure {
-        code: "HANDLE_CLOSED",
-        message: "the folder selection is closed".to_owned(),
-    }
-}
-
 /// A selection refusal as the JS error that carries its code.
 fn throw(failure: core::Failure) -> JsError {
     JsError::Error(failure.message).with_code(failure.code)
@@ -288,6 +338,7 @@ fn native(registry: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
     use nsh_core::element::description::{ExportKind, SetDescription};
@@ -297,7 +348,10 @@ mod tests {
 
     fn selection(folder: core::Folder) -> Instance<FolderSelection> {
         Instance::new(FolderSelection {
-            folder: Arc::new(Mutex::new(Some(folder))),
+            state: Arc::new(Selection {
+                folder: Mutex::new(Some(folder)),
+                closed: AtomicBool::new(false),
+            }),
         })
     }
 
@@ -337,6 +391,20 @@ mod tests {
             "read(entry: string): Promise<SourceBytes>;",
             "close(): void;",
             "bytes: Uint8Array;",
+            "private constructor();",
+            "dispose(): void;",
+            "[Symbol.dispose](): void;",
+            "maxDepth?: number | null;",
+            "maxEntries?: number | null;",
+            "maxFileBytes?: number | null;",
+            "maxTotalBytes?: number | null;",
+            "entries: (FolderEntry)[];",
+            "truncated: boolean;",
+            "name: string;",
+            "path: string;",
+            "kind: FolderEntryKind;",
+            "bytes: number;",
+            "reason?: FolderReason | null;",
         ] {
             assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
         }
@@ -410,5 +478,33 @@ mod tests {
         source.dispose();
         let failure = live(&source).expect_err("a disposed selection refuses");
         assert!(failure.message().contains("disposed"));
+    }
+
+    #[test]
+    fn close_does_not_wait_for_a_scan_holding_the_selection() {
+        let dir = TempDir::new().expect("a temporary folder");
+        fs::write(dir.path().join("kept.md"), b"kept").expect("the file writes");
+        let source = selection(folder(dir.path()));
+        // A scan in flight holds this lock for its whole walk.
+        let scanning = source.with(|selection| Arc::clone(&selection.state));
+        let held = scanning.folder.lock().expect("the selection's lock");
+
+        let state = source.with(|selection| Arc::clone(&selection.state));
+        let (finished, answered) = std::sync::mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            release(&state);
+            let _ = finished.send(());
+        });
+        assert!(
+            answered
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_ok(),
+            "close waited for the scan instead of returning"
+        );
+        closer.join().expect("the closer finishes");
+
+        drop(held);
+        // The flag refuses at once, before the handle itself is released.
+        assert!(source.with(|selection| selection.state.closed.load(Ordering::SeqCst)));
     }
 }
