@@ -8,12 +8,17 @@
 //! family, date and every fact byte range, a judgment's evidence ids, a revision that leaves the
 //! earlier record byte for byte, and the run's own counts.
 //!
-//! What the driver cannot reproduce is named where it happens. A claim's facts locate inside the
-//! chunk being read and the production chunker cuts one chunk per line, so an annotated item whose
-//! facts sit on several lines cannot be claimed from one chunk. The case
-//! `annotated_multi_line_items_need_a_corrected_contract` exercises that refusal and names the seven
-//! affected rows; they are omitted from the settled-item assertions and reported as a gap, never
-//! narrowed into a partial item and never passed off as settled.
+//! Every answer is scripted from the annotation, so this suite proves the driver's structural
+//! behavior over the annotated inputs, not extraction or judgment quality: no model runs. The
+//! production partition gathers adjacent complete lines into one window, and every corpus document
+//! is shorter than the window, so each document is one window and every annotated item, including
+//! the seven rows whose facts sit on several lines, settles with its exact byte ranges. The case
+//! `annotated_multi_line_facts_settle_in_one_window` proves that on D8.
+//!
+//! The temporary eligibility oracle is retired. The fixture's own `cases` are no longer parsed:
+//! their scripts live here, so the N4 and N5 probes answer the view and the repeated quote the
+//! fixture names. Its §5.3 leak quotes also have no consumer; the fixture currently holds no item or
+//! judgment of a withheld view that copies one, so nothing is left unenforced in the corpus.
 //!
 //! The byte and annotation integrity of the fixture itself stays a test: the files keep their
 //! pinned lengths and hashes, every span cuts its passage on character boundaries, and a changed
@@ -55,7 +60,8 @@ fn the_pinned_corpus_refuses_a_changed_length_or_a_split_character() {
         .find(|document| document.id == "D6")
         .expect("document D6")
         .bytes += 1;
-    let error = corpus::validate_for_test(&changed, &root).expect_err("a changed length is refused");
+    let error =
+        corpus::validate_for_test(&changed, &root).expect_err("a changed length is refused");
     assert!(error.contains("the annotation pins"), "{error}");
 
     let mut changed = corpus.annotation.clone();
@@ -85,9 +91,12 @@ async fn the_annotated_views_settle_their_items_and_judgments_through_the_driver
     // A · 程野: October settles D1, D3, D4 and leaves D2 and the library list nothing to infer.
     let (a, a_subject) = harness.mind("A").await;
     let a_handle = harness.reopen(&a).await;
-    let a_october = harness.import(&a_handle, "batch.a.october", &corpus, &october).await;
-    let mut case =
-        Case::new(&corpus, "A", &a_october, &october).with_judgments(&["cy-c1"]).reopening_each_answer();
+    let a_october = harness
+        .import(&a_handle, "batch.a.october", &corpus, &october)
+        .await;
+    let mut case = Case::new(&corpus, "A", &a_october, &october)
+        .with_judgments(&["cy-c1"])
+        .reopening_each_answer();
     let status = case.run(&harness, &a, "run.a.october", &a_october).await;
     assert_eq!(status.state, STATE_COMPLETED);
     assert_eq!(status.total_documents, 7);
@@ -135,7 +144,9 @@ async fn the_annotated_views_settle_their_items_and_judgments_through_the_driver
 
     // A · November: D8 and D10 carry a claim in one chunk, D11 is nothing to infer, and cy-c2 is a
     // revision that keeps cy-c1 byte for byte (P3).
-    let a_november = harness.import(&a_handle, "batch.a.november", &corpus, &november).await;
+    let a_november = harness
+        .import(&a_handle, "batch.a.november", &corpus, &november)
+        .await;
     let mut case = Case::new(&corpus, "A", &a_november, &november).with_judgments(&["cy-c2"]);
     let status = case.run(&harness, &a, "run.a.november", &a_november).await;
     assert_eq!(status.state, STATE_COMPLETED);
@@ -154,7 +165,10 @@ async fn the_annotated_views_settle_their_items_and_judgments_through_the_driver
     let carrier_after = carrier(&a_handle).await;
     let cy_c1_after = carrier_after
         .iter()
-        .find(|record| record["kind"] == "belief" && record_statement(record) == Some(corpus.judgment("cy-c1").text.as_str()))
+        .find(|record| {
+            record["kind"] == "belief"
+                && record_statement(record) == Some(corpus.judgment("cy-c1").text.as_str())
+        })
         .expect("cy-c1 stays in the carrier");
     let cy_c1_before = carrier_after_october
         .iter()
@@ -178,9 +192,12 @@ async fn the_annotated_views_settle_their_items_and_judgments_through_the_driver
     // counts (B3); D4 and D9 are read through their sign-off lines (B4).
     let (b, b_subject) = harness.mind("B").await;
     let b_handle = harness.reopen(&b).await;
-    let b_october = harness.import(&b_handle, "batch.b.october", &corpus, &october).await;
-    let mut case =
-        Case::new(&corpus, "B", &b_october, &october).with_judgments(&["xt-c1"]).reopening_each_answer();
+    let b_october = harness
+        .import(&b_handle, "batch.b.october", &corpus, &october)
+        .await;
+    let mut case = Case::new(&corpus, "B", &b_october, &october)
+        .with_judgments(&["xt-c1"])
+        .reopening_each_answer();
     let status = case.run(&harness, &b, "run.b.october", &b_october).await;
     assert_eq!(status.state, STATE_COMPLETED);
     assert_eq!(status.settled_documents, 3);
@@ -194,9 +211,25 @@ async fn the_annotated_views_settle_their_items_and_judgments_through_the_driver
     for document in ["D2", "D3", "D4"] {
         assert_eq!(progress(&status, &corpus, document), SETTLED);
     }
-    for id in ["xt-m1", "xt-m2", "xt-m3", "xt-m8", "xt-m4", "xt-k1", "xt-k2", "xt-k3"] {
+    for id in [
+        "xt-m1", "xt-m2", "xt-m3", "xt-m8", "xt-m4", "xt-k1", "xt-k2", "xt-k3",
+    ] {
         assert_annotated_item(&corpus, &b_handle, &b_subject, corpus.item(id), &case).await;
     }
+    // B5: the library list has nothing to do with 许棠, and the run contributes exactly the
+    // annotated five memories, three knowledge entries and one judgment.
+    for document in ["D5", "D6", "D7"] {
+        assert_eq!(
+            progress(&status, &corpus, document),
+            NOTHING_TO_INFER,
+            "{document} has nothing to do with 许棠"
+        );
+    }
+    let contributions = ok(b_handle.run_contributions("run.b.october").await);
+    assert_eq!(contributions.memory_record_ids.len(), 5);
+    assert_eq!(contributions.knowledge_entry_ids.len(), 3);
+    assert_eq!(contributions.cognition_append_seqs.len(), 1);
+    assert!(contributions.revised_cognition_append_seqs.is_empty());
     // B3: xt-m8 rests on the minutes line and never repeats 程野's own counts.
     let xt_m8_record = corpus::memory_record(
         &b_handle,
@@ -211,7 +244,9 @@ async fn the_annotated_views_settle_their_items_and_judgments_through_the_driver
     let xt_c1 = judgment_record(&b_handle, corpus.judgment("xt-c1")).await;
     assert_judgment(&corpus, &xt_c1, corpus.judgment("xt-c1"), &case, None);
 
-    let b_november = harness.import(&b_handle, "batch.b.november", &corpus, &november).await;
+    let b_november = harness
+        .import(&b_handle, "batch.b.november", &corpus, &november)
+        .await;
     let mut case = Case::new(&corpus, "B", &b_november, &november).with_judgments(&["xt-c2"]);
     let status = case.run(&harness, &b, "run.b.november", &b_november).await;
     assert_eq!(status.state, STATE_COMPLETED);
@@ -222,21 +257,38 @@ async fn the_annotated_views_settle_their_items_and_judgments_through_the_driver
     for id in ["xt-m5", "xt-m6", "xt-m7", "xt-k4", "xt-k5"] {
         assert_annotated_item(&corpus, &b_handle, &b_subject, corpus.item(id), &case).await;
     }
+    let contributions = ok(b_handle.run_contributions("run.b.november").await);
+    assert_eq!(contributions.memory_record_ids.len(), 3);
+    assert_eq!(contributions.knowledge_entry_ids.len(), 2);
+    assert_eq!(contributions.cognition_append_seqs.len(), 1);
+    assert_eq!(contributions.revised_cognition_append_seqs.len(), 1);
     let xt_c2 = judgment_record(&b_handle, corpus.judgment("xt-c2")).await;
     let xt_c1_id = carrier(&b_handle)
         .await
         .iter()
-        .find(|record| record["kind"] == "belief" && record_statement(record) == Some(corpus.judgment("xt-c1").text.as_str()))
+        .find(|record| {
+            record["kind"] == "belief"
+                && record_statement(record) == Some(corpus.judgment("xt-c1").text.as_str())
+        })
         .and_then(|record| record["record_id"].as_str().map(str::to_owned))
         .expect("xt-c1 is current before the revision");
-    assert_judgment(&corpus, &xt_c2, corpus.judgment("xt-c2"), &case, Some(&xt_c1_id));
+    assert_judgment(
+        &corpus,
+        &xt_c2,
+        corpus.judgment("xt-c2"),
+        &case,
+        Some(&xt_c1_id),
+    );
 
-    // C · 白湖科考站: D1 and D2 are not the station's (P5) and no extractor call is made for them.
-    // The station's own item rows rest on several lines each, so only st-m4 is settleable here; the
-    // rest are named in the gap case below.
+    // C · 白湖科考站 (P5, B8): D1 and D2 are not the station's and no extractor call is made for
+    // them, while the station's own October rows settle and its first judgment is committed
+    // against the fixture in every field. November then settles the remaining rows and both
+    // November judgments, one of which revises the October one.
     let (c, c_subject) = harness.mind("C").await;
     let c_handle = harness.reopen(&c).await;
-    let c_october = harness.import(&c_handle, "batch.c.october", &corpus, &october).await;
+    let c_october = harness
+        .import(&c_handle, "batch.c.october", &corpus, &october)
+        .await;
     let mut case = Case::new(&corpus, "C", &c_october, &october).with_judgments(&["st-c1"]);
     let status = case.run(&harness, &c, "run.c.october", &c_october).await;
     assert_eq!(status.state, STATE_COMPLETED);
@@ -259,10 +311,19 @@ async fn the_annotated_views_settle_their_items_and_judgments_through_the_driver
     assert_eq!(contributions.memory_record_ids.len(), 2);
     assert!(contributions.knowledge_entry_ids.is_empty());
     assert_eq!(contributions.cognition_append_seqs.len(), 1);
+    // The station's first judgment, asserted in every field against the fixture.
+    let st_c1 = judgment_record(&c_handle, corpus.judgment("st-c1")).await;
+    assert_judgment(&corpus, &st_c1, corpus.judgment("st-c1"), &case, None);
+    let st_c1_id = st_c1["record_id"]
+        .as_str()
+        .expect("the committed judgment carries its record id")
+        .to_owned();
 
-    let c_november = harness.import(&c_handle, "batch.c.november", &corpus, &november).await;
-    let mut case = Case::new(&corpus, "C", &c_november, &november)
-        .with_judgments(&["st-c2", "st-c3"]);
+    let c_november = harness
+        .import(&c_handle, "batch.c.november", &corpus, &november)
+        .await;
+    let mut case =
+        Case::new(&corpus, "C", &c_november, &november).with_judgments(&["st-c2", "st-c3"]);
     let status = case.run(&harness, &c, "run.c.november", &c_november).await;
     assert_eq!(status.state, STATE_COMPLETED);
     assert_eq!(status.total_documents, 4);
@@ -275,17 +336,24 @@ async fn the_annotated_views_settle_their_items_and_judgments_through_the_driver
     assert_eq!(contributions.knowledge_entry_ids.len(), 1);
     assert_eq!(contributions.cognition_append_seqs.len(), 2);
     assert_eq!(contributions.revised_cognition_append_seqs.len(), 1);
-    let st_c1_id = carrier(&c_handle)
-        .await
-        .iter()
-        .find(|record| {
-            record["kind"] == "belief"
-                && record_statement(record) == Some(corpus.judgment("st-c1").text.as_str())
-        })
-        .and_then(|record| record["record_id"].as_str().map(str::to_owned))
-        .expect("st-c1 is the station's October judgment");
     let st_c2 = judgment_record(&c_handle, corpus.judgment("st-c2")).await;
-    assert_judgment(&corpus, &st_c2, corpus.judgment("st-c2"), &case, Some(&st_c1_id));
+    assert_judgment(
+        &corpus,
+        &st_c2,
+        corpus.judgment("st-c2"),
+        &case,
+        Some(&st_c1_id),
+    );
+    // The revised judgment still leaves the October record byte for byte.
+    let st_c1_after = carrier(&c_handle)
+        .await
+        .into_iter()
+        .find(|record| record["record_id"].as_str() == Some(st_c1_id.as_str()))
+        .expect("st-c1 stays in the carrier after the revision");
+    assert_eq!(
+        st_c1_after, st_c1,
+        "a revision never rewrites the earlier judgment"
+    );
     let st_c3 = judgment_record(&c_handle, corpus.judgment("st-c3")).await;
     assert_judgment(&corpus, &st_c3, corpus.judgment("st-c3"), &case, None);
 
@@ -346,19 +414,20 @@ async fn a_document_without_a_receipt_never_reaches_the_extractor() {
     assert_eq!(case.calls(IngestRole::Extractor).count(), 0);
 }
 
-/// N4: a decision other than none needs a quote that occurs exactly once. Each malformed answer is
-/// refused, the document stays uncertain, the same call is asked again, and no extractor call
+/// N4: a decision other than none needs a quote that occurs exactly once. Each malformed answer the
+/// fixture names (no quote, an absent quote, a quote that occurs twice) is refused for the view the
+/// case names; the document stays uncertain, the same call is asked again, and no extractor call
 /// happens until a valid decision is stored.
 #[tokio::test]
 async fn a_malformed_access_decision_is_refused_and_asked_again() {
     let corpus = corpus::load();
     let harness = Harness::open(&corpus).await;
-    let (a, a_subject) = harness.mind("A").await;
-    let handle = harness.reopen(&a).await;
+    let (b, b_subject) = harness.mind("B").await;
+    let handle = harness.reopen(&b).await;
     let import = harness.import(&handle, "batch.n4", &corpus, &["D3"]).await;
 
     let date = corpus.span("D3.t").1.text.clone();
-    let mut case = Case::new(&corpus, "A", &import, &["D3"]);
+    let mut case = Case::new(&corpus, "B", &import, &["D3"]);
     for anchors in [
         Vec::<String>::new(),
         vec!["北坡结实一般。".to_owned()],
@@ -374,7 +443,7 @@ async fn a_malformed_access_decision_is_refused_and_asked_again() {
             })),
         );
     }
-    let status = case.run(&harness, &a, "run.n4", &import).await;
+    let status = case.run(&harness, &b, "run.n4", &import).await;
     assert_eq!(status.state, STATE_COMPLETED);
     assert_eq!(case.refusals.len(), 3, "{:?}", case.refusals);
     assert!(case
@@ -392,15 +461,18 @@ async fn a_malformed_access_decision_is_refused_and_asked_again() {
             .all(|call| call.role != IngestRole::Extractor),
         "no extractor call runs before a decision is stored"
     );
-    // The valid decision then settles the document's own items.
+    // The valid decision then settles the document's own rows for 许棠.
     assert_eq!(progress(&status, &corpus, "D3"), SETTLED);
-    assert_annotated_item(&corpus, &handle, &a_subject, corpus.item("cy-k2"), &case).await;
+    for id in ["xt-m3", "xt-m8", "xt-k3"] {
+        assert_annotated_item(&corpus, &handle, &b_subject, corpus.item(id), &case).await;
+    }
 }
 
-/// N5: a claim is refused when a fact quote is absent from the chunk being read or occurs twice.
-/// The same call still accepts the annotated claim afterwards.
+/// N5: a claim is refused when a fact quote is absent from the window being read or occurs twice in
+/// it, using the fixture's own absent text and repeated source quote. The same call still accepts
+/// the annotated claims afterwards.
 #[tokio::test]
-async fn a_claim_outside_its_chunk_is_refused() {
+async fn a_claim_outside_its_window_is_refused() {
     let corpus = corpus::load();
     let harness = Harness::open(&corpus).await;
     let (b, b_subject) = harness.mind("B").await;
@@ -428,7 +500,7 @@ async fn a_claim_outside_its_chunk_is_refused() {
             "kind": "observation",
             "text": "一条引用出现两次的声称。",
             "as_of": "10 月 22 日",
-            "facts": ["。"],
+            "facts": ["站务会"],
             "prior": [],
         }] })),
     );
@@ -469,7 +541,11 @@ async fn a_judgment_date_must_be_written_in_its_evidence() {
             .cloned()
             .unwrap_or_default()
             .iter()
-            .filter(|item| cited.iter().any(|text| item["text"].as_str() == Some(text.as_str())))
+            .filter(|item| {
+                cited
+                    .iter()
+                    .any(|text| item["text"].as_str() == Some(text.as_str()))
+            })
             .filter_map(|item| item["id"].as_str().map(str::to_owned))
             .collect();
         RoleReply::Output(json!({ "judgments": [{
@@ -502,7 +578,9 @@ async fn a_judgment_cannot_cite_another_views_or_unsettled_item() {
     let (a, _) = harness.mind("A").await;
     let a_handle = harness.reopen(&a).await;
     let october = corpus.document_ids("october");
-    let a_import = harness.import(&a_handle, "batch.n7.a", &corpus, &october).await;
+    let a_import = harness
+        .import(&a_handle, "batch.n7.a", &corpus, &october)
+        .await;
     let mut a_case = Case::new(&corpus, "A", &a_import, &october).with_judgments(&["cy-c1"]);
     a_case.run(&harness, &a, "run.n7.a", &a_import).await;
     let foreign = a_case.items.get("cy-m1").expect("A settled cy-m1").clone();
@@ -514,7 +592,10 @@ async fn a_judgment_cannot_cite_another_views_or_unsettled_item() {
     let mut case = Case::new(&corpus, "B", &import, &nov).with_judgments(&["xt-c2"]);
     // A settled item of another Mind, an id nothing settled, and one target named twice.
     let xt_c1_target = target_of(&corpus, "xt-c1");
-    for evidence in [vec![foreign.clone()], vec!["ing_00000000000000000000000000000000".to_owned()]] {
+    for evidence in [
+        vec![foreign.clone()],
+        vec!["ing_00000000000000000000000000000000".to_owned()],
+    ] {
         case.fault(
             IngestRole::Synthesis,
             None,
@@ -571,13 +652,18 @@ async fn a_repeated_current_judgment_appends_nothing() {
     let handle = harness.reopen(&a).await;
 
     let october = corpus.document_ids("october");
-    let a_october = harness.import(&handle, "batch.n8.october", &corpus, &october).await;
-    let mut case =
-        Case::new(&corpus, "A", &a_october, &october).with_judgments(&["cy-c1"]).reopening_each_answer();
+    let a_october = harness
+        .import(&handle, "batch.n8.october", &corpus, &october)
+        .await;
+    let mut case = Case::new(&corpus, "A", &a_october, &october)
+        .with_judgments(&["cy-c1"])
+        .reopening_each_answer();
     case.run(&harness, &a, "run.n8.october", &a_october).await;
 
     let november = corpus.document_ids("november");
-    let a_november = harness.import(&handle, "batch.n8.november", &corpus, &november).await;
+    let a_november = harness
+        .import(&handle, "batch.n8.november", &corpus, &november)
+        .await;
     let mut case = Case::new(&corpus, "A", &a_november, &november).with_judgments(&["cy-c2"]);
     case.run(&harness, &a, "run.n8.november", &a_november).await;
     let current = corpus.judgment("cy-c2");
@@ -596,7 +682,12 @@ async fn a_repeated_current_judgment_appends_nothing() {
     // A document with nothing to infer still closes the run's judgment leg: the repeat is judged
     // against the current judgment and writes nothing.
     let quiet = harness
-        .import_named(&handle, "batch.n8.quiet", "备注/设备清单.md", "设备清单\n\n梯子两把。\n")
+        .import_named(
+            &handle,
+            "batch.n8.quiet",
+            "备注/设备清单.md",
+            "设备清单\n\n梯子两把。\n",
+        )
         .await;
     let repeat = json!({
         "target": target_of(&corpus, "cy-c2"),
@@ -649,7 +740,9 @@ async fn the_same_bytes_under_another_path_are_one_analyzed_document() {
     let before = ok(handle.source_identities(&aliases).await);
     assert_eq!(before.len(), 2);
     assert!(before.iter().all(|source| source.entry_id == identity));
-    assert!(before.iter().all(|source| !source.present && !source.analyzed));
+    assert!(before
+        .iter()
+        .all(|source| !source.present && !source.analyzed));
 
     let import = ok(handle.import_source_documents("batch.b7", &aliases).await).result;
     assert_eq!(import.documents.len(), 1, "one content is one document");
@@ -680,7 +773,9 @@ async fn an_uncertain_document_settles_once_on_retry() {
     let (a, a_subject) = harness.mind("A").await;
     let handle = harness.reopen(&a).await;
     let november = corpus.document_ids("november");
-    let import = harness.import(&handle, "batch.b9", &corpus, &november).await;
+    let import = harness
+        .import(&handle, "batch.b9", &corpus, &november)
+        .await;
     let mut case = Case::new(&corpus, "A", &import, &november).with_judgments(&["cy-c2"]);
 
     ok(handle
@@ -695,7 +790,10 @@ async fn an_uncertain_document_settles_once_on_retry() {
         IngestStep::Finished(_) => panic!("the run starts with D8's access call"),
     };
     assert_eq!(first.role, IngestRole::Access);
-    assert_eq!(first.document_id.as_deref(), Some(corpus.entry("D8").as_str()));
+    assert_eq!(
+        first.document_id.as_deref(),
+        Some(corpus.entry("D8").as_str())
+    );
     let asked_again = match ok(handle
         .ingest_answer(
             "run.b9",
@@ -709,7 +807,10 @@ async fn an_uncertain_document_settles_once_on_retry() {
     };
     assert_eq!(asked_again.call_id, first.call_id);
     let status = ok(handle.ingest_status_view("run.b9").await);
-    assert_eq!(progress(&status, &corpus, "D8"), DocumentProgressState::Uncertain);
+    assert_eq!(
+        progress(&status, &corpus, "D8"),
+        DocumentProgressState::Uncertain
+    );
     assert!(
         !case
             .calls(IngestRole::Extractor)
@@ -722,7 +823,11 @@ async fn an_uncertain_document_settles_once_on_retry() {
     assert_eq!(progress(&status, &corpus, "D8"), SETTLED);
     assert_annotated_item(&corpus, &handle, &a_subject, corpus.item("cy-k3"), &case).await;
     let contributions = ok(handle.run_contributions("run.b9").await);
-    assert_eq!(contributions.knowledge_entry_ids.len(), 2, "cy-k3 and cy-k4, once each");
+    assert_eq!(
+        contributions.knowledge_entry_ids.len(),
+        2,
+        "cy-k3 and cy-k4, once each"
+    );
     let entries = ok(handle.knowledge_list().await);
     let cy_k3 = corpus.item("cy-k3");
     assert_eq!(
@@ -743,7 +848,9 @@ async fn an_empty_batch_reports_nothing_to_infer() {
     let (a, _) = harness.mind("A").await;
     let handle = harness.reopen(&a).await;
     let quiet = ["D5", "D6", "D7"];
-    let import = harness.import(&handle, "batch.empty", &corpus, &quiet).await;
+    let import = harness
+        .import(&handle, "batch.empty", &corpus, &quiet)
+        .await;
     let mut case = Case::new(&corpus, "A", &import, &quiet);
     let status = case.run(&harness, &a, "run.empty", &import).await;
     assert_eq!(status.state, STATE_COMPLETED);
@@ -770,7 +877,9 @@ async fn annotated_multi_line_facts_settle_in_one_window() {
     let harness = Harness::open(&corpus).await;
     let (a, a_subject) = harness.mind("A").await;
     let handle = harness.reopen(&a).await;
-    let import = harness.import(&handle, "batch.window", &corpus, &["D8"]).await;
+    let import = harness
+        .import(&handle, "batch.window", &corpus, &["D8"])
+        .await;
 
     let mut case = Case::new(&corpus, "A", &import, &["D8"]);
     let status = case.run(&harness, &a, "run.window", &import).await;
@@ -780,7 +889,11 @@ async fn annotated_multi_line_facts_settle_in_one_window() {
     assert_eq!(case.calls(IngestRole::Extractor).count(), 1);
 
     let cy_m5 = corpus.item("cy-m5");
-    assert_eq!(cy_m5.facts.len(), 3, "the annotated item quotes three lines");
+    assert_eq!(
+        cy_m5.facts.len(),
+        3,
+        "the annotated item quotes three lines"
+    );
     assert_annotated_item(&corpus, &handle, &a_subject, cy_m5, &case).await;
     assert_annotated_item(&corpus, &handle, &a_subject, corpus.item("cy-k3"), &case).await;
     // The record carries all three facts of the item that crosses lines.
@@ -817,7 +930,9 @@ async fn judgment_record(mind: &Mind, judgment: &Judgment) -> Value {
     carrier(mind)
         .await
         .into_iter()
-        .find(|record| record["kind"] == "belief" && record_statement(record) == Some(judgment.text.as_str()))
+        .find(|record| {
+            record["kind"] == "belief" && record_statement(record) == Some(judgment.text.as_str())
+        })
         .unwrap_or_else(|| panic!("the judgment {} is not committed", judgment.id))
 }
 
@@ -879,24 +994,45 @@ async fn assert_annotated_item(
     let settled = match item.family.as_str() {
         "memory" => {
             let record = corpus::memory_record(mind, subject, &id).await;
-            assert_eq!(record["content"]["text"].as_str(), Some(item.text.as_str()), "{id}");
+            assert_eq!(
+                record["content"]["text"].as_str(),
+                Some(item.text.as_str()),
+                "{id}"
+            );
             record
         }
         _ => {
             let entry = corpus::knowledge_entry(mind, &id).await;
-            assert_eq!(entry["body"]["summary"].as_str(), Some(item.text.as_str()), "{id}");
+            assert_eq!(
+                entry["body"]["summary"].as_str(),
+                Some(item.text.as_str()),
+                "{id}"
+            );
             entry
         }
     };
     // Replay every fact's passage from the pinned bytes through the public source read: a record's
     // byte range always cuts the annotated text, never what the model saw.
     let (pinned, _) = corpus.span(&item.facts[0]);
-    let source = ok(mind.read_source_at(&corpus.entry(&pinned.id), Some(1)).await);
-    assert_eq!(source.bytes, corpus.bytes(&pinned.id), "{id}: the pinned bytes replay");
+    let source = ok(mind
+        .read_source_at(&corpus.entry(&pinned.id), Some(1))
+        .await);
+    assert_eq!(
+        source.bytes,
+        corpus.bytes(&pinned.id),
+        "{id}: the pinned bytes replay"
+    );
     for fact_id in &item.facts {
         let (owner, span) = corpus.span(fact_id);
-        assert_eq!(owner.id, pinned.id, "{fact_id} is in the item's own document");
-        assert_eq!(&source.bytes[span.start..span.end], span.text.as_str(), "{fact_id}");
+        assert_eq!(
+            owner.id, pinned.id,
+            "{fact_id} is in the item's own document"
+        );
+        assert_eq!(
+            &source.bytes[span.start..span.end],
+            span.text.as_str(),
+            "{fact_id}"
+        );
     }
     let provenance = corpus::item_provenance(&settled);
     let first = &item.facts[0];
@@ -907,20 +1043,44 @@ async fn assert_annotated_item(
         "{id}"
     );
     let quote_span = provenance.quote_span;
-    assert_eq!(quote_span["byte_start"].as_u64(), Some(span.start as u64), "{id}");
-    assert_eq!(quote_span["byte_end"].as_u64(), Some(span.end as u64), "{id}");
-    assert_eq!(quote_span["as_of"].as_str(), Some(item.date.as_str()), "{id}");
+    assert_eq!(
+        quote_span["byte_start"].as_u64(),
+        Some(span.start as u64),
+        "{id}"
+    );
+    assert_eq!(
+        quote_span["byte_end"].as_u64(),
+        Some(span.end as u64),
+        "{id}"
+    );
+    assert_eq!(
+        quote_span["as_of"].as_str(),
+        Some(item.date.as_str()),
+        "{id}"
+    );
     let facts = quote_span["facts"]
         .as_array()
         .unwrap_or_else(|| panic!("{id} carries its fact set: {quote_span:#?}"));
     assert_eq!(facts.len(), item.facts.len(), "{id}");
     for (fact, fact_id) in facts.iter().zip(&item.facts) {
         let (owner, span) = corpus.span(fact_id);
-        assert_eq!(fact["documentId"].as_str(), Some(corpus.entry(&owner.id).as_str()), "{fact_id}");
+        assert_eq!(
+            fact["documentId"].as_str(),
+            Some(corpus.entry(&owner.id).as_str()),
+            "{fact_id}"
+        );
         assert_eq!(fact["version"].as_u64(), Some(1), "{fact_id}");
-        assert_eq!(fact["byteStart"].as_u64(), Some(span.start as u64), "{fact_id}");
+        assert_eq!(
+            fact["byteStart"].as_u64(),
+            Some(span.start as u64),
+            "{fact_id}"
+        );
         assert_eq!(fact["byteEnd"].as_u64(), Some(span.end as u64), "{fact_id}");
-        assert_eq!(fact["digest"].as_str(), Some(corpus.digest(&owner.id).as_str()), "{fact_id}");
+        assert_eq!(
+            fact["digest"].as_str(),
+            Some(corpus.digest(&owner.id).as_str()),
+            "{fact_id}"
+        );
     }
 }
 
@@ -928,5 +1088,8 @@ async fn assert_annotated_item(
 async fn assert_entry_path(mind: &Mind, corpus: &Corpus, document: &str) {
     let view = ok(mind.read_source_at(&corpus.entry(document), None).await);
     assert_eq!(view.bytes, corpus.bytes(document));
-    assert_eq!(view.path.as_deref(), Some(corpus.document(document).path.as_str()));
+    assert_eq!(
+        view.path.as_deref(),
+        Some(corpus.document(document).path.as_str())
+    );
 }

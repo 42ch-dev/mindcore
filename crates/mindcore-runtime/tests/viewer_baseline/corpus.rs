@@ -125,10 +125,12 @@ pub fn load() -> Corpus {
         .join("../..")
         .join(FIXTURE);
     let path = root.join("annotation.json");
-    let raw = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let raw =
+        fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let annotation: Annotation =
         serde_json::from_str(&raw).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    validate(&annotation, &root).unwrap_or_else(|error| panic!("the pinned corpus is invalid: {error}"));
+    validate(&annotation, &root)
+        .unwrap_or_else(|error| panic!("the pinned corpus is invalid: {error}"));
     Corpus { root, annotation }
 }
 
@@ -155,7 +157,10 @@ fn validate(annotation: &Annotation, root: &Path) -> Result<(), String> {
     let mut document_ids = std::collections::BTreeSet::new();
     for document in &annotation.documents {
         if !matches!(document.batch.as_str(), "october" | "november") {
-            return Err(format!("document {} has batch {:?}", document.id, document.batch));
+            return Err(format!(
+                "document {} has batch {:?}",
+                document.id, document.batch
+            ));
         }
         if document.path.is_empty() || document.file.is_empty() {
             return Err(format!("document {} has no path or file", document.id));
@@ -211,7 +216,10 @@ fn validate(annotation: &Annotation, root: &Path) -> Result<(), String> {
                 return Err(format!("span {} carries no role", span.id));
             }
             if span.pm && !span.roles.iter().any(|role| role == "access") {
-                return Err(format!("span {} is marked pm but is not an access line", span.id));
+                return Err(format!(
+                    "span {} is marked pm but is not an access line",
+                    span.id
+                ));
             }
             if !span_ids.insert(span.id.as_str()) {
                 return Err(format!("duplicate span {}", span.id));
@@ -222,7 +230,10 @@ fn validate(annotation: &Annotation, root: &Path) -> Result<(), String> {
     let mut excluded_paths = std::collections::BTreeSet::new();
     for entry in &annotation.excluded {
         if !matches!(entry.batch.as_str(), "october" | "november") {
-            return Err(format!("excluded {} has batch {:?}", entry.path, entry.batch));
+            return Err(format!(
+                "excluded {} has batch {:?}",
+                entry.path, entry.batch
+            ));
         }
         if !matches!(
             entry.kind.as_str(),
@@ -244,7 +255,10 @@ fn validate(annotation: &Annotation, root: &Path) -> Result<(), String> {
             .iter()
             .any(|document| document.path == entry.path)
         {
-            return Err(format!("excluded {} repeats a pinned document path", entry.path));
+            return Err(format!(
+                "excluded {} repeats a pinned document path",
+                entry.path
+            ));
         }
     }
 
@@ -415,7 +429,11 @@ impl Corpus {
             .items
             .iter()
             .filter(|item| item.view == view)
-            .filter(|item| item.facts.iter().all(|fact| self.span(fact).0.id == document))
+            .filter(|item| {
+                item.facts
+                    .iter()
+                    .all(|fact| self.span(fact).0.id == document)
+            })
             .filter_map(|item| self.claim_value(item, chunk))
             .collect()
     }
@@ -510,14 +528,8 @@ impl<'a> Harness<'a> {
     }
 
     pub async fn reopen(&self, id: &str) -> Mind {
-        ok(Mind::open_authenticated(
-            &self.store,
-            self.principal.clone(),
-            id,
-            &self.repos,
-        )
-        .await)
-        .with_journal_publisher(journal_dir(self.journal.clone()))
+        ok(Mind::open_authenticated(&self.store, self.principal.clone(), id, &self.repos).await)
+            .with_journal_publisher(journal_dir(self.journal.clone()))
     }
 
     /// Import the named corpus documents in order, each with the relative path the corpus gives it.
@@ -652,7 +664,13 @@ impl<'a> Case<'a> {
 
     /// Script one run over one document whose bytes differ from the corpus, so its access answer
     /// is the one the test supplies instead of the annotation's.
-    pub fn variant(corpus: &'a Corpus, view: &'a str, import: &DocumentImportResult, document: &'a str, decision: Value) -> Self {
+    pub fn variant(
+        corpus: &'a Corpus,
+        view: &'a str,
+        import: &DocumentImportResult,
+        document: &'a str,
+        decision: Value,
+    ) -> Self {
         let mut plans = Vec::new();
         for admitted in &import.documents {
             plans.push(DocPlan {
@@ -836,7 +854,9 @@ impl<'a> Case<'a> {
                 let claims = payload["claims"].as_array().cloned().unwrap_or_default();
                 RoleReply::Output(accepting(&claims))
             }
-            IngestRole::Synthesis => RoleReply::Output(json!({ "judgments": self.judgments(&payload) })),
+            IngestRole::Synthesis => {
+                RoleReply::Output(json!({ "judgments": self.judgments(&payload) }))
+            }
         }
     }
 
@@ -845,7 +865,10 @@ impl<'a> Case<'a> {
         if !self.explicit.is_empty() {
             return self.explicit.clone();
         }
-        let batch = payload["batch_items"].as_array().cloned().unwrap_or_default();
+        let batch = payload["batch_items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let currents = payload["current_judgments"]
             .as_array()
             .cloned()
@@ -867,7 +890,9 @@ impl<'a> Case<'a> {
                             .and_then(|item| item["id"].as_str())
                             .map(str::to_owned)
                             .unwrap_or_else(|| {
-                                panic!("judgment {id} cites {cited}, which this batch does not carry")
+                                panic!(
+                                    "judgment {id} cites {cited}, which this batch does not carry"
+                                )
                             })
                     })
                     .collect();
@@ -906,8 +931,7 @@ impl<'a> Case<'a> {
                 .iter()
                 .find(|annotated| annotated.text == text && annotated.view == self.view)
             {
-                self.items
-                    .insert(annotated.id.clone(), id.to_owned());
+                self.items.insert(annotated.id.clone(), id.to_owned());
             }
         }
     }
@@ -925,7 +949,11 @@ fn accepting(decided: &[Value]) -> Value {
 }
 
 /// The document state of one corpus document in a finished run.
-pub fn progress(status: &IngestStatusView, corpus: &Corpus, document: &str) -> DocumentProgressState {
+pub fn progress(
+    status: &IngestStatusView,
+    corpus: &Corpus,
+    document: &str,
+) -> DocumentProgressState {
     let entry = corpus.entry(document);
     status
         .documents
