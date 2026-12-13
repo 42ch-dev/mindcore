@@ -28,6 +28,10 @@ use super::{
     refused, AccessDecision, AccessQuote, AccessRecord, Perspective, METHODOLOGY_VERSION,
 };
 
+mod admission;
+#[cfg(test)]
+mod admission_tests;
+
 /// The most claims one documents-leg reply may carry for one chunk.
 pub const MAX_CLAIMS_PER_CHUNK: usize = 32;
 
