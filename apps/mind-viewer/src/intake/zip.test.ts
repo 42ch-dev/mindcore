@@ -111,6 +111,7 @@ function buildZip(specs: readonly MemberSpec[], options: ArchiveOptions = {}): U
     const crc = spec.crc ?? oracleCrc(data);
     const flags = spec.flags ?? 0;
     const method = spec.method ?? 0;
+    const descriptor = (flags & 0x0008) !== 0;
     offsets.push(local.length);
     put(local, [
       ...le32(0x04034b50),
@@ -119,14 +120,17 @@ function buildZip(specs: readonly MemberSpec[], options: ArchiveOptions = {}): U
       ...le16(method),
       ...le16(0),
       ...le16(0x21),
-      ...le32(crc),
-      ...le32(compressed),
-      ...le32(size),
+      ...le32(descriptor ? 0 : crc),
+      ...le32(descriptor ? 0 : compressed),
+      ...le32(descriptor ? 0 : size),
       ...le16(name.length),
       ...le16(0),
       ...name,
       ...payload,
     ]);
+    if (descriptor) {
+      put(local, [...le32(0x08074b50), ...le32(crc), ...le32(compressed), ...le32(size)]);
+    }
   }
   for (let index = 0; index < specs.length; index += 1) {
     const spec = specs[index];
@@ -283,6 +287,64 @@ test("the total bound follows the listing order, not the archive's", () => {
   expect(listing.truncated).toBe(false);
 });
 
+test("failed checksums and output bounds spend the attempted bytes in path order", () => {
+  for (const bad of [
+    { data: bytes("four"), crc: 0 },
+    { data: bytes("longer"), declaredSize: 4 },
+    { data: bytes("few"), declaredSize: 4 },
+  ]) {
+    const listing = readZip(
+      buildZip([
+        { name: "b.md", method: 8, data: bytes("good") },
+        { name: "a.md", method: 8, ...bad },
+      ]),
+      { maxTotalBytes: 4 },
+    );
+    expect(reasonOf(listing, "a.md")).toBe("corrupt");
+    expect(reasonOf(listing, "b.md")).toBe("total");
+  }
+});
+
+test("a depth cutoff represents the whole subtree before reads, limits and identity", async () => {
+  const parent = "d/".repeat(15);
+  const cutoff = `${parent}a`;
+  const allowed = `${parent}b.md`;
+  const archive = buildZip([
+    { name: `${cutoff}/bad.md`, data: bytes("ok"), method: 8, crc: 0 },
+    { name: `${cutoff}/` },
+    { name: `${cutoff}/sub/hidden.md`, data: bytes("no"), localOffset: 999_999 },
+    { name: allowed, data: bytes("ok"), method: 8 },
+    { name: "z.md", data: bytes("ok") },
+  ]);
+  const preview = await previewZip(
+    { name: "depth.zip", bytes: archive },
+    async ({ documents }) => {
+      expect(documents).toEqual([{ path: allowed, bytes: "ok" }, { path: "z.md", bytes: "ok" }]);
+      return documents.map(({ bytes }) => ({ digest: bytes, present: false, analyzed: false }));
+    },
+    { maxEntries: 3, maxTotalBytes: 4 },
+  );
+  expect(preview.truncated).toBe(false);
+  expect(preview.documents.map(({ path, aliases }) => [path, aliases])).toEqual([[allowed, ["z.md"]]]);
+  expect(preview.excluded.map(({ path, reason, bytes }) => [path, reason, bytes])).toEqual([
+    [cutoff, "depth", 0],
+    ["z.md", "alias", 2],
+  ]);
+});
+
+test("a custom depth applies to implicit and empty directories, not root files", () => {
+  const archive = buildZip([
+    { name: "one/note.md", data: bytes("x") },
+    { name: "two/" },
+    { name: "root.md", data: bytes("ok") },
+  ]);
+  const listing = readZip(archive, { maxDepth: 1 });
+  expect(listing.entries.map(({ path, reason }) => [path, reason])).toEqual([
+    ["one", "depth"], ["root.md", null], ["two", "depth"],
+  ]);
+  expectZipError(() => readZip(archive, { maxDepth: 33 }), "invalid_input");
+});
+
 test("the entry bound answers one marker and says it is truncated", () => {
   const listing = readZip(
     buildZip([
@@ -324,6 +386,31 @@ test("a member whose local header is not where it says is corrupt", () => {
   );
   expect(reasonOf(listing, "lost.md")).toBe("corrupt");
   expect(readZip(buildZip([])).entries).toEqual([]);
+});
+
+test("an accepted name cannot expose a refused local file to identity lookup", async () => {
+  const secret = bytes("private");
+  const archive = buildZip([
+    { name: "note.tmp", data: secret },
+    { name: "notes.md", data: secret, localOffset: 0 },
+    { name: "safe.md", data: bytes("ok"), method: 8, flags: 0x0008 },
+  ]);
+  const preview = await previewZip({ name: "notes.zip", bytes: archive }, async ({ documents }) => {
+    expect(documents).toEqual([{ path: "safe.md", bytes: "ok" }]);
+    return documents.map(({ bytes }) => ({ digest: bytes, present: false, analyzed: false }));
+  });
+  expect(preview.documents.map(({ path, text }) => [path, text])).toEqual([["safe.md", "ok"]]);
+  expect(preview.excluded.map(({ path, reason }) => [path, reason])).toEqual([
+    ["note.tmp", "temp"], ["notes.md", "corrupt"],
+  ]);
+});
+
+test("conflicting local encryption flags, method or name length are corrupt", () => {
+  for (const [offset, value] of [[6, 1], [6, 0x40], [8, 8], [26, 3]]) {
+    const archive = buildZip([{ name: "a.md", data: bytes("note") }]);
+    archive.set(le16(value), offset);
+    expect(reasonOf(readZip(archive), "a.md")).toBe("corrupt");
+  }
 });
 
 test("a truncated archive and a bad directory offset are bad archives", () => {
@@ -460,7 +547,7 @@ test("a member the caller's own policy refuses is listed, never inflated", () =>
     { name: "报告.pdf", data: bytes("%PDF-1.7"), crc: 0x12345678 },
     { name: "记录.md", data: bytes("ok") },
   ]);
-  const listing = readZip(archive, { select: (path) => path.endsWith(".md") });
+  const listing = readZip(archive, { select: (path) => path.endsWith(".md"), maxTotalBytes: 2 });
   expect(reasonOf(listing, "报告.pdf")).toBe("not_selected");
   expect(entryOf(listing, "报告.pdf").bytes).toBe(null);
   expect(entryOf(listing, "记录.md").kind).toBe("file");
