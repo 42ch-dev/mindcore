@@ -971,6 +971,20 @@ async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes()
         "the version the path was admitted for keeps it"
     );
 
+    // A replay is pinned to the original commit, not the new head at the same id.
+    let (replay, paths) = ok(fixture
+        .handle
+        .import_source_documents_with_paths(
+            "source-hidden",
+            &[SourceDocumentInput {
+                bytes: PLAIN.to_owned(),
+                path: Some("notes/plain.md".to_owned()),
+            }],
+        )
+        .await);
+    assert!(replay.replayed);
+    assert_eq!(paths[0].as_deref(), Some("notes/plain.md"));
+
     // Another Mind holds no record of the document, so the path cannot be reached there.
     let other = ok(minds::create(
         &fixture.store,
@@ -1438,6 +1452,17 @@ async fn source_identities_never_expose_analysis_of_a_document_the_caller_cannot
             "a retired disclosure record reveals no analysis"
         );
     }
+    // Even the original writer cannot use a retained receipt to bypass retired disclosure.
+    assert_eq!(
+        rejected(
+            fixture
+                .handle
+                .import_source_documents_with_paths("source-hidden-analysis", &[pathless(PLAIN)])
+                .await
+        )
+        .code,
+        SpokeRejectCode::NotFound
+    );
     sqlx::query(
         "UPDATE knowledge_entries SET revoked_at = NULL WHERE collection = ? AND entry_id = ?",
     )
