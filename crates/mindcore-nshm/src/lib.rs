@@ -18,9 +18,10 @@ pub use error::{MindcoreRefusal, RefusalProbe, SpokeRejectCode};
 pub use production::{
     AdmittedDocument, DocumentImportRequest, DocumentImportResult, DocumentProgress,
     DocumentProgressState, IngestAnswerInput, IngestRole, IngestRunSummary, IngestStatusView,
-    IngestStep, IngestStepKind, PassageRequest, PassageView, ProfileInput, ProfileView, RoleReply,
-    RoleReplyKind, RoleRequest, RunContributions, SourceDocumentInput, SourceDocumentView,
-    SourceIdentity, SourceIdentityQuery,
+    IngestStep, IngestStepKind, PassageRequest, PassageView, ProductionKind, ProductionStateView,
+    ProfileInput, ProfileView, RoleReply, RoleReplyKind, RoleRequest, RunContributions,
+    SourceDocumentInput, SourceDocumentView, SourceIdentity, SourceIdentityQuery, SourcePin,
+    StartIngestRequest,
 };
 pub use reads::{
     CognitionView, ContextPackView, EvidenceRef, KnowledgeEntryPageView, KnowledgeEntryView,

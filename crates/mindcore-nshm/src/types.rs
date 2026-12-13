@@ -21,8 +21,9 @@ use crate::error::{
 };
 use crate::production::{
     DocumentImportRequest, DocumentImportResult, IngestAnswerInput, IngestRunSummary,
-    IngestStatusView, IngestStep, PassageRequest, PassageView, ProfileInput, ProfileView,
-    RunContributions, SourceDocumentView, SourceIdentity, SourceIdentityQuery,
+    IngestStatusView, IngestStep, PassageRequest, PassageView, ProductionStateView, ProfileInput,
+    ProfileView, RunContributions, SourceDocumentView, SourceIdentity, SourceIdentityQuery,
+    StartIngestRequest,
 };
 use crate::reads::{
     CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
@@ -123,11 +124,13 @@ pub struct MindInfo {
     pub carrier_entry_id: String,
     /// The RFC 3339 timestamp the authority created it at.
     pub created_at: String,
+    /// The Mind's production summary, as this client's caller reads it.
+    pub production: ProductionStateView,
 }
 
 impl MindInfo {
-    /// The boundary shape of one registry row.
-    fn of(record: MindRecord) -> Self {
+    /// The boundary shape of one registry row and the production summary read for it.
+    fn of(record: MindRecord, production: ProductionStateView) -> Self {
         Self {
             id: record.id.as_str().to_owned(),
             display_name: record.display_name,
@@ -138,6 +141,7 @@ impl MindInfo {
             knowledge_collection: record.knowledge.collection,
             carrier_entry_id: record.carrier_entry_id,
             created_at: record.created_at,
+            production,
         }
     }
 }
@@ -364,23 +368,51 @@ impl MindcoreClient {
             owner: state.caller.clone(),
         };
         let record = resolve(minds::create(&state.store, &request).await)?;
-        Ok(MindInfo::of(record))
+        // The one shortcut: a Mind this call just created has no definition, material or run by
+        // construction, so its true summary needs no authority read.
+        Ok(MindInfo::of(record, ProductionStateView::brand_new()))
     }
 
     /// Lists the Minds this client's principal may see.
+    ///
+    /// Each row's production summary is read through one authenticated handle opened for that
+    /// read and dropped at once, one Mind at a time: no persistent handle is created per row and
+    /// a permission error is never rendered as an empty or blank state.
     pub async fn list_minds(this: Instance<Self>) -> Result<Vec<MindInfo>, JsError> {
         let (state, _) = Self::live(&this)?;
         let records = resolve(minds::list(&state.store, &state.caller).await)?;
-        Ok(records.into_iter().map(MindInfo::of).collect())
+        let mut infos = Vec::with_capacity(records.len());
+        for record in records {
+            let mind_id = record.id.as_str().to_owned();
+            let production = Self::production_of(&state, &mind_id).await?;
+            infos.push(MindInfo::of(record, production));
+        }
+        Ok(infos)
     }
 
     /// Reads one Mind's current info.
     pub async fn get_mind(this: Instance<Self>, mind_id: String) -> Result<MindInfo, JsError> {
         let (state, _) = Self::live(&this)?;
         validate_text(&mind_id, "MIND_ID_INVALID", "the Mind id")?;
-        let id = MindId::new(mind_id);
-        let record = resolve(minds::get(&state.store, &state.caller, &id).await)?;
-        Ok(MindInfo::of(record))
+        let record =
+            resolve(minds::get(&state.store, &state.caller, &MindId::new(mind_id.clone())).await)?;
+        let production = Self::production_of(&state, &mind_id).await?;
+        Ok(MindInfo::of(record, production))
+    }
+
+    /// One Mind's production summary for a client-level info answer.
+    ///
+    /// The authenticated handle is opened for this one read and dropped before the answer, so a
+    /// listing creates no persistent handle and caches nothing.
+    async fn production_of(
+        state: &ClientState,
+        mind_id: &str,
+    ) -> Result<ProductionStateView, JsError> {
+        let mind = resolve(
+            Mind::open_authenticated(&state.store, state.principal.clone(), mind_id, &state.repos)
+                .await,
+        )?;
+        crate::production::production_state(&state.store, &state.caller, mind_id, &mind).await
     }
 
     /// Opens an independent handle on `mind_id`.
@@ -404,8 +436,11 @@ impl MindcoreClient {
         if let Some(route) = &state.adoption {
             mind = mind.with_adoption_route(route.clone());
         }
+        let production =
+            crate::production::production_state(&state.store, &state.caller, &mind_id, &mind)
+                .await?;
         Ok(MindHandle::of(
-            record,
+            MindInfo::of(record, production),
             mind,
             state.caller.as_str().to_owned(),
             Arc::clone(&state.store),
@@ -467,8 +502,11 @@ impl MindcoreClient {
         if let Some(route) = &state.adoption {
             mind = mind.with_adoption_route(route.clone());
         }
+        // The cell's own operations stay scoped to the cell; the production summary describes the
+        // Mind as this owning client reads it, so a capture-only cell never loses the open.
+        let production = Self::production_of(&state, &mind_id).await?;
         Ok(MindHandle::of(
-            record,
+            MindInfo::of(record, production),
             mind,
             principal_id,
             Arc::clone(&state.store),
@@ -700,6 +738,23 @@ impl MindHandle {
     ) -> Result<RunContributions, JsError> {
         let mind = Self::live(&this)?;
         crate::production::run_contributions(&mind, run_id).await
+    }
+
+    /// Starts one production run and answers its actual next step.
+    ///
+    /// The request names exactly one of a fresh import's public identity or an ordered selection
+    /// of admitted sources. The authority resolves the import identity against its own committed
+    /// receipt and pins every selected source through this caller's admission, so an altered,
+    /// foreign, reordered or missing identity refuses before the journal. Repeating the same start
+    /// answers the journaled run, and the next step is read from the journal, never from the
+    /// start's status. `PROFILE_ABSENT` and `RUN_IN_PROGRESS` are the authority's own
+    /// `INVALID_INPUT` reasons, and a source note over 500 characters is refused here first.
+    pub async fn start_ingest(
+        this: Instance<Self>,
+        input: StartIngestRequest,
+    ) -> Result<IngestStep, JsError> {
+        let mind = Self::live(&this)?;
+        crate::production::start_ingest(&mind, input).await
     }
 
     /// Reads one entry of this Mind's Knowledge collection.
@@ -973,14 +1028,14 @@ impl MindHandle {
 
     /// The handle one `openMind` answers with.
     fn of(
-        record: MindRecord,
+        info: MindInfo,
         mind: Mind,
         principal_id: String,
         store: Arc<MindStore>,
         client_closed: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            info: MindInfo::of(record),
+            info,
             principal_id,
             mind: Some(Arc::new(mind)),
             store,

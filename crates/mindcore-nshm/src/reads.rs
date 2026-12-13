@@ -7,17 +7,19 @@
 //! body, anchors and modules; a record's scope, content, provenance and tombstone) cross as
 //! `unknown` so no field of the stored value is dropped or reinterpreted here.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use mindcore_runtime::{
-    Cognition, KnowledgeEntry, MemoryRecallResponse, MemoryRecordsListRequest,
-    MemoryRecordsListResponse, Mind, Recall,
+    Cognition, KnowledgeEntry, MemoryRecallResponse, MemoryRecordsGetRequest,
+    MemoryRecordsListRequest, MemoryRecordsListResponse, Mind, Recall, SpokeReject,
+    SpokeRejectCode as RuntimeRejectCode, SpokeResult,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
 use serde_json::Map;
 
-use crate::error::{SpokeRejectCode, invalid_input, resolve};
+use crate::error::{SpokeRejectCode, invalid_input, reject_to_js_error, resolve};
 use crate::types::validate_text;
 
 /// The largest page a Knowledge read answers: the collection-bound limit the knowledge surfaces
@@ -260,7 +262,10 @@ pub(crate) async fn knowledge_list_page(
 /// This Mind's committed cognition, or `null` for a Mind that has judged nothing.
 pub(crate) async fn cognition_read(mind: &Mind) -> Result<Option<CognitionView>, JsError> {
     let cognition = resolve(mind.cognition_read().await)?;
-    Ok(cognition.map(CognitionView::of))
+    match cognition {
+        Some(cognition) => Ok(Some(CognitionView::of(mind, cognition).await?)),
+        None => Ok(None),
+    }
 }
 
 /// One page of this Mind's settled Memory records.
@@ -416,18 +421,25 @@ pub(crate) async fn records_list(
 }
 
 impl CognitionView {
-    /// The boundary shape of one cognition read: each current record carries the settlement
-    /// provenance its judgment stored, and a record settled before the contract answers `null`.
-    fn of(cognition: Cognition) -> Self {
-        Self {
-            carrier_revision: cognition.carrier_revision,
-            records: cognition
-                .records
-                .into_iter()
-                .map(with_record_evidence)
-                .collect(),
-            mind_state: cognition.mind_state,
+    /// The boundary shape of one cognition read: each perspective judgment carries the fact
+    /// references of the settled items it cites, resolved through this caller's own reads; the
+    /// record's date anchor stays in its settlement metadata, untouched, and a record settled
+    /// before the contract answers `null`.
+    async fn of(mind: &Mind, cognition: Cognition) -> Result<Self, JsError> {
+        let mut cited = CitedFacts {
+            mind,
+            space_id: mind.row().id.as_str().to_owned(),
+            cache: BTreeMap::new(),
+        };
+        let mut records = Vec::with_capacity(cognition.records.len());
+        for record in cognition.records {
+            records.push(cited.project(record).await?);
         }
+        Ok(Self {
+            carrier_revision: cognition.carrier_revision,
+            records,
+            mind_state: cognition.mind_state,
+        })
     }
 }
 
@@ -569,23 +581,20 @@ impl EvidenceRef {
             digest: value.get("digest")?.as_str()?.to_owned(),
         })
     }
-
-    /// One judgment's date span as the settlement stored it: the snake-case record shape.
-    fn of_span(value: &JsonValue) -> Option<Self> {
-        Some(Self {
-            document_id: value.get("document_id")?.as_str()?.to_owned(),
-            version: value.get("version")?.as_u64()?,
-            byte_start: value.get("byte_start")?.as_u64()?,
-            byte_end: value.get("byte_end")?.as_u64()?,
-            digest: value.get("digest")?.as_str()?.to_owned(),
-        })
-    }
 }
 
 /// The fact references settlement stored in one provenance subtree, or `None` when the record
-/// carries no reference set (the contract's `null` for a record settled before it).
+/// carries no reviewed reference set (the contract's `null` for a record settled before it).
+///
+/// The settlement shape carries a date and one to eight facts; a record whose extension has no
+/// date or no fact is not a settled item and is never served as one.
 fn settled_evidence(provenance: &JsonValue) -> Option<Vec<EvidenceRef>> {
-    let facts = quote_span(provenance)?.get("facts")?.as_array()?;
+    let span = quote_span(provenance)?;
+    span.get("as_of")?.as_str()?;
+    let facts = span.get("facts")?.as_array()?;
+    if facts.is_empty() {
+        return None;
+    }
     facts.iter().map(EvidenceRef::of_fact).collect()
 }
 
@@ -602,23 +611,135 @@ fn quote_span(value: &JsonValue) -> Option<&JsonValue> {
     }
 }
 
-/// One current cognition record with the date span its settlement wrote, or `evidence: null` for a
-/// record settled before the reference-set contract.
-fn with_record_evidence(record: JsonValue) -> JsonValue {
-    let JsonValue::Object(mut members) = record else {
-        return record;
-    };
-    let evidence = members
-        .get("extensions")
-        .and_then(|extensions| extensions.get("mindcore"))
-        .and_then(|metadata| metadata.get("as_of_span"))
-        .and_then(EvidenceRef::of_span);
-    let evidence = match evidence {
-        Some(span) => evidence_json(&[span]),
-        None => JsonValue::Null,
-    };
-    members.insert("evidence".to_owned(), evidence);
-    JsonValue::Object(members)
+/// The cited items' facts, resolved once per identity through this caller's authorized reads.
+struct CitedFacts<'a> {
+    mind: &'a Mind,
+    space_id: String,
+    cache: BTreeMap<String, Option<Vec<EvidenceRef>>>,
+}
+
+impl CitedFacts<'_> {
+    /// One current cognition record with the fact references of the settled items it cites.
+    ///
+    /// Only a perspective judgment carries the settlement marker `extensions.mindcore.as_of_span`;
+    /// an older or unrelated belief answers `evidence: null` and its basis is never resolved. The
+    /// date span stays where settlement wrote it, beside `evidence` in the same raw record.
+    async fn project(&mut self, record: JsonValue) -> Result<JsonValue, JsError> {
+        let JsonValue::Object(mut members) = record else {
+            return Ok(record);
+        };
+        let judgment = members
+            .get("extensions")
+            .and_then(|extensions| extensions.get("mindcore"))
+            .and_then(|metadata| metadata.get("as_of_span"))
+            .is_some();
+        if !judgment {
+            members.insert("evidence".to_owned(), JsonValue::Null);
+            return Ok(JsonValue::Object(members));
+        }
+        let mut facts: Vec<EvidenceRef> = Vec::new();
+        let mut seen = BTreeSet::new();
+        let citations = members
+            .get("basis")
+            .and_then(|basis| basis.get("evidence"))
+            .and_then(JsonValue::as_array);
+        for citation in citations.into_iter().flatten() {
+            let Some(id) = citation.get("id").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let kind = citation
+                .get("kind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            for fact in self.item_facts(kind, id).await? {
+                let identity = (
+                    fact.document_id.clone(),
+                    fact.version,
+                    fact.byte_start,
+                    fact.byte_end,
+                    fact.digest.clone(),
+                );
+                if seen.insert(identity) {
+                    facts.push(fact);
+                }
+            }
+        }
+        let evidence = if facts.is_empty() {
+            JsonValue::Null
+        } else {
+            evidence_json(&facts)
+        };
+        members.insert("evidence".to_owned(), evidence);
+        Ok(JsonValue::Object(members))
+    }
+
+    /// One cited item's stored fact references, or none when this caller cannot read it.
+    async fn item_facts(&mut self, kind: &str, id: &str) -> Result<Vec<EvidenceRef>, JsError> {
+        let key = format!("{kind}:{id}");
+        if let Some(cached) = self.cache.get(&key) {
+            return Ok(cached.clone().unwrap_or_default());
+        }
+        let resolved = match kind {
+            "knowledge_entry" => self.knowledge_facts(id).await?,
+            "memory_record" => self.memory_facts(id).await?,
+            _ => None,
+        };
+        self.cache.insert(key, resolved.clone());
+        Ok(resolved.unwrap_or_default())
+    }
+
+    /// One settled Knowledge entry's facts, through the entry read's own admission.
+    async fn knowledge_facts(&self, id: &str) -> Result<Option<Vec<EvidenceRef>>, JsError> {
+        match self.mind.knowledge_get(id, None).await {
+            SpokeResult::Ok(entry) => {
+                let anchor = entry
+                    .source_anchor
+                    .map(|anchor| serde_json::to_value(&anchor))
+                    .transpose()
+                    .map_err(|error| {
+                        unexpected(format!("the entry's anchor does not print: {error}"))
+                    })?;
+                Ok(anchor.as_ref().and_then(settled_evidence))
+            }
+            SpokeResult::Reject(reject) if absent(&reject) => Ok(None),
+            SpokeResult::Reject(reject) => Err(reject_to_js_error(reject)),
+        }
+    }
+
+    /// One settled Memory record's facts, through the record read's own admission.
+    async fn memory_facts(&self, id: &str) -> Result<Option<Vec<EvidenceRef>>, JsError> {
+        let request: MemoryRecordsGetRequest = serde_json::from_value(serde_json::json!({
+            "space_id": self.space_id,
+            "record_id": id,
+        }))
+        .map_err(|error| {
+            invalid_input(
+                "COGNITION_EVIDENCE_INVALID",
+                format!("the record read request does not decode: {error}"),
+            )
+        })?;
+        match self.mind.get_record(&request).await {
+            SpokeResult::Ok(response) => {
+                let body = serde_json::to_value(&response)
+                    .map_err(|error| unexpected(format!("the record does not print: {error}")))?;
+                let record = &body["record"];
+                if !record["tombstone"].is_null() {
+                    return Ok(None);
+                }
+                Ok(settled_evidence(&record["provenance"]))
+            }
+            SpokeResult::Reject(reject) if absent(&reject) => Ok(None),
+            SpokeResult::Reject(reject) => Err(reject_to_js_error(reject)),
+        }
+    }
+}
+
+/// Whether a read answers that the named artifact does not exist, as opposed to a denial.
+fn absent(reject: &SpokeReject) -> bool {
+    matches!(
+        reject.code,
+        RuntimeRejectCode::NotFound | RuntimeRejectCode::KnowledgeEntryNotFound
+    )
 }
 
 /// The wire shape of one reference set, the same member names the settlement stores.

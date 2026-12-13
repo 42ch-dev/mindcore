@@ -10,13 +10,16 @@
 
 use std::path::Path;
 
+use mindcore_runtime::ingest::perspective;
 use mindcore_runtime::ingest::{
     DocumentProgress as RuntimeDocumentProgress,
     DocumentProgressState as RuntimeDocumentProgressState, IngestRole as RuntimeIngestRole,
     IngestRunSummary as RuntimeIngestRunSummary, IngestStatusView as RuntimeIngestStatusView,
-    IngestStep as RuntimeIngestStep, RoleReply as RuntimeRoleReply,
+    IngestStep as RuntimeIngestStep, ProductionImportStart as RuntimeProductionImportStart,
+    ProductionPinsStart as RuntimeProductionPinsStart, RoleReply as RuntimeRoleReply,
     RoleRequest as RuntimeRoleRequest, RunContributions as RuntimeRunContributions,
     SourceDocumentInput as RuntimeSourceDocument, SourceIdentityView as RuntimeSourceIdentity,
+    SourcePin as RuntimeSourcePin,
 };
 use mindcore_runtime::minds::{MindProfile, ProfileInput as RuntimeProfileInput};
 use mindcore_runtime::{BatchReceipt, BatchState, CallerId, Mind, MindId, MindStore, minds};
@@ -44,6 +47,8 @@ const MAX_DOCUMENTS: usize = 2_000;
 const MAX_PATH_BYTES: usize = 1_024;
 /// The most bytes one import's caller key may carry.
 const MAX_BATCH_BYTES: usize = 128;
+/// The most characters one run's batch note may carry.
+const MAX_SOURCE_NOTE_CHARS: usize = 500;
 
 /// How the host saves one Mind's definition.
 #[derive(Debug, Clone, JsObject)]
@@ -544,6 +549,191 @@ fn member(value: &JsonValue, name: &str) -> String {
         .and_then(JsonValue::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// The production state a Mind is in, as the rail reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum ProductionKind {
+    /// No definition is saved yet, so the setup is unfinished.
+    #[prop(rename = "unfinished_setup")]
+    UnfinishedSetup,
+    /// The definition is saved and no material has been importd.
+    #[prop(rename = "blank")]
+    Blank,
+    /// The definition is saved and the Mind holds material.
+    #[prop(rename = "readable")]
+    Readable,
+    /// One of this caller's runs stopped before it finished.
+    #[prop(rename = "interrupted")]
+    Interrupted,
+}
+
+/// One Mind's production summary: its state, its authorized document count and its newest
+/// perspective run.
+#[derive(Debug, Clone, JsObject)]
+pub struct ProductionStateView {
+    /// The state the rail shows.
+    pub kind: ProductionKind,
+    /// How many documents this caller may read in the Mind, or null when the answer is only known
+    /// as a count of a just-created Mind.
+    pub document_count: Option<u64>,
+    /// The newest perspective run of this caller, or null before the first run.
+    pub run: Option<IngestRunSummary>,
+}
+
+impl ProductionStateView {
+    /// The true summary of a Mind this client has only just created: no definition, no material,
+    /// no run. This is the one state that needs no authority read to state truthfully.
+    pub(crate) fn brand_new() -> Self {
+        Self {
+            kind: ProductionKind::UnfinishedSetup,
+            document_count: Some(0),
+            run: None,
+        }
+    }
+}
+
+/// One Mind's current production summary, read under the caller's own live grants.
+///
+/// The profile read uses the registry's visibility rule; the document count and the run listing
+/// each read the caller's live `knowledge_read` before any row, so a caller that cannot read the
+/// Mind refuses instead of being shown an empty or blank state.
+pub(crate) async fn production_state(
+    store: &MindStore,
+    caller: &CallerId,
+    mind_id: &str,
+    mind: &Mind,
+) -> Result<ProductionStateView, JsError> {
+    let profile = resolve(minds::profile(store, caller, &MindId::new(mind_id.to_owned())).await)?;
+    let documents = resolve(mind.document_count().await)?;
+    let runs = resolve(mind.list_ingest_runs().await)?;
+    let run = runs
+        .into_iter()
+        .find(|run| run.methodology == perspective::METHODOLOGY_VERSION);
+    let kind = if profile.is_none() {
+        ProductionKind::UnfinishedSetup
+    } else if run.as_ref().is_some_and(|run| !run_is_terminal(&run.state)) {
+        ProductionKind::Interrupted
+    } else if documents == 0 {
+        ProductionKind::Blank
+    } else {
+        ProductionKind::Readable
+    };
+    Ok(ProductionStateView {
+        kind,
+        document_count: Some(documents),
+        run: run.map(IngestRunSummary::of),
+    })
+}
+
+/// Whether a journaled run state is terminal: `completed`, `failed` and `partial` are, and the
+/// three work states are not.
+fn run_is_terminal(state: &str) -> bool {
+    matches!(state, "completed" | "failed" | "partial")
+}
+
+/// Starts one production run from exactly one of the two branch inputs and answers the run's
+/// actual next step.
+///
+/// The fresh-import branch names the public identity the gate's result answered; the authority
+/// resolves the real receipt through this caller's own admission and refuses an altered, foreign
+/// or differently ordered identity before the journal. The ordered branch takes admitted sources
+/// only and pins each one through the same admission. Repeating the same start and run id answers
+/// the journaled run; the next step is read from the journal, never from the start's status.
+pub(crate) async fn start_ingest(
+    mind: &Mind,
+    input: StartIngestRequest,
+) -> Result<IngestStep, JsError> {
+    if input
+        .source_note
+        .as_ref()
+        .is_some_and(|note| note.chars().count() > MAX_SOURCE_NOTE_CHARS)
+    {
+        return Err(invalid_input(
+            "SOURCE_NOTE_INVALID",
+            format!("`sourceNote` carries at most {MAX_SOURCE_NOTE_CHARS} characters"),
+        ));
+    }
+    let run_id = input.run_id.clone();
+    match (input.import, input.sources) {
+        (Some(import), None) => {
+            let sources: Vec<RuntimeSourcePin> = import
+                .documents
+                .into_iter()
+                .map(|document| RuntimeSourcePin {
+                    entry_id: document.entry_id,
+                    version: document.version,
+                    digest: document.digest,
+                })
+                .collect();
+            resolve(
+                mind.start_production_import(&RuntimeProductionImportStart {
+                    run_id: run_id.clone(),
+                    request_id: import.request_id,
+                    request_digest: import.request_digest,
+                    sources,
+                    source_note: input.source_note,
+                })
+                .await,
+            )?;
+        }
+        (None, Some(selection)) => {
+            let sources: Vec<RuntimeSourcePin> = selection
+                .into_iter()
+                .map(|pin| RuntimeSourcePin {
+                    entry_id: pin.entry_id,
+                    version: pin.version,
+                    digest: pin.digest,
+                })
+                .collect();
+            resolve(
+                mind.start_production_pins(&RuntimeProductionPinsStart {
+                    run_id: run_id.clone(),
+                    sources,
+                    source_note: input.source_note,
+                })
+                .await,
+            )?;
+        }
+        _ => {
+            return Err(invalid_input(
+                "INGEST_SELECTION_INVALID",
+                "exactly one of `import` or `sources` starts a run",
+            ));
+        }
+    }
+    let step = resolve(mind.ingest_step(&run_id).await)?;
+    Ok(IngestStep::of(step))
+}
+
+/// One source an ordered start names: an admitted document, its pinned version and the full
+/// digest of that version's bytes. A pin conveys no authority.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct SourcePin {
+    /// The document gate's reserved id.
+    pub entry_id: String,
+    /// The pinned version the run reads.
+    pub version: u64,
+    /// The lowercase BLAKE3 of that version's exact bytes.
+    pub digest: String,
+}
+
+/// What one start asks for: a run id, exactly one of a fresh import's public identity or an
+/// ordered selection of admitted sources, and the batch's optional note.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct StartIngestRequest {
+    /// The caller-chosen run id the journal files the run under.
+    pub run_id: String,
+    /// The result a fresh import answered; its request identity and ordered documents start the
+    /// run. Never together with `sources`.
+    pub import: Option<DocumentImportResult>,
+    /// An ordered selection of already-admitted sources, present documents and fresh ones alike.
+    /// Never together with `import`.
+    pub sources: Option<Vec<SourcePin>>,
+    /// One descriptive line about where the batch came from, at most 500 characters.
+    pub source_note: Option<String>,
 }
 
 /// One role a host answers for a production run.

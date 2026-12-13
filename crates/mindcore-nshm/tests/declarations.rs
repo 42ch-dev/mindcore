@@ -356,6 +356,34 @@ fn the_run_and_evidence_surface_is_declared() {
 }
 
 #[test]
+fn the_start_and_production_surface_is_declared() {
+    let set = declarations();
+    let dts = &set.declarations;
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    for expected in [
+        "export interface SourcePin",
+        "export interface StartIngestRequest",
+        "export interface ProductionStateView",
+        "export type ProductionKind = \"unfinished_setup\" | \"blank\" | \"readable\" | \"interrupted\";",
+        "startIngest(input: StartIngestRequest): Promise<IngestStep>;",
+        // A pin names an admitted document, its version and its full digest; no path or receipt.
+        "version: number;",
+        "digest: string;",
+        // Exactly one of a fresh import's identity or an ordered selection starts the run.
+        "import?: DocumentImportResult | null;",
+        "sources?: (SourcePin)[] | null;",
+        "sourceNote?: string | null;",
+        // Every MindInfo carries the truthful production summary.
+        "production: ProductionStateView;",
+        "kind: ProductionKind;",
+        "documentCount?: number | null;",
+        "run?: IngestRunSummary | null;",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+}
+
+#[test]
 fn every_rejection_code_is_a_wire_string() {
     let dts = declarations().declarations;
     assert!(
