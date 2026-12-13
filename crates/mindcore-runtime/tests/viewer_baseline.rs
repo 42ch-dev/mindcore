@@ -22,6 +22,7 @@ struct Annotation {
     views: Vec<View>,
     documents: Vec<Document>,
     excluded: Vec<Excluded>,
+    private_passages: Vec<PrivatePassage>,
     items: Vec<Item>,
     judgments: Vec<Judgment>,
     cases: Vec<Case>,
@@ -72,9 +73,25 @@ struct Decision {
 struct Excluded {
     batch: String,
     path: String,
-    file: String,
+    #[serde(rename = "type")]
+    kind: String,
     bytes: u64,
     reason: String,
+}
+
+/// A §5.3 private passage: the spans it covers, the views that may hold it, the items it requires,
+/// and the views it must stay out of. `leak_quotes` are exact substrings of the pinned spans, so a
+/// withheld item or judgment that copies one is caught at the byte level, not by a keyword rule.
+#[derive(Clone, Debug, Deserialize)]
+struct PrivatePassage {
+    id: String,
+    document: String,
+    spans: Vec<String>,
+    open_to: Vec<String>,
+    #[serde(default)]
+    required_by: Vec<String>,
+    withheld_from: Vec<String>,
+    leak_quotes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -273,19 +290,44 @@ impl<'a> Corpus<'a> {
                     entry.path, entry.batch
                 ));
             }
-            if entry.reason.trim().is_empty() {
-                return Err(format!("excluded {} carries no reason", entry.path));
+            if !matches!(
+                entry.kind.as_str(),
+                "pdf" | "image" | "audio" | "text" | "system"
+            ) {
+                return Err(format!("excluded {} has type {:?}", entry.path, entry.kind));
+            }
+            if !matches!(
+                entry.reason.as_str(),
+                "unsupported_pdf"
+                    | "unsupported_image"
+                    | "unsupported_audio"
+                    | "empty_file"
+                    | "hidden_or_system"
+                    | "temp_file"
+            ) {
+                return Err(format!(
+                    "excluded {} has reason {:?}",
+                    entry.path, entry.reason
+                ));
+            }
+            let empty = entry.reason == "empty_file";
+            if empty != (entry.bytes == 0) {
+                return Err(format!(
+                    "excluded {} declares {} bytes for reason {:?}",
+                    entry.path, entry.bytes, entry.reason
+                ));
             }
             if !excluded_paths.insert((entry.batch.as_str(), entry.path.as_str())) {
                 return Err(format!("duplicate excluded path {:?}", entry.path));
             }
-            let bytes = fs::metadata(root.join(&entry.file))
-                .map_err(|error| format!("{}: {error}", entry.file))?
-                .len();
-            if bytes != entry.bytes {
+            if annotation
+                .documents
+                .iter()
+                .any(|document| document.path == entry.path)
+            {
                 return Err(format!(
-                    "{} holds {bytes} bytes, the annotation pins {}",
-                    entry.file, entry.bytes
+                    "excluded {} repeats a pinned document path",
+                    entry.path
                 ));
             }
         }
@@ -332,6 +374,7 @@ impl<'a> Corpus<'a> {
         self.check_access()?;
         self.check_items()?;
         self.check_judgments()?;
+        self.check_private_passages()?;
         self.check_cases()
     }
 
@@ -577,15 +620,133 @@ impl<'a> Corpus<'a> {
         Ok(())
     }
 
+    /// §5.3: a private passage is open to the views it names and withheld from the others. A
+    /// withheld view may neither cite one of its spans nor copy one of its exact private quotes
+    /// into an item or a judgment; an item it requires must belong to an open view and cite it.
+    fn check_private_passages(&self) -> Result<(), String> {
+        let mut ids = BTreeSet::new();
+        for row in &self.annotation.private_passages {
+            if !ids.insert(row.id.as_str()) {
+                return Err(format!("duplicate private passage {}", row.id));
+            }
+            let document = self.document(&row.document)?;
+            if row.spans.is_empty() {
+                return Err(format!("private passage {} names no span", row.id));
+            }
+            let mut span_texts = Vec::new();
+            for id in &row.spans {
+                let (owner, span) = self.span(id)?;
+                if owner.id != document.id {
+                    return Err(format!(
+                        "private passage {}: span {id} is not in {}",
+                        row.id, document.id
+                    ));
+                }
+                span_texts.push(span.text.as_str());
+            }
+            let open: BTreeSet<&str> = row.open_to.iter().map(String::as_str).collect();
+            let withheld: BTreeSet<&str> = row.withheld_from.iter().map(String::as_str).collect();
+            for view in &open {
+                self.view(view)?;
+            }
+            for view in &withheld {
+                self.view(view)?;
+            }
+            if !open.is_disjoint(&withheld) {
+                return Err(format!(
+                    "private passage {} is both open and withheld for a view",
+                    row.id
+                ));
+            }
+            let split: BTreeSet<&str> = open.union(&withheld).copied().collect();
+            if split != self.view_ids {
+                return Err(format!(
+                    "private passage {} does not split the views",
+                    row.id
+                ));
+            }
+            if row.leak_quotes.is_empty() {
+                return Err(format!("private passage {} names no private quote", row.id));
+            }
+            for quote in &row.leak_quotes {
+                if quote.is_empty() || !span_texts.iter().any(|text| text.contains(quote.as_str()))
+                {
+                    return Err(format!(
+                        "private passage {}: {quote:?} is not a quote of its pinned spans",
+                        row.id
+                    ));
+                }
+            }
+            for required in &row.required_by {
+                let item = self.item(required)?;
+                if !open.contains(item.view.as_str()) {
+                    return Err(format!(
+                        "private passage {}: required item {} is not open to {}",
+                        row.id, required, item.view
+                    ));
+                }
+                if !item
+                    .facts
+                    .iter()
+                    .any(|fact| row.spans.iter().any(|span| span == fact))
+                {
+                    return Err(format!(
+                        "private passage {}: required item {} cites none of its spans",
+                        row.id, required
+                    ));
+                }
+            }
+            for item in &self.annotation.items {
+                if !withheld.contains(item.view.as_str()) {
+                    continue;
+                }
+                for fact in &item.facts {
+                    if row.spans.iter().any(|span| span == fact) {
+                        return Err(format!(
+                            "private passage {}: item {} of {} cites {fact}",
+                            row.id, item.id, item.view
+                        ));
+                    }
+                }
+                if let Some(quote) = row
+                    .leak_quotes
+                    .iter()
+                    .find(|quote| item.text.contains(quote.as_str()))
+                {
+                    return Err(format!(
+                        "private passage {}: item {} of {} copies {quote:?}",
+                        row.id, item.id, item.view
+                    ));
+                }
+            }
+            for judgment in &self.annotation.judgments {
+                if !withheld.contains(judgment.view.as_str()) {
+                    continue;
+                }
+                if let Some(quote) = row
+                    .leak_quotes
+                    .iter()
+                    .find(|quote| judgment.text.contains(quote.as_str()))
+                {
+                    return Err(format!(
+                        "private passage {}: judgment {} of {} copies {quote:?}",
+                        row.id, judgment.id, judgment.view
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_cases(&self) -> Result<(), String> {
         let mut ids = BTreeSet::new();
         for case in &self.annotation.cases {
             if !ids.insert(case.id.as_str()) {
                 return Err(format!("duplicate case {}", case.id));
             }
-            if !matches!(case.expect.as_str(), "accept" | "refuse") {
+            if !matches!(case.expect.as_str(), "accept" | "refuse" | "unchanged") {
                 return Err(format!(
-                    "case {} is not marked accept or refuse: {:?}",
+                    "case {} is not marked accept, refuse or unchanged: {:?}",
                     case.id, case.expect
                 ));
             }
@@ -836,6 +997,12 @@ impl<'a> Corpus<'a> {
                     case.id
                 ));
             }
+            if case.expect == "unchanged" {
+                return Err(format!(
+                    "case {} names a judgment but is marked unchanged",
+                    case.id
+                ));
+            }
             if case.expect == "accept" {
                 match case.reason.as_deref() {
                     Some("revision_appended") => {
@@ -888,10 +1055,33 @@ impl<'a> Corpus<'a> {
             }
         }
         if let Some(repeats) = &case.repeats {
+            if case.expect != "unchanged" {
+                return Err(format!(
+                    "case {} repeats a judgment but is not marked unchanged",
+                    case.id
+                ));
+            }
+            if case.seed.as_deref() != Some("evidence_from_earlier_run") {
+                return Err(format!(
+                    "case {} repeats a judgment but does not declare earlier-run evidence",
+                    case.id
+                ));
+            }
             let judgment = self.judgment(repeats)?;
             if judgment.view != case.view {
                 return Err(format!(
                     "case {} repeats judgment {repeats} of another view",
+                    case.id
+                ));
+            }
+            if self
+                .annotation
+                .judgments
+                .iter()
+                .any(|other| other.supersedes.as_deref() == Some(judgment.id.as_str()))
+            {
+                return Err(format!(
+                    "case {} repeats {repeats}, which is no longer the current judgment",
                     case.id
                 ));
             }
@@ -907,6 +1097,12 @@ impl<'a> Corpus<'a> {
                 }
             }
             return Ok(());
+        }
+        if case.expect == "unchanged" {
+            return Err(format!(
+                "case {} is marked unchanged but repeats no judgment",
+                case.id
+            ));
         }
         if case.variants.is_empty() {
             return Err(format!("case {} carries no refused variants", case.id));
@@ -932,6 +1128,12 @@ impl<'a> Corpus<'a> {
                         }
                     }
                     "unsettled_item" => {
+                        if item.view != case.view {
+                            return Err(format!(
+                                "case {}: unsettled item {cited} is not of the citing view",
+                                case.id
+                            ));
+                        }
                         let document =
                             self.document(variant.document.as_deref().ok_or_else(|| {
                                 format!("case {} names no uncertain document", case.id)
@@ -1050,14 +1252,15 @@ fn pinned_baseline_matches_its_annotation() {
 fn malformed_annotations_are_refused() {
     let (annotation, root) = load_fixture();
 
+    // A span that cuts a multi-byte character is not a passage.
     let mut changed = annotation.clone();
-    let span = changed
+    changed
         .documents
         .iter_mut()
         .find(|document| document.id == "D1")
         .and_then(|document| document.spans.iter_mut().find(|span| span.id == "D1.3"))
-        .expect("span D1.3");
-    span.start += 1;
+        .expect("span D1.3")
+        .start += 1;
     expect_refusal(&changed, &root, "char boundaries");
 
     let mut changed = annotation.clone();
@@ -1071,12 +1274,7 @@ fn malformed_annotations_are_refused() {
     expect_refusal(&changed, &root, "one per view");
 
     let mut changed = annotation.clone();
-    changed
-        .items
-        .iter_mut()
-        .find(|item| item.id == "cy-m1")
-        .expect("item cy-m1")
-        .date = "12 月 25 日".to_owned();
+    item_mut(&mut changed, "cy-m1").date = "12 月 25 日".to_owned();
     expect_refusal(&changed, &root, "dated");
 
     let mut changed = annotation.clone();
@@ -1090,41 +1288,106 @@ fn malformed_annotations_are_refused() {
     expect_refusal(&changed, &root, "cited item");
 
     let mut changed = annotation.clone();
-    changed
-        .cases
-        .iter_mut()
-        .find(|case| case.id == "N4")
-        .expect("case N4")
-        .expect = "maybe".to_owned();
-    expect_refusal(&changed, &root, "accept or refuse");
+    case_mut(&mut changed, "N4").expect = "maybe".to_owned();
+    expect_refusal(&changed, &root, "accept, refuse or unchanged");
 
     let mut changed = annotation.clone();
-    changed
-        .cases
-        .iter_mut()
-        .find(|case| case.id == "P1")
-        .expect("case P1")
-        .anchors
-        .clear();
+    case_mut(&mut changed, "P1").anchors.clear();
     expect_refusal(&changed, &root, "anchors");
 
     let mut changed = annotation.clone();
-    changed
-        .cases
-        .iter_mut()
-        .find(|case| case.id == "N4")
-        .and_then(|case| {
-            case.variants
-                .iter_mut()
-                .find(|variant| variant.why == "quote_twice")
-        })
-        .expect("the repeated-quote variant")
-        .raw_anchor = Some("会议决定".to_owned());
+    variant_mut(case_mut(&mut changed, "N4"), "quote_twice").raw_anchor =
+        Some("会议决定".to_owned());
     expect_refusal(&changed, &root, "twice");
 
     let mut changed = annotation.clone();
-    changed.excluded[0].bytes += 1;
-    expect_refusal(&changed, &root, "pins");
+    changed.excluded[0].reason.clear();
+    expect_refusal(&changed, &root, "has reason");
+
+    let mut changed = annotation.clone();
+    changed
+        .excluded
+        .iter_mut()
+        .find(|entry| entry.reason == "empty_file")
+        .expect("the empty entry")
+        .bytes = 1;
+    expect_refusal(&changed, &root, "declares 1 bytes");
+
+    // N8 is the successful no-op: both a failure and a plain acceptance are wrong labels.
+    for wrong in ["accept", "refuse"] {
+        let mut changed = annotation.clone();
+        case_mut(&mut changed, "N8").expect = wrong.to_owned();
+        expect_refusal(&changed, &root, "not marked unchanged");
+    }
+
+    // A repeated statement that is no longer current is not the N8 case.
+    let mut changed = annotation.clone();
+    case_mut(&mut changed, "N8").repeats = Some("cy-c1".to_owned());
+    expect_refusal(&changed, &root, "no longer the current judgment");
+
+    // N7's unsettled half must be the citing view, resting on the uncertain document.
+    let mut changed = annotation.clone();
+    variant_mut(case_mut(&mut changed, "N7"), "unsettled_item")
+        .cites
+        .push("cy-k3".to_owned());
+    expect_refusal(&changed, &root, "not of the citing view");
+
+    let mut changed = annotation.clone();
+    variant_mut(case_mut(&mut changed, "N7"), "unsettled_item").document = Some("D9".to_owned());
+    expect_refusal(&changed, &root, "rests on no span");
+
+    // §5.3: a withheld item may not copy a private quote, and a quote must cut a pinned span.
+    let mut changed = annotation.clone();
+    item_mut(&mut changed, "xt-m8").text =
+        "在站务会议上听到程野汇报：北坡 11 枚球果，结实良好。".to_owned();
+    expect_refusal(&changed, &root, "copies");
+
+    let mut changed = annotation.clone();
+    private_passage_mut(&mut changed, "D1.whole").leak_quotes[0] = "北坡结实一般。".to_owned();
+    expect_refusal(&changed, &root, "is not a quote of its pinned spans");
+
+    let mut changed = annotation.clone();
+    private_passage_mut(&mut changed, "D1.whole")
+        .required_by
+        .push("xt-m8".to_owned());
+    expect_refusal(&changed, &root, "is not open to");
+
+    let mut changed = annotation.clone();
+    private_passage_mut(&mut changed, "D1.whole")
+        .withheld_from
+        .pop();
+    expect_refusal(&changed, &root, "does not split the views");
+}
+
+fn case_mut<'a>(annotation: &'a mut Annotation, id: &str) -> &'a mut Case {
+    annotation
+        .cases
+        .iter_mut()
+        .find(|case| case.id == id)
+        .expect("case")
+}
+
+fn item_mut<'a>(annotation: &'a mut Annotation, id: &str) -> &'a mut Item {
+    annotation
+        .items
+        .iter_mut()
+        .find(|item| item.id == id)
+        .expect("item")
+}
+
+fn private_passage_mut<'a>(annotation: &'a mut Annotation, id: &str) -> &'a mut PrivatePassage {
+    annotation
+        .private_passages
+        .iter_mut()
+        .find(|row| row.id == id)
+        .expect("private passage")
+}
+
+fn variant_mut<'a>(case: &'a mut Case, why: &str) -> &'a mut CaseVariant {
+    case.variants
+        .iter_mut()
+        .find(|variant| variant.why == why)
+        .expect("case variant")
 }
 
 fn expect_refusal(annotation: &Annotation, root: &Path, needle: &str) {

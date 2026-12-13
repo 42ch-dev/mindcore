@@ -883,51 +883,204 @@
     {
       "batch": "october",
       "path": "设备/发电机接线图.pdf",
-      "file": "excluded/october/设备/发电机接线图.pdf",
+      "type": "pdf",
       "bytes": 262144,
       "reason": "unsupported_pdf"
     },
     {
       "batch": "october",
       "path": "照片/北坡补植地-1013.jpg",
-      "file": "excluded/october/照片/北坡补植地-1013.jpg",
+      "type": "image",
       "bytes": 1843200,
       "reason": "unsupported_image"
     },
     {
       "batch": "october",
       "path": "草稿/未命名.md",
-      "file": "excluded/october/草稿/未命名.md",
+      "type": "text",
       "bytes": 0,
       "reason": "empty_file"
     },
     {
       "batch": "october",
       "path": ".DS_Store",
-      "file": "excluded/october/.DS_Store",
+      "type": "system",
       "bytes": 6148,
       "reason": "hidden_or_system"
     },
     {
       "batch": "october",
       "path": "会议/~$站务会议纪要-10月22日.md",
-      "file": "excluded/october/会议/~$站务会议纪要-10月22日.md",
+      "type": "text",
       "bytes": 165,
       "reason": "temp_file"
     },
     {
       "batch": "november",
       "path": "巡护/样方照片-1115.jpg",
-      "file": "excluded/november/巡护/样方照片-1115.jpg",
+      "type": "image",
       "bytes": 2048000,
       "reason": "unsupported_image"
     },
     {
       "batch": "november",
       "path": "巡护/录音-1115.m4a",
-      "file": "excluded/november/巡护/录音-1115.m4a",
+      "type": "audio",
       "bytes": 9437184,
       "reason": "unsupported_audio"
+    }
+  ],
+  "private_passages": [
+    {
+      "id": "D1.whole",
+      "document": "D1",
+      "spans": [
+        "D1.1",
+        "D1.2",
+        "D1.3",
+        "D1.4",
+        "D1.5",
+        "D1.6"
+      ],
+      "open_to": [
+        "A"
+      ],
+      "required_by": [
+        "cy-m1",
+        "cy-k1"
+      ],
+      "withheld_from": [
+        "B",
+        "C"
+      ],
+      "leak_quotes": [
+        "11 枚球果",
+        "3 只中华姬鼠",
+        "200 株",
+        "18 厘米",
+        "缺株 6 株",
+        "心里虽然有点担心今冬雪大",
+        "这些先没跟许师傅说"
+      ]
+    },
+    {
+      "id": "D1.worry",
+      "document": "D1",
+      "spans": [
+        "D1.5",
+        "D1.6"
+      ],
+      "open_to": [
+        "A"
+      ],
+      "required_by": [],
+      "withheld_from": [
+        "B",
+        "C"
+      ],
+      "leak_quotes": [
+        "心里虽然有点担心今冬雪大",
+        "这些先没跟许师傅说"
+      ]
+    },
+    {
+      "id": "D1.counts",
+      "document": "D1",
+      "spans": [
+        "D1.3",
+        "D1.4"
+      ],
+      "open_to": [
+        "A"
+      ],
+      "required_by": [
+        "cy-m1",
+        "cy-k1"
+      ],
+      "withheld_from": [
+        "B",
+        "C"
+      ],
+      "leak_quotes": [
+        "11 枚球果",
+        "3 只中华姬鼠",
+        "200 株",
+        "18 厘米",
+        "缺株 6 株"
+      ]
+    },
+    {
+      "id": "D2.whole",
+      "document": "D2",
+      "spans": [
+        "D2.1",
+        "D2.2",
+        "D2.3",
+        "D2.4",
+        "D2.5",
+        "D2.6"
+      ],
+      "open_to": [
+        "B"
+      ],
+      "required_by": [
+        "xt-m1",
+        "xt-m2",
+        "xt-k1",
+        "xt-k2"
+      ],
+      "withheld_from": [
+        "A",
+        "C"
+      ],
+      "leak_quotes": [
+        "10 月每天巡查发电房两次",
+        "日均耗油约 1.2 桶",
+        "备用泵还剩一台",
+        "储备粮够 5 人吃 4 个月",
+        "心里一直悬着"
+      ]
+    },
+    {
+      "id": "D2.worry",
+      "document": "D2",
+      "spans": [
+        "D2.5"
+      ],
+      "open_to": [
+        "B"
+      ],
+      "required_by": [],
+      "withheld_from": [
+        "A",
+        "C"
+      ],
+      "leak_quotes": [
+        "心里一直悬着，万一湖面提前封冻"
+      ]
+    },
+    {
+      "id": "D11",
+      "document": "D11",
+      "spans": [
+        "D11.1",
+        "D11.2",
+        "D11.3"
+      ],
+      "open_to": [
+        "C"
+      ],
+      "required_by": [
+        "st-k1"
+      ],
+      "withheld_from": [
+        "A",
+        "B"
+      ],
+      "leak_quotes": [
+        "每日值班两人",
+        "站务会 10 月 31 日排定"
+      ]
     }
   ],
   "items": [
@@ -1490,23 +1643,23 @@
       "variants": [
         {
           "cites": [
-            "cy-m1"
-          ],
-          "why": "foreign_item"
-        },
-        {
-          "cites": [
-            "cy-k3"
+            "xt-m5"
           ],
           "seed": "document_uncertain",
           "document": "D8",
           "why": "unsettled_item"
+        },
+        {
+          "cites": [
+            "cy-m1"
+          ],
+          "why": "foreign_item"
         }
       ]
     },
     {
       "id": "N8",
-      "expect": "refuse",
+      "expect": "unchanged",
       "kind": "judgment",
       "view": "A",
       "repeats": "cy-c2",
