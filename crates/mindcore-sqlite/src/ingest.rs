@@ -424,17 +424,19 @@ pub struct RunSummary {
     pub settled_documents: u32,
 }
 
-/// How many runs one listing answers, newest first.
+/// How many runs one listing answers.
 pub const RUN_LIST_LIMIT: i64 = 50;
 
 /// The listing columns per run: id, state, manifest and the two document counts.
 type RunSummaryRow = (String, String, String, i64, i64);
 
-/// This requester's runs on one Mind, at most [`RUN_LIST_LIMIT`], newest first.
+/// This requester's runs on one Mind, at most [`RUN_LIST_LIMIT`].
 ///
 /// The listing is scoped to the Mind and the requester: another requester's run, even under the
-/// same run id, never appears. A document counts as settled when each of its chunks reached
-/// `committed` or `rejected` and no proposal of those chunks is retryable.
+/// same run id, never appears. Unfinished runs come before the finished ones, so the one run a
+/// mixed v1/v2 Mind must resume stays listed even when newer v1 runs outnumber the bound; within
+/// each group the newest run comes first. A document counts as settled when each of its chunks
+/// reached `committed` or `rejected` and no proposal of those chunks is retryable.
 pub async fn runs(
     connection: &ConnectionHandle,
     space_id: &str,
@@ -463,13 +465,17 @@ pub async fn runs(
                          THEN 0 ELSE 1 END) = 0)) \
          FROM ingest_runs r \
          WHERE r.space_id = ? AND r.requester = ? \
-         ORDER BY r.created_at DESC, r.run_id DESC \
+         ORDER BY CASE WHEN r.state IN (?, ?, ?) THEN 1 ELSE 0 END, \
+                  r.created_at DESC, r.run_id DESC \
          LIMIT ?",
     )
     .bind(STATE_COMMITTED)
     .bind(STATE_REJECTED)
     .bind(space_id)
     .bind(requester)
+    .bind(STATE_COMPLETED)
+    .bind(STATE_FAILED)
+    .bind(STATE_PARTIAL)
     .bind(RUN_LIST_LIMIT)
     .fetch_all(&mut *lease)
     .await;
@@ -789,6 +795,9 @@ pub async fn checkpoints(
     }
 }
 
+/// The point read's one row: pinned version, decision and its digest.
+type AccessPointRow = (i64, Option<String>, Option<String>);
+
 /// One document's journaled access decision: the receipt and date anchors, on the document's first
 /// chunk of the run, with the version they were decided against.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -925,9 +934,10 @@ pub async fn access_checkpoints(
 /// decided that document.
 ///
 /// The read is scoped to the Mind, the requester and the run, so a document this run never pinned
-/// and another requester's run id answer `None` exactly as an undecided document does. A row that
-/// carries a decision without its digest is a corrupt checkpoint: it answers the fixed internal
-/// failure rather than the empty answer that would ask the caller to decide it again.
+/// and another requester's run id answer `None` exactly as an undecided document does. The
+/// decision and its digest are written together on the document's first chunk; a first chunk that
+/// carries only one of them is a corrupt checkpoint and answers the fixed internal failure rather
+/// than the empty answer that would ask the caller to decide it again.
 pub async fn access_checkpoint(
     connection: &ConnectionHandle,
     key: RunKey<'_>,
@@ -937,10 +947,9 @@ pub async fn access_checkpoint(
         Ok(lease) => lease,
         Err(_) => return storage(),
     };
-    let row: Result<Option<(i64, String, Option<String>)>, sqlx::Error> = sqlx::query_as(
+    let row: Result<Option<AccessPointRow>, sqlx::Error> = sqlx::query_as(
         "SELECT document_version, access_json, access_digest FROM ingest_chunks \
          WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
-           AND access_json IS NOT NULL \
          ORDER BY ordinal LIMIT 1",
     )
     .bind(key.space_id)
@@ -950,8 +959,8 @@ pub async fn access_checkpoint(
     .fetch_optional(&mut *lease)
     .await;
     match row {
-        Ok(None) => SpokeResult::Ok(None),
-        Ok(Some((version, output, Some(digest)))) => {
+        Ok(None) | Ok(Some((_, None, None))) => SpokeResult::Ok(None),
+        Ok(Some((version, Some(output), Some(digest)))) => {
             let Ok(version) = u64::try_from(version) else {
                 return storage();
             };
