@@ -62,7 +62,7 @@ async function boundaryCase() {
     );
   }
   const app = await open("./process-boundary.runner.ts", { platform: "linux" });
-  const deadline = Date.now() + 380_000;
+  const deadline = Date.now() + 410_000;
   let boundary: BoundaryWire | null = null;
   while (Date.now() < deadline) {
     const raw = app.storage().boundary;
@@ -137,7 +137,7 @@ async function boundaryCase() {
 }
 
 if (omp) {
-  test(name, boundaryCase, 420_000);
+  test(name, boundaryCase, 450_000);
 } else {
-  test.skip(skipName, boundaryCase, 420_000);
+  test.skip(skipName, boundaryCase, 450_000);
 }

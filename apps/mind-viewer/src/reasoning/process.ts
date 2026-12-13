@@ -24,8 +24,6 @@ export interface OmpHostOptions {
   dataDir: string;
   consent: HostConsent;
   thinking?: ThinkingLevel;
-  /** The fixture-only model control uses "none"; the product always uses "app". */
-  overlay?: "app" | "none";
 }
 
 export interface HostTurn {
@@ -369,7 +367,7 @@ class Session implements OmpHost {
   }
 }
 
-export async function startOmpHost(options: OmpHostOptions): Promise<OmpHost> {
+async function spawnSession(options: OmpHostOptions, useOverlay: boolean): Promise<Session> {
   if (options.dataDir.length === 0) {
     throw new Error("the app data directory is missing");
   }
@@ -387,7 +385,6 @@ export async function startOmpHost(options: OmpHostOptions): Promise<OmpHost> {
   if (!THINKING_LEVELS.includes(thinking)) {
     throw new Error("the thinking level must be explicit");
   }
-  const useOverlay = options.overlay !== "none";
   const runDir = join(options.dataDir, "run");
   const overlayPath = join(options.dataDir, OVERLAY_FILE_NAME);
   await fs.mkdir(runDir, { recursive: true });
@@ -420,16 +417,21 @@ export async function startOmpHost(options: OmpHostOptions): Promise<OmpHost> {
   return new Session(child, options.consent);
 }
 
+export async function startOmpHost(options: OmpHostOptions): Promise<OmpHost> {
+  return spawnSession(options, true);
+}
+
 /**
- * The fixture-only model control: the same synthetic agent directory with no
- * application overlay. It reads the available models and never sends a
- * prompt, so no material reaches any destination.
+ * The fixture-only, read-only model control: the same synthetic agent
+ * directory with no application overlay. It returns the available model
+ * selectors and closes; it exposes no prompt path, so no material can be
+ * sent through a no-overlay process even when its catalogue is one model.
  */
 export async function discoverModelsWithoutOverlay(options: OmpHostOptions): Promise<string[]> {
-  const host = await startOmpHost({ ...options, overlay: "none" });
+  const session = await spawnSession(options, false);
   try {
-    return await host.availableModels();
+    return await session.availableModels();
   } finally {
-    host.close();
+    session.close();
   }
 }
