@@ -58,6 +58,39 @@ pub struct SourceDocument {
     pub bytes: String,
 }
 
+/// One source as the new contract takes it: its exact UTF-8 bytes and an optional relative display
+/// path, which rides in the source anchor instead of the entry id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDocumentInput {
+    pub bytes: String,
+    pub path: Option<String>,
+}
+
+/// The content identity one source's exact bytes give the document gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceIdentity {
+    /// The gate's reserved document id: [`DOCUMENT_PREFIX`] and the digest prefix below.
+    pub entry_id: String,
+    /// Lowercase BLAKE3 of the exact UTF-8 source bytes.
+    pub digest: String,
+}
+
+/// The digest hex characters an entry id carries. The store caps an entry id at 64 bytes and the
+/// reserved label takes five, so the id keeps the leading 128 bits of the digest, the prefix
+/// length this repository's other content identities use.
+const SOURCE_ENTRY_DIGEST_HEX: usize = 32;
+
+/// Derive one source's entry id and digest from its exact bytes: equal bytes answer one identity,
+/// so changed bytes are a new document and an unchanged one can only be created once.
+#[must_use]
+pub fn source_identity(bytes: &str) -> SourceIdentity {
+    let digest = blake3::hash(bytes.as_bytes()).to_hex().to_string();
+    SourceIdentity {
+        entry_id: format!("{DOCUMENT_PREFIX}{}", &digest[..SOURCE_ENTRY_DIGEST_HEX]),
+        digest,
+    }
+}
+
 /// One document batch: the caller's identity and the sources it declares.
 ///
 /// An import is **create-only**. Every item is written with no expected base, so a batch can only
@@ -81,6 +114,11 @@ pub struct AdmittedDocument {
     pub commit: String,
     /// Lowercase BLAKE3 of the exact admitted bytes.
     pub digest: String,
+    /// The relative display path the new contract declared beside the bytes, when it gave one.
+    /// Omitted from the encoding when absent, so an import without a path answers the same bytes
+    /// as before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// What one import answered: the gate's operation identity and receipt, and the committed
@@ -300,6 +338,39 @@ impl Mind {
         &self,
         import: &DocumentImport,
     ) -> SpokeResult<DocumentImportResult> {
+        let sources: Vec<DeclaredSource<'_>> = import
+            .documents
+            .iter()
+            .map(DeclaredSource::of_document)
+            .collect();
+        self.import_declared(&import.batch_id, import.correction_round, &sources)
+            .await
+    }
+
+    /// Import the new contract's path-carrying sources through the same document gate.
+    ///
+    /// The library derives each source's entry id and digest from its exact bytes, so equal bytes
+    /// answer one document, and a path, when present, is written into the source anchor as a
+    /// display location rather than into the entry id. The caller's key is the batch identity;
+    /// resending the same key and bytes replays the retained receipt.
+    pub async fn import_source_documents(
+        &self,
+        batch_id: &str,
+        documents: &[SourceDocumentInput],
+    ) -> SpokeResult<DocumentImportResult> {
+        let sources: Vec<DeclaredSource<'_>> =
+            documents.iter().map(DeclaredSource::of_input).collect();
+        self.import_declared(batch_id, 0, &sources).await
+    }
+
+    /// One import over sources the gate's items already describe: the current encoding, the
+    /// recorded-digest probe and the legacy re-encoding it may need, then one decision point.
+    async fn import_declared(
+        &self,
+        batch_id: &str,
+        correction_round: u32,
+        sources: &[DeclaredSource<'_>],
+    ) -> SpokeResult<DocumentImportResult> {
         let Some(port) = self.knowledge_port() else {
             return refuse();
         };
@@ -315,14 +386,14 @@ impl Mind {
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
         }
-        let mut items = match document_items(import, EnvelopeFormat::Current) {
+        let mut items = match declared_items(sources, EnvelopeFormat::Current) {
             SpokeResult::Ok(items) => items,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let identity = BatchIdentity {
-            batch_id: import.batch_id.clone(),
+            batch_id: batch_id.to_owned(),
             family: Family::Documents,
-            correction_round: import.correction_round,
+            correction_round,
         };
         // The current encoding is declared once here so its digest can be compared with the
         // recorded one. The recorded-digest probe always runs; only the legacy re-encoding is
@@ -342,7 +413,7 @@ impl Mind {
         };
         if let Some(recorded) = recorded {
             if declared.request_digest() != recorded.as_str() {
-                let legacy = match document_items(import, EnvelopeFormat::Legacy) {
+                let legacy = match declared_items(sources, EnvelopeFormat::Legacy) {
                     SpokeResult::Ok(items) => items,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
@@ -368,7 +439,7 @@ impl Mind {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let documents = if receipt.state == BatchState::Committed {
-            match admitted(&receipt, &import.documents) {
+            match admitted(&receipt, sources) {
                 SpokeResult::Ok(documents) => documents,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
@@ -3356,16 +3427,48 @@ fn corrupt_envelope<T>() -> SpokeResult<T> {
     )
 }
 
-/// The batch's declared items: one envelope per source, with the label rule checked before the
-/// gate's declaration so a half-labelled id refuses without pinning the identity. The caller's
-/// live grant has already been read, so this parse never runs for a revoked caller.
-fn document_items(
-    import: &DocumentImport,
+/// One source an import declares: the entry the gate will see, the digest of its exact bytes and
+/// the optional display path the new contract carries beside them.
+struct DeclaredSource<'a> {
+    entry_id: String,
+    digest: String,
+    bytes: &'a str,
+    path: Option<&'a str>,
+}
+
+impl<'a> DeclaredSource<'a> {
+    /// An existing [`SourceDocument`]: the caller names the entry and carries no path.
+    fn of_document(source: &'a SourceDocument) -> Self {
+        Self {
+            entry_id: source.entry_id.clone(),
+            digest: blake3::hash(source.bytes.as_bytes()).to_hex().to_string(),
+            bytes: &source.bytes,
+            path: None,
+        }
+    }
+
+    /// A new-contract [`SourceDocumentInput`]: the library derives the entry and keeps the path.
+    fn of_input(document: &'a SourceDocumentInput) -> Self {
+        let identity = source_identity(&document.bytes);
+        Self {
+            entry_id: identity.entry_id,
+            digest: identity.digest,
+            bytes: &document.bytes,
+            path: document.path.as_deref(),
+        }
+    }
+}
+
+/// The declared items of either source shape, in declared order: the label rule is checked before
+/// the gate's declaration so a half-labelled id refuses without pinning the identity. The
+/// caller's live grant has already been read, so this parse never runs for a revoked caller.
+fn declared_items(
+    sources: &[DeclaredSource<'_>],
     format: EnvelopeFormat,
 ) -> SpokeResult<Vec<DocumentItem<'static>>> {
-    let mut items = Vec::with_capacity(import.documents.len());
-    for source in &import.documents {
-        match source_item_in(source, None, format) {
+    let mut items = Vec::with_capacity(sources.len());
+    for source in sources {
+        match source_item_in(&source.entry_id, source.bytes, source.path, None, format) {
             SpokeResult::Ok(item) => items.push(item),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
@@ -3380,15 +3483,23 @@ pub(crate) fn source_item(
     source: &SourceDocument,
     base: Option<u64>,
 ) -> SpokeResult<DocumentItem<'static>> {
-    source_item_in(source, base, EnvelopeFormat::Current)
+    source_item_in(
+        &source.entry_id,
+        &source.bytes,
+        None,
+        base,
+        EnvelopeFormat::Current,
+    )
 }
 
 fn source_item_in(
-    source: &SourceDocument,
+    entry_id: &str,
+    bytes: &str,
+    path: Option<&str>,
     base: Option<u64>,
     format: EnvelopeFormat,
 ) -> SpokeResult<DocumentItem<'static>> {
-    let Some(suffix) = source.entry_id.strip_prefix(DOCUMENT_PREFIX) else {
+    let Some(suffix) = entry_id.strip_prefix(DOCUMENT_PREFIX) else {
         return SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
             message: format!("a {DOCUMENT_TYPE} entry id must start with {DOCUMENT_PREFIX}"),
@@ -3398,21 +3509,20 @@ fn source_item_in(
             )])),
         });
     };
-    if let SpokeResult::Reject(reject) = validate_source_id(&source.entry_id, suffix) {
+    if let SpokeResult::Reject(reject) = validate_source_id(entry_id, suffix) {
         return SpokeResult::Reject(reject);
     }
-    let entry = match source_entry(&source.entry_id) {
+    let entry = match source_entry(entry_id, path) {
         SpokeResult::Ok(entry) => entry,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     SpokeResult::Ok(DocumentItem {
-        item_id: source.entry_id.clone(),
+        item_id: entry_id.to_owned(),
         entry,
         collection: None,
         base,
         bytes: Some(
-            source_envelope_versioned(format.version(), &source.entry_id, source.bytes.as_bytes())
-                .into_bytes(),
+            source_envelope_versioned(format.version(), entry_id, bytes.as_bytes()).into_bytes(),
         ),
     })
 }
@@ -3447,8 +3557,14 @@ fn validate_source_id(entry_id: &str, suffix: &str) -> SpokeResult<()> {
     SpokeResult::Ok(())
 }
 
-/// The document entry the gate projects: a confirmed document with its own source anchor.
-fn source_entry(entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+/// The document entry the gate projects: a confirmed document with its own source anchor. A path,
+/// when the new contract carried one, rides in `source_anchor.extensions.mindcore.path`; without
+/// it the anchor is exactly the one an existing import declared.
+fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntry> {
+    let anchor_extensions = match path {
+        Some(path) => json!({"mindcore": {"path": path}}),
+        None => json!({"mindcore": {}}),
+    };
     match serde_json::from_value(json!({
         "schema_version": 1,
         "entry_id": entry_id,
@@ -3460,7 +3576,7 @@ fn source_entry(entry_id: &str) -> SpokeResult<KnowledgeEntry> {
         "source_anchor": {
             "schema_version": 1,
             "source_id": format!("docs/{entry_id}"),
-            "extensions": {"mindcore": {}},
+            "extensions": anchor_extensions,
         },
     })) {
         Ok(entry) => SpokeResult::Ok(entry),
@@ -3475,7 +3591,7 @@ fn source_entry(entry_id: &str) -> SpokeResult<KnowledgeEntry> {
 /// The committed documents in declared order, projected from the gate's own outcomes.
 fn admitted(
     receipt: &BatchReceipt,
-    sources: &[SourceDocument],
+    sources: &[DeclaredSource<'_>],
 ) -> SpokeResult<Vec<AdmittedDocument>> {
     let mut documents = Vec::with_capacity(receipt.committed.len());
     for committed in &receipt.committed {
@@ -3510,7 +3626,8 @@ fn admitted(
             entry_id: entry_id.clone(),
             version: *version,
             commit: commit.clone(),
-            digest: blake3::hash(source.bytes.as_bytes()).to_hex().to_string(),
+            digest: source.digest.clone(),
+            path: source.path.map(str::to_owned),
         });
     }
     SpokeResult::Ok(documents)
@@ -4304,7 +4421,13 @@ mod legacy_replay_tests {
             correction_round: 0,
         };
         // The earlier build's own write: the version 1 envelope through the same gate.
-        let legacy_items = match document_items(&import(), EnvelopeFormat::Legacy) {
+        let original = import();
+        let sources: Vec<DeclaredSource<'_>> = original
+            .documents
+            .iter()
+            .map(DeclaredSource::of_document)
+            .collect();
+        let legacy_items = match declared_items(&sources, EnvelopeFormat::Legacy) {
             SpokeResult::Ok(items) => items,
             SpokeResult::Reject(reject) => panic!("the legacy items were refused: {reject:?}"),
         };
@@ -4329,7 +4452,7 @@ mod legacy_replay_tests {
             SpokeResult::Ok(handle) => handle,
             SpokeResult::Reject(reject) => panic!("the reopened handle did not open: {reject:?}"),
         };
-        let replay = match reopened.import_documents(&import()).await {
+        let replay = match reopened.import_documents(&original).await {
             SpokeResult::Ok(replay) => replay,
             SpokeResult::Reject(reject) => panic!("the same input did not replay: {reject:?}"),
         };
@@ -5190,6 +5313,31 @@ mod role_call_tests {
             cancellation.parked(),
             0,
             "the mark drained the registration"
+        );
+    }
+}
+
+#[cfg(test)]
+mod source_anchor_tests {
+    use super::*;
+
+    fn entry(entry_id: &str, path: Option<&str>) -> Value {
+        match source_entry(entry_id, path) {
+            SpokeResult::Ok(entry) => serde_json::to_value(entry).expect("the entry encodes"),
+            SpokeResult::Reject(reject) => panic!("the source entry was refused: {reject:?}"),
+        }
+    }
+
+    #[test]
+    fn a_path_rides_in_the_anchor_and_an_absent_path_adds_none() {
+        assert_eq!(
+            entry("spec.notes", Some("notes/a.md"))["source_anchor"]["extensions"]["mindcore"],
+            json!({"path": "notes/a.md"})
+        );
+        assert_eq!(
+            entry("spec.notes", None)["source_anchor"]["extensions"]["mindcore"],
+            json!({}),
+            "the anchor an existing import declared has no path key"
         );
     }
 }

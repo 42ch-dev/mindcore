@@ -19,9 +19,10 @@ use std::sync::Arc;
 use mindcore_base::boundary::CallerId;
 use mindcore_runtime::ingest::methodology::Methodology;
 use mindcore_runtime::ingest::{
-    methodology, DocumentImport, DocumentImportResult, IngestManifest, IngestProviders,
-    IngestSource, PolicyBinding, PolicyDescriptor, ProposalOutcome, ProviderBinding,
-    RoleBindingDescriptor, SourceDocument, StartIngest, CHUNK_VERSION,
+    methodology, source_identity, DocumentImport, DocumentImportResult, IngestManifest,
+    IngestProviders, IngestSource, PolicyBinding, PolicyDescriptor, ProposalOutcome,
+    ProviderBinding, RoleBindingDescriptor, SourceDocument, SourceDocumentInput, StartIngest,
+    CHUNK_VERSION,
 };
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
@@ -297,6 +298,131 @@ fn two_documents() -> DocumentImport {
             },
         ],
     }
+}
+
+fn pathless(bytes: &str) -> SourceDocumentInput {
+    SourceDocumentInput {
+        bytes: bytes.to_owned(),
+        path: None,
+    }
+}
+
+#[test]
+fn equal_bytes_answer_one_source_identity() {
+    let identity = source_identity(PLAIN);
+    assert_eq!(
+        identity,
+        source_identity(PLAIN),
+        "equal bytes answer one entry id and digest"
+    );
+    assert_eq!(
+        identity.digest,
+        blake3::hash(PLAIN.as_bytes()).to_hex().to_string(),
+        "the digest is over the exact source bytes"
+    );
+    assert_eq!(
+        identity.entry_id,
+        format!("spec.{}", &identity.digest[..32]),
+        "the entry id is the reserved label and the content digest's leading 128 bits"
+    );
+    assert!(
+        identity.entry_id.len() <= 64,
+        "the store caps an entry id at 64 bytes"
+    );
+    assert_ne!(
+        source_identity(MARKDOWN).entry_id,
+        identity.entry_id,
+        "changed bytes are a new document"
+    );
+}
+
+#[tokio::test]
+async fn a_path_rides_in_the_anchor_and_a_pathless_import_keeps_the_existing_identity() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+
+    // The existing contract, unchanged: the caller names the derived id and sends no path.
+    let existing = ok(fixture
+        .handle
+        .import_documents(&DocumentImport {
+            batch_id: "source-identity".to_owned(),
+            correction_round: 0,
+            documents: vec![SourceDocument {
+                entry_id: identity.entry_id.clone(),
+                bytes: PLAIN.to_owned(),
+            }],
+        })
+        .await);
+
+    // The new contract without a path: the same request identity, receipt and document.
+    let pathless_import = ok(fixture
+        .handle
+        .import_source_documents("source-identity", &[pathless(PLAIN)])
+        .await);
+    assert_eq!(pathless_import.request_id, existing.request_id);
+    assert_eq!(
+        pathless_import.request_digest, existing.request_digest,
+        "an absent path moves no declared digest"
+    );
+    assert_eq!(pathless_import.documents, existing.documents);
+    assert_eq!(
+        pathless_import.documents[0].path, None,
+        "an absent path answers no path"
+    );
+
+    // The same key and bytes through the new contract replay the retained receipt.
+    let replay = ok(fixture
+        .handle
+        .import_source_documents("source-identity", &[pathless(PLAIN)])
+        .await);
+    assert_eq!(replay.receipt, pathless_import.receipt);
+    assert_eq!(replay.request_digest, pathless_import.request_digest);
+    assert_eq!(replay.documents, pathless_import.documents);
+
+    // A carried path is a display location on the anchor, not part of the entry id.
+    let carried = source_identity(MARKDOWN);
+    let written = ok(fixture
+        .handle
+        .import_source_documents(
+            "source-path",
+            &[SourceDocumentInput {
+                bytes: MARKDOWN.to_owned(),
+                path: Some("notes/plain.md".to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(written.receipt.state, BatchState::Committed);
+    assert_eq!(written.documents.len(), 1);
+    assert_eq!(written.documents[0].entry_id, carried.entry_id);
+    assert_eq!(written.documents[0].digest, carried.digest);
+    assert_eq!(
+        written.documents[0].path.as_deref(),
+        Some("notes/plain.md"),
+        "the admitted document carries the path it declared"
+    );
+    assert_eq!(
+        ok(fixture.handle.read_document(&carried.entry_id, 1).await).bytes,
+        MARKDOWN,
+        "the path never enters the pinned bytes"
+    );
+
+    // The path is part of the declared request: another path under the same key conflicts.
+    assert_eq!(
+        rejected(
+            fixture
+                .handle
+                .import_source_documents(
+                    "source-path",
+                    &[SourceDocumentInput {
+                        bytes: MARKDOWN.to_owned(),
+                        path: Some("notes/other.md".to_owned()),
+                    }],
+                )
+                .await
+        )
+        .code,
+        SpokeRejectCode::IdempotencyConflict
+    );
 }
 
 #[tokio::test]
@@ -1543,6 +1669,7 @@ async fn start_refuses_without_a_receipt_that_names_the_committed_documents() {
             version: 1,
             commit: "0".repeat(40),
             digest: "a".repeat(64),
+            path: None,
         });
     assert_eq!(
         rejected(fixture.handle.start_ingest(&extended).await).code,
