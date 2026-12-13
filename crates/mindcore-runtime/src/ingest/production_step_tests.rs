@@ -1,0 +1,1269 @@
+//! The production session driver over a real tenant authority, a real Mind store and the real
+//! document gate: scripted role answers through the public step and answer calls, a reopen after
+//! every call, replay and conflict, failed and malformed replies, revocation, freeze, abandonment,
+//! v1 ineligibility, nothing-to-infer documents, judgment revisions and multi-batch runs.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use mindcore_base::boundary::CallerId;
+use mindcore_sqlite::ingest as journal;
+use mindcore_sqlite::ingest::RunKey;
+use mindcore_sqlite::{MindStore, TenantDb};
+use serde_json::{json, Value};
+use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_schemas::Principal;
+use tempfile::TempDir;
+
+use crate::ingest::perspective::{
+    settle_claims, validate_claim_output, DocumentLeg, PinnedDocument, MAX_BATCH_ITEMS,
+};
+use crate::ingest::production_step::{
+    DocumentProgressState, IngestRole, IngestStatusView, IngestStep, ProductionStart, RoleReply,
+    RoleRequest,
+};
+use crate::ingest::SourceDocumentInput;
+use crate::minds::{self, CreateMind, ProfileInput};
+use crate::{Mind, TenantAuthorities, TenantRepos};
+
+const OWNER: &str = "caller_driver";
+const TENANT: &str = "acme";
+const DOC_A: &str = "# 观测记录 · 10 月 22 日\n观测：华山松结实良好。\n";
+const DOC_B: &str = "# 备忘 · 11 月 28 日\n补给船 11 月 28 日到站。\n";
+
+fn ok<T>(result: SpokeResult<T>) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
+    }
+}
+
+fn refused<T>(result: SpokeResult<T>) -> SpokeReject {
+    match result {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("expected a refusal"),
+    }
+}
+
+struct Fixture {
+    _dir: TempDir,
+    store: MindStore,
+    authority: Arc<TenantDb>,
+    repos: Arc<TenantRepos>,
+    principal: Principal,
+    mind: String,
+    profile: minds::MindProfile,
+    journal: PathBuf,
+    handle: Mind,
+}
+
+impl Fixture {
+    async fn open() -> Self {
+        let dir = TempDir::new().expect("a temporary authority root");
+        let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
+        let authority = ok(authorities.for_tenant(TENANT).await);
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        ok(repos.for_tenant(TENANT).await);
+        ok(crate::activation::activate(&authority.connection).await);
+        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+            .await
+            .expect("the authority store");
+        let caller = CallerId::new(OWNER);
+        let created = ok(minds::create(
+            &store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("Driver".to_owned()),
+                owner: caller.clone(),
+            },
+        )
+        .await);
+        let profile = ok(minds::save_profile(
+            &store,
+            &caller,
+            &created.id,
+            &ProfileInput {
+                name: "Wren".to_owned(),
+                tags: vec!["林务".to_owned()],
+                description: None,
+                aliases: vec![],
+            },
+        )
+        .await);
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER,
+            "extensions": {"mindcore": {"tenant": TENANT}},
+        }))
+        .expect("the host principal");
+        let journal = dir.path().join("journal");
+        std::fs::create_dir_all(&journal).expect("the journal medium");
+        let handle =
+            ok(
+                Mind::open_authenticated(&store, principal.clone(), created.id.as_str(), &repos)
+                    .await,
+            )
+            .with_journal_publisher(crate::journal_dir(journal.clone()));
+        Fixture {
+            _dir: dir,
+            store,
+            authority,
+            repos,
+            principal,
+            mind: created.id.as_str().to_owned(),
+            profile,
+            journal,
+            handle,
+        }
+    }
+
+    async fn reopen(&self) -> Mind {
+        ok(
+            Mind::open_authenticated(&self.store, self.principal.clone(), &self.mind, &self.repos)
+                .await,
+        )
+        .with_journal_publisher(crate::journal_dir(self.journal.clone()))
+    }
+
+    async fn import(&self, batch: &str, documents: &[&str]) -> crate::ingest::DocumentImportResult {
+        let sources: Vec<SourceDocumentInput> = documents
+            .iter()
+            .map(|bytes| SourceDocumentInput {
+                bytes: (*bytes).to_owned(),
+                path: None,
+            })
+            .collect();
+        ok(self.handle.import_source_documents(batch, &sources).await).result
+    }
+
+    async fn start(&self, run_id: &str, import: &crate::ingest::DocumentImportResult) -> Mind {
+        let handle = self.reopen().await;
+        ok(handle
+            .start_production(&ProductionStart {
+                run_id: run_id.to_owned(),
+                import: import.clone(),
+                source_note: None,
+            })
+            .await);
+        handle
+    }
+
+    async fn peer(&self, peer: &str) -> Mind {
+        let mut lease = self
+            .authority
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, \
+              context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
+             SELECT ?, space_id, subject_id, ?, capabilities_json, context_ids_json, \
+                    shared_access, expires_at, revoked_at, revision, created_at \
+             FROM memory_grants WHERE space_id = ? AND principal_id = ?",
+        )
+        .bind(format!("grt_{peer}"))
+        .bind(peer)
+        .bind(&self.mind)
+        .bind(OWNER)
+        .execute(&mut *lease)
+        .await
+        .expect("the peer's grant");
+        drop(lease);
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": peer,
+            "extensions": {"mindcore": {"tenant": TENANT}},
+        }))
+        .expect("the peer principal");
+        ok(Mind::open_authenticated(&self.store, principal, &self.mind, &self.repos).await)
+            .with_journal_publisher(crate::journal_dir(self.journal.clone()))
+    }
+
+    async fn execute(&self, sql: &'static str) {
+        sqlx::query(sql)
+            .bind(&self.mind)
+            .execute(
+                &mut *self
+                    .authority
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("the tenant's connection"),
+            )
+            .await
+            .expect("the fixture statement");
+    }
+}
+
+fn payload(request: &RoleRequest) -> Value {
+    serde_json::from_str(&request.payload).expect("a JSON payload")
+}
+
+/// The scripted host: a valid answer for every role, derived from the payload the library sent.
+fn scripted(request: &RoleRequest) -> RoleReply {
+    let payload = payload(request);
+    match request.role {
+        IngestRole::Access => {
+            let head = payload["document_head"].as_str().unwrap_or_default();
+            if head.contains("观测记录") {
+                RoleReply::Output(json!({
+                    "access": "experienced",
+                    "anchors": ["观测：华山松结实良好。"],
+                    "date_quote": "观测记录 · 10 月 22 日",
+                }))
+            } else {
+                RoleReply::Output(json!({
+                    "access": "experienced",
+                    "anchors": ["补给船 11 月 28 日到站。"],
+                    "date_quote": "备忘 · 11 月 28 日",
+                }))
+            }
+        }
+        IngestRole::Extractor => {
+            let chunk = payload["chunk_text"].as_str().unwrap_or_default();
+            if chunk.contains("观测：") {
+                RoleReply::Output(json!({ "claims": [{
+                    "family": "memory",
+                    "kind": "observation",
+                    "text": "华山松结实良好。",
+                    "as_of": "10 月 22 日",
+                    "facts": ["观测：华山松结实良好。"],
+                    "prior": [],
+                }] }))
+            } else if chunk.contains("补给船") {
+                RoleReply::Output(json!({ "claims": [{
+                    "family": "knowledge",
+                    "kind": "observation",
+                    "text": "补给船 11 月 28 日到站。",
+                    "as_of": "11 月 28 日",
+                    "facts": ["补给船 11 月 28 日到站。"],
+                    "prior": [],
+                }] }))
+            } else {
+                RoleReply::Output(json!({ "claims": [] }))
+            }
+        }
+        IngestRole::Reviewer if request.document_id.is_none() => {
+            let judged = payload["judgments"].as_array().cloned().unwrap_or_default();
+            RoleReply::Output(
+                json!({ "decisions": judged.iter().enumerate().map(|(index, _)| {
+                json!({ "index": index, "action": "accept", "reason": "supported" })
+            }).collect::<Vec<_>>() }),
+            )
+        }
+        IngestRole::Reviewer => {
+            let claims = payload["claims"].as_array().cloned().unwrap_or_default();
+            RoleReply::Output(
+                json!({ "decisions": claims.iter().enumerate().map(|(index, _)| {
+                json!({ "index": index, "action": "accept", "reason": "supported" })
+            }).collect::<Vec<_>>() }),
+            )
+        }
+        IngestRole::Synthesis => RoleReply::Output(json!({ "judgments": [] })),
+    }
+}
+
+/// Drive one run with the scripted host, reopening the handle after every call.
+async fn drive(
+    fixture: &Fixture,
+    mut handle: Mind,
+    run_id: &str,
+) -> (Mind, crate::ingest::IngestStatusView) {
+    for _ in 0..200 {
+        let step = ok(handle.ingest_step(run_id).await);
+        handle = fixture.reopen().await;
+        match step {
+            IngestStep::Finished(status) => return (handle, status),
+            IngestStep::Needs(request) => {
+                let reply = scripted(&request);
+                ok(handle.ingest_answer(run_id, &request.call_id, &reply).await);
+                handle = fixture.reopen().await;
+            }
+        }
+    }
+    panic!("the run did not finish inside the scripted bound");
+}
+
+#[tokio::test]
+async fn a_scripted_run_completes_and_reopens_after_every_call() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.driver", &[DOC_A, DOC_B]).await;
+    let handle = fixture.start("run.driver", &import).await;
+    let (handle, status) = drive(&fixture, handle, "run.driver").await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    assert_eq!(status.total_documents, 2);
+    assert_eq!(status.settled_documents, 2);
+    assert!(status
+        .documents
+        .iter()
+        .all(|document| document.state == DocumentProgressState::Settled));
+
+    let contributions = ok(handle.run_contributions("run.driver").await);
+    assert_eq!(contributions.memory_record_ids.len(), 1);
+    assert_eq!(contributions.knowledge_entry_ids.len(), 1);
+    assert!(contributions.cognition_append_seqs.is_empty());
+
+    let runs = ok(handle.list_ingest_runs().await);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].run_id, "run.driver");
+    assert_eq!(runs[0].state, journal::STATE_COMPLETED);
+    assert_eq!(
+        runs[0].methodology,
+        journal::PERSPECTIVE_METHODOLOGY_VERSION
+    );
+    assert_eq!(runs[0].settled_documents, 2);
+}
+
+#[tokio::test]
+async fn an_answered_call_replays_and_a_divergent_reply_conflicts() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.replay", &[DOC_A]).await;
+    let handle = fixture.start("run.replay", &import).await;
+    let first = match ok(handle.ingest_step("run.replay").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with a role call"),
+    };
+    let reply = scripted(&first);
+    let next = ok(handle
+        .ingest_answer("run.replay", &first.call_id, &reply)
+        .await);
+    // The same call and reply replays the same next step without a second checkpoint.
+    let replayed = ok(handle
+        .ingest_answer("run.replay", &first.call_id, &reply)
+        .await);
+    assert_eq!(next, replayed);
+    let divergent = RoleReply::Output(json!({
+        "access": "none",
+        "anchors": [],
+        "date_quote": null,
+    }));
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer("run.replay", &first.call_id, &divergent)
+                .await
+        )
+        .code,
+        SpokeRejectCode::IdempotencyConflict
+    );
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer("run.replay", "call_unknown", &reply)
+                .await
+        )
+        .code,
+        SpokeRejectCode::InvalidInput
+    );
+}
+
+#[tokio::test]
+async fn failed_and_malformed_replies_are_asked_again_and_leave_the_document_uncertain() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.failure", &[DOC_A]).await;
+    let handle = fixture.start("run.failure", &import).await;
+    let access = match ok(handle.ingest_step("run.failure").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with an access call"),
+    };
+    // A failed reply writes no checkpoint: the next step asks the same call again.
+    let after_failure = ok(handle
+        .ingest_answer(
+            "run.failure",
+            &access.call_id,
+            &RoleReply::Failed("timeout".to_owned()),
+        )
+        .await);
+    let asked_again = match after_failure {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("a failed reply is not terminal"),
+    };
+    assert_eq!(asked_again.call_id, access.call_id);
+    let uncertain = ok(handle.ingest_status_view("run.failure").await);
+    assert_eq!(
+        uncertain.documents[0].state,
+        DocumentProgressState::Uncertain
+    );
+
+    // A malformed reply refuses before a checkpoint; the same call is still owed.
+    let malformed = RoleReply::Output(json!({ "access": "experienced" }));
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer("run.failure", &access.call_id, &malformed)
+                .await
+        )
+        .code,
+        SpokeRejectCode::InvalidInput
+    );
+    let still_owed = match ok(handle.ingest_step("run.failure").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the document is still undecided"),
+    };
+    assert_eq!(still_owed.call_id, access.call_id);
+
+    // A valid answer then settles the document normally.
+    let reply = scripted(&still_owed);
+    let after_answer = ok(handle
+        .ingest_answer("run.failure", &still_owed.call_id, &reply)
+        .await);
+    assert!(matches!(after_answer, IngestStep::Needs(_)));
+    let status = ok(handle.ingest_status_view("run.failure").await);
+    assert_ne!(status.documents[0].state, DocumentProgressState::Uncertain);
+}
+
+#[tokio::test]
+async fn a_revoked_or_frozen_caller_is_refused_before_a_write() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.denied", &[DOC_A]).await;
+    let handle = fixture.start("run.denied", &import).await;
+    let access = match ok(handle.ingest_step("run.denied").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with an access call"),
+    };
+
+    fixture
+        .execute("UPDATE memory_grants SET revoked_at = '2026-12-01T00:00:00Z' WHERE space_id = ?")
+        .await;
+    assert_eq!(
+        refused(handle.ingest_step("run.denied").await).code,
+        SpokeRejectCode::NotAuthorized
+    );
+    fixture
+        .execute("UPDATE memory_grants SET revoked_at = NULL WHERE space_id = ?")
+        .await;
+
+    fixture
+        .execute("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
+        .await;
+    let reply = scripted(&access);
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer("run.denied", &access.call_id, &reply)
+                .await
+        )
+        .code,
+        SpokeRejectCode::SpaceFrozen
+    );
+    fixture
+        .execute("UPDATE memory_spaces SET status = 'active' WHERE space_id = ?")
+        .await;
+    // Nothing was checkpointed, so the same call can still be answered once writable.
+    ok(handle
+        .ingest_answer("run.denied", &access.call_id, &reply)
+        .await);
+}
+
+#[tokio::test]
+async fn an_abandoned_run_is_terminal_and_a_peer_cannot_read_or_seize_it() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.abandon", &[DOC_A]).await;
+    let _handle = fixture.start("run.abandon", &import).await;
+    ok(journal::abandon_run_offline(
+        &fixture.authority.connection,
+        RunKey {
+            space_id: &fixture.mind,
+            requester: OWNER,
+            run_id: "run.abandon",
+        },
+    )
+    .await);
+    let reopened = fixture.reopen().await;
+    let status = match ok(reopened.ingest_step("run.abandon").await) {
+        IngestStep::Finished(status) => status,
+        IngestStep::Needs(_) => panic!("an abandoned run is terminal"),
+    };
+    assert_eq!(status.state, "failed");
+
+    let peer = fixture.peer("p_peer").await;
+    assert_eq!(
+        refused(peer.ingest_step("run.abandon").await).code,
+        SpokeRejectCode::NotFound
+    );
+    // The abandoned run released the one-open-run guard: another authorized caller may start,
+    // under its own import receipt.
+    let peer_sources: Vec<SourceDocumentInput> = vec![SourceDocumentInput {
+        bytes: DOC_B.to_owned(),
+        path: None,
+    }];
+    let peer_import = ok(peer
+        .import_source_documents("batch.peer", &peer_sources)
+        .await)
+    .result;
+    ok(peer
+        .start_production(&ProductionStart {
+            run_id: "run.abandon".to_owned(),
+            import: peer_import,
+            source_note: None,
+        })
+        .await);
+    assert_eq!(
+        refused(
+            reopened
+                .start_production(&ProductionStart {
+                    run_id: "run.driver-second".to_owned(),
+                    import: import.clone(),
+                    source_note: None,
+                })
+                .await
+        )
+        .details
+        .and_then(|details| details
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned)),
+        Some(journal::RUN_IN_PROGRESS.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_v1_run_is_not_a_production_run() {
+    let fixture = Fixture::open().await;
+    let manifest = json!({ "methodology_version": "mindcore-ingest-v1" });
+    let digest = ok(spoke_operations::jcs_sha256_hex(&manifest));
+    let chunks = vec![journal::IngestChunk {
+        chunk_id: "chunk.v1".to_owned(),
+        document_id: format!("spec.{}", "a".repeat(32)),
+        version: 1,
+        ordinal: 0,
+        start: 0,
+        end: 4,
+        digest: "a".repeat(64),
+        state: journal::STATE_DECLARED.to_owned(),
+        extractor_digest: None,
+        reviewer_digest: None,
+        reason: None,
+    }];
+    ok(journal::start(
+        &fixture.authority.connection,
+        &fixture.mind,
+        OWNER,
+        "run.v1",
+        &manifest,
+        &digest,
+        chunks,
+    )
+    .await);
+    assert_eq!(
+        refused(fixture.handle.ingest_step("run.v1").await).code,
+        SpokeRejectCode::InvalidInput
+    );
+}
+
+#[tokio::test]
+async fn nothing_to_infer_closes_with_an_empty_judgment_batch() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.nothing", &[DOC_B]).await;
+    let handle = fixture.start("run.nothing", &import).await;
+    let mut handle = handle;
+    // The access decision is the only document call; its receipt-less answer skips the chunk legs.
+    let access = match ok(handle.ingest_step("run.nothing").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with an access call"),
+    };
+    assert_eq!(access.role, IngestRole::Access);
+    let none = RoleReply::Output(json!({
+        "access": "none",
+        "anchors": [],
+        "date_quote": null,
+    }));
+    let next = match ok(handle
+        .ingest_answer("run.nothing", &access.call_id, &none)
+        .await)
+    {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the judgment leg still runs"),
+    };
+    assert_eq!(next.role, IngestRole::Synthesis);
+    let empty = RoleReply::Output(json!({ "judgments": [] }));
+    let review = match ok(handle
+        .ingest_answer("run.nothing", &next.call_id, &empty)
+        .await)
+    {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("an empty synthesis still has its review"),
+    };
+    assert_eq!(review.role, IngestRole::Reviewer);
+    assert!(review.document_id.is_none());
+    let decisions = RoleReply::Output(json!({ "decisions": [] }));
+    let status = match ok(handle
+        .ingest_answer("run.nothing", &review.call_id, &decisions)
+        .await)
+    {
+        IngestStep::Finished(status) => status,
+        IngestStep::Needs(_) => panic!("the run has no work left"),
+    };
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    assert_eq!(
+        status.documents[0].state,
+        DocumentProgressState::NothingToInfer
+    );
+    let contributions = ok(handle.run_contributions("run.nothing").await);
+    assert!(contributions.memory_record_ids.is_empty());
+    assert!(contributions.knowledge_entry_ids.is_empty());
+    assert!(contributions.cognition_append_seqs.is_empty());
+    handle = fixture.reopen().await;
+    assert_eq!(
+        ok(handle.ingest_step("run.nothing").await),
+        IngestStep::Finished(status)
+    );
+}
+
+#[tokio::test]
+async fn more_than_one_batch_of_settled_items_takes_several_synthesis_calls() {
+    let fixture = Fixture::open().await;
+    // The run reads the receipt-less document; the prior items of the same run were settled
+    // against the other pinned document and are journaled as its earlier work.
+    let run_import = fixture.import("batch.many.run", &[DOC_B]).await;
+    let prior_import = fixture.import("batch.many.prior", &[DOC_A]).await;
+    let handle = fixture.start("run.many", &run_import).await;
+    let run = match journal::status(
+        &fixture.authority.connection,
+        &fixture.mind,
+        OWNER,
+        "run.many",
+    )
+    .await
+    {
+        SpokeResult::Ok(Some(run)) => run,
+        other => panic!("the run reads back: {other:?}"),
+    };
+    let run_chunk = run.chunks[0].chunk_id.clone();
+    let document = prior_import
+        .documents
+        .first()
+        .expect("the prior document")
+        .clone();
+    let bytes = DOC_A.to_owned();
+    let digest = blake3::hash(bytes.as_bytes()).to_hex().to_string();
+    let chunk = journal::IngestChunk {
+        chunk_id: "chunk.prior".to_owned(),
+        document_id: document.entry_id.clone(),
+        version: document.version,
+        ordinal: 0,
+        start: 0,
+        end: DOC_A.len() as u64,
+        digest: blake3::hash(DOC_A.as_bytes()).to_hex().to_string(),
+        state: journal::STATE_DECLARED.to_owned(),
+        extractor_digest: None,
+        reviewer_digest: None,
+        reason: None,
+    };
+    let access = ok(crate::ingest::perspective::validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["观测：华山松结实良好。"],
+            "date_quote": "观测记录 · 10 月 22 日",
+        }),
+        DOC_A,
+    ));
+    let pin = PinnedDocument {
+        document_id: &document.entry_id,
+        version: document.version,
+        digest: &digest,
+        bytes: DOC_A,
+    };
+    let leg = DocumentLeg {
+        document: pin,
+        chunk: &chunk,
+        access: &access,
+    };
+    let reply = json!({ "claims": [{
+        "family": "knowledge",
+        "kind": "observation",
+        "text": "华山松结实良好。",
+        "as_of": "10 月 22 日",
+        "facts": ["观测：华山松结实良好。"],
+        "prior": [],
+    }] });
+    let validated = ok(validate_claim_output(&reply, &leg, &[]));
+    let review =
+        json!({ "decisions": [{ "index": 0, "action": "accept", "reason": "supported" }] });
+    let reviewed = ok(crate::ingest::perspective::validate_claim_review(
+        &review, &validated,
+    ));
+    for index in 0..=MAX_BATCH_ITEMS {
+        let synthetic = journal::IngestChunk {
+            chunk_id: format!("chunk.prior.{index:04}"),
+            ..chunk.clone()
+        };
+        let synthetic_leg = DocumentLeg {
+            document: pin,
+            chunk: &synthetic,
+            access: &access,
+        };
+        let settled = ok(settle_claims(
+            &handle,
+            RunKey {
+                space_id: &fixture.mind,
+                requester: OWNER,
+                run_id: "run.many",
+            },
+            &fixture.profile.subject_id,
+            &synthetic_leg,
+            &reviewed,
+        )
+        .await);
+        ok(journal::record_proposal(
+            &fixture.authority.connection,
+            RunKey {
+                space_id: &fixture.mind,
+                requester: OWNER,
+                run_id: "run.many",
+            },
+            &journal::ProposalRow {
+                proposal_id: format!("p{index:04}"),
+                chunk_id: run_chunk.clone(),
+                claim_index: u32::try_from(index).expect("a bounded claim index"),
+                kind: "observation".to_owned(),
+                text: "华山松结实良好。".to_owned(),
+                anchor: json!({
+                    "document_id": document.entry_id,
+                    "version": document.version,
+                    "chunk_id": synthetic.chunk_id,
+                    "byte_start": 0,
+                    "byte_end": 4,
+                    "digest": digest,
+                }),
+                extractor_digest: "0".repeat(64),
+                reviewer_digest: Some("1".repeat(64)),
+                action: Some("accept".to_owned()),
+                reviewer_reason: Some("supported".to_owned()),
+                outcome: journal::STATE_COMMITTED.to_owned(),
+                detail: None,
+                retryable: false,
+                candidate_id: None,
+                capture_receipt_id: None,
+                review_receipt_id: None,
+                record_ids: vec![settled[0].item_id.clone()],
+                decision: None,
+            },
+        )
+        .await);
+    }
+
+    let mut synthesis_calls = 0;
+    let mut access_answered = false;
+    for _ in 0..10 {
+        let step = ok(handle.ingest_step("run.many").await);
+        match step {
+            IngestStep::Finished(status) => {
+                assert_eq!(status.state, journal::STATE_COMPLETED);
+                assert_eq!(synthesis_calls, 2, "257 items take two bounded batches");
+                let contributions = ok(handle.run_contributions("run.many").await);
+                assert_eq!(contributions.knowledge_entry_ids.len(), MAX_BATCH_ITEMS + 1);
+                return;
+            }
+            IngestStep::Needs(request) => match request.role {
+                IngestRole::Access => {
+                    assert!(!access_answered);
+                    access_answered = true;
+                    let none = RoleReply::Output(json!({
+                        "access": "none",
+                        "anchors": [],
+                        "date_quote": null,
+                    }));
+                    ok(handle
+                        .ingest_answer("run.many", &request.call_id, &none)
+                        .await);
+                }
+                IngestRole::Synthesis => {
+                    synthesis_calls += 1;
+                    let empty = RoleReply::Output(json!({ "judgments": [] }));
+                    let next = ok(handle
+                        .ingest_answer("run.many", &request.call_id, &empty)
+                        .await);
+                    if let IngestStep::Needs(review) = next {
+                        assert!(review.document_id.is_none());
+                        let decisions = RoleReply::Output(json!({ "decisions": [] }));
+                        ok(handle
+                            .ingest_answer("run.many", &review.call_id, &decisions)
+                            .await);
+                    }
+                }
+                other => panic!("the run has no document work left: {other:?}"),
+            },
+        }
+    }
+    panic!("the run did not finish");
+}
+
+/// Script the synthesis reply from the batch it reads, keeping every other role scripted.
+fn scripted_judgments(request: &RoleRequest, judgments: impl FnOnce(&Value) -> Value) -> RoleReply {
+    if request.role == IngestRole::Synthesis {
+        return RoleReply::Output(judgments(&payload(request)));
+    }
+    scripted(request)
+}
+
+/// Drive one run, scripting its synthesis from the payload it reads.
+async fn drive_with(
+    fixture: &Fixture,
+    handle: Mind,
+    run_id: &str,
+    judgments: impl Fn(&Value) -> Value,
+) -> (Mind, IngestStatusView) {
+    let mut handle = handle;
+    for _ in 0..200 {
+        let step = ok(handle.ingest_step(run_id).await);
+        handle = fixture.reopen().await;
+        match step {
+            IngestStep::Finished(status) => return (handle, status),
+            IngestStep::Needs(request) => {
+                let reply = scripted_judgments(&request, &judgments);
+                ok(handle.ingest_answer(run_id, &request.call_id, &reply).await);
+                handle = fixture.reopen().await;
+            }
+        }
+    }
+    panic!("the run did not finish");
+}
+
+async fn carrier_records_of(handle: &Mind) -> Vec<Value> {
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    mindcore_base::cognition::carrier_records(&carrier)
+}
+
+#[tokio::test]
+async fn a_judgment_settles_and_a_later_run_revises_it_without_rewriting_the_first() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judgment.a", &[DOC_A]).await;
+    let handle = fixture.start("run.judgment.a", &import).await;
+    let (handle, status) = drive_with(&fixture, handle, "run.judgment.a", |batch| {
+        let id = batch["batch_items"][0]["id"]
+            .as_str()
+            .expect("a batch item");
+        json!({ "judgments": [{
+            "target": "north_slope",
+            "statement": "北坡幼苗需要防鼠。",
+            "as_of": "10 月 22 日",
+            "supersedes": null,
+            "evidence": [id],
+        }] })
+    })
+    .await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    let contributions = ok(handle.run_contributions("run.judgment.a").await);
+    assert_eq!(contributions.cognition_append_seqs, [0]);
+    assert!(contributions.revised_cognition_append_seqs.is_empty());
+    let first = carrier_records_of(&handle).await;
+    assert_eq!(first.len(), 1);
+    let first_record = first[0].clone();
+
+    let import = fixture.import("batch.judgment.b", &[DOC_B]).await;
+    let handle = fixture.start("run.judgment.b", &import).await;
+    let (handle, status) = drive_with(&fixture, handle, "run.judgment.b", |batch| {
+        let id = batch["batch_items"][0]["id"]
+            .as_str()
+            .expect("a batch item");
+        let current = batch["current_judgments"][0]["id"]
+            .as_str()
+            .expect("the current judgment");
+        json!({ "judgments": [{
+            "target": "north_slope",
+            "statement": "北坡幼苗需要防鼠网。",
+            "as_of": "11 月 28 日",
+            "supersedes": current,
+            "evidence": [id],
+        }] })
+    })
+    .await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    let contributions = ok(handle.run_contributions("run.judgment.b").await);
+    assert_eq!(contributions.cognition_append_seqs, [1]);
+    assert_eq!(contributions.revised_cognition_append_seqs, [1]);
+    let records = carrier_records_of(&handle).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records[0], first_record,
+        "the earlier record stays byte-identical"
+    );
+}
+
+#[tokio::test]
+async fn a_claim_citing_an_unsettled_item_or_quoting_a_missing_fact_is_refused() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.negatives", &[DOC_A]).await;
+    let handle = fixture.start("run.negatives", &import).await;
+    let mut answered_access = false;
+    let mut extractor = None;
+    for _ in 0..20 {
+        let step = ok(handle.ingest_step("run.negatives").await);
+        match step {
+            IngestStep::Finished(_) => panic!("the run is not finished"),
+            IngestStep::Needs(request) => match request.role {
+                IngestRole::Access => {
+                    let reply = scripted(&request);
+                    ok(handle
+                        .ingest_answer("run.negatives", &request.call_id, &reply)
+                        .await);
+                    answered_access = true;
+                }
+                IngestRole::Extractor if extractor.is_none() => {
+                    assert!(answered_access);
+                    extractor = Some(request.clone());
+                    // A prior this Mind never settled is refused before any checkpoint.
+                    let unsettled = RoleReply::Output(json!({ "claims": [{
+                        "family": "memory",
+                        "kind": "observation",
+                        "text": "一条声称",
+                        "as_of": "10 月 22 日",
+                        "facts": ["观测：华山松结实良好。"],
+                        "prior": ["ing_unknown"],
+                    }] }));
+                    assert_eq!(
+                        refused(
+                            handle
+                                .ingest_answer("run.negatives", &request.call_id, &unsettled)
+                                .await
+                        )
+                        .code,
+                        SpokeRejectCode::InvalidInput
+                    );
+                    // A fact absent from the chunk is refused the same way.
+                    let missing = RoleReply::Output(json!({ "claims": [{
+                        "family": "memory",
+                        "kind": "observation",
+                        "text": "一条声称",
+                        "as_of": "10 月 22 日",
+                        "facts": ["并不存在的一句话。"],
+                        "prior": [],
+                    }] }));
+                    assert_eq!(
+                        refused(
+                            handle
+                                .ingest_answer("run.negatives", &request.call_id, &missing)
+                                .await
+                        )
+                        .code,
+                        SpokeRejectCode::InvalidInput
+                    );
+                    // The same call still accepts a supported claim afterwards.
+                    let valid = scripted(&request);
+                    ok(handle
+                        .ingest_answer("run.negatives", &request.call_id, &valid)
+                        .await);
+                }
+                _ => {
+                    let reply = scripted(&request);
+                    ok(handle
+                        .ingest_answer("run.negatives", &request.call_id, &reply)
+                        .await);
+                }
+            },
+        }
+        let status = ok(handle.ingest_status_view("run.negatives").await);
+        if status.state == journal::STATE_COMPLETED {
+            return;
+        }
+    }
+    panic!("the run did not finish");
+}
+
+#[tokio::test]
+async fn more_than_one_hundred_twenty_eight_current_judgments_keep_the_newest() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.current", &[DOC_A]).await;
+    let mut targets: Vec<String> = Vec::new();
+    for round in 0..5 {
+        let run_id = format!("run.current.{round}");
+        let handle = fixture.start(&run_id, &import).await;
+        let (handle, status) = drive_with(&fixture, handle, &run_id, |batch| {
+            let id = batch["batch_items"][0]["id"]
+                .as_str()
+                .expect("the run's one item");
+            let judgments: Vec<Value> = (0..32)
+                .map(|index| {
+                    json!({
+                        "target": format!("target_{round}_{index}"),
+                        "statement": format!("第 {round} 轮判断 {index}。"),
+                        "as_of": "10 月 22 日",
+                        "supersedes": null,
+                        "evidence": [id],
+                    })
+                })
+                .collect();
+            json!({ "judgments": judgments })
+        })
+        .await;
+        assert_eq!(status.state, journal::STATE_COMPLETED);
+        let contributions = ok(handle.run_contributions(&run_id).await);
+        assert_eq!(contributions.cognition_append_seqs.len(), 32);
+        for index in 0..32 {
+            targets.push(format!("target_{round}_{index}"));
+        }
+    }
+    assert_eq!(targets.len(), 160);
+
+    // A sixth run reads the current judgments the synthesis payload carries.
+    let handle = fixture.start("run.current.6", &import).await;
+    let mut seen: Option<Value> = None;
+    let handle = handle;
+    for _ in 0..20 {
+        let step = ok(handle.ingest_step("run.current.6").await);
+        match step {
+            IngestStep::Finished(status) => {
+                assert_eq!(status.state, journal::STATE_COMPLETED);
+                let payload = seen.expect("the synthesis payload was read");
+                let current = payload["current_judgments"]
+                    .as_array()
+                    .expect("current judgments");
+                assert_eq!(current.len(), 128, "the newest 128 are kept");
+                assert_eq!(
+                    current[0]["target"], "target_1_0",
+                    "the oldest 32 fall outside the bound"
+                );
+                assert_eq!(
+                    current[127]["target"], "target_4_31",
+                    "the newest judgment stays last in carrier order"
+                );
+                return;
+            }
+            IngestStep::Needs(request) => {
+                if request.role == IngestRole::Synthesis {
+                    seen = Some(payload(&request));
+                    let empty = RoleReply::Output(json!({ "judgments": [] }));
+                    let next = ok(handle
+                        .ingest_answer("run.current.6", &request.call_id, &empty)
+                        .await);
+                    if let IngestStep::Needs(review) = next {
+                        let decisions = RoleReply::Output(json!({ "decisions": [] }));
+                        ok(handle
+                            .ingest_answer("run.current.6", &review.call_id, &decisions)
+                            .await);
+                    }
+                } else {
+                    let reply = scripted(&request);
+                    ok(handle
+                        .ingest_answer("run.current.6", &request.call_id, &reply)
+                        .await);
+                }
+            }
+        }
+    }
+    panic!("the run did not finish");
+}
+
+#[tokio::test]
+async fn the_public_step_exposes_the_closed_role_schemas_and_roles() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.schemas", &[DOC_A]).await;
+    let handle = fixture.start("run.schemas", &import).await;
+    let handle = handle;
+    let mut saw_extractor = false;
+    let mut saw_reviewer = false;
+    for _ in 0..20 {
+        let step = ok(handle.ingest_step("run.schemas").await);
+        match step {
+            IngestStep::Finished(_) => break,
+            IngestStep::Needs(request) => {
+                match request.role {
+                    crate::ingest::IngestRole::Access => {
+                        assert_eq!(
+                            request.output_schema,
+                            *crate::ingest::perspective::access_schema()
+                        );
+                        assert!(!request.system_prompt.is_empty());
+                    }
+                    crate::ingest::IngestRole::Extractor => {
+                        saw_extractor = true;
+                        assert_eq!(
+                            request.output_schema,
+                            *crate::ingest::perspective::claim_schema(),
+                            "the extractor answers the claim schema"
+                        );
+                        assert_eq!(
+                            request.system_prompt,
+                            crate::ingest::perspective::DOCUMENTS_PROMPT
+                        );
+                    }
+                    crate::ingest::IngestRole::Reviewer if request.document_id.is_some() => {
+                        saw_reviewer = true;
+                        assert_eq!(
+                            request.output_schema,
+                            *crate::ingest::perspective::claim_review_schema(),
+                            "the documents reviewer answers the decision schema"
+                        );
+                        assert_ne!(
+                            request.output_schema,
+                            *crate::ingest::perspective::claim_schema(),
+                            "the reviewer never answers the extractor schema"
+                        );
+                        assert_eq!(
+                            request.system_prompt,
+                            crate::ingest::perspective::CLAIM_REVIEW_PROMPT
+                        );
+                    }
+                    _ => {}
+                }
+                let reply = scripted(&request);
+                ok(handle
+                    .ingest_answer("run.schemas", &request.call_id, &reply)
+                    .await);
+            }
+        }
+    }
+    assert!(saw_extractor && saw_reviewer);
+}
+
+#[tokio::test]
+async fn a_frozen_mind_refuses_a_replay_without_writing() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.frozen", &[DOC_A]).await;
+    let handle = fixture.start("run.frozen", &import).await;
+    let access = match ok(handle.ingest_step("run.frozen").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with an access call"),
+    };
+    let reply = scripted(&access);
+    ok(handle
+        .ingest_answer("run.frozen", &access.call_id, &reply)
+        .await);
+    let before: (i64, Option<String>) =
+        sqlx::query_as("SELECT COUNT(*), MAX(access_digest) FROM ingest_chunks WHERE space_id = ?")
+            .bind(&fixture.mind)
+            .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+            .await
+            .expect("the checkpoint digest");
+
+    fixture
+        .execute("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
+        .await;
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer("run.frozen", &access.call_id, &reply)
+                .await
+        )
+        .code,
+        SpokeRejectCode::SpaceFrozen
+    );
+    assert_eq!(
+        refused(handle.ingest_step("run.frozen").await).code,
+        SpokeRejectCode::SpaceFrozen
+    );
+    let after: (i64, Option<String>) =
+        sqlx::query_as("SELECT COUNT(*), MAX(access_digest) FROM ingest_chunks WHERE space_id = ?")
+            .bind(&fixture.mind)
+            .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+            .await
+            .expect("the checkpoint digest");
+    assert_eq!(before, after, "a frozen replay writes nothing");
+
+    fixture
+        .execute("UPDATE memory_spaces SET status = 'active' WHERE space_id = ?")
+        .await;
+    // Once writable, the same reply replays and the run continues.
+    assert!(matches!(
+        ok(handle
+            .ingest_answer("run.frozen", &access.call_id, &reply)
+            .await),
+        IngestStep::Needs(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_corrupt_checkpoint_answers_an_error_instead_of_asking_again() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.corrupt", &[DOC_A]).await;
+    let handle = fixture.start("run.corrupt", &import).await;
+    let access = match ok(handle.ingest_step("run.corrupt").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with an access call"),
+    };
+    ok(handle
+        .ingest_answer("run.corrupt", &access.call_id, &scripted(&access))
+        .await);
+    let original: Option<String> =
+        sqlx::query_scalar("SELECT access_digest FROM ingest_chunks WHERE space_id = ?")
+            .bind(&fixture.mind)
+            .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+            .await
+            .expect("the journal row");
+    assert!(original.is_some(), "the answer wrote its digest");
+    fixture
+        .execute("UPDATE ingest_chunks SET access_digest = '0000000000000000000000000000000000000000000000000000000000000000' WHERE space_id = ?")
+        .await;
+    assert_eq!(
+        refused(handle.ingest_step("run.corrupt").await).code,
+        SpokeRejectCode::InternalError
+    );
+    assert_eq!(
+        refused(handle.ingest_status_view("run.corrupt").await).code,
+        SpokeRejectCode::InternalError,
+        "status refuses the same corrupt row the step refuses"
+    );
+    // The damaged digest is repaired to the one the first answer wrote; the run then continues.
+    sqlx::query("UPDATE ingest_chunks SET access_digest = ? WHERE space_id = ?")
+        .bind(original)
+        .bind(&fixture.mind)
+        .execute(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+        .await
+        .expect("repair the digest");
+    // Answer both chunks' extractor calls: the heading yields no claim, the fact line does.
+    for _ in 0..2 {
+        let extractor = match ok(handle.ingest_step("run.corrupt").await) {
+            IngestStep::Needs(request) => request,
+            IngestStep::Finished(_) => panic!("the extractor is owed"),
+        };
+        assert_eq!(extractor.role, crate::ingest::IngestRole::Extractor);
+        ok(handle
+            .ingest_answer("run.corrupt", &extractor.call_id, &scripted(&extractor))
+            .await);
+    }
+    fixture
+        .execute("UPDATE ingest_chunks SET extractor_digest = '0000000000000000000000000000000000000000000000000000000000000000' WHERE space_id = ?")
+        .await;
+    assert_eq!(
+        refused(handle.ingest_step("run.corrupt").await).code,
+        SpokeRejectCode::InternalError
+    );
+}
+
+#[tokio::test]
+async fn a_retryable_settlement_is_retried_before_the_run_finishes() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.retry", &[DOC_A]).await;
+    let handle = fixture.start("run.retry", &import).await;
+    let (handle, status) = drive(&fixture, handle, "run.retry").await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    // Stage the same settlement as retryable and reopen the run as unfinished.
+    let before: (String, String) =
+        sqlx::query_as("SELECT outcome, updated_at FROM ingest_proposals WHERE space_id = ?")
+            .bind(&fixture.mind)
+            .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+            .await
+            .expect("the committed proposal");
+    assert_eq!(before.0, journal::STATE_COMMITTED);
+    fixture
+        .execute(
+            "UPDATE ingest_proposals SET outcome = 'pending', retryable = 1 WHERE space_id = ?",
+        )
+        .await;
+    fixture
+        .execute("UPDATE ingest_chunks SET state = 'pending' WHERE space_id = ?")
+        .await;
+    fixture
+        .execute("UPDATE ingest_runs SET state = 'extracting' WHERE space_id = ?")
+        .await;
+    let step = ok(handle.ingest_step("run.retry").await);
+    let after: (String, i64, String) = sqlx::query_as(
+        "SELECT outcome, retryable, updated_at FROM ingest_proposals WHERE space_id = ?",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+    .await
+    .expect("the retried proposal");
+    assert_eq!(
+        after.0,
+        journal::STATE_COMMITTED,
+        "the settlement was retried"
+    );
+    assert_eq!(after.1, 0);
+    assert_ne!(after.2, before.1, "the retry rewrote the journal row");
+    assert!(
+        matches!(step, IngestStep::Finished(_)),
+        "the run finishes only after the retry"
+    );
+}
