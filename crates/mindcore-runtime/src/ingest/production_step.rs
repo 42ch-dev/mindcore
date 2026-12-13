@@ -288,6 +288,8 @@ impl Mind {
         reply: &RoleReply,
     ) -> Result<IngestStep, SpokeReject> {
         let mut session = Session::resume(self, run_id).await?;
+        // A frozen Mind writes nothing, not even the replay of an answer already journaled.
+        session.require_writable().await?;
         if let Some(step) = session.replay(call_id, reply).await? {
             return Ok(step);
         }
