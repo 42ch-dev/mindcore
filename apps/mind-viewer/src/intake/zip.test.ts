@@ -444,12 +444,14 @@ test("a cancelled picker is no error, and a too-large pick is refused", async ()
   expect(picked?.name).toBe("notes.zip");
   expect(sameBytes(picked?.bytes ?? null, source)).toBe(true);
 
+  let thrown: unknown = null;
   try {
     await pickedArchive([{ file: null, name: "huge.zip", size: 1_000_000, status: "tooLarge" }]);
   } catch (error) {
-    expect(error instanceof ZipError).toBe(true);
-    expect((error as ZipError).code).toBe("archive_too_large");
+    thrown = error;
   }
+  expect(thrown instanceof ZipError).toBe(true);
+  expect((thrown as ZipError).code).toBe("archive_too_large");
 });
 
 test("a refused bound is answered before the picker opens", async () => {

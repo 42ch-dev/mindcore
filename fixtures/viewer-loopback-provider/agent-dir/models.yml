@@ -1,5 +1,5 @@
 # A synthetic provider at the fixture's loopback endpoint. Keep the port in
-# step with server.mjs, runner.ts and process-boundary.test.ts.
+# step with server.mjs, run.mjs and process-boundary.test.ts.
 providers:
   loopback:
     baseUrl: http://127.0.0.1:43117/v1
