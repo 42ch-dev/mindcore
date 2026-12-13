@@ -6,10 +6,10 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Executor, Sqlite, SqliteConnection, Transaction};
+use sqlx::{Executor, QueryBuilder, Sqlite, SqliteConnection, Transaction};
 
 use crate::connection::{ConnectionHandle, TransactionGuard};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::sync::Arc;
 
@@ -4020,6 +4020,9 @@ fn disclosed_to(payload: Option<&str>, retired: bool, principal: &str) -> bool {
 /// The `knowledge_entries` columns the cold path's admission selects: payload and both markers.
 type DisclosureRecord = (String, Option<String>, Option<String>);
 
+/// One row of the batched disclosure read: the entry id plus the same payload and markers.
+type DisclosedRow = (String, String, Option<String>, Option<String>);
+
 /// Whether one document's versions are replayable under `collections`, the admitted read set of
 /// the Mind the request scope named, by `principal`.
 ///
@@ -4060,6 +4063,55 @@ pub async fn history_document_admitted_in(
             "the document disclosure record could not be read: {error}"
         )),
     }
+}
+
+/// The requested ids of one collection that a live, disclosed record admits to `principal`.
+///
+/// One statement for the whole list: a source batch costs one read, not one per source. The
+/// answer names only the ids whose own disclosure record admits `principal`; a missing, retired,
+/// undecodable or other-viewpoint record is simply absent, exactly as that id answers the one
+/// absence on its history read. Nothing about a hidden row's content or existence crosses here.
+pub async fn disclosed_entries_in(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_ids: &[&str],
+    principal: &str,
+) -> SpokeResult<BTreeSet<String>> {
+    if entry_ids.is_empty() {
+        return SpokeResult::Ok(BTreeSet::new());
+    }
+    let mut builder = QueryBuilder::<Sqlite>::new(
+        "SELECT entry_id, payload, revoked_at, superseded_by FROM knowledge_entries \
+         WHERE collection = ",
+    );
+    builder.push_bind(collection);
+    builder.push(" AND entry_id IN (");
+    let mut ids = builder.separated(", ");
+    for entry_id in entry_ids {
+        ids.push_bind(*entry_id);
+    }
+    ids.push_unseparated(")");
+    let rows: Result<Vec<DisclosedRow>, sqlx::Error> =
+        builder.build_query_as().fetch_all(&mut **transaction).await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            return internal(format!(
+                "the document disclosure records could not be read: {error}"
+            ))
+        }
+    };
+    let mut admitted = BTreeSet::new();
+    for (entry_id, payload, revoked_at, superseded_by) in rows {
+        if disclosed_to(
+            Some(payload.as_str()),
+            revoked_at.is_some() || superseded_by.is_some(),
+            principal,
+        ) {
+            admitted.insert(entry_id);
+        }
+    }
+    SpokeResult::Ok(admitted)
 }
 
 /// The disclosed head of one projected document, on the caller's transaction: `None` when the
