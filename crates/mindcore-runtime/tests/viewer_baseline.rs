@@ -143,7 +143,6 @@ async fn the_annotated_views_settle_their_items_and_judgments_through_the_driver
             "{document} never reaches the extractor"
         );
     }
-    // B1/B2: B's definition settles nothing from D1, and the run counts it as nothing to infer.
     let settled_a: Vec<&str> = ["cy-m1", "cy-m2", "cy-m3", "cy-m4", "cy-k1", "cy-k2"].to_vec();
     let contributions = ok(a_handle.run_contributions("run.a.october").await);
     assert_eq!(contributions.memory_record_ids.len(), 4);

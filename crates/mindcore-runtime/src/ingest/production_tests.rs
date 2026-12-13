@@ -624,10 +624,10 @@ async fn an_older_admitted_run_replays_under_its_recorded_strategy() {
     assert_eq!(fixture.count("ingest_runs").await, 1);
 }
 
-/// A recorded strategy this build does not serve is never adopted: the start still answers the
-/// journal's conflict and writes nothing.
+/// A recorded strategy this build does not serve answers its own refusal, never the journal's
+/// conflict, and still writes nothing.
 #[tokio::test]
-async fn an_unsupported_recorded_strategy_is_never_adopted() {
+async fn an_unsupported_recorded_strategy_answers_its_own_refusal() {
     let fixture = Fixture::open().await;
     let imported = fixture
         .import("batch.replay.bad", &[source(DOC_A, "a.md")])
@@ -650,11 +650,178 @@ async fn an_unsupported_recorded_strategy_is_never_adopted() {
     );
     assert_eq!(
         refusal.code,
-        SpokeRejectCode::IdempotencyConflict,
+        SpokeRejectCode::InvalidInput,
         "{}",
         refusal.message
     );
+    assert!(
+        refusal.message.contains("is not served by this runtime"),
+        "{} does not name the unserved scheme",
+        refusal.message
+    );
     assert_eq!(fixture.count("ingest_runs").await, 1);
+    assert_eq!(fixture.count("ingest_chunks").await, 0);
+}
+
+/// A perspective row this build cannot decode answers its own corrupt-row refusal, never the
+/// journal's conflict.
+#[tokio::test]
+async fn an_undecodable_recorded_row_answers_its_own_refusal() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.replay.corrupt", &[source(DOC_A, "a.md")])
+        .await;
+    let value = json!({
+        "methodology_version": PERSPECTIVE_METHODOLOGY_VERSION,
+        "sources": "not a list",
+    });
+    let digest = ok(jcs_sha256_hex(&value));
+    assert!(matches!(
+        ok(journal::start_exclusive(
+            &fixture.authority.connection,
+            &fixture.mind,
+            OWNER,
+            "run.replay.corrupt",
+            &value,
+            &digest,
+            Vec::new(),
+        )
+        .await),
+        journal::StartOutcome::Created(_)
+    ));
+    let refusal = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.corrupt",
+                ProductionSources::Import(&imported),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::InternalError,
+        "{}",
+        refusal.message
+    );
+    assert!(
+        refusal.message.contains("not decodable"),
+        "{} does not name the corrupt row",
+        refusal.message
+    );
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+    assert_eq!(fixture.count("ingest_chunks").await, 0);
+}
+
+/// A run id the v1 contract journaled stays a conflict for both start forms: that driver owns the
+/// id, so this start never reinterprets its row or reports a schema error for it.
+#[tokio::test]
+async fn a_v1_run_id_collision_stays_a_conflict() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.replay.v1", &[source(DOC_A, "a.md")])
+        .await;
+    let v1 = json!({
+        "request_id": "batch.replay.v1",
+        "methodology_version": "mindcore-source-memory-v1",
+        "sources": [{
+            "document_id": imported.documents[0].entry_id,
+            "version": imported.documents[0].version,
+            "digest": imported.documents[0].digest,
+        }],
+    });
+    let digest = ok(jcs_sha256_hex(&v1));
+    ok(journal::start(
+        &fixture.authority.connection,
+        &fixture.mind,
+        OWNER,
+        "run.replay.v1",
+        &v1,
+        &digest,
+        Vec::new(),
+    )
+    .await);
+
+    let by_import = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.v1",
+                ProductionSources::Import(&imported),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(by_import.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(
+        by_import.message,
+        "production run run.replay.v1 is journaled under a different manifest"
+    );
+    let selected = pins(&imported);
+    let by_pins = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.v1",
+                ProductionSources::Pins(&selected),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(by_pins.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+    assert_eq!(fixture.count("ingest_chunks").await, 0);
+}
+
+/// A row of another production methodology this build does not serve answers its own refusal,
+/// never the journal's conflict.
+#[tokio::test]
+async fn an_unserved_production_methodology_answers_its_own_refusal() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.replay.v3", &[source(DOC_A, "a.md")])
+        .await;
+    let v3 = json!({
+        "methodology_version": "mindcore-perspective-v3",
+        "sources": [],
+    });
+    let digest = ok(jcs_sha256_hex(&v3));
+    ok(journal::start(
+        &fixture.authority.connection,
+        &fixture.mind,
+        OWNER,
+        "run.replay.v3",
+        &v3,
+        &digest,
+        Vec::new(),
+    )
+    .await);
+    let refusal = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.replay.v3",
+                ProductionSources::Import(&imported),
+                None,
+            ))
+            .await,
+    );
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::InvalidInput,
+        "{}",
+        refusal.message
+    );
+    assert!(
+        refusal
+            .message
+            .contains("mindcore-perspective-v3 is not served by this runtime"),
+        "{} does not name the unserved methodology",
+        refusal.message
+    );
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+    assert_eq!(fixture.count("ingest_chunks").await, 0);
 }
 
 /// The import and the ordered pins over the same documents build one canonical manifest, so a

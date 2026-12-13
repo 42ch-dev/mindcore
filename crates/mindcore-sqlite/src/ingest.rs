@@ -1669,6 +1669,32 @@ pub async fn settled_fact(
     }
 }
 
+/// The tombstone marker of one memory record in this space, or `None` when the space has no such
+/// row. Only the marker is selected: no content, provenance or anchor column crosses this read, so
+/// a caller that already holds the committed id can tell a permitted deletion from an absent row.
+pub async fn record_tombstone(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    record_id: &str,
+) -> SpokeResult<Option<bool>> {
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let row: Result<Option<Option<String>>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT tombstone_json FROM memory_records WHERE space_id = ? AND record_id = ?",
+    )
+    .bind(space_id)
+    .bind(record_id)
+    .fetch_optional(&mut *lease)
+    .await;
+    match row {
+        Ok(Some(tombstone)) => SpokeResult::Ok(Some(tombstone.is_some())),
+        Ok(None) => SpokeResult::Ok(None),
+        Err(_) => storage(),
+    }
+}
+
 /// The candidate columns both reads select.
 #[derive(sqlx::FromRow)]
 struct SettledFactColumns {
