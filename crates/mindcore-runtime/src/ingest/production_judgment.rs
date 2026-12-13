@@ -119,7 +119,7 @@ impl<'a> Session<'a> {
                     self.judgment_review_request(ordinal, payload)?,
                 ));
             };
-            let reviewed = self.reviewed_judgments(&review, &validated)?;
+            let reviewed = self.reviewed_judgments(&review, &validated, &inputs)?;
             let admitted = inputs.admitted.clone();
             let (space, requester, run_id) = self.key_parts();
             lift(
@@ -213,16 +213,18 @@ impl<'a> Session<'a> {
                 .await,
         )?;
         // The carrier as it stood before this batch: records this run appends under this or a
-        // later ordinal are not part of the inputs the synthesis read.
-        let records: Vec<Value> = mindcore_base::cognition::carrier_records(&carrier)
+        // later ordinal are not part of the inputs the synthesis read. Run ids are only unique per
+        // requester, so another caller's records under the same run id stay ordinary judgments.
+        let mut records: Vec<Value> = mindcore_base::cognition::carrier_records(&carrier)
             .into_iter()
             // Only a perspective judgment owns the evidence and supersede semantics; an older or
             // unrelated belief with foreign metadata must not have its references resolved.
             .filter(is_perspective_judgment)
             .filter(|record| {
-                let metadata = record
-                    .get("extensions")
-                    .and_then(|extensions| extensions.get("mindcore"));
+                if assessor(record) != Some(self.requester.as_str()) {
+                    return true;
+                }
+                let metadata = mindcore_metadata(record);
                 let run = metadata
                     .and_then(|metadata| metadata.get("run_id"))
                     .and_then(Value::as_str);
@@ -237,6 +239,15 @@ impl<'a> Session<'a> {
                 }
             })
             .collect();
+        // Retire superseded history and apply the current-judgment bound before any evidence
+        // resolves, so an unreadable old citation neither reads back nor blocks this batch.
+        let retained = retained_current_indices(&records);
+        let mut index = 0usize;
+        records.retain(|_| {
+            let keep = retained.contains(&index);
+            index += 1;
+            keep
+        });
         let mut wanted: Vec<AdmittedItem> = Vec::new();
         let mut seen = BTreeSet::new();
         for item in items {
@@ -304,11 +315,8 @@ impl<'a> Session<'a> {
                 pins.iter().map(PinnedDocumentOwned::as_pinned).collect();
             admitted.push(lift(JudgmentItem::new(item.clone(), item_dates, &pinned))?);
         }
-        let mut current = lift(current_judgments_of(&records, &admitted))?;
-        if current.len() > MAX_CURRENT_JUDGMENTS {
-            let drop = current.len() - MAX_CURRENT_JUDGMENTS;
-            current.drain(..drop);
-        }
+        // The retained records never exceed the bound, so the projection itself is the bound.
+        let current = lift(current_judgments_of(&records, &admitted))?;
         let batch_items = admitted[..items.len().min(admitted.len())].to_vec();
         let payload = {
             let pinned = pins
@@ -361,12 +369,18 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// A validated judgment review, revalidated against its synthesis.
+    /// A validated judgment review, revalidated against its batch inputs and its synthesis.
     pub(super) fn reviewed_judgments(
         &self,
         review: &journal::BatchCheckpoint,
         validated: &[ValidatedJudgment],
+        inputs: &BatchInputs,
     ) -> Result<Vec<ReviewedJudgment>, SpokeReject> {
+        if review.input_digest != self.review_input_digest(inputs, validated)? {
+            return Err(internal_reject(
+                "the journaled judgment review no longer matches its inputs",
+            ));
+        }
         let value = parse(&review.output)?;
         if lift(jcs_sha256_hex(&value))? != review.output_digest {
             return Err(internal_reject(
@@ -382,6 +396,23 @@ impl<'a> Session<'a> {
                 "the journaled judgment review no longer decides its judgments",
             )),
         }
+    }
+
+    /// The JCS digest of the review payload one batch's synthesis produces, recomputed on resume.
+    fn review_input_digest(
+        &self,
+        inputs: &BatchInputs,
+        validated: &[ValidatedJudgment],
+    ) -> Result<String, SpokeReject> {
+        let pinned = inputs.pinned();
+        let batch = inputs.batch(&pinned);
+        let payload = lift(synthesis_review_payload(
+            &self.perspective,
+            self.note(),
+            &batch,
+            validated,
+        ))?;
+        lift(jcs_sha256_hex(&parse(&payload)?))
     }
 
     fn synthesis_request(&self, ordinal: u32, payload: String) -> Result<RoleRequest, SpokeReject> {
@@ -503,17 +534,7 @@ impl<'a> Session<'a> {
         };
         let validated = self.validated_synthesis(&synthesis, &inputs)?;
         lift(validate_judgment_review(value, &validated))?;
-        let review_payload = {
-            let pinned = inputs.pinned();
-            let batch = inputs.batch(&pinned);
-            lift(synthesis_review_payload(
-                &self.perspective,
-                self.note(),
-                &batch,
-                &validated,
-            ))?
-        };
-        let input_digest = lift(jcs_sha256_hex(&parse(&review_payload)?))?;
+        let input_digest = self.review_input_digest(&inputs, &validated)?;
         let output = serde_json::to_string(value)
             .map_err(|_| internal_reject("the judgment review is not representable"))?;
         let digest = lift(jcs_sha256_hex(value))?;
@@ -575,13 +596,17 @@ impl<'a> Session<'a> {
         let mut append = Vec::new();
         let mut revised = Vec::new();
         for (index, record) in records.iter().enumerate() {
-            let Some(metadata) = record
-                .get("extensions")
-                .and_then(|extensions| extensions.get("mindcore"))
-            else {
+            if !is_perspective_judgment(record) {
+                continue;
+            }
+            let Some(metadata) = mindcore_metadata(record) else {
                 continue;
             };
             if metadata.get("run_id").and_then(Value::as_str) != Some(self.run.run_id.as_str()) {
+                continue;
+            }
+            // The carrier belongs to one Mind: another caller's run may reuse this run id.
+            if assessor(record) != Some(self.requester.as_str()) {
                 continue;
             }
             let seq = u64::try_from(index).unwrap_or(u64::MAX);
@@ -722,3 +747,73 @@ impl<'a> Session<'a> {
 fn parse(output: &str) -> Result<Value, SpokeReject> {
     serde_json::from_str(output).map_err(|_| internal_reject("a journaled role reply is not JSON"))
 }
+
+/// The `mindcore` extension one carrier record carries, when it has one.
+fn mindcore_metadata(record: &Value) -> Option<&Value> {
+    record
+        .get("extensions")
+        .and_then(|extensions| extensions.get("mindcore"))
+}
+
+/// The principal a carrier record credits as its assessor.
+fn assessor(record: &Value) -> Option<&str> {
+    record
+        .get("assessor")
+        .and_then(|assessor| assessor.get("id"))
+        .and_then(Value::as_str)
+}
+
+/// The indices of the perspective records an incoming batch resolves evidence for: the Mind's
+/// current judgments, newest `MAX_CURRENT_JUDGMENTS`, without superseded history.
+///
+/// A record the projection must refuse stays an input, so a malformed judgment fails closed there
+/// instead of vanishing with its target.
+fn retained_current_indices(judgments: &[Value]) -> BTreeSet<usize> {
+    let superseded: BTreeSet<&str> = judgments
+        .iter()
+        .filter_map(|record| {
+            mindcore_metadata(record)
+                .and_then(|metadata| metadata.get("supersedes"))
+                .and_then(Value::as_str)
+        })
+        .collect();
+    let mut latest: Vec<(usize, &str)> = Vec::new();
+    let mut refused = Vec::new();
+    for (index, record) in judgments.iter().enumerate() {
+        let metadata = mindcore_metadata(record);
+        let structure = (
+            record.get("kind").and_then(Value::as_str) == Some("belief"),
+            metadata
+                .and_then(|metadata| metadata.get("statement"))
+                .and_then(Value::as_str),
+            metadata
+                .and_then(|metadata| metadata.get("as_of"))
+                .and_then(Value::as_str),
+            record
+                .get("target")
+                .and_then(|target| target.get("target_id"))
+                .and_then(Value::as_str),
+            record.get("record_id").and_then(Value::as_str),
+        );
+        let (true, Some(_), Some(_), Some(target), Some(id)) = structure else {
+            refused.push(index);
+            continue;
+        };
+        if superseded.contains(id) {
+            continue;
+        }
+        latest.retain(|(_, existing)| *existing != target);
+        latest.push((index, target));
+    }
+    let drop = latest.len().saturating_sub(MAX_CURRENT_JUDGMENTS);
+    let mut retained: BTreeSet<usize> = latest
+        .into_iter()
+        .skip(drop)
+        .map(|(index, _)| index)
+        .collect();
+    retained.extend(refused);
+    retained
+}
+
+#[cfg(test)]
+mod tests;
