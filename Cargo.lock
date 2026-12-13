@@ -3248,6 +3248,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mind-viewer-folder-source"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "nsh-core",
+ "rustix",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mindcore-base"
 version = "0.2.0-alpha.1"
 dependencies = [
