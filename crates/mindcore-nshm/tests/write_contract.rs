@@ -291,6 +291,7 @@ async fn records(host: &Host) -> usize {
         host.handle.clone(),
         mindcore_nshm::RecordsListInput {
             subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
             scope: None,
             include_tombstoned: None,
             limit: None,

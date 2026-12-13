@@ -15,7 +15,9 @@
 //! Every refusal that is not the journal's own happens before the first row: the caller's live
 //! grants, the saved profile, the space's freeze state, the handle's bound settlement policy and
 //! every pin are checked first, so a refused start reads no source bytes into the run and writes
-//! nothing.
+//! nothing. This driver settles claims and judgments without asking a policy hook, so it journals
+//! no settlement policy: a supplied descriptor and a handle that binds one are both refused
+//! instead of being recorded and then bypassed.
 
 use std::collections::BTreeMap;
 
@@ -67,9 +69,9 @@ pub(crate) enum ProductionSources<'a> {
     Pins(&'a [ProductionPin<'a>]),
 }
 
-/// One internal start request. The host's `startProduction` resolves its own DTO into this. The
-/// settlement policy must be the handle's own bound policy when it supplies one; an unbound
-/// handle records none, so a supplied descriptor there is refused before the journal.
+/// One internal start request. The host's `startProduction` resolves its own DTO into this. This
+/// driver enforces no settlement policy, so it records none: a supplied descriptor is refused
+/// before the journal, and so is any handle that binds one.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StartProduction<'a> {
     pub run_id: &'a str,
@@ -79,8 +81,9 @@ pub(crate) struct StartProduction<'a> {
 }
 
 /// The immutable manifest one production run journals. It names the methodology, the saved
-/// profile and its subject, the batch note, the settlement policy the run binds (when one is
-/// bound), the chunking scheme and the exact ordered source versions.
+/// profile and its subject, the batch note, the settlement policy a historical row recorded (this
+/// build journals none, and recovery refuses a row that carries one), the chunking scheme and the
+/// exact ordered source versions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProductionManifest {
@@ -133,7 +136,8 @@ impl Mind {
     /// A replay adopts the partition strategy the journaled row recorded, once that row is
     /// validated against this build: a caller retrying an admitted run with the same ordered
     /// selection and note answers that run even after fresh runs partition differently. Every
-    /// other difference still conflicts, and a row this build cannot serve is never adopted.
+    /// other difference still conflicts, and a row this build cannot decode or serve answers its
+    /// own refusal. The v1 contract owns its own run ids, so its rows keep answering conflicts.
     pub(crate) async fn start_production_run(
         &self,
         request: &StartProduction<'_>,
@@ -190,13 +194,18 @@ impl Mind {
         };
         // A replay answers the journal's own partition: the persisted, validated scheme decides
         // how this selection is cut, so a newer fresh rule alone never turns an old run id into a
-        // conflict. A row this build cannot serve keeps the fresh scheme, and the journal's digest
-        // comparison then refuses it instead of adopting anything the store did not record.
+        // conflict. A row this build cannot decode or serve keeps its own refusal instead of being
+        // masked as one, while a v1 row owns the id and answers the conflict.
         let chunk_version = match existing.as_ref() {
-            Some(run) => match production_manifest(run.manifest.clone()) {
-                SpokeResult::Ok(journaled) => journaled.chunk_version,
-                SpokeResult::Reject(_) => PRODUCTION_CHUNK_VERSION.to_owned(),
-            },
+            Some(run) => {
+                if v1_run(&run.manifest) {
+                    return conflict(run.run_id.as_str());
+                }
+                match production_manifest(run.manifest.clone()) {
+                    SpokeResult::Ok(journaled) => journaled.chunk_version,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
             None => PRODUCTION_CHUNK_VERSION.to_owned(),
         };
         let manifest = ProductionManifest {
@@ -254,10 +263,10 @@ impl Mind {
     ///
     /// The caller's live grants are read first, then the run keyed by this caller: another
     /// requester's id answers the same not-found an unseen id does. The journaled manifest must
-    /// match its stored digest, the saved profile must still be the one it pinned, the handle's
-    /// bound settlement policy must be the one it bound, every pin must still resolve to the same
-    /// version and bytes, and every chunk must still cut from those bytes. The driver then
-    /// continues from the journal, never from a re-derived request.
+    /// match its stored digest, the saved profile must still be the one it pinned, neither the
+    /// handle nor the row may bind a settlement policy this driver cannot enforce, every pin must
+    /// still resolve to the same version and bytes, and every chunk must still cut from those
+    /// bytes. The driver then continues from the journal, never from a re-derived request.
     pub(crate) async fn recover_production(&self, run_id: &str) -> SpokeResult<ProductionRun> {
         let (_, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
@@ -300,12 +309,21 @@ impl Mind {
                 "run {run_id} pins a profile that is not this Mind's saved profile"
             ));
         }
-        let bound = self
+        if let Some(bound) = self
             .ingest_providers()
-            .map(|providers| &providers.policy.descriptor);
-        if manifest.settlement_policy.as_ref() != bound {
+            .map(|providers| &providers.policy.descriptor)
+        {
             return invalid(format!(
-                "run {run_id} binds a settlement policy this handle does not"
+                "this driver cannot enforce the settlement policy {} this handle binds",
+                bound.policy_id
+            ));
+        }
+        // A row recording a policy was journaled for a hook this driver never asks. Continuing it
+        // would settle behind that restriction, and dropping the descriptor to keep the run
+        // recoverable would rewrite the run's identity, so the recovery is refused instead.
+        if manifest.settlement_policy.is_some() {
+            return invalid(format!(
+                "run {run_id} records a settlement policy this driver cannot enforce"
             ));
         }
         let pinned = match self.production_pins(&manifest).await {
@@ -378,29 +396,31 @@ impl Mind {
         )
     }
 
-    /// The settlement policy this run fixes: the one this handle binds, recorded when the host
-    /// supplied none. A supplied policy the handle contradicts is refused, and an unbound handle
-    /// refuses any supplied policy because it holds no hook to enforce it; both refusals happen
-    /// before a row. A run this layer starts therefore always reopens under the same effective
-    /// policy, and an explicit host restriction is never silently replaced.
+    /// This run's settlement policy: none.
+    ///
+    /// `mindcore-perspective-v2` settles claims and judgments without a `PolicyHook`, so no
+    /// descriptor here is enforceable and a run that journaled one would be settled behind it. A
+    /// supplied descriptor and a hook this handle binds are therefore both refused before the
+    /// first row, whatever their declared mode: an explicit host restriction is never silently
+    /// bypassed.
     fn production_policy(
         &self,
         supplied: Option<&PolicyDescriptor>,
     ) -> SpokeResult<Option<PolicyDescriptor>> {
-        let bound = self
+        if let Some(bound) = self
             .ingest_providers()
-            .map(|providers| &providers.policy.descriptor);
-        match (supplied, bound) {
-            (Some(supplied), Some(bound)) if supplied != bound => invalid(format!(
-                "the requested settlement policy {} is not the policy {} this handle binds",
-                supplied.policy_id, bound.policy_id
-            )),
-            (Some(_), None) => invalid(
+            .map(|providers| &providers.policy.descriptor)
+        {
+            return invalid(format!(
+                "this driver cannot enforce the settlement policy {} this handle binds",
+                bound.policy_id
+            ));
+        }
+        match supplied {
+            Some(_) => invalid(
                 "this handle binds no settlement policy, so it cannot enforce the requested one",
             ),
-            (Some(supplied), Some(_)) => SpokeResult::Ok(Some(supplied.clone())),
-            (None, Some(bound)) => SpokeResult::Ok(Some(bound.clone())),
-            (None, None) => SpokeResult::Ok(None),
+            None => SpokeResult::Ok(None),
         }
     }
 
@@ -570,6 +590,15 @@ pub(super) async fn production_open(
         Ok(Some(_)) => SpokeResult::Ok(()),
         Ok(None) | Err(_) => internal("the Mind's space could not be read"),
     }
+}
+
+/// Whether a journaled row is the v1 contract's: that driver owns its run ids, so this start
+/// answers the journal's conflict for them rather than that row's schema error.
+fn v1_run(value: &Value) -> bool {
+    value
+        .get("methodology_version")
+        .and_then(Value::as_str)
+        .is_some_and(|methodology| methodology == super::methodology::METHODOLOGY_VERSION)
 }
 
 /// The journaled run as its canonical manifest, refusing a methodology or chunking scheme this

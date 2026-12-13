@@ -93,6 +93,7 @@ fn the_paged_reads_are_declared() {
     // `recordsList` takes the subject and the selection it applies, both optional.
     for expected in [
         "subjectId?: string | null;",
+        "profileSubject?: boolean | null;",
         "scope?: unknown | null;",
         "includeTombstoned?: boolean | null;",
         "limit?: number | null;",
@@ -364,7 +365,7 @@ fn the_start_and_production_surface_is_declared() {
         "export interface SourcePin",
         "export interface StartIngestRequest",
         "export interface ProductionStateView",
-        "export type ProductionKind = \"unfinished_setup\" | \"blank\" | \"readable\" | \"interrupted\";",
+        "export type ProductionKind = \"unfinished_setup\" | \"blank\" | \"readable\" | \"interrupted\" | \"unavailable\";",
         "startIngest(input: StartIngestRequest): Promise<IngestStep>;",
         // A pin names an admitted document, its version and its full digest; no path or receipt.
         "version: number;",

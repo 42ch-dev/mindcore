@@ -1029,13 +1029,66 @@ async fn every_mind_info_carries_a_truthful_production_summary() {
         .expect("a capture-only cell still opens"),
     );
     assert_eq!(cell.with(|handle| handle.principal_id()), "cell_one");
+    let cell_info = cell
+        .with(|handle| handle.info())
+        .expect("the cell answers its snapshot");
     assert_eq!(
-        cell.with(|handle| handle.info())
-            .expect("the cell answers its snapshot")
-            .production
-            .kind,
-        ProductionKind::Interrupted,
-        "the summary describes the Mind as this owning client reads it"
+        cell_info.production.kind,
+        ProductionKind::Unavailable,
+        "a capture-only reader gets no summary, not the owning client's"
+    );
+    assert_eq!(
+        cell_info.production.document_count, None,
+        "no owner count is disclosed"
+    );
+    assert!(
+        cell_info.production.run.is_none(),
+        "no owner run is disclosed"
+    );
+    // The explicit reads still enforce that principal's live authority.
+    let (code, _, _) = refusal(
+        MindHandle::ingest_status(cell.clone(), "run-summary".to_owned())
+            .await
+            .expect_err("a capture-only cell has no run status"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+
+    // A cell granted the supplemental read answers its own truthful summary, never the client's.
+    MindHandle::issue_grant(
+        handle.clone(),
+        GrantIssueInput {
+            principal_id: "cell_reader".to_owned(),
+            capabilities: vec!["knowledge_read".to_owned()],
+            context_ids: None,
+            shared_access: None,
+            subject_id: None,
+            expires_at: None,
+            idempotency_key: "g-summary-reader".to_owned(),
+        },
+    )
+    .await
+    .expect("the owner issues a read grant");
+    let reader = Instance::new(
+        MindcoreClient::open_mind_as(
+            client.clone(),
+            "mind_summary".to_owned(),
+            "cell_reader".to_owned(),
+        )
+        .await
+        .expect("the read cell opens"),
+    );
+    let reader_info = reader
+        .with(|handle| handle.info())
+        .expect("the reader answers its snapshot");
+    assert_eq!(
+        reader_info.production.kind,
+        ProductionKind::Readable,
+        "the reader sees the material but none of the client's runs"
+    );
+    assert_eq!(reader_info.production.document_count, Some(1));
+    assert!(
+        reader_info.production.run.is_none(),
+        "the run listing is per requester, so the cell has none"
     );
 
     // The summary survives a cold reopen.

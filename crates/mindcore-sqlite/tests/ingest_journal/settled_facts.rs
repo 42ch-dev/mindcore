@@ -9,7 +9,7 @@ use mindcore_sqlite::ingest::{
 };
 use mindcore_sqlite::{ConnectionHandle, MindStore};
 use serde_json::json;
-use spoke_operations::SpokeResult;
+use spoke_operations::{jcs_sha256_hex, SpokeResult};
 use tempfile::TempDir;
 
 const SPACE: &str = "spc_ingest_journal";
@@ -57,6 +57,14 @@ fn committed_row(proposal_id: &str, chunk_id: &str, text: &str, record_id: &str)
             "byte_start": 0,
             "byte_end": 1,
             "digest": "a".repeat(64),
+            "as_of": "10 月 22 日",
+            "facts": [{
+                "documentId": "spec.dense",
+                "version": 1,
+                "byteStart": 0,
+                "byteEnd": 1,
+                "digest": "a".repeat(64),
+            }],
         }),
         extractor_digest: "b".repeat(64),
         reviewer_digest: Some("c".repeat(64)),
@@ -211,20 +219,22 @@ async fn a_settled_fact_page_crosses_empty_runs_and_answers_newest_first() {
     assert_eq!(second[8].record_id, "rec_old");
     assert!(cursor.is_none(), "the last page ends the walk");
 
-    // The requested fact resolves outside both the run window and the first page.
+    // The requested fact resolves outside both the run window and the first page, and carries the
+    // evidence settlement journaled rather than the artifact's mutable anchor.
+    let oldest = ok(ingest::settled_fact(&connection, SPACE, "rec_old").await)
+        .expect("the requested fact resolves");
+    assert_eq!(oldest.record_id, "rec_old");
+    assert_eq!(oldest.text, "第一段");
+    assert_eq!(oldest.anchor["as_of"], json!("10 月 22 日"));
     assert_eq!(
-        ok(ingest::settled_fact(&connection, SPACE, "rec_old").await),
-        Some(ingest::SettledFact {
-            record_id: "rec_old".to_owned(),
-            text: "第一段".to_owned(),
-        })
+        oldest.anchor["facts"].as_array().map(Vec::len),
+        Some(1),
+        "the journaled fact set rides with the candidate"
     );
     assert_eq!(
-        ok(ingest::settled_fact(&connection, SPACE, "rec_new_000").await),
-        Some(ingest::SettledFact {
-            record_id: "rec_new_000".to_owned(),
-            text: "第0段".to_owned(),
-        })
+        ok(ingest::settled_fact(&connection, SPACE, "rec_new_000").await)
+            .map(|fact| (fact.record_id, fact.text)),
+        Some(("rec_new_000".to_owned(), "第0段".to_owned()))
     );
     assert_eq!(
         ok(ingest::settled_fact(&connection, SPACE, "rec_unknown").await),
@@ -346,6 +356,69 @@ async fn equal_instants_and_a_repeated_proposal_id_answer_each_row_once() {
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].record_id, "rec_dup_first");
     assert!(cursor.is_none(), "the last page ends the walk");
+    store.close().await;
+}
+
+/// Journal one access reply on the run's first chunk of `spec.dense`.
+async fn journal_access(
+    connection: &ConnectionHandle,
+    requester: &str,
+    run_id: &str,
+    reply: &serde_json::Value,
+) -> String {
+    let digest = ok(jcs_sha256_hex(reply));
+    ok(ingest::checkpoint_access(
+        connection,
+        RunKey {
+            space_id: SPACE,
+            requester,
+            run_id,
+        },
+        "spec.dense",
+        &reply.to_string(),
+        &digest,
+    )
+    .await);
+    digest
+}
+
+#[tokio::test]
+async fn a_document_receipt_survives_another_writer_the_run_horizon_and_a_later_none() {
+    let _serial = super::serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let store = store(&dir).await;
+    let connection = store.connection();
+
+    // One dated decision of the version, taken by the first writer.
+    start_run(&connection, WRITER, "run-dated", vec![journal_chunk(0)]).await;
+    let dated = json!({
+        "access": "experienced",
+        "anchors": ["observations"],
+        "date_quote": "10 月 22 日",
+    });
+    let dated_digest = journal_access(&connection, WRITER, "run-dated", &dated).await;
+    finish_run(&connection, WRITER, "run-dated").await;
+
+    // Another writer rates the same version `none` on 51 later runs: a decision without a date
+    // never replaces the one an earlier run read, and no listing horizon hides it.
+    let none = json!({ "access": "none", "anchors": [], "date_quote": null });
+    for ordinal in 0..51 {
+        let run_id = format!("run-none-{ordinal:02}");
+        start_run(&connection, OTHER_WRITER, &run_id, vec![journal_chunk(0)]).await;
+        journal_access(&connection, OTHER_WRITER, &run_id, &none).await;
+        finish_run_in(&connection, SPACE, OTHER_WRITER, &run_id).await;
+    }
+
+    // The newest reply that carries a date answers whoever asks, without naming its writer.
+    let receipt = ok(ingest::access_receipt(&connection, SPACE, "spec.dense", 1).await)
+        .expect("the dated receipt resolves");
+    assert_eq!(receipt.digest, dated_digest);
+    assert_eq!(receipt.output, dated.to_string());
+    assert!(ok(ingest::access_receipt(&connection, SPACE, "spec.dense", 2).await).is_none());
+    assert!(ok(ingest::access_receipt(&connection, SPACE, "spec.other", 1).await).is_none());
+    assert!(
+        ok(ingest::access_receipt(&connection, "spc_another", "spec.dense", 1).await).is_none()
+    );
     store.close().await;
 }
 

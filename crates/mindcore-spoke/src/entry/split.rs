@@ -755,7 +755,7 @@ fn addressed(
 ///
 /// The member is the display path only when it is a string inside the public bound: a non-string
 /// member or an invalid path is a caller mistake, never metadata written and silently unanswered.
-fn path_anchor(entry: &KnowledgeEntry) -> SpokeResult<Option<SourceAnchor>> {
+pub(crate) fn path_anchor(entry: &KnowledgeEntry) -> SpokeResult<Option<SourceAnchor>> {
     let Some(anchor) = entry.source_anchor.as_ref() else {
         return SpokeResult::Ok(None);
     };
