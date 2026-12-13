@@ -503,9 +503,8 @@ async fn a_run_listing_is_bounded_ordered_and_answers_only_its_requesters() {
     let path = dir.path().join("authority.sqlite3");
     let store = MindStore::open(&path).await.expect("open store");
     let connection = store.connection();
-    let manifest =
-        json!({"request_id": "b.list", "methodology_version": "mindcore-perspective-v2"});
-    ok(ingest::start(
+    let manifest = json!({"request_id": "b.list", "methodology_version": ingest::PERSPECTIVE_METHODOLOGY_VERSION});
+    ok(ingest::start_exclusive(
         &connection,
         SPACE,
         REQUESTER,
@@ -531,12 +530,13 @@ async fn a_run_listing_is_bounded_ordered_and_answers_only_its_requesters() {
     .await);
 
     // The same run id under another requester and another Mind is not this requester's listing.
+    let foreign = json!({"request_id": "b.foreign"});
     ok(ingest::start(
         &connection,
         SPACE,
         "p_stranger",
         "run-docs",
-        &manifest,
+        &foreign,
         &"b".repeat(64),
         Vec::new(),
     )
@@ -546,7 +546,7 @@ async fn a_run_listing_is_bounded_ordered_and_answers_only_its_requesters() {
         "spc_other",
         REQUESTER,
         "run-docs",
-        &manifest,
+        &foreign,
         &"c".repeat(64),
         Vec::new(),
     )
@@ -874,6 +874,25 @@ async fn one_unfinished_perspective_run_refuses_without_naming_its_identifier() 
         Vec::new(),
     )
     .await);
+    // The plain entry point refuses the perspective methodology and writes nothing, while the
+    // alternate (v1) methodology above keeps working through it.
+    let refusal = refused(
+        ingest::start(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-v2-plain",
+            &v2,
+            &"a".repeat(64),
+            Vec::new(),
+        )
+        .await,
+    );
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-v2-plain").await).is_none(),
+        "the refused plain start wrote no run"
+    );
     assert!(!ok(ingest::has_unfinished_run(
         &connection,
         SPACE,
@@ -1066,5 +1085,138 @@ async fn one_unfinished_perspective_run_refuses_without_naming_its_identifier() 
         .await),
         StartOutcome::Created(_)
     ));
+    store.close().await;
+}
+
+#[tokio::test]
+async fn the_store_owner_settles_an_abandoned_perspective_run_offline() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let perspective = ingest::PERSPECTIVE_METHODOLOGY_VERSION;
+    let v2 = json!({"request_id": "b.abandon", "methodology_version": perspective});
+    let v1 = json!({"request_id": "b.v1", "methodology_version": "mindcore-source-memory-v1"});
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-v1-old",
+        &v1,
+        &"a".repeat(64),
+        Vec::new(),
+    )
+    .await);
+    ok(ingest::start_exclusive(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-lost",
+        &v2,
+        &"b".repeat(64),
+        perspective_chunks(),
+    )
+    .await);
+    let lost = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-lost",
+    };
+
+    // Another requester's key matches no row: the refusal is the absent-run refusal and the
+    // perspective run keeps its state.
+    let stranger = RunKey {
+        space_id: SPACE,
+        requester: "p_stranger",
+        run_id: "run-lost",
+    };
+    assert_eq!(
+        refused(ingest::abandon_run_offline(&connection, stranger).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-lost").await).map(|run| run.state),
+        Some(STATE_DECLARED.to_owned())
+    );
+    // A v1 run is never a target of the perspective release.
+    let v1_key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-v1-old",
+    };
+    assert_eq!(
+        refused(ingest::abandon_run_offline(&connection, v1_key).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-v1-old").await).map(|run| run.state),
+        Some(STATE_DECLARED.to_owned())
+    );
+
+    // The offline owner settles the abandoned run and its facts stay.
+    ok(ingest::abandon_run_offline(&connection, lost).await);
+    let settled = ok(ingest::status(&connection, SPACE, REQUESTER, "run-lost").await)
+        .expect("the settled run");
+    assert_eq!(settled.state, "failed");
+    assert_eq!(settled.report, Some(json!({"abandoned": true})));
+    assert_eq!(settled.manifest, v2);
+    assert_eq!(settled.chunks.len(), 3, "the chunks are retained");
+    assert!(!ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+
+    // A terminal target is untouched by a second call.
+    assert_eq!(
+        refused(ingest::abandon_run_offline(&connection, lost).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-lost").await),
+        Some(settled.clone())
+    );
+
+    // The Mind admits the next perspective run; a stale call for the settled identity leaves it
+    // and its state alone.
+    let next = json!({"request_id": "b.next", "methodology_version": perspective});
+    assert!(matches!(
+        ok(ingest::start_exclusive(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-next",
+            &next,
+            &"c".repeat(64),
+            Vec::new(),
+        )
+        .await),
+        StartOutcome::Created(_)
+    ));
+    assert_eq!(
+        refused(ingest::abandon_run_offline(&connection, lost).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, "run-next").await).map(|run| run.state),
+        Some(STATE_DECLARED.to_owned())
+    );
+    assert!(ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+
+    // Prior history persists: the abandoned run stays readable in the bounded listing.
+    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER, perspective).await);
+    let old = listed
+        .iter()
+        .find(|run| run.run_id == "run-lost")
+        .expect("the abandoned run stays listed");
+    assert_eq!(old.state, "failed");
+    assert_eq!(old.total_documents, 2);
     store.close().await;
 }
