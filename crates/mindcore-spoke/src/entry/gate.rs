@@ -1505,8 +1505,8 @@ pub(crate) async fn reconcile_document_metadata_with(
                                 // here, once. A row that already carries one keeps it.
                                 Some(anchor) => matches!(
                                     mindcore_sqlite::LocalExecutor::run(
-                                        super::review::fill_document_metadata_in(
-                                            fence,
+                                        mindcore_sqlite::fill_source_anchor_in(
+                                            &mut **fence,
                                             &collection,
                                             &entry_id,
                                             anchor,
@@ -5617,6 +5617,65 @@ mod tests {
             .await,
             "the second declaration",
         );
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await.as_deref(),
+            Some("docs/spec.a"),
+            "an anchor the row already carries is never replaced"
+        );
+    }
+
+    // I2's own metadata write meets a row the backfill already created: the declared anchor fills
+    // the empty row at the row's own revision, and a row that carries one keeps the first admitted
+    // path. This is the ordering a sweep that won the race leaves behind, without a crash.
+    #[tokio::test]
+    async fn the_i2_metadata_write_fills_a_row_the_backfill_left_empty() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-i2-fill",
+            request_digest: &digest(71),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "B."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        // A publish that declares no path leaves the row the tenant's own backfill writes.
+        expect_ok(gate(&fixture, &request).await, "the create");
+        assert_eq!(anchor_path(&fixture, "spec.a").await, None);
+
+        let declared = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            anchor: path_anchor("docs/spec.a"),
+        }];
+        let (collection, entry) =
+            declared_metadata_row(COLLECTION, "spec.a", &declared).expect("the declared row");
+        let mut lease = fixture.lease().await;
+        expect_ok(
+            mindcore_sqlite::write_document_metadata_row_in(&mut lease, &collection, entry).await,
+            "the i2 row",
+        );
+        drop(lease);
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await.as_deref(),
+            Some("docs/spec.a"),
+            "I2 fills the anchor the backfill left empty"
+        );
+
+        let replaced = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            anchor: path_anchor("docs/late.a"),
+        }];
+        let (collection, entry) =
+            declared_metadata_row(COLLECTION, "spec.a", &replaced).expect("the late row");
+        let mut lease = fixture.lease().await;
+        expect_ok(
+            mindcore_sqlite::write_document_metadata_row_in(&mut lease, &collection, entry).await,
+            "the late row",
+        );
+        drop(lease);
         assert_eq!(
             anchor_path(&fixture, "spec.a").await.as_deref(),
             Some("docs/spec.a"),

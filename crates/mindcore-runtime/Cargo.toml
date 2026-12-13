@@ -51,6 +51,9 @@ ed25519-dalek = "3"
 # The interruption regression skips the gate's step 8, so the declaration's metadata must come from
 # the receipt transaction itself.
 mindcore-spoke = { path = "../mindcore-spoke", default-features = false, features = ["test-gates"] }
+# The durability regression arms the store's own I2 metadata-write failure, a seam no production
+# build carries.
+mindcore-sqlite = { path = "../mindcore-sqlite", features = ["test-gates"] }
 serde_jcs = "0.4"
 serde_json = { workspace = true, features = ["raw_value"] }
 # The signed standard list proves each handle digest is the real section-byte sha256.

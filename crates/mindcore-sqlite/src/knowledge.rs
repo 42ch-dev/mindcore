@@ -27,7 +27,9 @@ use spoke_operations::{
     SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::data::revision_snapshot::{RevisionSnapshotSnapshot, Shared2};
-use spoke_schemas::knowledge_entry::{KnowledgeEntryModulesKey, KnowledgeEntryModulesValue};
+use spoke_schemas::knowledge_entry::{
+    KnowledgeEntryModulesKey, KnowledgeEntryModulesValue, SourceAnchor,
+};
 use spoke_schemas::{ExtensionKey, KnowledgeEntry, Principal, RevisionSnapshot, Scope};
 
 use crate::cognition::{
@@ -3321,6 +3323,119 @@ pub async fn write_entry_in(
         }
     }
     SpokeResult::Ok(entry)
+}
+
+/// Write one published document's metadata row inside transaction I2.
+///
+/// The row is the durable record the declaration's display path lives on, so this write is not
+/// dropped: a settlement that cannot land it answers a refusal, and a caller is never told an
+/// import succeeded whose path has no durable evidence. A row that is already there is this
+/// document's earlier record — a declaration carrying an anchor fills a row that has none, and a
+/// row that already carries a path keeps the first admitted declaration.
+pub async fn write_document_metadata_row_in(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    entry: KnowledgeEntry,
+) -> SpokeResult<()> {
+    let entry_id = entry.entry_id.clone();
+    let declared = entry.source_anchor.clone();
+    // Test seam: the next row write for this id answers a storage failure, so a regression can
+    // prove the settlement refuses instead of acknowledging an import whose path was not written.
+    #[cfg(any(test, feature = "test-gates"))]
+    if faults::fires(&entry_id) {
+        return internal(format!(
+            "knowledge entry {entry_id} could not be written: the test's armed failure"
+        ));
+    }
+    match write_entry_in(conn, collection, entry, None).await {
+        SpokeResult::Ok(_) => SpokeResult::Ok(()),
+        SpokeResult::Reject(reject)
+            if reject.code == SpokeRejectCode::KnowledgeEntryAlreadyExists =>
+        {
+            match declared {
+                Some(source_anchor) => {
+                    match fill_source_anchor_in(conn, collection, &entry_id, source_anchor).await {
+                        SpokeResult::Ok(_) => SpokeResult::Ok(()),
+                        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                    }
+                }
+                None => SpokeResult::Ok(()),
+            }
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Fill a declared source anchor onto an entry that exists without one.
+///
+/// The row's own revision is the compare-and-swap base: a row that moved under the read answers
+/// stale instead of overwriting the fields that moved with it. `false` answers a row that already
+/// carries an anchor — the first admitted declaration is the one the document keeps.
+pub async fn fill_source_anchor_in(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    entry_id: &str,
+    source_anchor: SourceAnchor,
+) -> SpokeResult<bool> {
+    let stored: Result<Option<(i64, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT revision, payload FROM knowledge_entries \
+         WHERE collection = ? AND entry_id = ? AND superseded_by IS NULL AND revoked_at IS NULL",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_optional(&mut *conn)
+    .await;
+    let (revision, payload) = match stored {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return entry_not_found(collection, entry_id),
+        Err(error) => return internal(format!("knowledge entry could not be read: {error}")),
+    };
+    let mut entry = match decode(&payload) {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    if entry.source_anchor.is_some() {
+        return SpokeResult::Ok(false);
+    }
+    entry.source_anchor = Some(source_anchor);
+    match write_entry_in(conn, collection, entry, Some(revision as u64)).await {
+        SpokeResult::Ok(_) => SpokeResult::Ok(true),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Test seam: fail the next I2 metadata row write for `entry_id`.
+#[cfg(any(test, feature = "test-gates"))]
+#[doc(hidden)]
+pub fn fail_document_metadata_write_for(entry_id: &str) {
+    faults::arm(entry_id);
+}
+
+#[cfg(any(test, feature = "test-gates"))]
+mod faults {
+    use std::sync::{LazyLock, Mutex};
+
+    static ARMED: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+    /// Arm one failure at `key`; the next [`fires`] for it answers `true` and no later one does.
+    pub(super) fn arm(key: &str) {
+        ARMED
+            .lock()
+            .expect("metadata write faults")
+            .push(key.to_string());
+    }
+
+    /// Whether `key` is armed, consuming the arm.
+    pub(super) fn fires(key: &str) -> bool {
+        let mut armed = ARMED.lock().expect("metadata write faults");
+        match armed.iter().position(|armed| armed == key) {
+            Some(index) => {
+                armed.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// Withdraw `entry_id` without naming a successor through the caller's transaction: set the

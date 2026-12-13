@@ -10,7 +10,6 @@ use serde_json::{Map, Value};
 
 use mindcore_sqlite::write_entry;
 use spoke_operations::{SpokeRejectCode, SpokeResult};
-use spoke_schemas::knowledge_entry::SourceAnchor;
 use spoke_schemas::KnowledgeEntry;
 
 use super::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
@@ -38,36 +37,6 @@ pub(crate) async fn write_document_metadata_in(
         );
     }
     write_entry(transaction, collection, entry, None).await
-}
-
-/// Fills a declared source anchor onto a document metadata row that was created without one.
-///
-/// The row is create-only, so the anchor is written once at creation and never replaced. A row a
-/// background backfill wrote first — or one whose creating write lost the declaration — would
-/// otherwise keep no anchor forever, so a caller that still holds the declaration fills it here,
-/// at the row's own revision and with every other field it holds. `false` answers a row that
-/// already carries an anchor: the first admitted declaration is the one the document keeps.
-pub(crate) async fn fill_document_metadata_in(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    collection: &str,
-    entry_id: &str,
-    source_anchor: SourceAnchor,
-) -> SpokeResult<bool> {
-    let mut entry = match mindcore_sqlite::read_entry(transaction, collection, entry_id).await {
-        SpokeResult::Ok(entry) => entry,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    };
-    if entry.source_anchor.is_some() {
-        return SpokeResult::Ok(false);
-    }
-    // The row's own revision is the compare-and-swap base: a row that moved under the read is a
-    // stale answer, never an overwrite of the fields that moved with it.
-    let base_revision = entry.revision;
-    entry.source_anchor = Some(source_anchor);
-    match write_entry(transaction, collection, entry, base_revision).await {
-        SpokeResult::Ok(_) => SpokeResult::Ok(true),
-        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-    }
 }
 
 /// The same removal on a transaction the caller owns, for step 8's fenced pair.

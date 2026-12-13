@@ -430,7 +430,9 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         // put is this method with a no-op guard.
         (
             "mindcore-sqlite/src/knowledge.rs",
-            "append_cognition document_in_transaction put_scoped_knowledge_entry_guarded served write_carrier_entry write_entry write_entry_in write_served_entry",
+            "append_cognition document_in_transaction fill_source_anchor_in \
+             put_scoped_knowledge_entry_guarded served write_carrier_entry write_entry write_entry_in \
+             write_served_entry write_document_metadata_row_in fail_document_metadata_write_for",
         ),
         (
             "mindcore-spoke/src/served_knowledge.rs",
@@ -1142,6 +1144,12 @@ fn four_write_boundaries_are_present() {
                 // The same row writer on a connection already inside its transaction: I2 writes
                 // the declaration's metadata row with the receipt, and crosses no new boundary.
                 "write_entry_in",
+                // I2's metadata row itself: create-or-fill on the same transaction, and the
+                // test-only failure arm. Neither opens a boundary the receipt does not already
+                // hold.
+                "write_document_metadata_row_in",
+                "fill_source_anchor_in",
+                "fail_document_metadata_write_for",
                 "write_served_entry",
                 "put_scoped_knowledge_entry_guarded",
                 "document_in_transaction",

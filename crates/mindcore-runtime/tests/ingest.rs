@@ -562,6 +562,68 @@ async fn an_interrupted_step_eight_answers_the_declared_path_after_reopen() {
     );
 }
 
+// A metadata write that fails inside the receipt transaction refuses the import: the caller is
+// never told a path was admitted while its row is not durable. The refused batch stays repairable
+// — the same import, resent after a cold reopen, commits and answers the declared path.
+#[tokio::test]
+async fn a_failed_i2_metadata_write_is_not_acknowledged_and_the_replay_keeps_the_path() {
+    const DURABLE: &str = "Durability window\nA path is only durable with its row.\n";
+    let fixture = fixture().await;
+    let identity = source_identity(DURABLE);
+    mindcore_sqlite::fail_document_metadata_write_for(&identity.entry_id);
+
+    let refused = rejected(
+        fixture
+            .handle
+            .import_source_documents(
+                "source-durability",
+                &[SourceDocumentInput {
+                    bytes: DURABLE.to_owned(),
+                    path: Some("notes/durability.md".to_owned()),
+                }],
+            )
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InternalError, "{refused:?}");
+
+    // Closed and reopened: the refused import acknowledged nothing and left no path to read.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    assert!(
+        matches!(
+            reopened.read_source(&identity.entry_id, 1).await,
+            SpokeResult::Reject(_)
+        ),
+        "an import refused in I2 is not a readable document"
+    );
+
+    // The same import, resent, repairs the settlement and commits the declared path.
+    let imported = ok(reopened
+        .import_source_documents(
+            "source-durability",
+            &[SourceDocumentInput {
+                bytes: DURABLE.to_owned(),
+                path: Some("notes/durability.md".to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(
+        ok(reopened.read_source(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some("notes/durability.md")
+    );
+}
+
 #[tokio::test]
 async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes() {
     let fixture = fixture().await;
