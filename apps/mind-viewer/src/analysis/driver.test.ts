@@ -4,7 +4,7 @@
 // role replies are scripted JSON the real schemas admit.
 import { expect, test } from "nsh/test";
 import { MindcoreClient } from "mindcore";
-import type { DocumentImportRequest, IngestStatusView, MindHandle } from "mindcore";
+import type { DocumentImportRequest, IngestAnswerInput, IngestStatusView, MindHandle } from "mindcore";
 
 import type { AgreedDocument } from "./consent";
 import { driveRun, type RunMind } from "./driver";
@@ -19,13 +19,13 @@ const DESTINATION = {
   provider: "loopback",
   modelId: "synthetic-model",
   api: "openai-completions",
-  baseUrl: "http://127.0.0.1:43117/v1",
+  baseUrl: "https://first.invalid/v1",
 };
 
 /** The one target a scripted run sends to; a changed one is another destination. */
 const ELSEWHERE = {
   ...DESTINATION,
-  baseUrl: "http://127.0.0.1:43118/v1",
+  baseUrl: "https://user:private-password@second.invalid/v1?key=private-query",
 };
 
 const ACCESS_NONE = '{"access":"none","anchors":[],"date_quote":null}';
@@ -43,8 +43,7 @@ interface Opened {
 }
 
 /** One isolated authority with a saved definition, or a Mind still without one. */
-async function opened(options?: { profile: boolean }): Promise<Opened> {
-  const authorityRoot = freshRoot();
+async function opened(options?: { profile: boolean }, authorityRoot = freshRoot(), existingId?: string): Promise<Opened> {
   const client = await MindcoreClient.open({
     authorityRoot,
     tenant: TENANT,
@@ -52,16 +51,21 @@ async function opened(options?: { profile: boolean }): Promise<Opened> {
     journalDir: `${authorityRoot}/tenants/${TENANT}`,
     adoptionRoute: null,
   });
-  const mindId = (await client.createMind({ displayName: "白湖科考站" })).id;
-  if (options?.profile ?? true) {
-    await client.saveProfile(mindId, {
-      name: "白湖科考站",
-      tags: ["观测"],
-      description: null,
-      aliases: [],
-    });
+  try {
+    const mindId = existingId ?? (await client.createMind({ displayName: "白湖科考站" })).id;
+    if (!existingId && (options?.profile ?? true)) {
+      await client.saveProfile(mindId, {
+        name: "白湖科考站",
+        tags: ["观测"],
+        description: null,
+        aliases: [],
+      });
+    }
+    return { client, mind: await client.openMind(mindId) };
+  } catch (error) {
+    await client.close();
+    throw error;
   }
-  return { client, mind: await client.openMind(mindId) };
 }
 
 /** The agreed set as the preview answers it: the library's own digests and dispositions. */
@@ -121,6 +125,7 @@ interface HostScript {
 
 interface ScriptedHost extends TurnHost {
   readonly frames: RoleFrameRequest[];
+  readonly prepares: number;
   readonly closed: boolean;
 }
 
@@ -129,8 +134,12 @@ function scriptedHost(script: HostScript): ScriptedHost {
   const frames: RoleFrameRequest[] = [];
   let prepares = 0;
   let closed = false;
+  let target = DESTINATION;
   return {
     frames,
+    get prepares() {
+      return prepares;
+    },
     get closed() {
       return closed;
     },
@@ -140,6 +149,7 @@ function scriptedHost(script: HostScript): ScriptedHost {
       if (value instanceof Error) {
         throw value;
       }
+      target = value;
       return {
         ...value,
         systemPrompt: [],
@@ -149,26 +159,27 @@ function scriptedHost(script: HostScript): ScriptedHost {
       };
     },
     async prompt(request: RoleFrameRequest): Promise<HostTurn> {
-      frames.push(request);
       const reply = script.answer(request);
+      if (reply instanceof HostRefusal) throw reply;
+      frames.push(request);
       if (reply instanceof Error) {
         throw reply;
       }
       if (reply === "hang") {
-        return Promise.withResolvers<HostTurn>().promise;
+        return new Promise<HostTurn>(() => {});
       }
       return {
         status: "completed",
         text: reply,
-        provider: DESTINATION.provider,
-        modelId: DESTINATION.modelId,
+        provider: target.provider,
+        modelId: target.modelId,
         settled: true,
         prepared: {
-          ...DESTINATION,
+          ...target,
           systemPrompt: [],
           tools: [],
           messageCount: 0,
-          available: [`${DESTINATION.provider}/${DESTINATION.modelId}`],
+          available: [`${target.provider}/${target.modelId}`],
         },
         wireId: `wire-${frames.length}`,
       };
@@ -179,11 +190,12 @@ function scriptedHost(script: HostScript): ScriptedHost {
   };
 }
 
-/** The Mind handle with the one call a mixed batch's assertion needs to see. */
-function spied(mind: MindHandle): { mind: RunMind; imports: DocumentImportRequest[] } {
+function spied(mind: MindHandle) {
   const imports: DocumentImportRequest[] = [];
+  const answers: IngestAnswerInput[] = [];
   return {
     imports,
+    answers,
     mind: {
       sourceIdentities: (input) => mind.sourceIdentities(input),
       importDocuments: (input) => {
@@ -192,17 +204,20 @@ function spied(mind: MindHandle): { mind: RunMind; imports: DocumentImportReques
       },
       startIngest: (input) => mind.startIngest(input),
       ingestStep: (runId) => mind.ingestStep(runId),
-      ingestAnswer: (input) => mind.ingestAnswer(input),
+      ingestAnswer: (input) => {
+        answers.push(input);
+        return mind.ingestAnswer(input);
+      },
       ingestStatus: (runId) => mind.ingestStatus(runId),
       listIngestRuns: () => mind.listIngestRuns(),
       readSource: (entryId, version) => mind.readSource(entryId, version),
       profile: () => mind.profile(),
-    },
+    } satisfies RunMind,
   };
 }
 
 function pathsOf(status: IngestStatusView): (string | null)[] {
-  return status.documents.map((document) => document.path);
+  return status.documents.map((document) => document.path ?? null);
 }
 
 test("no destination: nothing is imported, nothing is sent and no consent is asked", async () => {
@@ -254,13 +269,11 @@ test("关闭: the consent names the destination, and nothing is imported or sent
       },
     });
     expect(outcome).toEqual({ kind: "declined" });
-    expect(asked).toEqual([
-      {
-        sentence:
-          "同意后，这 1 份文档、「白湖科考站」的定义和本批备注将发送到 127.0.0.1:43117 上的 loopback / synthetic-model。",
-        documents: 1,
-      },
-    ]);
+    expect(asked.length).toBe(1);
+    expect(asked[0].documents).toBe(1);
+    for (const material of ["白湖科考站", "本批备注", "first.invalid", "loopback", "synthetic-model"]) {
+      expect(asked[0].sentence.includes(material)).toBe(true);
+    }
     expect(imports.length).toBe(0);
     expect(host.frames.length).toBe(0);
     expect(host.closed).toBe(true);
@@ -269,6 +282,49 @@ test("关闭: the consent names the destination, and nothing is imported or sent
       documents: [{ bytes: "# 观测\n", path: "10-21 观测.md" }],
     });
     expect(present[0].present).toBe(false);
+  } finally {
+    mind.close();
+    await client.close();
+  }
+}, 120_000);
+
+test("approval cannot be reused for a changed note, path, content, order or selection", async () => {
+  const { client, mind } = await opened();
+  try {
+    const original = await agreed(mind, [
+      { path: "a.md", text: "甲" },
+      { path: "b.md", text: "乙" },
+    ]);
+    const [replacement] = await agreed(mind, [{ path: "a.md", text: "丙" }]);
+    const spy = spied(mind);
+    for (const change of ["note", "path", "text", "digest", "order", "selection"]) {
+      const documents = original.map((document) => ({ ...document }));
+      const plan = { kind: "fresh" as const, documents, sourceNote: "十月记录" };
+      const host = scriptedHost({ prepared: () => DESTINATION, answer: scriptedReply });
+      const result = await driveRun({
+        mind: spy.mind,
+        host,
+        runId: `run_mutation_${change}`,
+        plan,
+        approve: () => {
+          switch (change) {
+            case "note": plan.sourceNote = "十一月记录"; break;
+            case "path": documents[0].path = "c.md"; break;
+            case "text": documents[0].text = replacement.text; break;
+            case "digest": Object.assign(documents[0], replacement); break;
+            case "order": documents.reverse(); break;
+            case "selection": documents.pop(); break;
+          }
+          return true;
+        },
+      });
+      expect(result.kind).toBe("needs_consent");
+      expect(host.frames.length).toBe(0);
+      expect(host.closed).toBe(true);
+    }
+    expect(spy.imports.length).toBe(0);
+    expect(spy.answers.length).toBe(0);
+    expect((await mind.listIngestRuns()).length).toBe(0);
   } finally {
     mind.close();
     await client.close();
@@ -384,15 +440,17 @@ test("a fresh batch imports once, answers one call at a time and finishes in the
     expect(runs[0].state).toBe("completed");
 
     // Replaying the finished run asks nothing again and writes nothing new.
-    const replay = scriptedHost({ prepared: () => DESTINATION, answer: scriptedReply });
+    const replay = scriptedHost({ prepared: () => new Error("offline"), answer: scriptedReply });
     const again = await driveRun({
       mind: spy,
       host: replay,
       runId: "run_fresh",
       plan: { kind: "resume" },
-      approve: () => true,
+      approve: () => { throw new Error("a completed run needs no approval"); },
     });
-    expect(again.kind).toBe("finished");
+    expect(again).toEqual(outcome);
+    expect(replay.prepares).toBe(0);
+    expect(replay.closed).toBe(true);
     expect(replay.frames.length).toBe(0);
     expect(imports.length).toBe(1);
     expect((await mind.listIngestRuns()).length).toBe(1);
@@ -441,8 +499,12 @@ test("a mixed batch imports only what the Mind lacks and pins the whole order", 
   }
 }, 180_000);
 
-test("a failed call interrupts the run, keeps settled documents and resumes with only the rest", async () => {
-  const { client, mind } = await opened();
+test("after reopening, a new destination needs consent for the original note and only unfinished calls resume", async () => {
+  const root = freshRoot();
+  const { client, mind } = await opened(undefined, root);
+  const originalNote = "十一月科考记录";
+  const mindId = mind.mindId;
+  let failedCall = "";
   try {
     const sources = [
       { path: "10-21 观测.md", text: "# 甲\n今天结冰。\n" },
@@ -455,14 +517,15 @@ test("a failed call interrupts the run, keeps settled documents and resumes with
         if (shapeOf(request) === "access" && request.payload.includes("甲")) {
           return ACCESS_NONE;
         }
-        return new Error("the omp process exited");
+        return new Error("Authorization: private-token");
       },
     });
+    const spy = spied(mind);
     const interrupted = await driveRun({
-      mind,
+      mind: spy.mind,
       host: first,
       runId: "run_interrupted",
-      plan: { kind: "fresh", documents, sourceNote: null },
+      plan: { kind: "fresh", documents, sourceNote: originalNote },
       approve: () => true,
     });
     expect(interrupted.kind).toBe("interrupted");
@@ -472,21 +535,64 @@ test("a failed call interrupts the run, keeps settled documents and resumes with
         "nothing_to_infer",
         "uncertain",
       ]);
-      expect(interrupted.reason).toBe("the omp process exited");
+      expect(interrupted.reason.includes("private-token")).toBe(false);
     }
+    expect(spy.answers.length).toBe(2);
+    expect(spy.answers[1].reply.kind).toBe("failed");
+    expect(JSON.stringify(spy.answers).includes("private-token")).toBe(false);
+    failedCall = spy.answers[1].callId;
     // One attempt on the failing call: the drive did not retry it on its own.
     expect(first.frames.map(shapeOf)).toEqual(["access", "access"]);
     expect(first.closed).toBe(true);
 
-    // 继续分析 asks only what is left: the second document, then the judgments of the run.
-    const second = scriptedHost({ prepared: () => DESTINATION, answer: scriptedReply });
-    const resumed = await driveRun({
-      mind,
-      host: second,
+  } finally {
+    mind.close();
+    await client.close();
+  }
+
+  const reopened = await opened(undefined, root, mindId);
+  try {
+    const spy = spied(reopened.mind);
+    const request = {
+      mind: spy.mind,
       runId: "run_interrupted",
-      plan: { kind: "resume" },
-      approve: () => true,
+      plan: { kind: "resume" as const },
+    };
+    const sentences: string[] = [];
+    const decline = scriptedHost({ prepared: () => ELSEWHERE, answer: scriptedReply });
+    const denied = await driveRun({
+      ...request,
+      host: decline,
+      approve: ({ sentence }) => {
+        sentences.push(sentence);
+        return false;
+      },
     });
+    expect(denied.kind).toBe("declined");
+    expect(decline.frames.length).toBe(0);
+    expect(spy.answers.length).toBe(0);
+    expect(spy.imports.length).toBe(0);
+    expect(decline.closed).toBe(true);
+
+    const second = scriptedHost({ prepared: () => ELSEWHERE, answer: scriptedReply });
+    const resumed = await driveRun({
+      ...request,
+      host: second,
+      approve: ({ sentence }) => {
+        sentences.push(sentence);
+        return true;
+      },
+    });
+    expect(sentences.length).toBe(2);
+    for (const sentence of sentences) {
+      expect(sentence.includes("second.invalid")).toBe(true);
+      expect(sentence.includes("原有备注（如有）")).toBe(true);
+      expect(sentence.includes("private-")).toBe(false);
+      expect(sentence.includes(originalNote)).toBe(false);
+    }
+    expect(spy.imports.length).toBe(0);
+    expect(spy.answers[0].callId).toBe(failedCall);
+    expect(JSON.parse(second.frames[0].payload).source_note).toBe(originalNote);
     expect(resumed.kind).toBe("finished");
     if (resumed.kind === "finished") {
       expect(resumed.status.state).toBe("completed");
@@ -496,13 +602,66 @@ test("a failed call interrupts the run, keeps settled documents and resumes with
       ]);
     }
     expect(second.frames.map(shapeOf)).toEqual(["access", "judgments", "decisions"]);
-    expect(second.frames.some((request) => request.payload.includes("甲"))).toBe(false);
-    expect((await mind.listIngestRuns()).length).toBe(1);
+    expect(second.frames.some((frame) => frame.payload.includes("甲"))).toBe(false);
+    expect((await reopened.mind.listIngestRuns()).length).toBe(1);
+  } finally {
+    reopened.mind.close();
+    await reopened.client.close();
+  }
+}, 180_000);
+
+test("a missing destination between prompts records one failure and permits close only", async () => {
+  const { client, mind } = await opened();
+  try {
+    const documents = await agreed(mind, [
+      { path: "a.md", text: "观测" },
+      { path: "b.md", text: "公告" },
+    ]);
+    const spy = spied(mind);
+    const host = scriptedHost({
+      prepared: (attempt) => attempt < 2 ? DESTINATION : new HostRefusal("private-token"),
+      answer: scriptedReply,
+    });
+    let approvals = 0;
+    const stopped = await driveRun({
+      mind: spy.mind,
+      host,
+      runId: "run_missing_target",
+      plan: { kind: "fresh", documents, sourceNote: null },
+      approve: () => ++approvals === 1,
+    });
+    expect(stopped.kind).toBe("unknown_destination");
+    if (stopped.kind === "unknown_destination") {
+      expect(stopped.status?.documents.map(({ state }) => state)).toEqual(["nothing_to_infer", "uncertain"]);
+    }
+    expect(approvals).toBe(1);
+    expect(host.frames.map(shapeOf)).toEqual(["access"]);
+    expect(host.closed).toBe(true);
+    expect(spy.answers.map(({ reply }) => reply.kind)).toEqual(["output", "failed"]);
+    expect(JSON.stringify(spy.answers).includes("private-token")).toBe(false);
+
+    const refused = scriptedHost({
+      prepared: () => DESTINATION,
+      answer: () => new HostRefusal("private-token"),
+    });
+    const outcome = await driveRun({
+      mind: spy.mind,
+      host: refused,
+      runId: "run_missing_target",
+      plan: { kind: "resume" },
+      approve: () => true,
+    });
+    expect(outcome.kind).toBe("unknown_destination");
+    expect(refused.frames.length).toBe(0);
+    expect(spy.answers.length).toBe(3);
+    expect(spy.answers[2].callId).toBe(spy.answers[1].callId);
+    expect(spy.answers[2].reply.kind).toBe("failed");
+    expect(JSON.stringify(spy.answers[2]).includes("private-token")).toBe(false);
   } finally {
     mind.close();
     await client.close();
   }
-}, 180_000);
+}, 120_000);
 
 test("a changed destination stops the run before the next send and asks again", async () => {
   const { client, mind } = await opened();

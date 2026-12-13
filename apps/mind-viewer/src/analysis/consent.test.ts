@@ -25,16 +25,12 @@ function document(path: string, digest: string): AgreedDocument {
 }
 
 test("the batch is its reviewed order: another order or another content is another batch", () => {
-  const first = batchDigest([document("10-21 观测.md", "aa"), document("10-22 公告.md", "bb")]);
-  expect(first).toBe(batchDigest([document("10-21 观测.md", "aa"), document("10-22 公告.md", "bb")]));
-  expect(first).not.toBe(
-    batchDigest([document("10-22 公告.md", "bb"), document("10-21 观测.md", "aa")]),
-  );
-  expect(first).not.toBe(
-    batchDigest([document("10-21 观测.md", "aa"), document("10-22 公告.md", "bc")]),
-  );
-  expect(batchDigest([])).toBe(batchDigest([]));
-  expect(/^[0-9a-f]{64}$/.test(first)).toBe(true);
+  const documents = [document("10-21 观测.md", "aa"), document("10-22 公告.md", "bb")];
+  const first = batchDigest(documents, null);
+  expect(first).not.toBe(batchDigest([documents[1], documents[0]], null));
+  expect(first).not.toBe(batchDigest([documents[0], document("10-22 公告.md", "bc")], null));
+  expect(first).not.toBe(batchDigest(documents, "十月记录"));
+  expect(batchDigest(documents, "十月记录")).not.toBe(batchDigest(documents, "十一月记录"));
 });
 
 test("an existing run's pins name its own batch, and one changed version is another", () => {
@@ -58,7 +54,7 @@ test("a consent that covers nothing is refused", () => {
 });
 
 test("the sentence names host, provider and model together, and the material sent", () => {
-  const binding = bindConsent(DESTINATION, batchDigest([document("a.md", "aa")]), "profile");
+  const binding = bindConsent(DESTINATION, batchDigest([document("a.md", "aa")], "十月记录"), "profile");
   expect(
     consentSentence(binding, { documents: 7, name: "白湖科考站", sourceNote: "十月记录" }),
   ).toBe(

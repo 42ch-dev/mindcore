@@ -84,11 +84,7 @@ export type DrivePlan =
       /** The batch's optional note, at most 500 characters. */
       sourceNote: string | null;
     }
-  | {
-      kind: "resume";
-      /** The note the original batch carried, only to name it in the sentence. */
-      sourceNote?: string | null;
-    };
+  | { kind: "resume" };
 
 /** What one drive needs. The caller owns the client; the drive owns the host process. */
 export interface DriveOptions {
@@ -112,8 +108,8 @@ export type RunOutcome =
   | { kind: "finished"; status: IngestStatusView }
   /** 关闭: nothing was imported, nothing was sent, the Mind is as it was. */
   | { kind: "declined" }
-  /** No usable destination: nothing was imported or sent. */
-  | { kind: "unknown_destination" }
+  /** Close only. A run already in progress retains its checkpoint. */
+  | { kind: "unknown_destination"; status?: IngestStatusView }
   /** 创建未完成: the Mind has no saved definition, so it cannot import. */
   | { kind: "no_profile" }
   /** 已分析过: every agreed document already settled, so nothing is imported. */
@@ -133,10 +129,11 @@ export type RunOutcome =
  * the same call again rather than a silent loop retrying it.
  */
 export async function driveRun(options: DriveOptions): Promise<RunOutcome> {
+  const { host } = options;
   try {
-    return await drive(options);
+    return await drive({ ...options });
   } finally {
-    options.host.close();
+    host.close();
   }
 }
 
@@ -149,87 +146,72 @@ async function processDestination(host: TurnHost): Promise<HostDestination | nul
   }
 }
 
-/** One status read, so every stop carries the authority's own progress. */
-function statusOf(mind: RunMind, runId: string): Promise<IngestStatusView> {
-  return mind.ingestStatus(runId);
-}
-
 /** The batch note's bound, the library's own: no consent is taken for a note it refuses. */
 const MAX_SOURCE_NOTE_CHARS = 500;
 
 async function drive(options: DriveOptions): Promise<RunOutcome> {
-  const { mind, host, runId } = options;
-  if (
-    options.plan.kind === "fresh" &&
-    options.plan.sourceNote !== null &&
-    [...options.plan.sourceNote].length > MAX_SOURCE_NOTE_CHARS
-  ) {
+  const { mind, host, runId, plan } = options;
+  const status = plan.kind === "resume" ? await mind.ingestStatus(runId) : null;
+  if (status && ["completed", "partial", "failed"].includes(status.state)) {
+    return { kind: "finished", status };
+  }
+  const sourceNote = plan.kind === "fresh" ? plan.sourceNote : undefined;
+  if (sourceNote != null && [...sourceNote].length > MAX_SOURCE_NOTE_CHARS) {
     throw new Error("the batch note is longer than the library accepts");
   }
   const profile = await mind.profile();
   if (profile === null) {
     return { kind: "no_profile" };
   }
-  const destination = await processDestination(host);
-  if (destination === null) {
-    return { kind: "unknown_destination" };
-  }
 
-  if (options.plan.kind === "resume") {
-    const status = await statusOf(mind, runId);
+  // Keep only immutable values, never the preview's mutable document references.
+  const eligible = [];
+  if (plan.kind === "fresh") {
+    for (const { eligible: included, path, digest, text } of plan.documents) {
+      if (included) eligible.push({ path, digest, text });
+    }
+    if (eligible.length === 0) return { kind: "already_analyzed" };
+  }
+  if (status) {
     const summary = (await mind.listIngestRuns()).find((run) => run.runId === runId);
-    if (
-      summary?.profileDigest !== undefined &&
-      summary.profileDigest !== null &&
-      summary.profileDigest !== profile.profileDigest
-    ) {
+    if (summary?.profileDigest != null && summary.profileDigest !== profile.profileDigest) {
       return { kind: "needs_consent", reason: "the definition changed", status };
     }
-    const binding = bindConsent(destination, pinnedDigest(status.documents), profile.profileDigest);
-    const accepted = await options.approve({
-      binding,
-      sentence: consentSentence(binding, {
-        documents: status.documents.length,
-        name: profile.name,
-        sourceNote: options.plan.sourceNote ?? null,
-      }),
-      documents: status.documents.length,
-    });
-    if (!accepted) {
-      return { kind: "declined" };
-    }
-    return advance(options, binding, await mind.ingestStep(runId));
   }
-
-  const eligible = options.plan.documents.filter((document) => document.eligible);
-  if (eligible.length === 0) {
-    return { kind: "already_analyzed" };
+  const destination = await processDestination(host);
+  if (!destination) {
+    return status ? { kind: "unknown_destination", status } : { kind: "unknown_destination" };
   }
-  const binding = bindConsent(destination, batchDigest(eligible), profile.profileDigest);
+  const batch = status ? pinnedDigest(status.documents) : batchDigest(eligible, sourceNote ?? null);
+  const binding = bindConsent(destination, batch, profile.profileDigest);
+  const documents = status?.documents.length ?? eligible.length;
   const accepted = await options.approve({
-    binding,
-    sentence: consentSentence(binding, {
-      documents: eligible.length,
-      name: profile.name,
-      sourceNote: options.plan.sourceNote,
-    }),
-    documents: eligible.length,
+    binding: { ...binding, destination: { ...destination } },
+    sentence: consentSentence(binding, { documents, name: profile.name, sourceNote }),
+    documents,
   });
-  if (!accepted) {
-    return { kind: "declined" };
-  }
+  if (!accepted) return { kind: "declined" };
+  if (plan.kind === "resume") return advance(options, binding, await mind.ingestStep(runId));
 
-  // The batch is re-identified after the consent: a document that another run
-  // analyzed in between is no longer this batch, and asking again is the only
-  // honest answer.
   const identities = await mind.sourceIdentities({
-    documents: eligible.map((document) => ({ bytes: document.text, path: document.path })),
+    documents: eligible.map(({ text, path }) => ({ bytes: text, path })),
   });
-  for (let index = 0; index < eligible.length; index += 1) {
-    const identity = identities[index];
-    if (identity === undefined || identity.digest !== eligible[index].digest || identity.analyzed) {
+  // Recheck after the last asynchronous read and before any write.
+  let index = 0;
+  for (const document of plan.documents) {
+    if (!document.eligible) continue;
+    const approved = eligible[index];
+    const identity = identities[index++];
+    if (
+      !approved || !identity || identity.analyzed || identity.digest !== approved.digest ||
+      document.path !== approved.path || document.text !== approved.text ||
+      document.digest !== approved.digest
+    ) {
       return { kind: "needs_consent", reason: "the batch changed", status: null };
     }
+  }
+  if (index !== eligible.length || plan.sourceNote !== sourceNote) {
+    return { kind: "needs_consent", reason: "the batch changed", status: null };
   }
 
   const fresh = eligible.filter((_, index) => !identities[index].present);
@@ -250,13 +232,13 @@ async function drive(options: DriveOptions): Promise<RunOutcome> {
           runId,
           import: imported,
           sources: null,
-          sourceNote: options.plan.sourceNote,
+          sourceNote,
         })
       : await mind.startIngest({
           runId,
           import: null,
           sources: await selectionOf(mind, identities, imported),
-          sourceNote: options.plan.sourceNote,
+          sourceNote,
         });
   return advance(options, binding, step);
 }
@@ -300,11 +282,11 @@ async function advance(
     if (current.kind === "finished") {
       return {
         kind: "finished",
-        status: current.status ?? (await statusOf(mind, runId)),
+        status: current.status ?? (await mind.ingestStatus(runId)),
       };
     }
     const request = current.request;
-    if (request === undefined) {
+    if (request == null) {
       throw new Error("a needs step carries no request");
     }
 
@@ -314,38 +296,22 @@ async function advance(
       return {
         kind: "needs_consent",
         reason: "the definition changed",
-        status: await statusOf(mind, runId),
+        status: await mind.ingestStatus(runId),
       };
     }
 
     // The destination must still be the one the consent named, read from the
     // process itself before this send.
     const destination = await processDestination(host);
-    if (destination === null || !sameDestination(destination, binding.destination)) {
-      await mind.ingestAnswer({
-        runId,
-        callId: request.callId,
-        reply: roleFailure("the destination is no longer the one that was approved"),
-      });
-      return {
-        kind: "needs_consent",
-        reason: "the destination changed",
-        status: await statusOf(mind, runId),
-      };
-    }
-
-    const answered = await answerRequest(host, request, options.deadlineMs);
-    if (answered.kind === "destination") {
-      await mind.ingestAnswer({
-        runId,
-        callId: request.callId,
-        reply: roleFailure(answered.reason),
-      });
-      return {
-        kind: "needs_consent",
-        reason: answered.reason,
-        status: await statusOf(mind, runId),
-      };
+    const changed = destination !== null && !sameDestination(destination, binding.destination);
+    const answered = destination && !changed
+      ? await answerRequest(host, request, options.deadlineMs)
+      : null;
+    if (!answered || answered.kind === "unknown_destination") {
+      const reason = changed ? "the destination changed" : "the destination could not be verified";
+      await mind.ingestAnswer({ runId, callId: request.callId, reply: roleFailure(reason) });
+      const status = await mind.ingestStatus(runId);
+      return changed ? { kind: "needs_consent", reason, status } : { kind: "unknown_destination", status };
     }
 
     current = await mind.ingestAnswer({
@@ -359,7 +325,7 @@ async function advance(
       return {
         kind: "interrupted",
         reason: answered.reply.detail ?? "the role call failed",
-        status: await statusOf(mind, runId),
+        status: await mind.ingestStatus(runId),
       };
     }
   }

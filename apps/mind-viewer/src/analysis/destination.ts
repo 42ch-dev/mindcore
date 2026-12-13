@@ -230,16 +230,13 @@ async function stateOf(
       if (found !== undefined) {
         return found;
       }
-      const { promise, resolve } = Promise.withResolvers<void>();
-      wake = resolve;
-      const timer = setTimeout(() => {
-        if (wake === resolve) {
-          wake = null;
-        }
-        resolve();
-      }, 25);
-      await promise;
-      clearTimeout(timer);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(signal, deadline - Date.now());
+        wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
     }
     throw new Error("the omp destination read timed out");
   };

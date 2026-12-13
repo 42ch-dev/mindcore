@@ -50,8 +50,13 @@ export function digestOf(entries: readonly string[]): string {
  * path and the library's own content digest. Equal content under one path is
  * the same batch; a reordered, added or removed document is another.
  */
-export function batchDigest(documents: readonly Pick<AgreedDocument, "path" | "digest">[]): string {
-  return digestOf(documents.map((document) => `${document.path}\u0000${document.digest}`));
+export function batchDigest(
+  documents: readonly Pick<AgreedDocument, "path" | "digest">[],
+  sourceNote: string | null,
+): string {
+  const entries = documents.map((document) => `${document.path}\u0000${document.digest}`);
+  entries.push(JSON.stringify(sourceNote));
+  return digestOf(entries);
 }
 
 /**
@@ -111,8 +116,8 @@ export interface ConsentSubject {
   documents: number;
   /** The definition's name, as the authority trimmed it. */
   name: string;
-  /** The batch's optional note; absent means the sentence names none. */
-  sourceNote: string | null;
+  /** Only a fresh batch knows the note. A resumed run's manifest is private. */
+  sourceNote: string | null | undefined;
 }
 
 /**
@@ -123,8 +128,9 @@ export interface ConsentSubject {
 export function consentSentence(binding: ConsentBinding, subject: ConsentSubject): string {
   const { host, provider, id } = binding.destination;
   const material =
-    subject.sourceNote === null
+    subject.sourceNote == null
       ? `这 ${subject.documents} 份文档和「${subject.name}」的定义`
       : `这 ${subject.documents} 份文档、「${subject.name}」的定义和本批备注`;
-  return `同意后，${material}将发送到 ${host} 上的 ${provider} / ${id}。`;
+  const original = subject.sourceNote === undefined ? "本批原有备注（如有）也会发送。" : "";
+  return `同意后，${material}将发送到 ${host} 上的 ${provider} / ${id}。${original}`;
 }

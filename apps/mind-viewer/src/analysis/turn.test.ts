@@ -120,31 +120,28 @@ test("an abort, a stream end or a foreign identity is a failed call the library 
     "the prompt ended aborted",
     "the omp process exited",
     "the assistant identity differs from the consent",
+    "Authorization: Bearer private-token; /private/path?key=private-query",
   ]) {
     const host = hostOf(async () => {
       throw new Error(message);
     });
     const result = await answerRequest(host, REQUEST);
-    expect(result).toEqual({
-      kind: "reply",
-      reply: { kind: "failed", value: null, detail: message },
-    });
+    expect(result.kind === "reply" && result.reply.kind).toBe("failed");
+    expect(JSON.stringify(result).includes(message)).toBe(false);
+    expect(JSON.stringify(result).includes("private-")).toBe(false);
   }
 }, 30_000);
 
 test("a destination the host refuses sends nothing and is no failed call", async () => {
   const host = hostOf(async () => {
-    throw new HostRefusal("the session destination differs from the consent");
+    throw new HostRefusal("the session model is missing: private-token");
   });
   const result = await answerRequest(host, REQUEST);
-  expect(result).toEqual({
-    kind: "destination",
-    reason: "the session destination differs from the consent",
-  });
+  expect(result).toEqual({ kind: "unknown_destination" });
 }, 30_000);
 
 test("a call that never answers hits the deadline and is retryable", async () => {
-  const host = hostOf(async () => Promise.withResolvers<HostTurn>().promise);
+  const host = hostOf(async () => new Promise<HostTurn>(() => {}));
   const started = Date.now();
   const result = await answerRequest(host, REQUEST, 40);
   expect(Date.now() - started).toBeLessThan(5_000);

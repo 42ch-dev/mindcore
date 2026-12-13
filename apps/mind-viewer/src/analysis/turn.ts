@@ -25,8 +25,8 @@ export interface TurnHost {
 export type TurnResult =
   /** The library's reply: an output the schema admits, or a failure it retries. */
   | { kind: "reply"; reply: RoleReply }
-  /** The destination could not be verified; nothing was written to the process. */
-  | { kind: "destination"; reason: string };
+  /** A refused preflight supplies no verified replacement. */
+  | { kind: "unknown_destination" };
 
 /** The longest one role call may take before the run is interrupted; 10 minutes. */
 export const DEFAULT_DEADLINE_MS = 600_000;
@@ -42,29 +42,12 @@ export function roleFailure(detail: string): RoleReply {
   return { kind: "failed", value: null, detail: text };
 }
 
-/** The reason one failed turn carries; a host message, never a header or a raw state. */
-function reasonOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 /** Settles for the work, or rejects with a deadline once `ms` passed. */
 function withinDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
-  const { promise, resolve, reject } = Promise.withResolvers<T>();
-  const timer = setTimeout(
-    () => reject(new Deadline("the role call did not answer in time")),
-    ms,
-  );
-  work.then(
-    (value) => {
-      clearTimeout(timer);
-      resolve(value);
-    },
-    (error: unknown) => {
-      clearTimeout(timer);
-      reject(error);
-    },
-  );
-  return promise;
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Deadline()), ms);
+    work.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
 }
 
 /**
@@ -95,9 +78,11 @@ export async function answerRequest(
     );
   } catch (error) {
     if (error instanceof HostRefusal) {
-      return { kind: "destination", reason: reasonOf(error) };
+      return { kind: "unknown_destination" };
     }
-    return { kind: "reply", reply: roleFailure(reasonOf(error)) };
+    // Process errors may contain credentials or excerpts from the prompt.
+    const detail = error instanceof Deadline ? "the role call timed out" : "the role call failed";
+    return { kind: "reply", reply: roleFailure(detail) };
   }
 
   let value: unknown;
@@ -108,7 +93,7 @@ export async function answerRequest(
   }
   const problem = schemaSatisfied(value, request.outputSchema);
   if (problem !== null) {
-    return { kind: "reply", reply: roleFailure(problem) };
+    return { kind: "reply", reply: roleFailure("the reply does not match the schema") };
   }
   return { kind: "reply", reply: { kind: "output", value, detail: null } };
 }
