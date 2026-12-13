@@ -126,6 +126,7 @@ export function loadCorpus(root = ANNOTATION_ROOT) {
           span.end <= bytes.length,
         `span ${span.id} lies outside ${document.file}`,
       );
+      ensure(span.start !== span.end, `span ${span.id} is empty in ${document.file}`);
       ensure(
         (span.start === bytes.length || (bytes[span.start] & 0xc0) !== 0x80) &&
           (span.end === bytes.length || (bytes[span.end] & 0xc0) !== 0x80),
